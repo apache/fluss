@@ -55,6 +55,7 @@ import org.apache.fluss.rpc.GatewayClientProxy;
 import org.apache.fluss.rpc.RpcClient;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.metrics.TestingClientMetricGroup;
+import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.utils.CloseableIterator;
 import org.apache.fluss.utils.ExponentialBackoff;
 import org.apache.fluss.utils.clock.ManualClock;
@@ -750,6 +751,83 @@ class RecordAccumulatorTest {
                 DATA1_TABLE_INFO.getComment().orElse(null),
                 DATA1_TABLE_INFO.getCreatedTime(),
                 DATA1_TABLE_INFO.getModifiedTime());
+    }
+
+    @Test
+    void testOnlyRetractRecordCreatesV2FormatKvBatch() throws Exception {
+        RecordAccumulator accum = createTestRecordAccumulator(64 * 1024, Integer.MAX_VALUE);
+
+        // build a cluster containing the pk table bucket.
+        BucketLocation pkBucket =
+                new BucketLocation(
+                        DATA1_PHYSICAL_TABLE_PATH_PK,
+                        DATA1_TABLE_ID_PK,
+                        0,
+                        node1.id(),
+                        serverNodes);
+        Map<Integer, ServerNode> aliveTabletServersById = new HashMap<>();
+        aliveTabletServersById.put(node1.id(), node1);
+        Map<PhysicalTablePath, List<BucketLocation>> bucketsByPath = new HashMap<>();
+        bucketsByPath.put(DATA1_PHYSICAL_TABLE_PATH_PK, Collections.singletonList(pkBucket));
+        Map<TablePath, Long> tableIdByPath = new HashMap<>();
+        tableIdByPath.put(DATA1_TABLE_PATH_PK, DATA1_TABLE_ID_PK);
+        cluster =
+                new Cluster(
+                        aliveTabletServersById,
+                        new ServerNode(0, "localhost", 89, ServerType.COORDINATOR),
+                        bucketsByPath,
+                        tableIdByPath,
+                        Collections.emptyMap(),
+                        Collections.emptyMap());
+
+        BinaryRow pkRow = compactedRow(DATA1_ROW_TYPE, new Object[] {1, "a"});
+        byte[] key =
+                new CompactedKeyEncoder(DATA1_ROW_TYPE, DATA1_SCHEMA_PK.getPrimaryKeyIndexes())
+                        .encodeKey(pkRow);
+        WriteRecord upsertRecord =
+                WriteRecord.forUpsert(
+                        DATA1_TABLE_INFO_PK,
+                        DATA1_PHYSICAL_TABLE_PATH_PK,
+                        pkRow,
+                        key,
+                        key,
+                        WriteFormat.COMPACTED_KV,
+                        null,
+                        MergeMode.DEFAULT);
+        WriteRecord retractRecord =
+                WriteRecord.forRetract(
+                        DATA1_TABLE_INFO_PK,
+                        DATA1_PHYSICAL_TABLE_PATH_PK,
+                        pkRow,
+                        key,
+                        key,
+                        WriteFormat.COMPACTED_KV,
+                        null,
+                        MergeMode.DEFAULT);
+
+        // upsert records create V0 batches, even though the table could be an aggregation
+        // table: V0 stays wire-compatible with servers only supporting PUT_KV version < 4.
+        accum.append(upsertRecord, writeCallback, cluster);
+        // the retract record cannot join the V0 batch, so it closes the
+        // V0 batch and creates a V2 batch; a following upsert joins the V2 batch.
+        accum.append(retractRecord, writeCallback, cluster);
+        accum.append(upsertRecord, writeCallback, cluster);
+
+        Map<Integer, List<ReadyWriteBatch>> drained =
+                accum.drain(cluster, Collections.singleton(node1.id()), Integer.MAX_VALUE);
+        List<ReadyWriteBatch> batches = drained.get(node1.id());
+        assertThat(batches).hasSize(1);
+        KvWriteBatch firstBatch = (KvWriteBatch) batches.get(0).writeBatch();
+        assertThat(firstBatch.isV2Format()).isFalse();
+        assertThat(firstBatch.getRecordCount()).isEqualTo(1);
+
+        // drain again to fetch the second batch of the same bucket.
+        drained = accum.drain(cluster, Collections.singleton(node1.id()), Integer.MAX_VALUE);
+        batches = drained.get(node1.id());
+        assertThat(batches).hasSize(1);
+        KvWriteBatch secondBatch = (KvWriteBatch) batches.get(0).writeBatch();
+        assertThat(secondBatch.isV2Format()).isTrue();
+        assertThat(secondBatch.getRecordCount()).isEqualTo(2);
     }
 
     private Cluster updateCluster(List<BucketLocation> bucketLocations) {
