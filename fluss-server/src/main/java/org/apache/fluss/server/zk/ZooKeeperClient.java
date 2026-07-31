@@ -1000,6 +1000,14 @@ public class ZooKeeperClient implements AutoCloseable {
         return getPartitionRegistrations(tablePath, getPartitions(tablePath));
     }
 
+    /** Update partition metadata. */
+    public void updatePartition(
+            TablePath tablePath, String partitionName, PartitionRegistration partitionRegistration)
+            throws Exception {
+        String path = PartitionZNode.path(tablePath, partitionName);
+        zkClient.setData().forPath(path, PartitionZNode.encode(partitionRegistration));
+    }
+
     /** Get the partition name and registrations for the partitions of tables in ZK. */
     public Map<TablePath, Map<String, PartitionRegistration>>
             getPartitionNameAndRegistrationsForTables(List<TablePath> tablePaths) throws Exception {
