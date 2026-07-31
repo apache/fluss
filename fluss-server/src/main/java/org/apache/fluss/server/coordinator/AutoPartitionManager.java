@@ -95,6 +95,7 @@ public class AutoPartitionManager implements AutoCloseable {
     private final MetadataManager metadataManager;
     private final RemoteDirDynamicLoader remoteDirDynamicLoader;
     private final ReplicaCapacityController replicaCapacityController;
+    private final @Nullable LakeAwarePartitionRetentionManager lakeAwareRetentionManager;
     private final Clock clock;
 
     private final long periodicInterval;
@@ -115,6 +116,7 @@ public class AutoPartitionManager implements AutoCloseable {
 
     private final Lock lock = new ReentrantLock();
 
+    @VisibleForTesting
     public AutoPartitionManager(
             ServerMetadataCache metadataCache,
             MetadataManager metadataManager,
@@ -131,7 +133,29 @@ public class AutoPartitionManager implements AutoCloseable {
                 // TODO: Reuse the CoordinatorServer shared scheduler for this lightweight
                 // coordinator periodic task instead of creating a component-owned scheduler.
                 Executors.newScheduledThreadPool(
-                        1, new ExecutorThreadFactory("periodic-auto-partition-manager")));
+                        1, new ExecutorThreadFactory("periodic-auto-partition-manager")),
+                null);
+    }
+
+    public AutoPartitionManager(
+            ServerMetadataCache metadataCache,
+            MetadataManager metadataManager,
+            RemoteDirDynamicLoader remoteDirDynamicLoader,
+            Configuration conf,
+            ReplicaCapacityController replicaCapacityController,
+            LakeAwarePartitionRetentionManager lakeAwareRetentionManager) {
+        this(
+                metadataCache,
+                metadataManager,
+                remoteDirDynamicLoader,
+                conf,
+                replicaCapacityController,
+                SystemClock.getInstance(),
+                // TODO: Reuse the CoordinatorServer shared scheduler for this lightweight
+                // coordinator periodic task instead of creating a component-owned scheduler.
+                Executors.newScheduledThreadPool(
+                        1, new ExecutorThreadFactory("periodic-auto-partition-manager")),
+                checkNotNull(lakeAwareRetentionManager));
     }
 
     @VisibleForTesting
@@ -143,10 +167,32 @@ public class AutoPartitionManager implements AutoCloseable {
             ReplicaCapacityController replicaCapacityController,
             Clock clock,
             ScheduledExecutorService periodicExecutor) {
+        this(
+                metadataCache,
+                metadataManager,
+                remoteDirDynamicLoader,
+                conf,
+                replicaCapacityController,
+                clock,
+                periodicExecutor,
+                null);
+    }
+
+    @VisibleForTesting
+    AutoPartitionManager(
+            ServerMetadataCache metadataCache,
+            MetadataManager metadataManager,
+            RemoteDirDynamicLoader remoteDirDynamicLoader,
+            Configuration conf,
+            ReplicaCapacityController replicaCapacityController,
+            Clock clock,
+            ScheduledExecutorService periodicExecutor,
+            @Nullable LakeAwarePartitionRetentionManager lakeAwareRetentionManager) {
         this.metadataCache = metadataCache;
         this.metadataManager = metadataManager;
         this.remoteDirDynamicLoader = remoteDirDynamicLoader;
         this.replicaCapacityController = replicaCapacityController;
+        this.lakeAwareRetentionManager = lakeAwareRetentionManager;
         this.clock = clock;
         this.periodicExecutor = periodicExecutor;
         this.periodicInterval = conf.get(ConfigOptions.AUTO_PARTITION_CHECK_INTERVAL).toMillis();
@@ -609,6 +655,8 @@ public class AutoPartitionManager implements AutoCloseable {
             Instant currentInstant,
             AutoPartitionStrategy autoPartitionStrategy,
             NavigableMap<String, Set<String>> currentPartitions) {
+        boolean ensureTiered = autoPartitionStrategy.ensureLakeTieredBeforeDrop();
+
         int numToRetain = autoPartitionStrategy.numToRetain();
         // negative value means not to drop partitions
         if (numToRetain < 0) {
@@ -648,12 +696,13 @@ public class AutoPartitionManager implements AutoCloseable {
             if (HISTORICAL_PARTITION_VALUE.equals(entry.getKey())) {
                 continue;
             }
-            dropPartitions(tableInfo, iterator, entry);
+            dropPartitions(tableInfo, ensureTiered, iterator, entry);
         }
     }
 
     private void dropPartitions(
             TableInfo tableInfo,
+            boolean ensureTiered,
             Iterator<Map.Entry<String, Set<String>>> iterator,
             Map.Entry<String, Set<String>> entry) {
         TablePath tablePath = tableInfo.getTablePath();
@@ -667,6 +716,11 @@ public class AutoPartitionManager implements AutoCloseable {
         boolean deletionFailed = false;
         while (dropIterator.hasNext()) {
             String partitionName = dropIterator.next();
+            if (ensureTiered) {
+                checkNotNull(lakeAwareRetentionManager).startRetention(tableInfo, partitionName);
+                continue;
+            }
+
             try {
                 metadataManager.dropPartition(
                         tableInfo,
@@ -694,7 +748,7 @@ public class AutoPartitionManager implements AutoCloseable {
                     partitionName,
                     tablePath);
         }
-        if (!deletionFailed) {
+        if (!ensureTiered && !deletionFailed) {
             iterator.remove();
         }
     }
@@ -733,6 +787,9 @@ public class AutoPartitionManager implements AutoCloseable {
     public void close() throws Exception {
         if (isClosed.compareAndSet(false, true)) {
             periodicExecutor.shutdownNow();
+            if (lakeAwareRetentionManager != null) {
+                lakeAwareRetentionManager.close();
+            }
         }
     }
 }
