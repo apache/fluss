@@ -725,7 +725,6 @@ public final class TabletService extends RpcServiceBase
                 response,
                 result ->
                         replicaManager.freezePartitions(
-                                request.getCoordinatorEpoch(),
                                 getFreezePartitionData(request),
                                 results -> result.complete(makeFreezePartitionResponse(results))));
     }
