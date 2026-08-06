@@ -919,6 +919,9 @@
                                     'META-INF/versions/11/META-INF/maven/'.
                                      -->
                                 <exclude>**/META-INF/maven/?*/?*/**</exclude>
+                                <!-- Exclude Jackson entries under META-INF/versions because the shade
+                                     plugin leaves them under their original package names. -->
+                                <exclude>META-INF/versions/**/com/fasterxml/**</exclude>
                             </excludes>
                         </filter>
                     </filters>
