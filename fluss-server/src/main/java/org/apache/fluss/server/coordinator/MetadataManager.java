@@ -1497,6 +1497,23 @@ public class MetadataManager {
         }
     }
 
+    boolean dropFrozenPartition(
+            TablePath tablePath,
+            String partitionName,
+            long expectedTableId,
+            long expectedPartitionId) {
+        try {
+            return zookeeperClient.deleteFrozenPartitionIfMatches(
+                    tablePath, partitionName, expectedTableId, expectedPartitionId);
+        } catch (Exception e) {
+            throw new FlussRuntimeException(
+                    String.format(
+                            "Fail to delete frozen partition '%s' from zookeeper for table %s.",
+                            partitionName, tablePath),
+                    e);
+        }
+    }
+
     Optional<PartitionRegistration> getOptionalPartitionRegistration(
             TablePath tablePath, String partitionName) {
         try {
@@ -1515,16 +1532,19 @@ public class MetadataManager {
         return getOptionalPartitionRegistration(tablePath, partitionName);
     }
 
-    void updatePartitionRegistration(
+    Optional<PartitionRegistration> markPartitionFrozen(
             TablePath tablePath,
             String partitionName,
-            PartitionRegistration partitionRegistration) {
+            long expectedTableId,
+            long expectedPartitionId) {
         try {
-            zookeeperClient.updatePartition(tablePath, partitionName, partitionRegistration);
+            return zookeeperClient.markPartitionFrozen(
+                    tablePath, partitionName, expectedTableId, expectedPartitionId);
         } catch (Exception e) {
             throw new FlussRuntimeException(
                     String.format(
-                            "Fail to update partition '%s' of table %s.", partitionName, tablePath),
+                            "Fail to mark partition '%s' of table %s as frozen.",
+                            partitionName, tablePath),
                     e);
         }
     }
