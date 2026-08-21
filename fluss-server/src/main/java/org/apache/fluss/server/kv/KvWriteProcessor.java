@@ -74,6 +74,7 @@ import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -400,11 +401,18 @@ public final class KvWriteProcessor {
         KvRecordBatch.ReadContext readContext =
                 KvRecordReadContext.createReadContext(kvFormat, schemaGetter);
 
+        boolean mayPrefetch = originalPartitionName == null && historicalValueLookup == null;
         // Every mutation observes the previous mutation's state, including intermediate CDC.
         for (KvRecord kvRecord : kvRecords.records(readContext)) {
             ByteBuffer primaryKey = kvRecord.getKey();
             KvPreWriteBuffer.Key key = stateAccessor.encodeKey(primaryKey, originalPartitionName);
             BinaryRow row = kvRecord.getRow();
+            if (mayPrefetch
+                    && needsPreviousValue(kvRecord, writeContext)
+                    && !stateAccessor.containsBufferedKey(key)) {
+                stateAccessor = prefetchPreviousValues(kvRecords, writeContext, stateAccessor);
+                mayPrefetch = false;
+            }
             BinaryValue value = row == null ? null : new BinaryValue(schemaIdOfNewData, row);
             switch (kvRecord.getMutationType()) {
                 case UPSERT:
@@ -504,6 +512,35 @@ public final class KvWriteProcessor {
                     key, previous, newValue, walBuilder, latestSchemaRow, logOffset, stateAccessor);
         }
         return logOffset;
+    }
+
+    private boolean needsPreviousValue(KvRecord record, WriteContext context) {
+        switch (record.getMutationType()) {
+            case DELETE:
+                return context.rowMerger.deleteBehavior() == DeleteBehavior.ALLOW
+                        && (record.getRow() == null || context.rowMerger.supportsConditionalDelete());
+            case RETRACT:
+                return record.getRow() != null;
+            case UPSERT:
+                return record.getRow() != null
+                        && !canSkipOldValueLookup(context.rowMerger, context.autoIncrementUpdater);
+            default:
+                return false;
+        }
+    }
+
+    private KvStateAccessor prefetchPreviousValues(
+            KvRecordBatch kvRecords, WriteContext writeContext, KvStateAccessor stateAccessor)
+            throws Exception {
+        Set<KvPreWriteBuffer.Key> keys = new LinkedHashSet<>();
+        KvRecordBatch.ReadContext readContext =
+                KvRecordReadContext.createReadContext(kvFormat, schemaGetter);
+        for (KvRecord record : kvRecords.records(readContext)) {
+            if (needsPreviousValue(record, writeContext)) {
+                keys.add(stateAccessor.encodeKey(record.getKey(), null));
+            }
+        }
+        return stateAccessor.prefetchRocksDBValues(keys);
     }
 
     private long processDeletion(
@@ -676,8 +713,8 @@ public final class KvWriteProcessor {
     }
 
     /**
-     * Returns the previous value through the state accessor, using saved results as the fallback
-     * for historical writes.
+     * Returns the previous value through the state accessor, using prefetched RocksDB values or
+     * saved historical values as the fallback.
      *
      * @param localStateKey the physical key used by the local prewrite buffer and RocksDB
      * @param primaryKey the logical primary key buffer, copied only for historical fallback
