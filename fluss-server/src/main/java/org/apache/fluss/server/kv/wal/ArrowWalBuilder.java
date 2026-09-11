@@ -43,10 +43,15 @@ public class ArrowWalBuilder implements WalBuilder {
             boolean appendOnly)
             throws IOException {
         this.memorySegmentPool = memorySegmentPool;
-        this.outputView = new ManagedPagedOutputView(memorySegmentPool);
-        this.recordsBuilder =
-                MemoryLogRecordsArrowBuilder.builder(
-                        schemaId, writer, outputView, appendOnly, null);
+        try {
+            this.outputView = new ManagedPagedOutputView(memorySegmentPool);
+            this.recordsBuilder =
+                    MemoryLogRecordsArrowBuilder.builder(
+                            schemaId, writer, outputView, appendOnly, null);
+        } catch (Throwable t) {
+            writer.close();
+            throw t;
+        }
     }
 
     @Override
