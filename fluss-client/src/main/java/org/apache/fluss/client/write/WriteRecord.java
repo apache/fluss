@@ -190,7 +190,8 @@ public final class WriteRecord {
                 targetColumns,
                 estimatedSizeInBytes,
                 mergeMode,
-                mutationType);
+                mutationType,
+                null);
     }
 
     /** Create a write record for append operation for indexed format. */
@@ -212,6 +213,7 @@ public final class WriteRecord {
                 null,
                 estimatedSizeInBytes,
                 MergeMode.DEFAULT,
+                null,
                 null);
     }
 
@@ -235,6 +237,7 @@ public final class WriteRecord {
                 null,
                 estimatedSizeInBytes,
                 MergeMode.DEFAULT,
+                null,
                 null);
     }
 
@@ -257,6 +260,7 @@ public final class WriteRecord {
                 null,
                 estimatedSizeInBytes,
                 MergeMode.DEFAULT,
+                null,
                 null);
     }
 
@@ -266,6 +270,7 @@ public final class WriteRecord {
 
     private final @Nullable byte[] key;
     private final @Nullable byte[] bucketKey;
+    private final @Nullable Integer bucketId;
     private final @Nullable InternalRow row;
     private final WriteFormat writeFormat;
 
@@ -296,17 +301,41 @@ public final class WriteRecord {
             @Nullable int[] targetColumns,
             int estimatedSizeInBytes,
             MergeMode mergeMode,
-            @Nullable MutationType mutationType) {
+            @Nullable MutationType mutationType,
+            @Nullable Integer bucketId) {
         this.tableInfo = tableInfo;
         this.physicalTablePath = physicalTablePath;
         this.key = key;
         this.bucketKey = bucketKey;
+        this.bucketId = bucketId;
         this.row = row;
         this.writeFormat = writeFormat;
         this.targetColumns = targetColumns;
         this.estimatedSizeInBytes = estimatedSizeInBytes;
         this.mergeMode = mergeMode;
         this.mutationType = mutationType;
+    }
+
+    /** Returns a copy of this record with an explicit target bucket. */
+    public WriteRecord withBucket(int bucketId) {
+        checkArgument(bucketId >= 0, "Bucket id must be non-negative, but was %s.", bucketId);
+        return new WriteRecord(
+                tableInfo,
+                physicalTablePath,
+                key,
+                bucketKey,
+                row,
+                writeFormat,
+                targetColumns,
+                estimatedSizeInBytes,
+                mergeMode,
+                mutationType,
+                bucketId);
+    }
+
+    /** Returns the explicit target bucket, or null for automatic routing. */
+    public @Nullable Integer getBucketId() {
+        return bucketId;
     }
 
     public PhysicalTablePath getPhysicalTablePath() {
