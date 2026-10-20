@@ -198,49 +198,52 @@ class KvStateAccessorTest {
         KvStateAccessor batch =
                 stateAccessor.prefetchRocksDBValues(
                         new LinkedHashSet<>(Arrays.asList(key, buffered, deleted, missing, key)));
-        assertThat(rocksDBKv.batchReads).containsExactly(key, missing);
         assertThat(batch.lookupLocal(key).value()).isSameAs(stored);
         assertThat(batch.lookupLocal(missing)).isEqualTo(KvStateLookupResult.notFound());
         assertThat(batch.lookupLocal(buffered).value()).containsExactly((byte) 20);
         assertThat(batch.lookupLocal(deleted).isDeleted()).isTrue();
         stateAccessor.delete(key, 2L, KvPreWriteBuffer.NO_SUPERSEDED_VERSION);
         assertThat(batch.lookupLocal(key).isDeleted()).isTrue();
-        assertThat(rocksDBKv.pointReads).containsExactly(missing);
+        assertThat(rocksDBKv.batchReads).containsExactly(Arrays.asList(key, missing));
+        assertThat(rocksDBKv.pointReads).isEmpty();
     }
 
     @Test
-    void testPrefetchDoesNotTurnReadErrorsIntoMissingValues() throws Exception {
-        rocksDBKv.batchResults = Collections.singletonList(null);
-        rocksDBKv.failPointRead = true;
+    void testPrefetchPropagatesReadErrors() {
+        rocksDBKv.failMultiGet = true;
         assertThatThrownBy(() -> stateAccessor.prefetchRocksDBValues(Collections.singleton(key)))
                 .isInstanceOf(IOException.class)
                 .hasMessage("read failed");
+        assertThat(rocksDBKv.batchReads).containsExactly(Collections.singletonList(key));
+        assertThat(rocksDBKv.pointReads).isEmpty();
     }
 
     private static final class TestingRocksDBKv extends RocksDBKv {
         private final List<Key> pointReads = new ArrayList<>();
-        private final List<Key> batchReads = new ArrayList<>();
+        private final List<List<Key>> batchReads = new ArrayList<>();
         private byte[] pointResult;
         private List<byte[]> batchResults = Collections.emptyList();
-        private boolean failPointRead;
+        private boolean failMultiGet;
 
         private TestingRocksDBKv(RocksDBResourceContainer options) {
             super(options, null, null, null, null, 0, 0, 0, 0L, Integer.MAX_VALUE);
         }
 
         @Override
-        public byte[] get(byte[] key) throws IOException {
+        public byte[] get(byte[] key) {
             pointReads.add(Key.of(key));
-            if (failPointRead) {
-                throw new IOException("read failed");
-            }
             return pointResult;
         }
 
         @Override
-        public List<byte[]> multiGet(List<byte[]> keys) {
+        public List<byte[]> multiGet(List<byte[]> keys) throws IOException {
+            List<Key> batch = new ArrayList<>();
             for (byte[] key : keys) {
-                batchReads.add(Key.of(key));
+                batch.add(Key.of(key));
+            }
+            batchReads.add(batch);
+            if (failMultiGet) {
+                throw new IOException("read failed");
             }
             return batchResults;
         }
