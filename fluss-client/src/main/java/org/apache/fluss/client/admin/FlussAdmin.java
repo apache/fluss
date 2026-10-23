@@ -41,6 +41,7 @@ import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.NotCoordinatorLeaderException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.RetriableException;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.exception.TableNotPartitionedException;
 import org.apache.fluss.metadata.BucketInfo;
 import org.apache.fluss.metadata.DatabaseChange;
@@ -137,7 +138,6 @@ import org.apache.fluss.utils.concurrent.ExecutorThreadFactory;
 import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import javax.annotation.Nullable;
-
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -586,7 +586,7 @@ public class FlussAdmin implements Admin {
                                     allHaveBucketCount
                                             ? -1
                                             : ClientUtils.fallbackBucketCountOrFail(
-                                                    tableInfo, tablePath);
+                                            tableInfo, tablePath);
                             List<PartitionInfo> partitionInfos =
                                     ClientRpcMessageUtils.toPartitionInfos(
                                             response, defaultBucketCount);
@@ -601,10 +601,10 @@ public class FlussAdmin implements Admin {
             TableInfo tableInfo, List<PartitionInfo> partitionInfos) {
         if (!tableInfo.getTableConfig().isHistoricalPartitionEnabled()
                 || partitionInfos.stream()
-                        .anyMatch(
-                                partitionInfo ->
-                                        HISTORICAL_PARTITION_VALUE.equals(
-                                                partitionInfo.getPartitionName()))) {
+                .anyMatch(
+                        partitionInfo ->
+                                HISTORICAL_PARTITION_VALUE.equals(
+                                        partitionInfo.getPartitionName()))) {
             return CompletableFuture.completedFuture(partitionInfos);
         }
 
@@ -809,6 +809,33 @@ public class FlussAdmin implements Admin {
             Collection<Integer> buckets,
             OffsetSpec offsetSpec) {
         return listOffsets(PhysicalTablePath.of(tablePath, partitionName), buckets, offsetSpec);
+    }
+
+    @Override
+    public ListOffsetsResult listOffsets(
+            TablePath tablePath,
+            long tableId,
+            @Nullable Long partitionId,
+            Collection<Integer> buckets,
+            OffsetSpec offsetSpec) {
+        checkNotNull(tablePath, "tablePath must not be null");
+        checkNotNull(buckets, "buckets must not be null");
+        checkNotNull(offsetSpec, "offsetSpec must not be null");
+
+        TableInfo tableInfo = getTableInfo(tablePath).join();
+        if (tableInfo.getTableId() != tableId) {
+            throw new TableNotExistException(
+                    String.format(
+                            "Table '%s' with ID %s no longer exists. "
+                                    + "The current table ID is %s.",
+                            tablePath, tableId, tableInfo.getTableId()));
+        }
+        checkArgument(
+                tableInfo.isPartitioned() == (partitionId != null),
+                "A partition ID must be specified for a partitioned table "
+                        + "and must be null for a non-partitioned table.");
+        metadataUpdater.updateTableOrPartitionMetadata(tablePath, partitionId);
+        return listOffsetsInternal(tablePath, tableId, partitionId, buckets, offsetSpec);
     }
 
     @Override
@@ -1087,14 +1114,19 @@ public class FlussAdmin implements Admin {
             metadataUpdater.updatePhysicalTableMetadata(Collections.singleton(physicalTablePath));
             partitionId = metadataUpdater.getPartitionIdOrElseThrow(physicalTablePath);
         }
+        return listOffsetsInternal(
+                tableInfo.getTablePath(), tableInfo.getTableId(), partitionId, buckets, offsetSpec);
+    }
+
+    private ListOffsetsResult listOffsetsInternal(
+            TablePath tablePath,
+            long tableId,
+            @Nullable Long partitionId,
+            Collection<Integer> buckets,
+            OffsetSpec offsetSpec) {
         Map<Integer, ListOffsetsRequest> requestMap =
                 prepareListOffsetsRequests(
-                        metadataUpdater,
-                        tableInfo.getTableId(),
-                        partitionId,
-                        buckets,
-                        offsetSpec,
-                        tableInfo.getTablePath());
+                        metadataUpdater, tableId, partitionId, buckets, offsetSpec, tablePath);
 
         Map<Integer, CompletableFuture<Long>> resultMap = new ConcurrentHashMap<>();
         for (int bucket : buckets) {
