@@ -66,6 +66,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
@@ -306,7 +307,10 @@ final class ReplicaFetcherThread extends ShutdownableThread {
                     switch (replicaData.getError().error()) {
                         case NONE:
                             handleFetchLogResponseOfSuccessBucket(
-                                    tableBucket, currentFetchStatus, replicaData);
+                                    tableBucket,
+                                    currentFetchStatus,
+                                    replicaData,
+                                    replicasWithError);
                             break;
                         case LOG_OFFSET_OUT_OF_RANGE_EXCEPTION:
                             if (!handleOutOfRangeError(tableBucket, currentFetchStatus)) {
@@ -333,7 +337,8 @@ final class ReplicaFetcherThread extends ShutdownableThread {
     private void handleFetchLogResponseOfSuccessBucket(
             TableBucket tableBucket,
             BucketFetchStatus currentFetchStatus,
-            FetchLogResultForBucket replicaData) {
+            FetchLogResultForBucket replicaData,
+            Set<TableBucket> replicasWithError) {
         try {
             long nextFetchOffset = -1L;
             if (replicaData.fetchFromRemote()) {
@@ -390,6 +395,11 @@ final class ReplicaFetcherThread extends ShutdownableThread {
                         e);
                 try {
                     truncateToLeaderEndOffsetSnapshot(tableBucket, currentFetchStatus.tablePath());
+                } catch (TimeoutException timeout) {
+                    LOG.warn(
+                            "Timed out fetching leader end offset snapshot for {}. Retrying.",
+                            tableBucket);
+                    replicasWithError.add(tableBucket);
                 } catch (Exception ex) {
                     LOG.error(
                             "Error while truncating bucket {} at offset {}",
@@ -411,8 +421,10 @@ final class ReplicaFetcherThread extends ShutdownableThread {
 
     private void truncateToLeaderEndOffsetSnapshot(TableBucket tableBucket, TablePath tablePath)
             throws Exception {
+        // Limit this snapshot RPC wait while the fetcher holds the bucket lock.
         long leaderLocalEndOffsetWhileBecomeLeader =
-                leader.fetchLeaderEndOffsetSnapshot(tableBucket).get();
+                leader.fetchLeaderEndOffsetSnapshot(tableBucket)
+                        .get(timeoutSeconds, TimeUnit.SECONDS);
         long localLogEndOffset =
                 replicaManager.getReplicaOrException(tableBucket).getLocalLogEndOffset();
         if (leaderLocalEndOffsetWhileBecomeLeader != 0L

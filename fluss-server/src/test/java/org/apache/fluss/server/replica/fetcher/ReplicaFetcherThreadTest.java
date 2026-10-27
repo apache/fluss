@@ -94,6 +94,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 import static org.apache.fluss.record.LogRecordBatchFormat.LENGTH_OFFSET;
@@ -473,6 +474,45 @@ public class ReplicaFetcherThreadTest {
         retry(
                 Duration.ofSeconds(20),
                 () -> assertThat(followerReplica.getLocalLogEndOffset()).isEqualTo(120L));
+    }
+
+    @Test
+    void testLeaderEndOffsetSnapshotTimeoutBacksOffAtSameOffset() throws Exception {
+        // The follower already has the batch the leader now serves at offset 10.
+        Replica leaderReplica = leaderRM.getReplicaOrException(tb);
+        leaderReplica.appendRecordsToLeader(genMemoryLogRecordsWithWriterId(DATA1, 101, 0, 0), 1);
+        leaderReplica.appendRecordsToLeader(genMemoryLogRecordsWithWriterId(DATA1, 100, 0, 10), 1);
+        Replica replica = followerRM.getReplicaOrException(tb);
+        replica.appendRecordsToFollower(genMemoryLogRecordsWithWriterId(DATA1, 100, 0, 0));
+
+        CompletableFuture<TableBucket> snapshotRequested = new CompletableFuture<>();
+        CompletableFuture<Long> snapshot = new CompletableFuture<>();
+        TestingLeaderEndpoint endpoint =
+                new TestingLeaderEndpoint(new Configuration(), leaderRM, follower) {
+                    @Override
+                    public CompletableFuture<Long> fetchLeaderEndOffsetSnapshot(
+                            TableBucket bucket) {
+                        snapshotRequested.complete(bucket);
+                        return snapshot;
+                    }
+                };
+        ReplicaFetcherThread fetcher =
+                new ReplicaFetcherThread("snapshot-timeout", followerRM, endpoint, 30_000, 1);
+        fetcher.addBuckets(
+                Collections.singletonMap(
+                        tb,
+                        new InitialFetchStatus(
+                                DATA1_TABLE_ID, DATA1_TABLE_PATH, leader.id(), 10L)));
+        try {
+            CompletableFuture.runAsync(fetcher::doWork).get(10, TimeUnit.SECONDS);
+            assertThat(snapshotRequested).isCompletedWithValue(tb);
+            BucketFetchStatus status = fetcher.fetchStatus(tb).get();
+            assertThat(status.isDelayed()).isTrue();
+            assertThat(status.fetchOffset()).isEqualTo(10L);
+            assertThat(replica.getLocalLogEndOffset()).isEqualTo(10L);
+        } finally {
+            snapshot.complete(0L);
+        }
     }
 
     @Test

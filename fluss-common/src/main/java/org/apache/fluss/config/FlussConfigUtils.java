@@ -166,6 +166,7 @@ public class FlussConfigUtils {
         }
         validMinValue(ConfigOptions.TABLET_SERVER_ID, serverId.get(), 0);
         validMinValue(conf, ConfigOptions.KV_DELETION_VECTORS_REBUILD_THREAD_NUM, 1);
+        validMinValue(conf, ConfigOptions.LOG_REPLICA_FOLLOWER_RECOVERY_THREADS_PER_DATA_DIR, 1);
     }
 
     public static void validateRemoteDataDirs(Configuration conf) {
