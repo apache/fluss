@@ -78,6 +78,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 
 import static org.apache.fluss.record.LogRecordBatchFormat.NO_WRITER_ID;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -136,6 +137,7 @@ public final class KvWriteProcessor {
     @Nullable private final SystemKvCodec systemCodec;
     private final KvValueLayout valueLayout;
     private final boolean deletionVectors;
+    private final BooleanSupplier batchOldValueLookupEnabled;
 
     /** Creates a KV write processor. */
     public KvWriteProcessor(
@@ -157,7 +159,8 @@ public final class KvWriteProcessor {
             boolean skipUnchangedUpsert,
             KvKeyLayout keyLayout,
             KvValueLayout valueLayout,
-            boolean deletionVectors) {
+            boolean deletionVectors,
+            BooleanSupplier batchOldValueLookupEnabled) {
         this.systemCodec =
                 keyLayout == KvKeyLayout.NAMESPACED ? new SystemKvCodec(valueLayout) : null;
         this.valueLayout = valueLayout;
@@ -183,6 +186,7 @@ public final class KvWriteProcessor {
         this.rowTtlTimestampProvider = rowTtlTimestampProvider;
         this.clock = clock;
         this.skipUnchangedUpsert = skipUnchangedUpsert;
+        this.batchOldValueLookupEnabled = batchOldValueLookupEnabled;
     }
 
     /** Processes a KV batch against the supplied state and appends its WAL. */
@@ -410,6 +414,7 @@ public final class KvWriteProcessor {
         boolean mayPrefetch =
                 originalPartitionName == null
                         && historicalValueLookup == null
+                        && batchOldValueLookupEnabled.getAsBoolean()
                         && kvRecords.getRecordCount() >= MIN_BATCH_SIZE_FOR_PREFETCH;
         // Every mutation observes the previous mutation's state, including intermediate CDC.
         for (KvRecord kvRecord : kvRecords.records(readContext)) {

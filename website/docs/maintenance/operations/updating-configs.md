@@ -25,6 +25,7 @@ Currently, the supported dynamically updatable server configurations include:
   offset. See [TTL](../../table-design/data-distribution/ttl.md#local-log-ttl).
 - `kv.rocksdb.shared-rate-limiter.bytes-per-sec`: Control RocksDB flush and compaction write rate shared across all RocksDB instances on the TabletServer. The rate limiter is always enabled. Set to a lower value (e.g., 100MB) to limit the rate, or a very high value to effectively disable rate limiting.
 - `kv.rocksdb.managed-memory.max-size`, `kv.rocksdb.managed-memory.max-budget-per-replica`, and `kv.rocksdb.managed-memory.write-buffer.flush-threshold-ratio`: Tune the shared RocksDB memory pool on TabletServers that started with managed memory enabled. See [Dynamic memory settings](../configuration.md#dynamic-memory-settings).
+- `kv.write.batch-old-value-lookup.enabled`: Enable or disable batched old-value lookups in the normal KV write path. Defaults to `true`. Changes apply to subsequent write batches on existing and newly created tablets.
 - `security.sasl.plain.credentials`: Add, change, or remove the users that can authenticate with SASL/PLAIN, see [Authentication](security/authentication.md#managing-multiple-users).
 - `server.historical-partition.thread-pool.max-size`: Change the maximum number of threads used for historical partition operations.
 - `netty.server.max-queued-historical-requests`: Change the maximum number of in-flight historical partition operations, including lookups and writes, before throttling new operations.
