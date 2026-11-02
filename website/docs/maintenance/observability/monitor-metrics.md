@@ -740,7 +740,7 @@ The server reports these metrics for each listener in `security.ssl.enabled.list
       <td>Gauge</td>
     </tr>
     <tr>
-      <th rowspan="10">tabletserver</th>
+      <th rowspan="12">tabletserver</th>
       <td rowspan="1">request</td>
       <td>requestQueueSize</td>
       <td>The TabletServer node network waiting queue size.</td>
