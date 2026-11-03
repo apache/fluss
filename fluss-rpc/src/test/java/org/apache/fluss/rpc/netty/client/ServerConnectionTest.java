@@ -442,6 +442,38 @@ public class ServerConnectionTest {
     }
 
     @Test
+    void testLimitedPrefixLookupRequiresVersionTwo() throws Exception {
+        ServerConnection connection =
+                new ServerConnection(
+                        bootstrap,
+                        serverNode,
+                        TestingClientMetricGroup.newInstance(),
+                        clientAuthenticator,
+                        null,
+                        null,
+                        (con, ignore) -> {});
+        try {
+            PrefixLookupRequest request = new PrefixLookupRequest().setTableId(1);
+            for (short version = 0; version < 2; version++) {
+                connection.validateVersionCompatibility(ApiKeys.PREFIX_LOOKUP, version, request);
+            }
+            request.setLimit(2).setFailOnLimitExceeded(true);
+            for (short version = 0; version < 2; version++) {
+                final short oldVersion = version;
+                assertThatThrownBy(
+                                () ->
+                                        connection.validateVersionCompatibility(
+                                                ApiKeys.PREFIX_LOOKUP, oldVersion, request))
+                        .isInstanceOf(UnsupportedVersionException.class)
+                        .hasMessageContaining("PREFIX_LOOKUP version 2");
+            }
+            connection.validateVersionCompatibility(ApiKeys.PREFIX_LOOKUP, (short) 2, request);
+        } finally {
+            connection.close().get();
+        }
+    }
+
+    @Test
     void testRejectBucketCountChangeForOldServer() throws Exception {
         ServerConnection connection =
                 new ServerConnection(
