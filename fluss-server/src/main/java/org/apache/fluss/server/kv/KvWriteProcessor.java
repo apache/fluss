@@ -73,6 +73,7 @@ import java.nio.ByteBuffer;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -183,6 +184,16 @@ public final class KvWriteProcessor {
                 systemRecords.isEmpty()
                         ? null
                         : checkNotNull(systemCodec, "System records require NAMESPACED layout");
+        if (kvRecords.isV2Format()) {
+            // Replaying an accepted retract can change state or fail (for example, division by
+            // zero after a later upsert). Resolve known duplicates before invoking aggregators.
+            Optional<LogAppendInfo> duplicate =
+                    logTablet.findDuplicateBatch(kvRecords.writerId(), kvRecords.batchSequence());
+            if (duplicate.isPresent()) {
+                kvRecords.ensureValid();
+                return duplicate.get();
+            }
+        }
         WriteContext writeContext = createWriteContext(kvRecords, targetColumns, mergeMode);
         RowType walRowType =
                 systemCodec != null
