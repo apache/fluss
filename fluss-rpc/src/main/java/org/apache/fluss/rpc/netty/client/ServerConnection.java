@@ -85,7 +85,7 @@ import java.util.function.Supplier;
 
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasHistoricalProduce;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasHistoricalPut;
-import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasV2KvRecords;
+import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasKvMutationType;
 import static org.apache.fluss.utils.IOUtils.closeQuietly;
 
 /** Connection to a Netty server used by the {@link NettyClient}. */
@@ -94,7 +94,7 @@ final class ServerConnection {
     private static final Logger LOG = LoggerFactory.getLogger(ServerConnection.class);
     private static final short HISTORICAL_PRODUCE_LOG_MIN_VERSION = 1;
     private static final short HISTORICAL_PUT_KV_MIN_VERSION = 3;
-    private static final short V2_PUT_KV_MIN_VERSION = 4;
+    private static final short MUTATION_TYPE_PUT_KV_MIN_VERSION = 4;
     private static final short ALTER_BUCKET_COUNT_MIN_VERSION = 1;
     private static final short BOUNDED_PREFIX_LOOKUP_MIN_VERSION = 2;
 
@@ -483,11 +483,11 @@ final class ServerConnection {
         }
 
         if (apiKey == ApiKeys.PUT_KV
-                && version < V2_PUT_KV_MIN_VERSION
-                && hasV2KvRecords((PutKvRequest) rawRequest)) {
+                && version < MUTATION_TYPE_PUT_KV_MIN_VERSION
+                && hasKvMutationType((PutKvRequest) rawRequest)) {
             throw new UnsupportedRequestVersionException(
-                    "V2 KV records require PUT_KV version "
-                            + V2_PUT_KV_MIN_VERSION
+                    "KV records with mutation types require PUT_KV version "
+                            + MUTATION_TYPE_PUT_KV_MIN_VERSION
                             + " or newer, but server "
                             + node
                             + " negotiated version "
