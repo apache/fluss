@@ -324,7 +324,17 @@ public class KvRecoverHelper {
                         key = keyLayout.encode(KvNamespace.DATA, key);
                     }
                     byte[] value = null;
-                    if (changeType != ChangeType.DELETE) {
+                    if (schemaGetter
+                            .getLatestSchemaInfo()
+                            .getSchema()
+                            .getDeduplicationKey()
+                            .isPresent()) {
+                        if (changeType != ChangeType.INSERT) {
+                            throw new IllegalStateException(
+                                    "Invalid change in deduplicating append log.");
+                        }
+                        value = new byte[] {1};
+                    } else if (changeType != ChangeType.DELETE) {
                         // the log row format may not compatible with kv row format,
                         // e.g, arrow vs. compacted, thus needs a conversion here.
                         BinaryRow row = toKvRow(logRow);
@@ -358,6 +368,9 @@ public class KvRecoverHelper {
                         : walSchemas.getSchema(currentSchemaId).getRowType();
         if (logFormat == LogFormat.ARROW) {
             return LogRecordReadContext.createArrowReadContext(
+                    walRowType, currentSchemaId, walSchemas);
+        } else if (logFormat == LogFormat.INDEXED) {
+            return LogRecordReadContext.createIndexedReadContext(
                     walRowType, currentSchemaId, walSchemas);
         } else if (logFormat == LogFormat.COMPACTED) {
             return LogRecordReadContext.createCompactedRowReadContext(
@@ -397,10 +410,16 @@ public class KvRecoverHelper {
         DataType[] dataTypes = currentRowType.getChildren().toArray(new DataType[0]);
         currentSchemaId = schemaId;
 
+        List<String> stateKeys =
+                new java.util.ArrayList<>(
+                        tableInfo.hasDeduplicationKey()
+                                ? tableInfo.getDeduplicationKeys()
+                                : tableInfo.getPrimaryKeys());
+        stateKeys.removeAll(tableInfo.getPartitionKeys());
         keyEncoder =
                 KeyEncoder.ofPrimaryKeyEncoder(
                         tableInfo.getRowType(),
-                        tableInfo.getPhysicalPrimaryKeys(),
+                        stateKeys,
                         tableInfo.getTableConfig(),
                         tableInfo.isDefaultBucketKey());
         if (historicalPartition) {

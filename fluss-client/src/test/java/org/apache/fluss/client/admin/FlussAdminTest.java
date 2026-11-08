@@ -167,6 +167,50 @@ class FlussAdminTest {
         }
     }
 
+    @Test
+    void testDeduplicationCreationCarriesRequiredCapability() throws Exception {
+        TestingRpcClient client =
+                new TestingRpcClient(
+                        (node, api) -> {
+                            throw new AssertionError("Unexpected RPC");
+                        }) {
+                    @Override
+                    public CompletableFuture<ApiMessage> sendRequest(
+                            ServerNode node, ApiKeys api, ApiMessage raw) {
+                        assertThat(api).isEqualTo(ApiKeys.CREATE_TABLE);
+                        org.apache.fluss.rpc.messages.CreateTableRequest request =
+                                (org.apache.fluss.rpc.messages.CreateTableRequest) raw;
+                        assertThat(request.isDeduplicatingAppend()).isTrue();
+                        assertThat(
+                                        TableDescriptor.fromJsonBytes(request.getTableJson())
+                                                .getSchema()
+                                                .getDeduplicationKeyColumnNames())
+                                .containsExactly("id");
+                        return CompletableFuture.completedFuture(
+                                new org.apache.fluss.rpc.messages.CreateTableResponse());
+                    }
+                };
+        MetadataUpdater updater =
+                new MetadataUpdater(client, new Configuration(), Cluster.empty()) {
+                    @Override
+                    public ServerNode getCoordinatorServer() {
+                        return OLD_COORDINATOR;
+                    }
+                };
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.BIGINT())
+                                        .deduplicationKey("id")
+                                        .build())
+                        .build();
+        try (FlussAdmin admin = new FlussAdmin(client, updater)) {
+            admin.createTable(TablePath.of("db", "events"), descriptor, false)
+                    .get(10, TimeUnit.SECONDS);
+        }
+    }
+
     @ParameterizedTest
     @CsvSource({
         "NETWORK_EXCEPTION, true, new-coordinator, 9123",
