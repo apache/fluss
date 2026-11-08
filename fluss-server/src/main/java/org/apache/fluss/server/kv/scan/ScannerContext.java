@@ -103,6 +103,7 @@ public class ScannerContext implements Closeable {
         this.readOptions = readOptions;
         this.snapshot = snapshot;
         this.resourceLease = resourceLease;
+        this.upperBound = upperBound;
         this.remainingLimit = limit <= 0 ? -1L : limit;
         this.logOffset = logOffset;
         this.lastAccessTime = initialAccessTimeMs;

@@ -20,6 +20,8 @@ package org.apache.fluss.client.table.scanner;
 import org.apache.fluss.client.FlussConnection;
 import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.metadata.KvSnapshotMetadata;
+import org.apache.fluss.client.table.BucketCalculator;
+import org.apache.fluss.client.table.getter.PartitionGetter;
 import org.apache.fluss.client.table.scanner.batch.BatchScanner;
 import org.apache.fluss.client.table.scanner.batch.CompositeBatchScanner;
 import org.apache.fluss.client.table.scanner.batch.KvBatchScanner;
@@ -29,25 +31,40 @@ import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.scanner.log.LogScannerImpl;
 import org.apache.fluss.client.table.scanner.log.TypedLogScanner;
 import org.apache.fluss.client.table.scanner.log.TypedLogScannerImpl;
+import org.apache.fluss.cluster.Cluster;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PartitionInfo;
+import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.predicate.Predicate;
+import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.row.encode.KeyEncoder;
+import org.apache.fluss.row.encode.KvValueLayout;
+import org.apache.fluss.row.encode.OrderedKeyEncoder;
+import org.apache.fluss.row.ordered.OrderedKeyCodec;
+import org.apache.fluss.shaded.guava32.com.google.common.primitives.UnsignedBytes;
 import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.utils.CloseableIterator;
 
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
+import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /** API for configuring and creating {@link LogScanner} and {@link BatchScanner}. */
@@ -67,9 +84,11 @@ public class TableScan implements Scan {
     @Nullable private final Predicate recordBatchFilter;
 
     @Nullable private final VariantFieldProjection variantProjection;
+    @Nullable private final List<String> equalityColumns;
+    @Nullable private final String rangeColumn;
 
     public TableScan(FlussConnection conn, TableInfo tableInfo, SchemaGetter schemaGetter) {
-        this(conn, tableInfo, schemaGetter, null, null, null, null);
+        this(conn, tableInfo, schemaGetter, null, null, null, null, null);
     }
 
     private TableScan(
@@ -79,20 +98,35 @@ public class TableScan implements Scan {
             @Nullable int[] projectedColumns,
             @Nullable Integer limit,
             @Nullable Predicate recordBatchFilter,
-            @Nullable VariantFieldProjection variantProjection) {
+            @Nullable VariantFieldProjection variantProjection,
+
+            @Nullable List<String> equalityColumns,
+            @Nullable String rangeColumn) {
         this.conn = conn;
         this.tableInfo = tableInfo;
-        this.projectedColumns = projectedColumns;
+        this.projectedColumns = projectedColumns == null ? null : projectedColumns.clone();
         this.limit = limit;
         this.schemaGetter = schemaGetter;
         this.recordBatchFilter = recordBatchFilter;
         this.variantProjection = variantProjection;
+        this.equalityColumns =
+                equalityColumns == null
+                        ? null
+                        : Collections.unmodifiableList(new ArrayList<>(equalityColumns));
+        this.rangeColumn = rangeColumn;
     }
 
     @Override
     public Scan project(@Nullable int[] projectedColumns) {
         return new TableScan(
-                conn, tableInfo, schemaGetter, projectedColumns, limit, recordBatchFilter, null);
+                conn,
+                tableInfo,
+                schemaGetter,
+                projectedColumns,
+                limit,
+                recordBatchFilter,
+                equalityColumns,
+                rangeColumn);
     }
 
     @Override
@@ -147,7 +181,9 @@ public class TableScan implements Scan {
                 variant.getColumns(),
                 limit,
                 recordBatchFilter,
-                variant);
+                variant,
+                equalityColumns,
+                rangeColumn);
     }
 
     @Override
@@ -159,7 +195,9 @@ public class TableScan implements Scan {
                 projectedColumns,
                 rowNumber,
                 recordBatchFilter,
-                variantProjection);
+                variantProjection,
+                equalityColumns,
+                rangeColumn);
     }
 
     @Override
@@ -171,7 +209,171 @@ public class TableScan implements Scan {
                 projectedColumns,
                 limit,
                 predicate,
-                variantProjection);
+                variantProjection,
+                equalityColumns,
+                rangeColumn);
+    }
+
+    @Override
+    public Scan equalBy(List<String> columnNames) {
+        checkNotNull(columnNames, "columnNames");
+        return new TableScan(
+                conn,
+                tableInfo,
+                schemaGetter,
+                projectedColumns,
+                limit,
+                recordBatchFilter,
+                columnNames,
+                rangeColumn);
+    }
+
+    @Override
+    public Scan rangeBy(String columnName) {
+        return new TableScan(
+                conn,
+                tableInfo,
+                schemaGetter,
+                projectedColumns,
+                limit,
+                recordBatchFilter,
+                equalityColumns,
+                checkNotNull(columnName, "columnName"));
+    }
+
+    @Override
+    public BatchScanner createBatchScanner(InternalRow equalityKey, ScanRange range) {
+        checkNotNull(equalityKey, "equalityKey");
+        checkNotNull(range, "range");
+        checkArgument(tableInfo.hasPrimaryKey(), "Range scans require a primary key table.");
+        checkArgument(
+                tableInfo.getTableConfig().getKvFormatVersion().orElse(1)
+                        == ConfigOptions.KV_FORMAT_VERSION_3,
+                "Range scans require table.kv.format-version=3.");
+        checkArgument(recordBatchFilter == null, "Range scans cannot be combined with filter.");
+        checkArgument(
+                equalityColumns != null && !equalityColumns.isEmpty() && rangeColumn != null,
+                "Configure equalBy and rangeBy before creating a range scanner.");
+        checkArgument(limit == null || limit >= 0, "Range scan limit must be nonnegative.");
+        checkArgument(
+                equalityKey.getFieldCount() == equalityColumns.size(),
+                "Equality key arity does not match equalBy.");
+        checkArgument(
+                new HashSet<>(equalityColumns).size() == equalityColumns.size()
+                        && !equalityColumns.contains(rangeColumn),
+                "Duplicate condition fields.");
+        RowType equalityType = tableInfo.getRowType().project(equalityColumns);
+        checkArgument(
+                equalityColumns.containsAll(tableInfo.getPartitionKeys()),
+                "Range scans require all partition fields.");
+        for (int i = 0; i < equalityColumns.size(); i++) {
+            checkArgument(!equalityKey.isNullAt(i), "Null equality keys are not supported.");
+        }
+        List<String> prefixColumns = new ArrayList<>(equalityColumns);
+        prefixColumns.removeAll(tableInfo.getPartitionKeys());
+        List<String> primary = tableInfo.getPhysicalPrimaryKeys();
+        int count = prefixColumns.size();
+        checkArgument(
+                count < primary.size()
+                        && new HashSet<>(primary.subList(0, count))
+                                .equals(new HashSet<>(prefixColumns))
+                        && primary.get(count).equals(rangeColumn),
+                "Equality fields must form a primary-key prefix followed by the range field.");
+        checkArgument(
+                prefixColumns.containsAll(tableInfo.getBucketKeys()),
+                "Equality fields must contain all bucket keys.");
+        prefixColumns = primary.subList(0, count);
+        byte[] prefix =
+                OrderedKeyEncoder.createKeyEncoder(equalityType, prefixColumns)
+                        .encodeKey(equalityKey);
+        RowType endpointType =
+                tableInfo.getRowType().project(Collections.singletonList(rangeColumn));
+        OrderedKeyEncoder endpointEncoder =
+                OrderedKeyEncoder.createKeyEncoder(
+                        endpointType, Collections.singletonList(rangeColumn));
+        byte[] lowerValue = range.lower == null ? null : endpointEncoder.encodeKey(range.lower);
+        byte[] upperValue = range.upper == null ? null : endpointEncoder.encodeKey(range.upper);
+        if (lowerValue != null && upperValue != null) {
+            checkArgument(
+                    UnsignedBytes.lexicographicalComparator().compare(lowerValue, upperValue) <= 0,
+                    "Range lower bound exceeds upper bound.");
+        }
+        byte[] start = lowerValue == null ? prefix : concatenate(prefix, lowerValue);
+        byte[] end =
+                upperValue == null
+                        ? OrderedKeyCodec.prefixUpperBound(prefix)
+                        : concatenate(prefix, upperValue);
+        if (lowerValue != null && !range.lowerInclusive) {
+            start = OrderedKeyCodec.prefixUpperBound(start);
+        }
+        if (upperValue != null && range.upperInclusive) {
+            end = OrderedKeyCodec.prefixUpperBound(end);
+        }
+        Long partitionId = null;
+        int bucketCount = tableInfo.getNumBuckets();
+        if (tableInfo.isPartitioned()) {
+            String name =
+                    new PartitionGetter(equalityType, tableInfo.getPartitionKeys())
+                            .getPartition(equalityKey);
+            PhysicalTablePath path = PhysicalTablePath.of(tableInfo.getTablePath(), name);
+            try {
+                conn.getMetadataUpdater().checkAndUpdatePartitionMetadata(path);
+                Cluster cluster = conn.getMetadataUpdater().getCluster();
+                partitionId = cluster.getPartitionIdOrElseThrow(path);
+                bucketCount = cluster.getBucketCountOrFallback(tableInfo, partitionId);
+            } catch (PartitionNotExistException e) {
+                return emptyScanner();
+            }
+        }
+        if (start == null
+                || (end != null
+                        && UnsignedBytes.lexicographicalComparator().compare(start, end) >= 0)
+                || (limit != null && limit == 0)) {
+            return emptyScanner();
+        }
+        byte[] bucketKey =
+                KeyEncoder.ofBucketKeyEncoder(
+                                equalityType,
+                                tableInfo.getBucketKeys(),
+                                tableInfo.getTableConfig().getDataLakeFormat().orElse(null))
+                        .encodeKey(equalityKey);
+        int bucket =
+                BucketCalculator.bucketingFunctionFor(tableInfo).bucketing(bucketKey, bucketCount);
+        return new KvBatchScanner(
+                tableInfo,
+                new TableBucket(tableInfo.getTableId(), partitionId, bucket),
+                schemaGetter,
+                conn.getMetadataUpdater(),
+                kvBatchSizeBytes(),
+                projectedColumns,
+                start,
+                end,
+                limit,
+                bucketCount);
+    }
+
+    private static byte[] concatenate(byte[] prefix, byte[] suffix) {
+        byte[] bytes = Arrays.copyOf(prefix, prefix.length + suffix.length);
+        System.arraycopy(suffix, 0, bytes, prefix.length, suffix.length);
+        return bytes;
+    }
+
+    private static BatchScanner emptyScanner() {
+        return new BatchScanner() {
+            @Override
+            public CloseableIterator<InternalRow> pollBatch(Duration timeout) {
+                return null;
+            }
+
+            @Override
+            public void close() {}
+        };
+    }
+
+    private void rejectUnboundRange() {
+        checkArgument(
+                equalityColumns == null && rangeColumn == null,
+                "Range configuration requires createBatchScanner(equalityKey, range).");
     }
 
     @Override
@@ -181,6 +383,7 @@ public class TableScan implements Scan {
 
     @Override
     public LogScanner createLogScanner(ReadMode readMode) {
+        rejectUnboundRange();
         if (limit != null) {
             throw new UnsupportedOperationException(
                     String.format(
@@ -220,6 +423,7 @@ public class TableScan implements Scan {
     @Override
     public BatchScanner createBatchScanner(TableBucket tableBucket) {
         checkNoVariantProjection();
+        rejectUnboundRange();
         if (recordBatchFilter != null) {
             throw new UnsupportedOperationException(
                     String.format(
@@ -268,6 +472,7 @@ public class TableScan implements Scan {
     @Override
     public BatchScanner createBatchScanner(TableBucket tableBucket, long snapshotId) {
         checkNoVariantProjection();
+        rejectUnboundRange();
         if (recordBatchFilter != null) {
             throw new UnsupportedOperationException(
                     String.format(
@@ -306,6 +511,7 @@ public class TableScan implements Scan {
     @Override
     public BatchScanner createBatchScanner() throws IOException {
         checkNoVariantProjection();
+        rejectUnboundRange();
         if (recordBatchFilter != null) {
             throw new UnsupportedOperationException(
                     String.format(
