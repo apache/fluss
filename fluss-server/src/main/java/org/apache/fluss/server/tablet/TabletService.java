@@ -511,6 +511,7 @@ public final class TabletService extends RpcServiceBase
                     recordsByBucket,
                     getTargetColumns(request),
                     mergeMode,
+                    ApiKeys.PUT_KV,
                     currentSession().getApiVersion(),
                     responseCallback);
         }
@@ -564,6 +565,7 @@ public final class TabletService extends RpcServiceBase
                 }
                 replicaManager.historicalLookups(
                         historicalLookupData,
+                        currentSession().getApiVersion(),
                         value ->
                                 response.complete(
                                         makeLookupResponse(
