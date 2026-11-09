@@ -89,7 +89,9 @@ import io.github.fluss_contrib.rocksdb.Cache;
 import io.github.fluss_contrib.rocksdb.PrefixLayout;
 import io.github.fluss_contrib.rocksdb.RateLimiter;
 import io.github.fluss_contrib.rocksdb.ReadOptions;
+import io.github.fluss_contrib.rocksdb.RocksDBException;
 import io.github.fluss_contrib.rocksdb.RocksIterator;
+import io.github.fluss_contrib.rocksdb.Slice;
 import io.github.fluss_contrib.rocksdb.Snapshot;
 import io.github.fluss_contrib.rocksdb.WriteBufferManager;
 import org.slf4j.Logger;
@@ -1669,6 +1671,17 @@ public final class KvTablet {
      */
     public OpenScanResult openScan(String scannerId, long limit, long initialAccessTimeMs)
             throws IOException {
+        return openScan(scannerId, limit, initialAccessTimeMs, null, null);
+    }
+
+    /** Opens a fixed-view scan with an inclusive start and an exclusive end key. */
+    public OpenScanResult openScan(
+            String scannerId,
+            long limit,
+            long initialAccessTimeMs,
+            @Nullable byte[] startKey,
+            @Nullable byte[] endKey)
+            throws IOException {
         return inReadLock(
                 kvLock,
                 () -> {
@@ -1678,6 +1691,7 @@ public final class KvTablet {
                     ReadOptions readOptions = null;
                     Slice upperBound = null;
                     RocksIterator iterator = null;
+                    Slice upperBound = null;
                     boolean success = false;
                     try {
                         snapshot = rocksDBKv.getDb().getSnapshot();
@@ -1696,8 +1710,17 @@ public final class KvTablet {
                                         .newIterator(
                                                 rocksDBKv.getDefaultColumnFamilyHandle(),
                                                 readOptions);
-                        iterator.seekToFirst();
+                        if (startKey == null) {
+                            iterator.seekToFirst();
+                        } else {
+                            iterator.seek(startKey);
+                        }
                         if (!iterator.isValid()) {
+                            try {
+                                iterator.status();
+                            } catch (RocksDBException e) {
+                                throw new IOException("Failed to open KV scan iterator.", e);
+                            }
                             return new OpenScanResult(null, capturedLogOffset);
                         }
                         ScannerContext context =
@@ -1725,6 +1748,7 @@ public final class KvTablet {
                         if (!success) {
                             IOUtils.closeQuietly(iterator);
                             IOUtils.closeQuietly(readOptions);
+                            IOUtils.closeQuietly(upperBound);
                             if (snapshot != null) {
                                 try {
                                     rocksDBKv.getDb().releaseSnapshot(snapshot);

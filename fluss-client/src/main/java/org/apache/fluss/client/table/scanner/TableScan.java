@@ -20,6 +20,8 @@ package org.apache.fluss.client.table.scanner;
 import org.apache.fluss.client.FlussConnection;
 import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.metadata.KvSnapshotMetadata;
+import org.apache.fluss.client.table.BucketCalculator;
+import org.apache.fluss.client.table.getter.PartitionGetter;
 import org.apache.fluss.client.table.scanner.batch.BatchScanner;
 import org.apache.fluss.client.table.scanner.batch.CompositeBatchScanner;
 import org.apache.fluss.client.table.scanner.batch.KvBatchScanner;
@@ -29,27 +31,42 @@ import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.scanner.log.LogScannerImpl;
 import org.apache.fluss.client.table.scanner.log.TypedLogScanner;
 import org.apache.fluss.client.table.scanner.log.TypedLogScannerImpl;
+import org.apache.fluss.client.utils.IndexKeyRange;
+import org.apache.fluss.cluster.Cluster;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PartitionInfo;
+import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.predicate.Predicate;
+import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.encode.OrderedKeyEncoder;
-import org.apache.fluss.row.ordered.OrderedKeyCodec;
-import org.apache.fluss.shaded.guava32.com.google.common.primitives.UnsignedBytes;
 import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.utils.CloseableIterator;
+import org.apache.fluss.utils.InternalRowUtils;
+import org.apache.fluss.utils.Range;
 
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+
+import static org.apache.fluss.utils.Preconditions.checkArgument;
+import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /** API for configuring and creating {@link LogScanner} and {@link BatchScanner}. */
 public class TableScan implements Scan {
@@ -71,10 +88,10 @@ public class TableScan implements Scan {
     @Nullable private final List<String> equalityColumns;
     @Nullable private final InternalRow equalityKey;
     @Nullable private final String rangeColumn;
-    @Nullable private final ScanRange rangeBounds;
+    @Nullable private final IndexKeyRange rangeBounds;
 
     public TableScan(FlussConnection conn, TableInfo tableInfo, SchemaGetter schemaGetter) {
-        this(conn, tableInfo, schemaGetter, null, null, null);
+        this(conn, tableInfo, schemaGetter, null, null, null, null, null, null, null);
     }
 
     private TableScan(
@@ -85,14 +102,13 @@ public class TableScan implements Scan {
             @Nullable Integer limit,
             @Nullable Predicate recordBatchFilter,
             @Nullable VariantFieldProjection variantProjection,
-
             @Nullable List<String> equalityColumns,
             @Nullable InternalRow equalityKey,
             @Nullable String rangeColumn,
-            @Nullable ScanRange rangeBounds) {
+            @Nullable IndexKeyRange rangeBounds) {
         this.conn = conn;
         this.tableInfo = tableInfo;
-        this.projectedColumns = projectedColumns;
+        this.projectedColumns = projectedColumns == null ? null : projectedColumns.clone();
         this.limit = limit;
         this.schemaGetter = schemaGetter;
         this.recordBatchFilter = recordBatchFilter;
@@ -109,7 +125,16 @@ public class TableScan implements Scan {
     @Override
     public Scan project(@Nullable int[] projectedColumns) {
         return new TableScan(
-                conn, tableInfo, schemaGetter, projectedColumns, limit, recordBatchFilter);
+                conn,
+                tableInfo,
+                schemaGetter,
+                projectedColumns,
+                limit,
+                recordBatchFilter,
+                equalityColumns,
+                equalityKey,
+                rangeColumn,
+                rangeBounds);
     }
 
     @Override
@@ -233,12 +258,12 @@ public class TableScan implements Scan {
     }
 
     @Override
-    public Scan range(String columnName, ScanRange bounds) {
+    public Scan range(String columnName, Range<? extends InternalRow> bounds) {
         checkNotNull(columnName, "columnName");
         checkNotNull(bounds, "bounds");
         RowType endpointType =
                 tableInfo.getRowType().project(Collections.singletonList(columnName));
-        ScanRange copiedBounds = bounds.copy(endpointType);
+        IndexKeyRange copiedBounds = IndexKeyRange.encode(new byte[0], endpointType, bounds);
         return new TableScan(
                 conn,
                 tableInfo,
@@ -266,7 +291,6 @@ public class TableScan implements Scan {
         checkArgument(
                 rangeBounds != null && equalityColumns != null && equalityKey != null,
                 "Configure equalTo and range before creating a range scanner.");
-        ScanRange range = rangeBounds;
         checkArgument(tableInfo.hasPrimaryKey(), "Range scans require a primary key table.");
         checkArgument(
                 tableInfo.getTableConfig().isOrderedKeyEnabled(),
@@ -295,29 +319,9 @@ public class TableScan implements Scan {
         byte[] prefix =
                 OrderedKeyEncoder.createKeyEncoder(equalityType, prefixColumns)
                         .encodeKey(equalityKey);
-        RowType endpointType =
-                tableInfo.getRowType().project(Collections.singletonList(rangeColumn));
-        OrderedKeyEncoder endpointEncoder =
-                OrderedKeyEncoder.createKeyEncoder(
-                        endpointType, Collections.singletonList(rangeColumn));
-        byte[] lowerValue = range.lower == null ? null : endpointEncoder.encodeKey(range.lower);
-        byte[] upperValue = range.upper == null ? null : endpointEncoder.encodeKey(range.upper);
-        if (lowerValue != null && upperValue != null) {
-            checkArgument(
-                    UnsignedBytes.lexicographicalComparator().compare(lowerValue, upperValue) <= 0,
-                    "Range lower bound exceeds upper bound.");
-        }
-        byte[] start = lowerValue == null ? prefix : concatenate(prefix, lowerValue);
-        byte[] end =
-                upperValue == null
-                        ? OrderedKeyCodec.prefixUpperBound(prefix)
-                        : concatenate(prefix, upperValue);
-        if (lowerValue != null && !range.lowerInclusive) {
-            start = OrderedKeyCodec.prefixUpperBound(start);
-        }
-        if (upperValue != null && range.upperInclusive) {
-            end = OrderedKeyCodec.prefixUpperBound(end);
-        }
+        IndexKeyRange range = rangeBounds.withPrefix(prefix);
+        byte[] start = range.getStartKey();
+        byte[] end = range.getEndKey();
         Long partitionId = null;
         int bucketCount = tableInfo.getNumBuckets();
         if (tableInfo.isPartitioned()) {
@@ -356,10 +360,7 @@ public class TableScan implements Scan {
                 return emptyScanner();
             }
         }
-        if (start == null
-                || (end != null
-                        && UnsignedBytes.lexicographicalComparator().compare(start, end) >= 0)
-                || (limit != null && limit == 0)) {
+        if (range.isEmpty() || (limit != null && limit == 0)) {
             return emptyScanner();
         }
         return new KvBatchScanner(
@@ -373,12 +374,6 @@ public class TableScan implements Scan {
                 end,
                 limit,
                 bucketCount);
-    }
-
-    private static byte[] concatenate(byte[] prefix, byte[] suffix) {
-        byte[] bytes = Arrays.copyOf(prefix, prefix.length + suffix.length);
-        System.arraycopy(suffix, 0, bytes, prefix.length, suffix.length);
-        return bytes;
     }
 
     private static BatchScanner emptyScanner() {
