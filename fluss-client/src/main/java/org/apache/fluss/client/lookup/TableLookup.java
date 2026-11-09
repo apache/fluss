@@ -21,6 +21,7 @@ import org.apache.fluss.client.FlussConnection;
 import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.metadata.IndexType;
 import org.apache.fluss.metadata.IndexVisibility;
+import org.apache.fluss.client.table.ReadDirection;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableInfo;
@@ -48,6 +49,7 @@ public class TableLookup implements Lookup {
 
     @Nullable private final List<String> lookupColumnNames;
     @Nullable private final String rangeColumn;
+    @Nullable private final ReadDirection direction;
 
     private final boolean insertIfNotExists;
     private final boolean historicalPartitionFallbackEnabled;
@@ -61,7 +63,7 @@ public class TableLookup implements Lookup {
                 connection,
                 null,
                 false,
-                true, null);
+                true, null, null);
     }
 
     private TableLookup(
@@ -73,7 +75,8 @@ public class TableLookup implements Lookup {
             @Nullable List<String> lookupColumnNames,
             boolean insertIfNotExists,
             boolean historicalPartitionFallbackEnabled,
-            @Nullable String rangeColumn) {
+            @Nullable String rangeColumn,
+            @Nullable ReadDirection direction) {
         this.tableInfo = tableInfo;
         this.schemaGetter = schemaGetter;
         this.metadataUpdater = metadataUpdater;
@@ -86,6 +89,20 @@ public class TableLookup implements Lookup {
                         : Collections.unmodifiableList(new ArrayList<>(lookupColumnNames));
         this.insertIfNotExists = insertIfNotExists;
         this.rangeColumn = rangeColumn;
+        this.direction = direction;
+    }
+
+    @Override
+    public Lookup direction(ReadDirection direction) {
+        return new TableLookup(
+                tableInfo,
+                schemaGetter,
+                metadataUpdater,
+                lookupClient,
+                lookupColumnNames,
+                insertIfNotExists,
+                rangeColumn,
+                checkNotNull(direction, "direction"));
     }
 
     @Override
@@ -98,7 +115,7 @@ public class TableLookup implements Lookup {
                 connection,
                 lookupColumnNames,
                 true,
-                historicalPartitionFallbackEnabled, rangeColumn);
+                historicalPartitionFallbackEnabled, rangeColumn, direction);
     }
 
     @Override
@@ -111,7 +128,7 @@ public class TableLookup implements Lookup {
                 connection,
                 lookupColumnNames,
                 insertIfNotExists,
-                false, rangeColumn);
+                false, rangeColumn, direction);
     }
 
     @Override
@@ -124,7 +141,7 @@ public class TableLookup implements Lookup {
                 connection,
                 lookupColumnNames,
                 insertIfNotExists,
-                historicalPartitionFallbackEnabled, rangeColumn);
+                historicalPartitionFallbackEnabled, rangeColumn, direction);
     }
 
     @Override
@@ -136,11 +153,14 @@ public class TableLookup implements Lookup {
                 lookupClient, connection,
                 lookupColumnNames,
                 insertIfNotExists,
-                historicalPartitionFallbackEnabled, checkNotNull(columnName, "columnName"));
+                historicalPartitionFallbackEnabled, checkNotNull(columnName, "columnName"), direction);
     }
 
     @Override
     public Lookuper createLookuper() {
+        checkArgument(
+                direction == null || tableInfo.getTableConfig().isOrderedKeyEnabled(),
+                "Read direction requires table.kv.ordered-key.enabled=true.");
         checkArgument(
                 rangeColumn == null || lookupColumnNames != null,
                 "Range lookup requires explicit lookupBy columns.");
@@ -209,7 +229,8 @@ public class TableLookup implements Lookup {
                     metadataUpdater,
                     lookupClient,
                     lookupColumnNames,
-                    rangeColumn);
+                    rangeColumn,
+                    direction);
         }
     }
 

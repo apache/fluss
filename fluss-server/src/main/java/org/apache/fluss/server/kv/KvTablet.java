@@ -106,6 +106,7 @@ import java.io.IOException;
 import java.time.Duration;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -1595,12 +1596,12 @@ public final class KvTablet {
     /** Returns the prefix matches subject to the candidate limit. */
     public List<ByteArraySlice> prefixLookup(byte[] prefixKey, int maxCandidates)
             throws IOException {
-        return prefixLookup(prefixKey, null, null, maxCandidates);
+        return prefixLookup(prefixKey, null, null, false, maxCandidates);
     }
 
     /** Reads a bounded prefix using a request-local iterator view. */
     public List<ByteArraySlice> prefixLookup(
-            byte[] prefixKey, @Nullable byte[] startKey, @Nullable byte[] endKey, int maxCandidates)
+            byte[] prefixKey, @Nullable byte[] startKey, @Nullable byte[] endKey, boolean reverse, int maxCandidates)
             throws IOException {
         try (RocksDBKv.PrefixLookup lookup =
                 inReadLock(
@@ -1609,7 +1610,7 @@ public final class KvTablet {
                             if (isClosed) {
                                 throw new IOException("KV tablet is closing: " + tableBucket);
                             }
-                            return rocksDBKv.openPrefixLookup(prefixKey, startKey, endKey);
+                            return rocksDBKv.openPrefixLookup(prefixKey, startKey, endKey, reverse);
                         })) {
             KvValueReader reader = valueReaderFactory.get();
             List<ByteArraySlice> results = new ArrayList<>();
@@ -1671,7 +1672,7 @@ public final class KvTablet {
      */
     public OpenScanResult openScan(String scannerId, long limit, long initialAccessTimeMs)
             throws IOException {
-        return openScan(scannerId, limit, initialAccessTimeMs, null, null);
+        return openScan(scannerId, limit, initialAccessTimeMs, null, null, false);
     }
 
     /** Opens a fixed-view scan with an inclusive start and an exclusive end key. */
@@ -1680,7 +1681,8 @@ public final class KvTablet {
             long limit,
             long initialAccessTimeMs,
             @Nullable byte[] startKey,
-            @Nullable byte[] endKey)
+            @Nullable byte[] endKey,
+            boolean reverse)
             throws IOException {
         return inReadLock(
                 kvLock,
@@ -1689,20 +1691,24 @@ public final class KvTablet {
                     ResourceGuard.Lease lease = rocksDBKv.getResourceGuard().acquireResource();
                     Snapshot snapshot = null;
                     ReadOptions readOptions = null;
-                    Slice upperBound = null;
                     RocksIterator iterator = null;
-                    Slice upperBound = null;
+                    Slice iteratorBound = null;
                     boolean success = false;
                     try {
                         snapshot = rocksDBKv.getDb().getSnapshot();
                         // Capture under kvLock so the offset matches the data visible through
                         // the snapshot.
                         long capturedLogOffset = flushedLogOffset;
-                        readOptions = new ReadOptions().setSnapshot(snapshot);
-                        byte[] exclusiveUpperBound = endKey != null ? endKey : keyLayout.dataUpperBound();
-                        if (exclusiveUpperBound != null) {
-                            upperBound = new Slice(exclusiveUpperBound);
-                            readOptions.setTotalOrderSeek(true).setIterateUpperBound(upperBound);
+                        readOptions =
+                                new ReadOptions().setSnapshot(snapshot).setTotalOrderSeek(true);
+                        byte[] bound = reverse ? startKey : endKey == null ? keyLayout.dataUpperBound() : endKey;
+                        if (bound != null) {
+                            iteratorBound = new Slice(bound);
+                            if (reverse) {
+                                readOptions.setIterateLowerBound(iteratorBound);
+                            } else {
+                                readOptions.setIterateUpperBound(iteratorBound);
+                            }
                         }
                         iterator =
                                 rocksDBKv
@@ -1710,7 +1716,16 @@ public final class KvTablet {
                                         .newIterator(
                                                 rocksDBKv.getDefaultColumnFamilyHandle(),
                                                 readOptions);
-                        if (startKey == null) {
+                        if (reverse) {
+                            if (endKey == null) {
+                                iterator.seekToLast();
+                            } else {
+                                iterator.seekForPrev(endKey);
+                                if (iterator.isValid() && Arrays.equals(iterator.key(), endKey)) {
+                                    iterator.prev();
+                                }
+                            }
+                        } else if (startKey == null) {
                             iterator.seekToFirst();
                         } else {
                             iterator.seek(startKey);
@@ -1736,7 +1751,7 @@ public final class KvTablet {
                                         capturedLogOffset,
                                         initialAccessTimeMs,
                                         valueReaderFactory.get(),
-                                        upperBound,
+                                        iteratorBound, reverse,
                                         visibilityFilter);
                         if (!context.isValid()) {
                             context.checkIteratorStatus();
@@ -1748,7 +1763,7 @@ public final class KvTablet {
                         if (!success) {
                             IOUtils.closeQuietly(iterator);
                             IOUtils.closeQuietly(readOptions);
-                            IOUtils.closeQuietly(upperBound);
+                            IOUtils.closeQuietly(iteratorBound);
                             if (snapshot != null) {
                                 try {
                                     rocksDBKv.getDb().releaseSnapshot(snapshot);

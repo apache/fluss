@@ -56,12 +56,13 @@ public class ScannerContext implements Closeable {
     private final KvValueReader valueReader;
     private final RocksDBKv rocksDBKv;
     private final RocksIterator iterator;
-    @Nullable private final Slice upperBound;
+    @Nullable private final Slice iteratorBound;
     private final ReadOptions readOptions;
     private final Snapshot snapshot;
     private final ResourceGuard.Lease resourceLease;
     @Nullable private final KvVisibilityFilter visibilityFilter;
     @Nullable private byte[] currentValue;
+    private final boolean reverse;
 
     /** Log offset captured when the snapshot was opened. */
     private final long logOffset;
@@ -91,9 +92,8 @@ public class ScannerContext implements Closeable {
             long logOffset,
             long initialAccessTimeMs,
             KvValueReader valueReader,
-            @Nullable Slice upperBound,
+            @Nullable Slice iteratorBound, boolean reverse,
             @Nullable KvVisibilityFilter visibilityFilter) {
-        this.upperBound = upperBound;
         this.valueReader = valueReader;
         this.scannerId = scannerId;
         this.scannerIdBytes = scannerId.getBytes(StandardCharsets.UTF_8);
@@ -103,7 +103,8 @@ public class ScannerContext implements Closeable {
         this.readOptions = readOptions;
         this.snapshot = snapshot;
         this.resourceLease = resourceLease;
-        this.upperBound = upperBound;
+        this.iteratorBound = iteratorBound;
+        this.reverse = reverse;
         this.remainingLimit = limit <= 0 ? -1L : limit;
         this.logOffset = logOffset;
         this.lastAccessTime = initialAccessTimeMs;
@@ -147,7 +148,11 @@ public class ScannerContext implements Closeable {
 
     /** Advances the cursor; must be called only when {@link #isValid()} is {@code true}. */
     public void advance() {
-        iterator.next();
+        if (reverse) {
+            iterator.prev();
+        } else {
+            iterator.next();
+        }
         if (remainingLimit > 0) {
             remainingLimit--;
         }
@@ -170,10 +175,11 @@ public class ScannerContext implements Closeable {
     }
 
     /**
-     * Surfaces RocksDB-internal iterator errors. {@link RocksIterator#next()} does not throw on
-     * such errors; instead the iterator silently transitions to invalid. Callers MUST invoke this
-     * once iteration has stopped, otherwise an internal failure would be indistinguishable from a
-     * clean end-of-range and the client would think the scan completed when rows were dropped.
+     * Surfaces RocksDB-internal iterator errors. {@link RocksIterator#next()} and {@link
+     * RocksIterator#prev()} do not throw on such errors; instead the iterator transitions to
+     * invalid. Callers MUST invoke this once iteration has stopped, otherwise an internal failure
+     * would be indistinguishable from a clean end-of-range and the client would think the scan
+     * completed when rows were dropped.
      *
      * @throws KvStorageException if the iterator reports an internal error
      */
@@ -245,7 +251,7 @@ public class ScannerContext implements Closeable {
             inUse.set(false);
             IOUtils.closeQuietly(iterator);
             IOUtils.closeQuietly(readOptions);
-            IOUtils.closeQuietly(upperBound);
+            IOUtils.closeQuietly(iteratorBound);
             IOUtils.closeQuietly(() -> rocksDBKv.getDb().releaseSnapshot(snapshot));
             IOUtils.closeQuietly(snapshot);
             IOUtils.closeQuietly(resourceLease);
