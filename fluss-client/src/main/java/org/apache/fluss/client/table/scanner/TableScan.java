@@ -51,6 +51,7 @@ import org.apache.fluss.shaded.guava32.com.google.common.primitives.UnsignedByte
 import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.CloseableIterator;
+import org.apache.fluss.utils.InternalRowUtils;
 
 import javax.annotation.Nullable;
 
@@ -61,6 +62,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -85,10 +87,12 @@ public class TableScan implements Scan {
 
     @Nullable private final VariantFieldProjection variantProjection;
     @Nullable private final List<String> equalityColumns;
+    @Nullable private final InternalRow equalityKey;
     @Nullable private final String rangeColumn;
+    @Nullable private final ScanRange rangeBounds;
 
     public TableScan(FlussConnection conn, TableInfo tableInfo, SchemaGetter schemaGetter) {
-        this(conn, tableInfo, schemaGetter, null, null, null, null, null);
+        this(conn, tableInfo, schemaGetter, null, null, null, null, null, null, null);
     }
 
     private TableScan(
@@ -101,7 +105,9 @@ public class TableScan implements Scan {
             @Nullable VariantFieldProjection variantProjection,
 
             @Nullable List<String> equalityColumns,
-            @Nullable String rangeColumn) {
+            @Nullable InternalRow equalityKey,
+            @Nullable String rangeColumn,
+            @Nullable ScanRange rangeBounds) {
         this.conn = conn;
         this.tableInfo = tableInfo;
         this.projectedColumns = projectedColumns == null ? null : projectedColumns.clone();
@@ -113,7 +119,9 @@ public class TableScan implements Scan {
                 equalityColumns == null
                         ? null
                         : Collections.unmodifiableList(new ArrayList<>(equalityColumns));
+        this.equalityKey = equalityKey;
         this.rangeColumn = rangeColumn;
+        this.rangeBounds = rangeBounds;
     }
 
     @Override
@@ -126,7 +134,9 @@ public class TableScan implements Scan {
                 limit,
                 recordBatchFilter,
                 equalityColumns,
-                rangeColumn);
+                equalityKey,
+                rangeColumn,
+                rangeBounds);
     }
 
     @Override
@@ -183,7 +193,9 @@ public class TableScan implements Scan {
                 recordBatchFilter,
                 variant,
                 equalityColumns,
-                rangeColumn);
+                equalityKey,
+                rangeColumn,
+                rangeBounds);
     }
 
     @Override
@@ -197,7 +209,9 @@ public class TableScan implements Scan {
                 recordBatchFilter,
                 variantProjection,
                 equalityColumns,
-                rangeColumn);
+                equalityKey,
+                rangeColumn,
+                rangeBounds);
     }
 
     @Override
@@ -211,12 +225,27 @@ public class TableScan implements Scan {
                 predicate,
                 variantProjection,
                 equalityColumns,
-                rangeColumn);
+                equalityKey,
+                rangeColumn,
+                rangeBounds);
     }
 
     @Override
-    public Scan equalBy(List<String> columnNames) {
+    public Scan equalTo(List<String> columnNames, InternalRow values) {
         checkNotNull(columnNames, "columnNames");
+        checkNotNull(values, "values");
+        checkArgument(!columnNames.isEmpty(), "Equality columns must not be empty.");
+        checkArgument(
+                new HashSet<>(columnNames).size() == columnNames.size(),
+                "Duplicate equality fields.");
+        checkArgument(
+                values.getFieldCount() == columnNames.size(),
+                "Equality key arity does not match the equality columns.");
+        RowType equalityType = tableInfo.getRowType().project(columnNames);
+        for (int i = 0; i < values.getFieldCount(); i++) {
+            checkArgument(!values.isNullAt(i), "Null equality keys are not supported.");
+        }
+        InternalRow copiedValues = InternalRowUtils.copyRow(values, equalityType);
         return new TableScan(
                 conn,
                 tableInfo,
@@ -225,11 +254,18 @@ public class TableScan implements Scan {
                 limit,
                 recordBatchFilter,
                 columnNames,
-                rangeColumn);
+                copiedValues,
+                rangeColumn,
+                rangeBounds);
     }
 
     @Override
-    public Scan rangeBy(String columnName) {
+    public Scan range(String columnName, ScanRange bounds) {
+        checkNotNull(columnName, "columnName");
+        checkNotNull(bounds, "bounds");
+        RowType endpointType =
+                tableInfo.getRowType().project(Collections.singletonList(columnName));
+        ScanRange copiedBounds = bounds.copy(endpointType);
         return new TableScan(
                 conn,
                 tableInfo,
@@ -238,36 +274,37 @@ public class TableScan implements Scan {
                 limit,
                 recordBatchFilter,
                 equalityColumns,
-                checkNotNull(columnName, "columnName"));
+                equalityKey,
+                columnName,
+                copiedBounds);
     }
 
-    @Override
-    public BatchScanner createBatchScanner(InternalRow equalityKey, ScanRange range) {
-        checkNotNull(equalityKey, "equalityKey");
-        checkNotNull(range, "range");
+    private BatchScanner createRangeScanner(@Nullable TableBucket scope) {
+        if (scope != null) {
+            checkArgument(
+                    scope.getTableId() == tableInfo.getTableId(),
+                    "The bucket must belong to table %s.",
+                    tableInfo.getTablePath());
+            checkArgument(
+                    tableInfo.isPartitioned() == (scope.getPartitionId() != null),
+                    "The bucket partition does not match the table's partitioning.");
+            checkArgument(scope.getBucket() >= 0, "Bucket ID must be nonnegative.");
+        }
+        checkArgument(
+                rangeBounds != null && equalityColumns != null && equalityKey != null,
+                "Configure equalTo and range before creating a range scanner.");
+        ScanRange range = rangeBounds;
         checkArgument(tableInfo.hasPrimaryKey(), "Range scans require a primary key table.");
         checkArgument(
                 tableInfo.getTableConfig().isOrderedKeyEnabled(),
                 "Range scans require table.kv.ordered-key.enabled=true.");
         checkArgument(recordBatchFilter == null, "Range scans cannot be combined with filter.");
-        checkArgument(
-                equalityColumns != null && !equalityColumns.isEmpty() && rangeColumn != null,
-                "Configure equalBy and rangeBy before creating a range scanner.");
         checkArgument(limit == null || limit >= 0, "Range scan limit must be nonnegative.");
-        checkArgument(
-                equalityKey.getFieldCount() == equalityColumns.size(),
-                "Equality key arity does not match equalBy.");
-        checkArgument(
-                new HashSet<>(equalityColumns).size() == equalityColumns.size()
-                        && !equalityColumns.contains(rangeColumn),
-                "Duplicate condition fields.");
+        checkArgument(!equalityColumns.contains(rangeColumn), "Duplicate condition fields.");
         RowType equalityType = tableInfo.getRowType().project(equalityColumns);
         checkArgument(
                 equalityColumns.containsAll(tableInfo.getPartitionKeys()),
                 "Range scans require all partition fields.");
-        for (int i = 0; i < equalityColumns.size(); i++) {
-            checkArgument(!equalityKey.isNullAt(i), "Null equality keys are not supported.");
-        }
         List<String> prefixColumns = new ArrayList<>(equalityColumns);
         prefixColumns.removeAll(tableInfo.getPartitionKeys());
         List<String> primary = tableInfo.getPhysicalPrimaryKeys();
@@ -324,12 +361,6 @@ public class TableScan implements Scan {
                 return emptyScanner();
             }
         }
-        if (start == null
-                || (end != null
-                        && UnsignedBytes.lexicographicalComparator().compare(start, end) >= 0)
-                || (limit != null && limit == 0)) {
-            return emptyScanner();
-        }
         byte[] bucketKey =
                 KeyEncoder.ofBucketKeyEncoder(
                                 equalityType,
@@ -338,9 +369,29 @@ public class TableScan implements Scan {
                         .encodeKey(equalityKey);
         int bucket =
                 BucketCalculator.bucketingFunctionFor(tableInfo).bucketing(bucketKey, bucketCount);
+        TableBucket routedBucket = new TableBucket(tableInfo.getTableId(), partitionId, bucket);
+        if (scope != null) {
+            if (!Objects.equals(scope.getPartitionId(), partitionId)) {
+                return emptyScanner();
+            }
+            checkArgument(
+                    scope.getBucket() < bucketCount,
+                    "Bucket ID %s is outside the bucket count %s.",
+                    scope.getBucket(),
+                    bucketCount);
+            if (!scope.equals(routedBucket)) {
+                return emptyScanner();
+            }
+        }
+        if (start == null
+                || (end != null
+                        && UnsignedBytes.lexicographicalComparator().compare(start, end) >= 0)
+                || (limit != null && limit == 0)) {
+            return emptyScanner();
+        }
         return new KvBatchScanner(
                 tableInfo,
-                new TableBucket(tableInfo.getTableId(), partitionId, bucket),
+                routedBucket,
                 schemaGetter,
                 conn.getMetadataUpdater(),
                 kvBatchSizeBytes(),
@@ -369,10 +420,15 @@ public class TableScan implements Scan {
         };
     }
 
-    private void rejectUnboundRange() {
-        checkArgument(
-                equalityColumns == null && rangeColumn == null,
-                "Range configuration requires createBatchScanner(equalityKey, range).");
+    private boolean hasRangeConditions() {
+        return equalityColumns != null || rangeBounds != null;
+    }
+
+    private void rejectRangeConditions(String scannerName) {
+        if (hasRangeConditions()) {
+            throw new UnsupportedOperationException(
+                    scannerName + " does not support index range conditions.");
+        }
     }
 
     @Override
@@ -382,7 +438,7 @@ public class TableScan implements Scan {
 
     @Override
     public LogScanner createLogScanner(ReadMode readMode) {
-        rejectUnboundRange();
+        rejectRangeConditions("LogScanner");
         if (limit != null) {
             throw new UnsupportedOperationException(
                     String.format(
@@ -422,7 +478,10 @@ public class TableScan implements Scan {
     @Override
     public BatchScanner createBatchScanner(TableBucket tableBucket) {
         checkNoVariantProjection();
-        rejectUnboundRange();
+        checkNotNull(tableBucket, "tableBucket");
+        if (hasRangeConditions()) {
+            return createRangeScanner(tableBucket);
+        }
         if (recordBatchFilter != null) {
             throw new UnsupportedOperationException(
                     String.format(
@@ -471,7 +530,7 @@ public class TableScan implements Scan {
     @Override
     public BatchScanner createBatchScanner(TableBucket tableBucket, long snapshotId) {
         checkNoVariantProjection();
-        rejectUnboundRange();
+        rejectRangeConditions("SnapshotBatchScanner");
         if (recordBatchFilter != null) {
             throw new UnsupportedOperationException(
                     String.format(
@@ -510,7 +569,9 @@ public class TableScan implements Scan {
     @Override
     public BatchScanner createBatchScanner() throws IOException {
         checkNoVariantProjection();
-        rejectUnboundRange();
+        if (hasRangeConditions()) {
+            return createRangeScanner(null);
+        }
         if (recordBatchFilter != null) {
             throw new UnsupportedOperationException(
                     String.format(
