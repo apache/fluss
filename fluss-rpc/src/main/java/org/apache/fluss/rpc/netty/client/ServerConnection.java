@@ -40,7 +40,6 @@ import org.apache.fluss.rpc.messages.GetLatestKvSnapshotsRequest;
 import org.apache.fluss.rpc.messages.PrefixLookupRequest;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
 import org.apache.fluss.rpc.messages.PutKvRequest;
-import org.apache.fluss.rpc.messages.ScanKvRequest;
 import org.apache.fluss.rpc.messages.UpdateMetadataRequest;
 import org.apache.fluss.rpc.metrics.ClientMetricGroup;
 import org.apache.fluss.rpc.metrics.ConnectionMetrics;
@@ -526,13 +525,12 @@ final class ServerConnection {
                             + version
                             + '.');
         }
-        if (apiKey == ApiKeys.SCAN_KV && version < 1) {
-            ScanKvRequest scan = (ScanKvRequest) rawRequest;
-            if (scan.hasBucketScanReq()
-                    && (scan.getBucketScanReq().hasStartKey()
-                            || scan.getBucketScanReq().hasEndKey())) {
+        if (apiKey == ApiKeys.PREFIX_LOOKUP && version < 2) {
+            PrefixLookupRequest lookup = (PrefixLookupRequest) rawRequest;
+            if (lookup.getBucketsReqsList().stream()
+                    .anyMatch(bucket -> bucket.getLookupsCount() > 0)) {
                 throw new UnsupportedVersionException(
-                        "Range scans require SCAN_KV version 1 or newer.");
+                        "Range prefix lookups require PREFIX_LOOKUP version 2 or newer.");
             }
         }
         if (apiKey == ApiKeys.PRODUCE_LOG && version < HISTORICAL_PRODUCE_LOG_MIN_VERSION) {

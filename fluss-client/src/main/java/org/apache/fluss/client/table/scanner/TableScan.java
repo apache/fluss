@@ -20,8 +20,6 @@ package org.apache.fluss.client.table.scanner;
 import org.apache.fluss.client.FlussConnection;
 import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.metadata.KvSnapshotMetadata;
-import org.apache.fluss.client.table.BucketCalculator;
-import org.apache.fluss.client.table.getter.PartitionGetter;
 import org.apache.fluss.client.table.scanner.batch.BatchScanner;
 import org.apache.fluss.client.table.scanner.batch.CompositeBatchScanner;
 import org.apache.fluss.client.table.scanner.batch.KvBatchScanner;
@@ -31,43 +29,27 @@ import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.scanner.log.LogScannerImpl;
 import org.apache.fluss.client.table.scanner.log.TypedLogScanner;
 import org.apache.fluss.client.table.scanner.log.TypedLogScannerImpl;
-import org.apache.fluss.cluster.Cluster;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.exception.FlussRuntimeException;
-import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PartitionInfo;
-import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.predicate.Predicate;
-import org.apache.fluss.row.InternalRow;
-import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.encode.OrderedKeyEncoder;
 import org.apache.fluss.row.ordered.OrderedKeyCodec;
 import org.apache.fluss.shaded.guava32.com.google.common.primitives.UnsignedBytes;
 import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.types.RowType;
-import org.apache.fluss.utils.CloseableIterator;
-import org.apache.fluss.utils.InternalRowUtils;
 
 import javax.annotation.Nullable;
 
 import java.io.IOException;
-import java.time.Duration;
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Collections;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Objects;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
-
-import static org.apache.fluss.utils.Preconditions.checkArgument;
-import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /** API for configuring and creating {@link LogScanner} and {@link BatchScanner}. */
 public class TableScan implements Scan {
@@ -92,7 +74,7 @@ public class TableScan implements Scan {
     @Nullable private final ScanRange rangeBounds;
 
     public TableScan(FlussConnection conn, TableInfo tableInfo, SchemaGetter schemaGetter) {
-        this(conn, tableInfo, schemaGetter, null, null, null, null, null, null, null);
+        this(conn, tableInfo, schemaGetter, null, null, null);
     }
 
     private TableScan(
@@ -110,7 +92,7 @@ public class TableScan implements Scan {
             @Nullable ScanRange rangeBounds) {
         this.conn = conn;
         this.tableInfo = tableInfo;
-        this.projectedColumns = projectedColumns == null ? null : projectedColumns.clone();
+        this.projectedColumns = projectedColumns;
         this.limit = limit;
         this.schemaGetter = schemaGetter;
         this.recordBatchFilter = recordBatchFilter;
@@ -127,16 +109,7 @@ public class TableScan implements Scan {
     @Override
     public Scan project(@Nullable int[] projectedColumns) {
         return new TableScan(
-                conn,
-                tableInfo,
-                schemaGetter,
-                projectedColumns,
-                limit,
-                recordBatchFilter,
-                equalityColumns,
-                equalityKey,
-                rangeColumn,
-                rangeBounds);
+                conn, tableInfo, schemaGetter, projectedColumns, limit, recordBatchFilter);
     }
 
     @Override
