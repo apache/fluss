@@ -21,6 +21,7 @@ import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
+import org.apache.fluss.exception.CorruptMessageException;
 import org.apache.fluss.exception.CorruptRecordException;
 import org.apache.fluss.exception.DuplicateSequenceException;
 import org.apache.fluss.exception.FlussRuntimeException;
@@ -1307,6 +1308,15 @@ public final class LogTablet {
         boolean readFirstMessage = false;
 
         for (LogRecordBatch batch : records.batches()) {
+            try {
+                batch.ensureValid();
+            } catch (CorruptMessageException | IllegalArgumentException e) {
+                throw new CorruptRecordException(
+                        String.format(
+                                "Record is corrupt in table bucket %s: %s",
+                                localLog.getTableBucket(), e.getMessage()),
+                        e);
+            }
             if (!readFirstMessage) {
                 firstOffset = batch.baseLogOffset();
                 readFirstMessage = true;
@@ -1319,13 +1329,6 @@ public final class LogTablet {
             lastOffset = batch.lastLogOffset();
 
             int batchSize = batch.sizeInBytes();
-            if (!batch.isValid()) {
-                throw new CorruptRecordException(
-                        String.format(
-                                "Record is corrupt (stored crc = %s) in table bucket %s",
-                                batch.checksum(), localLog.getTableBucket()));
-            }
-
             long batchAppendTimestamp = batch.commitTimestamp();
             if (batchAppendTimestamp > maxTimestamp) {
                 maxTimestamp = batchAppendTimestamp;

@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.replica.fetcher;
 
+import org.apache.fluss.exception.CorruptMessageException;
 import org.apache.fluss.exception.CorruptRecordException;
 import org.apache.fluss.exception.DuplicateSequenceException;
 import org.apache.fluss.exception.InvalidOffsetException;
@@ -364,12 +365,11 @@ final class ReplicaFetcherThread extends ShutdownableThread {
                 fairBucketStatusMap.updateAndMoveToEnd(tableBucket, newFetchStatus);
             }
         } catch (Exception e) {
-            if (e instanceof CorruptRecordException || e instanceof InvalidRecordException) {
-                // we log the error and continue to ensure if there is a corrupt record in a table
-                // bucket, it does not bring the fetcher thread down and cause other table bucket to
-                // also lag.
+            if (e instanceof CorruptMessageException
+                    || e instanceof CorruptRecordException
+                    || e instanceof InvalidRecordException) {
                 LOG.error(
-                        "Found invalid record during fetch for bucket {} at offset {}",
+                        "Invalid record while fetching bucket {} from offset {}. Retrying at the same offset.",
                         tableBucket,
                         currentFetchStatus.fetchOffset(),
                         e);

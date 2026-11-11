@@ -19,6 +19,7 @@ package org.apache.fluss.utils;
 
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.compression.ArrowCompressionFactory;
+import org.apache.fluss.exception.CorruptMessageException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.record.FlussVectorLoader;
@@ -252,7 +253,7 @@ public class ArrowUtils {
                     nodeIndexes,
                     bufferIndexes);
         } catch (IOException e) {
-            throw new FlussRuntimeException(
+            throw new CorruptMessageException(
                     "Failed to deserialize projected Arrow record batch.", e);
         }
     }
