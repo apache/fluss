@@ -136,13 +136,11 @@ import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.concurrent.FutureUtils;
 import org.apache.fluss.utils.concurrent.Scheduler;
-
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.GuardedBy;
-
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.DirectoryNotEmptyException;
@@ -2592,6 +2590,17 @@ public class ReplicaManager implements ServerReconfigurable {
 
     private void truncateToHighWatermark(List<Replica> replicas) {
         for (Replica replica : replicas) {
+            Integer leaderId = replica.getLeaderId();
+            if (leaderId != null && leaderId == LeaderAndIsr.NO_LEADER) {
+                // No leader to refetch from, and after a crash the local HW is only the last
+                // checkpoint. Truncated once it follows a real leader (#673).
+
+                LOG.info(
+                        "Skip truncating follower replica {} of table bucket {} without leader.",
+                        serverId,
+                        replica.getTableBucket());
+                continue;
+            }
             long highWatermark = replica.getLogTablet().getHighWatermark();
             LOG.info(
                     "Truncating the logEndOffset for replica id {} of table bucket {} to local "
