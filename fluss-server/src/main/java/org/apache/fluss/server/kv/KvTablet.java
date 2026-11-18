@@ -37,6 +37,7 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.metrics.Counter;
 import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.record.KvRecordBatch;
+import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.row.arrow.ArrowWriterPool;
 import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvNamespace;
@@ -76,6 +77,7 @@ import org.apache.fluss.utils.FileUtils;
 import org.apache.fluss.utils.IOUtils;
 import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.clock.SystemClock;
+import org.apache.fluss.utils.function.FunctionWithException;
 
 import io.github.fluss_contrib.rocksdb.AbstractCompactionFilter;
 import io.github.fluss_contrib.rocksdb.AbstractCompactionFilterFactory;
@@ -262,11 +264,9 @@ public final class KvTablet {
         this.deduplicating =
                 schemaGetter.getLatestSchemaInfo().getSchema().getDeduplicationKey().isPresent();
         this.stateValueEncoder =
-                deduplicating
-                        ? (value, offset) -> new byte[] {1}
-                        : historicalPartition
-                                ? valueEncoder::encodeValue
-                                : (value, logOffset) -> valueEncoder.encodeValue(value);
+                historicalPartition
+                        ? valueEncoder::encodeValue
+                        : (value, logOffset) -> valueEncoder.encodeValue(value);
         this.historicalCleanupOffset = historicalCleanupOffset;
         this.rowTtlTimestampProvider = rowTtlTimestampProvider;
         this.rowTtlEnabled = rowTtlEnabled;
@@ -283,6 +283,7 @@ public final class KvTablet {
                         changelogImage,
                         autoIncrementManager,
                         stateValueEncoder,
+                        kvValueLayout,
                         valueDecoder,
                         rowTtlTimestampProvider,
                         clock,
@@ -913,6 +914,41 @@ public final class KvTablet {
             @Nullable HistoricalValueLookup historicalValueLookup,
             List<KvSystemRecord> systemRecords)
             throws Exception {
+        return appendUnderKvLock(
+                kvRecords.sizeInBytes(),
+                systemRecords,
+                encodedSystemRecords ->
+                        kvWriteProcessor.putAsLeader(
+                                kvRecords,
+                                targetColumns,
+                                mergeMode,
+                                kvStateAccessor,
+                                originalPartitionName,
+                                historicalValueLookup,
+                                encodedSystemRecords));
+    }
+
+    /** Appends an Arrow batch through the same KV admission and commit path as PutKv. */
+    public LogAppendInfo appendDeduplicatingArrow(
+            MemoryLogRecords records, TableInfo tableInfo, int bucketCount) throws Exception {
+        return appendUnderKvLock(
+                records.sizeInBytes(),
+                Collections.emptyList(),
+                ignored ->
+                        kvWriteProcessor.appendDeduplicatingArrow(
+                                records,
+                                tableInfo,
+                                bucketCount,
+                                physicalPath.getPartitionName(),
+                                kvStateAccessor));
+    }
+
+    private LogAppendInfo appendUnderKvLock(
+            int inputBytes,
+            List<KvSystemRecord> systemRecords,
+            FunctionWithException<List<SystemKvCodec.EncodedSystemRecord>, LogAppendInfo, Exception>
+                    append)
+            throws Exception {
         return inWriteLock(
                 kvLock,
                 () -> {
@@ -921,7 +957,7 @@ public final class KvTablet {
                     List<SystemKvCodec.EncodedSystemRecord> encodedSystemRecords =
                             kvWriteProcessor.encodeSystemRecords(systemRecords);
                     long pendingFlushBytesAfterWrite =
-                            kvPreWriteBuffer.pendingFlushBytes() + kvRecords.sizeInBytes();
+                            kvPreWriteBuffer.pendingFlushBytes() + inputBytes;
                     for (SystemKvCodec.EncodedSystemRecord record : encodedSystemRecords) {
                         pendingFlushBytesAfterWrite += record.stateBytes();
                     }
@@ -938,18 +974,8 @@ public final class KvTablet {
                                                 + "Retry after backoff.",
                                         tableBucket));
                     }
-
-                    LogAppendInfo appendInfo =
-                            kvWriteProcessor.putAsLeader(
-                                    kvRecords,
-                                    targetColumns,
-                                    mergeMode,
-                                    kvStateAccessor,
-                                    originalPartitionName,
-                                    historicalValueLookup,
-                                    encodedSystemRecords);
+                    LogAppendInfo appendInfo = append.apply(encodedSystemRecords);
                     if (!appendInfo.duplicated()) {
-                        // KvWriteProcessor appends one WAL batch for each accepted KV batch.
                         kvPreWriteBuffer.markWalBatchEnd(appendInfo.lastOffset() + 1);
                     }
                     return appendInfo;
