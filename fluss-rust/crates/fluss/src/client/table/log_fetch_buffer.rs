@@ -744,7 +744,9 @@ impl DefaultCompletedFetch {
     }
 
     fn next_log_batch(&mut self) -> Option<std::result::Result<LogRecordBatch, BatchReadFailure>> {
-        let batch = self.batches.next()?;
+        let batch = self
+            .batches
+            .next_for_scan(self.resolver.checks_crc(self.is_remote))?;
         Some(
             batch
                 .map_err(BatchReadFailure::before_batch)
