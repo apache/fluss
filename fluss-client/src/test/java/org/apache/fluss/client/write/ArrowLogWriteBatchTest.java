@@ -17,6 +17,7 @@
 
 package org.apache.fluss.client.write;
 
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.memory.PreAllocatedPagedOutputView;
 import org.apache.fluss.memory.TestingMemorySegmentPool;
@@ -141,7 +142,8 @@ public class ArrowLogWriteBatchTest {
                         false,
                         System.currentTimeMillis(),
                         null,
-                        null);
+                        null,
+                        ConfigOptions.BatchDeduplicationMode.NONE);
         assertThat(arrowLogWriteBatch.pooledMemorySegments()).isEqualTo(memorySegmentList);
 
         int count = 0;
@@ -220,7 +222,8 @@ public class ArrowLogWriteBatchTest {
                             false,
                             System.currentTimeMillis(),
                             null,
-                            null);
+                            null,
+                            ConfigOptions.BatchDeduplicationMode.NONE);
 
             int recordCount = 0;
             while (arrowLogWriteBatch.tryAppend(
@@ -325,7 +328,8 @@ public class ArrowLogWriteBatchTest {
                 false,
                 System.currentTimeMillis(),
                 null,
-                null);
+                null,
+                ConfigOptions.BatchDeduplicationMode.NONE);
     }
 
     private WriteCallback newWriteCallback() {

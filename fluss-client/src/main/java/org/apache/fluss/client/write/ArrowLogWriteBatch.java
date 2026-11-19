@@ -18,23 +18,31 @@
 package org.apache.fluss.client.write;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.config.ConfigOptions.BatchDeduplicationMode;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.memory.AbstractPagedOutputView;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.PhysicalTablePath;
+import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.record.LogRecordBatchStatisticsCollector;
 import org.apache.fluss.record.MemoryLogRecordsArrowBuilder;
 import org.apache.fluss.record.bytesview.BytesView;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.arrow.ArrowWriter;
+import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
+import org.apache.fluss.utils.ByteArrayWrapper;
 
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
@@ -50,8 +58,12 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
 public class ArrowLogWriteBatch extends WriteBatch {
     private final MemoryLogRecordsArrowBuilder recordsBuilder;
     private final AbstractPagedOutputView outputView;
+    private final BatchDeduplicationMode deduplicationMode;
     private final @Nullable VariantShreddingManager.TableState shreddingState;
     private @Nullable VariantShreddingManager.BatchStatistics shreddingStatistics;
+    @Nullable private KeyEncoder keyEncoder;
+    @Nullable private byte[] previousKey;
+    @Nullable private Set<ByteArrayWrapper> seenKeys;
 
     ArrowLogWriteBatch(
             long tableId,
@@ -64,7 +76,8 @@ public class ArrowLogWriteBatch extends WriteBatch {
             boolean isHistoricalPartition,
             long createdMs,
             @Nullable LogRecordBatchStatisticsCollector statisticsCollector,
-            @Nullable VariantShreddingManager.TableState shreddingState) {
+            @Nullable VariantShreddingManager.TableState shreddingState,
+            BatchDeduplicationMode deduplicationMode) {
         super(
                 tableId,
                 bucketId,
@@ -78,6 +91,7 @@ public class ArrowLogWriteBatch extends WriteBatch {
         this.shreddingState = shreddingState;
         this.shreddingStatistics =
                 shreddingState == null ? null : shreddingState.newBatchStatistics();
+        this.deduplicationMode = deduplicationMode;
         this.recordsBuilder =
                 MemoryLogRecordsArrowBuilder.builder(
                         schemaId, arrowWriter, outputView, true, statisticsCollector);
@@ -95,34 +109,83 @@ public class ArrowLogWriteBatch extends WriteBatch {
                 writeRecord.getTargetColumns() == null,
                 "target columns must be null for log record");
         checkArgument(writeRecord.getKey() == null, "key must be null for log record");
-        checkNotNull(row != null, "row must not be null for log record");
+        checkNotNull(row, "row must not be null for log record");
         checkNotNull(callback, "write callback must be not null");
         if (recordsBuilder.isClosed() || recordsBuilder.isFull()) {
             return false;
         } else {
-            recordsBuilder.append(ChangeType.APPEND_ONLY, row);
-            if (shreddingStatistics != null) {
-                shreddingStatistics.observe(row);
+            if (deduplicationMode == BatchDeduplicationMode.NONE) {
+                appendRow(row);
+            } else {
+                appendDistinct(writeRecord, row);
             }
-            recordCount++;
             callbacks.add(callback);
             return true;
         }
     }
 
+    private void appendDistinct(WriteRecord writeRecord, InternalRow row) throws Exception {
+        if (keyEncoder == null) {
+            TableInfo table = writeRecord.getTableInfo();
+            List<String> keyColumns = new ArrayList<>(table.getDeduplicationKeys());
+            keyColumns.removeAll(table.getPartitionKeys());
+            keyEncoder =
+                    KeyEncoder.ofPrimaryKeyEncoder(
+                            table.getRowType(),
+                            keyColumns,
+                            table.getTableConfig(),
+                            table.isDefaultBucketKey());
+        }
+        byte[] key = keyEncoder.encodeKey(row);
+        if (deduplicationMode == BatchDeduplicationMode.ADJACENT) {
+            if (Arrays.equals(previousKey, key)) {
+                return;
+            }
+            appendRow(row);
+            previousKey = key;
+        } else {
+            if (seenKeys == null) {
+                seenKeys = new HashSet<>();
+            }
+            ByteArrayWrapper wrapped = new ByteArrayWrapper(key);
+            if (seenKeys.contains(wrapped)) {
+                return;
+            }
+            appendRow(row);
+            seenKeys.add(wrapped);
+        }
+    }
+
+    private void appendRow(InternalRow row) throws Exception {
+        recordsBuilder.append(ChangeType.APPEND_ONLY, row);
+        if (shreddingStatistics != null) {
+            shreddingStatistics.observe(row);
+        }
+        recordCount++;
+    }
+
     @Override
     public BytesView build() {
         try {
-            return recordsBuilder.build();
+            BytesView records = recordsBuilder.build();
+            releaseDeduplicationKeys();
+            return records;
         } catch (IOException e) {
             throw new FlussRuntimeException("Failed to build memory log records.", e);
         }
+    }
+
+    private void releaseDeduplicationKeys() {
+        previousKey = null;
+        seenKeys = null;
+        keyEncoder = null;
     }
 
     @Override
     public void close() throws Exception {
         boolean alreadyClosed = recordsBuilder.isClosed();
         recordsBuilder.close();
+        releaseDeduplicationKeys();
         reopened = false;
         if (!alreadyClosed && shreddingStatistics != null) {
             shreddingState.merge(shreddingStatistics);
@@ -170,5 +233,6 @@ public class ArrowLogWriteBatch extends WriteBatch {
     public void abortRecordAppends() {
         recordsBuilder.abort();
         shreddingStatistics = null;
+        releaseDeduplicationKeys();
     }
 }

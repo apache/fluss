@@ -91,6 +91,7 @@ public final class RecordAccumulator {
     private volatile boolean closed;
     private final AtomicInteger flushesInProgress;
     private final int batchSize;
+    private final ConfigOptions.BatchDeduplicationMode batchDeduplicationMode;
     private final BucketAssignerFactory bucketAssignerFactory;
 
     /**
@@ -234,6 +235,9 @@ public final class RecordAccumulator {
                         (int) conf.get(ConfigOptions.CLIENT_WRITER_BATCH_TIMEOUT).toMillis());
         this.batchSize =
                 Math.max(1, (int) conf.get(ConfigOptions.CLIENT_WRITER_BATCH_SIZE).getBytes());
+
+        this.batchDeduplicationMode =
+                conf.get(ConfigOptions.CLIENT_WRITER_BATCH_DEDUPLICATION_MODE);
 
         this.writerBufferPool = LazyMemorySegmentPool.createWriterBufferPool(conf);
         this.chunkedFactory =
@@ -1172,7 +1176,14 @@ public final class RecordAccumulator {
                         isHistoricalPartition,
                         clock.milliseconds(),
                         statisticsCollector,
-                        shreddingState);
+                        shreddingState,
+                        tableInfo.hasDeduplicationKey()
+                                        && !tableInfo
+                                                .getTableConfig()
+                                                .getDeduplicationTTL()
+                                                .isPresent()
+                                ? batchDeduplicationMode
+                                : ConfigOptions.BatchDeduplicationMode.NONE);
 
             case COMPACTED_LOG:
                 return new CompactedLogWriteBatch(

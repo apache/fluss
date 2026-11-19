@@ -738,9 +738,7 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
                 lakeCatalogDynamicLoader.getLakeCatalogContainer();
 
         if (tableDescriptor.getSchema().getDeduplicationKey().isPresent()) {
-            if (!request.hasDeduplicatingAppend()
-                    || !request.isDeduplicatingAppend()
-                    || currentSession().getApiVersion() < 1) {
+            if (currentSession().getApiVersion() < 1) {
                 throw new org.apache.fluss.exception.UnsupportedVersionException(
                         "Deduplicating tables require CREATE_TABLE version 1.");
             }
