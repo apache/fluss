@@ -805,8 +805,10 @@ public class FlinkCatalog extends AbstractCatalog {
     @Override
     public List<CatalogPartitionSpec> listPartitions(
             ObjectPath objectPath, CatalogPartitionSpec catalogPartitionSpec)
-            throws TableNotExistException, TableNotPartitionedException,
-                    PartitionSpecInvalidException, CatalogException {
+            throws TableNotExistException,
+                    TableNotPartitionedException,
+                    PartitionSpecInvalidException,
+                    CatalogException {
 
         ParsedTableName parsed = ParsedTableName.parse(objectPath.getObjectName());
         if (parsed.isIndexVirtualTable()) {
@@ -882,8 +884,10 @@ public class FlinkCatalog extends AbstractCatalog {
             CatalogPartitionSpec catalogPartitionSpec,
             CatalogPartition catalogPartition,
             boolean b)
-            throws TableNotExistException, TableNotPartitionedException,
-                    PartitionSpecInvalidException, PartitionAlreadyExistsException,
+            throws TableNotExistException,
+                    TableNotPartitionedException,
+                    PartitionSpecInvalidException,
+                    PartitionAlreadyExistsException,
                     CatalogException {
         // Virtual tables are read-only; reject partition mutations.
         if (isVirtualTable(objectPath)) {
