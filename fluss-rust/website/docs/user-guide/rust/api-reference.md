@@ -230,7 +230,7 @@ for (bucket, outcome) in outcomes {
 | --- | --- |
 | `subscribe_with_initializer(buckets, initializer).await` | Resolve and update selected buckets together; retain other subscriptions. Resolution errors leave subscriptions unchanged. |
 | `admin.get_consumer_offsets(group_id, buckets).await` | Query saved positions across tables independently of a scanner. Missing commits are `None`, distinct from zero; any bucket error fails the query. |
-| `commit_sync().await` | Commit the next offsets after records returned by completed polls. Internal prefetch is excluded. Process the entire returned batch first. |
+| `commit_sync().await` | Commit progress from completed polls, including ranges skipped by the filter even when no rows were returned. Prefetch is excluded. Process all returned records first. |
 | `commit_offsets_sync(offsets).await` | Commit explicit next offsets, with optional metadata. Use for partially processed poll results. |
 | `commit_async()` / `commit_offsets_async(offsets)` | Return an `OffsetCommitHandle`, capturing the offsets at invocation. Await with `handle.await??` and inspect each bucket outcome. Dropping or aborting the handle lets the operation finish. |
 

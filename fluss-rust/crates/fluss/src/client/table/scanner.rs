@@ -807,15 +807,7 @@ impl LogScannerInner {
                 // This enables pipelining while user processes the data
                 self.log_fetcher.refresh_metadata_in_background();
                 self.log_fetcher.send_fetches_without_metadata_refresh();
-                if let Some(group) = &self.consumer_group {
-                    let mut delivered = group.delivered.lock();
-                    for (bucket, records) in fetch_result.records_by_buckets() {
-                        if let Some(last) = records.last() {
-                            delivered
-                                .insert(bucket.clone(), OffsetAndMetadata::new(last.offset() + 1));
-                        }
-                    }
-                }
+                self.record_poll_progress(fetch_result.consumed_up_to_offsets());
                 return Ok(fetch_result);
             }
 
@@ -1121,6 +1113,24 @@ impl LogScannerInner {
         Ok(())
     }
 
+    fn unassign_bucket(&self, bucket: &TableBucket) {
+        self.log_scanner_status
+            .unassign_scan_buckets(from_ref(bucket));
+        if let Some(group) = &self.consumer_group {
+            group.delivered.lock().remove(bucket);
+        }
+    }
+
+    fn record_poll_progress(&self, offsets: &HashMap<TableBucket, i64>) {
+        if let Some(group) = &self.consumer_group {
+            group.delivered.lock().extend(
+                offsets
+                    .iter()
+                    .map(|(bucket, &end)| (bucket.clone(), OffsetAndMetadata::new(end))),
+            );
+        }
+    }
+
     async fn unsubscribe(&self, bucket: i32) -> Result<()> {
         let _subscription_guard = self.subscription_lock.lock();
         self.check_no_active_reader()?;
@@ -1133,8 +1143,7 @@ impl LogScannerInner {
             });
         }
         let table_bucket = TableBucket::new(self.table_id, bucket);
-        self.log_scanner_status
-            .unassign_scan_buckets(from_ref(&table_bucket));
+        self.unassign_bucket(&table_bucket);
         Ok(())
     }
 
@@ -1148,8 +1157,7 @@ impl LogScannerInner {
         }
         let table_bucket =
             TableBucket::new_with_partition(self.table_id, Some(partition_id), bucket);
-        self.log_scanner_status
-            .unassign_scan_buckets(from_ref(&table_bucket));
+        self.unassign_bucket(&table_bucket);
         Ok(())
     }
 
@@ -1178,17 +1186,7 @@ impl LogScannerInner {
                 // Pipeline known leaders without awaiting metadata after advancing offsets.
                 self.log_fetcher.refresh_metadata_in_background();
                 self.log_fetcher.send_fetches_without_metadata_refresh();
-                if let Some(group) = &self.consumer_group {
-                    let mut delivered = group.delivered.lock();
-                    for batch in &batches {
-                        delivered.insert(
-                            batch.bucket().clone(),
-                            OffsetAndMetadata::new(
-                                batch.base_offset() + batch.batch().num_rows() as i64,
-                            ),
-                        );
-                    }
-                }
+                self.record_poll_progress(&batches.consumed_up_to_offsets);
                 return Ok(batches);
             }
 
@@ -1487,9 +1485,7 @@ impl RecordBatchLogScanner {
             return;
         }
         let table_bucket = TableBucket::new(self.inner.table_id, bucket);
-        self.inner
-            .log_scanner_status
-            .unassign_scan_buckets(from_ref(&table_bucket));
+        self.inner.unassign_bucket(&table_bucket);
     }
 
     /// Synchronous, infallible counterpart to
@@ -1502,9 +1498,7 @@ impl RecordBatchLogScanner {
         }
         let table_bucket =
             TableBucket::new_with_partition(self.inner.table_id, Some(partition_id), bucket);
-        self.inner
-            .log_scanner_status
-            .unassign_scan_buckets(from_ref(&table_bucket));
+        self.inner.unassign_bucket(&table_bucket);
     }
 }
 
@@ -4742,7 +4736,14 @@ mod tests {
         let bucket = TableBucket::new(1, 0);
         for batch_mode in [false, true] {
             // Without bootstrap servers an unnecessary metadata fetch fails deterministically.
-            let (inner, _, _) = scanner_fixture(false)?;
+            let (mut inner, _, _) = scanner_fixture(false)?;
+            let group = Arc::new(ConsumerGroup::new(
+                1,
+                ConsumerGroupOptions::new("filtered"),
+                inner.log_fetcher.conns.clone(),
+                inner.metadata.clone(),
+            ));
+            Arc::get_mut(&mut inner).unwrap().consumer_group = Some(group.clone());
             inner
                 .log_scanner_status
                 .assign_scan_bucket(bucket.clone(), 2);
@@ -4764,7 +4765,37 @@ mod tests {
                 inner.log_scanner_status.get_bucket_offset(&bucket),
                 Some(11)
             );
+            assert_eq!(group.delivered.lock()[&bucket].offset, 11);
+            inner.unsubscribe(0).await?;
+            assert!(!group.delivered.lock().contains_key(&bucket));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_explicit_offset_cannot_alias_earliest() -> Result<()> {
+        let (inner, _, _) = scanner_fixture(true)?;
+        let scanner = LogScanner { inner };
+        let bucket = TableBucket::new(1, 0);
+        scanner.subscribe(0, 7).await?;
+        let result = scanner
+            .subscribe_with_initializer(
+                from_ref(&bucket),
+                &OffsetsInitializer::offset(crate::client::EARLIEST_OFFSET),
+            )
+            .await;
+        assert!(matches!(result, Err(Error::IllegalArgument { .. })));
+        assert_eq!(
+            scanner.inner.log_scanner_status.get_bucket_offset(&bucket),
+            Some(7)
+        );
+        scanner
+            .subscribe_with_initializer(from_ref(&bucket), &OffsetsInitializer::earliest())
+            .await?;
+        assert_eq!(
+            scanner.inner.log_scanner_status.get_bucket_offset(&bucket),
+            Some(crate::client::EARLIEST_OFFSET)
+        );
         Ok(())
     }
 
