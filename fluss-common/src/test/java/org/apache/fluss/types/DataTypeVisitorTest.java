@@ -20,9 +20,19 @@ package org.apache.fluss.types;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for the {@link org.apache.fluss.types.DataTypeVisitor} interface. */
 public class DataTypeVisitorTest {
+
+    @Test
+    void testExistingVisitorRejectsVariant() {
+        DataTypeVisitor<String> visitor = new LegacyVisitor();
+        assertThat(DataTypes.INT().accept(visitor)).isEqualTo("INT");
+        assertThatThrownBy(() -> DataTypes.VARIANT().accept(visitor))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage("VARIANT is not supported by " + LegacyVisitor.class.getName());
+    }
 
     @Test
     void testDataTypeDefaultVisitor() {
@@ -44,6 +54,7 @@ public class DataTypeVisitorTest {
                     DataTypes.BINARY(10),
                     DataTypes.STRING(),
                     DataTypes.BYTES(),
+                    DataTypes.VARIANT(),
                     DataTypes.ARRAY(DataTypes.INT()),
                     DataTypes.MAP(DataTypes.INT(), DataTypes.INT()),
                     DataTypes.ROW(DataTypes.FIELD("a", DataTypes.INT()))
@@ -66,6 +77,7 @@ public class DataTypeVisitorTest {
             "BINARY(10)",
             "STRING",
             "BYTES",
+            "VARIANT",
             "ARRAY<INT>",
             "MAP<INT NOT NULL, INT>",
             "ROW<`a` INT>"
@@ -83,6 +95,105 @@ public class DataTypeVisitorTest {
         @Override
         protected String defaultMethod(DataType dataType) {
             return dataType.toString();
+        }
+    }
+
+    /** A visitor implementing only the types supported before VARIANT was introduced. */
+    private static class LegacyVisitor implements DataTypeVisitor<String> {
+
+        @Override
+        public String visit(CharType charType) {
+            return charType.asSerializableString();
+        }
+
+        @Override
+        public String visit(StringType stringType) {
+            return stringType.asSerializableString();
+        }
+
+        @Override
+        public String visit(BooleanType booleanType) {
+            return booleanType.asSerializableString();
+        }
+
+        @Override
+        public String visit(BinaryType binaryType) {
+            return binaryType.asSerializableString();
+        }
+
+        @Override
+        public String visit(BytesType bytesType) {
+            return bytesType.asSerializableString();
+        }
+
+        @Override
+        public String visit(DecimalType decimalType) {
+            return decimalType.asSerializableString();
+        }
+
+        @Override
+        public String visit(TinyIntType tinyIntType) {
+            return tinyIntType.asSerializableString();
+        }
+
+        @Override
+        public String visit(SmallIntType smallIntType) {
+            return smallIntType.asSerializableString();
+        }
+
+        @Override
+        public String visit(IntType intType) {
+            return intType.asSerializableString();
+        }
+
+        @Override
+        public String visit(BigIntType bigIntType) {
+            return bigIntType.asSerializableString();
+        }
+
+        @Override
+        public String visit(FloatType floatType) {
+            return floatType.asSerializableString();
+        }
+
+        @Override
+        public String visit(DoubleType doubleType) {
+            return doubleType.asSerializableString();
+        }
+
+        @Override
+        public String visit(DateType dateType) {
+            return dateType.asSerializableString();
+        }
+
+        @Override
+        public String visit(TimeType timeType) {
+            return timeType.asSerializableString();
+        }
+
+        @Override
+        public String visit(TimestampType timestampType) {
+            return timestampType.asSerializableString();
+        }
+
+        @Override
+        public String visit(LocalZonedTimestampType localZonedTimestampType) {
+            return localZonedTimestampType.asSerializableString();
+        }
+
+        @Override
+        public String visit(ArrayType arrayType) {
+            return arrayType.asSerializableString();
+        }
+
+        @Override
+        public String visit(MapType mapType) {
+            return mapType.asSerializableString();
+        }
+
+        @Override
+        public String visit(RowType rowType) {
+            return rowType.asSerializableString();
         }
     }
 }
