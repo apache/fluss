@@ -17,8 +17,8 @@
 
 use crate::client::metadata::Metadata;
 use crate::error::{Error, Result};
-use crate::rpc::RpcClient;
 use crate::rpc::message::GetSecurityTokenRequest;
+use crate::rpc::{RpcClient, RpcError};
 use log::{debug, info, warn};
 use parking_lot::RwLock;
 use serde::Deserialize;
@@ -32,6 +32,8 @@ use tokio::task::JoinHandle;
 const DEFAULT_TOKEN_RENEWAL_RATIO: f64 = 0.8;
 /// Default retry backoff when token fetch fails
 const DEFAULT_RENEWAL_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const CREDENTIALS_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Minimum delay between refreshes
 const MIN_RENEWAL_DELAY: Duration = Duration::from_secs(1);
 /// Maximum delay between refreshes (7 days) - prevents overflow and ensures periodic refresh
@@ -43,6 +45,50 @@ const DEFAULT_NON_EXPIRING_REFRESH_INTERVAL: Duration = Duration::from_secs(7 * 
 /// - `None` = not yet fetched, should wait
 /// - `Some(HashMap)` = fetched (may be empty if no auth needed)
 pub type CredentialsReceiver = watch::Receiver<Option<HashMap<String, String>>>;
+
+#[derive(Clone)]
+pub(crate) struct RemoteStorageCredentials {
+    pub(super) properties: CredentialsReceiver,
+    pub(super) initial_error: watch::Receiver<Option<Arc<Error>>>,
+}
+
+impl RemoteStorageCredentials {
+    pub(crate) async fn get(&mut self) -> Result<HashMap<String, String>> {
+        let result = tokio::time::timeout(CREDENTIALS_WAIT_TIMEOUT, async {
+            tokio::select! {
+                biased;
+                result = self.properties.wait_for(Option::is_some) => {
+                    result.map(|props| Ok(props.as_ref().unwrap().clone()))
+                }
+                result = self.initial_error.wait_for(Option::is_some) => {
+                    result.map(|error| {
+                        let error = error.as_ref().unwrap();
+                        Err(match error.as_ref() {
+                            Error::FlussAPIError { api_error } => Error::FlussAPIError {
+                                api_error: api_error.clone(),
+                            },
+                            _ => Error::UnexpectedError {
+                                message: "Failed to obtain remote storage credentials".into(),
+                                source: Some(Box::new(Arc::clone(error))),
+                            },
+                        })
+                    })
+                }
+            }
+        })
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("Timed out after {CREDENTIALS_WAIT_TIMEOUT:?} waiting for remote storage credentials"),
+            )
+        })?;
+        result.map_err(|_| Error::UnexpectedError {
+            message: "Remote storage credential manager stopped".into(),
+            source: None,
+        })?
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct Credentials {
@@ -145,6 +191,7 @@ pub struct SecurityTokenManager {
     credentials_tx: watch::Sender<Option<HashMap<String, String>>>,
     /// Watch channel receiver (kept to allow cloning for new subscribers)
     credentials_rx: watch::Receiver<Option<HashMap<String, String>>>,
+    initial_error: watch::Sender<Option<Arc<Error>>>,
     /// Handle to the background refresh task
     task_handle: RwLock<Option<JoinHandle<()>>>,
     /// Sender to signal shutdown
@@ -161,6 +208,7 @@ impl SecurityTokenManager {
             renewal_retry_backoff: DEFAULT_RENEWAL_RETRY_BACKOFF,
             credentials_tx,
             credentials_rx,
+            initial_error: watch::Sender::new(None),
             task_handle: RwLock::new(None),
             shutdown_tx: RwLock::new(None),
         }
@@ -171,6 +219,13 @@ impl SecurityTokenManager {
     /// Consumers can call `receiver.borrow()` to get the current value.
     pub fn subscribe(&self) -> CredentialsReceiver {
         self.credentials_rx.clone()
+    }
+
+    pub(crate) fn subscribe_for_download(&self) -> RemoteStorageCredentials {
+        RemoteStorageCredentials {
+            properties: self.subscribe(),
+            initial_error: self.initial_error.subscribe(),
+        }
     }
 
     /// Start the background token refresh task.
@@ -189,6 +244,7 @@ impl SecurityTokenManager {
         let token_renewal_ratio = self.token_renewal_ratio;
         let renewal_retry_backoff = self.renewal_retry_backoff;
         let credentials_tx = self.credentials_tx.clone();
+        let initial_error = self.initial_error.clone();
 
         let handle = tokio::spawn(async move {
             Self::token_refresh_loop(
@@ -197,6 +253,7 @@ impl SecurityTokenManager {
                 token_renewal_ratio,
                 renewal_retry_backoff,
                 credentials_tx,
+                initial_error,
                 shutdown_rx,
             )
             .await;
@@ -223,13 +280,21 @@ impl SecurityTokenManager {
         token_renewal_ratio: f64,
         renewal_retry_backoff: Duration,
         credentials_tx: watch::Sender<Option<HashMap<String, String>>>,
+        initial_error: watch::Sender<Option<Arc<Error>>>,
         mut shutdown_rx: oneshot::Receiver<()>,
     ) {
         info!("Starting token refresh loop");
 
         loop {
-            // Fetch token and send to channel
-            let result = Self::fetch_token(&rpc_client, &metadata).await;
+            let result = tokio::select! {
+                biased;
+                _ = &mut shutdown_rx => break,
+                result = tokio::time::timeout(TOKEN_REQUEST_TIMEOUT, Self::fetch_token(&rpc_client, &metadata)) => {
+                    result.unwrap_or_else(|_| Err(RpcError::ConnectionError(
+                        format!("Remote storage token request timed out after {TOKEN_REQUEST_TIMEOUT:?}"),
+                    ).into()))
+                }
+            };
 
             let next_delay = match result {
                 Ok((props, expiration_time)) => {
@@ -237,6 +302,7 @@ impl SecurityTokenManager {
                     if let Err(e) = credentials_tx.send(Some(props)) {
                         debug!("No active subscribers for credentials update: {e:?}");
                     }
+                    initial_error.send_replace(None);
 
                     // Calculate next renewal delay based on expiration time
                     if let Some(exp_time) = expiration_time {
@@ -253,6 +319,10 @@ impl SecurityTokenManager {
                     warn!(
                         "Failed to obtain security token: {e:?}, will retry in {renewal_retry_backoff:?}"
                     );
+                    // Preserve the last successful token while its renewal retries.
+                    if !e.is_retriable() && credentials_tx.borrow().is_none() {
+                        initial_error.send_replace(Some(Arc::new(e)));
+                    }
                     renewal_retry_backoff
                 }
             };
@@ -279,13 +349,9 @@ impl SecurityTokenManager {
         metadata: &Arc<Metadata>,
     ) -> Result<(HashMap<String, String>, Option<i64>)> {
         let cluster = metadata.get_cluster();
-        let server_node =
-            cluster
-                .get_one_available_server()
-                .ok_or_else(|| Error::UnexpectedError {
-                    message: "No tablet server available for token refresh".to_string(),
-                    source: None,
-                })?;
+        let server_node = cluster.get_one_available_server().ok_or_else(|| {
+            RpcError::ConnectionError("No tablet server available for token refresh".into())
+        })?;
 
         let conn = rpc_client.get_connection(server_node).await?;
         let request = GetSecurityTokenRequest::new();
@@ -352,6 +418,25 @@ impl Drop for SecurityTokenManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn credential_wait_times_out_and_can_recover() {
+        let (properties_tx, properties) = watch::channel(None);
+        let (_error_tx, initial_error) = watch::channel(None);
+        let mut credentials = RemoteStorageCredentials {
+            properties,
+            initial_error,
+        };
+        let start = tokio::time::Instant::now();
+
+        let error = credentials.get().await.unwrap_err();
+        assert!(matches!(error, Error::IoUnexpectedError { source, .. }
+            if source.kind() == std::io::ErrorKind::TimedOut));
+        assert_eq!(start.elapsed(), CREDENTIALS_WAIT_TIMEOUT);
+
+        properties_tx.send(Some(HashMap::new())).unwrap();
+        assert!(credentials.get().await.unwrap().is_empty());
+    }
 
     #[test]
     fn convert_hadoop_key_to_opendal_maps_known_keys() {

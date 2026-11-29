@@ -19,7 +19,9 @@ use super::FlussTable;
 use super::kv_value_decoder::{KvValueDecoder, read_schema_id};
 use super::remote_log::RemoteLogDownloader;
 use crate::SnapshotId;
-use crate::client::{ClientSchemaGetter, CredentialsReceiver, FlussAdmin, SecurityTokenManager};
+use crate::client::{
+    ClientSchemaGetter, FlussAdmin, RemoteStorageCredentials, SecurityTokenManager,
+};
 use crate::error::{Error, Result};
 use crate::metadata::{
     KvSnapshotLeaseForBucket, KvSnapshotLeaseForTable, KvSnapshotMetadata, RemotePathAndLocalFile,
@@ -274,7 +276,7 @@ impl FlussTable<'_> {
                     let directory = tempfile::Builder::new()
                         .prefix("kv-snapshot-")
                         .tempdir_in(parent)?;
-                    let mut credentials = tokens.subscribe();
+                    let mut credentials = tokens.subscribe_for_download();
                     tokens.start();
                     for file in &metadata.snapshot_files {
                         if tx.is_closed() {
@@ -504,7 +506,7 @@ impl ReadState {
 async fn download_snapshot_file(
     file: &RemotePathAndLocalFile,
     directory: &Path,
-    credentials: &mut CredentialsReceiver,
+    credentials: &mut RemoteStorageCredentials,
     slots: &Semaphore,
     caller: &mut oneshot::Sender<Result<KvSnapshotReader>>,
     read_concurrency: usize,
@@ -513,9 +515,7 @@ async fn download_snapshot_file(
     tokio::select! {
         biased;
         _ = caller.closed() => return Err(snapshot_error("Snapshot creation cancelled")),
-        result = credentials.wait_for(|value| value.is_some()) => {
-            drop(result.map_err(|e| snapshot_error(format!("Snapshot credentials unavailable: {e}")))?);
-        }
+        result = credentials.get() => drop(result?),
     }
     let _permit = tokio::select! {
         biased;
@@ -527,9 +527,7 @@ async fn download_snapshot_file(
     let props = tokio::select! {
         biased;
         _ = caller.closed() => return Err(snapshot_error("Snapshot creation cancelled")),
-        result = credentials.wait_for(|value| value.is_some()) => result
-            .map_err(|e| snapshot_error(format!("Snapshot credentials unavailable: {e}")))?
-            .clone().unwrap(),
+        result = credentials.get() => result?,
     };
     RemoteLogDownloader::download_file(
         &file.remote_path,
@@ -949,7 +947,12 @@ mod tests {
             });
             ready.await.unwrap();
             let slots = Semaphore::new(1);
-            let (_credentials_tx, mut first_credentials) = watch::channel(Some(HashMap::new()));
+            let (_credentials_tx, properties) = watch::channel(Some(HashMap::new()));
+            let (_error_tx, initial_error) = watch::channel(None);
+            let mut first_credentials = RemoteStorageCredentials {
+                properties,
+                initial_error,
+            };
             let mut second_credentials = first_credentials.clone();
             let (mut first_tx, _first_rx) = oneshot::channel();
             let (mut second_tx, second_rx) = oneshot::channel();
@@ -994,7 +997,12 @@ mod tests {
             local_file_name: "CURRENT".into(),
         };
         let slots = Semaphore::new(1);
-        let (_credentials_tx, mut credentials) = watch::channel(None);
+        let (_credentials_tx, properties) = watch::channel(None);
+        let (_error_tx, initial_error) = watch::channel(None);
+        let mut credentials = RemoteStorageCredentials {
+            properties,
+            initial_error,
+        };
         let (mut caller, receiver) = oneshot::channel();
         let mut download = Box::pin(download_snapshot_file(
             &file,

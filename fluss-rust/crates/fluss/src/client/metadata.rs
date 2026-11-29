@@ -840,6 +840,40 @@ mod tests {
         write_reply(stream, &reply).await;
     }
 
+    #[tokio::test]
+    async fn terminal_token_error_reaches_waiting_readers() {
+        use crate::client::SecurityTokenManager;
+
+        let token_api = ApiKey::GetFileSystemSecurityToken;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nodes = server_metadata(&[1], listener.local_addr().unwrap().port());
+        let cluster = Arc::new(Cluster::from_metadata_response(nodes, None).unwrap());
+        let metadata = Arc::new(Metadata::new_for_test(cluster));
+        let manager = SecurityTokenManager::new(metadata.connections.clone(), metadata);
+        let mut credentials = manager.subscribe_for_download();
+        let server = tokio::spawn(async move {
+            let mut stream =
+                accept_handshake(listener, ServerType::TabletServer, &[token_api]).await;
+            let mut reply = read_request(&mut stream, token_api).await;
+            reply[0] = 1;
+            ErrorResponse {
+                error_code: FlussError::SecurityTokenException.code(),
+                error_message: Some("Test token request failed".into()),
+            }
+            .encode(&mut reply)
+            .unwrap();
+            write_reply(&mut stream, &reply).await;
+        });
+
+        manager.start();
+        let error = tokio::time::timeout(Duration::from_secs(5), credentials.get())
+            .await
+            .expect("the credential wait should return the RPC failure without retrying first")
+            .unwrap_err();
+        assert_eq!(error.api_error(), Some(FlussError::SecurityTokenException));
+        server.await.unwrap();
+    }
+
     fn unavailable_ids(metadata: &Metadata) -> HashSet<i32> {
         metadata
             .unavailable_tablet_servers
