@@ -797,11 +797,11 @@ impl LogScannerInner {
         // where the caller drops this future.
         let _poll_guard = PollGuard::new(self);
         let deadline = tokio::time::Instant::now() + timeout;
-        if !self.restore_committed_offsets(deadline).await? {
-            return Ok(ScanRecords::empty());
-        }
         if let Some(group) = &self.consumer_group {
             group.invoke_callbacks(false);
+        }
+        if !self.restore_committed_offsets(deadline).await? {
+            return Ok(ScanRecords::empty());
         }
 
         loop {
@@ -1117,12 +1117,19 @@ impl LogScannerInner {
     fn assign_buckets_at_offsets(&self, bucket_offsets: HashMap<TableBucket, i64>) {
         let mut assignment_version = self.log_scanner_status.assignment_version.write();
         *assignment_version += 1;
+        self.log_fetcher
+            .log_fetch_buffer
+            .discard_buckets(|b| bucket_offsets.contains_key(b));
         if let Some(group) = &self.consumer_group {
             let mut delivered = group.delivered.lock();
             let mut pending = self.pending_offset_restore.lock();
-            for bucket in bucket_offsets.keys() {
+            for (bucket, &offset) in &bucket_offsets {
                 pending.remove_bucket(bucket);
-                delivered.remove(bucket);
+                if offset >= 0 {
+                    delivered.insert(bucket.clone(), OffsetAndMetadata::new(offset));
+                } else {
+                    delivered.remove(bucket);
+                }
             }
         }
         self.log_scanner_status
@@ -1131,6 +1138,9 @@ impl LogScannerInner {
 
     fn unassign_bucket(&self, bucket: &TableBucket) {
         let _assignment = self.log_scanner_status.assignment_version.write();
+        self.log_fetcher
+            .log_fetch_buffer
+            .discard_buckets(|b| b == bucket);
         self.log_scanner_status
             .unassign_scan_buckets(from_ref(bucket));
         if let Some(group) = &self.consumer_group {
@@ -1195,11 +1205,11 @@ impl LogScannerInner {
     async fn poll_batches(self: &Arc<Self>, timeout: Duration) -> Result<PolledBatches> {
         let _poll_guard = PollGuard::new(self);
         let deadline = tokio::time::Instant::now() + timeout;
-        if !self.restore_committed_offsets(deadline).await? {
-            return Ok(PolledBatches::default());
-        }
         if let Some(group) = &self.consumer_group {
             group.invoke_callbacks(false);
+        }
+        if !self.restore_committed_offsets(deadline).await? {
+            return Ok(PolledBatches::default());
         }
 
         loop {
@@ -3500,6 +3510,27 @@ mod tests {
                 .map(|r| r.offset())
                 .collect())
         }
+    }
+
+    #[tokio::test]
+    async fn seek_discards_buffered_offset_error() -> Result<()> {
+        let (inner, _, _) = scanner_fixture(true)?;
+        let bucket = TableBucket::new(1, 0);
+        change_subscription(&inner, false, Some(8)).await?;
+        let error = FlussError::LogOffsetOutOfRangeException;
+        inner.log_fetcher.log_fetch_buffer.add_api_error(
+            bucket.clone(),
+            error.to_api_error(None),
+            LogFetcher::describe_fetch_error(error, &bucket, 8, "expired"),
+            8,
+        );
+        change_subscription(&inner, false, Some(20)).await?;
+        assert!(inner.log_fetcher.collect_fetches().await?.is_empty());
+        assert_eq!(
+            inner.log_scanner_status.get_bucket_offset(&bucket),
+            Some(20)
+        );
+        Ok(())
     }
 
     #[tokio::test]

@@ -211,6 +211,12 @@ async fn explicit_and_polled_offsets_restore_without_committing_prefetch() {
         .unwrap();
     assert_eq!(saved[&bucket], Some(OffsetAndMetadata::new(3)));
     assert_eq!(saved[&other_bucket], None);
+    restored.subscribe(0, 6).await.unwrap();
+    success(restored.commit_sync().await.unwrap());
+    assert_eq!(
+        admin.get_consumer_offsets(&group, buckets).await.unwrap()[&bucket],
+        Some(OffsetAndMetadata::new(6))
+    );
     admin.drop_table(&other_path, false).await.unwrap();
     admin.drop_table(&path, false).await.unwrap();
     connection.close(Duration::from_secs(10)).await.unwrap();
@@ -344,7 +350,7 @@ async fn partition_commits_keep_partial_failures_and_missing_positions_distinct(
 }
 
 #[tokio::test]
-async fn arrow_commits_track_delivered_batches_and_forget_progress_after_seek() {
+async fn arrow_commits_track_delivered_batches_and_explicit_seek_positions() {
     let connection = connection().await;
     let admin = connection.get_admin().unwrap();
     let (path, bucket) = log_table(&connection).await;
@@ -379,10 +385,10 @@ async fn arrow_commits_track_delivered_batches_and_forget_progress_after_seek() 
         Some(OffsetAndMetadata::new(8))
     );
     scanner.subscribe(0, 0).await.unwrap();
-    assert!(scanner.commit_sync().await.unwrap().is_empty());
+    success(scanner.commit_sync().await.unwrap());
     assert_eq!(
         admin.get_consumer_offsets(&group, buckets).await.unwrap()[&bucket],
-        Some(OffsetAndMetadata::new(8))
+        Some(OffsetAndMetadata::new(0))
     );
     admin.drop_table(&path, false).await.unwrap();
     connection.close(Duration::from_secs(10)).await.unwrap();

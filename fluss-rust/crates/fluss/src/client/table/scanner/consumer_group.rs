@@ -149,7 +149,7 @@ macro_rules! group_methods {
                 self.inner.subscribe_from_committed(buckets)
             }
 
-            /// Commits progress from completed polls, including ranges skipped by the filter.
+            /// Commits explicit nonnegative start positions or progress from completed polls, including filtered ranges.
             /// Process all returned records first; use `commit_offsets_async` for partial batches.
             /// Call from a Tokio runtime. Drive subscriptions, seeks and polls from one consumer task.
             /// Ready callbacks run on subsequent polls, commits or explicit close, in submission order.
@@ -193,7 +193,7 @@ macro_rules! group_methods {
                 }
             }
 
-            /// Awaits persistence of the positions delivered by completed polls.
+            /// Awaits persistence of the current positions, including explicitly assigned offsets.
             /// Inspect every bucket result even when the request succeeds.
             pub async fn commit_sync(
                 &self,
@@ -247,6 +247,40 @@ mod poll_tests {
         Arc::get_mut(&mut scanner).unwrap().consumer_group = Some(Arc::new(group));
         let bucket = TableBucket::new(1, 0);
         scanner.subscribe_from_committed(std::slice::from_ref(&bucket))?;
+        // A pending restore must not hold a completed commit callback behind it.
+        let (sent, mut received) = tokio::sync::oneshot::channel();
+        scanner.group()?.enqueue_callback(
+            HashMap::from([(bucket.clone(), OffsetAndMetadata::new(-1))]),
+            move |result| {
+                let _ = sent.send(result.is_err());
+            },
+        )?;
+        scanner.pending_offset_restore.lock().lookup = Some(tokio::spawn(std::future::pending()));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                assert!(
+                    scanner
+                        .poll_records(Duration::ZERO)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+                if let Ok(rejected) = received.try_recv() {
+                    assert!(rejected);
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        scanner
+            .pending_offset_restore
+            .lock()
+            .lookup
+            .take()
+            .unwrap()
+            .abort();
         let offsets = HashMap::from([(bucket.clone(), 42)]);
         let lookup = tokio::spawn(async move { Ok(offsets) });
         while !lookup.is_finished() {

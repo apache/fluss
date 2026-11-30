@@ -143,13 +143,15 @@ fn timeout_error() -> Error {
 }
 
 fn routing_error(error: &Error) -> bool {
+    error.api_error().is_some_and(is_owner_error)
+}
+
+fn is_owner_error(error: FlussError) -> bool {
     matches!(
-        error.api_error(),
-        Some(
-            FlussError::ConsumerGroupOwnerLoading
-                | FlussError::ConsumerGroupOwnerNotAvailable
-                | FlussError::NotConsumerGroupOwner
-        )
+        error,
+        FlussError::ConsumerGroupOwnerLoading
+            | FlussError::ConsumerGroupOwnerNotAvailable
+            | FlussError::NotConsumerGroupOwner
     )
 }
 
@@ -308,16 +310,14 @@ impl ConsumerGroup {
         Ok(PendingCommit(response))
     }
 
-    async fn commit(
+    fn commit_request(
         &self,
-        offsets: HashMap<TableBucket, OffsetAndMetadata>,
-    ) -> std::result::Result<OffsetCommitResult, OffsetCommitError> {
+        offsets: &HashMap<TableBucket, OffsetAndMetadata>,
+    ) -> Result<proto::CommitConsumerOffsetsRequest> {
         let mut requested = Vec::with_capacity(offsets.len());
-        for (bucket, value) in &offsets {
+        for (bucket, value) in offsets {
             if value.offset < 0 {
-                return Err(OffsetCommitError::Rejected(invalid(
-                    "Committed offset must be nonnegative",
-                )));
+                return Err(invalid("Committed offset must be nonnegative"));
             }
             requested.push(proto::PbCommitConsumerOffsetsRequestBucket {
                 partition_id: bucket.partition_id(),
@@ -326,7 +326,7 @@ impl ConsumerGroup {
                 metadata: value.metadata.clone(),
             });
         }
-        let request = proto::CommitConsumerOffsetsRequest {
+        Ok(proto::CommitConsumerOffsetsRequest {
             group_id: self.client.options.group_id.clone(),
             tables: if requested.is_empty() {
                 Vec::new()
@@ -336,7 +336,16 @@ impl ConsumerGroup {
                     buckets: requested,
                 }]
             },
-        };
+        })
+    }
+
+    async fn commit(
+        &self,
+        offsets: HashMap<TableBucket, OffsetAndMetadata>,
+    ) -> std::result::Result<OffsetCommitResult, OffsetCommitError> {
+        let mut request = self
+            .commit_request(&offsets)
+            .map_err(OffsetCommitError::Rejected)?;
         let mut late = self.late_writes.lock().await;
         if offsets.iter().any(|(bucket, next)| {
             late.get(bucket).is_some_and(|old| {
@@ -347,10 +356,11 @@ impl ConsumerGroup {
             return Err(OffsetCommitError::NeedsRecovery);
         }
         let mut attempt = CommitAttempt {
-            offsets: &offsets,
+            offsets,
             late: &mut late,
             started: false,
         };
+        let mut outcomes = HashMap::new();
         let mut lost_reply = false;
         let result = tokio::time::timeout(self.client.options.timeout, async {
             loop {
@@ -368,22 +378,47 @@ impl ConsumerGroup {
                     }
                     Err(error) => Err(RequestFailure::NotSent(error)),
                 };
+                let mut rediscover = true;
                 match response {
                     Ok(response) => {
-                        let mut results = decode_commit(response, &offsets)?;
+                        let results = decode_commit(response, &attempt.offsets)?;
                         attempt.started = false;
-                        for (bucket, outcome) in &mut results {
-                            match outcome {
-                                OffsetCommitOutcome::Unknown(_) => {
-                                    attempt.remember(bucket);
+                        rediscover = false;
+                        for (bucket, mut outcome) in results {
+                            let retry = match &outcome {
+                                OffsetCommitOutcome::Unknown(e)
+                                    if is_owner_error(FlussError::for_code(e.code)) =>
+                                {
+                                    rediscover = true;
+                                    true
                                 }
-                                OffsetCommitOutcome::Rejected(error) if lost_reply => {
-                                    *outcome = OffsetCommitOutcome::Unknown(error.clone());
+                                OffsetCommitOutcome::Rejected(e) => e.is_retriable(),
+                                _ => false,
+                            };
+                            // A rejection only describes this attempt. An earlier reply may have
+                            // been lost, or leadership may have changed after the local append.
+                            if let OffsetCommitOutcome::Rejected(e) = &outcome {
+                                if lost_reply
+                                    || matches!(
+                                        outcomes.get(&bucket),
+                                        Some(OffsetCommitOutcome::Unknown(_))
+                                    )
+                                {
+                                    outcome = OffsetCommitOutcome::Unknown(e.clone());
                                 }
-                                _ => {}
                             }
+                            if !retry {
+                                if matches!(outcome, OffsetCommitOutcome::Unknown(_)) {
+                                    attempt.remember(&bucket);
+                                }
+                                attempt.offsets.remove(&bucket);
+                            }
+                            outcomes.insert(bucket, outcome);
                         }
-                        return Ok(results);
+                        if attempt.offsets.is_empty() {
+                            return Ok(());
+                        }
+                        request = self.commit_request(&attempt.offsets)?;
                     }
                     Err(RequestFailure::NotSent(error)) => {
                         attempt.started = false;
@@ -410,24 +445,56 @@ impl ConsumerGroup {
                     }
                     Err(RequestFailure::MaybeSent(error)) => return Err(error),
                 }
-                self.client.invalidate_owner();
+                if rediscover {
+                    self.client.invalidate_owner();
+                }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         })
-        .await
-        .unwrap_or_else(|_| {
-            // A stale owner may never finish the handshake, even before a commit is sent.
+        .await;
+        let timed_out = result.is_err();
+        let result = result.unwrap_or_else(|_| {
             self.client.invalidate_owner();
-            Err(timeout_error())
+            Err(FlussError::RequestTimeOut
+                .to_api_error(Some(timeout_error().to_string()))
+                .into())
         });
-        result.map_err(|error| {
-            if attempt.started || lost_reply {
+        if let Err(error) = result {
+            let uncertain = attempt.started || lost_reply;
+            if uncertain {
                 self.client.invalidate_owner();
-                OffsetCommitError::Unknown(error)
-            } else {
-                OffsetCommitError::Rejected(error)
             }
-        })
+            if outcomes.is_empty() {
+                return Err(if uncertain {
+                    OffsetCommitError::Unknown(error)
+                } else {
+                    OffsetCommitError::Rejected(error)
+                });
+            }
+            // A retry failed at request level. Keep the outcomes already returned for other buckets.
+            let cause = match error {
+                Error::FlussAPIError { api_error } => api_error,
+                other => FlussError::UnknownServerError.to_api_error(Some(other.to_string())),
+            };
+            for (bucket, offset) in &attempt.offsets {
+                let prior_unknown =
+                    matches!(outcomes.get(bucket), Some(OffsetCommitOutcome::Unknown(_)));
+                if uncertain || prior_unknown {
+                    attempt.late.insert(bucket.clone(), offset.clone());
+                }
+                // Between attempts the last bucket response is more useful than a local timeout.
+                if timed_out && !uncertain {
+                    continue;
+                }
+                let outcome = if uncertain || prior_unknown {
+                    OffsetCommitOutcome::Unknown(cause.clone())
+                } else {
+                    OffsetCommitOutcome::Rejected(cause.clone())
+                };
+                outcomes.insert(bucket.clone(), outcome);
+            }
+        }
+        Ok(outcomes)
     }
 }
 
@@ -514,6 +581,9 @@ impl ConsumerGroupClient {
         &self,
         buckets: &[TableBucket],
     ) -> Result<HashMap<TableBucket, Option<OffsetAndMetadata>>> {
+        if buckets.is_empty() {
+            return Ok(HashMap::new());
+        }
         let mut requested: HashMap<i64, Vec<proto::PbGetConsumerOffsetsRequestBucket>> =
             HashMap::new();
         let expected: HashSet<_> = buckets.iter().cloned().collect();
@@ -575,7 +645,7 @@ impl ConsumerGroupClient {
 // Retain only the highest potentially late position per affected bucket. A later ACK
 // is not a fence. Dropping a request after its socket write began is ambiguous too.
 struct CommitAttempt<'a> {
-    offsets: &'a HashMap<TableBucket, OffsetAndMetadata>,
+    offsets: HashMap<TableBucket, OffsetAndMetadata>,
     late: &'a mut HashMap<TableBucket, OffsetAndMetadata>,
     started: bool,
 }
@@ -587,9 +657,8 @@ impl CommitAttempt<'_> {
     }
 
     fn remember_all(&mut self) {
-        for bucket in self.offsets.keys() {
-            self.remember(bucket);
-        }
+        self.late
+            .extend(self.offsets.iter().map(|(b, v)| (b.clone(), v.clone())));
     }
 }
 
@@ -671,9 +740,15 @@ fn decode_commit(
                 None => OffsetCommitOutcome::Committed,
                 Some(code) => {
                     let error = api_error(code, bucket.error_message);
-                    // Metadata validation happens before the append. Other write errors may
-                    // follow a successful local append, even when replication did not finish.
-                    if code == 80 {
+                    // These gates reject the batch before append; replication and storage
+                    // errors from later stages do not establish that the offset was not written.
+                    if matches!(
+                        FlussError::for_code(code),
+                        FlussError::ConsumerOffsetMetadataTooLarge
+                            | FlussError::NotEnoughReplicasException
+                            | FlussError::DiskWriteLocked
+                            | FlussError::StorageBackpressureException
+                    ) {
                         OffsetCommitOutcome::Rejected(error)
                     } else {
                         OffsetCommitOutcome::Unknown(error)

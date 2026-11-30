@@ -87,7 +87,7 @@ fn response_validation_keeps_missing_offsets_and_partial_failures_distinct() {
 }
 
 enum Reply {
-    Ack,
+    BucketErrors(Vec<(i32, FlussError)>),
     Reject(i32),
     Disconnect,
     Withhold,
@@ -151,9 +151,9 @@ impl CommitPeer {
                                 let request =
                                     proto::CommitConsumerOffsetsRequest::decode(&frame[8..])
                                         .unwrap();
-                                let bucket = &request.tables[0].buckets[0];
-                                log.lock().push(bucket.offset);
-                                match script.lock().pop_front().unwrap_or(Reply::Ack) {
+                                let table = &request.tables[0];
+                                log.lock().extend(table.buckets.iter().map(|b| b.offset));
+                                match script.lock().pop_front().unwrap_or_else(|| Reply::BucketErrors(Vec::new())) {
                                     Reply::Disconnect => break,
                                     Reply::Withhold => continue,
                                     Reply::Reject(code) => {
@@ -164,15 +164,14 @@ impl CommitPeer {
                                         }
                                         .encode_to_vec()
                                     }
-                                    Reply::Ack => proto::CommitConsumerOffsetsResponse {
+                                    Reply::BucketErrors(errors) => proto::CommitConsumerOffsetsResponse {
                                         tables: vec![proto::PbCommitConsumerOffsetsResponseTable {
-                                            table_id: request.tables[0].table_id,
-                                            buckets: vec![
-                                                proto::PbCommitConsumerOffsetsResponseBucket {
-                                                    bucket_id: bucket.bucket_id,
-                                                    ..Default::default()
-                                                },
-                                            ],
+                                            table_id: table.table_id,
+                                            buckets: table.buckets.iter().map(|b| proto::PbCommitConsumerOffsetsResponseBucket {
+                                                bucket_id: b.bucket_id,
+                                                error_code: errors.iter().find(|(id, _)| *id == b.bucket_id).map(|(_, e)| e.code()),
+                                                ..Default::default()
+                                            }).collect(),
                                         }],
                                     }
                                     .encode_to_vec(),
@@ -238,6 +237,133 @@ async fn commit_rediscovers_the_owner_after_it_moves() {
     new.commit(10).await.unwrap();
     assert_eq!(*old.received.lock(), [10]);
     assert_eq!(*new.received.lock(), [10]);
+}
+
+#[tokio::test]
+async fn bucket_owner_move_retries_only_the_redirected_bucket() {
+    let old = CommitPeer::start([Reply::BucketErrors(vec![(
+        1,
+        FlussError::ConsumerGroupOwnerNotAvailable,
+    )])])
+    .await;
+    let new = CommitPeer::start([]).await;
+    *new.group.client.owner.lock() = Some(old.group.client.owner().await.unwrap());
+    let offsets = HashMap::from([
+        (TableBucket::new(1, 0), OffsetAndMetadata::new(10)),
+        (TableBucket::new(1, 1), OffsetAndMetadata::new(20)),
+    ]);
+    let results = new.group.commit_sync(offsets).await.unwrap();
+    assert_eq!(results.len(), 2);
+    assert!(
+        results
+            .values()
+            .all(|r| matches!(r, OffsetCommitOutcome::Committed))
+    );
+    assert_eq!(*new.received.lock(), [20]);
+}
+
+#[tokio::test]
+async fn bucket_admission_errors_retry_on_the_same_owner_but_after_append_is_unknown() {
+    use FlussError::*;
+    let owner = CommitPeer::start([
+        Reply::BucketErrors(vec![
+            (0, DiskWriteLocked),
+            (1, NotEnoughReplicasAfterAppendException),
+        ]),
+        Reply::BucketErrors(vec![(0, NotEnoughReplicasException)]),
+        Reply::BucketErrors(vec![(0, StorageBackpressureException)]),
+    ])
+    .await;
+    let bootstrap = CommitPeer::start([]).await;
+    *bootstrap.group.client.owner.lock() = Some(owner.group.client.owner().await.unwrap());
+    let a = TableBucket::new(1, 0);
+    let b = TableBucket::new(1, 1);
+    let results = bootstrap
+        .group
+        .commit_sync(HashMap::from([
+            (a.clone(), OffsetAndMetadata::new(10)),
+            (b.clone(), OffsetAndMetadata::new(20)),
+        ]))
+        .await
+        .unwrap();
+    assert!(matches!(results[&a], OffsetCommitOutcome::Committed));
+    assert!(
+        matches!(&results[&b], OffsetCommitOutcome::Unknown(e) if e.code == NotEnoughReplicasAfterAppendException.code())
+    );
+    assert_eq!(&owner.received.lock()[2..], [10, 10, 10]);
+    assert!(bootstrap.received.lock().is_empty());
+    assert!(matches!(
+        bootstrap
+            .group
+            .commit_sync(HashMap::from([(b, OffsetAndMetadata::new(0))]))
+            .await,
+        Err(OffsetCommitError::NeedsRecovery)
+    ));
+}
+
+#[tokio::test]
+async fn bucket_retry_keeps_uncertainty_only_for_the_redirected_offset() {
+    use FlussError::*;
+    let old = CommitPeer::start([Reply::BucketErrors(vec![
+        (0, StorageBackpressureException),
+        (1, NotConsumerGroupOwner),
+    ])])
+    .await;
+    let new = CommitPeer::start([Reply::Reject(48)]).await;
+    *new.group.client.owner.lock() = Some(old.group.client.owner().await.unwrap());
+    let a = TableBucket::new(1, 0);
+    let b = TableBucket::new(1, 1);
+    let results = new
+        .group
+        .commit_sync(HashMap::from([
+            (a.clone(), OffsetAndMetadata::new(10)),
+            (b.clone(), OffsetAndMetadata::new(20)),
+        ]))
+        .await
+        .unwrap();
+    assert!(matches!(&results[&a], OffsetCommitOutcome::Rejected(e) if e.code == 48));
+    assert!(matches!(&results[&b], OffsetCommitOutcome::Unknown(e) if e.code == 48));
+    assert!(matches!(
+        new.commit(0).await.unwrap()[&a],
+        OffsetCommitOutcome::Committed
+    ));
+    assert!(matches!(
+        new.group
+            .commit_sync(HashMap::from([(b, OffsetAndMetadata::new(0))]))
+            .await,
+        Err(OffsetCommitError::NeedsRecovery)
+    ));
+}
+
+#[tokio::test]
+async fn failed_retry_keeps_acknowledged_buckets_and_lost_reply_uncertainty() {
+    let old = CommitPeer::start([Reply::BucketErrors(vec![(
+        1,
+        FlussError::NotConsumerGroupOwner,
+    )])])
+    .await;
+    let new = CommitPeer::start([Reply::Disconnect, Reply::Reject(48)]).await;
+    *new.group.client.owner.lock() = Some(old.group.client.owner().await.unwrap());
+    let a = TableBucket::new(1, 0);
+    let b = TableBucket::new(1, 1);
+    let results = new
+        .group
+        .commit_sync(HashMap::from([
+            (a.clone(), OffsetAndMetadata::new(10)),
+            (b.clone(), OffsetAndMetadata::new(20)),
+        ]))
+        .await
+        .unwrap();
+    assert!(matches!(results[&a], OffsetCommitOutcome::Committed));
+    assert!(matches!(&results[&b], OffsetCommitOutcome::Unknown(e) if e.code == 48));
+    assert!(matches!(
+        new.group
+            .commit_sync(HashMap::from([(b, OffsetAndMetadata::new(0))]))
+            .await,
+        Err(OffsetCommitError::NeedsRecovery)
+    ));
+    new.commit(0).await.unwrap();
+    assert_eq!(*new.received.lock(), [20, 20, 0]);
 }
 
 #[tokio::test]
@@ -402,4 +528,19 @@ async fn enqueue_without_runtime_returns_an_error() {
         .unwrap();
     assert!(matches!(result, Err(Error::IllegalArgument { .. })));
     peer.commit(10).await.unwrap();
+}
+
+#[tokio::test]
+async fn empty_admin_selections_complete_without_a_server() {
+    let admin = crate::client::FlussAdmin::new(
+        Arc::new(RpcClient::new()),
+        Arc::new(Metadata::new_for_test(Default::default())),
+    );
+    assert!(
+        admin
+            .get_consumer_offsets("group", &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
