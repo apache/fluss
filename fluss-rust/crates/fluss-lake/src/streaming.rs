@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Fixed-scope snapshot bootstrap followed by the logical Fluss changelog.
+//! Snapshot bootstrap followed by the logical Fluss changelog.
 
 use crate::error::execution_client_error;
 use crate::executor::{PhysicalProjection, predicate_evaluation_error};
@@ -28,30 +28,51 @@ use fluss::record::{ChangeType, ScanBatch};
 use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
 use prost::Message;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Duration;
 
-/// Progress after a committed bootstrap. Persist both fields with the sink output.
-#[derive(Clone, Debug)]
-pub struct UnionReadCheckpoint {
-    /// Identity of the frozen boundary, exact filter, and ordered output columns.
-    pub view_digest: [u8; 32],
-    /// Next unread offset per bucket, including advances from empty output batches.
-    pub next_offsets: HashMap<TableBucket, i64>,
-}
+mod bootstrap;
+mod checkpoint;
+pub use checkpoint::UnionReadCheckpoint;
+mod discovery;
+pub use bootstrap::BootstrapTask;
 
 /// Initial import and subsequent changes for the captured buckets.
+#[non_exhaustive]
 pub enum UnionReadEvent {
     /// Rows in the bounded view. Stage these until the bootstrap is complete.
-    Snapshot(RecordBatch),
+    Snapshot {
+        task: BootstrapTask,
+        batch: RecordBatch,
+    },
+    /// All rows of this task were emitted. Commit its staging data with this token
+    /// to skip the task if bootstrap is interrupted before the global marker.
+    SnapshotTaskFinished(BootstrapTask),
+    /// A source batch used a newer schema. Output still uses the captured schema.
+    SchemaChanged { captured: i32, observed: i32 },
     /// All snapshot rows have been emitted. Commit them with these next offsets.
     SnapshotFinished(UnionReadCheckpoint),
     /// Commit all batches and their exclusive source offsets together. Progress can
-    /// advance even when no row passes the predicate.
+    /// advance even when no row passes the predicate. Merge these offsets into the
+    /// checkpoint: buckets absent from this event retain their previous position.
     Changes {
         batches: Vec<UnionReadChangeBatch>,
         next_offsets: HashMap<TableBucket, i64>,
+    },
+    /// Stage rows from the KV baseline of a newly discovered bucket until BucketReady.
+    BucketSnapshot {
+        bucket: TableBucket,
+        batch: RecordBatch,
+    },
+    /// Publish this bucket's staged rows and insert its next offset into the checkpoint
+    /// together. For a log-only start there are no staged rows.
+    BucketReady {
+        bucket: TableBucket,
+        next_offset: i64,
     },
     /// Remove these buckets from the checkpoint. The positions are the next unread
     /// offsets, not proof that the dropped partitions were fully consumed.
@@ -69,10 +90,13 @@ pub struct UnionReadChangeBatch {
 /// Dropping the stream releases its scanner and pending bootstrap work.
 pub type UnionReadStream = BoxStream<'static, Result<UnionReadEvent>>;
 
-/// A fixed-schema, fixed-scope snapshot followed by changes to the same view.
+/// A fixed-schema snapshot followed by changes. The assignment is fixed by default.
+#[derive(Clone)]
 pub struct FlussLakeStreamReader {
     scan: FlussLakeScan,
     memory_budget: Option<Arc<dyn ReadMemoryBudget>>,
+    bootstrap_concurrency: NonZeroUsize,
+    discovery_interval: Option<Duration>,
 }
 
 impl FlussLakeScan {
@@ -81,6 +105,8 @@ impl FlussLakeScan {
         FlussLakeStreamReader {
             scan: self.clone(),
             memory_budget: None,
+            bootstrap_concurrency: NonZeroUsize::new(2).unwrap(),
+            discovery_interval: None,
         }
     }
 }
@@ -96,6 +122,9 @@ impl FlussLakeStreamReader {
         let mut digest = Sha256::new();
         digest.update(Sha256::digest(boundary.encode_to_vec()));
         digest.update(bound.filter_digest);
+        if self.discovery_interval.is_some() {
+            digest.update(b"partition-discovery");
+        }
         for index in bound
             .projection
             .unwrap_or_else(|| (0..schema.columns().len()).collect())
@@ -112,27 +141,43 @@ impl FlussLakeStreamReader {
         self
     }
 
+    /// Maximum number of active snapshot tasks in this reader. Defaults to two;
+    /// one reads sequentially. Live log polling is unaffected.
+    pub fn with_bootstrap_concurrency(mut self, limit: NonZeroUsize) -> Self {
+        self.bootstrap_concurrency = limit;
+        self
+    }
+
+    /// Discover new partitions while following a full-table or partition-predicate context.
+    /// The interval must be positive. Use a single discoverer per logical subscription;
+    /// workers assigned fixed ranges should leave discovery disabled.
+    pub fn with_partition_discovery(mut self, interval: Duration) -> Self {
+        self.discovery_interval = Some(interval);
+        self
+    }
+
     /// Bootstrap from a captured boundary; then follow from each exclusive stop.
     pub async fn start(&self, context: &FlussLakeReadContext) -> Result<UnionReadStream> {
-        let scan = &self.scan;
+        self.resume_bootstrap(context, &[]).await
+    }
+
+    /// Retry bootstrap, skipping only tasks whose output the sink durably staged.
+    /// Tokens must belong to the same view and physical plan. Discard uncommitted
+    /// task output before retrying; publish the staged view at SnapshotFinished.
+    pub async fn resume_bootstrap(
+        &self,
+        context: &FlussLakeReadContext,
+        completed: &[BootstrapTask],
+    ) -> Result<UnionReadStream> {
         let (changes, offsets) = self.follow(context, None).await?;
-        let plan = scan.plan_with_context(context).await?;
-        let mut reader = scan.new_reader();
-        if let Some(budget) = &self.memory_budget {
-            reader = reader.with_memory_budget(budget.clone());
-        }
-        let snapshot = reader.read_splits(plan.splits())?;
-        let checkpoint = UnionReadCheckpoint {
+        let cp = UnionReadCheckpoint {
             view_digest: self.view_digest(context)?,
             next_offsets: offsets,
         };
-        let marker = stream::iter([Ok(UnionReadEvent::SnapshotFinished(checkpoint))]);
+        let snapshot = self.bootstrap(context, &cp.view_digest, completed).await?;
+        let marker = stream::iter([Ok(UnionReadEvent::SnapshotFinished(cp))]);
         Ok(crate::reader::stop_after_first_error(
-            snapshot
-                .map_ok(UnionReadEvent::Snapshot)
-                .chain(marker)
-                .chain(changes)
-                .boxed(),
+            snapshot.chain(marker).chain(changes).boxed(),
         ))
     }
 
@@ -200,45 +245,31 @@ impl FlussLakeStreamReader {
                 .map(|r| (r.table_bucket().clone(), r.stop_offset()))
                 .collect()
         };
-        let offsets = if let Some(restored) = resume {
-            if restored
-                .iter()
-                .any(|(b, o)| offsets.get(b).is_none_or(|min| o < min))
-            {
-                return Err(FlussLakeError::InvalidReadContext(
-                    "invalid follow checkpoint bucket or offset".into(),
-                ));
-            }
-            if restored.len() != offsets.len() {
-                if !info.is_partitioned() {
-                    return Err(FlussLakeError::InvalidReadContext(
-                        "follow checkpoint omits a live bucket".into(),
-                    ));
-                }
-                // An omitted bucket is valid only if its original partition ID is gone.
-                let live = admin
-                    .list_partition_infos(scan.table_path())
-                    .await
-                    .map_err(|e| execution_client_error("check retired partitions", e))?;
-                context.validate_table(
-                    &admin
-                        .get_table_info(scan.table_path())
-                        .await
-                        .map_err(|e| execution_client_error("recheck follow table", e))?,
-                )?;
-                let ids: std::collections::HashSet<_> =
-                    live.iter().map(|p| p.get_partition_id()).collect();
-                if offsets.keys().any(|b| {
-                    !restored.contains_key(b) && b.partition_id().is_none_or(|id| ids.contains(&id))
-                }) {
-                    return Err(FlussLakeError::InvalidReadContext(
-                        "follow checkpoint omits a live bucket".into(),
-                    ));
-                }
-            }
-            restored
+        let discovery = self
+            .discovery_interval
+            .map(|interval| {
+                discovery::Discovery::new(
+                    self,
+                    context,
+                    &info,
+                    admin.clone(),
+                    bound.filter.clone(),
+                    interval,
+                )
+            })
+            .transpose()?;
+        let (offsets, retired) = if let Some(mut restored) = resume {
+            let retired = checkpoint::validate_offsets(
+                context,
+                &admin,
+                &offsets,
+                &mut restored,
+                discovery.as_ref(),
+            )
+            .await?;
+            (restored, retired)
         } else {
-            offsets
+            (offsets, HashMap::new())
         };
         let physical =
             PhysicalProjection::resolve(row_type, bound.projection.as_deref(), &bound.filter, &[])?;
@@ -259,9 +290,16 @@ impl FlussLakeStreamReader {
         {
             log = log.filter(filter).map_err(predicate_evaluation_error)?;
         }
-        let reader = log
+        let mut reader = log
             .create_follow_log_reader(offsets.clone())
             .map_err(|e| execution_client_error("open follow reader", e))?;
+        let discovered = if let Some(discovery) = discovery {
+            let (tx, rx) = futures::channel::mpsc::unbounded();
+            reader = reader.with_additional_assignments(rx);
+            Some(discovery.events(offsets.keys().cloned().collect(), tx))
+        } else {
+            None
+        };
         let transform = FollowBatches {
             filter: match bound.filter {
                 BoundPredicate::AlwaysTrue => None,
@@ -270,35 +308,61 @@ impl FlussLakeStreamReader {
             projection,
             max_size: scan.max_batch_size(),
         };
-        let changes =
-            stream::try_unfold((reader, transform), |(mut reader, transform)| async move {
-                let event = match reader
+        let captured = context.schema_id();
+        let changes = stream::try_unfold(
+            (reader, transform, captured),
+            move |(mut reader, transform, mut highest)| async move {
+                let Some(event) = reader
                     .next_event()
                     .await
                     .map_err(|e| execution_client_error("read live changelog", e))?
-                {
-                    None => return Ok(None),
-                    Some(FollowLogEvent::PartitionsDropped(d)) => {
-                        UnionReadEvent::PartitionsDropped(d)
+                else {
+                    return Ok(None);
+                };
+                let mut events = VecDeque::new();
+                match event {
+                    FollowLogEvent::PartitionsDropped(d) => {
+                        events.push_back(UnionReadEvent::PartitionsDropped(d))
                     }
-                    Some(FollowLogEvent::Data {
+                    FollowLogEvent::Data {
                         batches,
                         next_offsets,
-                    }) => {
+                    } => {
                         let mut output = Vec::new();
                         for batch in batches {
+                            if batch.schema_id() > highest {
+                                highest = batch.schema_id();
+                                events.push_back(UnionReadEvent::SchemaChanged {
+                                    captured,
+                                    observed: highest,
+                                });
+                            }
                             transform.apply(batch, &mut output)?;
                         }
-                        UnionReadEvent::Changes {
+                        events.push_back(UnionReadEvent::Changes {
                             batches: output,
                             next_offsets,
-                        }
+                        });
                     }
-                };
-                Ok(Some((event, (reader, transform))))
-            })
-            .boxed();
-        Ok((changes, offsets))
+                    _ => return Err(FlussLakeError::Internal("unsupported follow event".into())),
+                }
+                Ok(Some((
+                    stream::iter(events.into_iter().map(Ok)),
+                    (reader, transform, highest),
+                )))
+            },
+        )
+        .try_flatten()
+        .boxed();
+        let changes = match discovered {
+            Some(discoveries) => stream::select(changes, discoveries).boxed(),
+            None => changes,
+        };
+        let drops = (!retired.is_empty()).then_some(Ok(UnionReadEvent::PartitionsDropped(retired)));
+        Ok((
+            crate::reader::stop_after_first_error(stream::iter(drops).chain(changes).boxed()),
+            offsets,
+        ))
     }
 }
 

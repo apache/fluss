@@ -47,7 +47,9 @@ pub use append::{AppendWriter, TableAppend};
 pub use batch_scanner::LimitBatchScanner;
 pub use current_view::DeduplicateCurrentView;
 #[cfg(feature = "kv-snapshot")]
-pub use kv_snapshot::{KvSnapshotLeaseMode, KvSnapshotReader, KvSnapshotReaderOptions};
+pub use kv_snapshot::{
+    KvSnapshotLeaseMode, KvSnapshotReadLease, KvSnapshotReader, KvSnapshotReaderOptions,
+};
 pub use lookup::{LookupResult, Lookuper, PrefixKeyLookuper, TableLookup, TablePrefixLookup};
 pub use memory::{LimitedReadMemoryBudget, ReadMemoryBudget};
 pub use reader::{

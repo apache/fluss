@@ -97,7 +97,7 @@ pub(crate) fn bucket_selector<'a>(
     })
 }
 
-async fn plan_prepared(
+pub(crate) async fn plan_prepared(
     scan: &FlussLakeScan,
     context: &FlussLakeReadContext,
     table_info: &TableInfo,

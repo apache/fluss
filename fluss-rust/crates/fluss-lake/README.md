@@ -89,7 +89,7 @@ KV capture queries metadata only and does not require the `kv-snapshot` feature 
 
 ## Follow-ups
 
-Streaming discovery, progress and checkpointing require a future API; this context describes bounded reads. Query-filter accepted/remaining negotiation belongs to the adapter layer and is distinct from the exact partition scope.
+The captured context stays frozen. The streaming reader tracks later partition assignments and offsets in its checkpoint. Query-filter accepted/remaining negotiation belongs to the adapter layer and is distinct from the exact partition scope.
 
 Tables with `table.datalake.historical-partition.enabled=true` are rejected during boundary capture and import: writes to expired partitions can remain in the shared `__historical__` log before tiering and are missing from ordinary partition ranges and the lake snapshot. Shared historical-log support is tracked in [#5001](https://github.com/apache/fluss/issues/5001). Expired partitions already present in a lake snapshot remain supported when this option is disabled.
 
@@ -132,27 +132,62 @@ Without the `kv-snapshot` feature the reader rejects KV tasks before reading. An
 For an Append table, the bootstrap emits the captured lake and log rows. For a FULL PK table, it emits the reconciled current view. Once all assigned splits finish, the stream emits a single marker and follows each selected bucket from its exclusive stop offset. Writes during bootstrap are picked up from the log, in order within each bucket. Without a filter, PK changes retain the source change types.
 
 ```rust,no_run
-# use fluss_lake::{FlussLakeTable, Result};
+# use fluss_lake::FlussLakeTable;
 # use futures::TryStreamExt;
-# async fn import(table: &FlussLakeTable) -> Result<()> {
+# async fn import(table: &FlussLakeTable) -> std::result::Result<(), Box<dyn std::error::Error>> {
 let context = table.capture_read_context().await?;
 let scan = table.new_scan().new_stream();
 let mut events = scan.start(&context).await?;
 while let Some(event) = events.try_next().await? {
     use fluss_lake::UnionReadEvent::*;
     match event {
-        Snapshot(batch) => { /* stage rows */ }
+        Snapshot { task, batch } => { /* stage rows by task */ }
+        SnapshotTaskFinished(task) => { /* persist token with staged rows */ }
+        SchemaChanged { captured, observed } => { /* output schema stays fixed */ }
         SnapshotFinished(next) => { /* commit staged rows and offsets together */ }
         Changes { batches, next_offsets } => { /* apply ALL batches and commit their offsets together */ }
+        BucketSnapshot { bucket, batch } => { /* stage this new bucket's baseline */ }
+        BucketReady { bucket, next_offset } => { /* publish its staging and checkpoint this offset */ }
         PartitionsDropped(positions) => { /* remove these bucket IDs from the checkpoint */ }
+        _ => return Err("unknown stream event".into()),
     }
 }
 # Ok(()) }
 ```
 
-If bootstrap fails before its marker is committed, discard staged rows and call `start` with the original context. After committing the marker, call `resume(&context, checkpoint)` with the **next unread offset** of every selected bucket that has not been retired. Use the event's exclusive consumed offset even for a bucket that returned no rows (for example, a delete of a missing key). Restore the original context, projection and filter with the checkpoint. The checkpoint binds the original boundary, filter and ordered projection; changing the view requires a fresh bootstrap. The sink owns durable progress; the source cannot guarantee that its output was applied. Expired input is an error.
+Bootstrap reads up to two splits concurrently by default. Set `with_bootstrap_concurrency` to limit active splits per reader (one for sequential execution); snapshot batches may interleave across tasks. All tasks share the configured PK overlay memory budget. Queued KV baselines are leased before emitting snapshot rows. Holding a frozen context alone does not protect any input.
 
-Partition scopes are supported at capture. New partitions are not discovered, and an empty bucket assignment ends after bootstrap. Bootstrap has the same baseline restrictions as bounded execution and accepts the same PK memory budget.
+| Failure or restart point | Recovery |
+| --- | --- |
+| Before committing `SnapshotFinished` | Discard unfinished task output. Pass tokens durably staged with their rows to `resume_bootstrap`, or discard all staging and `start` again with the original context. If replanning changed the tasks, old task tokens are rejected. |
+| Transient failure after committing the bootstrap | Restore the original context, projection and filter. Call `resume` with the last checkpoint committed with the sink, including advances from filtered batches. |
+| Bootstrap PK overlay exceeded its memory budget | Increase the shared budget or reduce bootstrap concurrency, then retry unfinished tasks from the original context. |
+| Required snapshot or next log offset expired | The old read cannot be continued. Rebuilding a current view requires a fresh boundary and replacement of the old sink view. Missing change history cannot be recovered by skipping to the earliest retained offset. |
+| Context, table identity or query changed | Restore the original inputs if the change was accidental. A different table or view requires a new bootstrap. |
+
+The sink persists checkpoints (for example with serde JSON) atomically with its output. `Changes.next_offsets` covers only buckets that advanced: merge those entries into the last checkpoint, keeping all other positions. A schema notification reports a newer write schema observed in a delivered source batch, even if local filtering removes its rows. It carries no offsets and does not change the output schema. DDL alone is not a notification; after resume a version may be reported again.
+
+By default, a worker follows only its assigned buckets. An empty fixed assignment ends after bootstrap. For a whole partitioned table or a partition predicate, use one discoverer per subscription:
+
+```rust,no_run
+# use fluss_lake::{FlussLakeTable, Result};
+# async fn start(table: &FlussLakeTable) -> Result<()> {
+let context = table.capture_read_context().await?;
+let reader = table.new_scan().new_stream()
+    .with_partition_discovery(std::time::Duration::from_secs(60));
+let events = reader.start(&context).await?;
+# Ok(()) }
+```
+
+After the initial `SnapshotFinished`, polling the stream checks for matching partitions immediately and then at the chosen interval, even when no buckets are assigned. A listed partition whose tablet leader is not ready is retried on a later poll. A distributed engine that already assigns buckets should leave discovery disabled. The original context, output schema, filter and projection stay fixed.
+
+| Newly discovered bucket | First output and log start |
+| --- | --- |
+| Append | `BucketReady` with the earliest **retained** offset, followed by the log from that offset. Older, expired records are unavailable. |
+| FULL PK, readable KV snapshot (`kv-snapshot` feature) | Stage `BucketSnapshot` batches, then publish those rows and the snapshot's log offset together on `BucketReady`. Changes begin at that offset. |
+| FULL PK, no usable KV reader or no snapshot selected | With a complete log, `BucketReady` starts at zero. If the prefix is missing the read fails. A selected snapshot that expires or no longer joins its retained tail also fails. |
+
+If interrupted before `BucketReady` is committed, discard that bucket's staging and resume the last checkpoint; discovery initializes it again. Already committed buckets resume at their stored offsets, even if the polling interval changes. Resume with the same discovery mode. A same-name replacement is a new partition ID and cannot inherit the old cursor. A partition created and deleted entirely between listings cannot be discovered.
 
 Both phases return exactly the requested columns in order. Predicate-only columns are internal. A keyed sink should request its key columns explicitly. Each change batch contains the visible Arrow rows and, for PK tables, one source change type per row. FULL evaluates the predicate on each change image, so an update leaving the result retracts its matching old row. Streaming PK WAL is not supported.
 

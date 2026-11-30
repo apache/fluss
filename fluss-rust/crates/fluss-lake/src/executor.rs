@@ -42,6 +42,13 @@ pub(crate) struct ReadResources {
     metadata: OnceCell<TableInfo>,
     binding: std::sync::OnceLock<(fluss::TableId, i32, Arc<BoundScan>)>,
     lake_source: OnceCell<Arc<dyn crate::LakeSource>>,
+    #[cfg(feature = "kv-snapshot")]
+    pub(crate) queued_kv: std::sync::Mutex<
+        std::collections::HashMap<
+            fluss::metadata::TableBucket,
+            Arc<fluss::client::KvSnapshotReadLease>,
+        >,
+    >,
 }
 
 /// Executes a frozen task using the reader's immutable scan configuration.
@@ -155,6 +162,7 @@ async fn open_logical_stream(
                 id,
                 &physical.field_indexes,
                 pk_batch_size,
+                &resources,
             )
             .await?
         }
@@ -230,18 +238,23 @@ async fn open_kv_baseline(
     snapshot_id: i64,
     projection: &[usize],
     batch_size: usize,
+    resources: &ReadResources,
 ) -> Result<RecordBatchStream> {
-    let reader = table
-        .create_kv_snapshot_reader_with_options(
-            descriptor.table_bucket().clone(),
-            snapshot_id,
-            fluss::client::KvSnapshotReaderOptions {
-                projected_fields: Some(projection.to_vec()),
-                ..Default::default()
-            },
-        )
-        .await
-        .map_err(|error| execution_client_error("open frozen KV snapshot", error))?;
+    let bucket = descriptor.table_bucket().clone();
+    let options = fluss::client::KvSnapshotReaderOptions {
+        projected_fields: Some(projection.to_vec()),
+        ..Default::default()
+    };
+    let queued = resources.queued_kv.lock().unwrap().remove(&bucket);
+    let reader = match queued {
+        Some(guard) => guard.open_reader(table, bucket, snapshot_id, options).await,
+        None => {
+            table
+                .create_kv_snapshot_reader_with_options(bucket, snapshot_id, options)
+                .await
+        }
+    }
+    .map_err(|error| execution_client_error("open frozen KV snapshot", error))?;
     if reader.log_offset() != descriptor.start_offset() {
         return Err(FlussLakeError::InvalidReadContext(format!(
             "KV snapshot {snapshot_id} for {} ends at {}, but the frozen log range starts at {}",

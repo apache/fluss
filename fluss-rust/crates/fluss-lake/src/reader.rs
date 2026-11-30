@@ -32,7 +32,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct FlussLakeReader {
     scan: Arc<FlussLakeScan>,
-    resources: Arc<ReadResources>,
+    pub(crate) resources: Arc<ReadResources>,
     memory_budget: Option<Arc<dyn fluss::client::ReadMemoryBudget>>,
 }
 

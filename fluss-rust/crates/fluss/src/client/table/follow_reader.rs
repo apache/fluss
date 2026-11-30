@@ -20,12 +20,14 @@ use crate::client::FlussAdmin;
 use crate::error::{Error, FlussError, Result};
 use crate::metadata::TableBucket;
 use crate::record::ScanBatch;
+use futures::{FutureExt, Stream, StreamExt, stream::BoxStream};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
 
 /// Source batches and exclusive progress belong to the same poll.
+#[non_exhaustive]
 pub enum FollowLogEvent {
     /// Apply every batch before committing these next unread offsets.
     Data {
@@ -41,7 +43,8 @@ pub struct FollowLogReader {
     scanner: RecordBatchLogScanner,
     admin: Arc<FlussAdmin>,
     offsets: HashMap<TableBucket, i64>,
-    subscribed: bool,
+    pending: HashMap<TableBucket, i64>,
+    additions: Option<BoxStream<'static, (TableBucket, i64)>>,
 }
 
 impl FollowLogReader {
@@ -65,20 +68,66 @@ impl FollowLogReader {
         Ok(Self {
             scanner,
             admin,
+            pending: offsets.clone(),
             offsets,
-            subscribed: false,
+            additions: None,
         })
     }
-    /// Ends when all assigned partitions have been removed. A removed partition's
-    /// last consumed position is not a guarantee that its log was drained.
+    /// Accept additional bucket assignments between log polls without resetting active cursors.
+    /// An empty reader waits while the assignment stream is open. Reassigning an active
+    /// bucket is an error; callers must only supply new assignments with concrete offsets.
+    pub fn with_additional_assignments(
+        mut self,
+        additions: impl Stream<Item = (TableBucket, i64)> + Send + 'static,
+    ) -> Self {
+        self.additions = Some(additions.boxed());
+        self
+    }
+
+    /// Ends when there are no remaining buckets or future assignments. A removed
+    /// partition's last consumed position is not a guarantee that its log was drained.
     pub async fn next_event(&mut self) -> Result<Option<FollowLogEvent>> {
-        while !self.offsets.is_empty() {
-            let result = if self.subscribed {
+        loop {
+            while let Some(additions) = &mut self.additions {
+                let next = if self.offsets.is_empty() {
+                    Some(additions.next().await)
+                } else {
+                    additions.next().now_or_never()
+                };
+                match next {
+                    None => break,
+                    Some(None) => {
+                        self.additions = None;
+                        break;
+                    }
+                    Some(Some((bucket, offset))) => {
+                        validate_read_buckets(
+                            self.scanner.table_id(),
+                            self.scanner.is_partitioned(),
+                            |b| self.scanner.bucket_count(b.partition_id()),
+                            [&bucket],
+                        )?;
+                        if offset < 0 || self.offsets.contains_key(&bucket) {
+                            return Err(Error::IllegalArgument {
+                                message: format!(
+                                    "invalid additional assignment {bucket} at {offset}"
+                                ),
+                            });
+                        }
+                        self.pending.insert(bucket.clone(), offset);
+                        self.offsets.insert(bucket, offset);
+                    }
+                }
+            }
+            if self.offsets.is_empty() {
+                return Ok(None);
+            }
+            let result = if self.pending.is_empty() {
                 self.scanner.poll_follow().await.map(Some)
             } else {
                 let result = if self.scanner.is_partitioned() {
                     let assignments = self
-                        .offsets
+                        .pending
                         .iter()
                         .map(|(b, o)| ((b.partition_id().unwrap(), b.bucket_id()), *o))
                         .collect();
@@ -89,7 +138,7 @@ impl FollowLogReader {
                     self.scanner
                         .subscribe_buckets_for_reader(
                             &self
-                                .offsets
+                                .pending
                                 .iter()
                                 .map(|(b, o)| (b.bucket_id(), *o))
                                 .collect(),
@@ -101,9 +150,9 @@ impl FollowLogReader {
                         self.scanner.table_id(),
                         self.scanner.is_partitioned(),
                         |b| self.scanner.bucket_count(b.partition_id()),
-                        self.offsets.keys(),
+                        self.pending.keys(),
                     )?;
-                    self.subscribed = true;
+                    self.pending.clear();
                     Ok(None)
                 })
             };
@@ -150,6 +199,7 @@ impl FollowLogReader {
                         return Err(e);
                     }
                     for b in dropped.keys() {
+                        self.pending.remove(b);
                         self.scanner
                             .unsubscribe_partition_sync(b.partition_id().unwrap(), b.bucket_id());
                     }
@@ -158,6 +208,5 @@ impl FollowLogReader {
                 Err(e) => return Err(e),
             }
         }
-        Ok(None)
     }
 }

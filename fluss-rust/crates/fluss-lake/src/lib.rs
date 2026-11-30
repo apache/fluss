@@ -47,8 +47,8 @@ pub use source::{LakePlannerContext, LakeReadSemantics, LakeReaderContext, LakeS
 pub use split::FlussLakeReadSplit;
 pub use split_descriptor::FlussLakeSplitDescriptor;
 pub use streaming::{
-    FlussLakeStreamReader, UnionReadChangeBatch, UnionReadCheckpoint, UnionReadEvent,
-    UnionReadStream,
+    BootstrapTask, FlussLakeStreamReader, UnionReadChangeBatch, UnionReadCheckpoint,
+    UnionReadEvent, UnionReadStream,
 };
 pub use table::{FlussLakeScan, FlussLakeTable};
 
