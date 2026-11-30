@@ -344,21 +344,13 @@ public class CoordinatorServer extends ServerBase {
                             conf,
                             serverMetricGroup);
 
-            LakeAwarePartitionDropManager lakeAwarePartitionDropManager =
-                    new LakeAwarePartitionDropManager(
-                            metadataManager,
-                            zkClient,
-                            coordinatorChannelManager,
-                            ioExecutor,
-                            conf.get(ConfigOptions.COORDINATOR_CONTROL_REQUEST_TIMEOUT).toMillis());
             this.autoPartitionManager =
                     new AutoPartitionManager(
                             metadataCache,
                             metadataManager,
                             remoteDirDynamicLoader,
                             conf,
-                            replicaCapacityController,
-                            lakeAwarePartitionDropManager);
+                            replicaCapacityController);
 
             this.coordinatorEventProcessor =
                     new CoordinatorEventProcessor(

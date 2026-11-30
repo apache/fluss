@@ -118,6 +118,8 @@ public class CoordinatorRequestBatch {
     private final Map<Integer, Map<TableBucket, PbNotifyLakeTableOffsetReqForBucket>>
             notifyLakeTableOffsetRequestMap = new HashMap<>();
 
+    private final Map<TableBucket, Long> partitionDropCheckIds = new HashMap<>();
+
     private final CoordinatorChannelManager coordinatorChannelManager;
     private final EventManager eventManager;
     private final CoordinatorContext coordinatorContext;
@@ -215,6 +217,25 @@ public class CoordinatorRequestBatch {
             }
             throw new IllegalStateException(t);
         }
+    }
+
+    /** Adds a frozen-leader check to the existing control request batch. */
+    public void addPartitionDropCheck(
+            PhysicalTablePath path, TableBucket bucket, LeaderAndIsr role, long checkId) {
+        PbNotifyLeaderAndIsrReqForBucket request =
+                makeNotifyBucketLeaderAndIsr(
+                        new NotifyLeaderAndIsrData(
+                                path,
+                                bucket,
+                                coordinatorContext.getAssignment(bucket),
+                                role,
+                                getBucketCount(bucket),
+                                getBucketCountEpoch(bucket.getTableId())));
+        request.setFrozen(true);
+        notifyLeaderAndIsrRequestMap
+                .computeIfAbsent(role.leader(), ignored -> new HashMap<>())
+                .put(bucket, request);
+        partitionDropCheckIds.put(bucket, checkId);
     }
 
     public void addNotifyLeaderRequestForTabletServers(
@@ -475,7 +496,8 @@ public class CoordinatorRequestBatch {
                                 request.getLeader(),
                                 request.getLeaderEpoch(),
                                 request.getBucketEpoch(),
-                                rebalanceExecutionKeyResolver.apply(entry.getKey())));
+                                rebalanceExecutionKeyResolver.apply(entry.getKey()),
+                                partitionDropCheckIds.getOrDefault(entry.getKey(), 0L)));
             }
 
             // Track exactly which buckets THIS request marked as pending leader activation. Only
@@ -484,7 +506,7 @@ public class CoordinatorRequestBatch {
             for (Map.Entry<TableBucket, PbNotifyLeaderAndIsrReqForBucket> entry :
                     notifyRequestEntry.getValue().entrySet()) {
                 int leader = entry.getValue().getLeader();
-                if (leader == serverId) {
+                if (leader == serverId && !partitionDropCheckIds.containsKey(entry.getKey())) {
                     coordinatorContext.addPendingLeaderActivation(entry.getKey());
                     addedToPendingLeaderActivation.add(entry.getKey());
                 }
@@ -520,6 +542,9 @@ public class CoordinatorRequestBatch {
                                                     return null;
                                                 }));
                             }
+                            eventManager.put(
+                                    new NotifyLeaderAndIsrResponseReceivedEvent(
+                                            Collections.emptyList(), serverId, requestContexts));
                             return;
                         }
                         // put the response receive event into the event manager
@@ -531,6 +556,7 @@ public class CoordinatorRequestBatch {
                     });
         }
         notifyLeaderAndIsrRequestMap.clear();
+        partitionDropCheckIds.clear();
     }
 
     private void sendStopRequest(int coordinatorEpoch) {

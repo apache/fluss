@@ -28,6 +28,7 @@ public final class NotifyLeaderAndIsrRequestContext {
     private final int leader;
     private final int leaderEpoch;
     private final int bucketEpoch;
+    private final long partitionDropCheckId;
     private final @Nullable RebalanceExecutionKey rebalanceExecutionKey;
 
     public NotifyLeaderAndIsrRequestContext(
@@ -41,11 +42,27 @@ public final class NotifyLeaderAndIsrRequestContext {
             int leaderEpoch,
             int bucketEpoch,
             @Nullable RebalanceExecutionKey rebalanceExecutionKey) {
+        this(coordinatorEpoch, leader, leaderEpoch, bucketEpoch, rebalanceExecutionKey, 0);
+    }
+
+    public NotifyLeaderAndIsrRequestContext(
+            int coordinatorEpoch,
+            int leader,
+            int leaderEpoch,
+            int bucketEpoch,
+            @Nullable RebalanceExecutionKey rebalanceExecutionKey,
+            long partitionDropCheckId) {
+        this.partitionDropCheckId = partitionDropCheckId;
         this.coordinatorEpoch = coordinatorEpoch;
         this.leader = leader;
         this.leaderEpoch = leaderEpoch;
         this.bucketEpoch = bucketEpoch;
         this.rebalanceExecutionKey = rebalanceExecutionKey;
+    }
+
+    /** Identifies a frozen-partition check within the coordinator term; zero for other requests. */
+    public long getPartitionDropCheckId() {
+        return partitionDropCheckId;
     }
 
     public int getCoordinatorEpoch() {

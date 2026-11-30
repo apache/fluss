@@ -17,297 +17,462 @@
 
 package org.apache.fluss.server.coordinator;
 
-import org.apache.fluss.exception.CoordinatorEpochFencedException;
+import org.apache.fluss.cluster.Endpoint;
+import org.apache.fluss.cluster.ServerType;
+import org.apache.fluss.config.AutoPartitionTimeUnit;
+import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.config.Configuration;
+import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PhysicalTablePath;
+import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePartition;
 import org.apache.fluss.metadata.TablePath;
-import org.apache.fluss.rpc.messages.FreezePartitionRequest;
-import org.apache.fluss.rpc.messages.FreezePartitionResponse;
-import org.apache.fluss.rpc.messages.ReportFrozenBucketsTieredRequest;
+import org.apache.fluss.rpc.messages.NotifyLeaderAndIsrRequest;
+import org.apache.fluss.rpc.messages.NotifyLeaderAndIsrResponse;
+import org.apache.fluss.server.coordinator.event.AccessContextEvent;
+import org.apache.fluss.server.coordinator.event.CheckPartitionDropTasksEvent;
+import org.apache.fluss.server.coordinator.event.CoordinatorEvent;
+import org.apache.fluss.server.coordinator.event.NotifyLeaderAndIsrResponseReceivedEvent;
+import org.apache.fluss.server.coordinator.remote.RemoteDirDynamicLoader;
+import org.apache.fluss.server.metadata.CoordinatorMetadataCache;
+import org.apache.fluss.server.metadata.ServerInfo;
+import org.apache.fluss.server.zk.NOPErrorHandler;
+import org.apache.fluss.server.zk.ZkEpoch;
 import org.apache.fluss.server.zk.ZooKeeperClient;
+import org.apache.fluss.server.zk.ZooKeeperExtension;
 import org.apache.fluss.server.zk.data.BucketAssignment;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
+import org.apache.fluss.server.zk.data.TableRegistration;
+import org.apache.fluss.testutils.common.AllCallbackWrapper;
+import org.apache.fluss.testutils.common.ManuallyTriggeredScheduledExecutorService;
 import org.apache.fluss.types.DataTypes;
+import org.apache.fluss.utils.clock.ManualClock;
+import org.apache.fluss.utils.concurrent.Scheduler;
 
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.mockito.ArgumentCaptor;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
-import java.util.Optional;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.Queue;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
 
-import static org.apache.fluss.server.utils.ServerRpcMessageUtils.fromTableBucket;
-import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getFreezePartitionData;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyCollection;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.doReturn;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.times;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
 
-/** Tests freezing, report fencing, aggregation, and recovery without coordinator offset polling. */
+/** Exercises task recovery, aggregation and stale callbacks with real ZooKeeper metadata. */
 class LakeAwarePartitionDropManagerTest {
-    private static final TablePath TABLE_PATH = TablePath.of("db", "table");
-    private static final String PARTITION_NAME = "20260806";
-    private static final long TABLE_ID = 11L;
-    private static final long PARTITION_ID = 22L;
-    private static final int SERVER_ID = 1;
-    private static final int LEADER_EPOCH = 7;
-    private static final int COORDINATOR_EPOCH = 3;
-    private static final TableBucket BUCKET_0 = new TableBucket(TABLE_ID, PARTITION_ID, 0);
-    private static final TableBucket BUCKET_1 = new TableBucket(TABLE_ID, PARTITION_ID, 1);
+    @RegisterExtension
+    public static final AllCallbackWrapper<ZooKeeperExtension> ZK =
+            new AllCallbackWrapper<>(new ZooKeeperExtension());
 
-    @Test
-    void testFreezeDoesNotDeleteUntilAllLeadersReportTiered() throws Exception {
-        try (TestContext c = new TestContext()) {
-            c.freeze();
-            ArgumentCaptor<FreezePartitionRequest> request =
-                    ArgumentCaptor.forClass(FreezePartitionRequest.class);
-            verify(c.channelManager).sendFreezePartitionRequest(eq(SERVER_ID), request.capture());
-            assertThat(getFreezePartitionData(request.getValue()))
-                    .containsEntry(BUCKET_0, LEADER_EPOCH)
-                    .containsEntry(BUCKET_1, LEADER_EPOCH);
-            assertThat(c.registration.get().isFrozen()).isTrue();
-            c.report(BUCKET_0, LEADER_EPOCH);
-            c.report(BUCKET_0, LEADER_EPOCH);
-            assertThat(c.registration.get()).isNotNull();
-            c.report(BUCKET_1, LEADER_EPOCH);
-            assertThat(c.registration.get()).isNull();
-            // Duplicate delivery after deletion is harmless.
-            c.report(BUCKET_1, LEADER_EPOCH);
-            verify(c.metadataManager, times(1))
-                    .dropFrozenPartition(TABLE_PATH, PARTITION_NAME, TABLE_ID, PARTITION_ID);
-            verify(c.zooKeeperClient, never()).getLakeTableSnapshot(TABLE_ID, null);
-        }
+    private static ZooKeeperClient zk;
+
+    @BeforeAll
+    static void beforeAll() {
+        zk = ZK.getCustomExtension().getZooKeeperClient(NOPErrorHandler.INSTANCE);
+    }
+
+    @AfterEach
+    void cleanup() {
+        ZK.getCustomExtension().cleanupRoot();
     }
 
     @Test
-    void testLeaderChangeInvalidatesPreviouslyAcceptedReport() throws Exception {
-        try (TestContext c = new TestContext()) {
-            c.freeze();
-            c.report(BUCKET_0, LEADER_EPOCH);
-            c.leaders.put(BUCKET_0, leader(LEADER_EPOCH + 1));
-            c.report(BUCKET_1, LEADER_EPOCH);
-            c.report(BUCKET_0, LEADER_EPOCH);
-            assertThat(c.registration.get()).isNotNull();
-            c.report(BUCKET_0, LEADER_EPOCH + 1);
-            assertThat(c.registration.get()).isNull();
+    void testAllCurrentLeadersMustConfirmAndPendingChecksAreNotDuplicated() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.begin();
+            assertThat(f.registration().isFrozen()).isTrue();
+            assertThat(f.channel.requests).hasSize(1);
+            f.clock.advanceTime(Duration.ofHours(1));
+            f.manager.checkTasks();
+            assertThat(f.channel.requests).hasSize(1);
+            f.reply(0, true, false);
+            assertThat(f.exists()).isTrue();
+            f.clock.advanceTime(Duration.ofMinutes(5));
+            f.manager.checkTasks();
+            assertThat(f.channel.requests.get(1).getNotifyBucketsLeaderReqsCount()).isEqualTo(1);
+            f.reply(1, true);
+            assertThat(f.exists()).isFalse();
         }
     }
 
     @Test
-    void testStaleBucketInBatchDoesNotDiscardOtherReports() throws Exception {
-        try (TestContext c = new TestContext()) {
-            c.freeze();
-            ReportFrozenBucketsTieredRequest request = report(BUCKET_0, LEADER_EPOCH - 1);
-            request.addBucket()
-                    .setTableBucket(fromTableBucket(BUCKET_1))
-                    .setLeaderEpoch(LEADER_EPOCH);
-            c.manager.reportTiered(request, c.context);
-            assertThat(c.registration.get()).isNotNull();
-            c.report(BUCKET_0, LEADER_EPOCH);
-            assertThat(c.registration.get()).isNull();
+    void testLeaderChangeInvalidatesReadinessAndOldCallbacksCannotClearNewChecks()
+            throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.begin();
+            f.reply(0, true, false);
+            f.bumpLeader(0);
+            f.clock.advanceTime(Duration.ofMinutes(5));
+            f.manager.checkTasks();
+            assertThat(f.channel.requests).hasSize(2);
+            // Re-deliver the first callback after the new epoch's request is pending.
+            f.reply(0, true, true);
+            assertThat(f.exists()).isTrue();
+            f.manager.checkTasks();
+            assertThat(f.channel.requests).hasSize(2);
+            f.reply(1, true, true);
+            assertThat(f.exists()).isFalse();
         }
     }
 
     @Test
-    void testRejectsWrongServerAndCoordinatorEpoch() throws Exception {
-        try (TestContext c = new TestContext()) {
-            c.freeze();
-            ReportFrozenBucketsTieredRequest report = report(BUCKET_0, LEADER_EPOCH);
-            report.setServerId(SERVER_ID + 1);
-            c.manager.reportTiered(report, c.context);
-            c.report(BUCKET_1, LEADER_EPOCH);
-            assertThat(c.registration.get()).isNotNull();
-            report.setServerId(SERVER_ID).setCoordinatorEpoch(COORDINATOR_EPOCH - 1);
-            assertThatThrownBy(() -> c.manager.reportTiered(report, c.context))
-                    .isInstanceOf(CoordinatorEpochFencedException.class);
-            c.report(BUCKET_0, LEADER_EPOCH);
-            assertThat(c.registration.get()).isNull();
+    void testRecoveryIgnoresRetentionAndLakeConfigChangesAndRejectsWrongServer() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.begin();
+            f.reply(0, true, false);
+            f.manager.close();
+            TableRegistration table = zk.getTable(f.path).get();
+            Map<String, String> properties = new HashMap<>(table.properties);
+            properties.put(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED.key(), "false");
+            properties.put(ConfigOptions.TABLE_DATALAKE_ENABLED.key(), "false");
+            zk.updateTable(f.path, table.newProperties(properties, table.customProperties));
+            f.manager = f.newManager();
+            f.manager.checkTasks();
+            assertThat(f.channel.requests).hasSize(2);
+            NotifyLeaderAndIsrResponseReceivedEvent valid = f.responseEvent(1, true, true);
+            f.manager.onResponse(
+                    new NotifyLeaderAndIsrResponseReceivedEvent(
+                            valid.getNotifyLeaderAndIsrResultForBuckets(),
+                            99,
+                            valid.getRequestContexts()));
+            assertThat(f.exists()).isTrue();
+            f.manager.onResponse(valid);
+            assertThat(f.exists()).isFalse();
         }
     }
 
     @Test
-    void testIgnoresUnfrozenAndRecreatedPartitions() throws Exception {
-        try (TestContext c = new TestContext()) {
-            c.report(BUCKET_0, LEADER_EPOCH);
-            c.report(BUCKET_1, LEADER_EPOCH);
-            assertThat(c.registration.get().isFrozen()).isFalse();
-            c.freeze();
-            c.report(BUCKET_0, LEADER_EPOCH);
-            c.registration.set(
-                    new PartitionRegistration(TABLE_ID, PARTITION_ID + 1, "/remote", 2)
-                            .withFrozen());
-            c.report(BUCKET_1, LEADER_EPOCH);
-            assertThat(c.registration.get().getPartitionId()).isEqualTo(PARTITION_ID + 1);
-            verify(c.metadataManager, never())
-                    .dropFrozenPartition(TABLE_PATH, PARTITION_NAME, TABLE_ID, PARTITION_ID);
+    void testTerminalFailureAndMissingReadinessRetryWithoutLosingFreeze() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.begin();
+            f.channel.callbacks.get(0).accept(null, new IllegalArgumentException("failed"));
+            f.drain();
+            f.clock.advanceTime(Duration.ofMinutes(5));
+            f.manager.checkTasks();
+            // An old TS omitting the optional field cannot authorize deletion.
+            NotifyLeaderAndIsrResponse absent = new NotifyLeaderAndIsrResponse();
+            f.channel
+                    .requests
+                    .get(1)
+                    .getNotifyBucketsLeaderReqsList()
+                    .forEach(
+                            b ->
+                                    absent.addNotifyBucketsLeaderResp()
+                                            .setTableBucket(b.getTableBucket()));
+            f.channel.callbacks.get(1).accept(absent, null);
+            f.drain();
+            assertThat(f.registration().isFrozen()).isTrue();
+            f.clock.advanceTime(Duration.ofMinutes(5));
+            f.manager.checkTasks();
+            f.reply(2, true, true);
+            assertThat(f.exists()).isFalse();
         }
     }
 
     @Test
-    void testRecoveryFromReportsDoesNotNeedRetentionToRunAgain() throws Exception {
-        try (TestContext c = new TestContext()) {
-            // Simulate a new coordinator discovering the durable frozen state through reports.
-            c.registration.set(c.registration.get().withFrozen());
-            c.report(BUCKET_1, LEADER_EPOCH);
-            c.report(BUCKET_0, LEADER_EPOCH);
-            assertThat(c.registration.get()).isNull();
-            verify(c.channelManager, never()).sendFreezePartitionRequest(any(Integer.class), any());
+    void testCurrentRetentionIsRecheckedBeforeFreeze() throws Exception {
+        try (Fixture f = new Fixture()) {
+            TableRegistration table = zk.getTable(f.path).get();
+            Map<String, String> properties = new HashMap<>(table.properties);
+            properties.put(ConfigOptions.TABLE_AUTO_PARTITION_NUM_RETENTION.key(), "100000");
+            zk.updateTable(f.path, table.newProperties(properties, table.customProperties));
+            f.begin();
+            assertThat(f.registration().isFrozen()).isFalse();
+            assertThat(f.channel.requests).isEmpty();
         }
     }
 
     @Test
-    void testRepeatedReportRetriesFailedDeletion() throws Exception {
-        try (TestContext c = new TestContext()) {
-            c.freeze();
-            doReturn(false, true)
-                    .when(c.metadataManager)
-                    .dropFrozenPartition(TABLE_PATH, PARTITION_NAME, TABLE_ID, PARTITION_ID);
-            c.report(BUCKET_0, LEADER_EPOCH);
-            c.report(BUCKET_1, LEADER_EPOCH);
-            c.report(BUCKET_1, LEADER_EPOCH);
-            verify(c.metadataManager, times(2))
-                    .dropFrozenPartition(TABLE_PATH, PARTITION_NAME, TABLE_ID, PARTITION_ID);
+    void testCoordinatorEpochFencesFinalDeletion() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.begin();
+            zk.fenceBecomeCoordinatorLeader("replacement");
+            f.reply(0, true, true);
+            assertThat(f.exists()).isTrue();
+            assertThatThrownBy(
+                            () ->
+                                    zk.deleteFrozenPartitionIfMatches(
+                                            f.path,
+                                            "2024091000",
+                                            1,
+                                            f.partitionId,
+                                            f.context.getCoordinatorZkVersion()))
+                    .isInstanceOf(Exception.class);
         }
     }
 
     @Test
-    void testFreezeFailureIsRetriedWithoutClearingFence() throws Exception {
-        try (TestContext c = new TestContext()) {
-            CompletableFuture<FreezePartitionResponse> failure = new CompletableFuture<>();
-            failure.completeExceptionally(new RuntimeException("unavailable"));
-            when(c.channelManager.sendFreezePartitionRequest(eq(SERVER_ID), any()))
-                    .thenReturn(
-                            failure,
-                            CompletableFuture.completedFuture(new FreezePartitionResponse()));
-            c.freeze();
-            c.freeze();
-            assertThat(c.registration.get().isFrozen()).isTrue();
-            verify(c.metadataManager, times(1))
-                    .markPartitionFrozen(TABLE_PATH, PARTITION_NAME, TABLE_ID, PARTITION_ID);
-            verify(c.channelManager, times(2)).sendFreezePartitionRequest(eq(SERVER_ID), any());
+    void testSchedulerOnlyEnqueuesAndClosedManagerDoesNotRetry() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.manager.startup();
+            f.begin();
+            f.reply(0, false, false);
+            f.clock.advanceTime(Duration.ofMinutes(5));
+            f.periodic.triggerPeriodicScheduledTasks();
+            assertThat(f.channel.requests).hasSize(1);
+            f.drain();
+            assertThat(f.channel.requests).hasSize(2);
+            f.manager.close();
+            f.reply(1, true, true);
+            assertThat(f.exists()).isTrue();
         }
     }
 
     @Test
-    void testCloseIgnoresLateReportsAndFreezeRequests() throws Exception {
-        try (TestContext c = new TestContext()) {
-            c.freeze();
-            c.manager.close();
-            c.report(BUCKET_0, LEADER_EPOCH);
-            c.report(BUCKET_1, LEADER_EPOCH);
-            c.freeze();
-            assertThat(c.registration.get()).isNotNull();
-            verify(c.channelManager, times(1)).sendFreezePartitionRequest(eq(SERVER_ID), any());
+    void testInFlightLimitDoesNotDuplicateRequestsOrStarveRemainingBuckets() throws Exception {
+        try (Fixture f = new Fixture(40)) {
+            f.begin();
+            assertThat(f.channel.requests.get(0).getNotifyBucketsLeaderReqsCount()).isEqualTo(32);
+            f.manager.checkTasks();
+            assertThat(f.channel.requests).hasSize(1);
+            f.reply(0, new boolean[32]);
+            f.manager.checkTasks();
+            assertThat(f.channel.requests.get(1).getNotifyBucketsLeaderReqsCount()).isEqualTo(8);
         }
     }
 
-    private static ReportFrozenBucketsTieredRequest report(TableBucket bucket, int epoch) {
-        ReportFrozenBucketsTieredRequest request = new ReportFrozenBucketsTieredRequest();
-        request.setServerId(SERVER_ID).setCoordinatorEpoch(COORDINATOR_EPOCH);
-        request.addBucket().setTableBucket(fromTableBucket(bucket)).setLeaderEpoch(epoch);
-        return request;
+    @Test
+    void testLateReadinessCannotDeleteAReplacementPartition() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.begin();
+            zk.updatePartitionRegistration(
+                    f.path,
+                    "2024091000",
+                    new PartitionRegistration(1, f.partitionId + 100, "/dir", 2));
+            f.reply(0, true, true);
+            assertThat(f.registration().getPartitionId()).isEqualTo(f.partitionId + 100);
+            assertThat(f.registration().isFrozen()).isFalse();
+        }
     }
 
-    private static LeaderAndIsr leader(int epoch) {
-        return new LeaderAndIsr(
-                SERVER_ID,
-                epoch,
-                Collections.singletonList(SERVER_ID),
-                Collections.emptyList(),
-                COORDINATOR_EPOCH,
-                epoch);
+    private static final class CapturingChannel extends TestCoordinatorChannelManager {
+        private final List<NotifyLeaderAndIsrRequest> requests = new ArrayList<>();
+        private final List<BiConsumer<NotifyLeaderAndIsrResponse, ? super Throwable>> callbacks =
+                new ArrayList<>();
+
+        @Override
+        public void sendBucketLeaderAndIsrRequest(
+                int server,
+                NotifyLeaderAndIsrRequest request,
+                BiConsumer<NotifyLeaderAndIsrResponse, ? super Throwable> callback) {
+            requests.add(request);
+            callbacks.add(callback);
+        }
     }
 
-    private static final class TestContext implements AutoCloseable {
-        private final MetadataManager metadataManager = mock(MetadataManager.class);
-        private final ZooKeeperClient zooKeeperClient = mock(ZooKeeperClient.class);
-        private final CoordinatorChannelManager channelManager =
-                mock(CoordinatorChannelManager.class);
-        private final CoordinatorContext context = mock(CoordinatorContext.class);
-        private final Map<TableBucket, LeaderAndIsr> leaders = new HashMap<>();
-        private final AtomicReference<PartitionRegistration> registration =
-                new AtomicReference<>(
-                        new PartitionRegistration(TABLE_ID, PARTITION_ID, "/remote", 2));
-        private final LakeAwarePartitionDropManager manager =
-                new LakeAwarePartitionDropManager(
-                        metadataManager, zooKeeperClient, channelManager, Runnable::run, 100L);
+    private static final class Fixture implements AutoCloseable {
+        private final TablePath path = TablePath.of("db", "retention");
+        private final ManualClock clock =
+                new ManualClock(Instant.parse("2024-09-10T03:00:00Z").toEpochMilli());
+        private final CapturingChannel channel = new CapturingChannel();
+        private final Queue<CoordinatorEvent> events = new ArrayDeque<>();
+        private final ManuallyTriggeredScheduledExecutorService periodic =
+                new ManuallyTriggeredScheduledExecutorService();
+        private final MetadataManager metadata;
+        private final AutoPartitionManager auto;
+        private final CoordinatorContext context;
+        private final TableInfo table;
+        private final long partitionId;
+        private LakeAwarePartitionDropManager manager;
 
-        private TestContext() throws Exception {
-            when(metadataManager.getOptionalPartitionRegistration(TABLE_PATH, PARTITION_NAME))
-                    .thenAnswer(ignored -> Optional.ofNullable(registration.get()));
-            when(metadataManager.markPartitionFrozen(
-                            TABLE_PATH, PARTITION_NAME, TABLE_ID, PARTITION_ID))
-                    .thenAnswer(
-                            ignored -> {
-                                registration.set(registration.get().withFrozen());
-                                return Optional.of(registration.get());
-                            });
-            when(metadataManager.dropFrozenPartition(
-                            TABLE_PATH, PARTITION_NAME, TABLE_ID, PARTITION_ID))
-                    .thenAnswer(
-                            ignored -> {
-                                registration.set(null);
-                                return true;
-                            });
-            Map<Integer, BucketAssignment> assignment = new HashMap<>();
-            assignment.put(0, BucketAssignment.of(SERVER_ID));
-            assignment.put(1, BucketAssignment.of(SERVER_ID));
-            when(zooKeeperClient.getPartitionAssignment(PARTITION_ID))
-                    .thenReturn(Optional.of(new PartitionAssignment(TABLE_ID, assignment)));
-            leaders.put(BUCKET_0, leader(LEADER_EPOCH));
-            leaders.put(BUCKET_1, leader(LEADER_EPOCH));
-            when(zooKeeperClient.getLeaderAndIsrs(anyCollection())).thenReturn(leaders);
-            when(channelManager.sendFreezePartitionRequest(eq(SERVER_ID), any()))
-                    .thenReturn(CompletableFuture.completedFuture(new FreezePartitionResponse()));
-            when(context.getCoordinatorEpoch()).thenReturn(COORDINATOR_EPOCH);
-            when(context.containsPartitionId(PARTITION_ID)).thenReturn(true);
-            when(context.getPhysicalTablePath(PARTITION_ID))
-                    .thenReturn(Optional.of(PhysicalTablePath.of(TABLE_PATH, PARTITION_NAME)));
-            when(context.getBucketLeaderAndIsr(any()))
-                    .thenAnswer(
-                            invocation ->
-                                    Optional.ofNullable(leaders.get(invocation.getArgument(0))));
-            Map<Integer, java.util.List<Integer>> contextAssignment = new HashMap<>();
-            contextAssignment.put(0, Collections.singletonList(SERVER_ID));
-            contextAssignment.put(1, Collections.singletonList(SERVER_ID));
-            when(context.getPartitionAssignment(new TablePartition(TABLE_ID, PARTITION_ID)))
-                    .thenReturn(contextAssignment);
+        private Fixture() throws Exception {
+            this(2);
         }
 
-        private void freeze() {
+        private Fixture(int buckets) throws Exception {
+            ZkEpoch epoch = zk.fenceBecomeCoordinatorLeader("test");
+            context = new CoordinatorContext(epoch);
+            Configuration conf = new Configuration();
+            conf.set(ConfigOptions.REMOTE_DATA_DIR, "/dir");
+            metadata =
+                    new MetadataManager(zk, conf, new LakeCatalogDynamicLoader(conf, null, true));
             TableDescriptor descriptor =
                     TableDescriptor.builder()
-                            .schema(Schema.newBuilder().column("id", DataTypes.INT()).build())
-                            .distributedBy(2)
+                            .schema(
+                                    Schema.newBuilder()
+                                            .column("id", DataTypes.INT())
+                                            .column("dt", DataTypes.STRING())
+                                            .build())
+                            .distributedBy(buckets)
+                            .partitionedBy("dt")
+                            .property(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED, true)
+                            .property(ConfigOptions.TABLE_AUTO_PARTITION_KEY, "dt")
+                            .property(
+                                    ConfigOptions.TABLE_AUTO_PARTITION_TIME_UNIT,
+                                    AutoPartitionTimeUnit.HOUR)
+                            .property(ConfigOptions.TABLE_AUTO_PARTITION_TIMEZONE, "UTC")
+                            .property(ConfigOptions.TABLE_AUTO_PARTITION_NUM_RETENTION, 1)
+                            .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
                             .build();
-            manager.tryDrop(
-                    TableInfo.of(TABLE_PATH, TABLE_ID, 1, descriptor, "/remote", 0L, 0L),
-                    PARTITION_NAME);
+            zk.registerFirstSchema(path, descriptor.getSchema());
+            zk.registerTable(path, TableRegistration.newTable(1, "/dir", descriptor), false);
+            table = metadata.getTable(path);
+            Map<Integer, BucketAssignment> assignment = new HashMap<>();
+            for (int i = 0; i < buckets; i++) {
+                assignment.put(i, BucketAssignment.of(0));
+            }
+            ResolvedPartitionSpec spec =
+                    ResolvedPartitionSpec.fromPartitionName(table.getPartitionKeys(), "2024091000");
+            metadata.createPartition(
+                    path, 1, "/dir", new PartitionAssignment(1, assignment), spec, false, buckets);
+            partitionId = zk.getPartition(path, "2024091000").get().getPartitionId();
+            context.putTablePath(1, path);
+            context.putTableInfo(table);
+            context.putPartition(
+                    partitionId,
+                    PhysicalTablePath.of(path, "2024091000"),
+                    new PartitionInfo(partitionId, spec, "/dir", buckets));
+            context.putPartitionBucketCount(new TablePartition(1, partitionId), buckets);
+            context.setLiveTabletServers(
+                    Collections.singletonList(
+                            new ServerInfo(
+                                    0,
+                                    null,
+                                    Collections.singletonList(
+                                            new Endpoint("localhost", 12345, "CLIENT")),
+                                    ServerType.TABLET_SERVER)));
+            for (int i = 0; i < buckets; i++) {
+                TableBucket bucket = new TableBucket(1, partitionId, i);
+                context.updateBucketReplicaAssignment(bucket, Collections.singletonList(0));
+                context.putBucketLeaderAndIsr(
+                        bucket,
+                        new LeaderAndIsr(
+                                0,
+                                1,
+                                Collections.singletonList(0),
+                                Collections.emptyList(),
+                                epoch.getCoordinatorEpoch(),
+                                0));
+            }
+            CoordinatorMetadataCache cache = new CoordinatorMetadataCache();
+            auto =
+                    new AutoPartitionManager(
+                            cache,
+                            metadata,
+                            new RemoteDirDynamicLoader(conf),
+                            conf,
+                            new ReplicaCapacityController(conf, cache),
+                            clock,
+                            new ManuallyTriggeredScheduledExecutorService());
+            manager = newManager();
         }
 
-        private void report(TableBucket bucket, int epoch) {
-            manager.reportTiered(LakeAwarePartitionDropManagerTest.report(bucket, epoch), context);
+        private LakeAwarePartitionDropManager newManager() {
+            return new LakeAwarePartitionDropManager(
+                    metadata,
+                    zk,
+                    channel,
+                    events::add,
+                    context,
+                    auto,
+                    new Scheduler() {
+                        @Override
+                        public void startup() {}
+
+                        @Override
+                        public void shutdown() {
+                            periodic.shutdownNow();
+                        }
+
+                        @Override
+                        public ScheduledFuture<?> schedule(
+                                String name, Runnable task, long delay, long period) {
+                            return periodic.scheduleAtFixedRate(
+                                    task, delay, period, TimeUnit.MILLISECONDS);
+                        }
+                    },
+                    clock);
+        }
+
+        private void begin() {
+            manager.tryDrop(table, "2024091000");
+            drain();
+        }
+
+        private void drain() {
+            CoordinatorEvent event;
+            while ((event = events.poll()) != null) {
+                if (event instanceof AccessContextEvent) {
+                    ((AccessContextEvent<?>) event).getAccessFunction().apply(context);
+                } else if (event instanceof CheckPartitionDropTasksEvent) {
+                    manager.checkTasks();
+                } else if (event instanceof NotifyLeaderAndIsrResponseReceivedEvent) {
+                    manager.onResponse((NotifyLeaderAndIsrResponseReceivedEvent) event);
+                }
+            }
+        }
+
+        private NotifyLeaderAndIsrResponseReceivedEvent responseEvent(
+                int request, boolean... ready) {
+            captureOnly = true;
+            reply(request, ready);
+            captureOnly = false;
+            return (NotifyLeaderAndIsrResponseReceivedEvent) events.remove();
+        }
+
+        private void reply(int index, boolean... ready) {
+            NotifyLeaderAndIsrResponse response = new NotifyLeaderAndIsrResponse();
+            int i = 0;
+            for (org.apache.fluss.rpc.messages.PbNotifyLeaderAndIsrReqForBucket bucket :
+                    channel.requests.get(index).getNotifyBucketsLeaderReqsList()) {
+                response.addNotifyBucketsLeaderResp()
+                        .setTableBucket(bucket.getTableBucket())
+                        .setSafeToDrop(ready[i++]);
+            }
+            channel.callbacks.get(index).accept(response, null);
+            // responseEvent needs the unprocessed callback; normal callers drain below.
+            if (!captureOnly) {
+                drain();
+            }
+        }
+
+        private boolean captureOnly;
+
+        private void bumpLeader(int bucketId) {
+            TableBucket bucket = new TableBucket(1, partitionId, bucketId);
+            LeaderAndIsr old = context.getBucketLeaderAndIsr(bucket).get();
+            context.putBucketLeaderAndIsr(
+                    bucket,
+                    new LeaderAndIsr(
+                            0,
+                            old.leaderEpoch() + 1,
+                            old.isr(),
+                            Collections.emptyList(),
+                            context.getCoordinatorEpoch(),
+                            old.bucketEpoch() + 1));
+        }
+
+        private PartitionRegistration registration() throws Exception {
+            return zk.getPartition(path, "2024091000").get();
+        }
+
+        private boolean exists() throws Exception {
+            return zk.getPartition(path, "2024091000").isPresent();
         }
 
         @Override
-        public void close() {
+        public void close() throws Exception {
             manager.close();
+            auto.close();
+            channel.close();
         }
     }
 }

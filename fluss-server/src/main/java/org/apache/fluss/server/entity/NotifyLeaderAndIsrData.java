@@ -35,6 +35,7 @@ public final class NotifyLeaderAndIsrData {
     // null when a legacy coordinator omits the fields
     private final @Nullable Integer bucketCount;
     private final @Nullable Long bucketCountEpoch;
+    private final boolean frozen;
 
     public NotifyLeaderAndIsrData(
             PhysicalTablePath physicalTablePath,
@@ -51,12 +52,36 @@ public final class NotifyLeaderAndIsrData {
             LeaderAndIsr leaderAndIsr,
             @Nullable Integer bucketCount,
             @Nullable Long bucketCountEpoch) {
+        this(
+                physicalTablePath,
+                tableBucket,
+                replicas,
+                leaderAndIsr,
+                bucketCount,
+                bucketCountEpoch,
+                false);
+    }
+
+    public NotifyLeaderAndIsrData(
+            PhysicalTablePath physicalTablePath,
+            TableBucket tableBucket,
+            List<Integer> replicas,
+            LeaderAndIsr leaderAndIsr,
+            @Nullable Integer bucketCount,
+            @Nullable Long bucketCountEpoch,
+            boolean frozen) {
+        this.frozen = frozen;
         this.physicalTablePath = physicalTablePath;
         this.tableBucket = tableBucket;
         this.replicas = replicas;
         this.leaderAndIsr = leaderAndIsr;
         this.bucketCount = bucketCount;
         this.bucketCountEpoch = bucketCountEpoch;
+    }
+
+    /** Whether this notification requires a monotonic write fence. */
+    public boolean isFrozen() {
+        return frozen;
     }
 
     public PhysicalTablePath getPhysicalTablePath() {

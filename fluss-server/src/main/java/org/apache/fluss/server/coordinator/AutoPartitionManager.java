@@ -73,6 +73,7 @@ import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.apache.fluss.utils.PartitionUtils.generateAutoPartition;
 import static org.apache.fluss.utils.PartitionUtils.generateAutoPartitionTime;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
+import static org.apache.fluss.utils.Preconditions.checkState;
 import static org.apache.fluss.utils.concurrent.LockUtils.inLock;
 
 /**
@@ -95,8 +96,8 @@ public class AutoPartitionManager implements AutoCloseable {
     private final MetadataManager metadataManager;
     private final RemoteDirDynamicLoader remoteDirDynamicLoader;
     private final ReplicaCapacityController replicaCapacityController;
-    private final @Nullable LakeAwarePartitionDropManager lakeAwarePartitionDropManager;
     private final Clock clock;
+    private volatile @Nullable LakeAwarePartitionDropManager lakeAwarePartitionDropManager;
 
     private final long periodicInterval;
     private final AtomicBoolean isClosed = new AtomicBoolean(false);
@@ -116,7 +117,6 @@ public class AutoPartitionManager implements AutoCloseable {
 
     private final Lock lock = new ReentrantLock();
 
-    @VisibleForTesting
     public AutoPartitionManager(
             ServerMetadataCache metadataCache,
             MetadataManager metadataManager,
@@ -133,29 +133,7 @@ public class AutoPartitionManager implements AutoCloseable {
                 // TODO: Reuse the CoordinatorServer shared scheduler for this lightweight
                 // coordinator periodic task instead of creating a component-owned scheduler.
                 Executors.newScheduledThreadPool(
-                        1, new ExecutorThreadFactory("periodic-auto-partition-manager")),
-                null);
-    }
-
-    public AutoPartitionManager(
-            ServerMetadataCache metadataCache,
-            MetadataManager metadataManager,
-            RemoteDirDynamicLoader remoteDirDynamicLoader,
-            Configuration conf,
-            ReplicaCapacityController replicaCapacityController,
-            LakeAwarePartitionDropManager lakeAwarePartitionDropManager) {
-        this(
-                metadataCache,
-                metadataManager,
-                remoteDirDynamicLoader,
-                conf,
-                replicaCapacityController,
-                SystemClock.getInstance(),
-                // TODO: Reuse the CoordinatorServer shared scheduler for this lightweight
-                // coordinator periodic task instead of creating a component-owned scheduler.
-                Executors.newScheduledThreadPool(
-                        1, new ExecutorThreadFactory("periodic-auto-partition-manager")),
-                checkNotNull(lakeAwarePartitionDropManager));
+                        1, new ExecutorThreadFactory("periodic-auto-partition-manager")));
     }
 
     @VisibleForTesting
@@ -167,32 +145,10 @@ public class AutoPartitionManager implements AutoCloseable {
             ReplicaCapacityController replicaCapacityController,
             Clock clock,
             ScheduledExecutorService periodicExecutor) {
-        this(
-                metadataCache,
-                metadataManager,
-                remoteDirDynamicLoader,
-                conf,
-                replicaCapacityController,
-                clock,
-                periodicExecutor,
-                null);
-    }
-
-    @VisibleForTesting
-    AutoPartitionManager(
-            ServerMetadataCache metadataCache,
-            MetadataManager metadataManager,
-            RemoteDirDynamicLoader remoteDirDynamicLoader,
-            Configuration conf,
-            ReplicaCapacityController replicaCapacityController,
-            Clock clock,
-            ScheduledExecutorService periodicExecutor,
-            @Nullable LakeAwarePartitionDropManager lakeAwarePartitionDropManager) {
         this.metadataCache = metadataCache;
         this.metadataManager = metadataManager;
         this.remoteDirDynamicLoader = remoteDirDynamicLoader;
         this.replicaCapacityController = replicaCapacityController;
-        this.lakeAwarePartitionDropManager = lakeAwarePartitionDropManager;
         this.clock = clock;
         this.periodicExecutor = periodicExecutor;
         this.periodicInterval = conf.get(ConfigOptions.AUTO_PARTITION_CHECK_INTERVAL).toMillis();
@@ -525,10 +481,10 @@ public class AutoPartitionManager implements AutoCloseable {
                 continue;
             }
 
-            // Use the latest datalake setting even before the cached TableInfo is refreshed.
             dropPartitions(
                     tableInfo,
-                    table.getTableConfig().isDataLakeEnabled(),
+                    tablePath,
+                    tableInfo.getPartitionKeys(),
                     now,
                     tableInfo.getTableConfig().getAutoPartitionStrategy(),
                     currentPartitions);
@@ -654,7 +610,8 @@ public class AutoPartitionManager implements AutoCloseable {
 
     private void dropPartitions(
             TableInfo tableInfo,
-            boolean dataLakeEnabled,
+            TablePath tablePath,
+            List<String> partitionKeys,
             Instant currentInstant,
             AutoPartitionStrategy autoPartitionStrategy,
             NavigableMap<String, Set<String>> currentPartitions) {
@@ -697,16 +654,16 @@ public class AutoPartitionManager implements AutoCloseable {
             if (HISTORICAL_PARTITION_VALUE.equals(entry.getKey())) {
                 continue;
             }
-            dropPartitions(tableInfo, dataLakeEnabled, iterator, entry);
+            dropPartitions(tableInfo, tablePath, partitionKeys, iterator, entry);
         }
     }
 
     private void dropPartitions(
             TableInfo tableInfo,
-            boolean dataLakeEnabled,
+            TablePath tablePath,
+            List<String> partitionKeys,
             Iterator<Map.Entry<String, Set<String>>> iterator,
             Map.Entry<String, Set<String>> entry) {
-        TablePath tablePath = tableInfo.getTablePath();
         Iterator<String> dropIterator;
         if (entry.getValue() == null) {
             dropIterator = new HashSet<>(Collections.singleton(entry.getKey())).iterator();
@@ -714,23 +671,21 @@ public class AutoPartitionManager implements AutoCloseable {
             dropIterator = entry.getValue().iterator();
         }
 
-        // Lake-enabled tables must finish tiering before expired partitions can be dropped.
-        if (dataLakeEnabled) {
-            while (dropIterator.hasNext()) {
-                String partitionName = dropIterator.next();
-                checkNotNull(lakeAwarePartitionDropManager).tryDrop(tableInfo, partitionName);
-            }
+        if (lakeAwarePartitionDropManager != null) {
+            dropIterator.forEachRemaining(
+                    name -> lakeAwarePartitionDropManager.tryDrop(tableInfo, name));
             return;
         }
-
         boolean deletionFailed = false;
         while (dropIterator.hasNext()) {
             String partitionName = dropIterator.next();
             try {
+                checkState(
+                        !tableInfo.getTableConfig().isDataLakeEnabled(),
+                        "Lake-aware partition drop manager is required for lake tables.");
                 metadataManager.dropPartition(
                         tableInfo,
-                        ResolvedPartitionSpec.fromPartitionName(
-                                tableInfo.getPartitionKeys(), partitionName),
+                        ResolvedPartitionSpec.fromPartitionName(partitionKeys, partitionName),
                         false);
             } catch (PartitionNotExistException e) {
                 LOG.info(
@@ -788,21 +743,32 @@ public class AutoPartitionManager implements AutoCloseable {
                 });
     }
 
-    LakeAwarePartitionDropManager getLakeAwarePartitionDropManager() {
-        return checkNotNull(lakeAwarePartitionDropManager);
+    void setLakeAwarePartitionDropManager(LakeAwarePartitionDropManager manager) {
+        this.lakeAwarePartitionDropManager = manager;
+    }
+
+    boolean isExpired(TableInfo table, String partitionName) {
+        AutoPartitionStrategy strategy = table.getTableConfig().getAutoPartitionStrategy();
+        if (!table.isAutoPartitioned()
+                || strategy.numToRetain() < 0
+                || HISTORICAL_PARTITION_VALUE.equals(partitionName)) {
+            return false;
+        }
+        String earliest =
+                generateAutoPartitionTime(
+                        ZonedDateTime.ofInstant(
+                                Instant.ofEpochMilli(clock.milliseconds()),
+                                strategy.timeZone().toZoneId()),
+                        -strategy.numToRetain(),
+                        strategy.timeUnit(),
+                        strategy);
+        return extractAutoPartitionValue(table, partitionName).compareTo(earliest) < 0;
     }
 
     @Override
     public void close() throws Exception {
         if (isClosed.compareAndSet(false, true)) {
             periodicExecutor.shutdownNow();
-            inLock(
-                    lock,
-                    () -> {
-                        if (lakeAwarePartitionDropManager != null) {
-                            lakeAwarePartitionDropManager.close();
-                        }
-                    });
         }
     }
 }

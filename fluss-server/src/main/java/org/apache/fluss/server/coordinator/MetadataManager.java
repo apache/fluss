@@ -1653,10 +1653,15 @@ public class MetadataManager {
             TablePath tablePath,
             String partitionName,
             long expectedTableId,
-            long expectedPartitionId) {
+            long expectedPartitionId,
+            int expectedCoordinatorZkVersion) {
         try {
             return zookeeperClient.deleteFrozenPartitionIfMatches(
-                    tablePath, partitionName, expectedTableId, expectedPartitionId);
+                    tablePath,
+                    partitionName,
+                    expectedTableId,
+                    expectedPartitionId,
+                    expectedCoordinatorZkVersion);
         } catch (Exception e) {
             throw new FlussRuntimeException(
                     String.format(
@@ -1683,10 +1688,17 @@ public class MetadataManager {
             TablePath tablePath,
             String partitionName,
             long expectedTableId,
-            long expectedPartitionId) {
+            long expectedPartitionId,
+            int expectedTableVersion,
+            int expectedCoordinatorZkVersion) {
         try {
             return zookeeperClient.markPartitionFrozen(
-                    tablePath, partitionName, expectedTableId, expectedPartitionId);
+                    tablePath,
+                    partitionName,
+                    expectedTableId,
+                    expectedPartitionId,
+                    expectedTableVersion,
+                    expectedCoordinatorZkVersion);
         } catch (Exception e) {
             throw new FlussRuntimeException(
                     String.format(

@@ -1069,7 +1069,9 @@ public class ZooKeeperClient implements AutoCloseable {
             TablePath tablePath,
             String partitionName,
             long expectedTableId,
-            long expectedPartitionId)
+            long expectedPartitionId,
+            int expectedTableVersion,
+            int expectedCoordinatorZkVersion)
             throws Exception {
         String path = PartitionZNode.path(tablePath, partitionName);
         while (true) {
@@ -1095,12 +1097,27 @@ public class ZooKeeperClient implements AutoCloseable {
 
             PartitionRegistration frozenRegistration = registration.withFrozen();
             try {
-                zkClient.setData()
-                        .withVersion(stat.getVersion())
-                        .forPath(path, PartitionZNode.encode(frozenRegistration));
+                CuratorOp freeze =
+                        zkClient.transactionOp()
+                                .setData()
+                                .withVersion(stat.getVersion())
+                                .forPath(path, PartitionZNode.encode(frozenRegistration));
+                List<CuratorOp> ops =
+                        wrapRequestWithEpochCheck(freeze, expectedCoordinatorZkVersion);
+                ops.add(
+                        zkClient.transactionOp()
+                                .check()
+                                .withVersion(expectedTableVersion)
+                                .forPath(TableZNode.path(tablePath)));
+                zkClient.transaction().forOperations(ops);
                 return Optional.of(frozenRegistration);
             } catch (KeeperException.BadVersionException e) {
-                // Retry against the latest registration.
+                if (getCurrentEpoch().getCoordinatorEpochZkVersion() != expectedCoordinatorZkVersion
+                        || !getTableWithVersion(tablePath)
+                                .filter(t -> t.zkVersion() == expectedTableVersion)
+                                .isPresent()) {
+                    throw e;
+                }
             } catch (KeeperException.NoNodeException e) {
                 return Optional.empty();
             }
@@ -1504,7 +1521,8 @@ public class ZooKeeperClient implements AutoCloseable {
             TablePath tablePath,
             String partitionName,
             long expectedTableId,
-            long expectedPartitionId)
+            long expectedPartitionId,
+            int expectedCoordinatorZkVersion)
             throws Exception {
         String path = PartitionZNode.path(tablePath, partitionName);
         while (true) {
@@ -1524,10 +1542,20 @@ public class ZooKeeperClient implements AutoCloseable {
             }
 
             try {
-                zkClient.delete().withVersion(stat.getVersion()).forPath(path);
+                CuratorOp delete =
+                        zkClient.transactionOp()
+                                .delete()
+                                .withVersion(stat.getVersion())
+                                .forPath(path);
+                zkClient.transaction()
+                        .forOperations(
+                                wrapRequestWithEpochCheck(delete, expectedCoordinatorZkVersion));
                 return true;
             } catch (KeeperException.BadVersionException e) {
-                // Retry against the latest registration.
+                if (getCurrentEpoch().getCoordinatorEpochZkVersion()
+                        != expectedCoordinatorZkVersion) {
+                    throw e;
+                }
             } catch (KeeperException.NoNodeException e) {
                 return false;
             }

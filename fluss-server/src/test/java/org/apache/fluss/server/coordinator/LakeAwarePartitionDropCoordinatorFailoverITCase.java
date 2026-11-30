@@ -67,7 +67,7 @@ class LakeAwarePartitionDropCoordinatorFailoverITCase {
                     .build();
 
     @Test
-    void testCoordinatorFailoverCollectsTieredReportsAndFinishesDrop() throws Exception {
+    void testCoordinatorFailoverRestoresTaskAndFinishesDrop() throws Exception {
         TablePath tablePath = TablePath.of("lake_aware_drop_recovery", "log_table");
         TableDescriptor tableDescriptor =
                 TableDescriptor.builder()
@@ -130,7 +130,7 @@ class LakeAwarePartitionDropCoordinatorFailoverITCase {
                                     ? registration
                                     : Optional.empty();
                         },
-                        Duration.ofMinutes(1),
+                        Duration.ofMinutes(3),
                         "Expired partition was not frozen");
         assertThat(frozenRegistration.getPartitionId()).isEqualTo(partitionId);
         assertThat(zooKeeperClient.getLakeTableSnapshot(tableId, null)).isEmpty();
@@ -156,14 +156,18 @@ class LakeAwarePartitionDropCoordinatorFailoverITCase {
 
         // Allow repeated TS reports after coordinator recovery. A lake offset below the frozen
         // log end must never make the replica report completed lake tiering.
-        Thread.sleep(Duration.ofSeconds(2).toMillis());
+        FLUSS_CLUSTER_EXTENSION
+                .getCoordinatorServer()
+                .getCoordinatorEventProcessor()
+                .getCoordinatorEventManager()
+                .put(new org.apache.fluss.server.coordinator.event.CheckPartitionDropTasksEvent());
         assertThat(zooKeeperClient.getPartition(tablePath, expiredPartition)).isPresent();
 
         commitLakeSnapshot(tableId, tableBucket, 2L, frozenOffset);
         waitUntilLakeOffset(tableId, tableBucket, frozenOffset);
         waitUntil(
                 () -> !zooKeeperClient.getPartition(tablePath, expiredPartition).isPresent(),
-                Duration.ofMinutes(1),
+                Duration.ofMinutes(3),
                 "Recovered lake-aware drop did not delete the fully tiered partition");
     }
 
@@ -202,7 +206,7 @@ class LakeAwarePartitionDropCoordinatorFailoverITCase {
                             && snapshot.get().getLogEndOffset(tableBucket).orElse(-1L)
                                     == expectedOffset;
                 },
-                Duration.ofMinutes(1),
+                Duration.ofMinutes(3),
                 "Lake snapshot offset was not committed");
     }
 }

@@ -15,21 +15,11 @@
  * limitations under the License.
  */
 
-package org.apache.fluss.server.entity;
+package org.apache.fluss.exception;
 
-import org.apache.fluss.metadata.TableBucket;
-import org.apache.fluss.rpc.entity.ResultForBucket;
-import org.apache.fluss.rpc.protocol.ApiError;
-
-/** The result of freezing a bucket's writes for partition retention. */
-public class FreezePartitionResultForBucket extends ResultForBucket {
-
-    /** Creates a successful freeze result. */
-    public FreezePartitionResultForBucket(TableBucket tableBucket) {
-        super(tableBucket);
-    }
-
-    public FreezePartitionResultForBucket(TableBucket tableBucket, ApiError error) {
-        super(tableBucket, error);
+/** A partition has been durably frozen for lake-aware retention deletion. */
+public class PartitionFrozenException extends ApiException {
+    public PartitionFrozenException(String message) {
+        super(message);
     }
 }

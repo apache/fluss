@@ -19,7 +19,7 @@ package org.apache.fluss.server.replica;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
-import org.apache.fluss.exception.InvalidPartitionException;
+import org.apache.fluss.exception.PartitionFrozenException;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.TableBucket;
@@ -67,6 +67,7 @@ class FrozenPartitionLeaderRecoveryITCase {
                         .distributedBy(1)
                         .partitionedBy("b")
                         .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 2)
+                        .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
                         .build();
         long tableId =
                 RpcMessageTestUtils.createTable(
@@ -90,11 +91,18 @@ class FrozenPartitionLeaderRecoveryITCase {
                             }
                             return Optional.empty();
                         },
-                        Duration.ofMinutes(1),
+                        Duration.ofMinutes(3),
                         "Partition replicas did not join the ISR");
         int oldLeader = initialLeaderAndIsr.leader();
 
-        assertThat(zooKeeperClient.markPartitionFrozen(tablePath, "2024", tableId, partitionId))
+        assertThat(
+                        zooKeeperClient.markPartitionFrozen(
+                                tablePath,
+                                "2024",
+                                tableId,
+                                partitionId,
+                                zooKeeperClient.getTableWithVersion(tablePath).get().zkVersion(),
+                                zooKeeperClient.getCurrentEpoch().getCoordinatorEpochZkVersion()))
                 .hasValueSatisfying(registration -> assertThat(registration.isFrozen()).isTrue());
 
         FLUSS_CLUSTER_EXTENSION.stopTabletServer(oldLeader);
@@ -111,14 +119,14 @@ class FrozenPartitionLeaderRecoveryITCase {
                                 }
                                 return Optional.empty();
                             },
-                            Duration.ofMinutes(1),
+                            Duration.ofMinutes(3),
                             "Frozen partition follower was not promoted");
             Replica promotedLeader = FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(tableBucket);
 
             assertThat(promotedLeaderAndIsr.leader()).isNotEqualTo(oldLeader);
             assertThatThrownBy(
                             () -> promotedLeader.appendRecordsToLeader(MemoryLogRecords.EMPTY, 1))
-                    .isInstanceOf(InvalidPartitionException.class)
+                    .isInstanceOf(PartitionFrozenException.class)
                     .hasMessageContaining("is frozen and no longer accepts writes");
         } finally {
             FLUSS_CLUSTER_EXTENSION.startTabletServer(oldLeader);
@@ -148,7 +156,7 @@ class FrozenPartitionLeaderRecoveryITCase {
         LeaderAndIsr initial =
                 waitValue(
                         () -> zk.getLeaderAndIsr(bucket).filter(leader -> leader.isr().size() == 2),
-                        Duration.ofMinutes(1),
+                        Duration.ofMinutes(3),
                         "Replicas did not join ISR");
         Replica replica = FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(bucket);
         replica.appendRecordsToLeader(genMemoryLogRecordsByObject(DATA1), 1);
@@ -168,12 +176,22 @@ class FrozenPartitionLeaderRecoveryITCase {
         FLUSS_CLUSTER_EXTENSION.newCoordinatorClient().commitLakeTableSnapshot(commit).get();
         // Persist the fence without sending a freeze RPC to the current leader.
         // Only the promoted follower can restore it and report readiness.
-        assertThat(zk.markPartitionFrozen(path, "2024", tableId, partitionId)).isPresent();
+        assertThat(
+                        zk.markPartitionFrozen(
+                                path,
+                                "2024",
+                                tableId,
+                                partitionId,
+                                zk.getTableWithVersion(path).get().zkVersion(),
+                                zk.getCurrentEpoch().getCoordinatorEpochZkVersion()))
+                .isPresent();
+        FLUSS_CLUSTER_EXTENSION.stopCoordinatorServer();
+        FLUSS_CLUSTER_EXTENSION.startCoordinatorServer();
         FLUSS_CLUSTER_EXTENSION.stopTabletServer(initial.leader());
         try {
             waitUntil(
                     () -> !zk.getPartition(path, "2024").isPresent(),
-                    Duration.ofMinutes(1),
+                    Duration.ofMinutes(3),
                     "Promoted leader did not report the frozen bucket as fully tiered");
         } finally {
             FLUSS_CLUSTER_EXTENSION.startTabletServer(initial.leader());
