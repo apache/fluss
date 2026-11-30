@@ -35,7 +35,6 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
 final class IndexBatch {
 
     private final TableBucket targetBucket;
-    private final byte[] progressKey;
     private final BytesView encoded;
     private final long retainedBytes;
     private final IndexReplicationWindow window;
@@ -44,12 +43,10 @@ final class IndexBatch {
 
     IndexBatch(
             TableBucket targetBucket,
-            byte[] progressKey,
             BytesView encoded,
             long retainedBytes,
             IndexReplicationWindow window) {
         this.targetBucket = checkNotNull(targetBucket, "targetBucket");
-        this.progressKey = checkNotNull(progressKey, "progressKey");
         this.encoded = checkNotNull(encoded, "encoded");
         checkArgument(
                 retainedBytes >= encoded.getBytesLength(),
@@ -70,10 +67,6 @@ final class IndexBatch {
 
     long sourceEndOffset() {
         return window.windowEndOffset();
-    }
-
-    byte[] progressKey() {
-        return progressKey;
     }
 
     BytesView encoded() {

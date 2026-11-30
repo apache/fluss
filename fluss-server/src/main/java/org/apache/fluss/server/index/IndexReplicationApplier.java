@@ -46,7 +46,7 @@ import org.apache.fluss.utils.IndexTableUtils;
 
 import javax.annotation.Nullable;
 
-import java.util.Arrays;
+import java.nio.ByteBuffer;
 import java.util.Collections;
 import java.util.List;
 
@@ -67,6 +67,7 @@ public final class IndexReplicationApplier {
     private final KeyDecoder keyDecoder;
     private final int partitionIdPosition;
     private final int partitionIdKeyPosition;
+    private final int rowKeyPosition;
     private final int recordKindPosition;
     private final int sourceProgressPosition;
 
@@ -92,6 +93,7 @@ public final class IndexReplicationApplier {
         List<String> primaryKeys = schema.getPrimaryKeyColumnNames();
         this.partitionIdKeyPosition =
                 primaryKeys.indexOf(IndexTableUtils.PARTITION_ID_SYSTEM_COLUMN);
+        this.rowKeyPosition = primaryKeys.indexOf(IndexTableUtils.ROW_KEY_SYSTEM_COLUMN);
         this.keyDecoder =
                 KeyDecoder.ofPrimaryKeyDecoder(
                         schema.getRowType(),
@@ -119,13 +121,12 @@ public final class IndexReplicationApplier {
             throws Exception {
         TableBucket sourceBucket = data.sourceBucket();
         long sourceEndOffset = data.sourceEndOffset();
-        byte[] progressKey = data.progressKey();
         KvRecordBatch records = data.records();
         validateSource(sourceBucket);
         if (sourceIsTombstoned(sourceBucket)) {
             return null;
         }
-        validateBatch(sourceBucket, sourceEndOffset, progressKey, records);
+        byte[] progressKey = validateBatch(sourceBucket, sourceEndOffset, records);
 
         // Only progress materialized in RocksDB can confirm a completed duplicate. Progress
         // still in the pre-write buffer must remain retriable until the committed batch is
@@ -175,11 +176,8 @@ public final class IndexReplicationApplier {
         return tombstone.isTombstoned(sourceBucket.getPartitionId());
     }
 
-    private void validateBatch(
-            TableBucket sourceBucket,
-            long sourceEndOffset,
-            byte[] progressKey,
-            KvRecordBatch records) {
+    private byte[] validateBatch(
+            TableBucket sourceBucket, long sourceEndOffset, KvRecordBatch records) {
         checkArgument(sourceEndOffset >= 0, "sourceEndOffset must not be negative");
         records.ensureValid();
         if (records.magic() != KvRecordBatch.CURRENT_KV_MAGIC_VALUE
@@ -190,6 +188,7 @@ public final class IndexReplicationApplier {
         }
 
         int recordIndex = 0;
+        byte[] progressKey = null;
         for (KvRecord record : records.records(readContext)) {
             boolean last = recordIndex == records.getRecordCount() - 1;
             byte[] key = BytesUtils.toArray(record.getKey());
@@ -202,16 +201,22 @@ public final class IndexReplicationApplier {
 
             BinaryRow value = record.getRow();
             if (last) {
-                if (!Arrays.equals(key, progressKey) || value == null) {
-                    throw new CorruptRecordException("Invalid PutIndex progress record");
+                byte[] sourceBucketKey = physicalKey.getBytes(rowKeyPosition);
+                if (sourceBucketKey == null
+                        || sourceBucketKey.length != Integer.BYTES
+                        || ByteBuffer.wrap(sourceBucketKey).getInt() != sourceBucket.getBucket()) {
+                    throw new CorruptRecordException(
+                            "PutIndex progress key does not match its source bucket");
                 }
-                if (value.getByte(recordKindPosition) != PROGRESS_RECORD_KIND
+                if (value == null
+                        || value.getByte(recordKindPosition) != PROGRESS_RECORD_KIND
                         || value.isNullAt(sourceProgressPosition)
                         || value.getLong(sourceProgressPosition) != sourceEndOffset) {
                     throw new CorruptRecordException(
                             "PutIndex progress value does not match request");
                 }
                 validatePartition(sourceBucket, value, partitionIdPosition);
+                progressKey = key;
             } else if (value != null) {
                 if (value.getByte(recordKindPosition) != DATA_RECORD_KIND) {
                     throw new CorruptRecordException("Invalid PutIndex data record kind");
@@ -220,9 +225,10 @@ public final class IndexReplicationApplier {
             }
             recordIndex++;
         }
-        if (recordIndex == 0 || recordIndex != records.getRecordCount()) {
+        if (progressKey == null || recordIndex != records.getRecordCount()) {
             throw new CorruptRecordException("PutIndex batch has an invalid record count");
         }
+        return progressKey;
     }
 
     private static void validatePartition(

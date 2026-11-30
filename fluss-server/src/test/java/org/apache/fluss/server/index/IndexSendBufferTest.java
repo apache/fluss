@@ -358,7 +358,6 @@ class IndexSendBufferTest {
                 IndexBatch batch =
                         new IndexBatch(
                                 new TableBucket(2L, bucket),
-                                new byte[1],
                                 new MemorySegmentBytesView(
                                         MemorySegment.allocateHeapMemory(payloadBytes),
                                         0,
@@ -392,7 +391,6 @@ class IndexSendBufferTest {
             IndexBatch batch =
                     new IndexBatch(
                             target,
-                            new byte[0],
                             new MemorySegmentBytesView(reservation.allocatePage(1), 0, 1),
                             1L,
                             window(owner));

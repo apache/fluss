@@ -61,7 +61,6 @@ final class IndexRequestFactory {
         request.setBucketId(batch.targetBucket().getBucket())
                 .setSourceBucketId(batch.sourceBucket().getBucket())
                 .setSourceEndOffset(batch.sourceEndOffset())
-                .setProgressKey(batch.progressKey())
                 .setRecordsBytesView(batch.encoded());
         if (batch.sourceBucket().getPartitionId() != null) {
             request.setSourcePartitionId(batch.sourceBucket().getPartitionId());

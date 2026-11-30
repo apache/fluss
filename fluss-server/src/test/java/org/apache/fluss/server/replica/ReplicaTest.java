@@ -47,7 +47,6 @@ import org.apache.fluss.record.LogRecordBatch;
 import org.apache.fluss.record.LogRecords;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.record.ProjectionPushdownCache;
-import org.apache.fluss.row.encode.CompactedKeyEncoder;
 import org.apache.fluss.rpc.entity.PutKvResultForBucket;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
@@ -136,7 +135,6 @@ import static org.apache.fluss.testutils.DataTestUtils.genKvRecords;
 import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsByObject;
 import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsWithWriterId;
 import static org.apache.fluss.testutils.DataTestUtils.getKeyValuePairs;
-import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.LogRecordsAssert.assertThatLogRecords;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -246,6 +244,15 @@ final class ReplicaTest extends ReplicaTestBase {
                 .containsExactly(new PutKvResultForBucket(tb, 2L));
 
         PutIndexDataForBucket next = indexRecords(tb, 2);
+        PutIndexDataForBucket mismatchedSource =
+                new PutIndexDataForBucket(
+                        tb, new TableBucket(DATA1_TABLE_ID_PK, 0), 2L, next.records());
+        assertThat(putIndexRecords(mismatchedSource).get(10, TimeUnit.SECONDS))
+                .singleElement()
+                .satisfies(
+                        result ->
+                                assertThat(result.getError().error())
+                                        .isEqualTo(Errors.CORRUPT_RECORD_EXCEPTION));
         assertThatThrownBy(
                         () ->
                                 replica.putRecordsToLeader(
@@ -277,7 +284,9 @@ final class ReplicaTest extends ReplicaTestBase {
         byte[] rowKey = new byte[] {(byte) key};
         Object[] dataKey = new Object[] {IndexTableUtils.DATA_RECORD_KIND, routingKey, rowKey};
         Object[] progressKey =
-                new Object[] {IndexTableUtils.PROGRESS_RECORD_KIND, routingKey, new byte[] {0}};
+                new Object[] {
+                    IndexTableUtils.PROGRESS_RECORD_KIND, new byte[0], new byte[] {0, 0, 0, 1}
+                };
         KvRecordBatch records =
                 genKvRecordBatch(
                         keyType,
@@ -294,13 +303,11 @@ final class ReplicaTest extends ReplicaTestBase {
                                             null,
                                             null,
                                             progressKey[0],
-                                            routingKey,
+                                            progressKey[1],
                                             progressKey[2],
                                             (long) key
                                         })));
-        byte[] encodedProgressKey = new CompactedKeyEncoder(keyType).encodeKey(row(progressKey));
-        return new PutIndexDataForBucket(
-                tb, new TableBucket(DATA1_TABLE_ID_PK, 1), key, encodedProgressKey, records);
+        return new PutIndexDataForBucket(tb, new TableBucket(DATA1_TABLE_ID_PK, 1), key, records);
     }
 
     @Override

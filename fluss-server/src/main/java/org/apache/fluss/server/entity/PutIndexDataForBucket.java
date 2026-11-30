@@ -28,19 +28,16 @@ public final class PutIndexDataForBucket {
     private final TableBucket targetBucket;
     private final TableBucket sourceBucket;
     private final long sourceEndOffset;
-    private final byte[] progressKey;
     private final KvRecordBatch records;
 
     public PutIndexDataForBucket(
             TableBucket targetBucket,
             TableBucket sourceBucket,
             long sourceEndOffset,
-            byte[] progressKey,
             KvRecordBatch records) {
         this.targetBucket = checkNotNull(targetBucket, "targetBucket");
         this.sourceBucket = checkNotNull(sourceBucket, "sourceBucket");
         this.sourceEndOffset = sourceEndOffset;
-        this.progressKey = checkNotNull(progressKey, "progressKey");
         this.records = checkNotNull(records, "records");
     }
 
@@ -54,10 +51,6 @@ public final class PutIndexDataForBucket {
 
     public long sourceEndOffset() {
         return sourceEndOffset;
-    }
-
-    public byte[] progressKey() {
-        return progressKey;
     }
 
     public KvRecordBatch records() {

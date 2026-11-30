@@ -338,10 +338,10 @@ final class IndexReplicator implements AutoCloseable {
         try {
             for (IntObjectMap.PrimitiveEntry<BucketBatchBuilder> entry : build.builders.entries()) {
                 int targetBucket = entry.key();
-                IndexReplicationEncoder.IndexEntry progress;
                 BytesView encoded;
                 try {
-                    progress = state.encoder.encodeProgress(targetBucket, endOffset);
+                    IndexReplicationEncoder.IndexEntry progress =
+                            state.encoder.encodeProgress(targetBucket, endOffset);
                     encoded = entry.value().finish(progress.key(), progress.value());
                 } catch (IOException | RuntimeException failure) {
                     deferWindow(build, failure);
@@ -350,7 +350,6 @@ final class IndexReplicator implements AutoCloseable {
                 batches.add(
                         new IndexBatch(
                                 new TableBucket(state.encoder.getIndexTableId(), targetBucket),
-                                progress.key(),
                                 encoded,
                                 entry.value().retainedBytes(),
                                 window));

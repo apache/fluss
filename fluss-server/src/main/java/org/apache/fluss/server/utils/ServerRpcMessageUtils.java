@@ -1495,7 +1495,6 @@ public class ServerRpcMessageUtils {
                             targetBucket,
                             sourceBucket,
                             bucketRequest.getSourceEndOffset(),
-                            bucketRequest.getProgressKey(),
                             records));
         }
         return result;

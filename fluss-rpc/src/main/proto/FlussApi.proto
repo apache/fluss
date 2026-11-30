@@ -1305,7 +1305,6 @@ message PbPutIndexReqForBucket {
   optional int64 source_partition_id = 2;
   required int32 source_bucket_id = 3;
   required int64 source_end_offset = 4;
-  required bytes progress_key = 5;
   required bytes records = 6;
 }
 

@@ -196,7 +196,6 @@ final class TestingIndexTable {
                         .setBucketId(targetBucket)
                         .setSourceBucketId(sourceBucket.getBucket())
                         .setSourceEndOffset(sourceEndOffset)
-                        .setProgressKey(progress.key())
                         .setRecordsBytesView(records);
         if (sourceBucket.getPartitionId() != null) {
             bucket.setSourcePartitionId(sourceBucket.getPartitionId());

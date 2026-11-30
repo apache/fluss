@@ -1769,8 +1769,6 @@ pub struct PbPutIndexReqForBucket {
     pub source_bucket_id: i32,
     #[prost(int64, required, tag = "4")]
     pub source_end_offset: i64,
-    #[prost(bytes = "vec", required, tag = "5")]
-    pub progress_key: ::prost::alloc::vec::Vec<u8>,
     #[prost(bytes = "vec", required, tag = "6")]
     pub records: ::prost::alloc::vec::Vec<u8>,
 }
@@ -1991,7 +1989,7 @@ pub struct PbKvSnapshot {
     /// null if there is no snapshot for this bucket
     #[prost(int64, optional, tag = "2")]
     pub snapshot_id: ::core::option::Option<i64>,
-    /// null if there is no snapshot for this bucket, then read from EARLIEST
+    /// Without a snapshot, absent means EARLIEST; zero requires the full log from offset zero.
     #[prost(int64, optional, tag = "3")]
     pub log_offset: ::core::option::Option<i64>,
 }
