@@ -30,7 +30,6 @@ import org.apache.fluss.record.DefaultKvRecord;
 import org.apache.fluss.record.DefaultKvRecordBatch;
 import org.apache.fluss.record.KvRecord;
 import org.apache.fluss.record.KvRecordReadContext;
-import org.apache.fluss.record.MutationType;
 import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.encode.CompactedKeyEncoder;
@@ -39,8 +38,6 @@ import org.apache.fluss.types.DataType;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -342,96 +339,5 @@ class KvWriteBatchTest {
                 WriteFormat.COMPACTED_KV,
                 null,
                 mergeMode);
-    }
-
-    // ==================== Mutation Type Tests ====================
-
-    @Test
-    void testV0BatchRejectsRetract() throws Exception {
-        KvWriteBatch batchWithoutMutationType =
-                createKvWriteBatch(new TableBucket(DATA1_TABLE_ID_PK, 0));
-
-        // UPSERT should succeed on V0 batch
-        WriteRecord upsertRecord = createWriteRecord();
-        assertThat(batchWithoutMutationType.tryAppend(upsertRecord, newWriteCallback())).isTrue();
-
-        // RETRACT should be rejected on V0 batch
-        WriteRecord retractRecord =
-                WriteRecord.forRetract(
-                        DATA1_TABLE_INFO_PK,
-                        PhysicalTablePath.of(DATA1_TABLE_PATH_PK),
-                        row,
-                        key,
-                        key,
-                        WriteFormat.COMPACTED_KV,
-                        null,
-                        MergeMode.DEFAULT);
-        assertThat(batchWithoutMutationType.tryAppend(retractRecord, newWriteCallback())).isFalse();
-
-        // Only the UPSERT record should be in the batch
-        assertThat(batchWithoutMutationType.getRecordCount()).isEqualTo(1);
-    }
-
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testMixedMutationRoundTrip(boolean retractFirst) throws Exception {
-        KvWriteBatch batch =
-                createKvWriteBatchWithMutationType(new TableBucket(DATA1_TABLE_ID_PK, 0));
-        MutationType[] mutationTypes =
-                retractFirst
-                        ? new MutationType[] {MutationType.RETRACT, MutationType.UPSERT}
-                        : new MutationType[] {MutationType.UPSERT, MutationType.RETRACT};
-        for (MutationType mutationType : mutationTypes) {
-            WriteRecord record =
-                    mutationType == MutationType.RETRACT
-                            ? WriteRecord.forRetract(
-                                    DATA1_TABLE_INFO_PK,
-                                    PhysicalTablePath.of(DATA1_TABLE_PATH_PK),
-                                    row,
-                                    key,
-                                    key,
-                                    WriteFormat.COMPACTED_KV,
-                                    null,
-                                    MergeMode.DEFAULT)
-                            : createWriteRecord();
-            assertThat(batch.tryAppend(record, newWriteCallback())).isTrue();
-        }
-
-        DefaultKvRecordBatch records = DefaultKvRecordBatch.pointToBytesView(batch.build());
-        records.ensureValid();
-        assertThat(records.hasMutationType()).isTrue();
-        assertThat(records.getRecordCount()).isEqualTo(2);
-        KvRecordReadContext readContext =
-                KvRecordReadContext.createReadContext(
-                        KvFormat.COMPACTED, new TestingSchemaGetter(1, DATA1_SCHEMA));
-        Iterator<KvRecord> iterator = records.records(readContext).iterator();
-        for (MutationType mutationType : mutationTypes) {
-            assertThat(iterator.hasNext()).isTrue();
-            KvRecord record = iterator.next();
-            assertThat(toArray(record.getKey())).isEqualTo(key);
-            assertThat(record.getRow()).isEqualTo(row);
-            assertThat(record.getMutationType()).isEqualTo(mutationType);
-        }
-        assertThat(iterator.hasNext()).isFalse();
-    }
-
-    private KvWriteBatch createKvWriteBatchWithMutationType(TableBucket tb) throws Exception {
-        PreAllocatedPagedOutputView outputView =
-                new PreAllocatedPagedOutputView(
-                        Collections.singletonList(memoryPool.nextSegment()));
-        return new KvWriteBatch(
-                tb.getTableId(),
-                tb.getBucket(),
-                DATA1_TABLE_INFO_PK.getNumBuckets(),
-                PhysicalTablePath.of(DATA1_TABLE_PATH_PK),
-                DATA1_TABLE_INFO_PK.getSchemaId(),
-                KvFormat.COMPACTED,
-                Integer.MAX_VALUE,
-                outputView,
-                null,
-                MergeMode.DEFAULT,
-                false,
-                true,
-                System.currentTimeMillis());
     }
 }

@@ -198,6 +198,26 @@ public class TableInfo {
         return schema;
     }
 
+    /** Returns a copy using the supplied schema and preserving the table identity and routing. */
+    @Internal
+    public TableInfo withSchema(int schemaId, Schema schema) {
+        return new TableInfo(
+                getTablePath(),
+                getTableId(),
+                schemaId,
+                schema,
+                getBucketKeys(),
+                getPartitionKeys(),
+                getNumBuckets(),
+                getProperties(),
+                getCustomProperties(),
+                getRemoteDataDir(),
+                getComment().orElse(null),
+                getCreatedTime(),
+                getModifiedTime(),
+                getBucketCountEpoch());
+    }
+
     /** Returns the schema info of the table, including schema and schema id. */
     public SchemaInfo getSchemaInfo() {
         return new SchemaInfo(schema, schemaId);

@@ -28,6 +28,7 @@ import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.record.BinaryValue;
 import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.BinaryString;
+import org.apache.fluss.row.Decimal;
 import org.apache.fluss.row.GenericArray;
 import org.apache.fluss.row.GenericMap;
 import org.apache.fluss.row.GenericRow;
@@ -39,15 +40,18 @@ import org.apache.fluss.server.kv.rowmerger.AggregateRowMerger;
 import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldAggregator;
 import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldCollectAgg;
 import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldLastNAgg;
+import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldMergeMapAgg;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.MapType;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -62,50 +66,49 @@ import static org.assertj.core.api.Assertions.entry;
 /** Tests for collection aggregation semantics and encoding in both KV formats. */
 class FieldCollectionAggregatorTest {
 
+    @Test
+    void testCollectionRetractWithoutMatchesReturnsAccumulator() {
+        InternalMap map = GenericMap.of(1, 10, 2, 20);
+        assertThat(
+                        new FieldMergeMapAgg(DataTypes.MAP(DataTypes.INT(), DataTypes.INT()))
+                                .retract(map, GenericMap.of(3, 30)))
+                .isSameAs(map);
+
+        InternalArray array = GenericArray.of(1, 2);
+        assertThat(
+                        new FieldCollectAgg(DataTypes.ARRAY(DataTypes.INT()), false)
+                                .retract(array, GenericArray.of(3)))
+                .isSameAs(array);
+    }
+
     @ParameterizedTest
     @EnumSource(KvFormat.class)
-    void testMergeMapRetractRemovesKeysWithoutRestoringValues(KvFormat format) {
-        MapType type = DataTypes.MAP(DataTypes.INT(), DataTypes.STRING());
+    void testMergeMapRetractMatchesReorderedMapKey(KvFormat format) {
+        MapType type =
+                DataTypes.MAP(DataTypes.MAP(DataTypes.INT(), DataTypes.INT()), DataTypes.INT());
         Schema schema = schema(type, AggFunctions.MERGE_MAP());
         AggregateRowMerger merger = merger(schema, format);
-        Map<Integer, Object> initial = new HashMap<>();
-        initial.put(1, BinaryString.fromString("old"));
-        initial.put(2, BinaryString.fromString("kept"));
+        InternalMap key = new ColumnarMap(GenericArray.of(1, 2), GenericArray.of(10, 20));
+        InternalMap reordered = new ColumnarMap(GenericArray.of(2, 1), GenericArray.of(20, 10));
+        BinaryValue stored = merger.merge(null, value(schema, format, GenericMap.of(key, 123)));
         BinaryValue result =
-                merger.merge(
-                        value(schema, format, new GenericMap(initial)),
-                        value(schema, format, GenericMap.of(1, BinaryString.fromString("new"))));
-        result =
-                merger.retract(
-                        result,
-                        value(schema, format, GenericMap.of(1, BinaryString.fromString("old"))));
-        assertThatMap(result.row.getMap(1))
-                .withMapType(type)
-                .isEqualTo(GenericMap.of(2, BinaryString.fromString("kept")));
-        result = merger.retract(result, value(schema, format, null));
-        assertThatMap(result.row.getMap(1))
-                .withMapType(type)
-                .isEqualTo(GenericMap.of(2, BinaryString.fromString("kept")));
-        result = merger.retract(result, value(schema, format, GenericMap.of(2, null)));
-        assertThat(result.row.isNullAt(1)).isFalse();
+                merger.retract(stored, value(schema, format, GenericMap.of(reordered, 123)));
         assertThat(result.row.getMap(1).size()).isZero();
+    }
 
-        BinaryValue absent =
-                merger.retract(
-                        null,
-                        value(schema, format, GenericMap.of(1, BinaryString.fromString("old"))));
+    @ParameterizedTest
+    @EnumSource(KvFormat.class)
+    void testMergeMapRetractBeforeFirstWriteDoesNotRememberRemoval(KvFormat format) {
+        MapType type = DataTypes.MAP(DataTypes.INT(), DataTypes.INT());
+        Schema schema = schema(type, AggFunctions.MERGE_MAP());
+        AggregateRowMerger merger = merger(schema, format);
+        BinaryValue contribution = value(schema, format, GenericMap.of(1, 10));
+        BinaryValue absent = merger.retract(null, contribution);
         assertThat(absent.row.isNullAt(1)).isTrue();
-        assertThatMap(
-                        merger.merge(
-                                        new BinaryValue(absent.schemaId, absent.row.copy()),
-                                        value(
-                                                schema,
-                                                format,
-                                                GenericMap.of(1, BinaryString.fromString("new"))))
-                                .row
-                                .getMap(1))
+        BinaryValue stored = new BinaryValue(absent.schemaId, absent.row.copy());
+        assertThatMap(merger.merge(stored, contribution).row.getMap(1))
                 .withMapType(type)
-                .isEqualTo(GenericMap.of(1, BinaryString.fromString("new")));
+                .isEqualTo(GenericMap.of(1, 10));
     }
 
     @ParameterizedTest
@@ -114,8 +117,8 @@ class FieldCollectionAggregatorTest {
         Schema schema = schema(DataTypes.MAP(keyType, DataTypes.BYTES()), AggFunctions.MERGE_MAP());
         InternalMap accumulated =
                 new ColumnarMap(
-                        GenericArray.of(new byte[] {1, 2}, new byte[] {1, 2}, new byte[] {3, 4}),
-                        GenericArray.of(new byte[] {10}, new byte[] {11}, new byte[] {20}));
+                        GenericArray.of(new byte[] {3, 4}, new byte[] {1, 2}, new byte[] {1, 2}),
+                        GenericArray.of(new byte[] {20}, new byte[] {10}, new byte[] {11}));
         BinaryValue result =
                 merger(schema, format)
                         .retract(
@@ -171,8 +174,23 @@ class FieldCollectionAggregatorTest {
         InternalArray result =
                 (InternalArray)
                         aggregator.retract(
-                                GenericArray.of(first, second, first, null, third, null), encoded);
+                                GenericArray.of(second, first, first, null, third, null), encoded);
         assertCollectedValues(result, elementType, second, third, null);
+    }
+
+    @ParameterizedTest
+    @EnumSource(KvFormat.class)
+    void testCollectRetractMatchesDecimalsWithDifferentScales(KvFormat format) {
+        DataType elementType = DataTypes.DECIMAL(10, 2);
+        Schema schema = schema(DataTypes.ARRAY(elementType), AggFunctions.COLLECT(false));
+        Decimal accumulated = Decimal.fromBigDecimal(new BigDecimal("1.0"), 10, 1);
+        Decimal removed = Decimal.fromBigDecimal(new BigDecimal("1.00"), 10, 2);
+        InternalArray retract = value(schema, format, GenericArray.of(removed)).row.getArray(1);
+        InternalArray result =
+                (InternalArray)
+                        new FieldCollectAgg(DataTypes.ARRAY(elementType), false)
+                                .retract(GenericArray.of(accumulated), retract);
+        assertThat(result.size()).isZero();
     }
 
     @ParameterizedTest

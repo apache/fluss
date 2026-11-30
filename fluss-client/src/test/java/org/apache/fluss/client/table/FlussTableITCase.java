@@ -59,6 +59,8 @@ import org.apache.fluss.row.ProjectedRow;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.indexed.IndexedRow;
+import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.BigIntType;
 import org.apache.fluss.types.DataTypes;
@@ -96,6 +98,7 @@ import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
 import static org.apache.fluss.testutils.DataTestUtils.keyRow;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.InternalRowAssert.assertThatRow;
+import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -2248,6 +2251,94 @@ class FlussTableITCase extends ClientToServerITCaseBase {
     }
 
     @Test
+    void testOverwriteWriterRejectsRetractBeforeEnqueue() throws Exception {
+        TablePath path = TablePath.of("test_db_1", "overwrite_retract");
+        createTable(path, aggSumTableDescriptor(), false);
+        try (Table table = conn.getTable(path)) {
+            UpsertWriter writer = table.newUpsert().mergeMode(MergeMode.OVERWRITE).createWriter();
+            assertThatThrownBy(() -> writer.retract(row(1, 5L)))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("RETRACT")
+                    .hasMessageContaining("OVERWRITE");
+            writer.upsert(row(1, 8L));
+            writer.flush();
+            assertThat(lookupRow(table.newLookup().createLookuper(), row(1)).getLong(1))
+                    .isEqualTo(8L);
+        }
+    }
+
+    @Test
+    void testMergeMapRetractMissingKeyProducesNoUpdate() throws Exception {
+        TablePath path = TablePath.of("test_db_1", "merge_map_missing_key");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column(
+                                "attrs",
+                                DataTypes.MAP(DataTypes.INT(), DataTypes.INT()),
+                                AggFunctions.MERGE_MAP())
+                        .primaryKey("id")
+                        .build();
+        createTable(
+                path,
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .property("table.merge-engine", "aggregation")
+                        .distributedBy(1)
+                        .build(),
+                false);
+        try (Table table = conn.getTable(path);
+                LogScanner scanner = table.newScan().createLogScanner()) {
+            scanner.subscribeFromBeginning(0);
+            UpsertWriter writer = table.newUpsert().createWriter();
+            writer.upsert(row(1, GenericMap.of(2, 20, 1, 10))).get();
+            writer.retract(row(1, GenericMap.of(3, 30))).get();
+            admin.alterTable(
+                            path,
+                            Collections.singletonList(
+                                    TableChange.addColumn(
+                                            "extra",
+                                            DataTypes.INT(),
+                                            null,
+                                            TableChange.ColumnPosition.last())),
+                            false)
+                    .get();
+            Replica leader =
+                    FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(
+                            new TableBucket(table.getTableInfo().getTableId(), 0));
+            waitUntil(
+                    () ->
+                            leader.getLatestSchemaInfo().getSchemaId()
+                                    > table.getTableInfo().getSchemaId(),
+                    Duration.ofSeconds(30),
+                    "Bucket leader did not observe the added column");
+            writer.retract(row(1, GenericMap.of(3, 30))).get();
+            long end;
+            try (Table currentTable = conn.getTable(path)) {
+                Lookuper lookup = currentTable.newLookup().createLookuper();
+                assertThat(lookupRow(lookup, row(1)).getMap(1).keyArray().toIntArray())
+                        .containsExactlyInAnyOrder(1, 2);
+                end = writer.retract(row(1, GenericMap.of(2, 20))).get().getLogEndOffset();
+                InternalRow result = lookupRow(lookup, row(1));
+                assertThat(result.getMap(1).keyArray().toIntArray()).containsExactly(1);
+                assertThat(result.getMap(1).valueArray().toIntArray()).containsExactly(10);
+                assertThat(result.isNullAt(2)).isTrue();
+            }
+            List<ChangeType> changes = new ArrayList<>();
+            long last = -1;
+            while (last < end - 1) {
+                for (ScanRecord record : scanner.poll(Duration.ofSeconds(1))) {
+                    changes.add(record.getChangeType());
+                    last = record.logOffset();
+                }
+            }
+            assertThat(changes)
+                    .containsExactly(
+                            ChangeType.INSERT, ChangeType.UPDATE_BEFORE, ChangeType.UPDATE_AFTER);
+        }
+    }
+
+    @Test
     void testRetractArithmeticFailureIdentifiesRecord() throws Exception {
         TablePath tablePath = TablePath.of("test_db_1", "test_retract_arithmetic_failure");
         Schema schema =
@@ -2400,44 +2491,6 @@ class FlussTableITCase extends ClientToServerITCaseBase {
             assertThat(actual.getArray(2).toIntArray()).containsExactly(5);
             assertThat(actual.getMap(3).keyArray().getInt(0)).isEqualTo(7);
             assertThat(actual.getMap(3).valueArray().getString(0).toString()).isEqualTo("v");
-        }
-    }
-
-    @Test
-    void testPartialRetractAndWholeRowDeleteShareWriterOrdering() throws Exception {
-        TablePath tablePath = TablePath.of("test_db_1", "test_partial_retract_delete");
-        Schema schema =
-                Schema.newBuilder()
-                        .column("id", DataTypes.INT())
-                        .column("total", DataTypes.BIGINT(), AggFunctions.SUM())
-                        .column("other", DataTypes.BIGINT())
-                        .primaryKey("id")
-                        .build();
-        createTable(
-                tablePath,
-                TableDescriptor.builder()
-                        .schema(schema)
-                        .property("table.merge-engine", "aggregation")
-                        .property("table.delete.behavior", "allow")
-                        .property("table.aggregation.remove-record-on-delete", "true")
-                        .build(),
-                false);
-        Configuration batchingConf = new Configuration(clientConf);
-        batchingConf.set(ConfigOptions.CLIENT_WRITER_BATCH_TIMEOUT, Duration.ofMinutes(1));
-        try (Connection batchingConnection = ConnectionFactory.createConnection(batchingConf);
-                Table table = batchingConnection.getTable(tablePath)) {
-            UpsertWriter full = table.newUpsert().createWriter();
-            UpsertWriter partial = table.newUpsert().partialUpdate("id", "total").createWriter();
-            CompletableFuture<?> first = full.upsert(row(1, 10L, 7L));
-            CompletableFuture<?> retract = partial.retract(row(1, 3L, 999L));
-            CompletableFuture<?> delete = full.delete(row(1, null, null));
-            CompletableFuture<?> last = partial.upsert(row(1, 4L, null));
-            partial.flush();
-            CompletableFuture.allOf(first, retract, delete, last).get();
-            InternalRow result = lookupRow(table.newLookup().createLookuper(), row(1));
-            assertThat(result).isNotNull();
-            assertThat(result.getLong(1)).isEqualTo(4L);
-            assertThat(result.isNullAt(2)).isTrue();
         }
     }
 

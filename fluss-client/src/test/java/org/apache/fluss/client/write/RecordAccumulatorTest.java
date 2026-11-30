@@ -772,80 +772,62 @@ class RecordAccumulatorTest {
     @Test
     void testOnlyRetractRecordCreatesBatchWithMutationType() throws Exception {
         RecordAccumulator accum = createTestRecordAccumulator(64 * 1024, Integer.MAX_VALUE);
-
-        // build a cluster containing the pk table bucket.
-        BucketLocation pkBucket =
+        BucketLocation bucket =
                 new BucketLocation(
                         DATA1_PHYSICAL_TABLE_PATH_PK,
                         DATA1_TABLE_ID_PK,
                         0,
                         node1.id(),
                         serverNodes);
-        Map<Integer, ServerNode> aliveTabletServersById = new HashMap<>();
-        aliveTabletServersById.put(node1.id(), node1);
-        Map<PhysicalTablePath, List<BucketLocation>> bucketsByPath = new HashMap<>();
-        bucketsByPath.put(DATA1_PHYSICAL_TABLE_PATH_PK, Collections.singletonList(pkBucket));
-        Map<TablePath, Long> tableIdByPath = new HashMap<>();
-        tableIdByPath.put(DATA1_TABLE_PATH_PK, DATA1_TABLE_ID_PK);
-        cluster =
+        Cluster pkCluster =
                 new Cluster(
-                        aliveTabletServersById,
-                        new ServerNode(0, "localhost", 89, ServerType.COORDINATOR),
-                        bucketsByPath,
-                        tableIdByPath,
+                        Collections.singletonMap(node1.id(), node1),
+                        cluster.getCoordinatorServer(),
+                        Collections.singletonMap(
+                                DATA1_PHYSICAL_TABLE_PATH_PK, Collections.singletonList(bucket)),
+                        Collections.singletonMap(DATA1_TABLE_PATH_PK, DATA1_TABLE_ID_PK),
+                        Collections.emptyMap(),
                         Collections.emptyMap(),
                         Collections.emptyMap());
 
-        BinaryRow pkRow = compactedRow(DATA1_ROW_TYPE, new Object[] {1, "a"});
+        BinaryRow row = compactedRow(DATA1_ROW_TYPE, new Object[] {1, "a"});
         byte[] key =
                 new CompactedKeyEncoder(DATA1_ROW_TYPE, DATA1_SCHEMA_PK.getPrimaryKeyIndexes())
-                        .encodeKey(pkRow);
-        WriteRecord upsertRecord =
+                        .encodeKey(row);
+        WriteRecord upsert =
                 WriteRecord.forUpsert(
                         DATA1_TABLE_INFO_PK,
                         DATA1_PHYSICAL_TABLE_PATH_PK,
-                        pkRow,
+                        row,
                         key,
                         key,
                         WriteFormat.COMPACTED_KV,
-                        null,
-                        MergeMode.DEFAULT);
-        WriteRecord retractRecord =
+                        null);
+        WriteRecord retract =
                 WriteRecord.forRetract(
                         DATA1_TABLE_INFO_PK,
                         DATA1_PHYSICAL_TABLE_PATH_PK,
-                        pkRow,
+                        row,
                         key,
                         key,
                         WriteFormat.COMPACTED_KV,
                         null,
                         MergeMode.DEFAULT);
+        for (WriteRecord record : Arrays.asList(upsert, retract, upsert)) {
+            accum.append(record, writeCallback, pkCluster);
+        }
 
-        // upsert records create V0 batches, even though the table could be an aggregation
-        // table: V0 stays wire-compatible with servers only supporting PUT_KV version < 4.
-        accum.append(upsertRecord, writeCallback, cluster);
-        // the retract record cannot join the V0 batch, so it closes the
-        // batch without mutation types and creates one with them; a following upsert joins it.
-        accum.append(retractRecord, writeCallback, cluster);
-        accum.append(upsertRecord, writeCallback, cluster);
-
-        Map<Integer, List<ReadyWriteBatch>> drained =
-                accum.drain(cluster, Collections.singleton(node1.id()), Integer.MAX_VALUE);
-        List<ReadyWriteBatch> batches = drained.get(node1.id());
-        assertThat(batches).hasSize(1);
-        KvWriteBatch firstBatch = (KvWriteBatch) batches.get(0).writeBatch();
-        assertThat(DefaultKvRecordBatch.pointToBytesView(firstBatch.build()).hasMutationType())
-                .isFalse();
-        assertThat(firstBatch.getRecordCount()).isEqualTo(1);
-
-        // drain again to fetch the second batch of the same bucket.
-        drained = accum.drain(cluster, Collections.singleton(node1.id()), Integer.MAX_VALUE);
-        batches = drained.get(node1.id());
-        assertThat(batches).hasSize(1);
-        KvWriteBatch secondBatch = (KvWriteBatch) batches.get(0).writeBatch();
-        assertThat(DefaultKvRecordBatch.pointToBytesView(secondBatch.build()).hasMutationType())
-                .isTrue();
-        assertThat(secondBatch.getRecordCount()).isEqualTo(2);
+        for (boolean typed : new boolean[] {false, true}) {
+            List<ReadyWriteBatch> batches =
+                    accum.drain(pkCluster, Collections.singleton(node1.id()), Integer.MAX_VALUE)
+                            .get(node1.id());
+            assertThat(batches).hasSize(1);
+            DefaultKvRecordBatch batch =
+                    DefaultKvRecordBatch.pointToBytesView(batches.get(0).writeBatch().build());
+            batch.ensureValid();
+            assertThat(batch.hasMutationType()).isEqualTo(typed);
+            assertThat(batch.getRecordCount()).isEqualTo(typed ? 2 : 1);
+        }
     }
 
     private Cluster updateCluster(List<BucketLocation> bucketLocations) {

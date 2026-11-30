@@ -18,13 +18,13 @@
 package org.apache.fluss.server.kv.rowmerger;
 
 import org.apache.fluss.config.TableConfig;
+import org.apache.fluss.exception.InvalidRecordException;
 import org.apache.fluss.metadata.DeleteBehavior;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.record.BinaryValue;
 import org.apache.fluss.row.BinaryRow;
-import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.RowEncoder;
 import org.apache.fluss.server.kv.rowmerger.aggregate.AggregateFieldsProcessor;
 import org.apache.fluss.server.kv.rowmerger.aggregate.AggregationContext;
@@ -118,26 +118,28 @@ public class AggregateRowMerger implements RowMerger {
     @Override
     public BinaryValue retract(@Nullable BinaryValue oldValue, BinaryValue retractValue) {
         if (oldValue == null || oldValue.row == null) {
-            oldValue = emptyAccumulator(contextCache, retractValue);
+            return retractFirstRow(contextCache, targetSchemaId, retractValue, null);
         }
         // Aggregate nulls and zeros are values, not evidence that the key should be deleted.
         return applyAllFields(
                 oldValue, retractValue, AggregateFieldsProcessor::retractAllFieldsWithTargetSchema);
     }
 
-    private static BinaryValue emptyAccumulator(
-            AggregationContextCache contextCache, BinaryValue input) {
-        AggregationContext context = contextCache.getContext(input.schemaId);
-        RowEncoder encoder = context.getRowEncoder();
-        InternalRow.FieldGetter[] fieldGetters = context.getFieldGetters();
-        BitSet primaryKeys = context.getPrimaryKeyColsBitSet();
+    private static BinaryValue retractFirstRow(
+            AggregationContextCache contextCache,
+            short targetSchemaId,
+            BinaryValue input,
+            @Nullable BitSet targetColumnIds) {
+        AggregationContext target = contextCache.getContext(targetSchemaId);
+        RowEncoder encoder = target.getRowEncoder();
         encoder.startNewRow();
-        for (int i = 0; i < context.getFieldCount(); i++) {
-            encoder.encodeField(
-                    i, primaryKeys.get(i) ? fieldGetters[i].getFieldOrNull(input.row) : null);
-        }
-        // The retract output may reuse this context's encoder, so its input must own its bytes.
-        return new BinaryValue(input.schemaId, encoder.finishRow().copy());
+        AggregateFieldsProcessor.retractFirstRow(
+                input.row,
+                contextCache.getContext(input.schemaId),
+                target,
+                targetColumnIds,
+                encoder);
+        return new BinaryValue(targetSchemaId, encoder.finishRow());
     }
 
     /** Shared implementation for merge() and retract() on all fields. */
@@ -171,9 +173,11 @@ public class AggregateRowMerger implements RowMerger {
     }
 
     @Override
-    public boolean supportsRetract(short inputSchemaId) {
-        return allAggregatorsSupportRetract(
-                contextCache.getContext(targetSchemaId), contextCache.getContext(inputSchemaId));
+    public void validateRetract(short inputSchemaId) {
+        validateRetractFields(
+                contextCache.getContext(targetSchemaId),
+                contextCache.getContext(inputSchemaId),
+                null);
     }
 
     @Override
@@ -219,18 +223,22 @@ public class AggregateRowMerger implements RowMerger {
                 });
     }
 
-    private static boolean allAggregatorsSupportRetract(
-            AggregationContext context, AggregationContext inputContext) {
+    private static void validateRetractFields(
+            AggregationContext context,
+            AggregationContext inputContext,
+            @Nullable BitSet targetColumnIds) {
         FieldAggregator[] aggregators = context.getAggregators();
         List<Schema.Column> columns = context.getSchema().getColumns();
         for (int i = 0; i < aggregators.length; i++) {
-            if (inputContext.getFieldIndex(columns.get(i).getColumnId()) != null
-                    && aggregators[i] != null
+            Schema.Column column = columns.get(i);
+            if (aggregators[i] != null
+                    && (targetColumnIds == null || targetColumnIds.get(column.getColumnId()))
+                    && inputContext.getFieldIndex(column.getColumnId()) != null
                     && !aggregators[i].supportsRetract()) {
-                return false;
+                throw new InvalidRecordException(
+                        String.format("Column '%s' does not support RETRACT.", column.getName()));
             }
         }
-        return true;
     }
 
     /**
@@ -358,7 +366,8 @@ public class AggregateRowMerger implements RowMerger {
         @Override
         public BinaryValue retract(@Nullable BinaryValue oldValue, BinaryValue retractValue) {
             if (oldValue == null || oldValue.row == null) {
-                oldValue = emptyAccumulator(contextCache, retractValue);
+                return retractFirstRow(
+                        contextCache, targetSchemaId, retractValue, targetColumnIdBitSet);
             }
             return applyTargetFields(
                     oldValue,
@@ -454,23 +463,11 @@ public class AggregateRowMerger implements RowMerger {
         }
 
         @Override
-        public boolean supportsRetract(short inputSchemaId) {
-            // Only check aggregators for target columns, not all columns.
-            // A partial retract touching only SUM columns should succeed even if
-            // the table has non-retractable columns like MAX/MIN.
-            AggregationContext context = contextCache.getContext(targetSchemaId);
-            List<Schema.Column> columns = context.getSchema().getColumns();
-            AggregationContext inputContext = contextCache.getContext(inputSchemaId);
-            FieldAggregator[] aggregators = context.getAggregators();
-            for (int i = 0; i < aggregators.length; i++) {
-                if (aggregators[i] != null
-                        && targetColumnIdBitSet.get(columns.get(i).getColumnId())
-                        && inputContext.getFieldIndex(columns.get(i).getColumnId()) != null
-                        && !aggregators[i].supportsRetract()) {
-                    return false;
-                }
-            }
-            return true;
+        public void validateRetract(short inputSchemaId) {
+            validateRetractFields(
+                    contextCache.getContext(targetSchemaId),
+                    contextCache.getContext(inputSchemaId),
+                    targetColumnIdBitSet);
         }
 
         @Override

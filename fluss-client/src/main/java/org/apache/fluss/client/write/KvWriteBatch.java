@@ -94,8 +94,7 @@ public class KvWriteBatch extends WriteBatch {
 
     @Override
     boolean tryAppendRecord(WriteRecord writeRecord, WriteCallback callback) throws Exception {
-        // Target columns belong to the batch header. Keep full-row deletes and partial field
-        // writes in separate, ordered batches within the same writer session.
+        // A PUT_KV request carries one projection for all of its batches.
         if (!Arrays.equals(targetColumns, writeRecord.getTargetColumns())) {
             return false;
         }
@@ -149,6 +148,11 @@ public class KvWriteBatch extends WriteBatch {
         } catch (IOException e) {
             throw new FlussRuntimeException("Failed to build kv record batch.", e);
         }
+    }
+
+    /** Returns a batch view that resolves the writer sequence when the request reads its bytes. */
+    public BytesView recordsForRequest() {
+        return recordsBuilder.recordsForRequest();
     }
 
     @Override

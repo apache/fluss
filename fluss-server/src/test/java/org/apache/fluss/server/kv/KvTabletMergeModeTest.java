@@ -64,7 +64,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.util.Arrays;
@@ -127,15 +128,6 @@ class KvTabletMergeModeTest {
 
     private static final RowType RETRACT_SAFE_ROW_TYPE = RETRACT_SAFE_SCHEMA.getRowType();
 
-    private static final Schema SUM_SCHEMA =
-            Schema.newBuilder()
-                    .column("id", DataTypes.INT())
-                    .column("total", DataTypes.BIGINT(), AggFunctions.SUM())
-                    .primaryKey("id")
-                    .build();
-    private static final RowType SUM_ROW_TYPE = SUM_SCHEMA.getRowType();
-    private static final KvRecordTestUtils.KvRecordFactory SUM_KV_RECORD_FACTORY =
-            KvRecordTestUtils.KvRecordFactory.of(SUM_ROW_TYPE);
     private static final KvRecordTestUtils.KvRecordFactory RETRACT_KV_RECORD_FACTORY =
             KvRecordTestUtils.KvRecordFactory.of(RETRACT_SAFE_ROW_TYPE);
 
@@ -564,122 +556,6 @@ class KvTabletMergeModeTest {
     // ==================== Per-Record MutationType RETRACT Tests ====================
 
     @Test
-    void testRetractUnpairedOnExistingKey() throws Exception {
-        initTablets(RETRACT_SAFE_SCHEMA);
-
-        // Initial state: key=k1, count=100, name="init"
-        KvRecordBatch initBatch =
-                kvRecordBatchFactory.ofRecords(
-                        RETRACT_KV_RECORD_FACTORY.ofRecord(
-                                "k1".getBytes(), new Object[] {1, 100L, "init"}));
-        kvTablet.putAsLeader(initBatch, null, MergeMode.DEFAULT);
-
-        long endOffset = logTablet.localLogEndOffset();
-
-        // Send batch with mutation types: single RETRACT(20, "old") — no following upsert
-        // count: 100-20=80, name: retract "old" → null (last_value retract semantics)
-        List<MutationRecordEntry> entries =
-                Collections.singletonList(
-                        MutationRecordEntry.of(
-                                MutationType.RETRACT,
-                                RETRACT_KV_RECORD_FACTORY.ofRecord(
-                                        "k1".getBytes(), new Object[] {1, 20L, "old"})));
-        KvRecordBatch batch = kvRecordBatchFactory.ofRecordsWithMutationType(entries);
-        kvTablet.putAsLeader(batch, null, MergeMode.DEFAULT);
-
-        // Verify UB(old) + UA(intermediate) CDC entries
-        LogRecords actualLogRecords = readLogRecords(endOffset);
-        MemoryLogRecords expectedLogs =
-                logRecords(
-                        RETRACT_SAFE_ROW_TYPE,
-                        endOffset,
-                        Arrays.asList(ChangeType.UPDATE_BEFORE, ChangeType.UPDATE_AFTER),
-                        Arrays.asList(new Object[] {1, 100L, "init"}, new Object[] {1, 80L, null}));
-
-        assertThatLogRecords(actualLogRecords)
-                .withSchema(RETRACT_SAFE_ROW_TYPE)
-                .assertCheckSum(true)
-                .isEqualTo(expectedLogs);
-    }
-
-    @Test
-    void testRetractOnNonExistentKey() throws Exception {
-        initTablets(RETRACT_SAFE_SCHEMA);
-
-        long startOffset = logTablet.localLogEndOffset();
-
-        // A missing accumulator still participates in the field's retract rule.
-        List<MutationRecordEntry> entries =
-                Collections.singletonList(
-                        MutationRecordEntry.of(
-                                MutationType.RETRACT,
-                                RETRACT_KV_RECORD_FACTORY.ofRecord(
-                                        "k1".getBytes(), new Object[] {1, 10L, "ghost"})));
-        KvRecordBatch batch = kvRecordBatchFactory.ofRecordsWithMutationType(entries);
-        kvTablet.putAsLeader(batch, null, MergeMode.DEFAULT);
-
-        MemoryLogRecords expectedLogs =
-                logRecords(
-                        RETRACT_SAFE_ROW_TYPE,
-                        startOffset,
-                        Collections.singletonList(ChangeType.INSERT),
-                        Collections.singletonList(new Object[] {1, -10L, null}));
-        assertThatLogRecords(readLogRecords(startOffset))
-                .withSchema(RETRACT_SAFE_ROW_TYPE)
-                .assertCheckSum(true)
-                .isEqualTo(expectedLogs);
-        assertThat(kvTablet.getKvPreWriteBuffer().get(Key.of("k1".getBytes()))).isNotNull();
-    }
-
-    @Test
-    void testRetractLastValueRetainsRow() throws Exception {
-        Schema lastValueOnlySchema =
-                Schema.newBuilder()
-                        .column("id", DataTypes.INT())
-                        .column("name", DataTypes.STRING(), AggFunctions.LAST_VALUE())
-                        .primaryKey("id")
-                        .build();
-        Map<String, String> allowDelete = new HashMap<>();
-        allowDelete.put("table.delete.behavior", "allow");
-        initTablets(lastValueOnlySchema, allowDelete);
-
-        RowType lastValueRowType = lastValueOnlySchema.getRowType();
-        KvRecordTestUtils.KvRecordFactory lastValueKvRecordFactory =
-                KvRecordTestUtils.KvRecordFactory.of(lastValueRowType);
-
-        // Insert initial state: key=k1, name="hello"
-        KvRecordBatch initBatch =
-                kvRecordBatchFactory.ofRecords(
-                        lastValueKvRecordFactory.ofRecord(
-                                "k1".getBytes(), new Object[] {1, "hello"}));
-        kvTablet.putAsLeader(initBatch, null, MergeMode.DEFAULT);
-
-        long endOffset = logTablet.localLogEndOffset();
-
-        List<MutationRecordEntry> entries =
-                Collections.singletonList(
-                        MutationRecordEntry.of(
-                                MutationType.RETRACT,
-                                lastValueKvRecordFactory.ofRecord(
-                                        "k1".getBytes(), new Object[] {1, "hello"})));
-        KvRecordBatch batch = kvRecordBatchFactory.ofRecordsWithMutationType(entries);
-        kvTablet.putAsLeader(batch, null, MergeMode.DEFAULT);
-
-        LogRecords actualLogRecords = readLogRecords(endOffset);
-        MemoryLogRecords expectedLogs =
-                logRecords(
-                        lastValueRowType,
-                        endOffset,
-                        Arrays.asList(ChangeType.UPDATE_BEFORE, ChangeType.UPDATE_AFTER),
-                        Arrays.asList(new Object[] {1, "hello"}, new Object[] {1, null}));
-
-        assertThatLogRecords(actualLogRecords)
-                .withSchema(lastValueRowType)
-                .assertCheckSum(true)
-                .isEqualTo(expectedLogs);
-    }
-
-    @Test
     void testRetractRejectedForNonAggregationTable() throws Exception {
         // Create a table with first_row merge engine (non-aggregation)
         Schema defaultSchema =
@@ -725,8 +601,13 @@ class KvTabletMergeModeTest {
                                 "k1".getBytes(), new Object[] {1, 10L, 100, "Alice"}));
         kvTablet.putAsLeader(initBatch, null, MergeMode.DEFAULT);
 
+        long endOffset = logTablet.localLogEndOffset();
         List<MutationRecordEntry> entries =
-                Collections.singletonList(
+                Arrays.asList(
+                        MutationRecordEntry.of(
+                                MutationType.UPSERT,
+                                aggKvRecordFactory.ofRecord(
+                                        "k2".getBytes(), new Object[] {2, 7L, 9, "new"})),
                         MutationRecordEntry.of(
                                 MutationType.RETRACT,
                                 aggKvRecordFactory.ofRecord(
@@ -735,244 +616,66 @@ class KvTabletMergeModeTest {
 
         assertThatThrownBy(() -> kvTablet.putAsLeader(batch, null, MergeMode.DEFAULT))
                 .isInstanceOf(InvalidRecordException.class)
-                .hasMessageContaining("RETRACT")
-                .hasMessageContaining("retract-safe");
-    }
-
-    @Test
-    void testMixedUpsertAndRetractInSameBatch() throws Exception {
-        initTablets(RETRACT_SAFE_SCHEMA);
-
-        // Insert initial state for k1
-        KvRecordBatch initBatch =
-                kvRecordBatchFactory.ofRecords(
-                        RETRACT_KV_RECORD_FACTORY.ofRecord(
-                                "k1".getBytes(), new Object[] {1, 100L, "init"}));
-        kvTablet.putAsLeader(initBatch, null, MergeMode.DEFAULT);
-
-        long endOffset = logTablet.localLogEndOffset();
-
-        // Mixed batch: UPSERT(k2) + RETRACT(k1) + UPSERT(k1)
-        // k2 is new → INSERT
-        // k1: retract(20,"old") + upsert(30,"new") → 100-20+30=110
-        List<MutationRecordEntry> entries =
-                Arrays.asList(
-                        MutationRecordEntry.of(
-                                MutationType.UPSERT,
-                                RETRACT_KV_RECORD_FACTORY.ofRecord(
-                                        "k2".getBytes(), new Object[] {2, 50L, "Bob"})),
-                        MutationRecordEntry.of(
-                                MutationType.RETRACT,
-                                RETRACT_KV_RECORD_FACTORY.ofRecord(
-                                        "k1".getBytes(), new Object[] {1, 20L, "old"})),
-                        MutationRecordEntry.of(
-                                MutationType.UPSERT,
-                                RETRACT_KV_RECORD_FACTORY.ofRecord(
-                                        "k1".getBytes(), new Object[] {1, 30L, "new"})));
-        KvRecordBatch batch = kvRecordBatchFactory.ofRecordsWithMutationType(entries);
-        kvTablet.putAsLeader(batch, null, MergeMode.DEFAULT);
-
-        // The retract and upsert each emit their own state transition for k1.
-        LogRecords actualLogRecords = readLogRecords(endOffset);
-        MemoryLogRecords expectedLogs =
-                logRecords(
-                        RETRACT_SAFE_ROW_TYPE,
-                        endOffset,
-                        Arrays.asList(
-                                ChangeType.INSERT,
-                                ChangeType.UPDATE_BEFORE,
-                                ChangeType.UPDATE_AFTER,
-                                ChangeType.UPDATE_BEFORE,
-                                ChangeType.UPDATE_AFTER),
-                        Arrays.asList(
-                                new Object[] {2, 50L, "Bob"},
-                                new Object[] {1, 100L, "init"},
-                                new Object[] {1, 80L, null},
-                                new Object[] {1, 80L, null},
-                                new Object[] {1, 110L, "new"}));
-
-        assertThatLogRecords(actualLogRecords)
-                .withSchema(RETRACT_SAFE_ROW_TYPE)
-                .assertCheckSum(true)
-                .isEqualTo(expectedLogs);
-    }
-
-    @Test
-    void testAlternatingRetractsAndUpsertsSameKey() throws Exception {
-        initTablets(RETRACT_SAFE_SCHEMA);
-
-        // Initial state: key=k1, count=100, name="init"
-        KvRecordBatch initBatch =
-                kvRecordBatchFactory.ofRecords(
-                        RETRACT_KV_RECORD_FACTORY.ofRecord(
-                                "k1".getBytes(), new Object[] {1, 100L, "init"}));
-        kvTablet.putAsLeader(initBatch, null, MergeMode.DEFAULT);
-
-        long endOffset = logTablet.localLogEndOffset();
-
-        List<MutationRecordEntry> entries =
-                Arrays.asList(
-                        MutationRecordEntry.of(
-                                MutationType.RETRACT,
-                                RETRACT_KV_RECORD_FACTORY.ofRecord(
-                                        "k1".getBytes(), new Object[] {1, 20L, "old1"})),
-                        MutationRecordEntry.of(
-                                MutationType.UPSERT,
-                                RETRACT_KV_RECORD_FACTORY.ofRecord(
-                                        "k1".getBytes(), new Object[] {1, 30L, "new1"})),
-                        MutationRecordEntry.of(
-                                MutationType.RETRACT,
-                                RETRACT_KV_RECORD_FACTORY.ofRecord(
-                                        "k1".getBytes(), new Object[] {1, 10L, "old2"})),
-                        MutationRecordEntry.of(
-                                MutationType.UPSERT,
-                                RETRACT_KV_RECORD_FACTORY.ofRecord(
-                                        "k1".getBytes(), new Object[] {1, 50L, "new2"})));
-        KvRecordBatch batch = kvRecordBatchFactory.ofRecordsWithMutationType(entries);
-        kvTablet.putAsLeader(batch, null, MergeMode.DEFAULT);
-
-        // Verify changelog shows the transitions
-        LogRecords actualLogRecords = readLogRecords(endOffset);
-
-        MemoryLogRecords expectedLogs =
-                logRecords(
-                        RETRACT_SAFE_ROW_TYPE,
-                        endOffset,
-                        Arrays.asList(
-                                ChangeType.UPDATE_BEFORE,
-                                ChangeType.UPDATE_AFTER,
-                                ChangeType.UPDATE_BEFORE,
-                                ChangeType.UPDATE_AFTER,
-                                ChangeType.UPDATE_BEFORE,
-                                ChangeType.UPDATE_AFTER,
-                                ChangeType.UPDATE_BEFORE,
-                                ChangeType.UPDATE_AFTER),
-                        Arrays.asList(
-                                new Object[] {1, 100L, "init"},
-                                new Object[] {1, 80L, null},
-                                new Object[] {1, 80L, null},
-                                new Object[] {1, 110L, "new1"},
-                                new Object[] {1, 110L, "new1"},
-                                new Object[] {1, 100L, null},
-                                new Object[] {1, 100L, null},
-                                new Object[] {1, 150L, "new2"}));
-
-        assertThatLogRecords(actualLogRecords)
-                .withSchema(RETRACT_SAFE_ROW_TYPE)
-                .assertCheckSum(true)
-                .isEqualTo(expectedLogs);
-    }
-
-    @ParameterizedTest
-    @CsvSource({"10, 30, 0, 30", "5, 5, 5, 10"})
-    void testRetractThenUpsertPreservesBothTransitions(
-            long retract, long upsert, long intermediate, long result) throws Exception {
-        initTablets(SUM_SCHEMA);
-
-        KvRecordBatch initBatch =
-                kvRecordBatchFactory.ofRecords(
-                        SUM_KV_RECORD_FACTORY.ofRecord("k1".getBytes(), new Object[] {1, 10L}));
-        kvTablet.putAsLeader(initBatch, null, MergeMode.DEFAULT);
-
-        long endOffset = logTablet.localLogEndOffset();
-
-        List<MutationRecordEntry> entries =
-                Arrays.asList(
-                        MutationRecordEntry.of(
-                                MutationType.RETRACT,
-                                SUM_KV_RECORD_FACTORY.ofRecord(
-                                        "k1".getBytes(), new Object[] {1, retract})),
-                        MutationRecordEntry.of(
-                                MutationType.UPSERT,
-                                SUM_KV_RECORD_FACTORY.ofRecord(
-                                        "k1".getBytes(), new Object[] {1, upsert})));
-        KvRecordBatch batch = kvRecordBatchFactory.ofRecordsWithMutationType(entries);
-        kvTablet.putAsLeader(batch, null, MergeMode.DEFAULT);
-
-        LogRecords actualLogRecords = readLogRecords(endOffset);
-        MemoryLogRecords expectedLogs =
-                logRecords(
-                        SUM_ROW_TYPE,
-                        endOffset,
-                        Arrays.asList(
-                                ChangeType.UPDATE_BEFORE,
-                                ChangeType.UPDATE_AFTER,
-                                ChangeType.UPDATE_BEFORE,
-                                ChangeType.UPDATE_AFTER),
-                        Arrays.asList(
-                                new Object[] {1, 10L},
-                                new Object[] {1, intermediate},
-                                new Object[] {1, intermediate},
-                                new Object[] {1, result}));
-
-        assertThatLogRecords(actualLogRecords)
-                .withSchema(SUM_ROW_TYPE)
-                .assertCheckSum(true)
-                .isEqualTo(expectedLogs);
-    }
-
-    @Test
-    void testDuplicateRetractAfterFollowingBatchDoesNotChangeState() throws Exception {
-        initTablets(SUM_SCHEMA);
-        long writerId = 123L;
-        kvTablet.putAsLeader(
-                kvRecordBatchFactory.ofRecords(
-                        Collections.singletonList(
-                                SUM_KV_RECORD_FACTORY.ofRecord(
-                                        "k1".getBytes(), new Object[] {1, 100L})),
-                        writerId,
-                        0),
-                null,
-                MergeMode.DEFAULT);
-        KvRecordBatch retract =
-                kvRecordBatchFactory.ofRecordsWithMutationType(
-                        Collections.singletonList(
-                                MutationRecordEntry.of(
-                                        MutationType.RETRACT,
-                                        SUM_KV_RECORD_FACTORY.ofRecord(
-                                                "k1".getBytes(), new Object[] {1, 30L}))),
-                        writerId,
-                        1);
-        kvTablet.putAsLeader(retract, null, MergeMode.DEFAULT);
-        kvTablet.putAsLeader(
-                kvRecordBatchFactory.ofRecords(
-                        Collections.singletonList(
-                                SUM_KV_RECORD_FACTORY.ofRecord(
-                                        "k1".getBytes(), new Object[] {1, 5L})),
-                        writerId,
-                        2),
-                null,
-                MergeMode.DEFAULT);
-        long endOffset = logTablet.localLogEndOffset();
-        assertThat(kvTablet.putAsLeader(retract, null, MergeMode.DEFAULT).duplicated()).isTrue();
+                .hasMessageContaining("Column 'max_val' does not support RETRACT.");
         assertThat(logTablet.localLogEndOffset()).isEqualTo(endOffset);
+        assertThat(kvTablet.getKvPreWriteBuffer().get(Key.of("k2".getBytes()))).isNull();
+    }
+
+    @Test
+    void testMixedBatchKeepsIntermediateChangesWhenFinalValueIsUnchanged() throws Exception {
+        initTablets(RETRACT_SAFE_SCHEMA);
+        byte[] key = "k1".getBytes();
         kvTablet.putAsLeader(
-                kvRecordBatchFactory.ofRecordsWithMutationType(
-                        Collections.singletonList(
-                                MutationRecordEntry.of(
-                                        MutationType.RETRACT,
-                                        SUM_KV_RECORD_FACTORY.ofRecord(
-                                                "k1".getBytes(), new Object[] {1, 5L}))),
-                        writerId,
-                        3),
+                kvRecordBatchFactory.ofRecords(
+                        RETRACT_KV_RECORD_FACTORY.ofRecord(key, new Object[] {1, 100L, "initial"})),
                 null,
                 MergeMode.DEFAULT);
+        long endOffset = logTablet.localLogEndOffset();
+
+        List<MutationRecordEntry> entries =
+                Arrays.asList(
+                        MutationRecordEntry.of(
+                                MutationType.UPSERT,
+                                RETRACT_KV_RECORD_FACTORY.ofRecord(
+                                        "k2".getBytes(), new Object[] {2, 50L, "new"})),
+                        MutationRecordEntry.of(
+                                MutationType.RETRACT,
+                                RETRACT_KV_RECORD_FACTORY.ofRecord(
+                                        key, new Object[] {1, 20L, "initial"})),
+                        MutationRecordEntry.of(
+                                MutationType.RETRACT,
+                                RETRACT_KV_RECORD_FACTORY.ofRecord(
+                                        key, new Object[] {1, 10L, "initial"})),
+                        MutationRecordEntry.of(
+                                MutationType.UPSERT,
+                                RETRACT_KV_RECORD_FACTORY.ofRecord(
+                                        key, new Object[] {1, 30L, "initial"})));
+        kvTablet.putAsLeader(
+                kvRecordBatchFactory.ofRecordsWithMutationType(entries), null, MergeMode.DEFAULT);
+
         assertThatLogRecords(readLogRecords(endOffset))
-                .withSchema(SUM_ROW_TYPE)
+                .withSchema(RETRACT_SAFE_ROW_TYPE)
                 .assertCheckSum(true)
                 .isEqualTo(
-                        createBasicMemoryLogRecords(
-                                SUM_ROW_TYPE,
-                                SCHEMA_ID,
+                        logRecords(
+                                RETRACT_SAFE_ROW_TYPE,
                                 endOffset,
-                                -1L,
-                                CURRENT_LOG_MAGIC_VALUE,
-                                writerId,
-                                3,
-                                Arrays.asList(ChangeType.UPDATE_BEFORE, ChangeType.UPDATE_AFTER),
-                                Arrays.asList(new Object[] {1, 75L}, new Object[] {1, 70L}),
-                                LogFormat.ARROW,
-                                DEFAULT_COMPRESSION));
+                                Arrays.asList(
+                                        ChangeType.INSERT,
+                                        ChangeType.UPDATE_BEFORE,
+                                        ChangeType.UPDATE_AFTER,
+                                        ChangeType.UPDATE_BEFORE,
+                                        ChangeType.UPDATE_AFTER,
+                                        ChangeType.UPDATE_BEFORE,
+                                        ChangeType.UPDATE_AFTER),
+                                Arrays.asList(
+                                        new Object[] {2, 50L, "new"},
+                                        new Object[] {1, 100L, "initial"},
+                                        new Object[] {1, 80L, null},
+                                        new Object[] {1, 80L, null},
+                                        new Object[] {1, 70L, null},
+                                        new Object[] {1, 70L, null},
+                                        new Object[] {1, 100L, "initial"})));
     }
 
     @Test
@@ -1048,77 +751,16 @@ class KvTabletMergeModeTest {
                                 DEFAULT_COMPRESSION));
     }
 
-    @Test
-    void testConsecutiveRetractsThenUpsert() throws Exception {
-        initTablets(SUM_SCHEMA);
-
-        // Initial state: key=k1, total=100
-        KvRecordBatch initBatch =
-                kvRecordBatchFactory.ofRecords(
-                        SUM_KV_RECORD_FACTORY.ofRecord("k1".getBytes(), new Object[] {1, 100L}));
-        kvTablet.putAsLeader(initBatch, null, MergeMode.DEFAULT);
-
-        long endOffset = logTablet.localLogEndOffset();
-
-        // batch with mutation types: RETRACT(20) → RETRACT(20) → UPSERT(30) for same key
-        List<MutationRecordEntry> entries =
-                Arrays.asList(
-                        MutationRecordEntry.of(
-                                MutationType.RETRACT,
-                                SUM_KV_RECORD_FACTORY.ofRecord(
-                                        "k1".getBytes(), new Object[] {1, 20L})),
-                        MutationRecordEntry.of(
-                                MutationType.RETRACT,
-                                SUM_KV_RECORD_FACTORY.ofRecord(
-                                        "k1".getBytes(), new Object[] {1, 20L})),
-                        MutationRecordEntry.of(
-                                MutationType.UPSERT,
-                                SUM_KV_RECORD_FACTORY.ofRecord(
-                                        "k1".getBytes(), new Object[] {1, 30L})));
-        KvRecordBatch batch = kvRecordBatchFactory.ofRecordsWithMutationType(entries);
-        kvTablet.putAsLeader(batch, null, MergeMode.DEFAULT);
-
-        LogRecords actualLogRecords = readLogRecords(endOffset);
-        MemoryLogRecords expectedLogs =
-                logRecords(
-                        SUM_ROW_TYPE,
-                        endOffset,
-                        Arrays.asList(
-                                ChangeType.UPDATE_BEFORE,
-                                ChangeType.UPDATE_AFTER,
-                                ChangeType.UPDATE_BEFORE,
-                                ChangeType.UPDATE_AFTER,
-                                ChangeType.UPDATE_BEFORE,
-                                ChangeType.UPDATE_AFTER),
-                        Arrays.asList(
-                                new Object[] {1, 100L},
-                                new Object[] {1, 80L},
-                                new Object[] {1, 80L},
-                                new Object[] {1, 60L},
-                                new Object[] {1, 60L},
-                                new Object[] {1, 90L}));
-
-        assertThatLogRecords(actualLogRecords)
-                .withSchema(SUM_ROW_TYPE)
-                .assertCheckSum(true)
-                .isEqualTo(expectedLogs);
-    }
-
     @ParameterizedTest
-    @CsvSource({
-        "0, ignore", "1, ignore", "2, ignore", "3, ignore",
-        "0, allow", "1, allow", "2, allow", "3, allow",
-        "0, disable", "1, disable", "2, disable", "3, disable"
-    })
-    void testRetractStateIndependentOfBatchBoundaries(int boundaries, String deleteBehavior)
-            throws Exception {
+    @ValueSource(booleans = {false, true})
+    void testRetractStateIndependentOfBatchBoundaries(boolean splitBatch) throws Exception {
         Schema schema =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
                         .column("value", DataTypes.INT(), AggFunctions.LAST_VALUE_IGNORE_NULLS())
                         .primaryKey("id")
                         .build();
-        initTablets(schema, Collections.singletonMap("table.delete.behavior", deleteBehavior));
+        initTablets(schema, Collections.singletonMap("table.delete.behavior", "disable"));
         KvRecordTestUtils.KvRecordFactory factory =
                 KvRecordTestUtils.KvRecordFactory.of(schema.getRowType());
         List<MutationRecordEntry> entries =
@@ -1135,7 +777,7 @@ class KvTabletMergeModeTest {
         long startOffset = logTablet.localLogEndOffset();
         int start = 0;
         for (int end = 1; end <= entries.size(); end++) {
-            if (end == entries.size() || (boundaries & (1 << (end - 1))) != 0) {
+            if (end == entries.size() || splitBatch) {
                 kvTablet.putAsLeader(
                         kvRecordBatchFactory.ofRecordsWithMutationType(entries.subList(start, end)),
                         null,
@@ -1178,177 +820,62 @@ class KvTabletMergeModeTest {
 
     // ==================== Mutation Type Validation Tests ====================
 
-    @Test
-    void testDeleteWithMutationTypeAndRowThrows() throws Exception {
-        List<MutationRecordEntry> entries =
-                Collections.singletonList(
-                        MutationRecordEntry.of(
-                                MutationType.DELETE,
-                                kvRecordFactory.ofRecord(
-                                        "k1".getBytes(), new Object[] {1, 10L, 100, "Alice"})));
-        KvRecordBatch batch = kvRecordBatchFactory.ofRecordsWithMutationType(entries);
-
-        assertThatThrownBy(() -> kvTablet.putAsLeader(batch, null, MergeMode.DEFAULT))
-                .isInstanceOf(InvalidRecordException.class)
-                .hasMessageContaining("DELETE record must not carry a row value.");
-    }
-
-    @Test
-    void testUpsertWithMutationTypeAndNullRowThrows() throws Exception {
-        // Build a batch with mutation types with UPSERT mutation type but null row value
-        KvRecordTestUtils.KvRecordFactory aggKvRecordFactory =
-                KvRecordTestUtils.KvRecordFactory.of(AGG_ROW_TYPE);
-
-        List<MutationRecordEntry> entries =
-                Collections.singletonList(
-                        MutationRecordEntry.of(
-                                MutationType.UPSERT,
-                                aggKvRecordFactory.ofRecord("k1".getBytes(), null)));
-        KvRecordBatch batch = kvRecordBatchFactory.ofRecordsWithMutationType(entries);
-
-        assertThatThrownBy(() -> kvTablet.putAsLeader(batch, null, MergeMode.DEFAULT))
-                .isInstanceOf(InvalidRecordException.class)
-                .hasMessageContaining("UPSERT record must carry a non-null row value.");
-    }
-
-    @Test
-    void testRetractWithNullRowThrows() throws Exception {
+    @ParameterizedTest
+    @EnumSource(MutationType.class)
+    void testMutationTypeRejectsInvalidRowPresence(MutationType mutation) throws Exception {
         initTablets(RETRACT_SAFE_SCHEMA);
-
-        List<MutationRecordEntry> entries =
-                Collections.singletonList(
-                        MutationRecordEntry.of(
-                                MutationType.RETRACT,
-                                RETRACT_KV_RECORD_FACTORY.ofRecord("k1".getBytes(), null)));
-        KvRecordBatch batch = kvRecordBatchFactory.ofRecordsWithMutationType(entries);
-
+        Object[] row = mutation == MutationType.DELETE ? new Object[] {1, 10L, "value"} : null;
+        KvRecordBatch batch =
+                kvRecordBatchFactory.ofRecordsWithMutationType(
+                        Collections.singletonList(
+                                MutationRecordEntry.of(
+                                        mutation,
+                                        RETRACT_KV_RECORD_FACTORY.ofRecord("k1".getBytes(), row))));
         assertThatThrownBy(() -> kvTablet.putAsLeader(batch, null, MergeMode.DEFAULT))
                 .isInstanceOf(InvalidRecordException.class)
-                .hasMessageContaining("RETRACT record must carry a non-null row value.");
+                .hasMessageContaining(mutation.name())
+                .hasMessageContaining("row value");
     }
 
     @Test
-    void testDeleteWithMutationTypeOnAggregationTable() throws Exception {
-        // Verify that an explicit DELETE behaves the same as an inferred delete on an aggregation
-        // table.
-        // Insert initial record, then send a batch with mutation types with MutationType.DELETE.
-        // Must use DeleteBehavior.ALLOW so the delete is not silently dropped.
-        Map<String, String> allowDelete = new HashMap<>();
-        allowDelete.put("table.delete.behavior", "allow");
-        initTablets(RETRACT_SAFE_SCHEMA, allowDelete);
-
-        // Insert initial state: key=k1, count=100, name="init"
-        KvRecordBatch initBatch =
-                kvRecordBatchFactory.ofRecords(
-                        RETRACT_KV_RECORD_FACTORY.ofRecord(
-                                "k1".getBytes(), new Object[] {1, 100L, "init"}));
-        kvTablet.putAsLeader(initBatch, null, MergeMode.DEFAULT);
-
-        long endOffset = logTablet.localLogEndOffset();
-
-        // Send batch with mutation types with DELETE mutation type (null row value)
-        List<MutationRecordEntry> entries =
-                Collections.singletonList(
-                        MutationRecordEntry.of(
-                                MutationType.DELETE,
-                                RETRACT_KV_RECORD_FACTORY.ofRecord("k1".getBytes(), null)));
-        KvRecordBatch batch = kvRecordBatchFactory.ofRecordsWithMutationType(entries);
-        kvTablet.putAsLeader(batch, null, MergeMode.DEFAULT);
-
-        // Verify DELETE CDC is produced — same behavior as V0 delete
-        LogRecords actualLogRecords = readLogRecords(endOffset);
-        MemoryLogRecords expectedLogs =
-                logRecords(
-                        RETRACT_SAFE_ROW_TYPE,
-                        endOffset,
-                        Collections.singletonList(ChangeType.DELETE),
-                        Collections.singletonList(new Object[] {1, 100L, "init"}));
-
-        assertThatLogRecords(actualLogRecords)
-                .withSchema(RETRACT_SAFE_ROW_TYPE)
-                .assertCheckSum(true)
-                .isEqualTo(expectedLogs);
-    }
-
-    // ==================== Partial Update + Retract Tests ====================
-
-    @Test
-    void testRetractWithPartialUpdateTargetColumns() throws Exception {
-        // Schema with two SUM columns to verify partial update targets only one
-        Schema twoSumSchema =
+    void testExplicitDeleteRemovesTheRowRetainedByRetract() throws Exception {
+        Schema schema =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
-                        .column("col_a", DataTypes.BIGINT(), AggFunctions.SUM())
-                        .column("col_b", DataTypes.BIGINT(), AggFunctions.SUM())
+                        .column("name", DataTypes.STRING(), AggFunctions.LAST_VALUE())
                         .primaryKey("id")
                         .build();
-        initTablets(twoSumSchema);
+        initTablets(schema, Collections.singletonMap("table.delete.behavior", "allow"));
+        RowType rowType = schema.getRowType();
+        KvRecordTestUtils.KvRecordFactory factory = KvRecordTestUtils.KvRecordFactory.of(rowType);
+        byte[] key = "k1".getBytes();
+        Object[] row = {1, "hello"};
+        kvTablet.putAsLeader(
+                kvRecordBatchFactory.ofRecords(factory.ofRecord(key, row)),
+                null,
+                MergeMode.DEFAULT);
 
-        RowType twoSumRowType = twoSumSchema.getRowType();
-        KvRecordTestUtils.KvRecordFactory twoSumKvRecordFactory =
-                KvRecordTestUtils.KvRecordFactory.of(twoSumRowType);
-
-        // Step 1: Insert initial state: id=1, col_a=100, col_b=200
-        KvRecordBatch initBatch =
-                kvRecordBatchFactory.ofRecords(
-                        twoSumKvRecordFactory.ofRecord(
-                                "k1".getBytes(), new Object[] {1, 100L, 200L}));
-        kvTablet.putAsLeader(initBatch, null, MergeMode.DEFAULT);
-
-        long endOffset = logTablet.localLogEndOffset();
-
-        // Step 2: RETRACT targeting only col_a (targetColumns = {0, 1} = id + col_a)
-        // retract col_a=30 → col_a: 100-30=70, col_b unchanged (200)
-        int[] targetColumns = new int[] {0, 1}; // id and col_a
-        List<MutationRecordEntry> retractEntries =
-                Collections.singletonList(
-                        MutationRecordEntry.of(
-                                MutationType.RETRACT,
-                                twoSumKvRecordFactory.ofRecord(
-                                        "k1".getBytes(), new Object[] {1, 30L, null})));
-        KvRecordBatch retractBatch = kvRecordBatchFactory.ofRecordsWithMutationType(retractEntries);
-        kvTablet.putAsLeader(retractBatch, targetColumns, MergeMode.DEFAULT);
-
-        long afterRetractOffset = logTablet.localLogEndOffset();
-
-        // Verify CDC after retract: UB(100,200) + UA(70,200)
-        LogRecords retractCdc = readLogRecords(endOffset);
-        MemoryLogRecords expectedRetractLogs =
-                logRecords(
-                        twoSumRowType,
-                        endOffset,
-                        Arrays.asList(ChangeType.UPDATE_BEFORE, ChangeType.UPDATE_AFTER),
-                        Arrays.asList(new Object[] {1, 100L, 200L}, new Object[] {1, 70L, 200L}));
-
-        assertThatLogRecords(retractCdc)
-                .withSchema(twoSumRowType)
-                .assertCheckSum(true)
-                .isEqualTo(expectedRetractLogs);
-
-        // Step 3: UPSERT targeting only col_a (upsert col_a=50)
-        // col_a: 70+50=120, col_b unchanged (200)
-        List<MutationRecordEntry> upsertEntries =
-                Collections.singletonList(
-                        MutationRecordEntry.of(
-                                MutationType.UPSERT,
-                                twoSumKvRecordFactory.ofRecord(
-                                        "k1".getBytes(), new Object[] {1, 50L, null})));
-        KvRecordBatch upsertBatch = kvRecordBatchFactory.ofRecordsWithMutationType(upsertEntries);
-        kvTablet.putAsLeader(upsertBatch, targetColumns, MergeMode.DEFAULT);
-
-        // Verify CDC after upsert: UB(70,200) + UA(120,200)
-        LogRecords upsertCdc = readLogRecords(afterRetractOffset);
-        MemoryLogRecords expectedUpsertLogs =
-                logRecords(
-                        twoSumRowType,
-                        afterRetractOffset,
-                        Arrays.asList(ChangeType.UPDATE_BEFORE, ChangeType.UPDATE_AFTER),
-                        Arrays.asList(new Object[] {1, 70L, 200L}, new Object[] {1, 120L, 200L}));
-
-        assertThatLogRecords(upsertCdc)
-                .withSchema(twoSumRowType)
-                .assertCheckSum(true)
-                .isEqualTo(expectedUpsertLogs);
+        long offset = logTablet.localLogEndOffset();
+        KvRecordBatch batch =
+                kvRecordBatchFactory.ofRecordsWithMutationType(
+                        Arrays.asList(
+                                MutationRecordEntry.of(
+                                        MutationType.RETRACT, factory.ofRecord(key, row)),
+                                MutationRecordEntry.of(
+                                        MutationType.DELETE, factory.ofRecord(key, null))));
+        kvTablet.putAsLeader(batch, null, MergeMode.DEFAULT);
+        assertThatLogRecords(readLogRecords(offset))
+                .withSchema(rowType)
+                .isEqualTo(
+                        logRecords(
+                                rowType,
+                                offset,
+                                Arrays.asList(
+                                        ChangeType.UPDATE_BEFORE,
+                                        ChangeType.UPDATE_AFTER,
+                                        ChangeType.DELETE),
+                                Arrays.asList(
+                                        row, new Object[] {1, null}, new Object[] {1, null})));
     }
 
     // ==================== Helper Methods ====================

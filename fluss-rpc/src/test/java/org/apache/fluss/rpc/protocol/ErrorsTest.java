@@ -17,6 +17,9 @@
 
 package org.apache.fluss.rpc.protocol;
 
+import org.apache.fluss.exception.InvalidRecordException;
+import org.apache.fluss.exception.InvalidRequestException;
+
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
@@ -26,6 +29,21 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** Tests for {@link Errors}. */
 class ErrorsTest {
+
+    @Test
+    void testWriteErrorCodesRoundTrip() {
+        Errors invalidRequest = Errors.forException(new InvalidRequestException("invalid request"));
+        Errors invalidRecord = Errors.forException(new InvalidRecordException("invalid record"));
+
+        assertThat(invalidRequest.code()).isEqualTo(81);
+        assertThat(invalidRecord.code()).isEqualTo(88);
+        assertThat(Errors.forCode(81).exception("invalid request"))
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessage("invalid request");
+        assertThat(Errors.forCode(88).exception("invalid record"))
+                .isInstanceOf(InvalidRecordException.class)
+                .hasMessage("invalid record");
+    }
 
     @Test
     void testErrorCodesAreContinuous() {

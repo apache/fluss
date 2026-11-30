@@ -230,19 +230,16 @@ class UndoComputerTest {
      */
     @Test
     void testUndoNeverCallsRetract() {
-        Set<ByteArrayWrapper> processedKeys = new HashSet<>();
-
         // Process all change types that trigger undo operations
         undoComputer.processRecord(
-                new ScanRecord(0L, 0L, ChangeType.INSERT, row(1, "a", 10)), processedKeys);
-        processedKeys.clear(); // allow reprocessing for test
+                new ScanRecord(0L, 0L, ChangeType.INSERT, row(1, "a", 10)), deduplicationStore);
 
         undoComputer.processRecord(
-                new ScanRecord(1L, 0L, ChangeType.UPDATE_BEFORE, row(2, "b", 20)), processedKeys);
-        processedKeys.clear();
+                new ScanRecord(1L, 0L, ChangeType.UPDATE_BEFORE, row(2, "b", 20)),
+                deduplicationStore);
 
         undoComputer.processRecord(
-                new ScanRecord(2L, 0L, ChangeType.DELETE, row(3, "c", 30)), processedKeys);
+                new ScanRecord(2L, 0L, ChangeType.DELETE, row(3, "c", 30)), deduplicationStore);
 
         // Undo should only use upsert and delete, never retract
         assertThat(mockWriter.getDeleteCount()).isEqualTo(1); // INSERT -> delete

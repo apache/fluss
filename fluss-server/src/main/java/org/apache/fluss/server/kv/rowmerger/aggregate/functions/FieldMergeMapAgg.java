@@ -35,6 +35,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /** Merge two maps. */
 public class FieldMergeMapAgg extends FieldAggregator {
@@ -101,21 +102,52 @@ public class FieldMergeMapAgg extends FieldAggregator {
         if (input.size() == 0) {
             return accumulator;
         }
-        Set<Object> retractedKeys = new HashSet<>();
-        for (int i = 0; i < input.size(); i++) {
-            Object key = keyGetter.getElementOrNull(input.keyArray(), i);
-            retractedKeys.add(binaryKeys ? new ByteArrayWrapper((byte[]) key) : key);
-        }
+        Predicate<Object> matches = retractKeyMatcher(input);
         InternalMap accumulated = (InternalMap) accumulator;
-        Map<Object, Object> result = new HashMap<>();
+        InternalArray keys = accumulated.keyArray();
+        Map<Object, Object> result = null;
         for (int i = 0; i < accumulated.size(); i++) {
-            Object key = keyGetter.getElementOrNull(accumulated.keyArray(), i);
-            Object mapKey = binaryKeys ? new ByteArrayWrapper((byte[]) key) : key;
-            if (!retractedKeys.contains(mapKey)) {
+            Object mapKey = readMapKey(keys, i);
+            if (matches.test(mapKey)) {
+                if (result == null) {
+                    result = new HashMap<>();
+                    for (int j = 0; j < i; j++) {
+                        result.put(
+                                readMapKey(keys, j),
+                                valueGetter.getElementOrNull(accumulated.valueArray(), j));
+                    }
+                }
+            } else if (result != null) {
                 result.put(mapKey, valueGetter.getElementOrNull(accumulated.valueArray(), i));
             }
         }
-        return toInternalMap(result);
+        return result == null ? accumulator : toInternalMap(result);
+    }
+
+    private Predicate<Object> retractKeyMatcher(InternalMap input) {
+        MapType mapType = (MapType) fieldType;
+        if (mapType.getKeyType().isAnyOf(DataTypeRoot.ARRAY, DataTypeRoot.MAP, DataTypeRoot.ROW)) {
+            InternalArray keys = input.keyArray();
+            return key -> {
+                for (int i = 0; i < keys.size(); i++) {
+                    if (FieldValueEquality.elementsEqual(
+                            key, keyGetter.getElementOrNull(keys, i), mapType.getKeyType())) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+        }
+        Set<Object> keys = new HashSet<>();
+        for (int i = 0; i < input.size(); i++) {
+            keys.add(readMapKey(input.keyArray(), i));
+        }
+        return keys::contains;
+    }
+
+    private Object readMapKey(InternalArray keys, int index) {
+        Object key = keyGetter.getElementOrNull(keys, index);
+        return binaryKeys ? new ByteArrayWrapper((byte[]) key) : key;
     }
 
     private InternalMap toInternalMap(Map<Object, Object> resultMap) {

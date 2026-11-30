@@ -226,6 +226,9 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
                             + "Table: "
                             + tablePath);
         }
+        if (mergeMode == MergeMode.OVERWRITE) {
+            throw new IllegalStateException("RETRACT cannot be applied in OVERWRITE merge mode.");
+        }
         // Retract is not idempotent (a duplicated retract subtracts twice), so it must not be
         // used when the idempotent writer is disabled: retries could silently corrupt the
         // aggregated value without server-side batch deduplication.
@@ -237,8 +240,7 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
         }
         checkFieldCount(row);
         byte[] key = primaryKeyEncoder.encodeKey(row);
-        byte[] bucketKey =
-                bucketKeyEncoder == primaryKeyEncoder ? key : bucketKeyEncoder.encodeKey(row);
+        byte[] bucketKey = bucketCalculator.encodeKey(row, key);
         WriteRecord record =
                 WriteRecord.forRetract(
                         tableInfo,

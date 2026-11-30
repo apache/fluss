@@ -17,7 +17,8 @@
 
 package org.apache.fluss.flink.sink.writer;
 
-import org.apache.fluss.annotation.VisibleForTesting;
+import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.client.table.FlussTable;
 import org.apache.fluss.client.table.writer.DeleteResult;
 import org.apache.fluss.client.table.writer.RetractResult;
 import org.apache.fluss.client.table.writer.TableWriter;
@@ -27,11 +28,15 @@ import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.row.OperationType;
 import org.apache.fluss.flink.row.RowWithOp;
+import org.apache.fluss.flink.sink.PlannedTableSchema;
 import org.apache.fluss.flink.sink.serializer.FlussSerializationSchema;
+import org.apache.fluss.flink.sink.serializer.RowDataSerializationSchema.SqlRetractRow;
 import org.apache.fluss.flink.sink.undo.ProducerOffsetReporter;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.row.ProjectedRow;
 
 import org.apache.flink.api.common.operators.MailboxExecutor;
 import org.apache.flink.metrics.groups.SinkWriterMetricGroup;
@@ -42,15 +47,17 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.concurrent.CompletableFuture;
+import java.util.stream.IntStream;
 
-/** An upsert sink writer or fluss primary key table. */
+/** Writes updates to a Fluss primary key table. */
 public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
 
-    @VisibleForTesting transient UpsertWriter upsertWriter;
-    @Nullable private transient UpsertWriter deleteWriter;
-    @Nullable private transient UpsertWriter retractWriter;
-    @Nullable private transient int[] retractInputColumns;
-    private final boolean removeRecordOnDelete;
+    private transient UpsertWriter upsertWriter;
+    @Nullable private transient UpsertWriter unboundRetractWriter;
+    @Nullable private transient int[] presentInputColumns;
+    @Nullable private final PlannedTableSchema plannedRetractSchema;
+    @Nullable private transient UpsertWriter plannedSchemaRetractWriter;
+    @Nullable private transient ProjectedRow historicalRetractRow;
 
     /**
      * Optional context for reporting offsets to the upstream UndoRecoveryOperator.
@@ -62,11 +69,8 @@ public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
      */
     @Nullable private final ProducerOffsetReporter offsetReporter;
 
-    /**
-     * Whether this writer supports RETRACT operations. For aggregation tables this may be enabled
-     * either for the full schema or for a retract-safe partial-update column subset.
-     */
-    private final boolean schemaSupportsRetract;
+    /** Whether the sink opted in to RETRACT operations. */
+    private final boolean retractEnabled;
 
     /** Creates a writer with the existing upsert and delete behavior. */
     public UpsertSinkWriter(
@@ -86,10 +90,11 @@ public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
                 flussSerializationSchema,
                 offsetReporter,
                 false,
-                false);
+                null);
     }
 
-    /** Creates a writer with an explicit whole-row policy for changelog DELETE. */
+    /** Creates a writer with the supplied retract capability. */
+    @Internal
     public UpsertSinkWriter(
             TablePath tablePath,
             Configuration flussConfig,
@@ -98,8 +103,8 @@ public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
             MailboxExecutor mailboxExecutor,
             FlussSerializationSchema<InputT> flussSerializationSchema,
             @Nullable ProducerOffsetReporter offsetReporter,
-            boolean schemaSupportsRetract,
-            boolean removeRecordOnDelete) {
+            boolean retractEnabled,
+            @Nullable PlannedTableSchema plannedRetractSchema) {
         super(
                 tablePath,
                 flussConfig,
@@ -108,8 +113,8 @@ public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
                 mailboxExecutor,
                 flussSerializationSchema);
         this.offsetReporter = offsetReporter;
-        this.schemaSupportsRetract = schemaSupportsRetract;
-        this.removeRecordOnDelete = removeRecordOnDelete;
+        this.retractEnabled = retractEnabled;
+        this.plannedRetractSchema = plannedRetractSchema;
     }
 
     @Override
@@ -120,10 +125,20 @@ public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
             upsert = upsert.partialUpdate(targetColumnIndexes);
         }
         upsertWriter = upsert.createWriter();
-        // Both writers share the connection's WriterClient and its per-bucket sequence. A full
-        // delete must not inherit partial-update target columns from the aggregate writer.
-        if (removeRecordOnDelete && targetColumnIndexes != null) {
-            deleteWriter = table.newUpsert().createWriter();
+        TableInfo current = table.getTableInfo();
+        if (plannedRetractSchema != null && plannedRetractSchema.isVersionOf(current)) {
+            if (plannedRetractSchema.getSchemaId() == current.getSchemaId()) {
+                plannedSchemaRetractWriter = upsertWriter;
+            } else {
+                // ADD COLUMN preserves the historical schema as a prefix of the aligned row.
+                historicalRetractRow =
+                        ProjectedRow.from(
+                                IntStream.range(0, tableRowType.getFieldCount()).toArray());
+                Upsert historical =
+                        ((FlussTable) table).newUpsertForSchema(plannedRetractSchema.getSchemaId());
+                plannedSchemaRetractWriter =
+                        historical.partialUpdate(targetColumnIndexes).createWriter();
+            }
         }
         LOG.info("Finished opening Fluss {}.", this.getClass().getSimpleName());
     }
@@ -135,12 +150,22 @@ public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
 
     @Override
     CompletableFuture<?> writeRow(RowWithOp row) {
-        if (row.getOperationType() != OperationType.RETRACT || row.getTargetColumns() == null) {
+        if (row.getOperationType() != OperationType.RETRACT) {
             return super.writeRow(row);
         }
-        int[] columns = row.getTargetColumns();
-        if (retractWriter == null || !Arrays.equals(columns, retractInputColumns)) {
-            retractInputColumns = columns;
+        if (plannedSchemaRetractWriter != null) {
+            InternalRow retractRow = row.getRow();
+            if (historicalRetractRow != null) {
+                retractRow = historicalRetractRow.replaceRow(retractRow);
+            }
+            return writeRow(OperationType.RETRACT, retractRow, plannedSchemaRetractWriter);
+        }
+        if (!(row instanceof SqlRetractRow)) {
+            return super.writeRow(row);
+        }
+        int[] columns = ((SqlRetractRow) row).getPresentInputColumns();
+        if (unboundRetractWriter == null || !Arrays.equals(columns, presentInputColumns)) {
+            presentInputColumns = columns;
             if (targetColumnIndexes != null) {
                 columns =
                         Arrays.stream(columns)
@@ -150,18 +175,17 @@ public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
                                                         .anyMatch(target -> target == column))
                                 .toArray();
             }
-            retractWriter = table.newUpsert().partialUpdate(columns).createWriter();
+            unboundRetractWriter = table.newUpsert().partialUpdate(columns).createWriter();
         }
-        return writeRow(row.getOperationType(), row.getRow(), retractWriter);
+        return writeRow(row.getOperationType(), row.getRow(), unboundRetractWriter);
     }
 
     private CompletableFuture<?> writeRow(
             OperationType opType, InternalRow internalRow, UpsertWriter writer) {
         if (opType == OperationType.RETRACT) {
-            if (!schemaSupportsRetract) {
+            if (!retractEnabled) {
                 throw new UnsupportedOperationException(
-                        "Received RETRACT operation but the schema does not support retract. "
-                                + "This should have been rejected at plan time or serialization.");
+                        "Received RETRACT operation without sink.enable-retract enabled.");
             }
             CompletableFuture<RetractResult> future = writer.retract(internalRow);
             if (offsetReporter != null) {
@@ -181,8 +205,7 @@ public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
             }
             return future;
         } else if (opType == OperationType.DELETE) {
-            CompletableFuture<DeleteResult> future =
-                    (deleteWriter == null ? upsertWriter : deleteWriter).delete(internalRow);
+            CompletableFuture<DeleteResult> future = upsertWriter.delete(internalRow);
             if (offsetReporter != null) {
                 return future.thenAccept(
                         result ->
