@@ -17,11 +17,13 @@
 
 package org.apache.fluss.server.coordinator.rebalance;
 
+import org.apache.fluss.cluster.rebalance.RebalancePlanForBucket;
 import org.apache.fluss.fs.FSDataInputStream;
 import org.apache.fluss.fs.FSDataOutputStream;
 import org.apache.fluss.fs.FileStatus;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
+import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.ZooKeeperClient.VersionedData;
 import org.apache.fluss.server.zk.data.RebalanceTask;
@@ -37,16 +39,27 @@ import org.apache.fluss.utils.json.JsonSerdeUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.BitSet;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
+import static org.apache.fluss.cluster.rebalance.RebalanceStatus.NOT_STARTED;
+import static org.apache.fluss.cluster.rebalance.RebalanceStatus.REBALANCING;
 import static org.apache.fluss.utils.Preconditions.checkState;
 
-/** Persists rebalance tasks inline in ZooKeeper or as remote files referenced by ZooKeeper. */
+/** Persists rebalance state in ZooKeeper, with an optional immutable remote plan. */
 public final class RebalanceTaskStore {
 
     private static final Logger LOG = LoggerFactory.getLogger(RebalanceTaskStore.class);
@@ -55,6 +68,14 @@ public final class RebalanceTaskStore {
     private static final long INITIAL_BACKOFF_MS = 100L;
     private static final long MAX_BACKOFF_MS = 1000L;
     private static final long ORPHAN_FILE_RETENTION_MS = 60 * 60 * 1000L;
+
+    // Part of the remote format: bit i marks the i-th plan bucket in this sorted order.
+    // Never depend on plan-map iteration order, which need not survive restart.
+    private static final Comparator<TableBucket> BUCKET_ORDER =
+            Comparator.comparingLong(TableBucket::getTableId)
+                    .thenComparing(
+                            TableBucket::getPartitionId, Comparator.nullsFirst(Long::compareTo))
+                    .thenComparingInt(TableBucket::getBucket);
 
     private final ZooKeeperClient zkClient;
     private final String remoteDataDir;
@@ -78,22 +99,28 @@ public final class RebalanceTaskStore {
         }
 
         RebalanceTaskHandle handle = data.getRemoteTaskHandle();
-        RebalanceTask task = readTask(handle.getTaskPath());
+        RebalanceTask task = readPlan(handle.getTaskPath());
         checkState(
                 handle.getRebalanceId().equals(task.getRebalanceId()),
                 "Rebalance id %s in %s does not match handle id %s.",
                 task.getRebalanceId(),
                 handle.getTaskPath(),
                 handle.getRebalanceId());
-        return Optional.of(task);
+        Map<TableBucket, RebalancePlanForBucket> plan = task.getExecutePlan();
+        return Optional.of(
+                new RebalanceTask(
+                        handle.getRebalanceId(),
+                        handle.getStatus(),
+                        plan,
+                        handle.isCancelRequested(),
+                        decodeCanceledBuckets(plan.keySet(), handle.getCanceledBucketBitmap())));
     }
 
     /**
-     * Persists a task and atomically changes the rebalance znode to the new representation. Remote
-     * files become immutable once their handle is committed.
+     * Stores new plans remotely. State updates keep the existing format and reuse the remote plan
+     * file if present.
      */
-    public void persist(
-            RebalanceTask task, int expectedCoordinatorEpochZkVersion, boolean storeRemotely)
+    public void persist(RebalanceTask task, int expectedCoordinatorEpochZkVersion)
             throws Exception {
         Optional<VersionedData<RebalanceTaskZNodeData>> previous =
                 zkClient.getRebalanceTaskDataWithVersion();
@@ -101,38 +128,47 @@ public final class RebalanceTaskStore {
                 previous.map(VersionedData::zkVersion)
                         .orElse(ZkVersion.UNKNOWN_VERSION.getVersion());
 
-        FsPath createdFile = null;
+        RebalanceTaskZNodeData previousData = previous.map(VersionedData::data).orElse(null);
+        RebalanceTaskHandle previousHandle =
+                previousData == null || previousData.isInline()
+                        ? null
+                        : previousData.getRemoteTaskHandle();
+        boolean reuseRemotePlan =
+                previousHandle != null
+                        && previousHandle.getRebalanceId().equals(task.getRebalanceId());
         RebalanceTaskZNodeData newData;
-        if (storeRemotely) {
-            byte[] serializedTask =
-                    JsonSerdeUtils.writeValueAsBytes(task, RebalanceTaskJsonSerde.INSTANCE);
-            createdFile =
+        if (isExistingInlineTask(task, previousData)) {
+            newData = RebalanceTaskZNodeData.inline(task);
+        } else if (reuseRemotePlan) {
+            newData = remoteData(task, previousHandle.getTaskPath());
+        } else {
+            // Reuse the inline plan codec, but keep all mutable state exclusively in ZooKeeper.
+            RebalanceTask immutablePlan =
+                    new RebalanceTask(task.getRebalanceId(), NOT_STARTED, task.getExecutePlan());
+            byte[] bytes =
+                    JsonSerdeUtils.writeValueAsBytes(
+                            immutablePlan, RebalanceTaskJsonSerde.INSTANCE);
+            FsPath path =
                     FlussPaths.remoteRebalanceTaskPath(
                             remoteDataDir, task.getRebalanceId(), UUID.randomUUID());
-            writeTask(createdFile, serializedTask, task.getRebalanceId());
-            newData =
-                    RebalanceTaskZNodeData.remote(
-                            new RebalanceTaskHandle(task.getRebalanceId(), createdFile));
-        } else {
-            newData = RebalanceTaskZNodeData.inline(task);
+            newData = remoteData(task, path);
+            writeTask(path, bytes, task.getRebalanceId());
         }
 
-        boolean committed = false;
         try {
             zkClient.upsertRebalanceTaskData(
                     newData, expectedRebalanceZkVersion, expectedCoordinatorEpochZkVersion);
-            committed = true;
         } catch (Exception writeFailure) {
+            boolean committed;
             try {
                 committed = isCommitted(newData);
             } catch (Exception verificationFailure) {
                 writeFailure.addSuppressed(verificationFailure);
-                // The pointer may have committed. Keep the file until recovery or orphan cleanup
-                // can determine whether it is referenced.
                 throw writeFailure;
             }
             if (!committed) {
-                deleteFile(createdFile);
+                // A negative read does not prove the write did not commit. Leave any new file
+                // for orphan cleanup, which checks the authoritative pointer before deleting it.
                 throw writeFailure;
             }
             LOG.warn(
@@ -141,9 +177,69 @@ public final class RebalanceTaskStore {
                     writeFailure);
         }
 
-        if (committed && previous.isPresent()) {
-            deletePreviousRemoteFile(previous.get().data(), createdFile);
+        if (previousHandle != null && !reuseRemotePlan) {
+            deleteFile(previousHandle.getTaskPath());
         }
+        // Sweep abandoned uploads on a successful new upload, not during startup or state updates.
+        if (!newData.isInline() && !reuseRemotePlan) {
+            cleanupOrphanFiles();
+        }
+    }
+
+    private static boolean isExistingInlineTask(
+            RebalanceTask task, @Nullable RebalanceTaskZNodeData previous) {
+        return previous != null
+                && previous.isInline()
+                && previous.getInlineTask().getRebalanceId().equals(task.getRebalanceId());
+    }
+
+    private static RebalanceTaskZNodeData remoteData(RebalanceTask task, FsPath path) {
+        return RebalanceTaskZNodeData.remote(
+                new RebalanceTaskHandle(
+                        task.getRebalanceId(),
+                        path,
+                        task.getRebalanceStatus(),
+                        task.isCancelRequested(),
+                        encodeCanceledBuckets(task)));
+    }
+
+    private static String encodeCanceledBuckets(RebalanceTask task) {
+        Set<TableBucket> canceled = task.getCanceledBuckets();
+        if (canceled.isEmpty()) {
+            return "";
+        }
+        List<TableBucket> ordered = orderedBuckets(task.getExecutePlan().keySet());
+        BitSet bitmap = new BitSet();
+        for (int i = 0; i < ordered.size(); i++) {
+            if (canceled.contains(ordered.get(i))) {
+                bitmap.set(i);
+            }
+        }
+        // Each set bit is the old per-bucket canceled=true flag; trailing zero bytes are omitted.
+        return Base64.getEncoder().encodeToString(bitmap.toByteArray());
+    }
+
+    private static Set<TableBucket> decodeCanceledBuckets(
+            Set<TableBucket> buckets, String encoded) {
+        if (encoded.isEmpty()) {
+            return Collections.emptySet();
+        }
+        BitSet bitmap = BitSet.valueOf(Base64.getDecoder().decode(encoded));
+        checkState(
+                bitmap.length() <= buckets.size(),
+                "Cancellation bitmap exceeds the rebalance plan.");
+        List<TableBucket> ordered = orderedBuckets(buckets);
+        Set<TableBucket> canceled = new HashSet<>();
+        for (int i = bitmap.nextSetBit(0); i >= 0; i = bitmap.nextSetBit(i + 1)) {
+            canceled.add(ordered.get(i));
+        }
+        return canceled;
+    }
+
+    private static List<TableBucket> orderedBuckets(Set<TableBucket> buckets) {
+        List<TableBucket> ordered = new ArrayList<>(buckets);
+        ordered.sort(BUCKET_ORDER);
+        return ordered;
     }
 
     private boolean isCommitted(RebalanceTaskZNodeData expected) throws Exception {
@@ -156,9 +252,21 @@ public final class RebalanceTaskStore {
         if (expected.isInline() != actual.isInline()) {
             return false;
         }
-        return expected.isInline()
-                ? expected.getInlineTask().equals(actual.getInlineTask())
-                : expected.getRemoteTaskHandle().equals(actual.getRemoteTaskHandle());
+        if (!expected.isInline()) {
+            return expected.getRemoteTaskHandle().equals(actual.getRemoteTaskHandle());
+        }
+        RebalanceTask expectedTask = expected.getInlineTask();
+        RebalanceTask actualTask = actual.getInlineTask();
+        if (expectedTask.getRebalanceStatus() == REBALANCING && expectedTask.isCancelRequested()) {
+            // Inline deserialization can reorder bucket plans. Confirm the cancellation state,
+            // not the plan's iteration order.
+            return expectedTask.getRebalanceId().equals(actualTask.getRebalanceId())
+                    && actualTask.isCancelRequested()
+                    && actualTask
+                            .getCanceledBuckets()
+                            .containsAll(expectedTask.getCanceledBuckets());
+        }
+        return expectedTask.equals(actualTask);
     }
 
     private void writeTask(FsPath path, byte[] bytes, String rebalanceId) throws IOException {
@@ -181,36 +289,24 @@ public final class RebalanceTaskStore {
                 MAX_BACKOFF_MS);
     }
 
-    private RebalanceTask readTask(FsPath path) throws IOException {
-        return RetryUtils.executeIOWithRetry(
-                () -> {
-                    try (FSDataInputStream input = path.getFileSystem().open(path);
-                            ByteArrayOutputStream output = new ByteArrayOutputStream()) {
-                        IOUtils.copyBytes(input, output, false);
-                        return JsonSerdeUtils.readValue(
-                                output.toByteArray(), RebalanceTaskJsonSerde.INSTANCE);
-                    }
-                },
-                "read rebalance task " + path,
-                MAX_RETRIES,
-                INITIAL_BACKOFF_MS,
-                MAX_BACKOFF_MS);
-    }
-
-    private void deletePreviousRemoteFile(RebalanceTaskZNodeData previous, FsPath currentFile) {
-        if (previous.isInline()) {
-            return;
-        }
-        FsPath previousFile = previous.getRemoteTaskHandle().getTaskPath();
-        if (!previousFile.equals(currentFile)) {
-            deleteFile(previousFile);
-        }
+    private RebalanceTask readPlan(FsPath path) throws IOException {
+        byte[] bytes =
+                RetryUtils.executeIOWithRetry(
+                        () -> {
+                            try (FSDataInputStream input = path.getFileSystem().open(path);
+                                    ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+                                IOUtils.copyBytes(input, output, false);
+                                return output.toByteArray();
+                            }
+                        },
+                        "read rebalance task " + path,
+                        MAX_RETRIES,
+                        INITIAL_BACKOFF_MS,
+                        MAX_BACKOFF_MS);
+        return JsonSerdeUtils.readValue(bytes, RebalanceTaskJsonSerde.INSTANCE);
     }
 
     private void deleteFile(FsPath path) {
-        if (path == null) {
-            return;
-        }
         try {
             FileSystem fileSystem = path.getFileSystem();
             if (fileSystem.exists(path)) {
