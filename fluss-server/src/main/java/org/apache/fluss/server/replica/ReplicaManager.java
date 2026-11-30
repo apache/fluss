@@ -173,6 +173,7 @@ import static org.apache.fluss.config.ConfigOptions.KV_FORMAT_VERSION_2;
 import static org.apache.fluss.server.TabletManagerBase.getPartitionRegistration;
 import static org.apache.fluss.server.TabletManagerBase.getSchemaInfo;
 import static org.apache.fluss.server.TabletManagerBase.getTableRegistration;
+import static org.apache.fluss.utils.ExceptionUtils.firstOrSuppressed;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 import static org.apache.fluss.utils.Preconditions.checkState;
@@ -1416,6 +1417,10 @@ public class ReplicaManager implements ServerReconfigurable {
                 });
     }
 
+    /**
+     * Applies lake offsets for every bucket in the batch. A failing bucket does not skip the
+     * remaining buckets, and the response is completed once after the whole batch is processed.
+     */
     public void notifyLakeTableOffset(
             NotifyLakeTableOffsetData notifyLakeTableOffsetData,
             Consumer<NotifyLakeTableOffsetResponse> responseCallback) {
@@ -1427,40 +1432,42 @@ public class ReplicaManager implements ServerReconfigurable {
                             notifyLakeTableOffsetData.getCoordinatorEpoch(),
                             "notifyLakeTableOffset");
 
-                    Map<TableBucket, LakeBucketOffset> lakeBucketOffsets =
-                            notifyLakeTableOffsetData.getLakeBucketOffsets();
-                    for (Map.Entry<TableBucket, LakeBucketOffset> lakeBucketOffsetEntry :
-                            lakeBucketOffsets.entrySet()) {
-                        TableBucket tb = lakeBucketOffsetEntry.getKey();
-                        LakeBucketOffset lakeBucketOffset = lakeBucketOffsetEntry.getValue();
-                        Replica replica = getReplicaOrException(tb);
-                        LogTablet logTablet = replica.getLogTablet();
-                        logTablet.updateLakeTableSnapshotId(lakeBucketOffset.getSnapshotId());
-
-                        lakeBucketOffset
-                                .getLogStartOffset()
-                                .ifPresent(logTablet::updateLakeLogStartOffset);
-
-                        lakeBucketOffset
-                                .getLogEndOffset()
-                                .ifPresent(
-                                        lakeLogEndOffset -> {
-                                            logTablet.updateLakeLogEndOffset(lakeLogEndOffset);
-                                            if (replica.isHistoricalPartition()) {
-                                                historicalPartitionManager.onLakeProgress(
-                                                        replica,
-                                                        lakeBucketOffset.getSnapshotId(),
-                                                        lakeLogEndOffset);
-                                            }
-                                        });
-
-                        lakeBucketOffset
-                                .getMaxTimestamp()
-                                .ifPresent(logTablet::updateLakeMaxTimestamp);
-
-                        responseCallback.accept(new NotifyLakeTableOffsetResponse());
+                    RuntimeException failure = null;
+                    for (Map.Entry<TableBucket, LakeBucketOffset> entry :
+                            notifyLakeTableOffsetData.getLakeBucketOffsets().entrySet()) {
+                        TableBucket tb = entry.getKey();
+                        try {
+                            applyLakeTableOffset(tb, entry.getValue());
+                        } catch (RuntimeException e) {
+                            LOG.warn("Failed to apply lake table offset for {}.", tb, e);
+                            failure = firstOrSuppressed(e, failure);
+                        }
                     }
+                    if (failure != null) {
+                        throw failure;
+                    }
+                    responseCallback.accept(new NotifyLakeTableOffsetResponse());
                 });
+    }
+
+    private void applyLakeTableOffset(TableBucket tb, LakeBucketOffset lakeBucketOffset) {
+        Replica replica = getReplicaOrException(tb);
+        LogTablet logTablet = replica.getLogTablet();
+        logTablet.updateLakeTableSnapshotId(lakeBucketOffset.getSnapshotId());
+        lakeBucketOffset.getLogStartOffset().ifPresent(logTablet::updateLakeLogStartOffset);
+        lakeBucketOffset
+                .getLogEndOffset()
+                .ifPresent(
+                        lakeLogEndOffset -> {
+                            logTablet.updateLakeLogEndOffset(lakeLogEndOffset);
+                            if (replica.isHistoricalPartition()) {
+                                historicalPartitionManager.onLakeProgress(
+                                        replica,
+                                        lakeBucketOffset.getSnapshotId(),
+                                        lakeLogEndOffset);
+                            }
+                        });
+        lakeBucketOffset.getMaxTimestamp().ifPresent(logTablet::updateLakeMaxTimestamp);
     }
 
     /**
