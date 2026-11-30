@@ -289,7 +289,12 @@ public class RocksDBResourceContainer implements AutoCloseable {
 
     /** Create a {@link DBOptions} for RocksDB, including some common settings. */
     DBOptions createBaseCommonDBOptions() {
-        return new DBOptions().setUseFsync(false).setStatsDumpPeriodSec(0);
+        // Metrics read live Statistics counters. RocksDB would also keep an in-memory history of
+        // them in every instance, which nothing reads, so do not collect it.
+        return new DBOptions()
+                .setUseFsync(false)
+                .setStatsDumpPeriodSec(0)
+                .setStatsPersistPeriodSec(0);
     }
 
     /** Create a {@link ColumnFamilyOptions} for RocksDB, including some common settings. */
