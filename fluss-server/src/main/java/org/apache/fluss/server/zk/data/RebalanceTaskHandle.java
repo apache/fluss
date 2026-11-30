@@ -17,20 +17,38 @@
 
 package org.apache.fluss.server.zk.data;
 
+import org.apache.fluss.cluster.rebalance.RebalanceStatus;
 import org.apache.fluss.fs.FsPath;
 
 import java.util.Objects;
 
-/** A ZooKeeper handle for a rebalance task stored in remote storage. */
+/** A remote plan reference and the current task state stored together in ZooKeeper. */
 public final class RebalanceTaskHandle {
 
     private final String rebalanceId;
     private final FsPath taskPath;
+    private final RebalanceStatus status;
+    private final boolean cancelRequested;
+    private final String canceledBucketBitmap;
+    private final long startedAtMs;
+    private final long completedAtMs;
 
-    /** Creates a handle for the immutable task file referenced by ZooKeeper. */
-    public RebalanceTaskHandle(String rebalanceId, FsPath taskPath) {
+    /** Creates a handle for an immutable plan and its current rebalance state. */
+    public RebalanceTaskHandle(
+            String rebalanceId,
+            FsPath taskPath,
+            RebalanceStatus status,
+            boolean cancelRequested,
+            String canceledBucketBitmap,
+            long startedAtMs,
+            long completedAtMs) {
         this.rebalanceId = rebalanceId;
         this.taskPath = taskPath;
+        this.status = status;
+        this.cancelRequested = cancelRequested;
+        this.canceledBucketBitmap = canceledBucketBitmap;
+        this.startedAtMs = startedAtMs;
+        this.completedAtMs = completedAtMs;
     }
 
     /** Returns the rebalance identifier stored in both the handle and task file. */
@@ -38,9 +56,34 @@ public final class RebalanceTaskHandle {
         return rebalanceId;
     }
 
-    /** Returns the remote path of the serialized task. */
+    /** Returns the remote path of the immutable plan. */
     public FsPath getTaskPath() {
         return taskPath;
+    }
+
+    /** Returns the overall rebalance status. */
+    public RebalanceStatus getStatus() {
+        return status;
+    }
+
+    /** Returns whether cancellation has been requested. */
+    public boolean isCancelRequested() {
+        return cancelRequested;
+    }
+
+    /** Returns the Base64-encoded bitmap of explicitly canceled plan buckets. */
+    public String getCanceledBucketBitmap() {
+        return canceledBucketBitmap;
+    }
+
+    /** Returns when the task started, or -1 if unknown. */
+    public long getStartedAtMs() {
+        return startedAtMs;
+    }
+
+    /** Returns when the task reached a final status, or -1 if unknown or not yet final. */
+    public long getCompletedAtMs() {
+        return completedAtMs;
     }
 
     @Override
@@ -52,13 +95,25 @@ public final class RebalanceTaskHandle {
             return false;
         }
         RebalanceTaskHandle that = (RebalanceTaskHandle) o;
-        return Objects.equals(rebalanceId, that.rebalanceId)
-                && Objects.equals(taskPath, that.taskPath);
+        return cancelRequested == that.cancelRequested
+                && startedAtMs == that.startedAtMs
+                && completedAtMs == that.completedAtMs
+                && rebalanceId.equals(that.rebalanceId)
+                && taskPath.equals(that.taskPath)
+                && status == that.status
+                && canceledBucketBitmap.equals(that.canceledBucketBitmap);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(rebalanceId, taskPath);
+        return Objects.hash(
+                rebalanceId,
+                taskPath,
+                status,
+                cancelRequested,
+                canceledBucketBitmap,
+                startedAtMs,
+                completedAtMs);
     }
 
     @Override

@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.zk.data;
 
+import org.apache.fluss.cluster.rebalance.RebalanceStatus;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.core.JsonGenerator;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.databind.JsonNode;
@@ -35,6 +36,11 @@ public final class RebalanceTaskZNodeJsonSerde
     private static final String VERSION_KEY = "version";
     private static final String REBALANCE_ID = "rebalance_id";
     private static final String REBALANCE_TASK_PATH = "rebalance_task_path";
+    private static final String REBALANCE_STATUS = "rebalance_status";
+    private static final String CANCEL_REQUESTED = "cancel_requested";
+    private static final String CANCELED_BUCKET_BITMAP = "canceled_bucket_bitmap";
+    private static final String STARTED_AT_MS = "started_at_ms";
+    private static final String COMPLETED_AT_MS = "completed_at_ms";
 
     private static final int INLINE_VERSION_1 = 1;
     private static final int INLINE_VERSION_2 = 2;
@@ -53,6 +59,13 @@ public final class RebalanceTaskZNodeJsonSerde
         generator.writeNumberField(VERSION_KEY, REMOTE_VERSION);
         generator.writeStringField(REBALANCE_ID, handle.getRebalanceId());
         generator.writeStringField(REBALANCE_TASK_PATH, handle.getTaskPath().toString());
+        generator.writeNumberField(REBALANCE_STATUS, handle.getStatus().getCode());
+        generator.writeBooleanField(CANCEL_REQUESTED, handle.isCancelRequested());
+        generator.writeNumberField(STARTED_AT_MS, handle.getStartedAtMs());
+        generator.writeNumberField(COMPLETED_AT_MS, handle.getCompletedAtMs());
+        if (!handle.getCanceledBucketBitmap().isEmpty()) {
+            generator.writeStringField(CANCELED_BUCKET_BITMAP, handle.getCanceledBucketBitmap());
+        }
         generator.writeEndObject();
     }
 
@@ -67,11 +80,19 @@ public final class RebalanceTaskZNodeJsonSerde
         if (version == REMOTE_VERSION) {
             JsonNode rebalanceId = node.get(REBALANCE_ID);
             JsonNode taskPath = node.get(REBALANCE_TASK_PATH);
-            if (rebalanceId == null || taskPath == null) {
+            JsonNode status = node.get(REBALANCE_STATUS);
+            if (rebalanceId == null || taskPath == null || status == null) {
                 throw new IllegalArgumentException("Invalid remote rebalance task handle.");
             }
             return RebalanceTaskZNodeData.remote(
-                    new RebalanceTaskHandle(rebalanceId.asText(), new FsPath(taskPath.asText())));
+                    new RebalanceTaskHandle(
+                            rebalanceId.asText(),
+                            new FsPath(taskPath.asText()),
+                            RebalanceStatus.of(status.asInt()),
+                            node.path(CANCEL_REQUESTED).asBoolean(),
+                            node.path(CANCELED_BUCKET_BITMAP).asText(""),
+                            node.path(STARTED_AT_MS).asLong(-1L),
+                            node.path(COMPLETED_AT_MS).asLong(-1L)));
         }
         throw new IllegalArgumentException("Unsupported rebalance task version: " + version);
     }

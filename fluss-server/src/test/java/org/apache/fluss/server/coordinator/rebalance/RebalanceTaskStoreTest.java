@@ -29,6 +29,7 @@ import org.apache.fluss.server.zk.ZooKeeperExtension;
 import org.apache.fluss.server.zk.data.RebalanceTask;
 import org.apache.fluss.server.zk.data.RebalanceTaskHandle;
 import org.apache.fluss.server.zk.data.RebalanceTaskZNodeData;
+import org.apache.fluss.server.zk.data.ZkData.RebalanceZNode;
 import org.apache.fluss.shaded.zookeeper3.org.apache.zookeeper.KeeperException;
 import org.apache.fluss.testutils.common.AllCallbackWrapper;
 import org.apache.fluss.utils.FlussPaths;
@@ -93,7 +94,7 @@ class RebalanceTaskStoreTest {
     @Test
     void testPersistAndLoadRemoteTask() throws Exception {
         RebalanceTask initialTask = task("rebalance-1", REBALANCING);
-        store.persist(initialTask, zkEpoch.getCoordinatorEpochZkVersion(), true);
+        store.persist(initialTask, zkEpoch.getCoordinatorEpochZkVersion());
 
         RebalanceTaskHandle initialHandle = getRemoteHandle();
         assertThat(initialHandle.getTaskPath().toString())
@@ -111,26 +112,44 @@ class RebalanceTaskStoreTest {
         store.cleanupOrphanFiles();
         assertThat(orphanFile.getFileSystem().exists(orphanFile)).isFalse();
 
-        RebalanceTask completedTask = task("rebalance-1", COMPLETED);
-        store.persist(completedTask, zkEpoch.getCoordinatorEpochZkVersion(), true);
+        RebalanceTask nextTask = task("next-rebalance", COMPLETED);
+        store.persist(nextTask, zkEpoch.getCoordinatorEpochZkVersion());
 
-        RebalanceTaskHandle completedHandle = getRemoteHandle();
-        assertThat(completedHandle).isNotEqualTo(initialHandle);
+        assertThat(getRemoteHandle().getTaskPath()).isNotEqualTo(initialHandle.getTaskPath());
         assertThat(initialHandle.getTaskPath().getFileSystem().exists(initialHandle.getTaskPath()))
                 .isFalse();
-        assertThat(store.load()).contains(completedTask);
+        assertThat(store.load()).contains(nextTask);
     }
 
     @Test
-    void testPersistInlineTaskWhenRemoteStorageIsDisabled() throws Exception {
-        RebalanceTask task = task("rebalance-2", REBALANCING);
+    void testExistingInlineTaskStaysInlineUntilReplaced() throws Exception {
+        RebalanceTask initial = task("legacy-rebalance", REBALANCING);
+        zkClient.registerRebalanceTask(initial);
+        assertThat(store.load()).contains(initial);
 
-        store.persist(task, zkEpoch.getCoordinatorEpochZkVersion(), false);
+        RebalanceTask completed = task(initial.getRebalanceId(), COMPLETED);
+        store.persist(completed, zkEpoch.getCoordinatorEpochZkVersion());
 
-        RebalanceTaskZNodeData data = zkClient.getRebalanceTaskDataWithVersion().get().data();
-        assertThat(data.isInline()).isTrue();
-        assertThat(data.getInlineTask()).isEqualTo(task);
-        assertThat(store.load()).contains(task);
+        assertThat(zkClient.getRebalanceTask()).contains(completed);
+
+        RebalanceTask next = task("next-rebalance", REBALANCING);
+        store.persist(next, zkEpoch.getCoordinatorEpochZkVersion());
+        assertThat(getRemoteHandle().getRebalanceId()).isEqualTo(next.getRebalanceId());
+        assertThat(store.load()).contains(next);
+    }
+
+    @Test
+    void testRejectsPlanWithMismatchedRebalanceId() throws Exception {
+        store.persist(task("expected-plan", REBALANCING), zkEpoch.getCoordinatorEpochZkVersion());
+        FsPath path = getRemoteHandle().getTaskPath();
+        try (FSDataOutputStream output =
+                path.getFileSystem().create(path, FileSystem.WriteMode.OVERWRITE)) {
+            output.write(RebalanceZNode.encode(task("different-plan", REBALANCING)));
+        }
+
+        assertThatThrownBy(store::load)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("does not match handle id");
     }
 
     @Test
@@ -139,8 +158,7 @@ class RebalanceTaskStoreTest {
                         () ->
                                 store.persist(
                                         task("fenced-rebalance", REBALANCING),
-                                        zkEpoch.getCoordinatorEpochZkVersion() + 1,
-                                        true))
+                                        zkEpoch.getCoordinatorEpochZkVersion() + 1))
                 .isInstanceOf(KeeperException.BadVersionException.class);
 
         assertThat(zkClient.getRebalanceTaskDataWithVersion()).isEmpty();
@@ -185,7 +203,7 @@ class RebalanceTaskStoreTest {
                 new FsPath(zkClient.getDefaultRemoteDataDir()).toUri().getPath();
         store = new RebalanceTaskStore(zkClient, schemeLessRemoteDataDir);
         RebalanceTask task = task("scheme-less-rebalance", REBALANCING);
-        store.persist(task, zkEpoch.getCoordinatorEpochZkVersion(), true);
+        store.persist(task, zkEpoch.getCoordinatorEpochZkVersion());
 
         RebalanceTaskHandle handle = getRemoteHandle();
         assertThat(handle.getTaskPath().toUri().getScheme()).isNull();

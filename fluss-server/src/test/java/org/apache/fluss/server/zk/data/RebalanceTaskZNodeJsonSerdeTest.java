@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.zk.data;
 
+import org.apache.fluss.cluster.rebalance.RebalanceStatus;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.utils.json.JsonSerdeUtils;
 
@@ -33,7 +34,13 @@ class RebalanceTaskZNodeJsonSerdeTest {
     void testRemoteHandleRoundTrip() throws Exception {
         RebalanceTaskHandle handle =
                 new RebalanceTaskHandle(
-                        "rebalance-1", new FsPath("file:///remote/rebalance/rebalance-1/id.task"));
+                        "rebalance-1",
+                        new FsPath("file:///remote/rebalance/rebalance-1/id.task"),
+                        RebalanceStatus.REBALANCING,
+                        true,
+                        "AQ==",
+                        1_000L,
+                        -1L);
 
         byte[] bytes =
                 JsonSerdeUtils.writeValueAsBytes(
@@ -43,9 +50,8 @@ class RebalanceTaskZNodeJsonSerdeTest {
                 JsonSerdeUtils.readValue(bytes, RebalanceTaskZNodeJsonSerde.INSTANCE);
 
         assertThat(new String(bytes, StandardCharsets.UTF_8))
-                .isEqualTo(
-                        "{\"version\":4,\"rebalance_id\":\"rebalance-1\","
-                                + "\"rebalance_task_path\":\"file:/remote/rebalance/rebalance-1/id.task\"}");
+                .contains("\"version\":4", "\"canceled_bucket_bitmap\":\"AQ==\"")
+                .doesNotContain("\"plan_sha256\"");
         assertThat(decoded.isInline()).isFalse();
         assertThat(decoded.getRemoteTaskHandle()).isEqualTo(handle);
     }
