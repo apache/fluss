@@ -89,7 +89,6 @@ final class ServerConnection {
     private static final Logger LOG = LoggerFactory.getLogger(ServerConnection.class);
     private static final short HISTORICAL_PRODUCE_LOG_MIN_VERSION = 1;
     private static final short HISTORICAL_PUT_KV_MIN_VERSION = 3;
-    private static final short MUTATION_TYPE_PUT_KV_MIN_VERSION = 4;
     private static final short ALTER_BUCKET_COUNT_MIN_VERSION = 1;
 
     private final ServerNode node;
@@ -454,11 +453,11 @@ final class ServerConnection {
     @VisibleForTesting
     void validateVersionCompatibility(ApiKeys apiKey, short version, ApiMessage rawRequest) {
         if (apiKey == ApiKeys.PUT_KV
-                && version < MUTATION_TYPE_PUT_KV_MIN_VERSION
+                && version < ApiKeys.PUT_KV_MUTATION_TYPE_VERSION
                 && hasKvMutationType((PutKvRequest) rawRequest)) {
             throw new UnsupportedRequestVersionException(
                     "KV records with mutation types require PUT_KV version "
-                            + MUTATION_TYPE_PUT_KV_MIN_VERSION
+                            + ApiKeys.PUT_KV_MUTATION_TYPE_VERSION
                             + " or newer, but server "
                             + node
                             + " negotiated version "

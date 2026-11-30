@@ -45,18 +45,10 @@ public final class AggregateFieldsProcessor {
     // A FieldGetter that always returns null, used for non-existent columns in schema evolution
     private static final InternalRow.FieldGetter NULL_FIELD_GETTER = row -> null;
 
-    /** Functional interface for field-level operations (agg or retract). */
-    @FunctionalInterface
-    private interface FieldOperation {
-        Object apply(FieldAggregator aggregator, Object accumulator, Object inputField);
+    private enum FieldOperation {
+        AGGREGATE,
+        RETRACT
     }
-
-    // Allows processAllFields/processTargetFields to be reused for both aggregate and retract
-    // paths without branching — the caller simply passes the appropriate operation.
-    private static final FieldOperation AGGREGATE_OP = FieldAggregator::agg;
-
-    /** Field operation: applies aggregator.retract(accumulator, input). */
-    private static final FieldOperation RETRACT_OP = FieldAggregator::retract;
 
     // Private constructor to prevent instantiation
     private AggregateFieldsProcessor() {}
@@ -82,8 +74,7 @@ public final class AggregateFieldsProcessor {
                 newInputContext,
                 targetContext,
                 encoder,
-                AGGREGATE_OP,
-                false);
+                FieldOperation.AGGREGATE);
     }
 
     /**
@@ -155,11 +146,34 @@ public final class AggregateFieldsProcessor {
                 targetContext,
                 targetColumnIdBitSet,
                 encoder,
-                AGGREGATE_OP,
-                false);
+                FieldOperation.AGGREGATE);
     }
 
     // ======================== Public retract methods ========================
+
+    /** Retracts from a missing key using a logical null accumulator for each value field. */
+    public static void retractFirstRow(
+            BinaryRow input,
+            AggregationContext inputContext,
+            AggregationContext target,
+            @Nullable BitSet targetColumnIds,
+            RowEncoder encoder) {
+        List<Schema.Column> columns = target.getSchema().getColumns();
+        for (int i = 0; i < columns.size(); i++) {
+            int id = columns.get(i).getColumnId();
+            Integer pos = inputContext.getFieldIndex(id);
+            if (pos == null || (targetColumnIds != null && !targetColumnIds.get(id))) {
+                encodeRetractNull(i, target, encoder);
+            } else {
+                Object field = inputContext.getFieldGetters()[pos].getFieldOrNull(input);
+                if (target.getPrimaryKeyColsBitSet().get(i)) {
+                    encoder.encodeField(i, field);
+                } else {
+                    retractAndEncode(null, field, target.getAggregators()[i], i, encoder, target);
+                }
+            }
+        }
+    }
 
     /**
      * Retract all fields with explicit target schema (full retract). Primary key columns are never
@@ -179,8 +193,7 @@ public final class AggregateFieldsProcessor {
                 retractInputContext,
                 targetContext,
                 encoder,
-                RETRACT_OP,
-                true);
+                FieldOperation.RETRACT);
     }
 
     /**
@@ -204,8 +217,7 @@ public final class AggregateFieldsProcessor {
                 targetContext,
                 targetColumnIdBitSet,
                 encoder,
-                RETRACT_OP,
-                true);
+                FieldOperation.RETRACT);
     }
 
     // ======================== Public delete methods ========================
@@ -292,8 +304,6 @@ public final class AggregateFieldsProcessor {
     /**
      * Process all fields with explicit target schema. Unified implementation for both aggregate and
      * retract operations.
-     *
-     * @param skipPrimaryKeys if true, primary key columns are copied directly (retract mode)
      */
     private static void processAllFieldsWithTargetSchema(
             BinaryRow oldRow,
@@ -302,110 +312,31 @@ public final class AggregateFieldsProcessor {
             AggregationContext inputContext,
             AggregationContext targetContext,
             RowEncoder encoder,
-            FieldOperation fieldOp,
-            boolean skipPrimaryKeys) {
+            FieldOperation operation) {
         // Fast path: all three schemas are the same
         if (targetContext == oldContext && targetContext == inputContext) {
-            processAllFieldsWithSameSchema(
-                    oldRow, inputRow, targetContext, encoder, fieldOp, skipPrimaryKeys);
+            if (operation == FieldOperation.AGGREGATE) {
+                aggregateAllFieldsWithSameSchema(oldRow, inputRow, targetContext, encoder);
+            } else {
+                retractFieldsWithSameSchema(oldRow, inputRow, targetContext, null, encoder);
+            }
             return;
         }
 
-        // General path: iterate over target schema columns
-        InternalRow.FieldGetter[] oldFieldGetters = oldContext.getFieldGetters();
-        InternalRow.FieldGetter[] inputFieldGetters = inputContext.getFieldGetters();
-        FieldAggregator[] targetAggregators = targetContext.getAggregators();
-        List<Schema.Column> targetColumns = targetContext.getSchema().getColumns();
-        BitSet pkBitSet = skipPrimaryKeys ? targetContext.getPrimaryKeyColsBitSet() : null;
-
-        for (int targetIdx = 0; targetIdx < targetColumns.size(); targetIdx++) {
-            Schema.Column targetColumn = targetColumns.get(targetIdx);
-            int columnId = targetColumn.getColumnId();
-
-            Integer oldIdx = oldContext.getFieldIndex(columnId);
-
-            // Primary key columns: copy old value directly when in retract mode
-            if (pkBitSet != null && pkBitSet.get(targetIdx)) {
-                if (oldIdx != null) {
-                    copyOldValueAndEncode(oldFieldGetters[oldIdx], oldRow, targetIdx, encoder);
-                } else {
-                    encoder.encodeField(targetIdx, null);
-                }
-                continue;
-            }
-
-            Integer inputIdx = inputContext.getFieldIndex(columnId);
-
-            // An older schema does not retract fields it cannot represent. Absence must not
-            // become an explicit null retract or invoke a newly added unsupported function.
-            if (skipPrimaryKeys && inputIdx == null) {
-                if (oldIdx != null) {
-                    copyOldValueAndEncode(oldFieldGetters[oldIdx], oldRow, targetIdx, encoder);
-                } else {
-                    encoder.encodeField(targetIdx, null);
-                }
-                continue;
-            }
-
-            // Get field getters (use NULL_FIELD_GETTER if column doesn't exist in that schema)
-            InternalRow.FieldGetter oldFieldGetter =
-                    (oldIdx != null) ? oldFieldGetters[oldIdx] : NULL_FIELD_GETTER;
-            InternalRow.FieldGetter inputFieldGetter =
-                    (inputIdx != null) ? inputFieldGetters[inputIdx] : NULL_FIELD_GETTER;
-
-            applyAndEncode(
-                    oldFieldGetter,
-                    inputFieldGetter,
-                    oldRow,
-                    inputRow,
-                    targetAggregators[targetIdx],
-                    targetIdx,
-                    encoder,
-                    fieldOp,
-                    targetContext);
-        }
-    }
-
-    /**
-     * Process all fields when old and input schemas are identical. Fast path: field positions match
-     * directly, no column ID lookup needed.
-     */
-    private static void processAllFieldsWithSameSchema(
-            BinaryRow oldRow,
-            BinaryRow inputRow,
-            AggregationContext context,
-            RowEncoder encoder,
-            FieldOperation fieldOp,
-            boolean skipPrimaryKeys) {
-        InternalRow.FieldGetter[] fieldGetters = context.getFieldGetters();
-        FieldAggregator[] aggregators = context.getAggregators();
-        int fieldCount = context.getFieldCount();
-        BitSet pkBitSet = skipPrimaryKeys ? context.getPrimaryKeyColsBitSet() : null;
-
-        for (int idx = 0; idx < fieldCount; idx++) {
-            if (pkBitSet != null && pkBitSet.get(idx)) {
-                // Primary key columns: copy old value directly
-                copyOldValueAndEncode(fieldGetters[idx], oldRow, idx, encoder);
-            } else {
-                applyAndEncode(
-                        fieldGetters[idx],
-                        fieldGetters[idx],
-                        oldRow,
-                        inputRow,
-                        aggregators[idx],
-                        idx,
-                        encoder,
-                        fieldOp,
-                        context);
-            }
-        }
+        processFieldsByColumnId(
+                oldRow,
+                inputRow,
+                oldContext,
+                inputContext,
+                targetContext,
+                null,
+                encoder,
+                operation);
     }
 
     /**
      * Process target fields with explicit target schema. Unified implementation for both aggregate
      * and retract partial operations.
-     *
-     * @param skipPrimaryKeys if true, primary key columns are always copied (retract mode)
      */
     private static void processTargetFieldsWithTargetSchema(
             BinaryRow oldRow,
@@ -415,140 +346,195 @@ public final class AggregateFieldsProcessor {
             AggregationContext targetContext,
             BitSet targetColumnIdBitSet,
             RowEncoder encoder,
-            FieldOperation fieldOp,
-            boolean skipPrimaryKeys) {
+            FieldOperation operation) {
         // Fast path: all three schemas are the same
         if (targetContext == oldContext && targetContext == inputContext) {
-            processTargetFieldsWithSameSchema(
-                    oldRow,
-                    inputRow,
-                    targetContext,
-                    targetColumnIdBitSet,
-                    encoder,
-                    fieldOp,
-                    skipPrimaryKeys);
+            if (operation == FieldOperation.AGGREGATE) {
+                aggregateTargetFieldsWithSameSchema(
+                        oldRow, inputRow, targetContext, targetColumnIdBitSet, encoder);
+            } else {
+                retractFieldsWithSameSchema(
+                        oldRow, inputRow, targetContext, targetColumnIdBitSet, encoder);
+            }
             return;
         }
 
-        // General path: iterate over target schema columns
-        InternalRow.FieldGetter[] oldFieldGetters = oldContext.getFieldGetters();
-        InternalRow.FieldGetter[] inputFieldGetters = inputContext.getFieldGetters();
-        FieldAggregator[] targetAggregators = targetContext.getAggregators();
-        List<Schema.Column> targetColumns = targetContext.getSchema().getColumns();
-        BitSet pkBitSet = skipPrimaryKeys ? targetContext.getPrimaryKeyColsBitSet() : null;
+        processFieldsByColumnId(
+                oldRow,
+                inputRow,
+                oldContext,
+                inputContext,
+                targetContext,
+                targetColumnIdBitSet,
+                encoder,
+                operation);
+    }
 
-        for (int targetIdx = 0; targetIdx < targetColumns.size(); targetIdx++) {
-            Schema.Column targetColumn = targetColumns.get(targetIdx);
-            int columnId = targetColumn.getColumnId();
-
-            Integer oldIdx = oldContext.getFieldIndex(columnId);
-
-            // Primary key columns: always copy old value when in retract mode
-            if (pkBitSet != null && pkBitSet.get(targetIdx)) {
-                if (oldIdx != null) {
-                    copyOldValueAndEncode(oldFieldGetters[oldIdx], oldRow, targetIdx, encoder);
-                } else {
-                    encoder.encodeField(targetIdx, null);
-                }
+    private static void processFieldsByColumnId(
+            BinaryRow oldRow,
+            BinaryRow inputRow,
+            AggregationContext oldContext,
+            AggregationContext inputContext,
+            AggregationContext targetContext,
+            @Nullable BitSet targetColumnIds,
+            RowEncoder encoder,
+            FieldOperation operation) {
+        InternalRow.FieldGetter[] oldGetters = oldContext.getFieldGetters();
+        InternalRow.FieldGetter[] inputGetters = inputContext.getFieldGetters();
+        FieldAggregator[] aggregators = targetContext.getAggregators();
+        List<Schema.Column> columns = targetContext.getSchema().getColumns();
+        BitSet primaryKeyPositions =
+                operation == FieldOperation.RETRACT
+                        ? targetContext.getPrimaryKeyColsBitSet()
+                        : null;
+        for (int position = 0; position < columns.size(); position++) {
+            int columnId = columns.get(position).getColumnId();
+            Integer oldPosition = oldContext.getFieldIndex(columnId);
+            InternalRow.FieldGetter oldGetter =
+                    oldPosition == null ? NULL_FIELD_GETTER : oldGetters[oldPosition];
+            if ((targetColumnIds != null && !targetColumnIds.get(columnId))
+                    || (primaryKeyPositions != null && primaryKeyPositions.get(position))) {
+                copyOldValueAndEncode(oldGetter, oldRow, position, encoder);
                 continue;
             }
 
-            if (targetColumnIdBitSet.get(columnId)) {
-                Integer inputIdx = inputContext.getFieldIndex(columnId);
-                if (skipPrimaryKeys && inputIdx == null) {
-                    if (oldIdx != null) {
-                        copyOldValueAndEncode(oldFieldGetters[oldIdx], oldRow, targetIdx, encoder);
-                    } else {
-                        encoder.encodeField(targetIdx, null);
-                    }
-                    continue;
-                }
-                InternalRow.FieldGetter oldFieldGetter =
-                        (oldIdx != null) ? oldFieldGetters[oldIdx] : NULL_FIELD_GETTER;
-                InternalRow.FieldGetter inputFieldGetter =
-                        (inputIdx != null) ? inputFieldGetters[inputIdx] : NULL_FIELD_GETTER;
-                applyAndEncode(
-                        oldFieldGetter,
-                        inputFieldGetter,
-                        oldRow,
-                        inputRow,
-                        targetAggregators[targetIdx],
-                        targetIdx,
-                        encoder,
-                        fieldOp,
-                        targetContext);
-            } else if (oldIdx != null) {
-                copyOldValueAndEncode(oldFieldGetters[oldIdx], oldRow, targetIdx, encoder);
-            } else {
-                encoder.encodeField(targetIdx, null);
+            Integer inputPosition = inputContext.getFieldIndex(columnId);
+            // Missing fields are distinct from explicit nulls in a retract.
+            if (inputPosition == null && operation == FieldOperation.RETRACT) {
+                copyOldValueAndEncode(oldGetter, oldRow, position, encoder);
+                continue;
             }
+            InternalRow.FieldGetter inputGetter =
+                    inputPosition == null ? NULL_FIELD_GETTER : inputGetters[inputPosition];
+            applyAndEncode(
+                    oldGetter.getFieldOrNull(oldRow),
+                    inputGetter.getFieldOrNull(inputRow),
+                    aggregators[position],
+                    position,
+                    encoder,
+                    operation,
+                    targetContext);
         }
     }
 
-    /**
-     * Process target fields when old and input schemas are identical. Fast path: field positions
-     * match directly, no column ID lookup needed.
-     */
-    private static void processTargetFieldsWithSameSchema(
+    // Preserve the positional aggregation paths without retract checks inside the loops.
+    private static void aggregateAllFieldsWithSameSchema(
+            BinaryRow oldRow, BinaryRow newRow, AggregationContext context, RowEncoder encoder) {
+        InternalRow.FieldGetter[] fieldGetters = context.getFieldGetters();
+        FieldAggregator[] aggregators = context.getAggregators();
+        int fieldCount = context.getFieldCount();
+
+        for (int idx = 0; idx < fieldCount; idx++) {
+            aggregateAndEncode(
+                    fieldGetters[idx],
+                    fieldGetters[idx],
+                    oldRow,
+                    newRow,
+                    aggregators[idx],
+                    idx,
+                    encoder);
+        }
+    }
+
+    private static void aggregateTargetFieldsWithSameSchema(
             BinaryRow oldRow,
-            BinaryRow inputRow,
+            BinaryRow newRow,
             AggregationContext context,
             BitSet targetColumnIdBitSet,
-            RowEncoder encoder,
-            FieldOperation fieldOp,
-            boolean skipPrimaryKeys) {
+            RowEncoder encoder) {
         InternalRow.FieldGetter[] fieldGetters = context.getFieldGetters();
         FieldAggregator[] aggregators = context.getAggregators();
         List<Schema.Column> columns = context.getSchema().getColumns();
         int fieldCount = context.getFieldCount();
-        BitSet pkBitSet = skipPrimaryKeys ? context.getPrimaryKeyColsBitSet() : null;
 
         for (int idx = 0; idx < fieldCount; idx++) {
-            // Primary key columns: always copy old value when in retract mode
-            if (pkBitSet != null && pkBitSet.get(idx)) {
-                copyOldValueAndEncode(fieldGetters[idx], oldRow, idx, encoder);
-                continue;
-            }
-
             int columnId = columns.get(idx).getColumnId();
 
             if (targetColumnIdBitSet.get(columnId)) {
-                applyAndEncode(
+                // Target column: aggregate and encode
+                aggregateAndEncode(
                         fieldGetters[idx],
                         fieldGetters[idx],
                         oldRow,
-                        inputRow,
+                        newRow,
                         aggregators[idx],
                         idx,
-                        encoder,
-                        fieldOp,
-                        context);
+                        encoder);
             } else {
+                // Non-target column: encode old value
                 copyOldValueAndEncode(fieldGetters[idx], oldRow, idx, encoder);
+            }
+        }
+    }
+
+    private static void aggregateAndEncode(
+            InternalRow.FieldGetter oldFieldGetter,
+            InternalRow.FieldGetter newFieldGetter,
+            BinaryRow oldRow,
+            BinaryRow newRow,
+            FieldAggregator aggregator,
+            int targetIdx,
+            RowEncoder encoder) {
+        Object accumulator = oldFieldGetter.getFieldOrNull(oldRow);
+        Object inputField = newFieldGetter.getFieldOrNull(newRow);
+        Object mergedField = aggregator.agg(accumulator, inputField);
+        encoder.encodeField(targetIdx, mergedField);
+    }
+
+    private static void retractFieldsWithSameSchema(
+            BinaryRow oldRow,
+            BinaryRow inputRow,
+            AggregationContext context,
+            @Nullable BitSet targetColumnIds,
+            RowEncoder encoder) {
+        InternalRow.FieldGetter[] fieldGetters = context.getFieldGetters();
+        FieldAggregator[] aggregators = context.getAggregators();
+        List<Schema.Column> columns = context.getSchema().getColumns();
+        BitSet primaryKeyPositions = context.getPrimaryKeyColsBitSet();
+        for (int position = 0; position < context.getFieldCount(); position++) {
+            if (primaryKeyPositions.get(position)
+                    || (targetColumnIds != null
+                            && !targetColumnIds.get(columns.get(position).getColumnId()))) {
+                copyOldValueAndEncode(fieldGetters[position], oldRow, position, encoder);
+            } else {
+                retractAndEncode(
+                        fieldGetters[position].getFieldOrNull(oldRow),
+                        fieldGetters[position].getFieldOrNull(inputRow),
+                        aggregators[position],
+                        position,
+                        encoder,
+                        context);
             }
         }
     }
 
     /** Apply a field operation (agg or retract) and encode the result. */
     private static void applyAndEncode(
-            InternalRow.FieldGetter oldFieldGetter,
-            InternalRow.FieldGetter inputFieldGetter,
-            BinaryRow oldRow,
-            BinaryRow inputRow,
+            Object accumulator,
+            Object inputField,
             FieldAggregator aggregator,
             int targetIdx,
             RowEncoder encoder,
-            FieldOperation fieldOp,
+            FieldOperation operation,
             AggregationContext context) {
-        Object accumulator = oldFieldGetter.getFieldOrNull(oldRow);
-        Object inputField = inputFieldGetter.getFieldOrNull(inputRow);
+        if (operation == FieldOperation.AGGREGATE) {
+            encoder.encodeField(targetIdx, aggregator.agg(accumulator, inputField));
+            return;
+        }
+        retractAndEncode(accumulator, inputField, aggregator, targetIdx, encoder, context);
+    }
+
+    private static void retractAndEncode(
+            Object accumulator,
+            Object inputField,
+            FieldAggregator aggregator,
+            int targetIdx,
+            RowEncoder encoder,
+            AggregationContext context) {
         Object result;
         try {
-            result = fieldOp.apply(aggregator, accumulator, inputField);
+            result = aggregator.retract(accumulator, inputField);
         } catch (ArithmeticException e) {
-            if (fieldOp != RETRACT_OP) {
-                throw e;
-            }
             Schema.Column column = context.getSchema().getColumns().get(targetIdx);
             throw new InvalidRecordException(
                     String.format(
@@ -558,7 +544,23 @@ public final class AggregateFieldsProcessor {
                             e.getMessage()),
                     e);
         }
-        encoder.encodeField(targetIdx, result);
+        if (result == null) {
+            encodeRetractNull(targetIdx, context, encoder);
+        } else {
+            encoder.encodeField(targetIdx, result);
+        }
+    }
+
+    private static void encodeRetractNull(
+            int position, AggregationContext context, RowEncoder encoder) {
+        Schema.Column column = context.getSchema().getColumns().get(position);
+        if (!column.getDataType().isNullable()) {
+            throw new InvalidRecordException(
+                    "Cannot retract field '"
+                            + column.getName()
+                            + "': the result is NULL for a NOT NULL column.");
+        }
+        encoder.encodeField(position, null);
     }
 
     /** Copy and encode a field value from old row. */

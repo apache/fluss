@@ -17,6 +17,7 @@
 
 package org.apache.fluss.flink.sink;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.sink.serializer.RowDataSerializationSchema;
 import org.apache.fluss.flink.sink.serializer.SinkOperationMode;
@@ -55,7 +56,6 @@ import javax.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -92,12 +92,8 @@ public class FlinkTableSink
     /** Whether the table needs aggregation undo recovery, independent of retract opt-in. */
     private final boolean isAggregationTable;
 
-    /** Non-PK aggregation columns whose effective aggregation function is not retract-capable. */
-    private final Set<String> nonRetractableColumns;
-
     private final boolean enableRetract;
-    private final boolean removeRecordOnDelete;
-    private boolean requiresRetract;
+    @Nullable private final PlannedTableSchema plannedRetractSchema;
 
     private boolean appliedUpdates = false;
     @Nullable private GenericRow deleteRow;
@@ -133,12 +129,12 @@ public class FlinkTableSink
                 bucketKeys,
                 distributionMode,
                 producerId,
-                Collections.emptySet(),
                 false,
-                false);
+                null);
     }
 
-    /** Creates a sink with the supplied retract capabilities and changelog DELETE policy. */
+    /** Creates a sink with field retraction enabled when configured. */
+    @Internal
     public FlinkTableSink(
             TablePath tablePath,
             Configuration flussConfig,
@@ -154,9 +150,8 @@ public class FlinkTableSink
             List<String> bucketKeys,
             DistributionMode distributionMode,
             @Nullable String producerId,
-            Set<String> nonRetractableColumns,
             boolean enableRetract,
-            boolean removeRecordOnDelete) {
+            @Nullable PlannedTableSchema plannedRetractSchema) {
         this.tablePath = tablePath;
         this.flussConfig = flussConfig;
         this.tableRowType = tableRowType;
@@ -172,9 +167,8 @@ public class FlinkTableSink
         this.lakeFormat = lakeFormat;
         this.producerId = producerId;
         this.isAggregationTable = mergeEngineType == MergeEngineType.AGGREGATION;
-        this.nonRetractableColumns = new HashSet<>(nonRetractableColumns);
         this.enableRetract = enableRetract;
-        this.removeRecordOnDelete = removeRecordOnDelete;
+        this.plannedRetractSchema = plannedRetractSchema;
         if (enableRetract && !isAggregationTable) {
             throw new ValidationException("sink.enable-retract requires an aggregation table.");
         }
@@ -183,11 +177,7 @@ public class FlinkTableSink
     @Override
     public ChangelogMode getChangelogMode(ChangelogMode requestedMode) {
         if (enableRetract && !sinkIgnoreDelete) {
-            // Target columns are only available when constructing the runtime provider. Defer
-            // field-capability validation until then so unrelated columns do not reject a write.
-            requiresRetract =
-                    requestedMode.contains(RowKind.UPDATE_BEFORE)
-                            || (!removeRecordOnDelete && requestedMode.contains(RowKind.DELETE));
+            // The planner also probes capabilities. Validate fields only on actual writes.
             return requestedMode;
         }
 
@@ -272,20 +262,6 @@ public class FlinkTableSink
     private FlinkSink<RowData> getFlinkSink(int[] targetColumnIndexes) {
         // Enable undo recovery for aggregation tables
         boolean enableUndoRecovery = isAggregationTable;
-        boolean writerSupportsRetract = enableRetract && supportsRetract(targetColumnIndexes);
-        if (requiresRetract && !writerSupportsRetract) {
-            throw new ValidationException(
-                    String.format(
-                            "Table %s cannot retract target aggregation columns %s. "
-                                    + "Use retract-capable functions or fields.<column>.ignore-retract=true.",
-                            tablePath,
-                            (targetColumnIndexes == null
-                                    ? nonRetractableColumns
-                                    : columns(targetColumnIndexes).stream()
-                                            .filter(nonRetractableColumns::contains)
-                                            .collect(Collectors.toList()))));
-        }
-
         FlinkSink.SinkWriterBuilder<? extends FlinkSinkWriter, RowData> flinkSinkWriterBuilder =
                 (primaryKeyIndexes.length > 0)
                         ? new FlinkSink.UpsertSinkWriterBuilder<>(
@@ -298,17 +274,14 @@ public class FlinkTableSink
                                 partitionKeys,
                                 lakeFormat,
                                 distributionMode,
-                                new RowDataSerializationSchema(
+                                RowDataSerializationSchema.forSqlUpsert(
                                         enableRetract
-                                                ? SinkOperationMode.aggregation(
-                                                        sinkIgnoreDelete,
-                                                        writerSupportsRetract,
-                                                        removeRecordOnDelete)
+                                                ? SinkOperationMode.retract(sinkIgnoreDelete)
                                                 : SinkOperationMode.upsert(sinkIgnoreDelete)),
                                 enableUndoRecovery,
                                 producerId,
-                                writerSupportsRetract,
-                                enableRetract && removeRecordOnDelete)
+                                enableRetract,
+                                plannedRetractSchema)
                         : new FlinkSink.AppendSinkWriterBuilder<>(
                                 tablePath,
                                 flussConfig,
@@ -332,23 +305,6 @@ public class FlinkTableSink
         return columns;
     }
 
-    private boolean supportsRetract(@Nullable int[] targetColumnIndexes) {
-        if (!isAggregationTable) {
-            return false;
-        }
-        if (targetColumnIndexes == null
-                || targetColumnIndexes.length == tableRowType.getFieldCount()) {
-            return nonRetractableColumns.isEmpty();
-        }
-
-        for (String column : columns(targetColumnIndexes)) {
-            if (nonRetractableColumns.contains(column)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     @Override
     public DynamicTableSink copy() {
         FlinkTableSink sink =
@@ -367,11 +323,9 @@ public class FlinkTableSink
                         bucketKeys,
                         distributionMode,
                         producerId,
-                        nonRetractableColumns,
                         enableRetract,
-                        removeRecordOnDelete);
+                        plannedRetractSchema);
         sink.appliedUpdates = appliedUpdates;
-        sink.requiresRetract = requiresRetract;
         sink.deleteRow = deleteRow;
         return sink;
     }

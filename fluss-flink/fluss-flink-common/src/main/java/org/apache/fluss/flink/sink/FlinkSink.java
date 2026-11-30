@@ -273,8 +273,8 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
         private final FlussSerializationSchema<InputT> flussSerializationSchema;
         private final boolean enableUndoRecovery;
         @Nullable private final String producerId;
-        private final boolean schemaSupportsRetract;
-        private final boolean removeRecordOnDelete;
+        private final boolean retractEnabled;
+        @Nullable private final PlannedTableSchema plannedRetractSchema;
 
         /**
          * Optional factory for reporting offsets to the upstream UndoRecoveryOperator.
@@ -301,8 +301,8 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
                 FlussSerializationSchema<InputT> flussSerializationSchema,
                 boolean enableUndoRecovery,
                 @Nullable String producerId,
-                boolean schemaSupportsRetract,
-                boolean removeRecordOnDelete) {
+                boolean retractEnabled,
+                @Nullable PlannedTableSchema plannedRetractSchema) {
             this.tablePath = tablePath;
             this.flussConfig = flussConfig;
             this.tableRowType = tableRowType;
@@ -315,8 +315,8 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
             this.flussSerializationSchema = flussSerializationSchema;
             this.enableUndoRecovery = enableUndoRecovery;
             this.producerId = producerId;
-            this.schemaSupportsRetract = schemaSupportsRetract;
-            this.removeRecordOnDelete = removeRecordOnDelete;
+            this.retractEnabled = retractEnabled;
+            this.plannedRetractSchema = plannedRetractSchema;
         }
 
         @Override
@@ -338,8 +338,8 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
                     mailboxExecutor,
                     flussSerializationSchema,
                     offsetReporter,
-                    schemaSupportsRetract,
-                    removeRecordOnDelete);
+                    retractEnabled,
+                    plannedRetractSchema);
         }
 
         @Override
