@@ -155,13 +155,6 @@ fn is_owner_error(error: FlussError) -> bool {
     )
 }
 
-fn api_error(code: i32, message: Option<String>) -> ApiError {
-    ApiError {
-        code,
-        message: message.unwrap_or_else(|| FlussError::for_code(code).message().into()),
-    }
-}
-
 fn definite_rejection(error: &Error) -> bool {
     // Only known validation/authentication failures establish that no write occurred.
     // A future, unrecognized error code must not silently clear uncertainty.
@@ -698,7 +691,7 @@ fn decode_fetch(
             }
             if let Some(code) = bucket.error_code.filter(|code| *code != 0) {
                 return Err(Error::FlussAPIError {
-                    api_error: api_error(code, bucket.error_message),
+                    api_error: ApiError::from_code(code, bucket.error_message),
                 });
             }
             if bucket.offset.is_some_and(|offset| offset < 0) {
@@ -739,7 +732,7 @@ fn decode_commit(
             let outcome = match bucket.error_code.filter(|code| *code != 0) {
                 None => OffsetCommitOutcome::Committed,
                 Some(code) => {
-                    let error = api_error(code, bucket.error_message);
+                    let error = ApiError::from_code(code, bucket.error_message);
                     // These gates reject the batch before append; replication and storage
                     // errors from later stages do not establish that the offset was not written.
                     if matches!(

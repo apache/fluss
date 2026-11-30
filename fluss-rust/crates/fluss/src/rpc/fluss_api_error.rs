@@ -41,6 +41,13 @@ impl Display for ApiError {
 }
 
 impl ApiError {
+    pub(crate) fn from_code(code: i32, message: Option<String>) -> Self {
+        Self {
+            code,
+            message: message.unwrap_or_else(|| FlussError::for_code(code).message().into()),
+        }
+    }
+
     /// Returns `true` if retrying the request may succeed. Delegates to [`FlussError::is_retriable`].
     pub fn is_retriable(&self) -> bool {
         FlussError::for_code(self.code).is_retriable()
@@ -417,10 +424,7 @@ impl FlussError {
 
     /// Create an ApiError from this error with the default message.
     pub fn to_api_error(&self, message: Option<String>) -> ApiError {
-        ApiError {
-            code: self.code(),
-            message: message.unwrap_or(self.message().to_string()),
-        }
+        ApiError::from_code(self.code(), message)
     }
 
     /// Get the FlussError for the given error code.
@@ -523,11 +527,7 @@ impl Display for FlussError {
 
 impl From<ErrorResponse> for ApiError {
     fn from(error_response: ErrorResponse) -> Self {
-        let code = error_response.error_code;
-        let message = error_response
-            .error_message
-            .unwrap_or_else(|| FlussError::for_code(code).message().to_string());
-        ApiError { code, message }
+        Self::from_code(error_response.error_code, error_response.error_message)
     }
 }
 

@@ -23,10 +23,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[test]
 fn response_validation_keeps_missing_offsets_and_partial_failures_distinct() {
     assert!(definite_rejection(&Error::FlussAPIError {
-        api_error: api_error(81, None)
+        api_error: ApiError::from_code(81, None)
     }));
     assert!(!definite_rejection(&Error::FlussAPIError {
-        api_error: api_error(999, None)
+        api_error: ApiError::from_code(999, None)
     }));
     let bucket = TableBucket::new(1, 0);
     let expected = HashSet::from([bucket.clone()]);
