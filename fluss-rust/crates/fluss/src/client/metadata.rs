@@ -182,6 +182,10 @@ impl Metadata {
                         return Err(error);
                     }
                     Err(error) => {
+                        if target.is_some() {
+                            // A load balancer may keep this connection on a stale backend.
+                            connections.disconnect_endpoint(&server);
+                        }
                         errors.push(format!("{address}: {error}"));
                         last_connection_error = Some(error);
                     }
@@ -767,7 +771,7 @@ mod tests {
         server_type: ServerType,
         response: std::result::Result<MetadataResponse, FlussError>,
     ) -> TcpStream {
-        let mut stream = accept_handshake(listener, server_type, &[ApiKey::MetaData]).await;
+        let mut stream = accept_handshake(&listener, server_type, &[ApiKey::MetaData]).await;
         let mut reply = read_request(&mut stream, ApiKey::MetaData).await;
         match &response {
             Ok(metadata) => metadata.encode(&mut reply).unwrap(),
@@ -787,7 +791,7 @@ mod tests {
 
     // Accept a connection and serve the API-version handshake.
     async fn accept_handshake(
-        listener: TcpListener,
+        listener: &TcpListener,
         server_type: ServerType,
         apis: &[ApiKey],
     ) -> TcpStream {
@@ -889,7 +893,7 @@ mod tests {
 
         let server = tokio::spawn(async move {
             let mut stream = accept_handshake(
-                listener,
+                &listener,
                 ServerType::TabletServer,
                 &[ApiKey::ListPartitionInfos, ApiKey::GetTable],
             )
@@ -1304,7 +1308,7 @@ mod tests {
         // The old address holds the refresh until released, then drops it.
         let server = tokio::spawn(async move {
             let mut stream =
-                accept_handshake(listener, ServerType::TabletServer, &[ApiKey::MetaData]).await;
+                accept_handshake(&listener, ServerType::TabletServer, &[ApiKey::MetaData]).await;
             read_request(&mut stream, ApiKey::MetaData).await;
             received_tx.send(()).unwrap();
             release_rx.await.unwrap();

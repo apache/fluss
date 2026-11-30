@@ -54,7 +54,7 @@ impl GatewayTarget {
     }
 }
 
-type RefreshRound = OnceCell<std::result::Result<Option<ServerNode>, ()>>;
+type RefreshRound = OnceCell<Option<ServerNode>>;
 
 pub(super) struct RetryableGateway {
     target: GatewayTarget,
@@ -133,16 +133,20 @@ impl RetryableGateway {
             // No destination was selected, so nothing has been sent, even for a mutation.
             Err(e) => (e, true),
         };
-        let refreshed = round
+        let responding_tablet = round
             .get_or_init(|| async {
                 let result = self.metadata.refresh_server_nodes(Some(self.target)).await;
                 self.refresh.store(Arc::new(OnceCell::new()));
-                result.map_err(|e| log::warn!("Failed to refresh {:?}: {e}", self.target))
+                result.unwrap_or_else(|e| {
+                    log::warn!("Failed to refresh {:?}: {e}", self.target);
+                    None
+                })
             })
             .await;
-        match refreshed {
-            Ok(tablet) if replay => send(self.select(tablet.as_ref())?).await,
-            _ => Err(error),
+        // A concurrent update can install a usable endpoint even if this refresh failed.
+        if replay && let Ok(server) = self.select(responding_tablet.as_ref()) {
+            return send(server).await;
         }
+        Err(error)
     }
 }

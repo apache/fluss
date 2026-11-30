@@ -85,9 +85,12 @@ async fn partition_listing_recovers_a_moved_tablet() {
                 .tablet_servers,
             ..nodes.clone()
         };
-        serve_metadata_as(empty, CoordinatorServer, Ok(nodes)).await;
+        serve_metadata_as(empty, CoordinatorServer, Ok(nodes.clone())).await;
+        // The bootstrap address routes new connections to the replacement backend.
+        let mut stale = accept_handshake(&bootstrap, CoordinatorServer, &[MetaData]).await;
+        serve_success(&mut stale, MetaData, &nodes).await;
         serve_metadata_as(bootstrap, CoordinatorServer, Ok(moved)).await;
-        let mut ts = accept_handshake(tablet, TabletServer, &[ListPartitionInfos]).await;
+        let mut ts = accept_handshake(&tablet, TabletServer, &[ListPartitionInfos]).await;
         serve_success(
             &mut ts,
             ListPartitionInfos,
@@ -117,7 +120,7 @@ async fn coordinator_only_bootstrap_allows_discovery_but_not_admin_reads() {
     };
     let (started, pending) = oneshot::channel();
     let server = async {
-        let mut cs = accept_handshake(listener, CoordinatorServer, &[MetaData]).await;
+        let mut cs = accept_handshake(&listener, CoordinatorServer, &[MetaData]).await;
         // The overlapping inspection may accept this node list, but the read still needs a TS.
         let inspection = read_request(&mut cs, MetaData).await;
         started.send(()).unwrap();
@@ -127,6 +130,7 @@ async fn coordinator_only_bootstrap_allows_discovery_but_not_admin_reads() {
             write_reply(&mut cs, &reply).await;
         }
         for _ in 0..MAX_BOOTSTRAP_RETRIES {
+            cs = accept_handshake(&listener, CoordinatorServer, &[MetaData]).await;
             serve_success(&mut cs, MetaData, &nodes).await;
         }
     };
@@ -147,6 +151,39 @@ async fn coordinator_only_bootstrap_allows_discovery_but_not_admin_reads() {
 }
 
 #[tokio::test]
+async fn failed_discovery_retries_a_read_with_concurrently_updated_metadata() {
+    let old = listen().await;
+    let new = listen().await;
+    let nodes = server_metadata(&[1], old.local_addr().unwrap().port());
+    let cluster = Cluster::from_metadata_response(nodes, None).unwrap();
+    let metadata = Arc::new(Metadata::new_for_test(Arc::new(cluster)));
+    let admin = FlussAdmin::new(metadata.connections.clone(), metadata.clone());
+    let server = async {
+        let mut ts = accept_handshake(&old, TabletServer, &[DatabaseExists, MetaData]).await;
+        let read = read_request(&mut ts, DatabaseExists).await;
+        reply_error(&mut ts, read, FlussError::NetworkException).await;
+        let discovery = read_request(&mut ts, MetaData).await;
+        // Another caller installs the new address before this discovery fails.
+        metadata
+            .update(server_metadata(&[1], new.local_addr().unwrap().port()))
+            .await
+            .unwrap();
+        reply_error(&mut ts, discovery, FlussError::NetworkException).await;
+        let mut ts = accept_handshake(&new, TabletServer, &[DatabaseExists]).await;
+        serve_success(
+            &mut ts,
+            DatabaseExists,
+            &DatabaseExistsResponse { exists: true },
+        )
+        .await;
+    };
+    exchange(server, async {
+        assert!(admin.database_exists("db").await.unwrap())
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn concurrent_admin_reads_refresh_once_and_retry_once() {
     let listener = listen().await;
     let nodes = server_metadata(&[1], listener.local_addr().unwrap().port());
@@ -154,7 +191,7 @@ async fn concurrent_admin_reads_refresh_once_and_retry_once() {
     let found = DatabaseExistsResponse { exists: true };
     let server = async {
         let apis = [DatabaseExists, ListDatabases, MetaData];
-        let mut ts = accept_handshake(listener, TabletServer, &apis).await;
+        let mut ts = accept_handshake(&listener, TabletServer, &apis).await;
         // Establish one socket before racing the two requests on it.
         serve_success(&mut ts, DatabaseExists, &found).await;
         let first = read_request(&mut ts, DatabaseExists).await;
@@ -204,12 +241,12 @@ async fn coordinator_mutations_refresh_but_only_replay_a_rejected_request() {
     nodes.coordinator_server = Some(node(&new));
     let server = async {
         // The old coordinator takes the mutation, then loses its response.
-        let mut first = accept_handshake(old, CoordinatorServer, &[DropDatabase]).await;
+        let mut first = accept_handshake(&old, CoordinatorServer, &[DropDatabase]).await;
         read_request(&mut first, DropDatabase).await;
         drop(first);
-        let mut ts = accept_handshake(tablet, TabletServer, &[MetaData]).await;
+        let mut ts = accept_handshake(&tablet, TabletServer, &[MetaData]).await;
         serve_success(&mut ts, MetaData, &nodes).await;
-        let mut cs = accept_handshake(new, CoordinatorServer, &[DropDatabase]).await;
+        let mut cs = accept_handshake(&new, CoordinatorServer, &[DropDatabase]).await;
         let rejected = read_request(&mut cs, DropDatabase).await;
         reply_error(&mut cs, rejected, FlussError::NotCoordinatorLeaderException).await;
         serve_success(&mut ts, MetaData, &nodes).await;
