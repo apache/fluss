@@ -30,6 +30,7 @@ import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.RetriableException;
 import org.apache.fluss.exception.StaleMetadataException;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePartition;
@@ -106,6 +107,28 @@ public class MetadataUpdater {
     }
 
     public int leaderFor(TablePath tablePath, TableBucket tableBucket) {
+        return leaderFor(tablePath, tableBucket, false);
+    }
+
+    /** Resolves a secondary-index leader for the original physical table generation. */
+    public int leaderForIndex(TablePath tablePath, TableBucket tableBucket) {
+        try {
+            return leaderFor(tablePath, tableBucket, true);
+        } catch (FlussRuntimeException e) {
+            // The metadata RPC reports a missing path after checking ZooKeeper.
+            if (e.getCause() instanceof TableNotExistException) {
+                throw (TableNotExistException) e.getCause();
+            }
+            throw e;
+        }
+    }
+
+    private int leaderFor(
+            TablePath tablePath, TableBucket tableBucket, boolean verifyTableIdentity) {
+        long tableId = tableBucket.getTableId();
+        if (verifyTableIdentity && cluster.getTableId(tablePath).orElse(tableId) != tableId) {
+            throw indexTableNoLongerExists(tablePath, tableId);
+        }
         Integer serverNode = cluster.leaderFor(tableBucket);
         if (serverNode == null) {
             for (int i = 0; i < MAX_RETRY_TIMES; i++) {
@@ -117,6 +140,10 @@ public class MetadataUpdater {
                             Collections.singleton(tableBucket.getPartitionId()));
                 } else {
                     updateMetadata(Collections.singleton(tablePath), null, null);
+                }
+                if (verifyTableIdentity
+                        && cluster.getTableId(tablePath).orElse(tableId) != tableId) {
+                    throw indexTableNoLongerExists(tablePath, tableId);
                 }
                 serverNode = cluster.leaderFor(tableBucket);
                 if (serverNode != null) {
@@ -134,6 +161,12 @@ public class MetadataUpdater {
         }
 
         return serverNode;
+    }
+
+    private static TableNotExistException indexTableNoLongerExists(
+            TablePath tablePath, long tableId) {
+        return new TableNotExistException(
+                "Secondary index table " + tablePath + " (ID " + tableId + ") no longer exists.");
     }
 
     private @Nullable ServerNode getTabletServer(int id) {

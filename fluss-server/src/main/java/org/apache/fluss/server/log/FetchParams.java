@@ -104,10 +104,30 @@ public final class FetchParams {
             long maxWaitMs,
             @Nullable Map<Long, FilterInfo> tableFilterInfoMap,
             FetchLogReadPreference readPreference) {
+        this(
+                replicaId,
+                fetchOnlyLeader,
+                maxFetchBytes,
+                minFetchBytes,
+                maxWaitMs,
+                tableFilterInfoMap,
+                readPreference,
+                FetchIsolation.of(replicaId >= 0));
+    }
+
+    FetchParams(
+            int replicaId,
+            boolean fetchOnlyLeader,
+            int maxFetchBytes,
+            int minFetchBytes,
+            long maxWaitMs,
+            @Nullable Map<Long, FilterInfo> tableFilterInfoMap,
+            FetchLogReadPreference readPreference,
+            FetchIsolation fetchIsolation) {
         this.replicaId = replicaId;
         this.fetchOnlyLeader = fetchOnlyLeader;
         this.maxFetchBytes = maxFetchBytes;
-        this.fetchIsolation = FetchIsolation.of(replicaId >= 0);
+        this.fetchIsolation = fetchIsolation;
         this.minOneMessage = true;
         this.fetchOffset = -1;
         this.minFetchBytes = minFetchBytes;
@@ -249,6 +269,7 @@ public final class FetchParams {
                 && minFetchBytes == that.minFetchBytes
                 && maxWaitMs == that.maxWaitMs
                 && readPreference == that.readPreference
+                && fetchIsolation == that.fetchIsolation
                 && Objects.equals(tableFilterInfoMap, that.tableFilterInfoMap);
     }
 
@@ -260,7 +281,8 @@ public final class FetchParams {
                 minFetchBytes,
                 maxWaitMs,
                 tableFilterInfoMap,
-                readPreference);
+                readPreference,
+                fetchIsolation);
     }
 
     @Override
@@ -278,6 +300,8 @@ public final class FetchParams {
                 + tableFilterInfoMap
                 + ", readPreference="
                 + readPreference
+                + ", fetchIsolation="
+                + fetchIsolation
                 + ')';
     }
 }

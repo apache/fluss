@@ -226,8 +226,12 @@ public class CoordinatorRequestBatch {
         Integer bucketCount = getBucketCount(tableBucket);
         Long bucketCountEpoch = getBucketCountEpoch(tableBucket.getTableId());
 
+        boolean indexed = coordinatorContext.requiresIndexedReplicaRoles(tableBucket);
         tabletServers.stream()
                 .filter(s -> s >= 0 && !coordinatorContext.shuttingDownTabletServers().contains(s))
+                .filter(
+                        server ->
+                                !indexed || coordinatorContext.supportsIndexedReplicaRoles(server))
                 .forEach(
                         id -> {
                             Map<TableBucket, PbNotifyLeaderAndIsrReqForBucket>
@@ -486,6 +490,10 @@ public class CoordinatorRequestBatch {
             NotifyLeaderAndIsrRequest notifyLeaderAndIsrRequest =
                     makeNotifyLeaderAndIsrRequest(
                             coordinatorEpoch, notifyRequestEntry.getValue().values());
+            if (notifyRequestEntry.getValue().keySet().stream()
+                    .anyMatch(coordinatorContext::requiresIndexedReplicaRoles)) {
+                notifyLeaderAndIsrRequest.setContainsIndexedReplicas(true);
+            }
             Map<TableBucket, NotifyLeaderAndIsrRequestContext> requestContexts = new HashMap<>();
             for (Map.Entry<TableBucket, PbNotifyLeaderAndIsrReqForBucket> entry :
                     notifyRequestEntry.getValue().entrySet()) {
@@ -789,9 +797,7 @@ public class CoordinatorRequestBatch {
                 new HashSet<>(coordinatorContext.getLiveTabletServers().values()),
                 tableMetadataList,
                 partitionMetadataList,
-                updateMetadataRequestPartitionTombstones.isEmpty()
-                        ? Collections.emptyMap()
-                        : new HashMap<>(updateMetadataRequestPartitionTombstones));
+                updateMetadataRequestPartitionTombstones);
     }
 
     private void addTableMetadata(

@@ -162,24 +162,16 @@ class RocksDBKvTest {
                 }
             }
             try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(new byte[] {1})) {
-                assertThat(lookup.readAll(2, false))
+                assertThat(lookup.readAll(2, false, null))
                         .containsExactly(new byte[] {1}, new byte[] {2});
-            }
-            try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(new byte[] {1})) {
-                assertThatThrownBy(() -> lookup.readAll(2, true))
+                assertThatThrownBy(() -> lookup.readAll(2, true, null))
                         .isInstanceOf(LookupLimitExceededException.class)
                         .hasMessageContaining("2");
-            }
-            try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(new byte[] {1})) {
-                assertThat(lookup.readAll(3, true))
-                        .containsExactly(new byte[] {1}, new byte[] {2}, new byte[] {3});
-            }
-            try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(new byte[] {1})) {
-                assertThat(lookup.readAll())
+                assertThat(lookup.readAll(3, true, null))
                         .containsExactly(new byte[] {1}, new byte[] {2}, new byte[] {3});
             }
             try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(new byte[] {3})) {
-                assertThat(lookup.readAll(1, true)).isEmpty();
+                assertThat(lookup.readAll(1, true, null)).isEmpty();
             }
         }
     }

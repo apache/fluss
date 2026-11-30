@@ -126,6 +126,7 @@ import org.apache.fluss.rpc.messages.RemoveServerTagRequest;
 import org.apache.fluss.rpc.messages.TableExistsRequest;
 import org.apache.fluss.rpc.messages.TableExistsResponse;
 import org.apache.fluss.rpc.protocol.ApiError;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.security.acl.AclBinding;
 import org.apache.fluss.security.acl.AclBindingFilter;
 import org.apache.fluss.utils.ExceptionUtils;
@@ -671,24 +672,29 @@ public class FlussAdmin implements Admin {
 
     @Override
     public CompletableFuture<KvSnapshots> getLatestKvSnapshots(TablePath tablePath) {
-        GetLatestKvSnapshotsRequest request = new GetLatestKvSnapshotsRequest();
-        request.setTablePath()
-                .setDatabaseName(tablePath.getDatabaseName())
-                .setTableName(tablePath.getTableName());
-        return readOnlyGateway
-                .getLatestKvSnapshots(request)
-                .thenApply(ClientRpcMessageUtils::toKvSnapshots);
+        return getLatestKvSnapshots(tablePath, null, ReadMode.HIGH_WATERMARK);
     }
 
     @Override
     public CompletableFuture<KvSnapshots> getLatestKvSnapshots(
             TablePath tablePath, String partitionName) {
-        checkNotNull(partitionName, "partitionName");
+        return getLatestKvSnapshots(
+                tablePath, checkNotNull(partitionName, "partitionName"), ReadMode.HIGH_WATERMARK);
+    }
+
+    @Override
+    public CompletableFuture<KvSnapshots> getLatestKvSnapshots(
+            TablePath tablePath, @Nullable String partitionName, ReadMode readMode) {
         GetLatestKvSnapshotsRequest request = new GetLatestKvSnapshotsRequest();
         request.setTablePath()
                 .setDatabaseName(tablePath.getDatabaseName())
                 .setTableName(tablePath.getTableName());
-        request.setPartitionName(partitionName);
+        if (partitionName != null) {
+            request.setPartitionName(partitionName);
+        }
+        if (checkNotNull(readMode, "readMode") != ReadMode.HIGH_WATERMARK) {
+            request.setReadMode(readMode.value());
+        }
         return readOnlyGateway
                 .getLatestKvSnapshots(request)
                 .thenApply(ClientRpcMessageUtils::toKvSnapshots);
@@ -1047,19 +1053,14 @@ public class FlussAdmin implements Admin {
             metadataUpdater.updatePhysicalTableMetadata(Collections.singleton(physicalTablePath));
             partitionId = metadataUpdater.getPartitionIdOrElseThrow(physicalTablePath);
         }
-        return listOffsets(
-                tableInfo.getTableId(), partitionId, buckets, offsetSpec, tableInfo.getTablePath());
-    }
-
-    private ListOffsetsResult listOffsets(
-            long tableId,
-            @Nullable Long partitionId,
-            Collection<Integer> buckets,
-            OffsetSpec offsetSpec,
-            TablePath tablePath) {
         Map<Integer, ListOffsetsRequest> requestMap =
                 prepareListOffsetsRequests(
-                        metadataUpdater, tableId, partitionId, buckets, offsetSpec, tablePath);
+                        metadataUpdater,
+                        tableInfo.getTableId(),
+                        partitionId,
+                        buckets,
+                        offsetSpec,
+                        tableInfo.getTablePath());
 
         Map<Integer, CompletableFuture<Long>> resultMap = new ConcurrentHashMap<>();
         for (int bucket : buckets) {

@@ -34,6 +34,7 @@ import org.apache.fluss.predicate.Predicate;
 import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.rpc.metrics.ClientMetricGroup;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.Projection;
 
@@ -82,12 +83,36 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
                 conf,
                 tableInfo,
                 metadataUpdater,
+                clientMetricGroup,
+                remoteFileDownloader,
+                projectedFields,
+                schemaGetter,
+                recordBatchFilter,
+                ReadMode.HIGH_WATERMARK);
+    }
+
+    /** Creates a log scanner with the selected visibility boundary. */
+    public LogScannerImpl(
+            Configuration conf,
+            TableInfo tableInfo,
+            MetadataUpdater metadataUpdater,
+            ClientMetricGroup clientMetricGroup,
+            RemoteFileDownloader remoteFileDownloader,
+            @Nullable int[] projectedFields,
+            SchemaGetter schemaGetter,
+            @Nullable Predicate recordBatchFilter,
+            ReadMode readMode) {
+        this(
+                conf,
+                tableInfo,
+                metadataUpdater,
                 new LogScannerStatus(),
                 new ScannerMetricGroup(clientMetricGroup, tableInfo.getTablePath()),
                 remoteFileDownloader,
                 projectedFields,
                 schemaGetter,
-                recordBatchFilter);
+                recordBatchFilter,
+                readMode);
     }
 
     private LogScannerImpl(
@@ -99,7 +124,8 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
             RemoteFileDownloader remoteFileDownloader,
             @Nullable int[] projectedFields,
             SchemaGetter schemaGetter,
-            @Nullable Predicate recordBatchFilter) {
+            @Nullable Predicate recordBatchFilter,
+            ReadMode readMode) {
         super(
                 tableInfo.getTablePath().toString(),
                 logScannerStatus,
@@ -110,7 +136,8 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
                         metadataUpdater,
                         scannerMetricGroup,
                         remoteFileDownloader,
-                        LogRecordReadContext.SchemaResolution.TARGET),
+                        LogRecordReadContext.SchemaResolution.TARGET,
+                        readMode),
                 scannerMetricGroup,
                 conf,
                 metadataUpdater);

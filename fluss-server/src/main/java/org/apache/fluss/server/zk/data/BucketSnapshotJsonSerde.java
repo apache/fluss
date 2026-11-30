@@ -35,6 +35,8 @@ public class BucketSnapshotJsonSerde
     private static final String SNAPSHOT_ID = "snapshot_id";
     private static final String LOG_OFFSET = "log_offset";
     private static final String SYNC_INDEX_PUSHED_OFFSET = "sync_index_pushed_offset";
+    private static final String SYNC_READABLE_SNAPSHOT_ID = "sync_readable_snapshot_id";
+    private static final String SYNC_READER_START_OFFSET = "sync_reader_start_offset";
     private static final String METADATA_PATH = "metadata_path";
 
     private static final String VERSION_KEY = "version";
@@ -49,9 +51,13 @@ public class BucketSnapshotJsonSerde
                 snapshotId,
                 logOffset,
                 metadataPath,
-                node.has(SYNC_INDEX_PUSHED_OFFSET)
-                        ? node.get(SYNC_INDEX_PUSHED_OFFSET).asLong()
-                        : null);
+                getOptionalLong(node, SYNC_INDEX_PUSHED_OFFSET),
+                getOptionalLong(node, SYNC_READABLE_SNAPSHOT_ID),
+                getOptionalLong(node, SYNC_READER_START_OFFSET));
+    }
+
+    private static Long getOptionalLong(JsonNode node, String field) {
+        return node.has(field) ? node.get(field).asLong() : null;
     }
 
     @Override
@@ -68,6 +74,14 @@ public class BucketSnapshotJsonSerde
         if (bucketSnapshot.getSyncIndexPushedOffset() != null) {
             generator.writeNumberField(
                     SYNC_INDEX_PUSHED_OFFSET, bucketSnapshot.getSyncIndexPushedOffset());
+        }
+        if (bucketSnapshot.getSyncReadableSnapshotId() != null) {
+            generator.writeNumberField(
+                    SYNC_READABLE_SNAPSHOT_ID, bucketSnapshot.getSyncReadableSnapshotId());
+        }
+        if (bucketSnapshot.getSyncReaderStartOffset() != null) {
+            generator.writeNumberField(
+                    SYNC_READER_START_OFFSET, bucketSnapshot.getSyncReaderStartOffset());
         }
         generator.writeEndObject();
     }

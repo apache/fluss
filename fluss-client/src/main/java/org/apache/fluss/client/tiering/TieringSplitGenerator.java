@@ -293,7 +293,7 @@ public class TieringSplitGenerator {
                                 tablePath,
                                 tableBucket,
                                 partitionName,
-                                latestKvSnapshots.getLogOffset(bucket).orElse(EARLIEST_OFFSET),
+                                EARLIEST_OFFSET,
                                 latestBucketOffset,
                                 0));
             } else {

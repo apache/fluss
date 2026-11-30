@@ -125,7 +125,7 @@ Sink(table=[fluss_catalog.my_db.snk], fields=[city_id, order_id, content, city_n
 
 Delta Join relies on performing lookups by the join key (e.g., the `city_id` in the above example) on the Fluss source tables. This requires that the Fluss source tables are defined with appropriate index on the join key to enable efficient lookups.
 
-Currently, Fluss only supports to defines a single index key per table, which is also referred to as the **prefix key**. The general secondary index which allows define multiple indexes with arbitrary fields is planned to be supported in the near future releases.
+A Fluss primary key table supports lookup by primary key, by a routable primary-key prefix, and by a declared secondary index. See [foreign-key joins with secondary indexes](#foreign-key-joins-with-secondary-indexes) for the additional runtime requirements on secondary-index lookups in Delta Join.
 
 A prefix key defines the portion of a table’s primary key that can be used for efficient key-based lookups or index pruning.
 
@@ -204,7 +204,7 @@ There is a known issue ([FLINK-38399](https://issues.apache.org/jira/browse/FLIN
 
 #### Limitations
 
-- The primary key or the prefix key of the tables must be included as part of the equivalence conditions in the join.
+- On each lookup side, the equality conditions must cover the primary key, a routable primary-key prefix, or all columns of a declared secondary index. Updating inputs must also satisfy the upsert-key requirements below.
 - The join must be an INNER join. LEFT JOIN, RIGHT JOIN, and FULL OUTER JOIN are not supported.
 - The downstream node of the join must support idempotent updates, typically it's an upsert sink and should not have a `SinkUpsertMaterializer` node before it.
   - Flink planner automatically inserts a `SinkUpsertMaterializer` when the sink's primary key does not fully cover the upstream update key.
@@ -221,9 +221,11 @@ Starting from Flink 2.3, the requirement that "the join key must be part of the 
 
 ## Foreign-Key Joins with Secondary Indexes
 
-A secondary index supplies the reverse lookup from a referenced row to its referencing rows. It does not make an arbitrary foreign-key join eligible for delta join: for updating inputs, Flink must also be able to discard update-before messages safely. The join columns must be part of the input upsert keys, and the other version-specific restrictions above still apply.
+A synchronous secondary index can supply the reverse lookup from a referenced row to its referencing rows. Consider this schema, where `orders` includes `customer_id` in its primary key and indexes it for the reverse lookup. The join still has to meet the eligibility rules for its Flink version, including safe handling of update-before messages.
 
-For example, in Flink 2.3, include `customer_id` in the primary key of `orders` and index it for the reverse lookup. The following tables use the Fluss catalog:
+:::note
+Flink 2.2 and 2.3 lack the runtime information needed to configure this join safely. The planner must pass the visibility requirement to the indexed scan input and the selected synchronous index to the reverse lookup. An `EXPLAIN` plan containing `DeltaJoin` confirms plan selection only. Use this schema to understand the required ordering.
+:::
 
 ```sql title="Flink SQL"
 CREATE TABLE orders (
@@ -246,20 +248,11 @@ CREATE TABLE customers (
     'table.delete.behavior' = 'IGNORE'
 );
 
-CREATE TABLE enriched_orders (
-    order_id BIGINT,
-    customer_id BIGINT,
-    amount DECIMAL(10, 2),
-    customer_name STRING,
-    PRIMARY KEY (order_id, customer_id) NOT ENFORCED
-);
-
-EXPLAIN INSERT INTO enriched_orders
 SELECT o.order_id, o.customer_id, o.amount, c.customer_name
 FROM orders o JOIN customers c ON o.customer_id = c.customer_id;
 ```
 
-An order event looks up `customers` by primary key; a customer event uses `idx_customer` to find matching orders. Confirm that `EXPLAIN` contains `DeltaJoin`. Deletes are ignored in this example to meet the input restrictions; changing an order's `customer_id` changes its primary key and must not be treated as an update of the existing order.
+An order event looks up `customers` by primary key. A customer event uses `idx_customer` to find matching orders. The orders input must use [`SYNC_INDEX` visibility](../table-design/secondary-indexes.md#visibility) for both its initial snapshot and its changelog. If an order is delivered before its matching customer can be found, the customer's later reverse lookup can find the order because that order's index entry was confirmed before delivery. Using an asynchronous index or an ordinary scan can lose this ordering.
 
 ## Future Plan
 

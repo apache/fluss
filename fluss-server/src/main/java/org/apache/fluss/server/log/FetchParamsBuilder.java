@@ -19,6 +19,7 @@ package org.apache.fluss.server.log;
 
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
+import org.apache.fluss.rpc.protocol.ReadMode;
 
 import javax.annotation.Nullable;
 
@@ -36,6 +37,7 @@ public final class FetchParamsBuilder {
     private int minFetchBytes;
     private long maxWaitMs;
     private FetchLogReadPreference readPreference = FetchLogReadPreference.LOCAL_FIRST;
+    private ReadMode readMode = ReadMode.HIGH_WATERMARK;
 
     public FetchParamsBuilder(int replicaId, int maxFetchBytes) {
         this.replicaId = replicaId;
@@ -70,6 +72,12 @@ public final class FetchParamsBuilder {
         return this;
     }
 
+    /** Sets the visibility boundary for a client fetch. */
+    public FetchParamsBuilder withReadMode(ReadMode readMode) {
+        this.readMode = readMode;
+        return this;
+    }
+
     public FetchParams build() {
         return new FetchParams(
                 replicaId,
@@ -78,6 +86,7 @@ public final class FetchParamsBuilder {
                 minFetchBytes,
                 maxWaitMs,
                 tableFilterInfoMap,
-                readPreference);
+                readPreference,
+                FetchIsolation.of(replicaId >= 0, readMode));
     }
 }

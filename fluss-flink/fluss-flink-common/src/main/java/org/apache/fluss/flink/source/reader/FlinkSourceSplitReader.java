@@ -80,6 +80,7 @@ import java.util.Set;
 import java.util.function.BiPredicate;
 
 import static org.apache.fluss.flink.FlinkConnectorOptions.SCAN_FILTER_UNCHANGED_ROW_ENABLED;
+import static org.apache.fluss.flink.FlinkConnectorOptions.SCAN_READ_MODE;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
@@ -148,9 +149,10 @@ public class FlinkSourceSplitReader implements SplitReader<RecordAndPos, SourceS
         this.boundedSplits = new ArrayDeque<>();
         this.subscribedBuckets = new HashMap<>();
         this.projectedFields = projectedFields;
+        org.apache.flink.configuration.Configuration scanConfig =
+                org.apache.flink.configuration.Configuration.fromMap(flussConf.toMap());
         this.projectedRowEquals =
-                org.apache.flink.configuration.Configuration.fromMap(flussConf.toMap())
-                                        .get(SCAN_FILTER_UNCHANGED_ROW_ENABLED)
+                scanConfig.get(SCAN_FILTER_UNCHANGED_ROW_ENABLED)
                                 && projectedFields != null
                                 && projectedFields.length
                                         < table.getTableInfo().getRowType().getFieldCount()
@@ -163,7 +165,7 @@ public class FlinkSourceSplitReader implements SplitReader<RecordAndPos, SourceS
                 table.newScan()
                         .project(projectedFields)
                         .filter(logRecordBatchFilter)
-                        .createLogScanner();
+                        .createLogScanner(scanConfig.get(SCAN_READ_MODE));
         this.stoppingOffsets = new HashMap<>();
         this.emptyLogSplits = new HashSet<>();
         this.lakeSource = lakeSource;

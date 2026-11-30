@@ -18,11 +18,8 @@
 package org.apache.fluss.utils;
 
 import org.apache.fluss.config.ConfigOption;
-
-import java.util.Arrays;
-import java.util.Collections;
-import java.util.LinkedHashSet;
-import java.util.Set;
+import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.metadata.TablePath;
 
 import static org.apache.fluss.config.ConfigBuilder.key;
 
@@ -61,36 +58,24 @@ public final class IndexTableUtils {
 
     public static final byte PROGRESS_RECORD_KIND = 1;
 
-    /**
-     * Reserved system column names that user-defined schemas must not declare on a main table
-     * (otherwise Index Table derivation would collide). Index Tables themselves may add these
-     * columns at derive time; user-facing schemas must keep their column namespace clean.
-     */
-    public static final Set<String> RESERVED_INDEX_SYSTEM_COLUMNS =
-            Collections.unmodifiableSet(
-                    new LinkedHashSet<>(
-                            Arrays.asList(
-                                    PARTITION_ID_SYSTEM_COLUMN,
-                                    RECORD_KIND_SYSTEM_COLUMN,
-                                    ROUTING_KEY_SYSTEM_COLUMN,
-                                    ROW_KEY_SYSTEM_COLUMN,
-                                    SOURCE_PROGRESS_SYSTEM_COLUMN)));
-
     /** Reserved, operationally distinct prefix for internal Index Tables. */
-    public static final String INDEX_TABLE_NAME_PREFIX = "__idx__";
-
-    /** Separator between the owning main-table name and index name. */
-    public static final String INDEX_TABLE_NAME_SEPARATOR = "__";
+    private static final String INDEX_TABLE_NAME_PREFIX = "__idx__";
 
     private IndexTableUtils() {}
 
-    /** Builds the internal Index Table name from its owning main-table name and index name. */
-    public static String indexTableName(String mainTableName, String indexName) {
-        return INDEX_TABLE_NAME_PREFIX + mainTableName + INDEX_TABLE_NAME_SEPARATOR + indexName;
+    /** Checks whether the given physical table path is declared on this main-table generation. */
+    public static boolean isDeclaredIndexTable(TableInfo mainTable, TablePath indexPath) {
+        return mainTable.getSchema().getIndexes().stream()
+                .anyMatch(
+                        index ->
+                                indexTablePath(mainTable.getTablePath(), index.getIndexName())
+                                        .equals(indexPath));
     }
 
-    /** Returns whether a table name is reserved for a system-managed Index Table. */
-    public static boolean isIndexTableName(String tableName) {
-        return tableName.startsWith(INDEX_TABLE_NAME_PREFIX);
+    /** Returns the internal Index Table path in the owning table's database. */
+    public static TablePath indexTablePath(TablePath mainTable, String indexName) {
+        return TablePath.of(
+                mainTable.getDatabaseName(),
+                INDEX_TABLE_NAME_PREFIX + mainTable.getTableName() + "__" + indexName);
     }
 }

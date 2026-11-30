@@ -23,7 +23,6 @@ import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.metadata.TableBucket;
-import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.rpc.GatewayClientProxy;
 import org.apache.fluss.rpc.RpcClient;
@@ -139,10 +138,8 @@ public final class IndexReplicationManager implements AutoCloseable {
     }
 
     /** Creates the per-replica owner of metadata readiness and leader transitions. */
-    public IndexReplicationSupervisor createSupervisor(
-            TableInfo tableInfo, TableBucket tableBucket) {
+    public IndexReplicationSupervisor createSupervisor(TableBucket tableBucket) {
         return new IndexReplicationSupervisor(
-                tableInfo,
                 tableBucket,
                 metadataCache,
                 metadataProvider,
@@ -180,7 +177,6 @@ public final class IndexReplicationManager implements AutoCloseable {
         ReplicatorWorker worker = workerFor(replicator.sourceBucket());
         replicator.checkScheduler(scheduler);
         scheduler.register(worker.workerId, replicator);
-        worker.wakeup();
     }
 
     void unregister(IndexReplicator replicator) {

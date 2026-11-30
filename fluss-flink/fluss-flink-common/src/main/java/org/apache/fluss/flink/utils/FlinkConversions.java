@@ -260,7 +260,14 @@ public class FlinkConversions {
         CatalogPropertiesUtils.serializeWatermarkSpecs(
                 customProperties, catalogBaseTable.getResolvedSchema().getWatermarkSpecs());
 
-        parseSecondaryIndexes(flinkTableConf, schemBuilder);
+        for (Schema.Index index : readSecondaryIndexes(flinkTableConf.toMap())) {
+            schemBuilder.index(
+                    index.getIndexName(),
+                    index.getIndexType(),
+                    index.getColumnNames(),
+                    index.getVisibility(),
+                    index.getBucketCount().orElse(null));
+        }
 
         Schema schema = schemBuilder.build();
 
@@ -816,13 +823,10 @@ public class FlinkConversions {
         column.getComment().ifPresent(schemaBuilder::withComment);
     }
 
-    /**
-     * Parses secondary index configuration from Flink table options into schema builder index
-     * declarations.
-     */
-    private static void parseSecondaryIndexes(Configuration options, Schema.Builder schemaBuilder) {
+    /** Reads secondary index definitions from Flink table options. */
+    public static List<Schema.Index> readSecondaryIndexes(Map<String, String> options) {
         Map<String, SecondaryIndexOptions> byName = new TreeMap<>();
-        for (Map.Entry<String, String> entry : options.toMap().entrySet()) {
+        for (Map.Entry<String, String> entry : options.entrySet()) {
             if (!entry.getKey().startsWith(SECONDARY_INDEX_PREFIX)) {
                 continue;
             }
@@ -847,6 +851,7 @@ public class FlinkConversions {
             }
         }
 
+        List<Schema.Index> indexes = new ArrayList<>(byName.size());
         byName.forEach(
                 (indexName, indexOptions) -> {
                     if (indexOptions.columns.isEmpty()) {
@@ -857,13 +862,15 @@ public class FlinkConversions {
                                         + indexName
                                         + ".columns.");
                     }
-                    schemaBuilder.index(
-                            indexName,
-                            IndexType.SECONDARY,
-                            indexOptions.columns,
-                            indexOptions.visibility,
-                            indexOptions.bucketCount);
+                    indexes.add(
+                            new Schema.Index(
+                                    indexName,
+                                    IndexType.SECONDARY,
+                                    indexOptions.columns,
+                                    indexOptions.visibility,
+                                    indexOptions.bucketCount));
                 });
+        return indexes;
     }
 
     private static void serializeSecondaryIndexes(Schema schema, Map<String, String> flinkOptions) {

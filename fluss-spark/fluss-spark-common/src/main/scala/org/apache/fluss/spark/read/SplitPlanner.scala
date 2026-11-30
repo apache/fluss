@@ -725,7 +725,7 @@ class UpsertPlanner(
             FlussUpsertInputPartition(
               tableBucket,
               TableBucketSnapshot.NO_SNAPSHOT_ID,
-              logStartingOffsetOpt.orElse(LogScanner.EARLIEST_OFFSET),
+              LogScanner.EARLIEST_OFFSET,
               logEndingOffset)
           }
       }

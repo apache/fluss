@@ -33,6 +33,9 @@ import org.apache.fluss.rpc.messages.ApiVersionsRequest;
 import org.apache.fluss.rpc.messages.ApiVersionsResponse;
 import org.apache.fluss.rpc.messages.AuthenticateRequest;
 import org.apache.fluss.rpc.messages.AuthenticateResponse;
+import org.apache.fluss.rpc.messages.FetchLogRequest;
+import org.apache.fluss.rpc.messages.GetLatestKvSnapshotsRequest;
+import org.apache.fluss.rpc.messages.NotifyLeaderAndIsrRequest;
 import org.apache.fluss.rpc.messages.PrefixLookupRequest;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
 import org.apache.fluss.rpc.messages.PutKvRequest;
@@ -78,6 +81,9 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 
+import static org.apache.fluss.rpc.protocol.ApiKeys.FETCH_LOG_READ_MODE_MIN_VERSION;
+import static org.apache.fluss.rpc.protocol.ApiKeys.GET_LATEST_KV_SNAPSHOTS_READ_MODE_MIN_VERSION;
+import static org.apache.fluss.rpc.protocol.ApiKeys.INDEXED_REPLICA_ROLE_MIN_VERSION;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasHistoricalProduce;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasHistoricalPut;
 import static org.apache.fluss.utils.IOUtils.closeQuietly;
@@ -89,6 +95,7 @@ final class ServerConnection {
     private static final short HISTORICAL_PRODUCE_LOG_MIN_VERSION = 1;
     private static final short HISTORICAL_PUT_KV_MIN_VERSION = 3;
     private static final short ALTER_BUCKET_COUNT_MIN_VERSION = 1;
+    private static final short DROP_SECONDARY_INDEX_MIN_VERSION = 2;
     private static final short PREFIX_LOOKUP_LIMIT_MIN_VERSION = 2;
 
     private final ServerNode node;
@@ -452,6 +459,46 @@ final class ServerConnection {
 
     @VisibleForTesting
     void validateVersionCompatibility(ApiKeys apiKey, short version, ApiMessage rawRequest) {
+        if (apiKey == ApiKeys.FETCH_LOG
+                && version < FETCH_LOG_READ_MODE_MIN_VERSION
+                && ((FetchLogRequest) rawRequest).hasReadMode()) {
+            throw new UnsupportedVersionException(
+                    "Explicit read modes require FETCH_LOG version "
+                            + FETCH_LOG_READ_MODE_MIN_VERSION
+                            + " or newer, but server "
+                            + node
+                            + " negotiated version "
+                            + version
+                            + '.');
+        }
+
+        if (apiKey == ApiKeys.GET_LATEST_KV_SNAPSHOTS
+                && version < GET_LATEST_KV_SNAPSHOTS_READ_MODE_MIN_VERSION
+                && ((GetLatestKvSnapshotsRequest) rawRequest).hasReadMode()) {
+            throw new UnsupportedVersionException(
+                    "Explicit read modes require GET_LATEST_KV_SNAPSHOTS version "
+                            + GET_LATEST_KV_SNAPSHOTS_READ_MODE_MIN_VERSION
+                            + " or newer, but server "
+                            + node
+                            + " negotiated version "
+                            + version
+                            + '.');
+        }
+
+        if (apiKey == ApiKeys.NOTIFY_LEADER_AND_ISR && version < INDEXED_REPLICA_ROLE_MIN_VERSION) {
+            NotifyLeaderAndIsrRequest request = (NotifyLeaderAndIsrRequest) rawRequest;
+            if (request.hasContainsIndexedReplicas() && request.isContainsIndexedReplicas()) {
+                throw new UnsupportedVersionException(
+                        "Indexed replica roles require NOTIFY_LEADER_AND_ISR version "
+                                + INDEXED_REPLICA_ROLE_MIN_VERSION
+                                + " or newer, but server "
+                                + node
+                                + " negotiated version "
+                                + version
+                                + '.');
+            }
+        }
+
         if (apiKey == ApiKeys.PREFIX_LOOKUP
                 && version < PREFIX_LOOKUP_LIMIT_MIN_VERSION
                 && ((PrefixLookupRequest) rawRequest).hasLimit()) {
@@ -491,6 +538,19 @@ final class ServerConnection {
                                 + version
                                 + '.');
             }
+        }
+
+        if (apiKey == ApiKeys.ALTER_TABLE
+                && version < DROP_SECONDARY_INDEX_MIN_VERSION
+                && ((AlterTableRequest) rawRequest).getDropIndexNamesCount() > 0) {
+            throw new UnsupportedVersionException(
+                    "Dropping a secondary index requires ALTER_TABLE version "
+                            + DROP_SECONDARY_INDEX_MIN_VERSION
+                            + " or newer, but server "
+                            + node
+                            + " negotiated version "
+                            + version
+                            + '.');
         }
 
         if (apiKey == ApiKeys.ALTER_TABLE && version < ALTER_BUCKET_COUNT_MIN_VERSION) {

@@ -22,6 +22,7 @@ import org.apache.fluss.cluster.BucketLocation;
 import org.apache.fluss.cluster.Cluster;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
@@ -38,9 +39,11 @@ import org.apache.fluss.rpc.messages.PbPrefixLookupRespForBucket;
 import org.apache.fluss.rpc.messages.PbValueList;
 import org.apache.fluss.rpc.messages.PrefixLookupRequest;
 import org.apache.fluss.rpc.messages.PrefixLookupResponse;
+import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.server.tablet.TestTabletServerGateway;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
+import org.apache.fluss.utils.IndexTableUtils;
 
 import org.junit.jupiter.api.Test;
 
@@ -59,6 +62,7 @@ import static org.apache.fluss.client.metadata.TestingMetadataUpdater.COORDINATO
 import static org.apache.fluss.client.metadata.TestingMetadataUpdater.NODE1;
 import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link PrefixKeyLookuper}. */
 class PrefixKeyLookuperTest {
@@ -76,6 +80,54 @@ class PrefixKeyLookuperTest {
     @Test
     void testClientFilterKeepsBinaryKeyWhenRowIsReused() throws Exception {
         assertClientFilterKeepsKeyWhenRowIsReused(DataTypes.BYTES(), bytes -> bytes);
+    }
+
+    @Test
+    void testIndexTableNotExistRetiresTheBoundLookuper() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("a", DataTypes.BIGINT())
+                        .column("b", DataTypes.BIGINT())
+                        .primaryKey("a", "b")
+                        .build();
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .distributedBy(1, "a")
+                        .property(IndexTableUtils.TABLE_INDEX_META_MAIN_TABLE_ID, 2L)
+                        .build();
+        TableInfo index = TableInfo.of(TABLE_PATH, TABLE_ID, 1, descriptor, null, 0L, 0L);
+        ControllablePrefixLookupGateway gateway = new ControllablePrefixLookupGateway();
+        TestingMetadataUpdater metadataUpdater =
+                TestingMetadataUpdater.builder(Collections.singletonMap(TABLE_PATH, index))
+                        .withTabletServerGateway(NODE1.id(), gateway)
+                        .build();
+        metadataUpdater.updateCluster(cluster());
+
+        LookupClient lookupClient = new LookupClient(new Configuration(), metadataUpdater);
+        try {
+            PrefixKeyLookuper lookuper =
+                    new PrefixKeyLookuper(
+                            index,
+                            new TestingSchemaGetter(index.getSchemaId(), index.getSchema()),
+                            metadataUpdater,
+                            lookupClient,
+                            Collections.singletonList("a"));
+            CompletableFuture<LookupResult> first = lookuper.lookup(GenericRow.of(1L));
+            PrefixLookupResponse response = new PrefixLookupResponse();
+            response.addBucketsResp().setBucketId(0).setErrorCode(Errors.TABLE_NOT_EXIST.code());
+            CompletableFuture<PrefixLookupResponse> request = gateway.pollResponse();
+            assertThat(request).isNotNull();
+            request.complete(response);
+            assertThatThrownBy(() -> first.get(5, TimeUnit.SECONDS))
+                    .rootCause()
+                    .isInstanceOf(TableNotExistException.class);
+
+            // The old leader route is still cached, but this lookuper has observed retirement.
+            assertThat(lookuper.lookup(GenericRow.of(2L))).isCompletedExceptionally();
+        } finally {
+            lookupClient.close(Duration.ofSeconds(5));
+        }
     }
 
     /**

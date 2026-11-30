@@ -18,10 +18,12 @@
 package org.apache.fluss.server.kv.snapshot;
 
 import org.apache.fluss.annotation.VisibleForTesting;
+import org.apache.fluss.exception.KvStorageException;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.server.kv.autoinc.AutoIncIDRange;
+import org.apache.fluss.server.zk.data.BucketSnapshot;
 import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import javax.annotation.Nullable;
@@ -30,6 +32,7 @@ import javax.annotation.concurrent.NotThreadSafe;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.nio.file.NoSuchFileException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
@@ -181,6 +184,25 @@ public class CompletedSnapshot {
         return allIndexPushedOffset == null ? logOffset : Math.min(logOffset, allIndexPushedOffset);
     }
 
+    /** Applies the reader anchor recorded in the already selected recovery reference. */
+    public long getMinRetainLogOffset(@Nullable BucketSnapshot selected) {
+        return syncIndexPushedOffset == null
+                ? getMinRetainLogOffset()
+                : Math.min(getMinRetainLogOffset(), getSyncReaderStartOffset(selected));
+    }
+
+    /** Uses only the recovery snapshot itself as an anchor when its reference predates the pin. */
+    public long getSyncReaderStartOffset(@Nullable BucketSnapshot selected) {
+        if (selected == null) {
+            return 0L;
+        }
+        if (selected.getSyncReaderStartOffset() != null) {
+            return selected.getSyncReaderStartOffset();
+        }
+        Long visibleOffset = getSyncIndexPushedOffsetOrAll();
+        return visibleOffset != null && logOffset <= visibleOffset ? logOffset : 0L;
+    }
+
     @Nullable
     public Long getRowCount() {
         return rowCount;
@@ -191,14 +213,39 @@ public class CompletedSnapshot {
      * captured for replay and WAL retention. Null when index progress is not applicable.
      */
     @Nullable
-    public Long getIndexPushedOffset() {
+    public Long getAllIndexPushedOffset() {
         return allIndexPushedOffset;
+    }
+
+    /** Validates the progress needed to recover an indexed main table from this snapshot. */
+    public void validateIndexProgress(boolean hasSyncIndexes) {
+        if (allIndexPushedOffset == null || allIndexPushedOffset < 0) {
+            throw new KvStorageException(
+                    String.format(
+                            "KV Snapshot %s for main table bucket %s with secondary indexes "
+                                    + "must contain a non-negative indexPushedOffset, but was %s",
+                            snapshotID, tableBucket, allIndexPushedOffset));
+        }
+        if (hasSyncIndexes
+                && syncIndexPushedOffset != null
+                && syncIndexPushedOffset < allIndexPushedOffset) {
+            throw new KvStorageException(
+                    String.format(
+                            "KV snapshot %s for %s has invalid SYNC index progress: %s",
+                            snapshotID, tableBucket, syncIndexPushedOffset));
+        }
     }
 
     /** Returns the confirmed SYNC index prefix recorded before snapshot commit. */
     @Nullable
     public Long getSyncIndexPushedOffset() {
         return syncIndexPushedOffset;
+    }
+
+    /** Older snapshots confirm at least the prefix already pushed to every index. */
+    @Nullable
+    public Long getSyncIndexPushedOffsetOrAll() {
+        return syncIndexPushedOffset != null ? syncIndexPushedOffset : allIndexPushedOffset;
     }
 
     @Nullable
@@ -300,6 +347,25 @@ public class CompletedSnapshot {
             throwable.addSuppressed(verificationException);
             return false;
         }
+    }
+
+    /** Confirms that a failed download is missing at least one file belonging to this snapshot. */
+    public boolean isSnapshotFileMissing(Throwable throwable) {
+        if (!isSnapshotDataNotExists(throwable)) {
+            return false;
+        }
+
+        List<KvFileHandleAndLocalPath> fileHandles =
+                new ArrayList<>(kvSnapshotHandle.getSharedKvFileHandles());
+        fileHandles.addAll(kvSnapshotHandle.getPrivateFileHandles());
+
+        for (KvFileHandleAndLocalPath fileHandle : fileHandles) {
+            FsPath filePath = new FsPath(fileHandle.getKvFileHandle().getFilePath());
+            if (isSnapshotDataNotExists(throwable, filePath)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void disposeMetadata() throws IOException {

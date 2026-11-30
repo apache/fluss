@@ -28,6 +28,7 @@ import org.apache.fluss.exception.ScannerExpiredException;
 import org.apache.fluss.exception.StaleMetadataException;
 import org.apache.fluss.exception.UnknownScannerIdException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
+import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.metadata.GroupId;
 import org.apache.fluss.metadata.TableBucket;
@@ -102,6 +103,7 @@ import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.security.acl.OperationType;
 import org.apache.fluss.security.acl.Resource;
 import org.apache.fluss.server.DynamicConfigManager;
@@ -123,7 +125,6 @@ import org.apache.fluss.server.kv.scan.ScannerContext;
 import org.apache.fluss.server.kv.scan.ScannerManager;
 import org.apache.fluss.server.log.FetchParams;
 import org.apache.fluss.server.log.FetchParamsBuilder;
-import org.apache.fluss.server.log.FilterInfo;
 import org.apache.fluss.server.log.ListOffsetsParam;
 import org.apache.fluss.server.metadata.ClusterMetadata;
 import org.apache.fluss.server.metadata.MetadataView;
@@ -157,6 +158,7 @@ import java.util.function.Function;
 import java.util.function.ToIntFunction;
 import java.util.stream.Collectors;
 
+import static org.apache.fluss.rpc.protocol.ApiKeys.FETCH_LOG_READ_MODE_MIN_VERSION;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasHistoricalLookup;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasHistoricalProduce;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasHistoricalPut;
@@ -354,6 +356,19 @@ public final class TabletService extends RpcServiceBase
 
     @Override
     public CompletableFuture<FetchLogResponse> fetchLog(FetchLogRequest request) {
+        ReadMode readMode = ReadMode.HIGH_WATERMARK;
+        if (request.hasReadMode()) {
+            if (currentApiVersion() < FETCH_LOG_READ_MODE_MIN_VERSION) {
+                throw new UnsupportedVersionException(
+                        "Explicit read modes require FETCH_LOG version "
+                                + FETCH_LOG_READ_MODE_MIN_VERSION
+                                + '.');
+            }
+            if (!isFromClient(request.getFollowerServerId())) {
+                throw new InvalidRequestException("Followers cannot set a fetch read mode.");
+            }
+            readMode = ReadMode.from(request.getReadMode());
+        }
         Map<TableBucket, FetchReqInfo> fetchLogData = getFetchLogData(request);
         Map<TableBucket, FetchLogResultForBucket> errorResponseMap = new HashMap<>();
         if (isFromClient(request.getFollowerServerId())) {
@@ -392,7 +407,7 @@ public final class TabletService extends RpcServiceBase
         }
 
         CompletableFuture<FetchLogResponse> response = new CompletableFuture<>();
-        FetchParams fetchParams = getFetchParams(request);
+        FetchParams fetchParams = getFetchParams(request, readMode);
         replicaManager.fetchLogRecords(
                 fetchParams,
                 interesting,
@@ -403,33 +418,24 @@ public final class TabletService extends RpcServiceBase
         return response;
     }
 
-    private static FetchParams getFetchParams(FetchLogRequest request) {
-        FetchParams fetchParams;
-        Map<Long, FilterInfo> tableFilterInfoMap = getTableFilterInfoMap(request);
+    private static FetchParams getFetchParams(FetchLogRequest request, ReadMode readMode) {
         FetchLogReadPreference readPreference =
                 request.hasReadPreference()
                         ? FetchLogReadPreference.from(request.getReadPreference())
                         : FetchLogReadPreference.LOCAL_FIRST;
+        FetchParamsBuilder builder =
+                new FetchParamsBuilder(request.getFollowerServerId(), request.getMaxBytes())
+                        .withTableFilterInfoMap(getTableFilterInfoMap(request))
+                        .withReadPreference(readPreference)
+                        .withReadMode(readMode);
         if (request.hasMinBytes()) {
-            fetchParams =
-                    new FetchParamsBuilder(request.getFollowerServerId(), request.getMaxBytes())
-                            .withMinFetchBytes(request.getMinBytes())
-                            .withMaxWaitMs(
-                                    request.hasMaxWaitMs()
-                                            ? request.getMaxWaitMs()
-                                            : DEFAULT_MAX_WAIT_MS_WHEN_MIN_BYTES_ENABLE)
-                            .withTableFilterInfoMap(tableFilterInfoMap)
-                            .withReadPreference(readPreference)
-                            .build();
-        } else {
-            fetchParams =
-                    new FetchParamsBuilder(request.getFollowerServerId(), request.getMaxBytes())
-                            .withTableFilterInfoMap(tableFilterInfoMap)
-                            .withReadPreference(readPreference)
-                            .build();
+            builder.withMinFetchBytes(request.getMinBytes())
+                    .withMaxWaitMs(
+                            request.hasMaxWaitMs()
+                                    ? request.getMaxWaitMs()
+                                    : DEFAULT_MAX_WAIT_MS_WHEN_MIN_BYTES_ENABLE);
         }
-
-        return fetchParams;
+        return builder.build();
     }
 
     @Override
@@ -1314,7 +1320,8 @@ public final class TabletService extends RpcServiceBase
         requestData.forEach(
                 (tableBucket, bucketData) -> {
                     long tableId = tableBucket.getTableId();
-                    Optional<TablePath> tablePathOpt = metadataCache.getTablePath(tableId);
+                    Optional<TablePath> tablePathOpt =
+                            getAuthorizationTablePath(operationType, tableId);
                     if (!tablePathOpt.isPresent()) {
                         errorResponseMap.put(
                                 tableBucket,

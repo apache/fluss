@@ -43,6 +43,7 @@ import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.locks.ReentrantLock;
 
+import static org.apache.fluss.utils.Preconditions.checkNotNull;
 import static org.apache.fluss.utils.concurrent.LockUtils.inLock;
 
 /* This file is based on source code of Apache Flink Project (https://flink.apache.org/), licensed by the Apache
@@ -119,15 +120,22 @@ public class CompletedSnapshotStore {
         }
     }
 
-    /** Commits using the leader epoch captured when the original KV target was created. */
-    public void add(
+    /** Commits using the original KV target's leader epoch and returns its WAL retention bound. */
+    public long add(
             CompletedSnapshot snapshot,
             @Nullable Long previousRecoverySnapshotId,
             int expectedLeaderEpoch)
             throws Exception {
-        inLock(
+        return inLock(
                 lock,
-                () -> registerSnapshot(snapshot, previousRecoverySnapshotId, expectedLeaderEpoch));
+                () ->
+                        snapshot.getSyncIndexPushedOffset() == null
+                                ? registerSnapshot(
+                                        snapshot, previousRecoverySnapshotId, expectedLeaderEpoch)
+                                : registerSyncSnapshot(
+                                        snapshot,
+                                        checkNotNull(previousRecoverySnapshotId),
+                                        expectedLeaderEpoch));
     }
 
     /** Adopts the durable import without replacing a recovery point selected since publication. */
@@ -150,7 +158,11 @@ public class CompletedSnapshotStore {
                         recoverySnapshotId = selected.get().getSnapshotId();
                         // An import allocated earlier can retire ordinary snapshots with higher
                         // IDs.
-                        retainSnapshots(Long.MAX_VALUE, null);
+                        retainSnapshots(
+                                Long.MAX_VALUE,
+                                selected.get().getSyncReadableSnapshotId(),
+                                selected.get().getSyncReaderStartOffset() != null,
+                                null);
                     }
                 });
     }
@@ -184,7 +196,95 @@ public class CompletedSnapshotStore {
                 });
     }
 
-    private void registerSnapshot(
+    private long registerSyncSnapshot(
+            CompletedSnapshot snapshot, long previousRecoverySnapshotId, int expectedLeaderEpoch)
+            throws Exception {
+        CompletedSnapshotHandle handle = store(snapshot);
+        CompletedSnapshotHandle anchor =
+                selectSyncReadableSnapshot(
+                        handle, snapshot.getTableBucket(), previousRecoverySnapshotId);
+        long readerStart = anchor == null ? 0L : anchor.getLogOffset();
+        Long anchorId = anchor == null ? null : anchor.getSnapshotId();
+        CompletedSnapshotHandle committed =
+                new CompletedSnapshotHandle(
+                        handle.getSnapshotId(),
+                        handle.getMetadataFilePath(),
+                        handle.getLogOffset(),
+                        handle.getSyncIndexPushedOffset(),
+                        anchorId,
+                        readerStart);
+        TableBucket bucket = snapshot.getTableBucket();
+        try {
+            completedSnapshotHandleStore.commitSyncSnapshot(
+                    bucket, committed, previousRecoverySnapshotId, expectedLeaderEpoch);
+        } catch (Exception updateFailure) {
+            Optional<CompletedSnapshotHandle> selected;
+            try {
+                selected = completedSnapshotHandleStore.getRecoverySnapshot(bucket);
+            } catch (Exception readFailure) {
+                updateFailure.addSuppressed(readFailure);
+                throw updateFailure;
+            }
+            if (!selected.isPresent() || selected.get().getSnapshotId() != handle.getSnapshotId()) {
+                throw updateFailure;
+            }
+            readerStart = checkNotNull(selected.get().getSyncReaderStartOffset());
+            anchorId = selected.get().getSyncReadableSnapshotId();
+            if (recoverySnapshotId != null && recoverySnapshotId == handle.getSnapshotId()) {
+                return Math.min(snapshot.getMinRetainLogOffset(), readerStart);
+            }
+        }
+        trackSnapshot(snapshot);
+        recoverySnapshotId = snapshot.getSnapshotID();
+        retainSnapshots(snapshot.getSnapshotID() + 1, anchorId, true, null);
+        return Math.min(snapshot.getMinRetainLogOffset(), readerStart);
+    }
+
+    @Nullable
+    private CompletedSnapshotHandle selectSyncReadableSnapshot(
+            CompletedSnapshotHandle current, TableBucket bucket, long previousRecoverySnapshotId)
+            throws Exception {
+        long visibleOffset = checkNotNull(current.getSyncIndexPushedOffset());
+        if (current.getLogOffset() <= visibleOffset) {
+            return current;
+        }
+        Optional<CompletedSnapshotHandle> selected =
+                completedSnapshotHandleStore.getRecoverySnapshot(bucket);
+        Long previousAnchor =
+                selected.map(CompletedSnapshotHandle::getSyncReadableSnapshotId).orElse(null);
+        if (selected.isPresent()
+                && selected.get().getSnapshotId() == previousRecoverySnapshotId
+                && selected.get().getSyncReaderStartOffset() != null
+                && current.getSyncIndexPushedOffset()
+                        .equals(selected.get().getSyncIndexPushedOffset())) {
+            // No retained snapshot can have become eligible while the confirmed bound was
+            // unchanged.
+            return previousAnchor == null
+                    ? null
+                    : completedSnapshotHandleStore
+                            .get(bucket, previousAnchor)
+                            .orElseThrow(
+                                    () ->
+                                            new IllegalStateException(
+                                                    "Committed SYNC snapshot anchor is missing."));
+        }
+        List<CompletedSnapshotHandle> retained =
+                completedSnapshotHandleStore.getAllCompletedSnapshotHandles(bucket);
+        for (int i = retained.size() - 1; i >= 0; i--) {
+            CompletedSnapshotHandle candidate = retained.get(i);
+            long id = candidate.getSnapshotId();
+            if (id <= previousRecoverySnapshotId
+                    && candidate.getLogOffset() <= visibleOffset
+                    && (candidate.getSyncReaderStartOffset() != null
+                            || id == previousRecoverySnapshotId
+                            || (previousAnchor != null && id == previousAnchor))) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    private long registerSnapshot(
             CompletedSnapshot snapshot,
             @Nullable Long previousRecoverySnapshotId,
             int expectedLeaderEpoch)
@@ -214,7 +314,7 @@ public class CompletedSnapshotStore {
                     throw updateFailure;
                 }
                 LOG.warn("Snapshot registered but recovery selection is unknown.", updateFailure);
-                return;
+                return snapshot.getMinRetainLogOffset();
             }
             if (previousRecoverySnapshotId != null
                     && (recoverySnapshotId == null
@@ -224,10 +324,11 @@ public class CompletedSnapshotStore {
             LOG.warn(
                     "Recovery selection update failed after snapshot registration.", updateFailure);
         }
-        retainSnapshots(snapshot.getSnapshotID() + 1, selectionFailure);
+        retainSnapshots(snapshot.getSnapshotID() + 1, null, false, selectionFailure);
         if (selectionFailure != null) {
             throw selectionFailure;
         }
+        return snapshot.getMinRetainLogOffset();
     }
 
     private boolean holdsSnapshot(long id) {
@@ -249,9 +350,12 @@ public class CompletedSnapshotStore {
     }
 
     private void retainSnapshots(
-            long cleanupBeforeSnapshotId, @Nullable Exception selectionFailure) {
+            long cleanupBeforeSnapshotId,
+            @Nullable Long anchorId,
+            boolean syncSnapshot,
+            @Nullable Exception selectionFailure) {
         try {
-            subsumeOldSnapshots(cleanupBeforeSnapshotId);
+            subsumeOldSnapshots(cleanupBeforeSnapshotId, anchorId, syncSnapshot);
         } catch (Exception cleanupFailure) {
             if (selectionFailure != null) {
                 selectionFailure.addSuppressed(cleanupFailure);
@@ -261,22 +365,29 @@ public class CompletedSnapshotStore {
         }
     }
 
-    private void subsumeOldSnapshots(long cleanupBeforeSnapshotId) throws Exception {
-
+    private void subsumeOldSnapshots(
+            long cleanupBeforeSnapshotId, @Nullable Long anchorId, boolean syncSnapshot)
+            throws Exception {
         CompletedSnapshot latest = completedSnapshots.peekLast();
         Iterator<CompletedSnapshot> iterator = completedSnapshots.iterator();
-        while (completedSnapshots.size() > maxNumberOfSnapshotsToRetain && iterator.hasNext()) {
+        int excess = completedSnapshots.size() - maxNumberOfSnapshotsToRetain;
+        while (excess > 0 && iterator.hasNext()) {
             CompletedSnapshot candidate = iterator.next();
             if (recoverySnapshotId != null
                     ? candidate.getSnapshotID() == recoverySnapshotId
                     : candidate == latest) {
                 continue;
             }
+            // Leave the normal retention window intact when the reader anchor is older.
+            excess--;
+            if (anchorId != null && candidate.getSnapshotID() == anchorId) {
+                continue;
+            }
             if (snapshotLeaseChecker.isInUse(candidate)) {
                 LOG.debug("Snapshot {} is leased, defer deletion", candidate.getSnapshotID());
                 stillInUseSnapshots.put(candidate.getSnapshotID(), candidate);
             } else {
-                remove(candidate.getTableBucket(), candidate.getSnapshotID());
+                remove(candidate, syncSnapshot);
                 snapshotsCleaner.addSubsumedSnapshot(candidate);
             }
             iterator.remove();
@@ -284,7 +395,7 @@ public class CompletedSnapshotStore {
 
         // Check if any previously still-in-use snapshots can now be released
         // (lease expired).
-        removeUnusedSnapshots();
+        removeUnusedSnapshots(anchorId, syncSnapshot);
 
         // SST file cleanup: compute effective lowest from retained (non-leased)
         // snapshots only, and protect files referenced by still-in-use snapshots.
@@ -299,14 +410,16 @@ public class CompletedSnapshotStore {
                 cleanupBeforeSnapshotId, stillInUseIds, () -> {}, ioExecutor);
     }
 
-    private void removeUnusedSnapshots() throws Exception {
+    private void removeUnusedSnapshots(@Nullable Long anchorId, boolean syncSnapshot)
+            throws Exception {
         Iterator<Map.Entry<Long, CompletedSnapshot>> stillInUseIter =
                 stillInUseSnapshots.entrySet().iterator();
         while (stillInUseIter.hasNext()) {
             Map.Entry<Long, CompletedSnapshot> entry = stillInUseIter.next();
             CompletedSnapshot snapshot = entry.getValue();
-            if (!snapshotLeaseChecker.isInUse(snapshot)) {
-                remove(snapshot.getTableBucket(), snapshot.getSnapshotID());
+            if ((anchorId == null || snapshot.getSnapshotID() != anchorId)
+                    && !snapshotLeaseChecker.isInUse(snapshot)) {
+                remove(snapshot, syncSnapshot);
                 stillInUseIter.remove();
                 snapshotsCleaner.addSubsumedSnapshot(snapshot);
                 LOG.debug(
@@ -332,13 +445,16 @@ public class CompletedSnapshotStore {
         boolean isInUse(CompletedSnapshot snapshot);
     }
 
-    /**
-     * Tries to remove the snapshot identified by the given snapshot id.
-     *
-     * @param snapshotId identifying the snapshot to remove
-     */
-    private void remove(TableBucket tableBucket, long snapshotId) throws Exception {
-        completedSnapshotHandleStore.remove(tableBucket, snapshotId);
+    private void remove(CompletedSnapshot snapshot, boolean syncSnapshot) throws Exception {
+        if (syncSnapshot) {
+            completedSnapshotHandleStore.removeIfRecoverySelected(
+                    snapshot.getTableBucket(),
+                    snapshot.getSnapshotID(),
+                    checkNotNull(recoverySnapshotId));
+        } else {
+            completedSnapshotHandleStore.remove(
+                    snapshot.getTableBucket(), snapshot.getSnapshotID());
+        }
     }
 
     protected static Optional<Long> findLowest(Deque<CompletedSnapshot> unSubsumedSnapshots) {

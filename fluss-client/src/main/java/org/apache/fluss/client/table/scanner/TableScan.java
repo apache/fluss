@@ -38,6 +38,7 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.predicate.Predicate;
 import org.apache.fluss.row.encode.KvValueLayout;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.types.RowType;
 
 import javax.annotation.Nullable;
@@ -121,6 +122,11 @@ public class TableScan implements Scan {
 
     @Override
     public LogScanner createLogScanner() {
+        return createLogScanner(ReadMode.HIGH_WATERMARK);
+    }
+
+    @Override
+    public LogScanner createLogScanner(ReadMode readMode) {
         if (tableInfo.isIndexTable()) {
             throw new UnsupportedOperationException(
                     "Changelog subscription is not supported for internal secondary index table "
@@ -151,7 +157,8 @@ public class TableScan implements Scan {
                 conn.getOrCreateRemoteFileDownloader(),
                 projectedColumns,
                 schemaGetter,
-                recordBatchFilter);
+                recordBatchFilter,
+                readMode);
     }
 
     @Override

@@ -324,11 +324,6 @@ public class ClientRpcMessageUtils {
         return request;
     }
 
-    public static PrefixLookupRequest makePrefixLookupRequest(
-            long tableId, Collection<PrefixLookupBatch> lookupBatches) {
-        return makePrefixLookupRequest(tableId, lookupBatches, 0, false);
-    }
-
     /** Builds a request whose limit applies independently to every prefix. */
     public static PrefixLookupRequest makePrefixLookupRequest(
             long tableId,
@@ -527,6 +522,8 @@ public class ClientRpcMessageUtils {
                 renameColumns.add(toPbRenameColumn((TableChange.RenameColumn) tableChange));
             } else if (tableChange instanceof TableChange.ModifyColumn) {
                 modifyColumns.add(toPbModifyColumn((TableChange.ModifyColumn) tableChange));
+            } else if (tableChange instanceof TableChange.DropIndex) {
+                request.addDropIndexName(((TableChange.DropIndex) tableChange).getIndexName());
             } else if (tableChange instanceof TableChange.ModifyBucketCount) {
                 if (modifyBucketCount != null) {
                     throw new IllegalArgumentException(

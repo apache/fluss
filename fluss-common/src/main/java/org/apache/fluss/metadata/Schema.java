@@ -17,6 +17,7 @@
 
 package org.apache.fluss.metadata;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.annotation.PublicStable;
 import org.apache.fluss.types.ArrayType;
@@ -27,7 +28,6 @@ import org.apache.fluss.types.MapType;
 import org.apache.fluss.types.ReassignFieldId;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.EncodingUtils;
-import org.apache.fluss.utils.IndexTableUtils;
 import org.apache.fluss.utils.StringUtils;
 import org.apache.fluss.utils.json.JsonSerdeUtils;
 import org.apache.fluss.utils.json.SchemaJsonSerde;
@@ -134,6 +134,16 @@ public final class Schema implements Serializable {
 
     public List<Index> getIndexes() {
         return indexes;
+    }
+
+    /** Copies this schema without the named secondary indexes. */
+    @Internal
+    public Schema withoutIndexes(Set<String> indexNames) {
+        List<Index> remaining =
+                indexes.stream()
+                        .filter(index -> !indexNames.contains(index.getIndexName()))
+                        .collect(Collectors.toList());
+        return new Schema(columns, primaryKey, highestFieldId, autoIncrementColumnNames, remaining);
     }
 
     public RowType getRowType() {
@@ -462,7 +472,6 @@ public final class Schema implements Serializable {
         public Builder column(String columnName, DataType dataType) {
             checkNotNull(columnName, "Column name must not be null.");
             checkNotNull(dataType, "Data type must not be null.");
-            checkReservedSystemColumn(columnName);
             int id = highestFieldId.incrementAndGet();
             // Reassign field id especially for nested types.
             DataType reassignDataType = ReassignFieldId.reassign(dataType, highestFieldId);
@@ -488,20 +497,12 @@ public final class Schema implements Serializable {
             checkNotNull(columnName, "Column name must not be null.");
             checkNotNull(dataType, "Data type must not be null.");
             checkNotNull(aggFunction, "Aggregation function must not be null.");
-            checkReservedSystemColumn(columnName);
 
             int id = highestFieldId.incrementAndGet();
             // Reassign field id especially for nested types.
             DataType reassignDataType = ReassignFieldId.reassign(dataType, highestFieldId);
             columns.add(new Column(columnName, reassignDataType, null, id, aggFunction));
             return this;
-        }
-
-        private static void checkReservedSystemColumn(String columnName) {
-            checkArgument(
-                    !IndexTableUtils.RESERVED_INDEX_SYSTEM_COLUMNS.contains(columnName),
-                    "Column name '%s' is reserved for Index Table system use.",
-                    columnName);
         }
 
         /** Apply comment to the previous column. */

@@ -45,6 +45,8 @@ public class CompletedSnapshotHandle {
     private final FsPath metadataFilePath;
     private final long logOffset;
     @Nullable private final Long syncIndexPushedOffset;
+    @Nullable private final Long syncReadableSnapshotId;
+    @Nullable private final Long syncReaderStartOffset;
 
     public CompletedSnapshotHandle(long snapshotId, FsPath metadataFilePath, long logOffset) {
         this(snapshotId, metadataFilePath, logOffset, null);
@@ -55,11 +57,23 @@ public class CompletedSnapshotHandle {
             FsPath metadataFilePath,
             long logOffset,
             @Nullable Long syncIndexPushedOffset) {
+        this(snapshotId, metadataFilePath, logOffset, syncIndexPushedOffset, null, null);
+    }
+
+    public CompletedSnapshotHandle(
+            long snapshotId,
+            FsPath metadataFilePath,
+            long logOffset,
+            @Nullable Long syncIndexPushedOffset,
+            @Nullable Long syncReadableSnapshotId,
+            @Nullable Long syncReaderStartOffset) {
         checkNotNull(metadataFilePath);
         this.snapshotId = snapshotId;
         this.metadataFilePath = metadataFilePath;
         this.logOffset = logOffset;
         this.syncIndexPushedOffset = syncIndexPushedOffset;
+        this.syncReadableSnapshotId = syncReadableSnapshotId;
+        this.syncReaderStartOffset = syncReaderStartOffset;
     }
 
     public CompletedSnapshot retrieveCompleteSnapshot() throws IOException {
@@ -94,6 +108,17 @@ public class CompletedSnapshotHandle {
     @Nullable
     public Long getSyncIndexPushedOffset() {
         return syncIndexPushedOffset;
+    }
+
+    @Nullable
+    public Long getSyncReadableSnapshotId() {
+        return syncReadableSnapshotId;
+    }
+
+    /** Null for legacy metadata, or zero when the reader must start from the beginning of WAL. */
+    @Nullable
+    public Long getSyncReaderStartOffset() {
+        return syncReaderStartOffset;
     }
 
     public long getSnapshotId() {

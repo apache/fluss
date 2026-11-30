@@ -31,15 +31,12 @@ import org.apache.fluss.shaded.guava32.com.google.common.collect.AbstractIterato
 import org.apache.fluss.utils.CloseableIterator;
 import org.apache.fluss.utils.concurrent.FutureUtils;
 
-import javax.annotation.Nullable;
-
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
@@ -52,11 +49,7 @@ final class IndexSourceReader implements AutoCloseable {
 
         long highWatermark();
 
-        long logStartOffset();
-
-        default long localLogStartOffset() {
-            return logStartOffset();
-        }
+        long localLogStartOffset();
 
         FetchDataInfo read(
                 long offset, int maxBytes, FetchIsolation isolation, boolean minOneMessage)
@@ -72,12 +65,12 @@ final class IndexSourceReader implements AutoCloseable {
 
     private final SourceLog sourceLog;
     /** Opens a fresh, independently owned remote WAL session. */
-    @Nullable private final Supplier<RemoteFetcher> remoteFetcherFactory;
+    private final Supplier<RemoteFetcher> remoteFetcherFactory;
 
     private final Executor remoteExecutor;
-    private final AtomicBoolean closed = new AtomicBoolean();
+    private volatile boolean closed;
     /** Removing the session transfers responsibility for closing it. */
-    private final AtomicReference<RemoteFetcher> remoteFetcherSession = new AtomicReference<>();
+    private final AtomicReference<RemoteFetcher> idleRemoteFetcher = new AtomicReference<>();
 
     IndexSourceReader(
             LogTablet logTablet, RemoteLogManager remoteLogManager, Executor remoteExecutor) {
@@ -96,7 +89,7 @@ final class IndexSourceReader implements AutoCloseable {
 
     IndexSourceReader(
             SourceLog sourceLog,
-            @Nullable Supplier<RemoteFetcher> remoteFetcherFactory,
+            Supplier<RemoteFetcher> remoteFetcherFactory,
             Executor remoteExecutor) {
         this.sourceLog = sourceLog;
         this.remoteFetcherFactory = remoteFetcherFactory;
@@ -105,11 +98,10 @@ final class IndexSourceReader implements AutoCloseable {
 
     /**
      * Returns a bounded continuous source range, fetching remote raw WAL asynchronously if needed.
-     * The owning replicator serializes reads and cancels or closes the delivered result. An async
-     * task remains responsible for a result that its future does not accept.
+     * The owning replicator serializes reads.
      */
     CompletableFuture<ReadResult> read(long nextOffset, long endOffsetLimit, int maxBytes) {
-        if (closed.get()) {
+        if (closed) {
             throw new IllegalStateException("Index source reader is closed");
         }
         if (nextOffset < 0 || endOffsetLimit < nextOffset || maxBytes <= 0) {
@@ -129,20 +121,12 @@ final class IndexSourceReader implements AutoCloseable {
         if (nextOffset >= localLogStartOffset) {
             try {
                 return CompletableFuture.completedFuture(
-                        readLocal(nextOffset, endOffsetLimit, maxBytes, null));
+                        new BatchCollector(nextOffset, maxBytes)
+                                .readLocal(endOffsetLimit)
+                                .finish());
             } catch (Throwable failure) {
                 return FutureUtils.completedExceptionally(failure);
             }
-        }
-
-        if (remoteFetcherFactory == null) {
-            return FutureUtils.completedExceptionally(
-                    corruption(
-                            "offset "
-                                    + nextOffset
-                                    + " is below local log start "
-                                    + localLogStartOffset
-                                    + " but no raw remote WAL reader is available"));
         }
 
         CompletableFuture<ReadResult> future = new CompletableFuture<>();
@@ -169,10 +153,6 @@ final class IndexSourceReader implements AutoCloseable {
         return sourceLog.highWatermark();
     }
 
-    long logStartOffset() {
-        return sourceLog.logStartOffset();
-    }
-
     private void readRemote(
             CompletableFuture<ReadResult> future,
             long nextOffset,
@@ -181,158 +161,90 @@ final class IndexSourceReader implements AutoCloseable {
             int maxBytes) {
         RemoteFetcher remoteFetcher = null;
         try {
-            remoteFetcher = getOrOpenRemoteFetcher();
-            if (closed.get()) {
-                discardRemoteFetcher(remoteFetcher);
+            remoteFetcher = idleRemoteFetcher.getAndSet(null);
+            if (closed) {
                 future.cancel(true);
                 return;
             }
 
+            if (remoteFetcher == null) {
+                remoteFetcher = remoteFetcherFactory.get();
+            }
             long remoteEnd = Math.min(localLogStartOffset, endOffsetLimit);
-            BatchCollector collector = new BatchCollector(nextOffset, endOffsetLimit, maxBytes);
+            BatchCollector collector = new BatchCollector(nextOffset, maxBytes);
             collector.collect(remoteFetcher.fetch(nextOffset, localLogStartOffset), remoteEnd);
-            if (!collector.limitReached() && collector.nextOffset() < remoteEnd) {
+            if (!collector.byteLimitReached && collector.nextOffset < remoteEnd) {
                 throw corruption(
                         "remote WAL ended at expected offset "
-                                + collector.nextOffset()
+                                + collector.nextOffset
                                 + " before local handoff "
                                 + remoteEnd);
             }
 
-            collector.attachResource(
-                    remoteSessionResource(remoteFetcher, collector.nextOffset() == remoteEnd));
-
-            ReadResult result;
-            if (!collector.limitReached()
-                    && collector.nextOffset() == localLogStartOffset
-                    && collector.nextOffset() < endOffsetLimit) {
-                result =
-                        readLocal(
-                                collector.nextOffset(),
-                                endOffsetLimit,
-                                collector.remainingBytes(),
-                                collector);
-            } else {
-                result = collector.finish();
+            boolean reachedHandoff = collector.nextOffset == localLogStartOffset;
+            if (reachedHandoff
+                    && !collector.byteLimitReached
+                    && collector.nextOffset < endOffsetLimit) {
+                collector.readLocal(endOffsetLimit);
             }
-            if (closed.get() || future.isCancelled()) {
-                result.close();
-                future.cancel(true);
-            } else if (!future.complete(result)) {
-                result.close();
+            // CRC validation materializes each file-backed batch before the iterator advances.
+            // The consumer can decode those batches after the remote files have been closed.
+            ReadResult result = collector.finish();
+            if (collector.nextOffset < remoteEnd
+                    && idleRemoteFetcher.compareAndSet(null, remoteFetcher)) {
+                remoteFetcher = null;
+                if (closed) {
+                    closeIdleRemoteFetcher();
+                }
             }
+            future.complete(result);
         } catch (Throwable failure) {
+            future.completeExceptionally(failure);
+        } finally {
             if (remoteFetcher != null) {
-                discardRemoteFetcher(remoteFetcher);
-            }
-            if (!future.isCancelled()) {
-                future.completeExceptionally(failure);
+                remoteFetcher.close();
             }
         }
-    }
-
-    private RemoteFetcher getOrOpenRemoteFetcher() {
-        RemoteFetcher existing = remoteFetcherSession.get();
-        if (existing != null) {
-            return existing;
-        }
-        RemoteFetcher opened = remoteFetcherFactory.get();
-        if (remoteFetcherSession.compareAndSet(null, opened)) {
-            return opened;
-        }
-        opened.close();
-        return remoteFetcherSession.get();
-    }
-
-    private void discardRemoteFetcher(RemoteFetcher fetcher) {
-        if (remoteFetcherSession.compareAndSet(fetcher, null)) {
-            fetcher.close();
-        }
-    }
-
-    private AutoCloseable remoteSessionResource(
-            RemoteFetcher remoteFetcher, boolean retireSession) {
-        return () -> {
-            if (retireSession) {
-                // Retire the session after the result's batch views have been consumed.
-                discardRemoteFetcher(remoteFetcher);
-            }
-        };
-    }
-
-    private ReadResult readLocal(
-            long nextOffset,
-            long endOffsetLimit,
-            int maxBytes,
-            @Nullable BatchCollector existingCollector)
-            throws IOException {
-        BatchCollector collector =
-                existingCollector == null
-                        ? new BatchCollector(nextOffset, endOffsetLimit, maxBytes)
-                        : existingCollector;
-        long beforeReadOffset = collector.nextOffset();
-        FetchDataInfo fetch =
-                sourceLog.read(
-                        beforeReadOffset,
-                        Math.max(1, collector.remainingBytes()),
-                        FetchIsolation.HIGH_WATERMARK,
-                        true);
-        collector.collect(fetch.getRecords().batches(), endOffsetLimit);
-        if (collector.nextOffset() == beforeReadOffset && beforeReadOffset < endOffsetLimit) {
-            if (collector.limitReached()) {
-                return collector.finish();
-            }
-            throw corruption("local WAL has no record at expected offset " + beforeReadOffset);
-        }
-        return collector.finish();
     }
 
     @Override
     public void close() {
-        if (!closed.compareAndSet(false, true)) {
-            return;
-        }
-        RemoteFetcher fetcher = remoteFetcherSession.getAndSet(null);
+        closed = true;
+        closeIdleRemoteFetcher();
+    }
+
+    private void closeIdleRemoteFetcher() {
+        RemoteFetcher fetcher = idleRemoteFetcher.getAndSet(null);
         if (fetcher != null) {
             fetcher.close();
         }
     }
 
     private IndexSourceWalCorruptionException corruption(String message) {
-        return new IndexSourceWalCorruptionException(
-                "Corrupt source WAL for " + sourceLog.tableBucket() + ": " + message);
+        return new IndexSourceWalCorruptionException(sourceLog.tableBucket(), message);
     }
 
     private IndexSourceWalCorruptionException corruption(String message, Throwable cause) {
-        return new IndexSourceWalCorruptionException(
-                "Corrupt source WAL for " + sourceLog.tableBucket() + ": " + message, cause);
+        return new IndexSourceWalCorruptionException(sourceLog.tableBucket(), message, cause);
     }
 
-    /** Owns the batches and any downloaded files backing them until {@link #close()}. */
-    static final class ReadResult implements AutoCloseable {
+    static final class ReadResult {
         private final List<LogRecordBatch> batches;
         private final long nextOffset;
         private final boolean byteLimited;
         private final long bytes;
-        @Nullable private final AutoCloseable resource;
-        private final AtomicBoolean closed = new AtomicBoolean();
 
         private ReadResult(
-                List<LogRecordBatch> batches,
-                long nextOffset,
-                boolean byteLimited,
-                long bytes,
-                @Nullable AutoCloseable resource) {
+                List<LogRecordBatch> batches, long nextOffset, boolean byteLimited, long bytes) {
             // The collector no longer appends after handing this list to the result.
             this.batches = Collections.unmodifiableList(batches);
             this.bytes = bytes;
             this.nextOffset = nextOffset;
             this.byteLimited = byteLimited;
-            this.resource = resource;
         }
 
         private static ReadResult empty(long nextOffset) {
-            return new ReadResult(Collections.emptyList(), nextOffset, false, 0L, null);
+            return new ReadResult(Collections.emptyList(), nextOffset, false, 0L);
         }
 
         List<LogRecordBatch> batches() {
@@ -362,34 +274,17 @@ final class IndexSourceReader implements AutoCloseable {
         boolean isByteLimited() {
             return byteLimited;
         }
-
-        @Override
-        public void close() {
-            if (!closed.compareAndSet(false, true)) {
-                return;
-            }
-            if (resource != null) {
-                try {
-                    resource.close();
-                } catch (Exception e) {
-                    throw new RuntimeException("Failed to close index source read", e);
-                }
-            }
-        }
     }
 
     private final class BatchCollector {
         private final List<LogRecordBatch> batches = new ArrayList<>();
-        private final long endOffsetLimit;
         private final int maxBytes;
         private long bytes;
         private long nextOffset;
         private boolean byteLimitReached;
-        @Nullable private AutoCloseable resource;
 
-        private BatchCollector(long nextOffset, long endOffsetLimit, int maxBytes) {
+        private BatchCollector(long nextOffset, int maxBytes) {
             this.nextOffset = nextOffset;
-            this.endOffsetLimit = endOffsetLimit;
             this.maxBytes = maxBytes;
         }
 
@@ -411,32 +306,26 @@ final class IndexSourceReader implements AutoCloseable {
                     continue;
                 }
 
-                long start = nextOffset;
-                long end = Math.min(Math.min(batch.nextLogOffset(), upperBound), endOffsetLimit);
-                if (start < end) {
-                    if (start != batch.baseLogOffset() || end != batch.nextLogOffset()) {
-                        throw corruption(
-                                "source read range ["
-                                        + start
-                                        + ", "
-                                        + end
-                                        + ") splits record batch ["
-                                        + batch.baseLogOffset()
-                                        + ", "
-                                        + batch.nextLogOffset()
-                                        + ")");
-                    }
-                    batches.add(batch);
-                    bytes += batch.sizeInBytes();
-                    nextOffset = end;
-                    if (bytes >= maxBytes
-                            && nextOffset < upperBound
-                            && nextOffset < endOffsetLimit) {
-                        byteLimitReached = true;
-                        return;
-                    }
+                if (batch.baseLogOffset() != nextOffset || batch.nextLogOffset() > upperBound) {
+                    throw corruption(
+                            "source read range ["
+                                    + nextOffset
+                                    + ", "
+                                    + Math.min(batch.nextLogOffset(), upperBound)
+                                    + ") splits record batch ["
+                                    + batch.baseLogOffset()
+                                    + ", "
+                                    + batch.nextLogOffset()
+                                    + ")");
                 }
-                if (nextOffset >= upperBound || nextOffset >= endOffsetLimit) {
+                batches.add(batch);
+                bytes += batch.sizeInBytes();
+                nextOffset = batch.nextLogOffset();
+                if (nextOffset == upperBound) {
+                    return;
+                }
+                if (bytes >= maxBytes) {
+                    byteLimitReached = true;
                     return;
                 }
             }
@@ -463,24 +352,23 @@ final class IndexSourceReader implements AutoCloseable {
             }
         }
 
+        private BatchCollector readLocal(long endOffsetLimit) throws IOException {
+            long start = nextOffset;
+            FetchDataInfo fetch =
+                    sourceLog.read(
+                            start,
+                            (int) Math.max(1L, maxBytes - bytes),
+                            FetchIsolation.HIGH_WATERMARK,
+                            true);
+            collect(fetch.getRecords().batches(), endOffsetLimit);
+            if (nextOffset == start && start < endOffsetLimit && !byteLimitReached) {
+                throw corruption("local WAL has no record at expected offset " + start);
+            }
+            return this;
+        }
+
         private ReadResult finish() {
-            return new ReadResult(batches, nextOffset, byteLimitReached, bytes, resource);
-        }
-
-        private void attachResource(AutoCloseable resource) {
-            this.resource = resource;
-        }
-
-        private long nextOffset() {
-            return nextOffset;
-        }
-
-        private int remainingBytes() {
-            return (int) Math.max(1L, maxBytes - bytes);
-        }
-
-        private boolean limitReached() {
-            return byteLimitReached;
+            return new ReadResult(batches, nextOffset, byteLimitReached, bytes);
         }
     }
 
@@ -550,11 +438,6 @@ final class IndexSourceReader implements AutoCloseable {
         @Override
         public long highWatermark() {
             return logTablet.getHighWatermark();
-        }
-
-        @Override
-        public long logStartOffset() {
-            return logTablet.logStartOffset();
         }
 
         @Override

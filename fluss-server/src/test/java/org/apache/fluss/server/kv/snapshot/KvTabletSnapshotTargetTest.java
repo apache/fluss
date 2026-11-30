@@ -52,6 +52,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -85,9 +86,16 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link KvTabletSnapshotTarget}. */
 class KvTabletSnapshotTargetTest {
-    @Test
-    void testLostCommitResponseAndFailedQueryAllowNextSnapshot(@TempDir Path directory)
-            throws Throwable {
+    @ParameterizedTest
+    @CsvSource({"false, false", "true, false", "true, true"})
+    void testLostCommitResponseAndFailedQueryAllowNextSnapshot(
+            boolean indexed, boolean syncIndex, @TempDir Path directory) throws Throwable {
+        if (indexed) {
+            indexPushedOffsetGenerator.set(0L);
+        }
+        if (syncIndex) {
+            syncIndexPushedOffsetGenerator.set(0L);
+        }
         registerRecoverySnapshot(
                 zooKeeperClient, tableBucket, new BucketSnapshot(0, 0, "file:/initial"));
         CompletedSnapshotStore store =
@@ -114,10 +122,19 @@ class KvTabletSnapshotTargetTest {
                     @Override
                     public Optional<BucketSnapshot> getTableBucketLatestSnapshot(TableBucket bucket)
                             throws Exception {
-                        if (failQuery.getAndSet(false)) {
+                        if (!indexed && failQuery.getAndSet(false)) {
                             throw new IOException("Snapshot query failed.");
                         }
                         return super.getTableBucketLatestSnapshot(bucket);
+                    }
+
+                    @Override
+                    public Optional<BucketSnapshot> getRecoveryBucketSnapshot(TableBucket bucket)
+                            throws Exception {
+                        if (indexed && failQuery.getAndSet(false)) {
+                            throw new IOException("Snapshot query failed.");
+                        }
+                        return super.getRecoveryBucketSnapshot(bucket);
                     }
                 };
         KvTabletSnapshotTarget original =
@@ -140,7 +157,13 @@ class KvTabletSnapshotTargetTest {
                                         result))
                 .isInstanceOf(IOException.class);
         assertThat(updateMinRetainOffsetConsumer).hasValue(Long.MAX_VALUE);
-        logOffsetGenerator.set(2L);
+        logOffsetGenerator.set(syncIndex ? 3L : 2L);
+        if (indexed) {
+            indexPushedOffsetGenerator.set(syncIndex ? 2L : 1L);
+        }
+        if (syncIndex) {
+            syncIndexPushedOffsetGenerator.set(2L);
+        }
         PeriodicSnapshotManager.SnapshotRunnable next = original.initSnapshot().get();
         next.getSnapshotRunnable().run();
         SnapshotResult nextResult = next.getSnapshotRunnable().get();
@@ -152,7 +175,7 @@ class KvTabletSnapshotTargetTest {
                 nextResult);
         assertThat(zooKeeperClient.getRecoveryBucketSnapshot(tableBucket).get().getSnapshotId())
                 .isEqualTo(2L);
-        assertThat(updateMinRetainOffsetConsumer.get()).isEqualTo(2L);
+        assertThat(updateMinRetainOffsetConsumer.get()).isEqualTo(indexed ? 1L : 2L);
     }
 
     @RegisterExtension
@@ -341,7 +364,7 @@ class KvTabletSnapshotTargetTest {
     void testShouldSnapshotWhenIndexPushedOffsetAdvancesWithoutLogOffset() {
         assertThat(
                         KvTabletSnapshotTarget.shouldCreateSnapshot(
-                                new TabletState(1L, null, 1L, null), 1L, null))
+                                new TabletState(100L, null, 21L, null), 100L, 20L))
                 .as(
                         "index-pushed-offset is snapshot metadata; advancing it must trigger a new "
                                 + "snapshot even when the flushed log offset is unchanged")
@@ -355,6 +378,11 @@ class KvTabletSnapshotTargetTest {
                         KvTabletSnapshotTarget.shouldCreateSnapshot(
                                 new TabletState(2L, null, null, null), 1L, 1L))
                 .as("ordinary KV progress must still trigger a snapshot")
+                .isTrue();
+        assertThat(
+                        KvTabletSnapshotTarget.shouldCreateSnapshot(
+                                new TabletState(100L, null, null, null), 100L, 20L))
+                .as("the last index drop releases the previous durable replay floor")
                 .isTrue();
     }
 
@@ -384,11 +412,12 @@ class KvTabletSnapshotTargetTest {
 
         periodicSnapshotManager.close();
         CompletedKvSnapshotCommitter failingCommitter =
-                (snapshot, coordinatorEpoch, bucketLeaderEpoch) -> {
-                    throw new FlussException("injected commit failure");
+                (snapshot, coordinatorEpoch, bucketLeaderEpoch, previousSnapshotId) -> {
+                    throw new IOException("injected commit failure");
                 };
         KvTabletSnapshotTarget commitFailingTarget =
-                createSnapshotTargetWithCustomCommitter(remoteKvTabletDir, failingCommitter);
+                createSnapshotTargetWithCustomZkAndCommitter(
+                        remoteKvTabletDir, zooKeeperClient, failingCommitter);
         periodicSnapshotManager = createSnapshotManager(commitFailingTarget);
         periodicSnapshotManager.start();
         periodicSnapshotManager.triggerSnapshot();
@@ -402,8 +431,11 @@ class KvTabletSnapshotTargetTest {
 
         periodicSnapshotManager.close();
         KvTabletSnapshotTarget committedTarget =
-                createSnapshotTargetWithCustomCommitter(
-                        remoteKvTabletDir, (snapshot, coordinatorEpoch, bucketLeaderEpoch) -> {});
+                createSnapshotTargetWithCustomZkAndCommitter(
+                        remoteKvTabletDir,
+                        zooKeeperClient,
+                        (snapshot, coordinatorEpoch, bucketLeaderEpoch, previousSnapshotId) ->
+                                snapshot.getMinRetainLogOffset());
         periodicSnapshotManager = createSnapshotManager(committedTarget);
         periodicSnapshotManager.start();
         periodicSnapshotManager.triggerSnapshot();
@@ -570,8 +602,12 @@ class KvTabletSnapshotTargetTest {
     @ValueSource(booleans = {false, true})
     void testFailedCommitPreservesReferencedOrUncertainFiles(
             boolean failQuery, @TempDir Path directory) throws Throwable {
-        registerRecoverySnapshot(
-                zooKeeperClient, tableBucket, new BucketSnapshot(0, 0, "file:/initial"));
+        logOffsetGenerator.set(300L);
+        indexPushedOffsetGenerator.set(200L);
+        if (failQuery) {
+            registerRecoverySnapshot(
+                    zooKeeperClient, tableBucket, new BucketSnapshot(0, 0, "file:/initial"));
+        }
         Configuration configuration = new Configuration();
         configuration.set(ConfigOptions.REMOTE_DATA_DIR, directory.toUri().toString());
         ZooKeeperClient reader =
@@ -707,14 +743,20 @@ class KvTabletSnapshotTargetTest {
                 zkClient,
                 rocksIncrementalSnapshot,
                 remoteKvTabletDir,
+                (int) ConfigOptions.REMOTE_FS_WRITE_BUFFER_SIZE.defaultValue().getBytes(),
                 directExecutor(),
                 cancelStreamRegistry,
                 testingSnapshotIdCounter,
                 this::getCurrentTabletState,
-                updateMinRetainOffsetConsumer::set,
+                syncIndexPushedOffsetGenerator.get() < 0
+                        ? null
+                        : syncIndexPushedOffsetGenerator::get,
+                this::recordMinRetainOffset,
                 0,
                 coordinatorEpochSupplier,
                 0,
+                null,
+                null,
                 0L);
     }
 
@@ -862,13 +904,14 @@ class KvTabletSnapshotTargetTest {
         }
 
         @Override
-        public void commitKvSnapshot(
+        public long commitKvSnapshot(
                 CompletedSnapshot snapshot,
                 int coordinatorEpoch,
                 int bucketLeaderEpoch,
                 Long previousRecoverySnapshotId)
                 throws Exception {
-            completedSnapshotStore.add(snapshot, previousRecoverySnapshotId, bucketLeaderEpoch);
+            return completedSnapshotStore.add(
+                    snapshot, previousRecoverySnapshotId, bucketLeaderEpoch);
         }
     }
 }

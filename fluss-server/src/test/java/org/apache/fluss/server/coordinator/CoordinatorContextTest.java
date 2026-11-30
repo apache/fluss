@@ -63,14 +63,15 @@ class CoordinatorContextTest {
         assertThatThrownBy(context::checkIndexTableCreationSupported)
                 .isInstanceOf(InvalidTableException.class)
                 .hasMessageContaining("[1, 2]");
-        context.updateTabletServerPutIndexSupport(first, true);
-        context.updateTabletServerPutIndexSupport(second, false);
+        context.updateTabletServerIndexSupport(first, true, true);
+        context.updateTabletServerIndexSupport(second, true, false);
+        assertThat(context.supportsIndexedReplicaRoles(second.id())).isFalse();
         assertThatThrownBy(context::checkIndexTableCreationSupported).hasMessageContaining("[2]");
         context.removeLiveTabletServer(second.id());
         context.checkIndexTableCreationSupported();
         context.addLiveTabletServer(second);
         assertThatThrownBy(context::checkIndexTableCreationSupported).hasMessageContaining("[2]");
-        context.updateTabletServerPutIndexSupport(second, true);
+        context.updateTabletServerIndexSupport(second, true, true);
         context.checkIndexTableCreationSupported();
     }
 
@@ -81,12 +82,14 @@ class CoordinatorContextTest {
         ServerInfo current = indexServer(1);
         context.addLiveTabletServer(previous);
         context.removeLiveTabletServer(1);
-        context.updateTabletServerPutIndexSupport(previous, true);
+        context.updateTabletServerIndexSupport(previous, true, true);
         context.addLiveTabletServer(current);
-        context.updateTabletServerPutIndexSupport(previous, true);
+        context.updateTabletServerIndexSupport(previous, true, true);
+        assertThat(context.supportsIndexedReplicaRoles(current.id())).isFalse();
         assertThatThrownBy(context::checkIndexTableCreationSupported).hasMessageContaining("[1]");
-        context.updateTabletServerPutIndexSupport(current, true);
-        context.updateTabletServerPutIndexSupport(previous, false);
+        context.updateTabletServerIndexSupport(current, true, true);
+        assertThat(context.supportsIndexedReplicaRoles(current.id())).isTrue();
+        context.updateTabletServerIndexSupport(previous, false, false);
         context.checkIndexTableCreationSupported();
     }
 
@@ -95,11 +98,11 @@ class CoordinatorContextTest {
         CoordinatorContext context = new CoordinatorContext(ZkEpoch.INITIAL_EPOCH);
         ServerInfo server = indexServer(1);
         context.setLiveTabletServers(Collections.singletonList(server));
-        context.updateTabletServerPutIndexSupport(server, true);
+        context.updateTabletServerIndexSupport(server, true, true);
         context.checkIndexTableCreationSupported();
         context.resetContext();
         context.setLiveTabletServers(Collections.singletonList(indexServer(1)));
-        context.updateTabletServerPutIndexSupport(server, true);
+        context.updateTabletServerIndexSupport(server, true, true);
         assertThatThrownBy(context::checkIndexTableCreationSupported).hasMessageContaining("[1]");
     }
 

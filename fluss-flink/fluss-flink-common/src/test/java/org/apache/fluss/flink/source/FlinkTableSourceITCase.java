@@ -21,6 +21,7 @@ import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.admin.OffsetMetadata;
+import org.apache.fluss.client.lookup.Lookuper;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.ConfigOptions;
@@ -86,6 +87,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -100,6 +102,7 @@ import static org.apache.fluss.flink.utils.FlinkTestBase.writeRowsToPartition;
 import static org.apache.fluss.server.testutils.FlussClusterExtension.BUILTIN_DATABASE;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
+import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assumptions.assumeThat;
@@ -1076,28 +1079,47 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
 
     private static Stream<Arguments> secondaryIndexLookupArgs() {
         return Stream.of(
-                Arguments.of(false, "user_id"),
-                Arguments.of(true, "user_id"),
-                Arguments.of(false, "[\"user_id\"]"));
+                Arguments.of(true, "user_id", "sync"),
+                Arguments.of(false, "[\"user_id\"]", "async"));
     }
 
     @ParameterizedTest
     @MethodSource("secondaryIndexLookupArgs")
     @MultiVersionTest
-    void testSecondaryIndexLookupJoin(boolean async, String indexColumns) throws Exception {
+    void testSecondaryIndexLookupJoin(boolean async, String indexColumns, String visibility)
+            throws Exception {
         tEnv.executeSql(
                 String.format(
                         "CREATE TABLE orders (order_id BIGINT NOT NULL, user_id BIGINT,"
                                 + " amount DECIMAL(10, 2), PRIMARY KEY (order_id) NOT ENFORCED)"
                                 + " WITH ('bucket.num' = '3', 'lookup.async' = '%s',"
                                 + " 'secondary-index.idx_user.columns' = '%s',"
-                                + " 'secondary-index.idx_user.visibility' = 'sync',"
+                                + " 'secondary-index.idx_user.visibility' = '%s',"
                                 + " 'secondary-index.idx_user.bucket.num' = '3')",
-                        async, indexColumns));
+                        async, indexColumns, visibility));
         tEnv.executeSql(
                         "INSERT INTO orders VALUES (1001, 1, 10.00),"
                                 + " (1002, 2, 20.00), (1003, 1, 30.00)")
                 .await();
+        if ("async".equals(visibility)) {
+            try (Table orders = conn.getTable(TablePath.of(DEFAULT_DB, "orders"))) {
+                Lookuper lookuper = orders.getSecondaryIndexLookuper("idx_user");
+                waitUntil(
+                        () ->
+                                lookuper.lookup(GenericRow.of(1L))
+                                                        .get(5, TimeUnit.SECONDS)
+                                                        .getRowList()
+                                                        .size()
+                                                == 2
+                                        && lookuper.lookup(GenericRow.of(2L))
+                                                        .get(5, TimeUnit.SECONDS)
+                                                        .getRowList()
+                                                        .size()
+                                                == 1,
+                        Duration.ofSeconds(20),
+                        "wait for the ASYNC index to catch up before the lookup join");
+            }
+        }
 
         DataStream<Row> source =
                 execEnv.fromCollection(Arrays.asList(Row.of(1L), Row.of(2L), Row.of(3L)))

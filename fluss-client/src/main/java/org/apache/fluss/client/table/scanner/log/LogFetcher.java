@@ -30,6 +30,7 @@ import org.apache.fluss.exception.InvalidBucketRoutingException;
 import org.apache.fluss.exception.InvalidMetadataException;
 import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.PartitionNotExistException;
+import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.SchemaGetter;
@@ -56,9 +57,11 @@ import org.apache.fluss.rpc.messages.PbFetchLogRespForTable;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.rpc.util.PredicateMessageUtils;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.ChunkedAllocationManager;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBuf;
+import org.apache.fluss.utils.ExceptionUtils;
 import org.apache.fluss.utils.IOUtils;
 import org.apache.fluss.utils.Projection;
 
@@ -110,6 +113,7 @@ public class LogFetcher implements Closeable {
     private final ArrowLogFetchCollector arrowLogFetchCollector;
     private final RemoteLogDownloader remoteLogDownloader;
     private final FetchLogReadPreference readPreference;
+    private final ReadMode readMode;
 
     @GuardedBy("this")
     private final Set<Integer> nodesWithPendingFetchRequests;
@@ -130,6 +134,27 @@ public class LogFetcher implements Closeable {
             ScannerMetricGroup scannerMetricGroup,
             RemoteFileDownloader remoteFileDownloader,
             LogRecordReadContext.SchemaResolution schemaResolution) {
+        this(
+                scannerName,
+                logScannerStatus,
+                conf,
+                metadataUpdater,
+                scannerMetricGroup,
+                remoteFileDownloader,
+                schemaResolution,
+                ReadMode.HIGH_WATERMARK);
+    }
+
+    LogFetcher(
+            String scannerName,
+            LogScannerStatus logScannerStatus,
+            Configuration conf,
+            MetadataUpdater metadataUpdater,
+            ScannerMetricGroup scannerMetricGroup,
+            RemoteFileDownloader remoteFileDownloader,
+            LogRecordReadContext.SchemaResolution schemaResolution,
+            ReadMode readMode) {
+        this.readMode = checkNotNull(readMode);
         this.tableReadContexts = new HashMap<>();
         this.chunkedFactory = new ChunkedAllocationManager.ChunkedFactory();
         this.logScannerStatus = logScannerStatus;
@@ -406,6 +431,11 @@ public class LogFetcher implements Closeable {
                 return;
             }
 
+            Throwable failure = ExceptionUtils.stripCompletionException(e);
+            if (failure instanceof UnsupportedVersionException && readMode == ReadMode.SYNC_INDEX) {
+                logFetchBuffer.recordException(failure);
+                return;
+            }
             LOG.error("Failed to fetch log from node {}", destination, e);
             // if is invalid metadata exception, we need to clear table bucket meta
             // to enable another round of log fetch to request new medata
@@ -573,6 +603,7 @@ public class LogFetcher implements Closeable {
                             fetchOffset,
                             highWatermark,
                             tableReadContext.remoteReadContext,
+                            readMode == ReadMode.SYNC_INDEX,
                             logScannerStatus,
                             isCheckCrcs);
             logFetchBuffer.pend(pendingFetch);
@@ -647,6 +678,9 @@ public class LogFetcher implements Closeable {
                                 .setMinBytes(minFetchBytes)
                                 .setMaxWaitMs(maxFetchWaitMs)
                                 .setReadPreference(readPreference.value());
+                if (readMode == ReadMode.SYNC_INDEX) {
+                    fetchLogRequest.setReadMode(readMode.value());
+                }
 
                 List<PbFetchLogReqForTable> tablesReqs = new ArrayList<>();
                 for (Map.Entry<Long, List<PbFetchLogReqForBucket>> tableEntry :

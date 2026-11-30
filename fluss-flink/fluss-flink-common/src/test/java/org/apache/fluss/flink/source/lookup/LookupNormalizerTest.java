@@ -18,7 +18,16 @@
 package org.apache.fluss.flink.source.lookup;
 
 import org.apache.fluss.client.lookup.LookupType;
+import org.apache.fluss.client.lookup.Lookuper;
+import org.apache.fluss.client.table.Table;
 import org.apache.fluss.flink.source.lookup.LookupNormalizer.RemainingFilter;
+import org.apache.fluss.metadata.IndexType;
+import org.apache.fluss.metadata.IndexVisibility;
+import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.types.DataTypes;
 
 import org.apache.flink.table.api.TableException;
 import org.apache.flink.table.data.GenericRowData;
@@ -36,12 +45,18 @@ import org.junit.jupiter.params.provider.MethodSource;
 import javax.annotation.Nullable;
 
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static org.apache.fluss.client.lookup.LookupType.LOOKUP;
 import static org.apache.fluss.client.lookup.LookupType.PREFIX_LOOKUP;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /** Tests for lookup access-path selection and key normalization. */
 class LookupNormalizerTest {
@@ -161,11 +176,11 @@ class LookupNormalizerTest {
                         GenericRowData.of(7, 2026, 42, 2)),
                 Arguments.of(
                         "index declaration order does not change the match",
-                        new int[] {0, 1, 3},
+                        new int[] {1, 0, 3},
                         new int[] {0},
                         new int[] {2, 3, 0, 1},
                         new int[][] {{2, 3}, {3, 2}, {2}},
-                        GenericRowData.of(7, 2026, 1),
+                        GenericRowData.of(2026, 7, 1),
                         GenericRowData.of(7, 2026),
                         GenericRowData.of(7, 2026, 42, 1),
                         GenericRowData.of(7, 2026, 42, 2)));
@@ -175,6 +190,88 @@ class LookupNormalizerTest {
     void testUnsupportedLookupIsRejected() {
         assertThatThrownBy(() -> create(new int[] {1, 3}, new int[] {0}, null, new int[][] {{2}}))
                 .isInstanceOf(TableException.class);
+    }
+
+    @Test
+    void testSecondaryLookupBindsSyncIndexAcrossDuplicateAndReorderedColumns() {
+        Schema.Index earlierAsync =
+                new Schema.Index(
+                        "async_reordered",
+                        IndexType.SECONDARY,
+                        Arrays.asList("status", "year"),
+                        IndexVisibility.ASYNC,
+                        null);
+        Schema.Index sameOrderAsync =
+                new Schema.Index(
+                        "async_same_order",
+                        IndexType.SECONDARY,
+                        Arrays.asList("year", "status"),
+                        IndexVisibility.ASYNC,
+                        null);
+        Schema.Index sync =
+                new Schema.Index("kept_sync", IndexType.SECONDARY, Arrays.asList("year", "status"));
+        List<Schema.Index> indexes = Arrays.asList(earlierAsync, sameOrderAsync, sync);
+        LookupNormalizer normalizer =
+                LookupNormalizer.validateAndCreateLookupNormalizer(
+                        keys(2, 3), ints(0, 1, 3), ints(0), ints(3), SCHEMA, null, indexes);
+        assertThat(normalizer.normalizeLookupKey(GenericRowData.of(7, 2026)))
+                .isEqualTo(GenericRowData.of(2026, 7));
+
+        Table table = mock(Table.class);
+        Lookuper selected = mock(Lookuper.class);
+        TableInfo current = lookupTable(indexes);
+        when(table.getTableInfo()).thenReturn(current);
+        when(table.getSecondaryIndexLookuper(sync.getIndexName())).thenReturn(selected);
+        assertThat(normalizer.createLookuper(table, SCHEMA, false)).isSameAs(selected);
+
+        when(table.getTableInfo())
+                .thenReturn(lookupTable(Arrays.asList(earlierAsync, sameOrderAsync)));
+        assertThatThrownBy(() -> normalizer.createLookuper(table, SCHEMA, false))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Planned SYNC secondary index kept_sync")
+                .hasMessageContaining("Replan");
+    }
+
+    @Test
+    void testOrdinarySecondaryLookupKeepsMoreSelectiveAsyncIndex() {
+        List<Schema.Index> indexes =
+                Arrays.asList(
+                        new Schema.Index(
+                                "on_status",
+                                IndexType.SECONDARY,
+                                Collections.singletonList("status")),
+                        new Schema.Index(
+                                "on_status_and_year",
+                                IndexType.SECONDARY,
+                                Arrays.asList("status", "year"),
+                                IndexVisibility.ASYNC,
+                                null));
+        LookupNormalizer normalizer =
+                LookupNormalizer.validateAndCreateLookupNormalizer(
+                        keys(2, 3), ints(0, 1, 3), ints(0), ints(3), SCHEMA, null, indexes);
+        assertThat(normalizer.getLookupKeyIndexes()).containsExactly(2, 3);
+    }
+
+    private static TableInfo lookupTable(List<Schema.Index> indexes) {
+        Schema.Builder schema = Schema.newBuilder();
+        for (String column : SCHEMA.getFieldNames()) {
+            schema.column(column, DataTypes.INT());
+        }
+        schema.primaryKey("customer_id", "order_id", "year");
+        for (Schema.Index index : indexes) {
+            schema.index(
+                    index.getIndexName(),
+                    index.getIndexType(),
+                    index.getColumnNames(),
+                    index.getVisibility(),
+                    null);
+        }
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(schema.build())
+                        .distributedBy(1, "customer_id")
+                        .build();
+        return TableInfo.of(TablePath.of("test_db", "orders"), 1, 1, descriptor, null, 0L, 0L);
     }
 
     private static LookupNormalizer create(
@@ -190,7 +287,16 @@ class LookupNormalizerTest {
                 new int[] {3},
                 SCHEMA,
                 projectedFields,
-                secondaryIndexes);
+                IntStream.range(0, secondaryIndexes.length)
+                        .mapToObj(
+                                i ->
+                                        new Schema.Index(
+                                                "index_" + i,
+                                                IndexType.SECONDARY,
+                                                Arrays.stream(secondaryIndexes[i])
+                                                        .mapToObj(SCHEMA.getFieldNames()::get)
+                                                        .collect(Collectors.toList())))
+                        .collect(Collectors.toList()));
     }
 
     private static final RowType MULTI_KEY_SCHEMA = multiKeySchema();

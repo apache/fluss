@@ -33,6 +33,7 @@ public class PrefixLookupQuery extends AbstractLookupQuery<List<byte[]>> {
     private final CompletableFuture<List<byte[]>> future;
     private final int limit;
     private final boolean failOnLimitExceeded;
+    private final boolean indexTable;
 
     PrefixLookupQuery(
             TablePath tablePath, TableBucket tableBucket, byte[] prefixKey, int bucketCount) {
@@ -46,9 +47,21 @@ public class PrefixLookupQuery extends AbstractLookupQuery<List<byte[]>> {
             int bucketCount,
             int limit,
             boolean failOnLimitExceeded) {
+        this(tablePath, tableBucket, prefixKey, bucketCount, limit, failOnLimitExceeded, false);
+    }
+
+    PrefixLookupQuery(
+            TablePath tablePath,
+            TableBucket tableBucket,
+            byte[] prefixKey,
+            int bucketCount,
+            int limit,
+            boolean failOnLimitExceeded,
+            boolean indexTable) {
         super(tablePath, tableBucket, prefixKey, null, bucketCount);
         this.limit = limit;
         this.failOnLimitExceeded = failOnLimitExceeded;
+        this.indexTable = indexTable;
         this.future = new CompletableFuture<>();
     }
 
@@ -62,6 +75,10 @@ public class PrefixLookupQuery extends AbstractLookupQuery<List<byte[]>> {
 
     boolean failOnLimitExceeded() {
         return failOnLimitExceeded;
+    }
+
+    boolean isIndexTable() {
+        return indexTable;
     }
 
     @Override

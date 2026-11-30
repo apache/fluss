@@ -40,13 +40,22 @@ import org.apache.fluss.rpc.messages.ApiMessage;
 import org.apache.fluss.rpc.messages.ApiVersionsRequest;
 import org.apache.fluss.rpc.messages.ApiVersionsResponse;
 import org.apache.fluss.rpc.messages.CommitKvSnapshotRequest;
+import org.apache.fluss.rpc.messages.FetchLogRequest;
+import org.apache.fluss.rpc.messages.FetchLogResponse;
+import org.apache.fluss.rpc.messages.GetLatestKvSnapshotsRequest;
+import org.apache.fluss.rpc.messages.GetLatestKvSnapshotsResponse;
 import org.apache.fluss.rpc.messages.GetTableSchemaRequest;
 import org.apache.fluss.rpc.messages.ListDatabasesRequest;
 import org.apache.fluss.rpc.messages.LookupRequest;
+import org.apache.fluss.rpc.messages.NotifyLeaderAndIsrRequest;
+import org.apache.fluss.rpc.messages.NotifyLeaderAndIsrResponse;
 import org.apache.fluss.rpc.messages.PbApiVersion;
+import org.apache.fluss.rpc.messages.PbKvSnapshot;
 import org.apache.fluss.rpc.messages.PbLookupReqForBucket;
+import org.apache.fluss.rpc.messages.PbNotifyLeaderAndIsrReqForBucket;
 import org.apache.fluss.rpc.messages.PbTableMetadata;
 import org.apache.fluss.rpc.messages.PbTablePath;
+import org.apache.fluss.rpc.messages.PrefixLookupRequest;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
 import org.apache.fluss.rpc.messages.ProduceLogResponse;
 import org.apache.fluss.rpc.messages.PutKvRequest;
@@ -59,6 +68,7 @@ import org.apache.fluss.rpc.netty.client.ServerConnection.ConnectionState;
 import org.apache.fluss.rpc.netty.server.NettyServer;
 import org.apache.fluss.rpc.netty.server.RequestsMetrics;
 import org.apache.fluss.rpc.protocol.ApiKeys;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.security.auth.AuthenticationFactory;
 import org.apache.fluss.security.auth.ClientAuthenticator;
 import org.apache.fluss.shaded.netty4.io.netty.bootstrap.Bootstrap;
@@ -84,12 +94,14 @@ import javax.net.ssl.SSLException;
 import java.nio.channels.ClosedChannelException;
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.fluss.metrics.MetricNames.CLIENT_BYTES_IN_RATE_AVG;
 import static org.apache.fluss.metrics.MetricNames.CLIENT_BYTES_IN_RATE_TOTAL;
@@ -442,6 +454,53 @@ public class ServerConnectionTest {
     }
 
     @Test
+    void testIndexedReplicaRolesRequireVersionOne() throws Exception {
+        nettyServer.close();
+        OldTabletGatewayService oldTabletServer = new OldTabletGatewayService();
+        buildNettyServer(oldTabletServer);
+        ServerConnection connection =
+                new ServerConnection(
+                        bootstrap,
+                        serverNode,
+                        TestingClientMetricGroup.newInstance(),
+                        clientAuthenticator,
+                        null,
+                        null,
+                        (con, ignore) -> {});
+        try {
+            NotifyLeaderAndIsrRequest request =
+                    new NotifyLeaderAndIsrRequest().setCoordinatorEpoch(0);
+            PbNotifyLeaderAndIsrReqForBucket role =
+                    request.addNotifyBucketsLeaderReq()
+                            .setLeader(1)
+                            .setLeaderEpoch(1)
+                            .setBucketEpoch(1);
+            role.setPhysicalTablePath().setDatabaseName("db").setTableName("ordinary");
+            role.setTableBucket().setTableId(1L).setBucketId(0);
+            role.addReplica(1);
+            role.addIsr(1);
+            assertThat(
+                            connection
+                                    .send(ApiKeys.NOTIFY_LEADER_AND_ISR, request)
+                                    .get(20, TimeUnit.SECONDS))
+                    .isInstanceOf(NotifyLeaderAndIsrResponse.class);
+            request.setContainsIndexedReplicas(true);
+            assertThatThrownBy(
+                            () ->
+                                    connection
+                                            .send(ApiKeys.NOTIFY_LEADER_AND_ISR, request)
+                                            .get(20, TimeUnit.SECONDS))
+                    .rootCause()
+                    .isInstanceOf(UnsupportedVersionException.class)
+                    .hasMessageContaining("NOTIFY_LEADER_AND_ISR version 1")
+                    .hasMessageContaining("negotiated version 0");
+            assertThat(oldTabletServer.receivedRoles).hasValue(1);
+        } finally {
+            connection.close().get();
+        }
+    }
+
+    @Test
     void testLimitedPrefixLookupRequiresVersionTwo() throws Exception {
         ServerConnection connection =
                 new ServerConnection(
@@ -474,7 +533,7 @@ public class ServerConnectionTest {
     }
 
     @Test
-    void testRejectBucketCountChangeForOldServer() throws Exception {
+    void testRejectVersionGatedAlterTableChangesForOldServer() throws Exception {
         ServerConnection connection =
                 new ServerConnection(
                         bootstrap,
@@ -497,6 +556,91 @@ public class ServerConnectionTest {
                     .isInstanceOf(UnsupportedVersionException.class)
                     .hasMessageContaining("requires ALTER_TABLE version 1 or newer")
                     .hasMessageContaining("negotiated version 0");
+            connection.validateVersionCompatibility(
+                    ApiKeys.ALTER_TABLE, (short) 1, bucketCountRequest);
+
+            AlterTableRequest dropIndex = new AlterTableRequest();
+            dropIndex.addDropIndexName("by_value");
+            assertThatThrownBy(
+                            () ->
+                                    connection.validateVersionCompatibility(
+                                            ApiKeys.ALTER_TABLE, (short) 1, dropIndex))
+                    .isInstanceOf(UnsupportedVersionException.class)
+                    .hasMessageContaining("requires ALTER_TABLE version 2 or newer");
+            connection.validateVersionCompatibility(ApiKeys.ALTER_TABLE, (short) 2, dropIndex);
+        } finally {
+            connection.close().get();
+        }
+    }
+
+    @Test
+    void testSyncFetchRequiresVersionOne() throws Exception {
+        nettyServer.close();
+        buildNettyServer(new OldTabletGatewayService());
+        ServerConnection connection =
+                new ServerConnection(
+                        bootstrap,
+                        serverNode,
+                        TestingClientMetricGroup.newInstance(),
+                        clientAuthenticator,
+                        null,
+                        null,
+                        (con, ignore) -> {});
+        try {
+            FetchLogRequest request = new FetchLogRequest().setFollowerServerId(-1).setMaxBytes(1);
+            assertThat(connection.send(ApiKeys.FETCH_LOG, request).get(20, TimeUnit.SECONDS))
+                    .isInstanceOf(FetchLogResponse.class);
+            request.setReadMode(ReadMode.SYNC_INDEX.value());
+            assertThatThrownBy(
+                            () ->
+                                    connection
+                                            .send(ApiKeys.FETCH_LOG, request)
+                                            .get(20, TimeUnit.SECONDS))
+                    .rootCause()
+                    .isInstanceOf(UnsupportedVersionException.class)
+                    .hasMessageContaining("FETCH_LOG version 1");
+        } finally {
+            connection.close().get();
+        }
+    }
+
+    @Test
+    void testSyncSnapshotDiscoveryRequiresVersionOne() throws Exception {
+        nettyServer.close();
+        buildNettyServer(new OldTabletGatewayService());
+        ServerConnection connection =
+                new ServerConnection(
+                        bootstrap,
+                        serverNode,
+                        TestingClientMetricGroup.newInstance(),
+                        clientAuthenticator,
+                        null,
+                        null,
+                        (con, ignore) -> {});
+        try {
+            GetLatestKvSnapshotsRequest request = new GetLatestKvSnapshotsRequest();
+            request.setTablePath().setDatabaseName("db").setTableName("table");
+            GetLatestKvSnapshotsResponse ordinary =
+                    (GetLatestKvSnapshotsResponse)
+                            connection
+                                    .send(ApiKeys.GET_LATEST_KV_SNAPSHOTS, request)
+                                    .get(20, TimeUnit.SECONDS);
+            assertThat(ordinary.getLatestSnapshotsList())
+                    .singleElement()
+                    .satisfies(
+                            bucket -> {
+                                assertThat(bucket.hasSnapshotId()).isFalse();
+                                assertThat(bucket.hasLogOffset()).isFalse();
+                            });
+            request.setReadMode(ReadMode.SYNC_INDEX.value());
+            assertThatThrownBy(
+                            () ->
+                                    connection
+                                            .send(ApiKeys.GET_LATEST_KV_SNAPSHOTS, request)
+                                            .get(20, TimeUnit.SECONDS))
+                    .rootCause()
+                    .isInstanceOf(UnsupportedVersionException.class)
+                    .hasMessageContaining("GET_LATEST_KV_SNAPSHOTS version 1");
         } finally {
             connection.close().get();
         }
@@ -505,7 +649,7 @@ public class ServerConnectionTest {
     @Test
     void testRejectHistoricalWritesForOldServer() throws Exception {
         nettyServer.close();
-        buildNettyServer(new OldWriteGatewayService());
+        buildNettyServer(new OldTabletGatewayService());
 
         ServerConnection connection =
                 new ServerConnection(
@@ -656,7 +800,9 @@ public class ServerConnectionTest {
         }
     }
 
-    private static class OldWriteGatewayService extends TestingTabletGatewayService {
+    private static class OldTabletGatewayService extends TestingTabletGatewayService {
+        private final AtomicInteger receivedRoles = new AtomicInteger();
+
         @Override
         public CompletableFuture<ApiVersionsResponse> apiVersions(ApiVersionsRequest request) {
             return super.apiVersions(request)
@@ -665,12 +811,39 @@ public class ServerConnectionTest {
                                 for (PbApiVersion apiVersion : response.getApiVersionsList()) {
                                     if (apiVersion.getApiKey() == ApiKeys.PUT_KV.id) {
                                         apiVersion.setMaxVersion(2);
-                                    } else if (apiVersion.getApiKey() == ApiKeys.PRODUCE_LOG.id) {
+                                    } else if (apiVersion.getApiKey()
+                                                    == ApiKeys.GET_LATEST_KV_SNAPSHOTS.id
+                                            || apiVersion.getApiKey() == ApiKeys.FETCH_LOG.id
+                                            || apiVersion.getApiKey() == ApiKeys.PRODUCE_LOG.id
+                                            || apiVersion.getApiKey()
+                                                    == ApiKeys.NOTIFY_LEADER_AND_ISR.id) {
                                         apiVersion.setMaxVersion(0);
                                     }
                                 }
                                 return response;
                             });
+        }
+
+        @Override
+        public CompletableFuture<GetLatestKvSnapshotsResponse> getLatestKvSnapshots(
+                GetLatestKvSnapshotsRequest request) {
+            return CompletableFuture.completedFuture(
+                    new GetLatestKvSnapshotsResponse()
+                            .setTableId(1L)
+                            .addAllLatestSnapshots(
+                                    Collections.singletonList(new PbKvSnapshot().setBucketId(0))));
+        }
+
+        @Override
+        public CompletableFuture<NotifyLeaderAndIsrResponse> notifyLeaderAndIsr(
+                NotifyLeaderAndIsrRequest request) {
+            receivedRoles.addAndGet(request.getNotifyBucketsLeaderReqsCount());
+            return CompletableFuture.completedFuture(new NotifyLeaderAndIsrResponse());
+        }
+
+        @Override
+        public CompletableFuture<FetchLogResponse> fetchLog(FetchLogRequest request) {
+            return CompletableFuture.completedFuture(new FetchLogResponse());
         }
 
         @Override

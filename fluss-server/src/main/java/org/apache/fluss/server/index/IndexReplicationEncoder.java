@@ -19,27 +19,22 @@ package org.apache.fluss.server.index;
 
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.bucketing.FlussBucketingFunction;
-import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
-import org.apache.fluss.metadata.ChangelogImage;
 import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.KvFormat;
-import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.BinaryRow;
-import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.CompactedKeyEncoder;
+import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.RowEncoder;
 import org.apache.fluss.server.metadata.TableMetadata;
 import org.apache.fluss.server.metadata.TabletServerMetadataCache;
-import org.apache.fluss.types.DataType;
-import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.IndexTableUtils;
 
@@ -49,9 +44,7 @@ import javax.annotation.concurrent.NotThreadSafe;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
 
 import static org.apache.fluss.utils.IndexTableUtils.DATA_RECORD_KIND;
 import static org.apache.fluss.utils.IndexTableUtils.PROGRESS_RECORD_KIND;
@@ -123,37 +116,21 @@ final class IndexReplicationEncoder {
     private final DataEntryEncoder dataEncoder;
     private final ProgressEncoder progressEncoder;
 
-    /**
-     * Builds the list of {@link IndexReplicationEncoder}s for every secondary index declared on the
-     * main table.
-     *
-     * @param mainTableInfo the main (data) table's info
-     * @param mainTableBucket the bucket of the main table replica that will drive the replicators
-     * @param metadataCache server-wide metadata cache for resolving index-table IDs and bucket
-     *     counts
-     * @return an unmodifiable list of encoders; empty if the main table has no indexes
-     */
-    static List<IndexReplicationEncoder> createAll(
-            TableInfo mainTableInfo,
-            TableBucket mainTableBucket,
-            TabletServerMetadataCache metadataCache) {
-
-        Schema schema = mainTableInfo.getSchema();
-        List<Schema.Index> indexes = schema.getIndexes();
-        if (indexes.isEmpty()) {
-            return Collections.emptyList();
+    static List<TableInfo> resolveIndexTables(
+            TableInfo mainTable, TabletServerMetadataCache cache) {
+        List<TableInfo> tables = new ArrayList<>(mainTable.getSchema().getIndexes().size());
+        for (Schema.Index index : mainTable.getSchema().getIndexes()) {
+            tables.add(resolveIndexTable(mainTable, index, cache));
         }
+        return tables;
+    }
 
-        int[] basePkColumnIndices = schema.getPrimaryKeyIndexes();
+    static List<IndexReplicationEncoder> createAll(
+            TableInfo mainTable, TableBucket bucket, List<TableInfo> indexTables) {
+        List<Schema.Index> indexes = mainTable.getSchema().getIndexes();
         List<IndexReplicationEncoder> encoders = new ArrayList<>(indexes.size());
-        for (Schema.Index index : indexes) {
-            encoders.add(
-                    createEncoder(
-                            index,
-                            mainTableInfo,
-                            mainTableBucket,
-                            basePkColumnIndices,
-                            metadataCache));
+        for (int i = 0; i < indexes.size(); i++) {
+            encoders.add(createEncoder(indexes.get(i), mainTable, bucket, indexTables.get(i)));
         }
         return Collections.unmodifiableList(encoders);
     }
@@ -217,8 +194,7 @@ final class IndexReplicationEncoder {
             Schema.Index index,
             TableInfo mainTableInfo,
             TableBucket sourceBucket,
-            int[] basePkColumnIndices,
-            TabletServerMetadataCache metadataCache) {
+            TableInfo indexTable) {
         Schema schema = mainTableInfo.getSchema();
         RowType mainRowType = mainTableInfo.getRowType();
         boolean partitioned = mainTableInfo.isPartitioned();
@@ -228,10 +204,7 @@ final class IndexReplicationEncoder {
                 "Source bucket partition identity must match the main table");
 
         int[] idxColumnIndices = schema.getColumnIndexes(index.getColumnNames());
-        int[] indexValueColumnIndices =
-                composeIndexValueColumnIndices(idxColumnIndices, basePkColumnIndices);
 
-        TableInfo indexTable = resolveIndexTable(mainTableInfo, index, metadataCache);
         long indexTableId = indexTable.getTableId();
         int indexBucketCount = indexTable.getNumBuckets();
         int indexSchemaId = indexTable.getSchemaId();
@@ -240,89 +213,69 @@ final class IndexReplicationEncoder {
                 new CompactedKeyEncoder(mainRowType, idxColumnIndices);
         FlussBucketingFunction bucketingFunction = new FlussBucketingFunction();
 
-        int storedColCount = indexValueColumnIndices.length;
-        int totalColCount = storedColCount + (partitioned ? 1 : 0);
-        DataType[] identityFieldTypes = new DataType[totalColCount];
+        Schema physicalSchema = indexTable.getSchema();
+        RowType physicalRowType = physicalSchema.getRowType();
+        int recordKindPosition =
+                physicalRowType.getFieldIndex(IndexTableUtils.RECORD_KIND_SYSTEM_COLUMN);
+        int routingKeyPosition =
+                physicalRowType.getFieldIndex(IndexTableUtils.ROUTING_KEY_SYSTEM_COLUMN);
+        int rowKeyPosition = physicalRowType.getFieldIndex(IndexTableUtils.ROW_KEY_SYSTEM_COLUMN);
+        int sourceProgressPosition =
+                physicalRowType.getFieldIndex(IndexTableUtils.SOURCE_PROGRESS_SYSTEM_COLUMN);
+        // The derived schema stores source columns first, followed by partition identity and system
+        // fields.
+        int storedColCount = partitioned ? recordKindPosition - 1 : recordKindPosition;
+        List<String> storedColumns = physicalSchema.getColumnNames().subList(0, storedColCount);
         InternalRow.FieldGetter[] valueFieldGetters = new InternalRow.FieldGetter[storedColCount];
         for (int i = 0; i < storedColCount; i++) {
-            int idxInMain = indexValueColumnIndices[i];
-            DataType type = mainRowType.getTypeAt(idxInMain);
-            identityFieldTypes[i] = type;
-            valueFieldGetters[i] = InternalRow.createFieldGetter(type, idxInMain);
+            int pos = mainRowType.getFieldIndex(storedColumns.get(i));
+            valueFieldGetters[i] = InternalRow.createFieldGetter(mainRowType.getTypeAt(pos), pos);
         }
-        if (partitioned) {
-            identityFieldTypes[storedColCount] = DataTypes.BIGINT().copy(false);
-        }
-
-        KvFormat indexKvFormat = KvFormat.COMPACTED;
-        CompactedKeyEncoder identityKeyEncoder =
-                new CompactedKeyEncoder(RowType.of(identityFieldTypes));
-        GenericRow identity = new GenericRow(totalColCount);
-
-        int recordKindPosition = totalColCount;
-        int routingKeyPosition = totalColCount + 1;
-        int rowKeyPosition = totalColCount + 2;
-        int sourceProgressPosition = totalColCount + 3;
-        DataType[] physicalFieldTypes = new DataType[totalColCount + 4];
-        for (int i = 0; i < storedColCount; i++) {
-            physicalFieldTypes[i] = identityFieldTypes[i].copy(true);
-        }
-        if (partitioned) {
-            physicalFieldTypes[storedColCount] = identityFieldTypes[storedColCount];
-        }
-        physicalFieldTypes[recordKindPosition] = DataTypes.TINYINT().copy(false);
-        physicalFieldTypes[routingKeyPosition] = DataTypes.BYTES().copy(false);
-        physicalFieldTypes[rowKeyPosition] = DataTypes.BYTES().copy(false);
-        physicalFieldTypes[sourceProgressPosition] = DataTypes.BIGINT();
-        RowType physicalRowType = RowType.of(physicalFieldTypes);
-        RowEncoder physicalRowEncoder = RowEncoder.create(indexKvFormat, physicalFieldTypes);
-        int[] physicalKeyIndices =
-                partitioned
-                        ? new int[] {
-                            recordKindPosition, routingKeyPosition, storedColCount, rowKeyPosition
-                        }
-                        : new int[] {recordKindPosition, routingKeyPosition, rowKeyPosition};
-        CompactedKeyEncoder physicalKeyEncoder =
-                new CompactedKeyEncoder(physicalRowType, physicalKeyIndices);
-        CompactedKeyEncoder physicalBucketKeyEncoder =
-                new CompactedKeyEncoder(
-                        physicalRowType, new int[] {recordKindPosition, routingKeyPosition});
+        CompactedKeyEncoder primaryKeySuffixEncoder =
+                CompactedKeyEncoder.createKeyEncoder(
+                        mainRowType,
+                        storedColumns.subList(idxColumnIndices.length, storedColCount));
+        KvFormat indexKvFormat = indexTable.getTableConfig().getKvFormat();
+        RowEncoder physicalRowEncoder = RowEncoder.create(indexKvFormat, physicalRowType);
+        KeyEncoder physicalKeyEncoder =
+                KeyEncoder.ofPrimaryKeyEncoder(
+                        physicalRowType,
+                        physicalSchema.getPrimaryKeyColumnNames(),
+                        indexTable.getTableConfig(),
+                        indexTable.isDefaultBucketKey());
+        KeyEncoder physicalBucketKeyEncoder =
+                KeyEncoder.ofBucketKeyEncoder(
+                        physicalRowType,
+                        indexTable.getBucketKeys(),
+                        indexTable.getTableConfig(),
+                        indexTable.isDefaultBucketKey(),
+                        physicalKeyEncoder);
         DataEntryEncoder dataEncoder =
                 row -> {
-                    try {
-                        for (int i = 0; i < valueFieldGetters.length; i++) {
-                            identity.setField(i, valueFieldGetters[i].getFieldOrNull(row));
-                        }
-                        if (partitioned) {
-                            identity.setField(storedColCount, partitionId);
-                        }
-                        byte[] routingKey = logicalIndexKeyEncoder.encodeKey(row);
-                        byte[] rowKey = identityKeyEncoder.encodeKey(identity);
-                        physicalRowEncoder.startNewRow();
-                        for (int i = 0; i < totalColCount; i++) {
-                            physicalRowEncoder.encodeField(i, identity.getField(i));
-                        }
-                        physicalRowEncoder.encodeField(recordKindPosition, DATA_RECORD_KIND);
-                        physicalRowEncoder.encodeField(routingKeyPosition, routingKey);
-                        physicalRowEncoder.encodeField(rowKeyPosition, rowKey);
-                        physicalRowEncoder.encodeField(sourceProgressPosition, null);
-                        BinaryRow value = physicalRowEncoder.finishRow();
-                        int targetBucket =
-                                bucketingFunction.bucketing(
-                                        physicalBucketKeyEncoder.encodeKey(value),
-                                        indexBucketCount);
-                        return new IndexReplicationEncoder.IndexEntry(
-                                physicalKeyEncoder.encodeKey(value), value, targetBucket);
-                    } finally {
-                        // Source fields may reference WAL pages; do not retain them between calls.
-                        for (int i = 0; i < totalColCount; i++) {
-                            identity.setField(i, null);
-                        }
+                    byte[] routingKey = logicalIndexKeyEncoder.encodeKey(row);
+                    byte[] rowKey = primaryKeySuffixEncoder.encodeKey(row);
+                    physicalRowEncoder.startNewRow();
+                    for (int i = 0; i < valueFieldGetters.length; i++) {
+                        physicalRowEncoder.encodeField(i, valueFieldGetters[i].getFieldOrNull(row));
                     }
+                    if (partitioned) {
+                        physicalRowEncoder.encodeField(storedColCount, partitionId);
+                    }
+                    physicalRowEncoder.encodeField(recordKindPosition, DATA_RECORD_KIND);
+                    physicalRowEncoder.encodeField(routingKeyPosition, routingKey);
+                    physicalRowEncoder.encodeField(rowKeyPosition, rowKey);
+                    physicalRowEncoder.encodeField(sourceProgressPosition, null);
+                    BinaryRow value = physicalRowEncoder.finishRow();
+                    int targetBucket =
+                            bucketingFunction.bucketing(
+                                    physicalBucketKeyEncoder.encodeKey(value), indexBucketCount);
+                    return new IndexReplicationEncoder.IndexEntry(
+                            physicalKeyEncoder.encodeKey(value), value, targetBucket);
                 };
 
-        byte[] sourceIdentity = encodeSourceBucket(sourceBucket);
-        ByteBuffer progressRoutingKey = ByteBuffer.allocate(Integer.BYTES);
+        byte[] sourceBucketKey =
+                ByteBuffer.allocate(Integer.BYTES).putInt(sourceBucket.getBucket()).array();
+        byte[] progressRoutingKey = new byte[0];
         ProgressEncoder progressEncoder =
                 (targetBucket, sourceEndOffset) -> {
                     checkArgument(
@@ -337,10 +290,9 @@ final class IndexReplicationEncoder {
                         physicalRowEncoder.encodeField(storedColCount, partitionId);
                     }
                     physicalRowEncoder.encodeField(recordKindPosition, PROGRESS_RECORD_KIND);
-                    // The row encoder copies the bytes before this buffer is reused.
-                    physicalRowEncoder.encodeField(
-                            routingKeyPosition, progressRoutingKey.putInt(0, targetBucket).array());
-                    physicalRowEncoder.encodeField(rowKeyPosition, sourceIdentity);
+                    // The request selects the target bucket; its local key needs no routing ID.
+                    physicalRowEncoder.encodeField(routingKeyPosition, progressRoutingKey);
+                    physicalRowEncoder.encodeField(rowKeyPosition, sourceBucketKey);
                     physicalRowEncoder.encodeField(sourceProgressPosition, sourceEndOffset);
                     BinaryRow value = physicalRowEncoder.finishRow();
                     return new IndexReplicationEncoder.IndexEntry(
@@ -358,60 +310,10 @@ final class IndexReplicationEncoder {
                 progressEncoder);
     }
 
-    private static byte[] encodeSourceBucket(TableBucket sourceBucket) {
-        boolean partitioned = sourceBucket.getPartitionId() != null;
-        ByteBuffer buffer =
-                ByteBuffer.allocate(
-                        Long.BYTES + 1 + (partitioned ? Long.BYTES : 0) + Integer.BYTES);
-        buffer.putLong(sourceBucket.getTableId());
-        buffer.put((byte) (partitioned ? 1 : 0));
-        if (partitioned) {
-            buffer.putLong(sourceBucket.getPartitionId());
-        }
-        buffer.putInt(sourceBucket.getBucket());
-        return buffer.array();
-    }
-
-    /**
-     * Compose index-value column indices: idx columns followed by base-PK columns, deduplicated.
-     */
-    private static int[] composeIndexValueColumnIndices(
-            int[] idxColumnIndices, int[] basePkColumnIndices) {
-        Set<Integer> seen = new HashSet<>();
-        int[] tmp = new int[idxColumnIndices.length + basePkColumnIndices.length];
-        int len = 0;
-        for (int i : idxColumnIndices) {
-            if (seen.add(i)) {
-                tmp[len++] = i;
-            }
-        }
-        for (int i : basePkColumnIndices) {
-            if (seen.add(i)) {
-                tmp[len++] = i;
-            }
-        }
-        int[] out = new int[len];
-        System.arraycopy(tmp, 0, out, 0, len);
-        return out;
-    }
-
-    private static TablePath indexTablePathFor(TableInfo mainTableInfo, String indexName) {
-        return TablePath.of(
-                mainTableInfo.getTablePath().getDatabaseName(),
-                IndexTableUtils.indexTableName(
-                        mainTableInfo.getTablePath().getTableName(), indexName));
-    }
-
     private static TableInfo resolveIndexTable(
             TableInfo mainTableInfo, Schema.Index index, TabletServerMetadataCache metadataCache) {
-        TablePath path = indexTablePathFor(mainTableInfo, index.getIndexName());
-        long cachedTableId =
-                metadataCache
-                        .getTableId(path)
-                        .orElseThrow(
-                                () ->
-                                        new IllegalStateException(
-                                                "Index Table " + path + " not in cache"));
+        TablePath path =
+                IndexTableUtils.indexTablePath(mainTableInfo.getTablePath(), index.getIndexName());
         TableMetadata metadata =
                 metadataCache
                         .getTableMetadata(path)
@@ -420,14 +322,6 @@ final class IndexReplicationEncoder {
                                         new IllegalStateException(
                                                 "Index Table " + path + " metadata not in cache"));
         TableInfo indexTableInfo = metadata.getTableInfo();
-        if (cachedTableId != indexTableInfo.getTableId()) {
-            throw invalidMetadata(
-                    path,
-                    "table id "
-                            + cachedTableId
-                            + " from the path cache, but metadata contains "
-                            + indexTableInfo.getTableId());
-        }
         validateIndexTable(mainTableInfo, index, path, indexTableInfo);
         return indexTableInfo;
     }
@@ -451,65 +345,36 @@ final class IndexReplicationEncoder {
                         mainTableInfo.toTableDescriptor(), mainTableInfo.getTableId(), index);
         // The main-table bucket count supplies only the creation-time default.
         Integer configuredBucketCount = index.getBucketCount().orElse(null);
-        if (configuredBucketCount != null
-                && indexTableInfo.getNumBuckets() != configuredBucketCount) {
-            throw invalidMetadata(
-                    path,
-                    "bucket count "
-                            + configuredBucketCount
-                            + " but found "
-                            + indexTableInfo.getNumBuckets());
+        if (configuredBucketCount != null) {
+            checkMetadata(
+                    path, "bucket count", configuredBucketCount, indexTableInfo.getNumBuckets());
         }
-        if (!indexTableInfo.getBucketKeys().equals(expected.getBucketKeys())) {
-            throw invalidMetadata(
-                    path,
-                    "bucket keys "
-                            + expected.getBucketKeys()
-                            + " but found "
-                            + indexTableInfo.getBucketKeys());
-        }
+        checkMetadata(
+                path, "bucket keys", expected.getBucketKeys(), indexTableInfo.getBucketKeys());
         if (!indexTableInfo.getSchema().equals(expected.getSchema())) {
             throw invalidMetadata(path, "a schema different from the derived Index Table schema");
         }
         TableConfig expectedConfig =
                 new TableConfig(Configuration.fromMap(expected.getProperties()));
-        if (indexTableInfo.getTableConfig().getKvFormat() != expectedConfig.getKvFormat()) {
-            throw invalidMetadata(
-                    path,
-                    "KV format "
-                            + expectedConfig.getKvFormat()
-                            + " but found "
-                            + indexTableInfo.getTableConfig().getKvFormat());
-        }
-        LogFormat actualLogFormat = indexTableInfo.getTableConfig().getLogFormat();
-        if (actualLogFormat != expectedConfig.getLogFormat()) {
-            throw invalidMetadata(
-                    path,
-                    "log format "
-                            + expectedConfig.getLogFormat()
-                            + " but found "
-                            + actualLogFormat);
-        }
-        ChangelogImage actualChangelogImage = indexTableInfo.getTableConfig().getChangelogImage();
-        if (actualChangelogImage != expectedConfig.getChangelogImage()) {
-            throw invalidMetadata(
-                    path,
-                    "changelog image "
-                            + expectedConfig.getChangelogImage()
-                            + " but found "
-                            + actualChangelogImage);
-        }
-        int expectedKvFormatVersion =
-                Integer.parseInt(
-                        expected.getProperties().get(ConfigOptions.TABLE_KV_FORMAT_VERSION.key()));
-        int actualKvFormatVersion = indexTableInfo.getTableConfig().getKvFormatVersion().orElse(0);
-        if (actualKvFormatVersion != expectedKvFormatVersion) {
-            throw invalidMetadata(
-                    path,
-                    "KV format version "
-                            + expectedKvFormatVersion
-                            + " but found "
-                            + actualKvFormatVersion);
+        TableConfig actual = indexTableInfo.getTableConfig();
+        checkMetadata(path, "KV format", expectedConfig.getKvFormat(), actual.getKvFormat());
+        checkMetadata(path, "log format", expectedConfig.getLogFormat(), actual.getLogFormat());
+        checkMetadata(
+                path,
+                "changelog image",
+                expectedConfig.getChangelogImage(),
+                actual.getChangelogImage());
+        checkMetadata(
+                path,
+                "KV format version",
+                expectedConfig.getKvFormatVersion().get(),
+                actual.getKvFormatVersion().orElse(0));
+    }
+
+    private static void checkMetadata(
+            TablePath path, String field, Object expected, Object actual) {
+        if (!expected.equals(actual)) {
+            throw invalidMetadata(path, field + " " + expected + " but found " + actual);
         }
     }
 

@@ -302,21 +302,25 @@ public class RemoteLogManager implements Closeable {
         return remoteLogTablet(tableBucket).relevantRemoteLogSegmentsForFetchV0(offset);
     }
 
-    /** Returns FetchLog v0 metadata for complete remote files below an exclusive offset bound. */
+    /** Returns remote segments up to the read bound, optionally including the boundary file. */
     public @Nullable RemoteLogFetchInfo fetchLogFromRemote(
-            Replica replica, long fetchOffset, long maxOffset) {
+            Replica replica, long fetchOffset, long maxOffset, boolean allowPartialFile) {
         if (fetchOffset >= maxOffset) {
             return null;
         }
         List<RemoteLogSegment> segments =
                 relevantRemoteLogSegmentsForFetchV0(replica.getTableBucket(), fetchOffset);
-        // FetchLog v0 clients consume whole files without an exclusive offset bound. Followers
-        // pass Long.MAX_VALUE so replication remains independent of sync index progress.
+        // Readers requesting SYNC_INDEX stop at the reported watermark within the last file.
+        // Followers use an unbounded offset, so they can still copy uncommitted records.
         if (!segments.isEmpty()
                 && segments.get(segments.size() - 1).remoteLogEndOffset() > maxOffset) {
             segments =
                     segments.stream()
-                            .filter(segment -> segment.remoteLogEndOffset() <= maxOffset)
+                            .filter(
+                                    segment ->
+                                            allowPartialFile
+                                                    ? segment.remoteLogStartOffset() < maxOffset
+                                                    : segment.remoteLogEndOffset() <= maxOffset)
                             .collect(Collectors.toList());
         }
         if (segments.isEmpty()) {

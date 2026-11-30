@@ -28,10 +28,12 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.log.FetchIsolation;
 import org.apache.fluss.server.log.FetchParams;
+import org.apache.fluss.server.log.FetchParamsBuilder;
 import org.apache.fluss.server.log.ListOffsetsParam;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.replica.delay.DelayedTableBucketKey;
@@ -72,20 +74,32 @@ class SyncIndexLogFetchTest extends ReplicaTestBase {
     }
 
     @Test
-    void testClientFetchStopsAtSyncProgressWhileFollowerAndIndexReadsContinue() throws Exception {
+    void testSyncFetchStopsAtIndexProgressWhileOtherReadsContinue() throws Exception {
         Replica replica = createReplica(IndexVisibility.SYNC);
         addMultiSegmentsToLogTablet(replica.getLogTablet(), 2);
         replica.advanceIndexProgress(10L, 0L);
 
-        FetchLogResultForBucket clientResult = fetch(-1, 0L, FetchLogReadPreference.LOCAL_FIRST);
+        FetchLogResultForBucket clientResult =
+                fetch(-1, 0L, FetchLogReadPreference.LOCAL_FIRST, ReadMode.SYNC_INDEX);
         assertThat(clientResult.records().batches())
                 .allSatisfy(batch -> assertThat(batch.nextLogOffset()).isLessThanOrEqualTo(10L));
         assertThat(clientResult.records().sizeInBytes()).isPositive();
-        assertThat(fetch(-1, 10L, FetchLogReadPreference.LOCAL_FIRST).records().sizeInBytes())
+        assertThat(
+                        fetch(-1, 10L, FetchLogReadPreference.LOCAL_FIRST, ReadMode.SYNC_INDEX)
+                                .records()
+                                .sizeInBytes())
                 .isZero();
+        FetchLogResultForBucket ordinary =
+                fetch(-1, 10L, FetchLogReadPreference.LOCAL_FIRST, ReadMode.HIGH_WATERMARK);
+        assertThat(ordinary.records().sizeInBytes()).isPositive();
+        assertThat(ordinary.getHighWatermark()).isEqualTo(20L);
 
         FetchLogResultForBucket followerResult =
-                fetch(FOLLOWER_ID, 10L, FetchLogReadPreference.LOCAL_FIRST);
+                fetch(
+                        FOLLOWER_ID,
+                        10L,
+                        FetchLogReadPreference.LOCAL_FIRST,
+                        ReadMode.HIGH_WATERMARK);
         assertThat(followerResult.records().sizeInBytes()).isPositive();
         assertThat(followerResult.getHighWatermark()).isEqualTo(20L);
         assertThat(
@@ -93,7 +107,7 @@ class SyncIndexLogFetchTest extends ReplicaTestBase {
                                 remoteLogManager,
                                 new ListOffsetsParam(
                                         -1, ListOffsetsParam.LATEST_OFFSET_TYPE, null)))
-                .isEqualTo(10L);
+                .isEqualTo(20L);
         assertThat(
                         replica.getOffset(
                                 remoteLogManager,
@@ -101,7 +115,8 @@ class SyncIndexLogFetchTest extends ReplicaTestBase {
                                         FOLLOWER_ID, ListOffsetsParam.LATEST_OFFSET_TYPE, null)))
                 .isEqualTo(20L);
         replica.advanceIndexProgress(15L, 0L);
-        FetchLogResultForBucket partialSegment = fetch(-1, 10L, FetchLogReadPreference.LOCAL_FIRST);
+        FetchLogResultForBucket partialSegment =
+                fetch(-1, 10L, FetchLogReadPreference.LOCAL_FIRST, ReadMode.SYNC_INDEX);
         assertThat(partialSegment.records().sizeInBytes()).isPositive();
         assertThat(partialSegment.records().batches())
                 .allSatisfy(batch -> assertThat(batch.nextLogOffset()).isLessThanOrEqualTo(15L));
@@ -115,23 +130,25 @@ class SyncIndexLogFetchTest extends ReplicaTestBase {
 
     @Test
     void testDelayedClientFetchWakesOnlyAfterSyncProgressAdvances() throws Exception {
-        Replica replica = createReplica(IndexVisibility.SYNC);
-        addMultiSegmentsToLogTablet(replica.getLogTablet(), 1);
+        Replica replica = createReplica(IndexVisibility.SYNC, IndexVisibility.ASYNC);
+        addMultiSegmentsToLogTablet(replica.getLogTablet(), 2);
+        replica.advanceIndexProgress(10L, 0L);
         CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> response =
                 new CompletableFuture<>();
         replicaManager.fetchLogRecords(
-                new FetchParams(-1, Integer.MAX_VALUE, 1, Duration.ofMinutes(3).toMillis()),
-                Collections.singletonMap(BUCKET, new FetchReqInfo(TABLE_ID, 0L, Integer.MAX_VALUE)),
+                delayedSyncFetch(FetchLogReadPreference.LOCAL_FIRST),
+                Collections.singletonMap(
+                        BUCKET, new FetchReqInfo(TABLE_ID, 10L, Integer.MAX_VALUE)),
                 null,
                 response::complete);
         assertThat(response).isNotDone();
-        replica.advanceIndexProgress(0L, 10L);
+        replica.advanceIndexProgress(10L, 10L);
         replicaManager
                 .getDelayedFetchLogManager()
                 .checkAndComplete(new DelayedTableBucketKey(BUCKET));
         assertThat(response).isNotDone();
 
-        replica.advanceIndexProgress(10L, 10L);
+        replica.advanceIndexProgress(20L, 10L);
         assertThat(response.get(10, TimeUnit.SECONDS).get(BUCKET).records().sizeInBytes())
                 .isPositive();
     }
@@ -145,7 +162,7 @@ class SyncIndexLogFetchTest extends ReplicaTestBase {
         CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> response =
                 new CompletableFuture<>();
         replicaManager.fetchLogRecords(
-                new FetchParams(-1, Integer.MAX_VALUE, 1, Duration.ofMinutes(3).toMillis()),
+                delayedSyncFetch(FetchLogReadPreference.LOCAL_FIRST),
                 Collections.singletonMap(BUCKET, new FetchReqInfo(TABLE_ID, 0L, Integer.MAX_VALUE)),
                 null,
                 result -> {
@@ -161,20 +178,22 @@ class SyncIndexLogFetchTest extends ReplicaTestBase {
             // run inline on the index progress publisher, which can hold the replicator lock.
             progress.get(10, TimeUnit.SECONDS);
             assertThat(response).isNotDone();
-            assertThat(
-                            replica.makeFollower(
-                                    new NotifyLeaderAndIsrData(
-                                            PhysicalTablePath.of(TABLE_PATH),
-                                            BUCKET,
-                                            Arrays.asList(TABLET_SERVER_ID, FOLLOWER_ID),
-                                            new LeaderAndIsr(
-                                                    FOLLOWER_ID,
-                                                    1,
-                                                    Collections.singletonList(FOLLOWER_ID),
-                                                    Collections.emptyList(),
-                                                    INITIAL_COORDINATOR_EPOCH,
-                                                    1))))
-                    .isTrue();
+            CompletableFuture<Boolean> demotion =
+                    CompletableFuture.supplyAsync(
+                            () ->
+                                    replica.makeFollower(
+                                            new NotifyLeaderAndIsrData(
+                                                    PhysicalTablePath.of(TABLE_PATH),
+                                                    BUCKET,
+                                                    Arrays.asList(TABLET_SERVER_ID, FOLLOWER_ID),
+                                                    new LeaderAndIsr(
+                                                            FOLLOWER_ID,
+                                                            1,
+                                                            Collections.singletonList(FOLLOWER_ID),
+                                                            Collections.emptyList(),
+                                                            INITIAL_COORDINATOR_EPOCH,
+                                                            1))));
+            assertThat(demotion.get(10, TimeUnit.SECONDS)).isTrue();
         } finally {
             releaseCallback.complete(null);
             progress.get(10, TimeUnit.SECONDS);
@@ -189,13 +208,17 @@ class SyncIndexLogFetchTest extends ReplicaTestBase {
             throws Exception {
         Replica replica = createReplica(hasAsyncIndex ? IndexVisibility.ASYNC : null);
         addMultiSegmentsToLogTablet(replica.getLogTablet(), 1);
-        assertThat(fetch(-1, 0L, FetchLogReadPreference.LOCAL_FIRST).records().sizeInBytes())
-                .isPositive();
+        for (ReadMode mode : ReadMode.values()) {
+            FetchLogResultForBucket result =
+                    fetch(-1, 0L, FetchLogReadPreference.LOCAL_FIRST, mode);
+            assertThat(result.records().sizeInBytes()).isPositive();
+            assertThat(result.getHighWatermark()).isEqualTo(10L);
+        }
     }
 
     @ParameterizedTest
     @EnumSource(FetchLogReadPreference.class)
-    void testRemoteClientFetchDoesNotExposeUnindexedSegments(FetchLogReadPreference preference)
+    void testRemoteSyncFetchReportsBoundWithinTheLastSegment(FetchLogReadPreference preference)
             throws Exception {
         Replica replica = createReplica(IndexVisibility.SYNC);
         LogTablet log = replica.getLogTablet();
@@ -207,47 +230,72 @@ class SyncIndexLogFetchTest extends ReplicaTestBase {
         log.deleteSegmentsAlreadyExistsInRemote();
         assertThat(log.localLogStartOffset()).isGreaterThan(15L);
 
-        assertThat(fetch(-1, 0L, preference).records().sizeInBytes()).isZero();
+        assertThat(fetch(-1, 0L, preference, ReadMode.SYNC_INDEX).records().sizeInBytes()).isZero();
+        assertThat(
+                        fetch(-1, 0L, preference, ReadMode.HIGH_WATERMARK)
+                                .remoteLogFetchInfo()
+                                .remoteLogSegmentList())
+                .hasSize(4);
         CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> response =
                 new CompletableFuture<>();
         replicaManager.fetchLogRecords(
-                new FetchParams(
-                        -1,
-                        true,
-                        Integer.MAX_VALUE,
-                        1,
-                        Duration.ofMinutes(3).toMillis(),
-                        null,
-                        preference),
+                delayedSyncFetch(preference),
                 Collections.singletonMap(BUCKET, new FetchReqInfo(TABLE_ID, 0L, Integer.MAX_VALUE)),
                 null,
                 response::complete);
         assertThat(response).isNotDone();
         replica.advanceIndexProgress(15L, 0L);
         assertThat(response.get(10, TimeUnit.SECONDS).get(BUCKET).fetchFromRemote()).isTrue();
-        FetchLogResultForBucket result = fetch(-1, 0L, preference);
-        assertThat(result.fetchFromRemote()).isTrue();
-        assertThat(result.remoteLogFetchInfo().remoteLogSegmentList()).hasSize(1);
+        FetchLogResultForBucket result = fetch(-1, 0L, preference, ReadMode.SYNC_INDEX);
+        assertThat(result.getHighWatermark()).isEqualTo(15L);
         assertThat(result.remoteLogFetchInfo().remoteLogSegmentList())
-                .allSatisfy(
-                        segment ->
-                                assertThat(segment.remoteLogEndOffset()).isLessThanOrEqualTo(15L));
-        assertThat(fetch(-1, 10L, preference).records().sizeInBytes()).isZero();
+                .hasSize(2)
+                .last()
+                .satisfies(
+                        segment -> {
+                            assertThat(segment.remoteLogStartOffset()).isEqualTo(10L);
+                            assertThat(segment.remoteLogEndOffset()).isEqualTo(20L);
+                        });
+        assertThat(fetch(-1, 10L, preference, ReadMode.SYNC_INDEX).fetchFromRemote()).isTrue();
+        assertThat(fetch(-1, 15L, preference, ReadMode.SYNC_INDEX).records().sizeInBytes())
+                .isZero();
 
-        FetchLogResultForBucket followerResult = fetch(FOLLOWER_ID, 0L, preference);
+        FetchLogResultForBucket followerResult =
+                fetch(FOLLOWER_ID, 0L, preference, ReadMode.HIGH_WATERMARK);
         assertThat(followerResult.remoteLogFetchInfo().remoteLogSegmentList()).hasSize(4);
         assertThat(followerResult.getHighWatermark()).isEqualTo(50L);
         replica.advanceIndexProgress(40L, 0L);
-        assertThat(fetch(-1, 10L, preference).remoteLogFetchInfo().remoteLogSegmentList())
+        assertThat(
+                        fetch(-1, 10L, preference, ReadMode.SYNC_INDEX)
+                                .remoteLogFetchInfo()
+                                .remoteLogSegmentList())
                 .hasSize(3);
     }
 
+    private static FetchParams delayedSyncFetch(FetchLogReadPreference preference) {
+        return new FetchParamsBuilder(-1, Integer.MAX_VALUE)
+                .withMinFetchBytes(1)
+                .withMaxWaitMs(Duration.ofMinutes(3).toMillis())
+                .withReadMode(ReadMode.SYNC_INDEX)
+                .withReadPreference(preference)
+                .build();
+    }
+
     private Replica createReplica(@Nullable IndexVisibility visibility) throws Exception {
+        return createReplica(visibility, null);
+    }
+
+    private Replica createReplica(
+            @Nullable IndexVisibility visibility, @Nullable IndexVisibility second)
+            throws Exception {
         Schema.Builder schema =
                 Schema.newBuilder().fromColumns(DATA1_SCHEMA_PK.getColumns()).primaryKey("a");
         if (visibility != null) {
             schema.index(
                     "idx_b", IndexType.SECONDARY, Collections.singletonList("b"), visibility, 3);
+        }
+        if (second != null) {
+            schema.index("idx_a", IndexType.SECONDARY, Collections.singletonList("a"), second, 3);
         }
         registerTableInZkClient(
                 TABLE_PATH,
@@ -267,9 +315,12 @@ class SyncIndexLogFetchTest extends ReplicaTestBase {
     }
 
     private FetchLogResultForBucket fetch(
-            int replicaId, long offset, FetchLogReadPreference preference) {
+            int replicaId, long offset, FetchLogReadPreference preference, ReadMode mode) {
         FetchParams params =
-                new FetchParams(replicaId, true, Integer.MAX_VALUE, -1, -1, null, preference);
+                new FetchParamsBuilder(replicaId, Integer.MAX_VALUE)
+                        .withReadMode(mode)
+                        .withReadPreference(preference)
+                        .build();
         FetchLogResultForBucket result =
                 replicaManager
                         .readFromLog(

@@ -1955,7 +1955,8 @@ public class ConfigOptions {
                     .intType()
                     .defaultValue(1024)
                     .withDescription(
-                            "Maximum candidates read by one secondary-index lookup before deduplication and main-table validation. "
+                            "Maximum first-hop candidates for one secondary-index lookup after filtering locally tombstoned partitions, "
+                                    + "before deduplication and main-table validation. "
                                     + "Exceeding this limit fails the lookup without returning partial results. "
                                     + "Only secondary-index lookups are affected. The value must be positive.");
 

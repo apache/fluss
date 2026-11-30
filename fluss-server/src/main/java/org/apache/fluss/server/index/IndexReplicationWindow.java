@@ -25,7 +25,7 @@ import java.util.Collections;
 import java.util.Set;
 
 /**
- * A deterministic replication window produced by a single {@link IndexReplicator#poll()} cycle.
+ * A deterministic replication window produced by a single {@link IndexReplicator} scheduling cycle.
  *
  * <p>The offset is a property of the window, not of any individual {@link IndexBatch}. A window
  * covers the half-open WAL offset range {@code [windowStart, windowEndOffset)} for exactly one
@@ -46,10 +46,8 @@ final class IndexReplicationWindow {
 
     private final IndexReplicationState index;
     private final long windowEndOffset;
-    private final int expectedBatchCount;
     private int remaining;
     private final IndexReplicator owner;
-    private final IndexReplicationRetryState retry;
     private Set<TableBucket> targetBuckets = Collections.emptySet();
     private volatile boolean admitted;
     private long admittedPayloadBytes;
@@ -57,17 +55,10 @@ final class IndexReplicationWindow {
     private volatile boolean failed;
 
     IndexReplicationWindow(
-            IndexReplicationState index,
-            long windowEndOffset,
-            int batchCount,
-            IndexReplicator owner) {
+            IndexReplicationState index, long windowEndOffset, IndexReplicator owner) {
         this.index = index;
         this.windowEndOffset = windowEndOffset;
-        this.expectedBatchCount = batchCount;
-        this.remaining = batchCount;
         this.owner = owner;
-        this.retry = index.retryState();
-        this.admitted = false;
     }
 
     IndexReplicationState index() {
@@ -83,29 +74,26 @@ final class IndexReplicationWindow {
         return owner.sourceBucket();
     }
 
-    /** Whether the producing replicator has been closed. */
-    boolean isOwnerClosed() {
-        return owner.isClosed();
+    boolean acceptsBatches() {
+        return !terminal && !owner.isClosed();
     }
 
     /**
      * Retires this window without notifying its owner, when its owner is closed or construction is
      * abandoned or its retained payload is yielded after sustained failures.
      */
-    boolean tryRetire() {
-        synchronized (this) {
-            if (terminal) {
-                return false;
-            }
-            terminal = true;
-            return true;
+    synchronized boolean tryRetire() {
+        if (terminal) {
+            return false;
         }
+        terminal = true;
+        return true;
     }
 
     synchronized void onFailure() {
-        if (!terminal && !owner.isClosed()) {
+        if (acceptsBatches()) {
             failed = true;
-            retry.onFailure();
+            index.retryState().onFailure();
         }
     }
 
@@ -114,7 +102,7 @@ final class IndexReplicationWindow {
     }
 
     boolean isReadyForSend() {
-        return retry.remainingDelayNanos() == 0;
+        return index.retryState().remainingDelayNanos() == 0;
     }
 
     synchronized boolean isAcknowledged() {
@@ -131,6 +119,7 @@ final class IndexReplicationWindow {
 
     synchronized void markAdmitted(long payloadBytes, Set<TableBucket> targetBuckets) {
         this.targetBuckets = targetBuckets;
+        remaining = targetBuckets.size();
         admittedPayloadBytes = payloadBytes;
         admitted = true;
     }
@@ -139,29 +128,19 @@ final class IndexReplicationWindow {
         return targetBuckets;
     }
 
-    int expectedBatchCount() {
-        return expectedBatchCount;
-    }
-
     /**
      * Acknowledge one batch belonging to this window. When the last outstanding batch is
      * acknowledged, the window is complete and the owning replicator's pushed offset is advanced.
      */
     void onBatchAcked() {
-        boolean completed = false;
-        long completedBytes = 0L;
+        long completedBytes;
         synchronized (this) {
-            if (terminal) {
+            if (terminal || --remaining != 0) {
                 return;
             }
-            if (--remaining == 0) {
-                completedBytes = admittedPayloadBytes;
-                terminal = true;
-                completed = true;
-            }
+            terminal = true;
+            completedBytes = admittedPayloadBytes;
         }
-        if (completed) {
-            owner.onWindowComplete(this, completedBytes);
-        }
+        owner.onWindowComplete(this, completedBytes);
     }
 }

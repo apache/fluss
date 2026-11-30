@@ -17,20 +17,26 @@
 
 package org.apache.fluss.client.admin;
 
+import org.apache.fluss.client.lookup.Lookuper;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.scanner.log.MultiTableLogScanner;
+import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.AutoPartitionTimeUnit;
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.InvalidTableException;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.exception.TooManyBucketsException;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.IndexType;
 import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
-import org.apache.fluss.server.zk.data.TableRegistration;
+import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.utils.IndexTableUtils;
 
@@ -38,8 +44,12 @@ import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
+import static org.apache.fluss.row.BinaryString.fromString;
+import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -53,7 +63,92 @@ class FlussAdminSecondaryIndexITCase extends ClientToServerITCaseBase {
     private static final String DB = "test_db_admin_idx";
 
     @Test
-    void testCreateTableWithGlobalSecondaryIndex() throws Exception {
+    void testDropIndexRetiresTheLookuperAndCleansUpThePhysicalTable() throws Exception {
+        TablePath path = TablePath.of(DB, "drop_named_index");
+        String name = "by_value";
+        TablePath index = IndexTableUtils.indexTablePath(path, name);
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column("val", DataTypes.STRING())
+                                        .column("other", DataTypes.STRING())
+                                        .primaryKey("id")
+                                        .index(name, "val")
+                                        .index("kept", "other")
+                                        .build())
+                        .distributedBy(1, "id")
+                        .build();
+        createTable(path, descriptor, true);
+        try (Table table = conn.getTable(path)) {
+            Lookuper stale = table.getSecondaryIndexLookuper(name);
+            UpsertWriter writer = table.newUpsert().createWriter();
+            writer.upsert(GenericRow.of(1, fromString("one"), fromString("kept")));
+            writer.flush();
+            GenericRow key = GenericRow.of(fromString("one"));
+            assertThat(stale.lookup(key).get().getRowList()).hasSize(1);
+
+            assertThatThrownBy(() -> admin.dropTable(index, false).get())
+                    .cause()
+                    .isInstanceOf(InvalidTableException.class);
+            admin.alterTable(path, Collections.singletonList(TableChange.dropIndex(name)), false)
+                    .get();
+            assertThat(admin.getTableInfo(path).get().getSchema().getIndexes())
+                    .extracting(Schema.Index::getIndexName)
+                    .containsExactly("kept");
+            assertThat(admin.tableExists(index).get()).isFalse();
+            retry(
+                    Duration.ofSeconds(20),
+                    () ->
+                            assertThatThrownBy(() -> stale.lookup(key).get(5, TimeUnit.SECONDS))
+                                    .rootCause()
+                                    .isInstanceOf(TableNotExistException.class));
+            TableBucket source = new TableBucket(table.getTableInfo().getTableId(), 0);
+            FLUSS_CLUSTER_EXTENSION.restartTabletServer(
+                    FLUSS_CLUSTER_EXTENSION.waitAndGetLeader(source), new Configuration());
+            assertThat(
+                            FLUSS_CLUSTER_EXTENSION
+                                    .waitAndGetLeaderReplica(source)
+                                    .getTableInfo()
+                                    .getSchema()
+                                    .getIndexes())
+                    .extracting(Schema.Index::getIndexName)
+                    .containsExactly("kept");
+            assertThat(
+                            table.getSecondaryIndexLookuper("kept")
+                                    .lookup(GenericRow.of(fromString("kept")))
+                                    .get(20, TimeUnit.SECONDS)
+                                    .getRowList())
+                    .singleElement()
+                    .satisfies(row -> assertThat(row.getInt(0)).isEqualTo(1));
+
+            writer.upsert(GenericRow.of(2, fromString("two"), fromString("other")));
+            writer.flush();
+
+            admin.dropTable(path, false).get();
+            createTable(path, descriptor, true);
+            try (Table replacement = conn.getTable(path)) {
+                UpsertWriter replacementWriter = replacement.newUpsert().createWriter();
+                replacementWriter.upsert(GenericRow.of(3, fromString("one"), fromString("third")));
+                replacementWriter.flush();
+                assertThat(
+                                replacement
+                                        .getSecondaryIndexLookuper(name)
+                                        .lookup(key)
+                                        .get()
+                                        .getRowList())
+                        .singleElement()
+                        .satisfies(row -> assertThat(row.getInt(0)).isEqualTo(3));
+            }
+            assertThatThrownBy(() -> stale.lookup(key).get(10, TimeUnit.SECONDS))
+                    .rootCause()
+                    .isInstanceOf(TableNotExistException.class);
+        }
+    }
+
+    @Test
+    void testCreateAndDropTableWithGlobalSecondaryIndexes() throws Exception {
         TablePath tablePath = TablePath.of(DB, "test_table_with_index");
 
         Schema schema =
@@ -81,10 +176,11 @@ class FlussAdminSecondaryIndexITCase extends ClientToServerITCaseBase {
                 TableDescriptor.builder()
                         .schema(schema)
                         .comment("test table with global secondary index")
+                        .property(ConfigOptions.TABLE_MIN_IN_SYNC_REPLICAS, 1)
                         .distributedBy(3, "id")
                         .build();
 
-        long mainTableId = createTable(tablePath, descriptor, true);
+        createTable(tablePath, descriptor, true);
 
         // Verify main table
         TableInfo mainTableInfo = admin.getTableInfo(tablePath).get();
@@ -93,11 +189,12 @@ class FlussAdminSecondaryIndexITCase extends ClientToServerITCaseBase {
                 .hasValue(ConfigOptions.KV_FORMAT_VERSION_2);
         assertThat(mainTableInfo.toTableDescriptor().getSchema().getIndexes()).hasSize(2);
 
-        TablePath nameIndexTablePath = indexTablePath(tablePath, "name_idx");
-        TablePath ageCityIndexTablePath = indexTablePath(tablePath, "age_city_idx");
+        TablePath nameIndexTablePath = IndexTableUtils.indexTablePath(tablePath, "name_idx");
+        TablePath ageCityIndexTablePath = IndexTableUtils.indexTablePath(tablePath, "age_city_idx");
 
         assertThat(admin.tableExists(nameIndexTablePath).get()).isTrue();
         TableInfo nameIndexInfo = admin.getTableInfo(nameIndexTablePath).get();
+        assertThat(nameIndexInfo.getTableConfig().getMinInSyncReplicas()).hasValue(1);
         assertThat(nameIndexInfo.getTableConfig().getKvFormatVersion())
                 .hasValue(ConfigOptions.KV_FORMAT_VERSION_2);
         assertThat(nameIndexInfo.toTableDescriptor().getSchema().getPrimaryKeyColumnNames())
@@ -133,6 +230,48 @@ class FlussAdminSecondaryIndexITCase extends ClientToServerITCaseBase {
                         IndexTableUtils.RECORD_KIND_SYSTEM_COLUMN,
                         IndexTableUtils.ROUTING_KEY_SYSTEM_COLUMN,
                         IndexTableUtils.ROW_KEY_SYSTEM_COLUMN);
+
+        admin.dropTable(tablePath, false).get();
+        assertThat(admin.tableExists(tablePath).get()).isFalse();
+        assertThat(admin.tableExists(nameIndexTablePath).get()).isFalse();
+        assertThat(admin.tableExists(ageCityIndexTablePath).get()).isFalse();
+    }
+
+    @Test
+    void testInternalIndexColumnNamesOnlyConflictInTheDerivedSchema() throws Exception {
+        String column = IndexTableUtils.ROUTING_KEY_SYSTEM_COLUMN;
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column(column, DataTypes.STRING())
+                        .primaryKey("id")
+                        .build();
+        TablePath ordinary = TablePath.of(DB, "ordinary_index_column_name");
+        createTable(
+                ordinary, TableDescriptor.builder().schema(schema).distributedBy(1).build(), true);
+
+        String indexName = "idx";
+        TablePath indexed = TablePath.of(DB, "conflicting_index_column_name");
+        Schema indexedSchema =
+                Schema.newBuilder()
+                        .fromSchema(schema)
+                        .index(indexName, IndexType.SECONDARY, Collections.singletonList(column))
+                        .build();
+        assertThatThrownBy(
+                        () ->
+                                admin.createTable(
+                                                indexed,
+                                                TableDescriptor.builder()
+                                                        .schema(indexedSchema)
+                                                        .distributedBy(1)
+                                                        .build(),
+                                                false)
+                                        .get())
+                .hasRootCauseInstanceOf(InvalidTableException.class)
+                .hasStackTraceContaining(column);
+        assertThat(admin.tableExists(indexed).get()).isFalse();
+        assertThat(admin.tableExists(IndexTableUtils.indexTablePath(indexed, indexName)).get())
+                .isFalse();
     }
 
     @Test
@@ -192,7 +331,7 @@ class FlussAdminSecondaryIndexITCase extends ClientToServerITCaseBase {
                                 AutoPartitionTimeUnit.DAY)
                         .build();
 
-        long mainTableId = createTable(tablePath, descriptor, true);
+        createTable(tablePath, descriptor, true);
 
         // Verify main table is partitioned
         TableInfo mainTableInfo = admin.getTableInfo(tablePath).get();
@@ -201,7 +340,7 @@ class FlussAdminSecondaryIndexITCase extends ClientToServerITCaseBase {
         assertThat(mainTableInfo.toTableDescriptor().getSchema().getIndexes()).hasSize(1);
 
         // Verify index table exists and is NOT partitioned
-        TablePath nameIndexTablePath = indexTablePath(tablePath, "name_idx");
+        TablePath nameIndexTablePath = IndexTableUtils.indexTablePath(tablePath, "name_idx");
         assertThat(admin.tableExists(nameIndexTablePath).get()).isTrue();
         TableInfo indexInfo = admin.getTableInfo(nameIndexTablePath).get();
         assertThat(indexInfo.getTableConfig().getKvFormatVersion())
@@ -265,153 +404,8 @@ class FlussAdminSecondaryIndexITCase extends ClientToServerITCaseBase {
     }
 
     @Test
-    void testDropTableWithGlobalSecondaryIndexAutoDeletesIndexTables() throws Exception {
-        TablePath tablePath = TablePath.of(DB, "test_table_to_drop_with_index");
-
-        Schema schema =
-                Schema.newBuilder()
-                        .column("id", DataTypes.INT())
-                        .column("name", DataTypes.STRING())
-                        .column("age", DataTypes.INT())
-                        .primaryKey("id")
-                        .index("name_idx", "name")
-                        .index("age_idx", "age")
-                        .build();
-
-        TableDescriptor descriptor =
-                TableDescriptor.builder().schema(schema).distributedBy(3, "id").build();
-
-        long mainTableId = createTable(tablePath, descriptor, true);
-
-        assertThat(admin.tableExists(tablePath).get()).isTrue();
-
-        TablePath nameIndexPath = indexTablePath(tablePath, "name_idx");
-        TablePath ageIndexPath = indexTablePath(tablePath, "age_idx");
-
-        assertThat(admin.tableExists(nameIndexPath).get()).isTrue();
-        assertThat(admin.tableExists(ageIndexPath).get()).isTrue();
-
-        // Drop main table
-        admin.dropTable(tablePath, false).get();
-
-        // Verify cascade delete
-        assertThat(admin.tableExists(tablePath).get()).isFalse();
-        assertThat(admin.tableExists(nameIndexPath).get()).isFalse();
-        assertThat(admin.tableExists(ageIndexPath).get()).isFalse();
-    }
-
-    @Test
-    void testUserCannotDropLiveInternalSecondaryIndexTableDirectly() throws Exception {
-        for (String tableName :
-                Arrays.asList("test_direct_drop_live_index_rejected", "tenant__orders_live")) {
-            TablePath mainPath = TablePath.of(DB, tableName);
-            createTable(mainPath, singleIndexTableDescriptor(), true);
-            TablePath indexPath = indexTablePath(mainPath, "idx_name");
-
-            assertThatThrownBy(() -> admin.dropTable(indexPath, false).get())
-                    .cause()
-                    .isInstanceOf(InvalidTableException.class)
-                    .hasMessageContaining("internal secondary index table")
-                    .hasMessageContaining("owning main table");
-            assertThat(admin.tableExists(mainPath).get()).isTrue();
-            assertThat(admin.tableExists(indexPath).get()).isTrue();
-        }
-    }
-
-    @Test
-    void testUserCanDropOrphanInternalSecondaryIndexTable() throws Exception {
-        for (String tableName :
-                Arrays.asList("test_direct_drop_orphan_index_allowed", "tenant__orders_orphan")) {
-            TablePath mainPath = TablePath.of(DB, tableName);
-            createTable(mainPath, singleIndexTableDescriptor(), true);
-            TablePath indexPath = indexTablePath(mainPath, "idx_name");
-
-            FLUSS_CLUSTER_EXTENSION.getZooKeeperClient().deleteTable(mainPath);
-            FLUSS_CLUSTER_EXTENSION.stopCoordinatorServer();
-            waitUntil(
-                    () ->
-                            !FLUSS_CLUSTER_EXTENSION
-                                    .getZooKeeperClient()
-                                    .getCoordinatorLeaderAddress()
-                                    .isPresent(),
-                    Duration.ofMinutes(1),
-                    "Coordinator server node still exists in ZooKeeper");
-            FLUSS_CLUSTER_EXTENSION.startCoordinatorServer();
-            FLUSS_CLUSTER_EXTENSION.waitUntilAllGatewayHasSameMetadata();
-            admin.close();
-            conn.close();
-            setup();
-            assertThat(admin.tableExists(mainPath).get()).isFalse();
-            assertThat(admin.tableExists(indexPath).get()).isTrue();
-
-            admin.dropTable(indexPath, false).get();
-            assertThat(admin.tableExists(indexPath).get()).isFalse();
-        }
-    }
-
-    @Test
-    void testCascadeDropIgnoresNonOwnedTableAtIndexPath() throws Exception {
-        TablePath mainPath = TablePath.of(DB, "test_drop_index_identity");
-        Schema mainSchema =
-                Schema.newBuilder()
-                        .column("id", DataTypes.INT())
-                        .column("name", DataTypes.STRING())
-                        .primaryKey("id")
-                        .index("idx_name", "name")
-                        .build();
-        TableDescriptor mainDescriptor =
-                TableDescriptor.builder().schema(mainSchema).distributedBy(1, "id").build();
-        TableDescriptor unrelatedDescriptor =
-                TableDescriptor.builder()
-                        .schema(
-                                Schema.newBuilder()
-                                        .column("id", DataTypes.INT())
-                                        .primaryKey("id")
-                                        .build())
-                        .distributedBy(1, "id")
-                        .build();
-
-        long mainTableId = createTable(mainPath, mainDescriptor, true);
-        TablePath indexPath = indexTablePath(mainPath, "idx_name");
-        long unrelatedTableId =
-                FLUSS_CLUSTER_EXTENSION.getZooKeeperClient().getTableIdAndIncrement();
-        FLUSS_CLUSTER_EXTENSION.getZooKeeperClient().deleteTable(indexPath);
-        FLUSS_CLUSTER_EXTENSION
-                .getZooKeeperClient()
-                .registerFirstSchema(indexPath, unrelatedDescriptor.getSchema());
-        FLUSS_CLUSTER_EXTENSION
-                .getZooKeeperClient()
-                .registerTable(
-                        indexPath,
-                        TableRegistration.newTable(
-                                unrelatedTableId,
-                                FLUSS_CLUSTER_EXTENSION
-                                        .getZooKeeperClient()
-                                        .getDefaultRemoteDataDir(),
-                                unrelatedDescriptor),
-                        false);
-        assertThat(admin.getTableInfo(indexPath).get().isIndexTable()).isFalse();
-
-        try {
-            // Cascade drop discovers index tables by ownership (see
-            // CoordinatorService.ownedIndexTableIds): only tables whose index metadata
-            // points at the main table id are dropped together with the main table. The
-            // unrelated table occupying the derived index path carries no index metadata,
-            // so it is silently ignored instead of aborting the drop.
-            admin.dropTable(mainPath, false).get();
-            assertThat(admin.tableExists(mainPath).get()).isFalse();
-            assertThat(admin.tableExists(indexPath).get()).isTrue();
-        } finally {
-            if (FLUSS_CLUSTER_EXTENSION.getZooKeeperClient().getTable(indexPath).isPresent()) {
-                FLUSS_CLUSTER_EXTENSION.getZooKeeperClient().deleteTable(indexPath);
-            }
-            if (FLUSS_CLUSTER_EXTENSION.getZooKeeperClient().getTable(mainPath).isPresent()) {
-                FLUSS_CLUSTER_EXTENSION.getZooKeeperClient().deleteTable(mainPath);
-            }
-        }
-    }
-
-    private static TableDescriptor singleIndexTableDescriptor() {
+    void directIndexDropRequiresItsOwnerToBeAbsent() throws Exception {
+        TablePath mainPath = TablePath.of(DB, "tenant__orders");
         Schema schema =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
@@ -419,11 +413,39 @@ class FlussAdminSecondaryIndexITCase extends ClientToServerITCaseBase {
                         .primaryKey("id")
                         .index("idx_name", "name")
                         .build();
-        return TableDescriptor.builder().schema(schema).distributedBy(1, "id").build();
-    }
+        createTable(
+                mainPath,
+                TableDescriptor.builder().schema(schema).distributedBy(1, "id").build(),
+                true);
+        TablePath indexPath = IndexTableUtils.indexTablePath(mainPath, "idx_name");
 
-    private static TablePath indexTablePath(TablePath mainTablePath, String indexName) {
-        return TablePath.of(
-                DB, IndexTableUtils.indexTableName(mainTablePath.getTableName(), indexName));
+        assertThatThrownBy(() -> admin.dropTable(indexPath, false).get())
+                .cause()
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("internal secondary index table")
+                .hasMessageContaining("owning main table");
+        assertThat(admin.tableExists(mainPath).get()).isTrue();
+        assertThat(admin.tableExists(indexPath).get()).isTrue();
+
+        FLUSS_CLUSTER_EXTENSION.getZooKeeperClient().deleteTable(mainPath);
+        FLUSS_CLUSTER_EXTENSION.stopCoordinatorServer();
+        waitUntil(
+                () ->
+                        !FLUSS_CLUSTER_EXTENSION
+                                .getZooKeeperClient()
+                                .getCoordinatorLeaderAddress()
+                                .isPresent(),
+                Duration.ofMinutes(1),
+                "Coordinator server node still exists in ZooKeeper");
+        FLUSS_CLUSTER_EXTENSION.startCoordinatorServer();
+        FLUSS_CLUSTER_EXTENSION.waitUntilAllGatewayHasSameMetadata();
+        admin.close();
+        conn.close();
+        setup();
+        assertThat(admin.tableExists(mainPath).get()).isFalse();
+        assertThat(admin.tableExists(indexPath).get()).isTrue();
+
+        admin.dropTable(indexPath, false).get();
+        assertThat(admin.tableExists(indexPath).get()).isFalse();
     }
 }

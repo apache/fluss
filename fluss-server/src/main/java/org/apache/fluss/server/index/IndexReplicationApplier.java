@@ -49,7 +49,6 @@ import javax.annotation.Nullable;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicReference;
 
 import static org.apache.fluss.record.LogRecordBatchFormat.NO_BATCH_SEQUENCE;
 import static org.apache.fluss.record.LogRecordBatchFormat.NO_WRITER_ID;
@@ -90,10 +89,7 @@ public final class IndexReplicationApplier {
                 schema.getColumnNames().indexOf(IndexTableUtils.RECORD_KIND_SYSTEM_COLUMN);
         this.sourceProgressPosition =
                 schema.getColumnNames().indexOf(IndexTableUtils.SOURCE_PROGRESS_SYSTEM_COLUMN);
-        List<String> primaryKeys =
-                schema.getPrimaryKey()
-                        .map(Schema.PrimaryKey::getColumnNames)
-                        .orElse(Collections.emptyList());
+        List<String> primaryKeys = schema.getPrimaryKeyColumnNames();
         this.partitionIdKeyPosition =
                 primaryKeys.indexOf(IndexTableUtils.PARTITION_ID_SYSTEM_COLUMN);
         this.keyDecoder =
@@ -111,30 +107,11 @@ public final class IndexReplicationApplier {
 
     /**
      * Applies one source window under the target tablet lock. The progress row must be the final
-     * record of the ordinary KV batch, so a partial RocksDB flush can never expose progress ahead
-     * of its data mutations.
+     * record of the KV WAL batch. Recovery replays its data mutations before its progress.
      */
     @Nullable
     public LogAppendInfo apply(KvTablet kvTablet, PutIndexDataForBucket data) throws Exception {
-        AtomicReference<LogAppendInfo> result = new AtomicReference<>();
-        AtomicReference<Throwable> failure = new AtomicReference<>();
-        kvTablet.getGuardedExecutor()
-                .execute(
-                        () -> {
-                            try {
-                                result.set(applyLocked(kvTablet, data));
-                            } catch (Throwable t) {
-                                failure.set(t);
-                            }
-                        });
-        Throwable error = failure.get();
-        if (error instanceof Exception) {
-            throw (Exception) error;
-        }
-        if (error instanceof Error) {
-            throw (Error) error;
-        }
-        return result.get();
+        return kvTablet.withWriteLock(() -> applyLocked(kvTablet, data));
     }
 
     @Nullable
@@ -154,13 +131,11 @@ public final class IndexReplicationApplier {
         // still in the pre-write buffer must remain retriable until the committed batch is
         // materialized; acknowledging it early could lose the window after recovery.
         long durableProgress =
-                readProgress(kvTablet.multiGet(Collections.singletonList(progressKey)));
+                readProgress(kvTablet.multiGet(Collections.singletonList(progressKey)).get(0));
         if (durableProgress >= sourceEndOffset) {
             return null;
         }
-        long visibleProgress =
-                readProgress(
-                        kvTablet.multiGetFromBufferOrKv(Collections.singletonList(progressKey)));
+        long visibleProgress = readProgress(kvTablet.getBufferedValue(progressKey));
         if (visibleProgress >= sourceEndOffset) {
             throw new KvStorageException(
                     "Index progress "
@@ -181,7 +156,7 @@ public final class IndexReplicationApplier {
                 tableBucket,
                 sourceBucket.getTableId());
         checkArgument(
-                (partitionIdPosition >= 0) == (sourceBucket.getPartitionId() != null),
+                (partitionIdKeyPosition >= 0) == (sourceBucket.getPartitionId() != null),
                 "Source partition identity does not match Index Table schema");
     }
 
@@ -259,8 +234,7 @@ public final class IndexReplicationApplier {
         }
     }
 
-    private long readProgress(List<ByteArraySlice> values) {
-        ByteArraySlice value = values.get(0);
+    private long readProgress(@Nullable ByteArraySlice value) {
         if (value == null) {
             return -1L;
         }

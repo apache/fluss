@@ -135,8 +135,8 @@ public class LookupClient {
         return secondaryIndexMaxCandidates;
     }
 
-    public ExecutorService getLookupContinuationExecutor() {
-        return lookupContinuationExecutor;
+    void executeContinuation(SecondaryIndexLookuper.LookupContinuation continuation) {
+        lookupContinuationExecutor.execute(continuation);
     }
 
     /**
@@ -172,7 +172,7 @@ public class LookupClient {
 
     public CompletableFuture<List<byte[]>> prefixLookup(
             TablePath tablePath, TableBucket tableBucket, byte[] keyBytes, int bucketCount) {
-        return prefixLookup(tablePath, tableBucket, keyBytes, bucketCount, 0, false);
+        return prefixLookup(tablePath, tableBucket, keyBytes, bucketCount, 0, false, false);
     }
 
     CompletableFuture<List<byte[]>> prefixLookup(
@@ -181,10 +181,17 @@ public class LookupClient {
             byte[] keyBytes,
             int bucketCount,
             int limit,
-            boolean failOnLimitExceeded) {
+            boolean failOnLimitExceeded,
+            boolean indexTable) {
         PrefixLookupQuery prefixLookup =
                 new PrefixLookupQuery(
-                        tablePath, tableBucket, keyBytes, bucketCount, limit, failOnLimitExceeded);
+                        tablePath,
+                        tableBucket,
+                        keyBytes,
+                        bucketCount,
+                        limit,
+                        failOnLimitExceeded,
+                        indexTable);
         lookupQueue.appendLookup(prefixLookup);
         return prefixLookup.future();
     }
@@ -218,10 +225,10 @@ public class LookupClient {
         try {
             if (!lookupContinuationExecutor.awaitTermination(
                     timeout.toMillis(), TimeUnit.MILLISECONDS)) {
-                lookupContinuationExecutor.shutdownNow();
+                failQueuedContinuations();
             }
         } catch (InterruptedException e) {
-            lookupContinuationExecutor.shutdownNow();
+            failQueuedContinuations();
             Thread.currentThread().interrupt();
         }
 
@@ -229,5 +236,14 @@ public class LookupClient {
             lookupSender.forceClose();
         }
         LOG.info("Lookup client closed.");
+    }
+
+    private void failQueuedContinuations() {
+        for (Runnable queued : lookupContinuationExecutor.shutdownNow()) {
+            ((SecondaryIndexLookuper.LookupContinuation) queued)
+                    .completeExceptionally(
+                            new IllegalStateException(
+                                    "Lookup client closed before main table lookup."));
+        }
     }
 }

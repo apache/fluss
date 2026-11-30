@@ -51,6 +51,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
 
 /** A context for {@link CoordinatorServer}, maintaining necessary objects in memory. */
@@ -77,8 +78,9 @@ public class CoordinatorContext {
     private final Map<String, CoordinatorAddress> liveCoordinatorServers = new HashMap<>();
     private final Map<Integer, ServerInfo> liveTabletServers = new HashMap<>();
     // Written on the coordinator event thread, published atomically for RPC admission checks.
-    // False includes registrations whose API versions have not been received yet.
-    private volatile Map<Integer, Boolean> tabletServerPutIndexSupport = Collections.emptyMap();
+    // A new registration blocks creation until both index RPC requirements are confirmed.
+    private volatile Set<Integer> indexCreationBlockers = Collections.emptySet();
+    private final Set<Integer> indexedReplicaRoleServers = new HashSet<>();
     private final Set<Integer> shuttingDownTabletServers = new HashSet<>();
 
     // a map from the table bucket to the state of the bucket.
@@ -201,9 +203,10 @@ public class CoordinatorContext {
 
     @VisibleForTesting
     public void setLiveTabletServers(List<ServerInfo> servers) {
-        Map<Integer, Boolean> support = new HashMap<>();
-        servers.forEach(server -> support.put(server.id(), false));
-        tabletServerPutIndexSupport = Collections.unmodifiableMap(support);
+        Set<Integer> unknown = new TreeSet<>();
+        servers.forEach(server -> unknown.add(server.id()));
+        indexCreationBlockers = unknown;
+        indexedReplicaRoleServers.clear();
         liveTabletServers.clear();
         servers.forEach(server -> liveTabletServers.put(server.id(), server));
     }
@@ -233,43 +236,73 @@ public class CoordinatorContext {
     }
 
     public void addLiveTabletServer(ServerInfo serverInfo) {
-        Map<Integer, Boolean> support = new HashMap<>(tabletServerPutIndexSupport);
-        support.put(serverInfo.id(), false);
-        tabletServerPutIndexSupport = Collections.unmodifiableMap(support);
+        setBlocksIndexCreation(serverInfo.id(), true);
+        indexedReplicaRoleServers.remove(serverInfo.id());
         this.liveTabletServers.put(serverInfo.id(), serverInfo);
     }
 
     public void removeLiveTabletServer(int serverId) {
         this.liveTabletServers.remove(serverId);
-        Map<Integer, Boolean> support = new HashMap<>(tabletServerPutIndexSupport);
-        support.remove(serverId);
-        tabletServerPutIndexSupport = Collections.unmodifiableMap(support);
+        indexedReplicaRoleServers.remove(serverId);
+        setBlocksIndexCreation(serverId, false);
     }
 
-    /** Records API support only for the registration that initiated the query. */
-    public void updateTabletServerPutIndexSupport(ServerInfo registration, boolean supported) {
-        if (liveTabletServers.get(registration.id()) != registration) {
+    /** Records capabilities of the current registration and detects newly enabled indexed roles. */
+    public boolean updateTabletServerIndexSupport(
+            ServerInfo registration, boolean supportsPutIndex, boolean supportsIndexedRoles) {
+        int serverId = registration.id();
+        if (liveTabletServers.get(serverId) != registration) {
+            return false;
+        }
+        setBlocksIndexCreation(serverId, !supportsPutIndex || !supportsIndexedRoles);
+        if (supportsIndexedRoles) {
+            return indexedReplicaRoleServers.add(serverId);
+        }
+        indexedReplicaRoleServers.remove(serverId);
+        return false;
+    }
+
+    /** Returns whether a bucket belongs to an indexed main table or its internal Index Table. */
+    public boolean requiresIndexedReplicaRoles(TableBucket tableBucket) {
+        TableInfo tableInfo = getTableInfoById(tableBucket.getTableId());
+        return tableInfo != null
+                && (tableInfo.isIndexTable() || !tableInfo.getSchema().getIndexes().isEmpty());
+    }
+
+    /** Returns whether the current registration supports indexed replica role notifications. */
+    public boolean supportsIndexedReplicaRoles(int serverId) {
+        return indexedReplicaRoleServers.contains(serverId);
+    }
+
+    /** Replica liveness and protocol capability are independent during capability discovery. */
+    public boolean isReplicaEligibleForLeadership(int serverId, TableBucket tableBucket) {
+        return isReplicaOnline(serverId, tableBucket)
+                && (!requiresIndexedReplicaRoles(tableBucket)
+                        || supportsIndexedReplicaRoles(serverId));
+    }
+
+    private void setBlocksIndexCreation(int serverId, boolean blocked) {
+        if (indexCreationBlockers.contains(serverId) == blocked) {
             return;
         }
-        Map<Integer, Boolean> support = new HashMap<>(tabletServerPutIndexSupport);
-        support.put(registration.id(), supported);
-        tabletServerPutIndexSupport = Collections.unmodifiableMap(support);
+        Set<Integer> updated = new TreeSet<>(indexCreationBlockers);
+        if (blocked) {
+            updated.add(serverId);
+        } else {
+            updated.remove(serverId);
+        }
+        indexCreationBlockers = updated;
     }
 
     /** Checks the published live-node snapshot. Safe to call from RPC threads. */
     public void checkIndexTableCreationSupported() {
-        List<Integer> unsupported =
-                tabletServerPutIndexSupport.entrySet().stream()
-                        .filter(entry -> !entry.getValue())
-                        .map(Map.Entry::getKey)
-                        .sorted()
-                        .collect(Collectors.toList());
+        Set<Integer> unsupported = indexCreationBlockers;
         if (!unsupported.isEmpty()) {
             throw new InvalidTableException(
                     "Cannot create a table with secondary indexes: "
                             + "TabletServers "
                             + unsupported
-                            + " have not confirmed support for PUT_INDEX v0.");
+                            + " have not confirmed support for PUT_INDEX v0 and NOTIFY_LEADER_AND_ISR v1.");
         }
     }
 
@@ -349,6 +382,7 @@ public class CoordinatorContext {
      *   <li>A LeaderAndIsr record exists for the bucket
      *   <li>The leader is not {@link LeaderAndIsr#NO_LEADER}
      *   <li>The leader's tablet server is alive
+     *   <li>An indexed bucket has not been marked offline
      *   <li>The bucket is not pending leader activation confirmation
      * </ul>
      */
@@ -358,6 +392,8 @@ public class CoordinatorContext {
                         lai ->
                                 lai.leader() != LeaderAndIsr.NO_LEADER
                                         && liveTabletServers.containsKey(lai.leader())
+                                        && (getBucketState(bucket) != BucketState.OfflineBucket
+                                                || !requiresIndexedReplicaRoles(bucket))
                                         && !pendingLeaderActivationBuckets.contains(bucket))
                 .orElse(false);
     }
@@ -955,7 +991,8 @@ public class CoordinatorContext {
         tablesToBeDeleted.clear();
         clearTablesState();
         liveTabletServers.clear();
-        tabletServerPutIndexSupport = Collections.emptyMap();
+        indexCreationBlockers = Collections.emptySet();
+        indexedReplicaRoleServers.clear();
         liveCoordinatorServers.clear();
         shuttingDownTabletServers.clear();
         serverTags.clear();

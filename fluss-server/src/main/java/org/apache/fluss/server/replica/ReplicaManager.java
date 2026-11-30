@@ -92,12 +92,14 @@ import org.apache.fluss.server.entity.StopReplicaData;
 import org.apache.fluss.server.entity.StopReplicaResultForBucket;
 import org.apache.fluss.server.entity.UserContext;
 import org.apache.fluss.server.index.IndexReplicationManager;
+import org.apache.fluss.server.index.IndexReplicationSupervisor;
 import org.apache.fluss.server.kv.KvManager;
 import org.apache.fluss.server.kv.KvSnapshotResource;
 import org.apache.fluss.server.kv.scan.ScannerManager;
 import org.apache.fluss.server.kv.snapshot.CompletedKvSnapshotCommitter;
 import org.apache.fluss.server.kv.snapshot.DefaultSnapshotContext;
 import org.apache.fluss.server.log.FetchDataInfo;
+import org.apache.fluss.server.log.FetchIsolation;
 import org.apache.fluss.server.log.FetchParams;
 import org.apache.fluss.server.log.ListOffsetsParam;
 import org.apache.fluss.server.log.LogAppendInfo;
@@ -159,6 +161,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -208,10 +211,8 @@ public class ReplicaManager implements ServerReconfigurable {
     private final Map<TableBucket, HostedReplica> allReplicas = new ConcurrentHashMap<>();
 
     private final TabletServerMetadataCache metadataCache;
-    @Nullable private final MetadataProvider metadataProvider;
     private final RpcClient rpcClient;
     private final IndexReplicationManager indexReplicationManager;
-    private final TabletServerMetricGroup.GaugeRegistration indexReplicationGaugeRegistration;
     private final ExecutorService ioExecutor;
     private final ProjectionPushdownCache projectionsCache = new ProjectionPushdownCache();
     private final Lock replicaStateChangeLock = new ReentrantLock();
@@ -341,7 +342,6 @@ public class ReplicaManager implements ServerReconfigurable {
         this.kvManager = kvManager;
         this.serverId = serverId;
         this.metadataCache = metadataCache;
-        this.metadataProvider = metadataProvider;
         this.rpcClient = rpcClient;
         this.indexReplicationManager =
                 new IndexReplicationManager(
@@ -352,24 +352,23 @@ public class ReplicaManager implements ServerReconfigurable {
                         remoteLogManager,
                         ioExecutor,
                         serverMetricGroup);
-        this.indexReplicationGaugeRegistration =
-                serverMetricGroup.registerIndexReplicationGauges(
-                        indexReplicationManager::bufferUsageRatio,
-                        () ->
-                                indexReplicationLags()
-                                        .mapToLong(IndexReplicationLag::lagOffsets)
-                                        .max()
-                                        .orElse(0L),
-                        () ->
-                                indexReplicationLags()
-                                        .mapToLong(IndexReplicationLag::syncLagOffsets)
-                                        .max()
-                                        .orElse(0L),
-                        () ->
-                                indexReplicationLags()
-                                        .mapToLong(IndexReplicationLag::noProgressTimeMs)
-                                        .max()
-                                        .orElse(0L));
+        serverMetricGroup.registerIndexReplicationGauges(
+                indexReplicationManager::bufferUsageRatio,
+                () ->
+                        indexReplicationLags()
+                                .mapToLong(IndexReplicationLag::lagOffsets)
+                                .max()
+                                .orElse(0L),
+                () ->
+                        indexReplicationLags()
+                                .mapToLong(IndexReplicationLag::syncLagOffsets)
+                                .max()
+                                .orElse(0L),
+                () ->
+                        indexReplicationLags()
+                                .mapToLong(IndexReplicationLag::noProgressTimeMs)
+                                .max()
+                                .orElse(0L));
 
         this.highWatermarkCheckpoints = new HashMap<>();
         for (File dataDir : localDiskManager.dataDirs()) {
@@ -697,8 +696,6 @@ public class ReplicaManager implements ServerReconfigurable {
                     Set<Long> deletedTableIds =
                             metadataCache.updateClusterMetadata(clusterMetadata);
                     updateReplicaTableInfo(clusterMetadata);
-                    // Index replicators deferred for missing Index Table metadata can only resume
-                    // here: this is the point where that metadata becomes visible to them.
                     retryDeferredIndexReplicators();
                     if (!deletedTableIds.isEmpty()) {
                         ioExecutor.execute(
@@ -732,6 +729,15 @@ public class ReplicaManager implements ServerReconfigurable {
                 if (tableInfo != null) {
                     replica.updateTableInfo(tableInfo);
                 }
+                replica.getTableInfo()
+                        .getMainTableId()
+                        .ifPresent(
+                                id -> {
+                                    TableInfo owner = tableInfosById.get(id);
+                                    if (owner != null) {
+                                        replica.updateIndexOwner(owner);
+                                    }
+                                });
             }
         }
     }
@@ -773,7 +779,12 @@ public class ReplicaManager implements ServerReconfigurable {
         // Register any delayed write before waking followers. The append has already released
         // the replica locks, so completion checks can run directly here.
         maybeAddDelayedWrite(
-                timeoutMs, requiredAcks, entriesPerBucket.size(), appendResult, responseCallback);
+                timeoutMs,
+                requiredAcks,
+                entriesPerBucket.size(),
+                false,
+                appendResult,
+                responseCallback);
         completeDelayedFetches(appendResult);
     }
 
@@ -863,8 +874,15 @@ public class ReplicaManager implements ServerReconfigurable {
         localDiskManager.ensureWritable();
 
         long startTime = System.currentTimeMillis();
-        Map<TableBucket, PutKvResultForBucket> kvPutResult =
-                putToLocalKv(entriesPerBucket, targetColumns, mergeMode, requiredAcks, apiVersion);
+        Map<TableBucket, PutKvResultForBucket> kvPutResult = new HashMap<>();
+        boolean waitForSyncIndex =
+                putToLocalKv(
+                        entriesPerBucket,
+                        targetColumns,
+                        mergeMode,
+                        requiredAcks,
+                        apiVersion,
+                        kvPutResult);
         LOG.debug(
                 "Put records to local kv storage and wait generate cdc log in {} ms",
                 System.currentTimeMillis() - startTime);
@@ -872,7 +890,12 @@ public class ReplicaManager implements ServerReconfigurable {
         // maybe do delay write operation to write cdc log to be replicated to other follower
         // replicas.
         maybeAddDelayedWrite(
-                timeoutMs, requiredAcks, entriesPerBucket.size(), kvPutResult, responseCallback);
+                timeoutMs,
+                requiredAcks,
+                entriesPerBucket.size(),
+                waitForSyncIndex,
+                kvPutResult,
+                responseCallback);
     }
 
     /** Applies internal secondary-index batches and waits for their ordinary WAL replication. */
@@ -901,7 +924,8 @@ public class ReplicaManager implements ServerReconfigurable {
             }
         }
         completeDelayedFetches(results.values());
-        maybeAddDelayedWrite(timeoutMs, requiredAcks, entries.size(), results, responseCallback);
+        maybeAddDelayedWrite(
+                timeoutMs, requiredAcks, entries.size(), false, results, responseCallback);
     }
 
     private void completeDelayedFetches(Collection<PutKvResultForBucket> results) {
@@ -955,6 +979,7 @@ public class ReplicaManager implements ServerReconfigurable {
                                                     timeoutMs,
                                                     requiredAcks,
                                                     1,
+                                                    false,
                                                     Collections.singletonMap(
                                                             putData.tableBucket(), completedResult),
                                                     delayedResult -> {
@@ -1797,13 +1822,15 @@ public class ReplicaManager implements ServerReconfigurable {
         return resultForBucketMap;
     }
 
-    private Map<TableBucket, PutKvResultForBucket> putToLocalKv(
+    /** All buckets in a PutKv belong to one table and share its SYNC visibility policy. */
+    private boolean putToLocalKv(
             Map<TableBucket, KvRecordBatch> entriesPerBucket,
             @Nullable int[] targetColumns,
             MergeMode mergeMode,
             int requiredAcks,
-            short apiVersion) {
-        Map<TableBucket, PutKvResultForBucket> putResultForBucketMap = new HashMap<>();
+            short apiVersion,
+            Map<TableBucket, PutKvResultForBucket> putResultForBucketMap) {
+        boolean waitForSyncIndex = false;
         for (Map.Entry<TableBucket, KvRecordBatch> entry : entriesPerBucket.entrySet()) {
             TableBucket tb = entry.getKey();
             TableMetricGroup tableMetrics = null;
@@ -1828,6 +1855,8 @@ public class ReplicaManager implements ServerReconfigurable {
                         tb,
                         new PutKvResultForBucket(
                                 tb, appendInfo.lastOffset() + 1, replica.samplePressure()));
+
+                waitForSyncIndex |= replica.hasSyncIndexes();
 
                 // metric for kv
                 tableMetrics.incKvMessageIn(entry.getValue().getRecordCount());
@@ -1872,7 +1901,7 @@ public class ReplicaManager implements ServerReconfigurable {
             }
         }
 
-        return putResultForBucketMap;
+        return waitForSyncIndex;
     }
 
     public void getTableStats(
@@ -1969,7 +1998,7 @@ public class ReplicaManager implements ServerReconfigurable {
                 // info.
                 if (fetchParams.isRemoteFirstClientFetch()) {
                     FetchLogResultForBucket remoteFirstFetchResult =
-                            tryFetchRemoteFirst(replica, fetchOffset);
+                            tryFetchRemoteFirst(replica, fetchParams, fetchOffset);
                     if (remoteFirstFetchResult != null) {
                         logReadResult.put(
                                 tb,
@@ -2037,7 +2066,7 @@ public class ReplicaManager implements ServerReconfigurable {
     }
 
     private @Nullable FetchLogResultForBucket tryFetchRemoteFirst(
-            Replica replica, long fetchOffset) {
+            Replica replica, FetchParams params, long fetchOffset) {
         if (!replica.isLeader()) {
             throw new NotLeaderOrFollowerException(
                     String.format(
@@ -2055,16 +2084,18 @@ public class ReplicaManager implements ServerReconfigurable {
         }
 
         try {
-            long highWatermark = replica.getClientLogHighWatermark();
+            long highWatermark = replica.getFetchHighWatermark(params.isolation());
             RemoteLogFetchInfo remoteLogFetchInfo =
                     remoteLogManager.fetchLogFromRemote(
-                            replica, normalizedFetchOffset, highWatermark);
+                            replica,
+                            normalizedFetchOffset,
+                            highWatermark,
+                            params.isolation() == FetchIsolation.SYNC_INDEX
+                                    && replica.hasSyncIndexes());
             if (remoteLogFetchInfo != null) {
                 return FetchLogResultForBucket.remote(tb, remoteLogFetchInfo, highWatermark);
             }
-            // Remote log is expected to cover the offset, but segments/manifest may not be ready
-            // yet.
-            // REMOTE_FIRST is a preference, so fall back to local reads.
+            // REMOTE_FIRST falls back to local reads when the manifest is not ready.
             return null;
         } catch (Exception e) {
             LOG.warn(
@@ -2072,7 +2103,6 @@ public class ReplicaManager implements ServerReconfigurable {
                     tb,
                     normalizedFetchOffset,
                     e);
-            // Fall back to local reads on remote fetch failures.
             return null;
         }
     }
@@ -2080,15 +2110,14 @@ public class ReplicaManager implements ServerReconfigurable {
     private FetchLogResultForBucket handleFetchOutOfRangeException(
             Replica replica, FetchParams params, long fetchOffset, Exception e) {
         TableBucket tb = replica.getTableBucket();
-        long highWatermark =
-                params.isFromFollower()
-                        ? replica.getLogHighWatermark()
-                        : replica.getClientLogHighWatermark();
+        long highWatermark = replica.getFetchHighWatermark(params.isolation());
         if (fetchOffset == FetchParams.FETCH_FROM_EARLIEST_OFFSET) {
             fetchOffset = replica.getLogStartOffset();
         }
 
-        if (canFetchFromLakeLog(replica, fetchOffset)) {
+        boolean syncReader =
+                params.isolation() == FetchIsolation.SYNC_INDEX && replica.hasSyncIndexes();
+        if (!syncReader && canFetchFromLakeLog(replica, fetchOffset)) {
             // todo: currently, we just return empty records directly
             // need to return the info of datalake to make client can fetch
             // from datalake directly
@@ -2105,11 +2134,14 @@ public class ReplicaManager implements ServerReconfigurable {
                         remoteLogManager.fetchLogFromRemote(
                                 replica,
                                 fetchOffset,
-                                params.isFromFollower() ? Long.MAX_VALUE : highWatermark);
+                                params.isFromFollower() ? Long.MAX_VALUE : highWatermark,
+                                syncReader);
                 if (remoteLogFetchInfo != null) {
                     return FetchLogResultForBucket.remote(tb, remoteLogFetchInfo, highWatermark);
                 }
-                if (!params.isFromFollower() && highWatermark < replica.getLogHighWatermark()) {
+                if (syncReader
+                        && fetchOffset >= highWatermark
+                        && highWatermark < replica.getLogHighWatermark()) {
                     return FetchLogResultForBucket.records(
                             tb, MemoryLogRecords.EMPTY, highWatermark, -1L, -1L);
                 }
@@ -2214,33 +2246,17 @@ public class ReplicaManager implements ServerReconfigurable {
             int timeoutMs,
             int requiredAcks,
             int requestBucketSize,
+            boolean waitForSyncIndex,
             Map<TableBucket, T> writeResults,
             Consumer<List<T>> responseCallback) {
-        // Build the per-bucket status first so we can decide whether any bucket needs the PutKv ack
-        // gated on its sync index-pushed-offset. A SYNC index forces a delayed
-        // write even when requiredAcks != -1, because its ack must wait for the index push, not
-        // just
-        // for ISR replication.
-        Map<TableBucket, DelayedWrite.DelayedBucketStatus<T>> bucketStatusMap = new HashMap<>();
-        boolean anySyncIndex = false;
-        for (Map.Entry<TableBucket, T> entry : writeResults.entrySet()) {
-            TableBucket tb = entry.getKey();
-            T result = entry.getValue();
-            long requiredIndexOffset = DelayedWrite.DelayedBucketStatus.NO_INDEX_OFFSET_REQUIRED;
-            if (result.succeeded() && requiresSyncIndexVisibility(tb)) {
-                requiredIndexOffset = result.getWriteLogEndOffset();
-                anySyncIndex = true;
+        if (waitForSyncIndex
+                || delayedWriteRequired(requiredAcks, requestBucketSize, writeResults)) {
+            Map<TableBucket, DelayedWrite.DelayedBucketStatus<T>> bucketStatusMap = new HashMap<>();
+            for (Map.Entry<TableBucket, T> entry : writeResults.entrySet()) {
+                bucketStatusMap.put(
+                        entry.getKey(),
+                        new DelayedWrite.DelayedBucketStatus<>(entry.getValue(), waitForSyncIndex));
             }
-            bucketStatusMap.put(
-                    tb,
-                    new DelayedWrite.DelayedBucketStatus<>(
-                            result.getWriteLogEndOffset(),
-                            requiredIndexOffset,
-                            requiredAcks == -1,
-                            result));
-        }
-
-        if (delayedWriteRequired(requiredAcks, requestBucketSize, writeResults) || anySyncIndex) {
             DelayedWrite<T> delayedWrite =
                     new DelayedWrite<>(
                             timeoutMs,
@@ -2259,24 +2275,6 @@ public class ReplicaManager implements ServerReconfigurable {
                             .collect(Collectors.toList()));
         } else {
             responseCallback.accept(new ArrayList<>(writeResults.values()));
-        }
-    }
-
-    /**
-     * Returns {@code true} when the bucket's leader replica requires SYNC index visibility (its
-     * PutKv ack must wait for secondary-index mutations to be applied). If the local replica
-     * disappears during acknowledgement, conservatively retains the gate so delayed completion
-     * re-resolves the replica and reports the leadership error instead of acknowledging early.
-     */
-    boolean requiresSyncIndexVisibility(TableBucket tableBucket) {
-        try {
-            return getReplicaOrException(tableBucket).requiresSyncIndexVisibility();
-        } catch (Exception e) {
-            LOG.warn(
-                    "Replica {} disappeared before write acknowledgement; applying conservative index visibility gating",
-                    tableBucket,
-                    e);
-            return true;
         }
     }
 
@@ -2405,8 +2403,9 @@ public class ReplicaManager implements ServerReconfigurable {
      * validate notify leader and isr data, if the data is invalid, throw exception. otherwise,
      * return the data is to become leader or not.
      */
-    protected boolean validateAndGetIsBecomeLeader(NotifyLeaderAndIsrData data) {
+    protected boolean validateAndGetIsBecomeLeader(NotifyLeaderAndIsrData data) throws Exception {
         TableBucket tb = data.getTableBucket();
+        boolean alreadyHosted = getReplica(tb) instanceof OnlineReplica;
         Replica replica =
                 maybeCreateReplica(data)
                         .orElseThrow(
@@ -2424,6 +2423,12 @@ public class ReplicaManager implements ServerReconfigurable {
                 boolean becomeLeader = leaderId == serverId;
                 if (becomeLeader) {
                     ensureWritableForNewKvLeader(replica, requestLeaderEpoch);
+                    if (alreadyHosted
+                            && !replica.isLeader()
+                            && requestLeaderEpoch > currentLeaderEpoch
+                            && !replica.getTableInfo().getSchema().getIndexes().isEmpty()) {
+                        refreshIndexSchemaBeforePromotion(replica);
+                    }
                 }
                 return becomeLeader;
             } else {
@@ -2443,6 +2448,21 @@ public class ReplicaManager implements ServerReconfigurable {
                             requestLeaderEpoch, currentLeaderEpoch, tb);
             LOG.warn("Ignore the notify leader and isr request because {}", errorMessage);
             throw new FencedLeaderEpochException(errorMessage);
+        }
+    }
+
+    private void refreshIndexSchemaBeforePromotion(Replica replica) throws Exception {
+        // Leader notification can arrive before the schema change is propagated to this follower.
+        TableInfo local = replica.getTableInfo();
+        TablePath path = local.getTablePath();
+        TableRegistration registration = getTableRegistration(zkClient, path);
+        if (registration.tableId != local.getTableId()) {
+            throw new LogStorageException(
+                    "Table generation changed before promoting " + replica.getTableBucket());
+        }
+        SchemaInfo schemaInfo = getSchemaInfo(zkClient, path);
+        if (schemaInfo.getSchemaId() > local.getSchemaId()) {
+            replica.updateTableInfo(registration.toTableInfo(path, schemaInfo));
         }
     }
 
@@ -2677,6 +2697,23 @@ public class ReplicaManager implements ServerReconfigurable {
         }
     }
 
+    private Optional<TableInfo> loadIndexOwner(TableInfo indexTable) throws Exception {
+        OptionalLong ownerId = indexTable.getMainTableId();
+        if (!ownerId.isPresent()) {
+            return Optional.empty();
+        }
+        Optional<TablePath> ownerPath = metadataCache.getTablePath(ownerId.getAsLong());
+        if (!ownerPath.isPresent()) {
+            return Optional.empty();
+        }
+        Optional<TableRegistration> owner = zkClient.getTable(ownerPath.get());
+        if (!owner.isPresent() || owner.get().tableId != ownerId.getAsLong()) {
+            return Optional.empty();
+        }
+        return Optional.of(
+                owner.get().toTableInfo(ownerPath.get(), getSchemaInfo(zkClient, ownerPath.get())));
+    }
+
     protected Optional<Replica> maybeCreateReplica(NotifyLeaderAndIsrData data) {
         Optional<Replica> replicaOpt = Optional.empty();
         try {
@@ -2689,6 +2726,7 @@ public class ReplicaManager implements ServerReconfigurable {
                 TableRegistration tableRegistration = getTableRegistration(zkClient, tablePath);
                 SchemaInfo schemaInfo = getSchemaInfo(zkClient, tablePath);
                 TableInfo tableInfo = tableRegistration.toTableInfo(tablePath, schemaInfo);
+                Optional<TableInfo> indexOwner = loadIndexOwner(tableInfo);
 
                 String remoteDataDir = getRemoteDataDir(tb, physicalTablePath, tableRegistration);
 
@@ -2730,6 +2768,7 @@ public class ReplicaManager implements ServerReconfigurable {
                                 scannerManager,
                                 ioExecutor,
                                 indexReplicationManager);
+                indexOwner.ifPresent(replica::updateIndexOwner);
                 // Initialize the routing state before the replica becomes visible, so a
                 // ready leader always has its routing bucket count ready.
                 replica.updateRoutingState(data);
@@ -2854,15 +2893,11 @@ public class ReplicaManager implements ServerReconfigurable {
     }
 
     private void retryDeferredIndexReplicators() {
-        for (Map.Entry<TableBucket, HostedReplica> entry : allReplicas.entrySet()) {
-            if (entry.getValue() instanceof OnlineReplica) {
-                Replica replica = ((OnlineReplica) entry.getValue()).getReplica();
-                replica.getIndexReplicationSupervisor()
-                        .retryDeferredStart(
-                                replica.getLogTablet(),
-                                replica.getSchemaGetter(),
-                                replica::advanceIndexProgress,
-                                replica.getAllIndexPushedOffset());
+        IndexReplicationSupervisor.MetadataRetry retry =
+                new IndexReplicationSupervisor.MetadataRetry();
+        for (HostedReplica hosted : allReplicas.values()) {
+            if (hosted instanceof OnlineReplica) {
+                ((OnlineReplica) hosted).getReplica().retryDeferredIndexReplication(retry);
             }
         }
     }
@@ -2900,17 +2935,16 @@ public class ReplicaManager implements ServerReconfigurable {
     public static final class OfflineReplica implements HostedReplica {}
 
     public void shutdown() throws InterruptedException {
-        indexReplicationGaugeRegistration.close();
+        serverMetricGroup.clearIndexReplicationGauges();
         // Close the resources for snapshot kv
         kvSnapshotResource.close();
         historicalPartitionManager.close();
         replicaFetcherManager.shutdown();
-        // Close per-replica sources before the shared index replication workers and buffers.
         inLock(
                 replicaStateChangeLock,
                 () -> {
                     for (Replica replica : getOnlineReplicaList()) {
-                        replica.getIndexReplicationSupervisor().close();
+                        replica.stopIndexReplication();
                     }
                 });
         indexReplicationManager.close();

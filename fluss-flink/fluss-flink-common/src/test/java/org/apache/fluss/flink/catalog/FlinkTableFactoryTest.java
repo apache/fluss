@@ -45,11 +45,13 @@ import org.apache.flink.table.catalog.ResolvedCatalogTable;
 import org.apache.flink.table.catalog.ResolvedSchema;
 import org.apache.flink.table.catalog.UniqueConstraint;
 import org.apache.flink.table.connector.sink.DynamicTableSink;
+import org.apache.flink.table.connector.source.DataStreamScanProvider;
 import org.apache.flink.table.connector.source.DynamicTableSource;
 import org.apache.flink.table.connector.source.LookupTableSource;
 import org.apache.flink.table.connector.source.ScanTableSource;
 import org.apache.flink.table.connector.source.lookup.AsyncLookupFunctionProvider;
 import org.apache.flink.table.connector.source.lookup.LookupFunctionProvider;
+import org.apache.flink.table.connector.source.lookup.LookupOptions;
 import org.apache.flink.table.connector.source.lookup.cache.DefaultLookupCache;
 import org.apache.flink.table.factories.Factory;
 import org.apache.flink.table.factories.FactoryUtil;
@@ -73,6 +75,8 @@ import static org.apache.flink.table.connector.source.lookup.LookupOptions.PARTI
 import static org.apache.fluss.flink.FlinkConnectorOptions.BOOTSTRAP_SERVERS;
 import static org.apache.fluss.flink.FlinkConnectorOptions.BUCKET_KEY;
 import static org.apache.fluss.flink.FlinkConnectorOptions.BUCKET_NUMBER;
+import static org.apache.fluss.flink.FlinkConnectorOptions.SCAN_READ_MODE;
+import static org.apache.fluss.flink.FlinkConnectorOptions.SCAN_STARTUP_MODE;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
@@ -250,6 +254,58 @@ abstract class FlinkTableFactoryTest {
         properties.put(ConfigOptions.CLIENT_CONSUMER_GROUP_ID.key(), "test-group");
         assertThat(createTableSource(createBasicSchema(), properties))
                 .isInstanceOf(FlinkTableSource.class);
+    }
+
+    @Test
+    void testSyncIndexReadModeRequiresStreamingPrimaryKeyFullScan() {
+        ResolvedSchema schema = createBasicSchema();
+        Map<String, String> properties = getBasicOptionsWithBucketKey();
+        properties.put(SCAN_READ_MODE.key(), "SYNC_INDEX");
+        ScanTableSource tableSource = (ScanTableSource) createTableSource(schema, properties);
+        assertThat(tableSource.getScanRuntimeProvider(null))
+                .isInstanceOfSatisfying(
+                        DataStreamScanProvider.class,
+                        provider -> assertThat(provider.isBounded()).isFalse());
+
+        Configuration batch = new Configuration();
+        batch.set(ExecutionOptions.RUNTIME_MODE, RuntimeExecutionMode.BATCH);
+        ScanTableSource batchSource =
+                (ScanTableSource)
+                        createTableSource(
+                                OBJECT_IDENTIFIER,
+                                schema,
+                                properties,
+                                Collections.emptyMap(),
+                                batch);
+        assertThatThrownBy(() -> batchSource.getScanRuntimeProvider(null))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("streaming primary-key full scan");
+
+        properties.put(SCAN_STARTUP_MODE.key(), "earliest");
+        ScanTableSource earliestSource = (ScanTableSource) createTableSource(schema, properties);
+        assertThatThrownBy(() -> earliestSource.getScanRuntimeProvider(null))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("streaming primary-key full scan");
+
+        properties.put(SCAN_STARTUP_MODE.key(), "full");
+        properties.put("table.datalake.enabled", "true");
+        properties.put("table.datalake.format", "paimon");
+        properties.put(LookupOptions.CACHE_TYPE.key(), "FULL");
+        ScanTableSource lakeSource = (ScanTableSource) createTableSource(schema, properties);
+        assertThatThrownBy(() -> lakeSource.getScanRuntimeProvider(null))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("without a lake source");
+
+        assertThatThrownBy(
+                        () ->
+                                createTableSource(
+                                        CHANGELOG_TABLE_IDENTIFIER,
+                                        createChangelogSchema(),
+                                        properties,
+                                        Collections.emptyMap(),
+                                        new Configuration()))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("unsupported on virtual tables");
     }
 
     @Test

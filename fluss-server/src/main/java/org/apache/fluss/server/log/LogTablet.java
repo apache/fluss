@@ -554,7 +554,7 @@ public final class LogTablet {
                 Long.MAX_VALUE);
     }
 
-    /** Reads local records, capping HIGH_WATERMARK isolation by an exclusive offset bound. */
+    /** Reads local records, capping committed reads by an exclusive offset bound. */
     public FetchDataInfo read(
             long readOffset,
             int maxLength,
@@ -564,10 +564,10 @@ public final class LogTablet {
             @Nullable FilterContext filterContext,
             long maxOffset)
             throws IOException {
-        LogOffsetMetadata maxOffsetMetadata = null;
+        LogOffsetMetadata maxOffsetMetadata;
         if (fetchIsolation == FetchIsolation.LOG_END) {
             maxOffsetMetadata = localLog.getLocalLogEndOffsetMetadata();
-        } else if (fetchIsolation == FetchIsolation.HIGH_WATERMARK) {
+        } else {
             maxOffsetMetadata = fetchHighWatermarkMetadata(maxOffset);
         }
 

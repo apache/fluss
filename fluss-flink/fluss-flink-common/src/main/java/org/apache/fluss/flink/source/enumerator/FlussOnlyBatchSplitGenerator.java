@@ -145,8 +145,7 @@ final class FlussOnlyBatchSplitGenerator {
                         "Log offset should be present if snapshot id is present.");
                 logStartingOffset = logOffset.getAsLong();
             } else {
-                logStartingOffset =
-                        snapshots.getLogOffset(bucketId).orElse(LogScanner.EARLIEST_OFFSET);
+                logStartingOffset = LogScanner.EARLIEST_OFFSET;
             }
 
             Long logStoppingOffset = stoppingOffsets.get(bucketId);

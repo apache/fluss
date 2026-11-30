@@ -34,7 +34,7 @@ Use these options in the Fluss catalog:
 |---|---|---|
 | `secondary-index.<name>.columns` | Required | Ordered index columns, supplied as a comma-separated list or a JSON string array. |
 | `secondary-index.<name>.visibility` | `sync` | Whether write acknowledgement waits for this index: `sync` or `async`. |
-| `secondary-index.<name>.bucket.num` | Main-table bucket count at creation | Positive number of buckets for this index. The replication factor is inherited from the main table. |
+| `secondary-index.<name>.bucket.num` | Main-table bucket count at creation | Positive number of buckets for this index. The index inherits the main table’s replication factor and any explicit `table.min-in-sync-replicas` setting at creation. |
 
 Each Index Table retains its persisted bucket count independently of subsequent changes to the main table's `bucket.num`.
 
@@ -88,18 +88,18 @@ The result contains current main-table rows rather than internal index records. 
 
 Flink first uses a primary-key lookup when the equality join conditions contain the complete primary key, then a supported prefix lookup when all required bucket and partition keys are present. Otherwise, it selects a secondary index whose columns are all covered by the conditions. Among eligible indexes, it prefers the one with the most columns, with a stable column-position ordering to break ties. Additional join conditions filter the returned rows.
 
-Flink's FULL lookup cache supports primary-key and prefix lookups. Use `lookup.cache = NONE` or `PARTIAL` for secondary-index lookups.
+Flink's FULL lookup cache supports primary-key and prefix lookups. Secondary-index lookups support `lookup.cache = NONE` and `PARTIAL`. A cache hit may return older results. For read-your-writes, use a synchronous index, wait for write acknowledgement, and set `lookup.cache = NONE`.
 
 Both synchronous and asynchronous Flink lookup execution are supported. The `lookup.async` option controls Flink execution and is independent of the index's write visibility. See [Flink Lookup Joins](../engine-flink/lookups.md#secondary-index-lookup) for an example.
 
-Secondary indexes also support reverse lookups in eligible [foreign-key delta joins](../engine-flink/delta-joins.mdx#foreign-key-joins-with-secondary-indexes). An index does not replace Flink's requirements on join keys and upsert keys.
+For the requirements on secondary-index reverse lookups in Delta Join, see [foreign-key joins with secondary indexes](../engine-flink/delta-joins.mdx#foreign-key-joins-with-secondary-indexes).
 
 ## Visibility
 
 | Mode | Write acknowledgement | Lookup behavior |
 |---|---|---|
-| `sync` | Waits for the main-table write to commit and for the corresponding changes to reach every synchronous index. | A subsequent lookup through that index can observe the acknowledged write. |
-| `async` | Waits for the main-table write to commit. Index propagation continues independently. | Recent writes may be temporarily absent from index lookup results. |
+| `sync` | Waits for the main-table write to commit and for the corresponding changes to reach every synchronous index. | A subsequent lookup that reaches Fluss can observe the acknowledged write. |
+| `async` | Adds no acknowledgement condition for this index. The writer acknowledgement setting and any synchronous indexes still apply. | Recent writes may be temporarily absent from index lookup results. |
 
 Both modes fetch and validate the current main-table row, so an obsolete index entry does not return a row whose indexed value no longer matches. This validation cannot recover candidates that have not reached an asynchronous index yet. A lookup does not provide a transactionally consistent snapshot across multiple main-table buckets.
 
@@ -107,9 +107,18 @@ A synchronous write timeout does not roll back a committed main-table write. The
 
 With a synchronous index, even `acks=1` waits for the main-table high watermark and synchronous index progress, because index replication consumes only committed WAL.
 
-For tables with synchronous indexes, client log scans expose records only below both the main-table high watermark and the synchronous index replication progress. A stalled synchronous index therefore delays client log consumption as well as write acknowledgement. Remote log files are exposed only once all records in the file satisfy this visibility bound. Server-side log replication and index WAL consumption continue independently of this client read bound.
+Readers select their visibility mode at startup and keep it when resuming from a checkpoint. Offsets here are exclusive boundaries for each bucket.
 
-Full reads select a retained snapshot using committed SYNC index progress, which may lag the live progress. If none qualifies, reconstruction starts at log offset 0 and fails if the required history is unavailable. Retaining more snapshots and a longer log TTL can preserve a usable starting point.
+| Reader mode | Initial KV snapshot | Changelog visibility |
+|---|---|---|
+| `HIGH_WATERMARK` (default) | Latest recovery snapshot | Up to the main-table high watermark |
+| `SYNC_INDEX` | Latest retained snapshot covered by the synchronous index progress recorded in the committed snapshot metadata | Up to the smaller of the current main-table high watermark and the current confirmed progress of all synchronous indexes |
+
+Choose `SYNC_INDEX` in Java with `admin.getLatestKvSnapshots(path, partitionName, ReadMode.SYNC_INDEX)` and `table.newScan().createLogScanner(ReadMode.SYNC_INDEX)`. Use the same mode for discovery and local or remote changelog reads. With no synchronous indexes, both modes use the ordinary visibility rules. Live KV scans, including Java BatchScanner and Flink `SERVER_SCAN`, can see main-table rows ahead of index replication.
+
+For example, if the latest snapshot ends at 200, the latest readable snapshot ends at 100, and the synchronous indexes have covered offsets through 120 (exclusive), a default reader can start from 200. A `SYNC_INDEX` reader starts from 100, consumes `[100, 120)`, and then waits. Snapshot count cleanup keeps at most one extra snapshot per bucket for this reader and protects the continuous WAL from that snapshot onward. Until the first readable snapshot is available, the reader starts at offset 0 if the required WAL is intact. A gap in this history causes an error.
+
+`SYNC_INDEX` requires version 1 of both `FetchLog` and `GetLatestKvSnapshots`. An explicit synchronous read fails when the relevant server lacks support. In version 0, a response for a bucket without a snapshot omits both the snapshot ID and log offset.
 
 ## Table and Partition Lifecycle
 
@@ -117,7 +126,15 @@ Each index appears in the same database as its main table under the name `__idx_
 
 Dropping a main table also deletes its index tables, but deletion is not atomic across tables. If one index table fails to be deleted, cleanup continues for the others and the error reports the failed index-table paths.
 
-An index table cannot be dropped independently while its main table exists. After the main table has been deleted, remove each remaining index table directly using the reported path, for example:
+Drop an index by its declared name on the main table:
+
+```sql
+CALL my_catalog.sys.drop_index('my_db.orders', 'idx_user');
+```
+
+In Java, call `admin.alterTable(path, Collections.singletonList(TableChange.dropIndex("idx_user")), false)`. The alteration persists the removal from the main table schema and starts cleanup of the internal table. Writes then follow the remaining indexes as servers apply the schema update. Lookups using the removed index fail once the removal is observed.
+
+If cleanup leaves a residual internal table, remove it directly by its physical path, for example:
 
 ```sql
 DROP TABLE IF EXISTS __idx__orders__idx_user;
@@ -131,22 +148,24 @@ For partitioned tables, lookup spans all main-table partitions without requiring
 
 Index maintenance consumes committed main-table WAL. Snapshot metadata preserves index replay progress, and WAL retention covers the data required to resume replication after recovery. This applies to asynchronous indexes too, although they do not delay write acknowledgement. A prolonged replication failure can retain WAL beyond its configured TTL and exhaust disk space. Monitor replication progress and storage capacity, and repair the failing target; releasing replication buffers does not release required WAL.
 
-An unavailable index bucket prevents source buckets with pending mutations for that target from advancing SYNC visibility. As more source buckets encounter the target, this can stall SYNC write acknowledgements and client log consumption across the whole table. Affected operations retain their existing wait and timeout behavior. During sustained failures, index windows yield their staged payload budget and retry after backoff so other source buckets can compete for capacity.
+An unavailable index bucket prevents source buckets with pending mutations for that target from advancing SYNC visibility. As more source buckets encounter the target, this can stall write acknowledgements and `SYNC_INDEX` readers across the whole table. The default readers and lake tiering keep consuming through the high watermark. During sustained failures, index windows yield their staged payload budget and retry after backoff so other source buckets can compete for capacity.
 
-[Index replication configuration](../maintenance/configuration.md#index-replication) controls reader and sender threads, window sizes, retained batch buffers, and retry backoff. TabletServer aggregate metrics include `indexReplicationPendingBytes`, `indexReplicationMaxNoProgressTimeMs`, `indexReplicationFailedSourceBucketCount`, and `indexReplicationRetriesPerSecond`. Use them with replication logs to investigate backlog and source failures awaiting repair.
+[Index replication configuration](../maintenance/configuration.md#index-replication) controls reader and sender threads, window sizes, retained batch buffers, and retry backoff. On each TabletServer, use `indexReplicationMaxLagOffsets` and `indexReplicationMaxSyncLagOffsets` to track backlog, `indexReplicationBufferUsageRatio` for payload memory pressure, and `indexReplicationMaxNoProgressTimeMs` to detect stalls. Calculate retry rate from the change in `indexReplicationRetriesTotal` over time. Replication logs identify the affected source buckets.
 
 Do not create indexed tables during a rolling upgrade. First upgrade all TabletServers, then all Coordinators and the clients/connectors to index-compatible versions.
 
-Creating an indexed table requires every online TabletServer to advertise `PutIndex` v0. Creation is rejected while support is missing or unknown. This creation-time check does not prevent later incompatible server registrations or downgrades.
+Creating an indexed table requires every online TabletServer to advertise `PutIndex` v0 and `NotifyLeaderAndIsr` v1. Creation is rejected while support is missing or unknown.
 
-Once indexed tables exist, do not downgrade any TabletServer or Coordinator to a version without secondary-index support, or allow such servers to join or rejoin the cluster. Doing so can make indexes unavailable and may permanently corrupt index data. Upgrading again does not guarantee recovery.
+Each TabletServer registration must confirm `NotifyLeaderAndIsr` v1 support before it can receive replica roles for indexed main tables and their internal Index Tables. Leader election selects a compatible replica from the eligible ISR. Ordinary replica assignments continue to support v0. Affected indexed buckets can remain unavailable until an eligible TabletServer confirms support. Once that happens, the Coordinator replays current assignments and resumes eligible elections.
+
+Keep the active Coordinator index-compatible while indexed tables exist.
 
 The following limitations apply:
 
-- Indexes can only be declared when creating a primary key table. Online index creation, backfill, and removal are not supported.
+- Indexes can only be declared when creating a primary key table. Online index creation and backfill are not supported.
 - Tables with `table.datalake.historical-partition.enabled` set to `true` do not support secondary indexes yet. Enabling historical partition access on an indexed table is also rejected.
 - Tables with `table.kv.ttl` do not support secondary indexes yet. Row TTL cleanup does not emit changelog deletes to remove index entries.
 - Index queries require equality on all index columns. Range predicates and partial composite-index keys are not supported.
-- Index queries have no pagination. `client.lookup.secondary-index.max-candidates` must be positive and defaults to 1024. It bounds first-hop candidates before deduplication and main-table validation, including entries awaiting cleanup from dropped partitions. Exceeding it fails the lookup without partial results and can also fail other lookups batched in the same index-bucket request. Restarting a Flink job does not resolve a repeatable limit violation: use a more selective lookup or raise the limit after assessing memory and request costs. Ordinary primary-key and prefix lookups are unaffected.
+- Index queries have no pagination. `client.lookup.secondary-index.max-candidates` must be positive and defaults to 1024. It bounds first-hop candidates after filtering entries from partitions marked as dropped by the server’s local metadata, before deduplication and main-table validation. Exceeding it fails the lookup without partial results and can also fail other lookups batched in the same index-bucket request. Restarting a Flink job does not resolve a repeatable limit violation: use a more selective lookup or raise the limit after assessing memory and request costs. Ordinary primary-key and prefix lookups are unaffected.
 - Schema evolution must preserve the names, types, and ordinal positions of primary-key and indexed columns. Appending columns is supported; internal index tables cannot evolve independently.
 - Index lookup integration is provided by the Java API and Flink connector. Spark and lakehouse index lookup are not supported.

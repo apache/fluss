@@ -2625,6 +2625,7 @@ impl LogFetcher {
                         max_wait_ms: Some(self.fetch_wait_max_time_ms),
                         min_bytes: Some(self.fetch_min_bytes),
                         read_preference: None,
+                        read_mode: None,
                     };
                     (leader_id, fetch_log_request)
                 })

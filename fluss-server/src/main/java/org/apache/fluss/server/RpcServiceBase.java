@@ -77,13 +77,13 @@ import org.apache.fluss.rpc.messages.MetadataRequest;
 import org.apache.fluss.rpc.messages.MetadataResponse;
 import org.apache.fluss.rpc.messages.PbApiVersion;
 import org.apache.fluss.rpc.messages.PbBucketInfo;
-import org.apache.fluss.rpc.messages.PbKvSnapshot;
 import org.apache.fluss.rpc.messages.PbTablePath;
 import org.apache.fluss.rpc.messages.TableExistsRequest;
 import org.apache.fluss.rpc.messages.TableExistsResponse;
 import org.apache.fluss.rpc.netty.server.Session;
 import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.ApiManager;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.security.acl.AclBinding;
 import org.apache.fluss.security.acl.AclBindingFilter;
 import org.apache.fluss.security.acl.OperationType;
@@ -126,6 +126,7 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static org.apache.fluss.metadata.TablePath.DEFAULT_DATABASE_NAME;
+import static org.apache.fluss.rpc.protocol.ApiKeys.GET_LATEST_KV_SNAPSHOTS_READ_MODE_MIN_VERSION;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.toAclFilter;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.toResolvedPartitionSpec;
 import static org.apache.fluss.security.acl.Resource.TABLE_SPLITTER;
@@ -529,13 +530,27 @@ public abstract class RpcServiceBase extends RpcGatewayService implements AdminR
                             + tablePath
                             + "' is a partitioned table, but partition name is not provided.");
         }
+        ReadMode readMode = ReadMode.HIGH_WATERMARK;
+        if (request.hasReadMode()) {
+            if (currentApiVersion() < GET_LATEST_KV_SNAPSHOTS_READ_MODE_MIN_VERSION) {
+                throw new UnsupportedVersionException(
+                        "Explicit read modes require GET_LATEST_KV_SNAPSHOTS version "
+                                + GET_LATEST_KV_SNAPSHOTS_READ_MODE_MIN_VERSION
+                                + '.');
+            }
+            readMode = ReadMode.from(request.getReadMode());
+        }
+        boolean syncReader =
+                readMode == ReadMode.SYNC_INDEX
+                        && tableInfo.getSchema().getIndexes().stream()
+                                .anyMatch(index -> index.getVisibility() == IndexVisibility.SYNC);
         String partitionName = hasPartitionName ? request.getPartitionName() : null;
         return CompletableFuture.supplyAsync(
-                () -> loadLatestKvSnapshots(tableInfo, partitionName), ioExecutor);
+                () -> loadLatestKvSnapshots(tableInfo, partitionName, syncReader), ioExecutor);
     }
 
     private GetLatestKvSnapshotsResponse loadLatestKvSnapshots(
-            TableInfo tableInfo, @Nullable String partitionName) {
+            TableInfo tableInfo, @Nullable String partitionName, boolean syncReader) {
         try {
             long tableId = tableInfo.getTableId();
             int numBuckets = tableInfo.getNumBuckets();
@@ -554,10 +569,7 @@ public abstract class RpcServiceBase extends RpcGatewayService implements AdminR
             } else {
                 snapshots = zkClient.getTableLatestBucketSnapshot(tableId);
             }
-            boolean hasSyncIndexes =
-                    tableInfo.getSchema().getIndexes().stream()
-                            .anyMatch(index -> index.getVisibility() == IndexVisibility.SYNC);
-            if (hasSyncIndexes) {
+            if (syncReader) {
                 for (Map.Entry<Integer, Optional<BucketSnapshot>> entry : snapshots.entrySet()) {
                     entry.setValue(
                             selectReadableSnapshot(
@@ -565,19 +577,8 @@ public abstract class RpcServiceBase extends RpcGatewayService implements AdminR
                                     entry.getValue()));
                 }
             }
-            GetLatestKvSnapshotsResponse response =
-                    makeGetLatestKvSnapshotsResponse(tableId, partitionId, snapshots, numBuckets);
-            if (hasSyncIndexes) {
-                for (PbKvSnapshot snapshot : response.getLatestSnapshotsList()) {
-                    if (!snapshot.hasSnapshotId()) {
-                        // Full reconstruction starts at zero, never at the current earliest WAL.
-                        // TODO: Improve missing-history recovery. More retained snapshots and
-                        // a longer log TTL can preserve a usable starting point.
-                        snapshot.setLogOffset(0L);
-                    }
-                }
-            }
-            return response;
+            return makeGetLatestKvSnapshotsResponse(
+                    tableId, partitionId, snapshots, numBuckets, syncReader);
         } catch (Exception e) {
             throw new FlussRuntimeException(
                     "Failed to load KV snapshots for " + tableInfo.getTablePath(), e);
@@ -586,24 +587,26 @@ public abstract class RpcServiceBase extends RpcGatewayService implements AdminR
 
     private Optional<BucketSnapshot> selectReadableSnapshot(
             TableBucket bucket, Optional<BucketSnapshot> latest) throws Exception {
-        if (!latest.isPresent()) {
+        if (!latest.isPresent() || latest.get().getSyncReaderStartOffset() != null) {
             return latest;
         }
-        Long visibleOffset = latest.get().getSyncIndexPushedOffset();
-        if (visibleOffset == null || visibleOffset < 0) {
-            throw new FlussRuntimeException(
-                    "Missing or invalid SYNC index progress for snapshot "
-                            + latest.get().getSnapshotId()
-                            + " of "
-                            + bucket);
+        // A registered legacy handle alone does not certify a successful commit.
+        Optional<BucketSnapshot> selected = zkClient.getRecoveryBucketSnapshot(bucket);
+        if (!selected.isPresent() || selected.get().getSyncReaderStartOffset() != null) {
+            return selected;
         }
-        if (latest.get().getLogOffset() <= visibleOffset) {
-            return latest;
+        BucketSnapshot reference = selected.get();
+        if (reference.getSyncIndexPushedOffset() != null) {
+            return reference.getLogOffset() <= reference.getSyncIndexPushedOffset()
+                    ? selected
+                    : Optional.empty();
         }
-        return zkClient.getTableBucketAllSnapshotAndIds(bucket).stream()
-                .map(snapshot -> snapshot.f0)
-                .filter(snapshot -> snapshot.getLogOffset() <= visibleOffset)
-                .max(Comparator.comparingLong(BucketSnapshot::getSnapshotId));
+        CompletedSnapshot snapshot =
+                reference.toCompletedSnapshotHandle().retrieveCompleteSnapshot();
+        Long visibleOffset = snapshot.getSyncIndexPushedOffsetOrAll();
+        return visibleOffset != null && reference.getLogOffset() <= visibleOffset
+                ? selected
+                : Optional.empty();
     }
 
     private PartitionRegistration getPartition(TablePath tablePath, String partitionName) {

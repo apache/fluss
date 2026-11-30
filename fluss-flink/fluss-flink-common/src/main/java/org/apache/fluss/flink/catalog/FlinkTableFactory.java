@@ -33,11 +33,13 @@ import org.apache.fluss.flink.source.reader.LeaseContext;
 import org.apache.fluss.flink.utils.FlinkConnectorOptionsUtils;
 import org.apache.fluss.metadata.MergeEngineType;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.rpc.protocol.ReadMode;
 
 import org.apache.flink.api.common.RuntimeExecutionMode;
 import org.apache.flink.configuration.ConfigOption;
 import org.apache.flink.configuration.ExecutionOptions;
 import org.apache.flink.configuration.ReadableConfig;
+import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.api.config.TableConfigOptions;
 import org.apache.flink.table.catalog.ObjectIdentifier;
 import org.apache.flink.table.catalog.ResolvedCatalogTable;
@@ -65,6 +67,7 @@ import static org.apache.fluss.config.ConfigOptions.TABLE_DATALAKE_FORMAT;
 import static org.apache.fluss.config.ConfigOptions.TABLE_DELETE_BEHAVIOR;
 import static org.apache.fluss.config.FlussConfigUtils.CLIENT_PREFIX;
 import static org.apache.fluss.config.FlussConfigUtils.TABLE_PREFIX;
+import static org.apache.fluss.flink.FlinkConnectorOptions.SCAN_READ_MODE;
 import static org.apache.fluss.flink.catalog.FlinkCatalog.LAKE_TABLE_DATABASE_NAME_OPTION;
 import static org.apache.fluss.flink.catalog.FlinkCatalog.LAKE_TABLE_NAME_OPTION;
 import static org.apache.fluss.flink.catalog.FlinkCatalog.LAKE_TABLE_SPLITTER;
@@ -89,6 +92,14 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
         // check whether should read from datalake
         ObjectIdentifier tableIdentifier = context.getObjectIdentifier();
         String tableName = tableIdentifier.getObjectName();
+        if ((tableName.contains(LAKE_TABLE_SPLITTER) || FlinkCatalog.isVirtualTableName(tableName))
+                && org.apache.flink.configuration.Configuration.fromMap(
+                                        context.getCatalogTable().getOptions())
+                                .get(SCAN_READ_MODE)
+                        == ReadMode.SYNC_INDEX) {
+            throw new ValidationException(
+                    "'scan.read-mode' = 'SYNC_INDEX' is unsupported on virtual tables.");
+        }
         if (tableName.contains(LAKE_TABLE_SPLITTER)) {
             ObjectIdentifier lakeIdentifier =
                     resolveToLakeIdentifier(
@@ -154,10 +165,16 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
                 tableOptions.get(FlinkConnectorOptions.SCAN_SPLIT_ASSIGNMENT_BATCH_SIZE);
 
         LeaseContext leaseContext = LeaseContext.fromConf(tableOptions);
+        Configuration sourceConfig =
+                toFlussClientConfig(
+                        context.getCatalogTable().getOptions(), context.getConfiguration());
+        ReadMode readMode = tableOptions.get(SCAN_READ_MODE);
+        if (readMode != ReadMode.HIGH_WATERMARK) {
+            sourceConfig.setString(SCAN_READ_MODE.key(), readMode.name());
+        }
         return new FlinkTableSource(
                 toFlussTablePath(context.getObjectIdentifier()),
-                toFlussClientConfig(
-                        context.getCatalogTable().getOptions(), context.getConfiguration()),
+                sourceConfig,
                 toFlussTableConfig(tableOptions),
                 tableOutputType,
                 primaryKeyIndexes,
@@ -245,6 +262,7 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
                                 FlinkConnectorOptions.AUTO_INCREMENT_FIELDS,
                                 FlinkConnectorOptions.BUCKET_KEY,
                                 FlinkConnectorOptions.BUCKET_NUMBER,
+                                SCAN_READ_MODE,
                                 FlinkConnectorOptions.SCAN_STARTUP_MODE,
                                 FlinkConnectorOptions.SCAN_STARTUP_TIMESTAMP,
                                 FlinkConnectorOptions.SCAN_COMMIT_OFFSET_ON_CHECKPOINT,

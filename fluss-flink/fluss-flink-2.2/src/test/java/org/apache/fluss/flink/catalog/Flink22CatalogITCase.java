@@ -36,6 +36,7 @@ import org.apache.flink.types.Row;
 import org.apache.flink.util.CollectionUtil;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
 import java.util.Collections;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -78,17 +79,36 @@ public class Flink22CatalogITCase extends FlinkCatalogITCase {
                         .containsExactly("a", "b", "c");
                 CatalogTable table =
                         (CatalogTable) catalog.getTable(new ObjectPath(DEFAULT_DB, tableName));
-                assertThat(table.getUnresolvedSchema())
-                        .isEqualTo(
-                                Schema.newBuilder()
-                                        .column("a", DataTypes.INT().notNull())
-                                        .column("b", DataTypes.STRING().notNull())
-                                        .column("c", DataTypes.BIGINT())
-                                        .primaryKey("a", "b")
-                                        .index("a", "b")
-                                        .index("a")
-                                        .index("c")
-                                        .build());
+                assertThat(table.getUnresolvedSchema().getIndexes())
+                        .extracting(Schema.UnresolvedIndex::getColumnNames)
+                        .containsExactly(
+                                Arrays.asList("a", "b"),
+                                Collections.singletonList("a"),
+                                Collections.singletonList("c"));
+                tEnv.executeSql(
+                                "CALL "
+                                        + CATALOG_NAME
+                                        + ".sys.drop_index('"
+                                        + DEFAULT_DB
+                                        + "."
+                                        + tableName
+                                        + "', 'idx_c_sync')")
+                        .await();
+                assertThat(
+                                conn.getAdmin()
+                                        .getTableInfo(TablePath.of(DEFAULT_DB, tableName))
+                                        .get()
+                                        .getSchema()
+                                        .getIndexes())
+                        .extracting(org.apache.fluss.metadata.Schema.Index::getIndexName)
+                        .containsExactly("idx_pk", "idx_prefix", "idx_c_async");
+                CatalogTable updated =
+                        (CatalogTable) catalog.getTable(new ObjectPath(DEFAULT_DB, tableName));
+                assertThat(updated.getUnresolvedSchema().getIndexes())
+                        .extracting(Schema.UnresolvedIndex::getColumnNames)
+                        .containsExactly(Arrays.asList("a", "b"), Collections.singletonList("a"));
+                assertThat(updated.getOptions())
+                        .containsEntry("secondary-index.idx_c_async.visibility", "async");
             } finally {
                 conn.getAdmin().dropTable(TablePath.of(DEFAULT_DB, tableName), true).get();
             }

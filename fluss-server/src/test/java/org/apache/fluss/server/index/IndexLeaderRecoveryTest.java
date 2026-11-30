@@ -17,13 +17,10 @@
 
 package org.apache.fluss.server.index;
 
-import org.apache.fluss.cluster.Endpoint;
-import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.fs.FSDataOutputStream;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
-import org.apache.fluss.metadata.IndexType;
 import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
@@ -38,11 +35,13 @@ import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrResultForBucket;
 import org.apache.fluss.server.kv.snapshot.CompletedSnapshot;
+import org.apache.fluss.server.kv.snapshot.CompletedSnapshotHandle;
 import org.apache.fluss.server.kv.snapshot.CompletedSnapshotJsonSerde;
 import org.apache.fluss.server.kv.snapshot.KvSnapshotHandle;
+import org.apache.fluss.server.log.FetchIsolation;
 import org.apache.fluss.server.metadata.BucketMetadata;
 import org.apache.fluss.server.metadata.ClusterMetadata;
-import org.apache.fluss.server.metadata.ServerInfo;
+import org.apache.fluss.server.metadata.ServerMetadataSnapshot;
 import org.apache.fluss.server.metadata.TableMetadata;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.replica.ReplicaTestBase;
@@ -56,6 +55,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -65,7 +65,6 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
@@ -84,7 +83,6 @@ class IndexLeaderRecoveryTest extends ReplicaTestBase {
     private static final long INDEXED_TABLE_ID = 710001L;
     private static final long PLAIN_TABLE_ID = 710002L;
     private static final long INDEX_TABLE_ID = 710003L;
-    private static final String INDEX_NAME = "idx_b";
     private static final TablePath INDEXED_TABLE_PATH =
             TablePath.of("test_db_1", "fail_stop_index_main_pk");
     private static final TablePath PLAIN_TABLE_PATH =
@@ -155,29 +153,29 @@ class IndexLeaderRecoveryTest extends ReplicaTestBase {
         assertThat(replica.getLogStartOffset()).isEqualTo(TRUNCATED_LOG_START_OFFSET);
     }
 
-    @Test
-    void testRestoresDistinctSyncAndAllIndexProgressBeforeReplay() throws Exception {
-        Schema schema =
-                Schema.newBuilder().fromSchema(indexedSchema()).index("idx_sync", "b").build();
-        // Only the source metadata is registered. Without index-table metadata the supervisor
-        // cannot start WAL replay, so progress here must come from the persisted snapshot.
-        registerMainTable(INDEXED_TABLE_PATH, INDEXED_TABLE_ID, schema);
-        TableBucket tableBucket = new TableBucket(INDEXED_TABLE_ID, 0);
-        injectLatestSnapshot(tableBucket, 80L, 90L, TRUNCATED_LOG_START_OFFSET);
-        makeLogStartUnreachableFromZero(INDEXED_TABLE_PATH, tableBucket);
+    private static Stream<Arguments> snapshotSyncProgress() {
+        return Stream.of(Arguments.of(null, 80L), Arguments.of(90L, 90L));
+    }
 
+    @ParameterizedTest
+    @MethodSource("snapshotSyncProgress")
+    void testRestoresSyncAndAllIndexProgressBeforeReplay(
+            Long syncProgress, long expectedSyncProgress) throws Exception {
+        TableBucket tableBucket = followerWithIndexSnapshot(80L, syncProgress);
         NotifyLeaderAndIsrResultForBucket result =
                 tryBecomeLeader(tableBucket, INDEXED_TABLE_PATH, FOLLOWER_LEADER_EPOCH + 1);
         assertThat(result.getErrorMessage()).isNull();
         assertThat(result.succeeded()).isTrue();
         Replica replica = replicaManager.getReplicaOrException(tableBucket);
         assertThat(replica.getAllIndexPushedOffset()).isEqualTo(80L);
-        assertThat(replica.getSyncIndexPushedOffset()).isEqualTo(90L);
-        assertThat(replica.getClientLogHighWatermark()).isEqualTo(90L);
+        assertThat(replica.getSyncIndexPushedOffset()).isEqualTo(expectedSyncProgress);
+        assertThat(replica.getFetchHighWatermark(FetchIsolation.SYNC_INDEX))
+                .isEqualTo(expectedSyncProgress);
         // Metadata is still absent: visibility and recovery backlog must remain observable
         // even though no replicator has started.
         assertThat(indexGauge(MetricNames.INDEX_REPLICATION_MAX_LAG_OFFSETS)).isEqualTo(20L);
-        assertThat(indexGauge(MetricNames.INDEX_REPLICATION_MAX_SYNC_LAG_OFFSETS)).isEqualTo(10L);
+        assertThat(indexGauge(MetricNames.INDEX_REPLICATION_MAX_SYNC_LAG_OFFSETS))
+                .isEqualTo(TRUNCATED_LOG_START_OFFSET - expectedSyncProgress);
         manualClock.advanceTime(500, TimeUnit.MILLISECONDS);
         assertThat(indexGauge(MetricNames.INDEX_REPLICATION_MAX_NO_PROGRESS_TIME_MS))
                 .isEqualTo(500L);
@@ -202,6 +200,29 @@ class IndexLeaderRecoveryTest extends ReplicaTestBase {
         assertThat(indexGauge(MetricNames.INDEX_REPLICATION_MAX_NO_PROGRESS_TIME_MS)).isEqualTo(0L);
     }
 
+    @ParameterizedTest
+    @ValueSource(longs = {-1L, 79L})
+    void testInvalidSyncSnapshotProgressBlocksLeadership(long syncProgress) throws Exception {
+        TableBucket bucket = followerWithIndexSnapshot(80L, syncProgress);
+        NotifyLeaderAndIsrResultForBucket result =
+                tryBecomeLeader(bucket, INDEXED_TABLE_PATH, FOLLOWER_LEADER_EPOCH + 1);
+
+        assertThat(result.failed()).isTrue();
+        assertNotLeaderAndNoIndexProgress(bucket);
+    }
+
+    private TableBucket followerWithIndexSnapshot(long allProgress, Long syncProgress)
+            throws Exception {
+        Schema schema =
+                Schema.newBuilder().fromSchema(indexedSchema()).index("idx_sync", "b").build();
+        // Register only the source table so WAL replay cannot advance the snapshot offsets.
+        registerMainTable(INDEXED_TABLE_PATH, INDEXED_TABLE_ID, schema);
+        TableBucket bucket = new TableBucket(INDEXED_TABLE_ID, 0);
+        injectLatestSnapshot(bucket, allProgress, syncProgress, TRUNCATED_LOG_START_OFFSET);
+        makeLogStartUnreachableFromZero(INDEXED_TABLE_PATH, bucket);
+        return bucket;
+    }
+
     @Test
     void testDeferredIndexReplicationResumesAndReleasesResourcesOnShutdown() throws Exception {
         // Missing index-table metadata must defer replication without blocking leadership.
@@ -219,10 +240,7 @@ class IndexLeaderRecoveryTest extends ReplicaTestBase {
         TableInfo mainTableInfo = mainReplica.getTableInfo();
         Schema.Index index = mainTableInfo.getSchema().getIndexes().get(0);
         TablePath indexTablePath =
-                TablePath.of(
-                        INDEXED_TABLE_PATH.getDatabaseName(),
-                        IndexTableUtils.indexTableName(
-                                INDEXED_TABLE_PATH.getTableName(), index.getIndexName()));
+                IndexTableUtils.indexTablePath(INDEXED_TABLE_PATH, index.getIndexName());
         TableDescriptor indexDescriptor =
                 IndexTableDescriptorFactory.derive(
                         mainTableInfo.toTableDescriptor(), mainTableInfo.getTableId(), index);
@@ -245,11 +263,12 @@ class IndexLeaderRecoveryTest extends ReplicaTestBase {
         for (int bucket = 0; bucket < indexTableInfo.getNumBuckets(); bucket++) {
             indexBuckets.add(new BucketMetadata(bucket, null, null, Collections.emptyList()));
         }
+        ServerMetadataSnapshot cluster = serverMetadataCache.getSnapshot();
         replicaManager.maybeUpdateMetadataCache(
                 INITIAL_COORDINATOR_EPOCH,
                 new ClusterMetadata(
-                        coordinatorServerInfo(),
-                        aliveTabletServerInfos(),
+                        cluster.getCoordinatorServer(),
+                        new HashSet<>(cluster.getAliveTabletServers().values()),
                         Collections.singletonList(new TableMetadata(indexTableInfo, indexBuckets)),
                         Collections.emptyList()));
 
@@ -363,6 +382,15 @@ class IndexLeaderRecoveryTest extends ReplicaTestBase {
         zkClient.registerTableBucketSnapshot(
                 tableBucket,
                 new BucketSnapshot(SNAPSHOT_ID, snapshot.getLogOffset(), metadataPath.toString()));
+        BucketSnapshot registered = zkClient.getTableBucketSnapshot(tableBucket, SNAPSHOT_ID).get();
+        CompletedSnapshot restored =
+                new CompletedSnapshotHandle(
+                                registered.getSnapshotId(),
+                                new FsPath(registered.getMetadataPath()),
+                                registered.getLogOffset())
+                        .retrieveCompleteSnapshot();
+        assertThat(restored.getAllIndexPushedOffset()).isEqualTo(indexPushedOffset);
+        assertThat(restored.getSyncIndexPushedOffset()).isEqualTo(syncIndexPushedOffset);
     }
 
     /** Drives the production leader-promotion entry point and returns the result of the bucket. */
@@ -389,17 +417,7 @@ class IndexLeaderRecoveryTest extends ReplicaTestBase {
     }
 
     private static Schema indexedSchema() {
-        return Schema.newBuilder()
-                .column("a", DataTypes.INT())
-                .column("b", DataTypes.STRING())
-                .primaryKey("a")
-                .index(
-                        INDEX_NAME,
-                        IndexType.SECONDARY,
-                        Collections.singletonList("b"),
-                        IndexVisibility.ASYNC,
-                        3)
-                .build();
+        return TestingIndexTable.indexedSchema(IndexVisibility.ASYNC, 3);
     }
 
     private static Schema plainSchema() {
@@ -408,33 +426,5 @@ class IndexLeaderRecoveryTest extends ReplicaTestBase {
                 .column("b", DataTypes.STRING())
                 .primaryKey("a")
                 .build();
-    }
-
-    private static ServerInfo coordinatorServerInfo() {
-        return new ServerInfo(
-                0,
-                null,
-                Endpoint.fromListenersString("CLIENT://localhost:1234"),
-                ServerType.COORDINATOR);
-    }
-
-    private static Set<ServerInfo> aliveTabletServerInfos() {
-        return new HashSet<>(
-                Arrays.asList(
-                        new ServerInfo(
-                                TABLET_SERVER_ID,
-                                "rack1",
-                                Endpoint.fromListenersString("CLIENT://localhost:90"),
-                                ServerType.TABLET_SERVER),
-                        new ServerInfo(
-                                2,
-                                "rack2",
-                                Endpoint.fromListenersString("CLIENT://localhost:91"),
-                                ServerType.TABLET_SERVER),
-                        new ServerInfo(
-                                3,
-                                "rack3",
-                                Endpoint.fromListenersString("CLIENT://localhost:92"),
-                                ServerType.TABLET_SERVER)));
     }
 }

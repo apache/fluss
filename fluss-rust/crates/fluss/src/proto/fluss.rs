@@ -193,6 +193,9 @@ pub struct AlterTableRequest {
     pub modify_columns: ::prost::alloc::vec::Vec<PbModifyColumn>,
     #[prost(message, optional, tag = "8")]
     pub modify_bucket_count: ::core::option::Option<PbModifyBucketCount>,
+    /// Names of secondary indexes to remove. Requires API version 2.
+    #[prost(string, repeated, tag = "9")]
+    pub drop_index_names: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PbModifyBucketCount {
@@ -367,6 +370,9 @@ pub struct FetchLogRequest {
     pub min_bytes: ::core::option::Option<i32>,
     #[prost(int32, optional, tag = "6")]
     pub read_preference: ::core::option::Option<i32>,
+    /// Requires API version 1. 0 = HIGH_WATERMARK, 1 = SYNC_INDEX.
+    #[prost(int32, optional, tag = "7")]
+    pub read_mode: ::core::option::Option<i32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct FetchLogResponse {
@@ -562,6 +568,9 @@ pub struct NotifyLeaderAndIsrRequest {
     pub notify_buckets_leader_req: ::prost::alloc::vec::Vec<
         PbNotifyLeaderAndIsrReqForBucket,
     >,
+    /// Requires API version 1 when any bucket belongs to an indexed main table or Index Table.
+    #[prost(bool, optional, tag = "3")]
+    pub contains_indexed_replicas: ::core::option::Option<bool>,
 }
 /// response for notify bucket leader and isr request
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -738,7 +747,11 @@ pub struct CommitKvSnapshotRequest {
     pub previous_recovery_snapshot_id: ::core::option::Option<i64>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct CommitKvSnapshotResponse {}
+pub struct CommitKvSnapshotResponse {
+    /// The committed retention bound including the SYNC reader anchor.
+    #[prost(int64, optional, tag = "1")]
+    pub min_retain_offset: ::core::option::Option<i64>,
+}
 /// notify the log offset about kv snapshot
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct NotifyKvSnapshotOffsetRequest {
@@ -761,6 +774,9 @@ pub struct GetLatestKvSnapshotsRequest {
     pub table_path: PbTablePath,
     #[prost(string, optional, tag = "2")]
     pub partition_name: ::core::option::Option<::prost::alloc::string::String>,
+    /// v1: explicit read mode (0 = HIGH_WATERMARK, 1 = SYNC_INDEX).
+    #[prost(int32, optional, tag = "3")]
+    pub read_mode: ::core::option::Option<i32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetLatestKvSnapshotsResponse {

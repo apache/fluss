@@ -41,7 +41,6 @@ import org.apache.fluss.flink.utils.FlinkUtils;
 import org.apache.fluss.flink.utils.PredicateConverter;
 import org.apache.fluss.flink.utils.PushdownUtils;
 import org.apache.fluss.flink.utils.PushdownUtils.FieldEqual;
-import org.apache.fluss.flink.utils.SecondaryIndexColumnNames;
 import org.apache.fluss.lake.source.LakeSource;
 import org.apache.fluss.lake.source.LakeSplit;
 import org.apache.fluss.metadata.ChangelogImage;
@@ -49,11 +48,13 @@ import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.DeleteBehavior;
 import org.apache.fluss.metadata.MergeEngineType;
 import org.apache.fluss.metadata.PartitionSpec;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.predicate.PartitionPredicateVisitor;
 import org.apache.fluss.predicate.Predicate;
 import org.apache.fluss.predicate.PredicateBuilder;
 import org.apache.fluss.predicate.PredicateVisitor;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.types.RowType;
 
 import org.apache.flink.annotation.VisibleForTesting;
@@ -63,6 +64,7 @@ import org.apache.flink.api.connector.source.Boundedness;
 import org.apache.flink.api.connector.source.Source;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.connector.ChangelogMode;
 import org.apache.flink.table.connector.ProviderContext;
 import org.apache.flink.table.connector.RowLevelModificationScanContext;
@@ -108,13 +110,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 import static org.apache.fluss.flink.utils.LakeSourceUtils.createLakeSource;
 import static org.apache.fluss.flink.utils.PredicateConverter.convertToFlussPredicate;
 import static org.apache.fluss.flink.utils.PushdownUtils.ValueConversion.FLINK_INTERNAL_VALUE;
 import static org.apache.fluss.flink.utils.PushdownUtils.extractFieldEquals;
+import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /** Flink table source to scan Fluss data. */
@@ -181,7 +182,7 @@ public class FlinkTableSource
 
     private final Map<String, String> tableOptions;
 
-    @Nullable private final int[][] secondaryIndexes;
+    private final List<Schema.Index> secondaryIndexes;
 
     @Nullable private LakeSource<LakeSplit> lakeSource;
     @Nullable private List<ResolvedExpression> deferredLakeFilters;
@@ -368,7 +369,15 @@ public class FlinkTableSource
         this.leaseContext = leaseContext;
         this.mergeEngineType = mergeEngineType;
         this.tableOptions = tableOptions;
-        this.secondaryIndexes = parseSecondaryIndexes(tableOptions, tableOutputType);
+        this.secondaryIndexes = FlinkConversions.readSecondaryIndexes(tableOptions);
+        for (Schema.Index index : secondaryIndexes) {
+            for (String column : index.getColumnNames()) {
+                checkArgument(
+                        tableOutputType.getFieldIndex(column) >= 0,
+                        "Index column '%s' not found in table schema",
+                        column);
+            }
+        }
         // A FULL lookup reads Fluss snapshots and logs, without requiring a lake reader plugin.
         // Defer creating the lake source until this instance is actually used for a full scan.
         if (isDataLakeEnabled && lookupCacheType != LookupOptions.LookupCacheType.FULL) {
@@ -383,31 +392,6 @@ public class FlinkTableSource
         RowType flussRowType = FlinkConversions.toFlussRowType(tableOutputType);
         this.availableStatsColumns =
                 PushdownUtils.computeAvailableStatsColumns(flussRowType, tableConfig);
-    }
-
-    @Nullable
-    private static int[][] parseSecondaryIndexes(
-            Map<String, String> tableOptions,
-            org.apache.flink.table.types.logical.RowType tableOutputType) {
-        Pattern pattern = Pattern.compile("secondary-index\\.([A-Za-z0-9_]+)\\.columns");
-        List<int[]> indexList = new ArrayList<>();
-        for (Map.Entry<String, String> entry : tableOptions.entrySet()) {
-            Matcher matcher = pattern.matcher(entry.getKey());
-            if (matcher.matches()) {
-                List<String> columnList = SecondaryIndexColumnNames.decode(entry.getValue());
-                int[] columnIndexes = new int[columnList.size()];
-                for (int i = 0; i < columnList.size(); i++) {
-                    int fieldIndex = tableOutputType.getFieldIndex(columnList.get(i));
-                    if (fieldIndex < 0) {
-                        throw new IllegalArgumentException(
-                                "Column '" + columnList.get(i) + "' not found in table schema");
-                    }
-                    columnIndexes[i] = fieldIndex;
-                }
-                indexList.add(columnIndexes);
-            }
-        }
-        return indexList.isEmpty() ? null : indexList.toArray(new int[0][]);
     }
 
     private FlinkTableSource(FlinkTableSource source) {
@@ -515,6 +499,21 @@ public class FlinkTableSource
 
     @Override
     public ScanRuntimeProvider getScanRuntimeProvider(ScanContext scanContext) {
+        ReadMode readMode =
+                org.apache.flink.configuration.Configuration.fromMap(flussConfig.toMap())
+                        .get(FlinkConnectorOptions.SCAN_READ_MODE);
+        if (readMode == ReadMode.SYNC_INDEX
+                && (!streaming
+                        || !hasPrimaryKey()
+                        || startupOptions.startupMode != FlinkConnectorOptions.ScanStartupMode.FULL
+                        || isDataLakeEnabled
+                        || singleRowFilter != null
+                        || limit > 0
+                        || selectRowCount)) {
+            throw new ValidationException(
+                    "'scan.read-mode' = 'SYNC_INDEX' requires a streaming primary-key full scan "
+                            + "without a lake source or direct scan pushdown.");
+        }
         // handle single row filter scan
         if (singleRowFilter != null || limit > 0 || selectRowCount) {
             Collection<RowData> results;

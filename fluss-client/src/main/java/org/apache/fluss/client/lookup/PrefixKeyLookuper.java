@@ -22,15 +22,16 @@ import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.table.getter.PartitionGetter;
 import org.apache.fluss.exception.InvalidBucketRoutingException;
 import org.apache.fluss.exception.PartitionNotExistException;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
-import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.CompactedKeyEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
@@ -60,6 +61,8 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
     private final int numBuckets;
     private final int limit;
     private final boolean failOnLimitExceeded;
+    private final boolean indexTable;
+    @Nullable private volatile TableNotExistException retiredIndex;
 
     /**
      * a getter to extract partition from prefix lookup key row, null when it's not a partitioned.
@@ -94,6 +97,7 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
         super(tableInfo, metadataUpdater, lookupClient, schemaGetter);
         this.limit = limit;
         this.failOnLimitExceeded = failOnLimitExceeded;
+        this.indexTable = tableInfo.isIndexTable();
         // sanity check
         List<String> prefixKeys = validateAndGetPrefixKeys(tableInfo, lookupColumnNames);
         this.numBuckets = tableInfo.getNumBuckets();
@@ -221,15 +225,17 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
 
     @Override
     public CompletableFuture<LookupResult> lookup(InternalRow prefixKey) {
+        if (indexTable) {
+            TableNotExistException retired = retiredIndex;
+            if (retired != null) {
+                return FutureUtils.completedExceptionally(retired);
+            }
+        }
         CompletableFuture<LookupResult> result = lookupPrefix(prefixKey);
         if (clientFilterKeyGetters.length == 0) {
             return result;
         }
-        // copied: the caller may reuse the row's buffers before the lookup completes
-        Object[] expected = new Object[clientFilterKeyGetters.length];
-        for (int i = 0; i < expected.length; i++) {
-            expected[i] = copyIfMutable(clientFilterKeyGetters[i].getFieldOrNull(prefixKey));
-        }
+        Object[] expected = snapshotLookupKey(prefixKey, clientFilterKeyGetters);
         return result.thenApply(
                 lookupResult -> {
                     List<InternalRow> rows = new ArrayList<>();
@@ -288,10 +294,14 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
                         prefixKeyBytes,
                         bucketCount,
                         limit,
-                        failOnLimitExceeded)
+                        failOnLimitExceeded,
+                        indexTable)
                 .whenComplete(
                         (result, error) -> {
                             if (error != null) {
+                                if (indexTable && error instanceof TableNotExistException) {
+                                    retiredIndex = (TableNotExistException) error;
+                                }
                                 lookupFuture.completeExceptionally(
                                         new RuntimeException(
                                                 "Failed to perform prefix lookup for table: "
@@ -302,16 +312,6 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
                             }
                         });
         return lookupFuture;
-    }
-
-    /** Copies the key values that can be backed by mutable memory: strings and binaries. */
-    private static Object copyIfMutable(@Nullable Object value) {
-        if (value instanceof BinaryString) {
-            return ((BinaryString) value).copy();
-        } else if (value instanceof byte[]) {
-            return ((byte[]) value).clone();
-        }
-        return value;
     }
 
     private static InternalRow.FieldGetter[] createFieldGetters(

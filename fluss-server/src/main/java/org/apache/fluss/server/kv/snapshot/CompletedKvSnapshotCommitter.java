@@ -29,9 +29,10 @@ public interface CompletedKvSnapshotCommitter {
      * @param coordinatorEpoch the coordinator epoch when the snapshot is triggered
      * @param bucketLeaderEpoch the bucket leader epoch when the snapshot is triggered
      * @param previousRecoverySnapshotId recovery snapshot this commit expects to replace
+     * @return the WAL retention bound of the committed snapshot
      * @throws Exception if report completed snapshot failed
      */
-    void commitKvSnapshot(
+    long commitKvSnapshot(
             CompletedSnapshot snapshot,
             int coordinatorEpoch,
             int bucketLeaderEpoch,

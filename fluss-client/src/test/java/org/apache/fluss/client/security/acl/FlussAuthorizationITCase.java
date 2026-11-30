@@ -909,10 +909,7 @@ public class FlussAuthorizationITCase {
                 .get();
         FLUSS_CLUSTER_EXTENSION.waitUntilTableReady(
                 rootAdmin.getTableInfo(mainTable).get().getTableId());
-        TablePath indexTable =
-                TablePath.of(
-                        mainTable.getDatabaseName(),
-                        IndexTableUtils.indexTableName(mainTable.getTableName(), "idx_name"));
+        TablePath indexTable = IndexTableUtils.indexTablePath(mainTable, "idx_name");
         FLUSS_CLUSTER_EXTENSION.waitUntilTableReady(
                 rootAdmin.getTableInfo(indexTable).get().getTableId());
         try (Table table = rootConn.getTable(mainTable)) {
@@ -960,9 +957,14 @@ public class FlussAuthorizationITCase {
                     .all()
                     .get();
             FLUSS_CLUSTER_EXTENSION.waitUntilAuthenticationSync(readMainTableAcl, false);
-            assertThatThrownBy(() -> lookuper.lookup(row("alice")).get(30, TimeUnit.SECONDS))
+            assertThatThrownBy(() -> lookuper.lookup(row("absent")).get(30, TimeUnit.SECONDS))
                     .rootCause()
-                    .isInstanceOf(AuthorizationException.class);
+                    .isInstanceOf(AuthorizationException.class)
+                    .hasMessageContaining(
+                            "table "
+                                    + mainTable.getTableName()
+                                    + " in database "
+                                    + mainTable.getDatabaseName());
             assertThatThrownBy(() -> guestAdmin.getTableInfo(indexTable).get())
                     .rootCause()
                     .isInstanceOf(AuthorizationException.class);
