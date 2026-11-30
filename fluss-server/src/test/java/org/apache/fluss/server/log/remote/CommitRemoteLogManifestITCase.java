@@ -97,20 +97,12 @@ class CommitRemoteLogManifestITCase {
                         .setRemoteLogManifestPath(first.toString())
                         .setExpectedManifestPath("");
         assertThat(gateway.commitRemoteLogManifest(firstRequest).get().isCommitSuccess()).isTrue();
-        // Retrying a successful request must remain successful and keep the existing notify path.
         assertThat(gateway.commitRemoteLogManifest(firstRequest).get().isCommitSuccess()).isTrue();
-        CommitRemoteLogManifestRequest successor =
-                new CommitRemoteLogManifestRequest()
-                        .setTableId(tableId)
-                        .setBucketId(0)
-                        .setCoordinatorEpoch(replica.getCoordinatorEpoch())
-                        .setBucketLeaderEpoch(replica.getBucketEpoch())
-                        .setRemoteLogStartOffset(Long.MAX_VALUE)
-                        .setRemoteLogEndOffset(-1)
-                        .setHighestCopiedEndOffset(-1)
-                        .setRemoteLogManifestPath(second.toString())
-                        .setExpectedManifestPath(first.toString());
-        assertThat(gateway.commitRemoteLogManifest(successor).get().isCommitSuccess()).isTrue();
+        firstRequest
+                .setRemoteLogManifestPath(second.toString())
+                .setExpectedManifestPath(first.toString());
+        assertThat(gateway.commitRemoteLogManifest(firstRequest).get().isCommitSuccess()).isTrue();
+        firstRequest.setRemoteLogManifestPath(first.toString()).setExpectedManifestPath("");
         assertThat(gateway.commitRemoteLogManifest(firstRequest).get().isCommitSuccess()).isFalse();
         assertThat(
                         FLUSS_CLUSTER_EXTENSION

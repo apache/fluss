@@ -226,9 +226,6 @@ public class LogTieringTask implements Runnable {
                     }
                     throw e;
                 }
-                if (batch.manifestPath != null && !commitPending(batch)) {
-                    return;
-                }
             }
             resumePending(batch);
         } catch (InterruptedException e) {
@@ -244,10 +241,12 @@ public class LogTieringTask implements Runnable {
     }
 
     private void resumePending(PendingCommit batch) throws Exception {
-        if (batch.state == CommitState.COMMITTING) {
-            if (!commitPending(batch)) {
-                return;
-            }
+        if (batch.state == CommitState.COMMITTING
+                || (batch.state == CommitState.UNSUBMITTED && batch.manifestPath != null)) {
+            commitPending(batch);
+        }
+        if (cancelled) {
+            return;
         }
         if (batch.state == CommitState.PUBLISHING) {
             synchronized (commitLock) {
@@ -418,7 +417,7 @@ public class LogTieringTask implements Runnable {
         }
     }
 
-    private boolean commitPending(PendingCommit batch) throws Exception {
+    private void commitPending(PendingCommit batch) throws Exception {
         boolean previouslySubmitted = batch.state == CommitState.COMMITTING;
         for (int attempt = 1; attempt <= 10; attempt++) {
             CommitRemoteLogManifestRequest request =
@@ -436,16 +435,19 @@ public class LogTieringTask implements Runnable {
             try {
                 synchronized (commitLock) {
                     if (cancelled) {
-                        return false;
+                        return;
                     }
                     batch.state = CommitState.COMMITTING;
                     response = coordinatorGateway.commitRemoteLogManifest(request);
                 }
                 if (response.get().isCommitSuccess()) {
                     preparePublication(batch);
-                    return true;
+                    return;
                 }
-                return batch.legacy ? false : resolveCommitResult(batch);
+                if (!batch.legacy) {
+                    resolveCommitResult(batch);
+                }
+                return;
             } catch (InterruptedException e) {
                 throw e;
             } catch (Exception e) {
@@ -454,7 +456,7 @@ public class LogTieringTask implements Runnable {
                     // The transport rejects conditional v1 requests before dispatch to a v0 peer.
                     if (previouslySubmitted) {
                         // An uncertain conditional submission must not be replayed unconditionally.
-                        return false;
+                        return;
                     }
                     batch.state = CommitState.UNSUBMITTED;
                     batch.legacy = true;
@@ -468,19 +470,21 @@ public class LogTieringTask implements Runnable {
                         e);
             }
         }
-        return batch.legacy ? false : resolveCommitResult(batch);
+        if (!batch.legacy) {
+            resolveCommitResult(batch);
+        }
     }
 
-    private boolean resolveCommitResult(PendingCommit batch) throws Exception {
+    private void resolveCommitResult(PendingCommit batch) throws Exception {
         Optional<RemoteLogManifestHandle> handle = zkClient.getRemoteLogManifestHandle(tableBucket);
         String currentPath = handle.map(h -> h.getRemoteLogManifestPath().toString()).orElse("");
         if (currentPath.equals(batch.manifestPath.toString())) {
             preparePublication(batch);
-            return true;
+            return;
         }
         if (currentPath.equals(batch.expectedPath)) {
             // The request may still execute against this predecessor. Keep the same upload owner.
-            return false;
+            return;
         }
         RemoteLogManifest current =
                 handle.isPresent()
@@ -495,7 +499,6 @@ public class LogTieringTask implements Runnable {
         batch.manifestPath =
                 handle.map(RemoteLogManifestHandle::getRemoteLogManifestPath).orElse(null);
         preparePublication(batch);
-        return true;
     }
 
     private void preparePublication(PendingCommit batch) {

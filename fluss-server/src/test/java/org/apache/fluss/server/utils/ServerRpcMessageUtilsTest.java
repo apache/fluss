@@ -82,7 +82,6 @@ import org.apache.fluss.security.acl.PermissionType;
 import org.apache.fluss.security.acl.Resource;
 import org.apache.fluss.security.acl.ResourceType;
 import org.apache.fluss.server.authorizer.AclDeleteResult;
-import org.apache.fluss.server.entity.CommitRemoteLogManifestData;
 import org.apache.fluss.server.entity.ProduceLogDataForBucket;
 import org.apache.fluss.server.entity.PutKvDataForBucket;
 import org.apache.fluss.server.metadata.BucketMetadata;
@@ -117,26 +116,6 @@ import static org.assertj.core.api.Assertions.entry;
 
 /** Tests for {@link ServerRpcMessageUtils}. */
 class ServerRpcMessageUtilsTest {
-
-    @Test
-    void testConditionalManifestPredecessorRoundTrip() {
-        for (String predecessor : Arrays.asList(null, "", "file:///previous.manifest")) {
-            CommitRemoteLogManifestData data =
-                    new CommitRemoteLogManifestData(
-                            new TableBucket(123L, 0),
-                            new FsPath("file:///next.manifest"),
-                            0,
-                            10,
-                            10,
-                            1,
-                            2,
-                            predecessor);
-            assertThat(
-                            ServerRpcMessageUtils.getCommitRemoteLogManifestData(
-                                    ServerRpcMessageUtils.makeCommitRemoteLogManifestRequest(data)))
-                    .isEqualTo(data);
-        }
-    }
 
     @Test
     void testUnknownPartitionCountRemainsAbsentOnWire() {

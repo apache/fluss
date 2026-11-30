@@ -118,7 +118,7 @@ import static org.mockito.Mockito.when;
 public class ServerConnectionTest {
 
     @Test
-    void testRecoveryAwareSnapshotSupportsLegacyProtocol() throws Exception {
+    void testSnapshotAndManifestVersionCompatibility() throws Exception {
         ServerConnection connection =
                 new ServerConnection(
                         bootstrap,
@@ -134,6 +134,21 @@ public class ServerConnectionTest {
             request.setPreviousRecoverySnapshotId(0L);
             connection.validateVersionCompatibility(ApiKeys.COMMIT_KV_SNAPSHOT, (short) 0, request);
             connection.validateVersionCompatibility(ApiKeys.COMMIT_KV_SNAPSHOT, (short) 1, request);
+            connection.validateVersionCompatibility(
+                    ApiKeys.COMMIT_REMOTE_LOG_MANIFEST,
+                    (short) 0,
+                    new CommitRemoteLogManifestRequest());
+            CommitRemoteLogManifestRequest manifestRequest =
+                    new CommitRemoteLogManifestRequest().setExpectedManifestPath("");
+            assertThatThrownBy(
+                            () ->
+                                    connection.validateVersionCompatibility(
+                                            ApiKeys.COMMIT_REMOTE_LOG_MANIFEST,
+                                            (short) 0,
+                                            manifestRequest))
+                    .isInstanceOf(UnsupportedVersionException.class);
+            connection.validateVersionCompatibility(
+                    ApiKeys.COMMIT_REMOTE_LOG_MANIFEST, (short) 1, manifestRequest);
         } finally {
             connection.close().get();
         }
@@ -440,36 +455,6 @@ public class ServerConnectionTest {
                 .cause()
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("cannot create engine");
-    }
-
-    @Test
-    void testConditionalRemoteLogCommitCannotBeSilentlyDowngraded() throws Exception {
-        ServerConnection connection =
-                new ServerConnection(
-                        bootstrap,
-                        serverNode,
-                        TestingClientMetricGroup.newInstance(),
-                        clientAuthenticator,
-                        null,
-                        null,
-                        (con, ignore) -> {});
-        try {
-            connection.validateVersionCompatibility(
-                    ApiKeys.COMMIT_REMOTE_LOG_MANIFEST,
-                    (short) 0,
-                    new CommitRemoteLogManifestRequest());
-            CommitRemoteLogManifestRequest request =
-                    new CommitRemoteLogManifestRequest().setExpectedManifestPath("");
-            assertThatThrownBy(
-                            () ->
-                                    connection.validateVersionCompatibility(
-                                            ApiKeys.COMMIT_REMOTE_LOG_MANIFEST, (short) 0, request))
-                    .isInstanceOf(UnsupportedVersionException.class);
-            connection.validateVersionCompatibility(
-                    ApiKeys.COMMIT_REMOTE_LOG_MANIFEST, (short) 1, request);
-        } finally {
-            connection.close().get();
-        }
     }
 
     @Test
