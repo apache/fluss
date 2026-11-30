@@ -19,10 +19,10 @@ package org.apache.fluss.server.utils;
 
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.config.AutoPartitionTimeUnit;
-import org.apache.fluss.config.ConfigBuilder;
 import org.apache.fluss.config.ConfigOption;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.config.FlussConfigUtils;
 import org.apache.fluss.config.ReadableConfig;
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.exception.InvalidAlterTableException;
@@ -116,15 +116,12 @@ public class TableDescriptorValidation {
             }
 
             if (isFieldIgnoreRetractConfig(key)) {
-                String field =
-                        key.substring(
-                                "fields.".length(), key.length() - ".ignore-retract".length());
+                String field = FlussConfigUtils.fieldNameOfIgnoreRetractOption(key);
                 if (!schema.getColumnNames().contains(field)) {
                     throw new InvalidConfigException(
                             String.format("'%s' refers to unknown column '%s'.", key, field));
                 }
-                validateOptionValue(
-                        tableConf, ConfigBuilder.key(key).booleanType().defaultValue(false));
+                validateOptionValue(tableConf, FlussConfigUtils.fieldIgnoreRetractOption(field));
                 continue;
             }
 
@@ -154,7 +151,7 @@ public class TableDescriptorValidation {
         checkLogFormat(tableConf, hasPrimaryKey);
         checkArrowCompression(tableConf);
         checkMergeEngine(tableConf, hasPrimaryKey, schema);
-        checkAggregationRetractOptions(tableConf, schema);
+        checkAggregationRetractOptions(tableConf);
         checkUpsertSkipUnchanged(tableConf, hasPrimaryKey);
         checkDeleteBehavior(tableConf, hasPrimaryKey);
         checkTieredLog(tableConf);
@@ -704,31 +701,11 @@ public class TableDescriptorValidation {
         }
     }
 
-    private static void checkAggregationRetractOptions(Configuration tableConf, Schema schema) {
-        boolean hasRetractOptions =
-                tableConf.contains(ConfigOptions.TABLE_AGGREGATION_REMOVE_RECORD_ON_DELETE)
-                        || tableConf.keySet().stream()
-                                .anyMatch(key -> isFieldIgnoreRetractConfig(key));
-        if (hasRetractOptions
-                && tableConf.get(ConfigOptions.TABLE_MERGE_ENGINE) != MergeEngineType.AGGREGATION) {
+    private static void checkAggregationRetractOptions(Configuration tableConf) {
+        if (tableConf.get(ConfigOptions.TABLE_MERGE_ENGINE) != MergeEngineType.AGGREGATION
+                && tableConf.keySet().stream().anyMatch(key -> isFieldIgnoreRetractConfig(key))) {
             throw new InvalidConfigException(
                     "Aggregation retract options require the aggregation merge engine.");
-        }
-        TableConfig config = new TableConfig(tableConf);
-        if (config.isAggregationRemoveRecordOnDelete()) {
-            for (String column : schema.getColumnNames()) {
-                if (config.isFieldIgnoreRetract(column)) {
-                    throw new InvalidConfigException(
-                            "table.aggregation.remove-record-on-delete and fields."
-                                    + column
-                                    + ".ignore-retract have conflicting behavior and cannot both be enabled.");
-                }
-            }
-            if (config.getDeleteBehavior().orElse(DeleteBehavior.IGNORE) != DeleteBehavior.ALLOW) {
-                throw new InvalidConfigException(
-                        "table.aggregation.remove-record-on-delete=true requires "
-                                + "table.delete.behavior=allow. Aggregation tables default to ignore.");
-            }
         }
     }
 

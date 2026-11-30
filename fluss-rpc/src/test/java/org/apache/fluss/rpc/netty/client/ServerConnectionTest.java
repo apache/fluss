@@ -80,6 +80,8 @@ import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.DelegatingSslContext;
 import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.SslContext;
 import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.SslContextBuilder;
 import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.SslHandshakeCompletionEvent;
+import org.apache.fluss.types.DataTypes;
+import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.NetUtils;
 
 import org.junit.jupiter.api.AfterEach;
@@ -118,6 +120,7 @@ import static org.apache.fluss.metrics.MetricNames.CLIENT_RESPONSES_RATE_TOTAL;
 import static org.apache.fluss.rpc.netty.NettyUtils.getClientSocketChannelClass;
 import static org.apache.fluss.rpc.netty.NettyUtils.newEventLoopGroup;
 import static org.apache.fluss.rpc.protocol.UpdateMetadataRequestCompat.DELETED_TABLE_ID;
+import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.apache.fluss.utils.NetUtils.getAvailablePort;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -737,18 +740,33 @@ public class ServerConnectionTest {
         try (KvRecordBatchBuilder builder =
                 KvRecordBatchBuilder.builder(
                         1, 1024, new UnmanagedPagedOutputView(256), KvFormat.COMPACTED)) {
-            builder.setWriterState(7L, 1);
-            builder.append(new byte[512], null);
+            builder.setWriterState(7L, 2);
+            builder.append(
+                    new byte[512], compactedRow(RowType.of(DataTypes.INT()), new Object[] {1}));
+            BytesView previousBatch = builder.build();
             PutKvRequest next = new PutKvRequest().setTableId(1L).setAcks(1).setTimeoutMs(10_000);
-            next.addBucketsReq().setBucketId(0).setRecordsBytesView(builder.build());
+            next.addBucketsReq().setBucketId(0).setRecordsBytesView(builder.recordsForRequest());
             CompletableFuture<ApiMessage> rejected =
                     connection.send(ApiKeys.PUT_KV, recordFormatRequest(true));
             CompletableFuture<ApiMessage> reclaimed =
-                    rejected.whenComplete((response, error) -> builder.resetWriterState(7L, 0));
+                    rejected.whenComplete((response, error) -> builder.resetWriterState(7L, 1));
+            CompletableFuture<ApiMessage> secondRejected =
+                    connection.send(ApiKeys.PUT_KV, recordFormatRequest(true));
+            CompletableFuture<Void> secondReclaimed =
+                    secondRejected.handle(
+                            (response, error) -> {
+                                builder.resetWriterState(7L, 0);
+                                DefaultKvRecordBatch previous =
+                                        DefaultKvRecordBatch.pointToBytesView(previousBatch);
+                                previous.ensureValid();
+                                assertThat(previous.batchSequence()).isEqualTo(2);
+                                return null;
+                            });
             CompletableFuture<ApiMessage> accepted = connection.send(ApiKeys.PUT_KV, next);
 
             gateway.handshakeStarted.get(10, TimeUnit.SECONDS);
             assertThat(rejected).isNotDone();
+            assertThat(secondRejected).isNotDone();
             assertThat(accepted).isNotDone();
             assertThat(gateway.writes.get()).isZero();
             handshake.complete(null);
@@ -756,6 +774,10 @@ public class ServerConnectionTest {
             assertThatThrownBy(() -> reclaimed.get(10, TimeUnit.SECONDS))
                     .rootCause()
                     .isInstanceOf(UnsupportedVersionException.class);
+            assertThatThrownBy(() -> secondRejected.get(10, TimeUnit.SECONDS))
+                    .rootCause()
+                    .isInstanceOf(UnsupportedVersionException.class);
+            secondReclaimed.get(10, TimeUnit.SECONDS);
             accepted.get(10, TimeUnit.SECONDS);
             assertThat(gateway.sequences).containsExactly(0);
         } finally {

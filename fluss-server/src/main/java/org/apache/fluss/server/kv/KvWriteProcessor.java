@@ -51,6 +51,7 @@ import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer;
 import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer.TruncateReason;
 import org.apache.fluss.server.kv.rowmerger.DefaultRowMerger;
 import org.apache.fluss.server.kv.rowmerger.RowMerger;
+import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldValueEquality;
 import org.apache.fluss.server.kv.wal.ArrowWalBuilder;
 import org.apache.fluss.server.kv.wal.CompactedWalBuilder;
 import org.apache.fluss.server.kv.wal.IndexWalBuilder;
@@ -193,8 +194,7 @@ public final class KvWriteProcessor {
             processKvRecords(
                     kvRecords,
                     kvRecords.schemaId(),
-                    writeContext.rowMerger,
-                    writeContext.autoIncrementUpdater,
+                    writeContext,
                     walBuilder,
                     latestSchemaRow,
                     logEndOffsetOfPrevBatch,
@@ -322,8 +322,7 @@ public final class KvWriteProcessor {
     private void processKvRecords(
             KvRecordBatch kvRecords,
             short schemaIdOfNewData,
-            RowMerger currentMerger,
-            AutoIncrementUpdater autoIncrementUpdater,
+            WriteContext writeContext,
             WalBuilder walBuilder,
             PaddingRow latestSchemaRow,
             long startLogOffset,
@@ -335,8 +334,7 @@ public final class KvWriteProcessor {
             processKvRecordsWithMutationType(
                     kvRecords,
                     schemaIdOfNewData,
-                    currentMerger,
-                    autoIncrementUpdater,
+                    writeContext,
                     walBuilder,
                     latestSchemaRow,
                     startLogOffset,
@@ -361,7 +359,7 @@ public final class KvWriteProcessor {
                 logOffset =
                         processDeletion(
                                 key,
-                                currentMerger,
+                                writeContext.rowMerger,
                                 walBuilder,
                                 latestSchemaRow,
                                 logOffset,
@@ -373,8 +371,8 @@ public final class KvWriteProcessor {
                         processUpsert(
                                 key,
                                 currentValue,
-                                currentMerger,
-                                autoIncrementUpdater,
+                                writeContext.rowMerger,
+                                writeContext.autoIncrementUpdater,
                                 walBuilder,
                                 latestSchemaRow,
                                 logOffset,
@@ -388,8 +386,7 @@ public final class KvWriteProcessor {
     private void processKvRecordsWithMutationType(
             KvRecordBatch kvRecords,
             short schemaIdOfNewData,
-            RowMerger currentMerger,
-            AutoIncrementUpdater autoIncrementUpdater,
+            WriteContext writeContext,
             WalBuilder walBuilder,
             PaddingRow latestSchemaRow,
             long startLogOffset,
@@ -400,6 +397,7 @@ public final class KvWriteProcessor {
         long logOffset = startLogOffset;
         KvRecordBatch.ReadContext readContext =
                 KvRecordReadContext.createReadContext(kvFormat, schemaGetter);
+        boolean retractValidated = false;
         // Each mutation observes the previous mutation's state. Client batching does not establish
         // a retract/upsert pair or suppress its intermediate CDC transition.
         for (KvRecord kvRecord : kvRecords.records(readContext)) {
@@ -417,8 +415,8 @@ public final class KvWriteProcessor {
                             processUpsert(
                                     key,
                                     value,
-                                    currentMerger,
-                                    autoIncrementUpdater,
+                                    writeContext.rowMerger,
+                                    writeContext.autoIncrementUpdater,
                                     walBuilder,
                                     latestSchemaRow,
                                     logOffset,
@@ -434,7 +432,7 @@ public final class KvWriteProcessor {
                     logOffset =
                             processDeletion(
                                     key,
-                                    currentMerger,
+                                    writeContext.rowMerger,
                                     walBuilder,
                                     latestSchemaRow,
                                     logOffset,
@@ -443,10 +441,9 @@ public final class KvWriteProcessor {
                                     historicalValueLookup);
                     break;
                 case RETRACT:
-                    if (!currentMerger.supportsRetract(schemaIdOfNewData)) {
-                        throw new InvalidRecordException(
-                                "RETRACT records are only supported for aggregation merge "
-                                        + "engine tables with retract-safe functions.");
+                    if (!retractValidated) {
+                        writeContext.rowMerger.validateRetract(schemaIdOfNewData);
+                        retractValidated = true;
                     }
                     if (value == null) {
                         throw new InvalidRecordException(
@@ -456,7 +453,7 @@ public final class KvWriteProcessor {
                             getPreviousValue(key, primaryKey, stateAccessor, historicalValueLookup);
                     BinaryValue newValue;
                     try {
-                        newValue = currentMerger.retract(oldValue, value);
+                        newValue = writeContext.rowMerger.retract(oldValue, value);
                     } catch (InvalidRecordException e) {
                         throw new InvalidRecordException(
                                 String.format(
@@ -472,9 +469,13 @@ public final class KvWriteProcessor {
                                         walBuilder,
                                         latestSchemaRow,
                                         logOffset,
-                                        autoIncrementUpdater,
+                                        writeContext.autoIncrementUpdater,
                                         stateAccessor);
-                    } else if (!newValue.equals(oldValue)) {
+                    } else if (!sameRowAfterRetract(
+                            oldValue,
+                            newValue,
+                            latestSchemaRow,
+                            writeContext.latestSchema.getRowType())) {
                         logOffset =
                                 applyUpdate(
                                         key,
@@ -491,6 +492,19 @@ public final class KvWriteProcessor {
                             "Unknown MutationType: " + kvRecord.getMutationType());
             }
         }
+    }
+
+    private static boolean sameRowAfterRetract(
+            BinaryValue oldValue,
+            BinaryValue newValue,
+            PaddingRow latestSchemaRow,
+            RowType latestRowType) {
+        if (oldValue.schemaId == newValue.schemaId) {
+            return newValue.equals(oldValue);
+        }
+        // Compare the same row images a CDC reader would see after ADD COLUMN.
+        return FieldValueEquality.rowsEqual(
+                latestSchemaRow.replaceRow(oldValue.row), newValue.row, latestRowType);
     }
 
     private long processDeletion(

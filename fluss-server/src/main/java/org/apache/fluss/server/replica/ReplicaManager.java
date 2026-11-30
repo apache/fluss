@@ -2817,12 +2817,12 @@ public class ReplicaManager implements ServerReconfigurable {
      */
     private void validateKvMutationTypeForApiVersion(
             short apiVersion, KvRecordBatch kvRecords, TableBucket tb) {
-        if (kvRecords.hasMutationType() && apiVersion < 4) {
+        if (kvRecords.hasMutationType() && apiVersion < ApiKeys.PUT_KV_MUTATION_TYPE_VERSION) {
             throw new InvalidRecordException(
                     String.format(
                             "Received a kv record batch with mutation types for bucket %s with PUT_KV api "
-                                    + "version %d, but mutation types require api version >= 4.",
-                            tb, apiVersion));
+                                    + "version %d, but mutation types require api version >= %d.",
+                            tb, apiVersion, ApiKeys.PUT_KV_MUTATION_TYPE_VERSION));
         }
     }
 

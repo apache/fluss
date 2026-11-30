@@ -272,15 +272,15 @@ public class ClientRpcMessageUtils {
         readyWriteBatches.forEach(
                 readyBatch -> {
                     TableBucket tableBucket = readyBatch.tableBucket();
+                    KvWriteBatch kvWriteBatch = (KvWriteBatch) readyBatch.writeBatch();
                     PbPutKvReqForBucket pbPutKvReqForBucket =
                             request.addBucketsReq()
                                     .setBucketId(tableBucket.getBucket())
-                                    .setRoutingBucketCount(readyBatch.writeBatch().getBucketCount())
-                                    .setRecordsBytesView(readyBatch.writeBatch().build());
+                                    .setRoutingBucketCount(kvWriteBatch.getBucketCount())
+                                    .setRecordsBytesView(kvWriteBatch.recordsForRequest());
                     if (tableBucket.getPartitionId() != null) {
                         pbPutKvReqForBucket.setPartitionId(tableBucket.getPartitionId());
                     }
-                    KvWriteBatch kvWriteBatch = (KvWriteBatch) readyBatch.writeBatch();
                     if (kvWriteBatch.isHistoricalPartition()) {
                         pbPutKvReqForBucket.setOriginalPartitionName(
                                 kvWriteBatch.getOriginalPartitionName());

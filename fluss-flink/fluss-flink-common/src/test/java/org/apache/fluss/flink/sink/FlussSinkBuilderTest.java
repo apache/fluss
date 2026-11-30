@@ -215,7 +215,7 @@ class FlussSinkBuilderTest {
                         true,
                         null,
                         false,
-                        false);
+                        null);
 
         writerBuilder.addPreWriteTopology(input);
 
@@ -249,7 +249,7 @@ class FlussSinkBuilderTest {
                             true,
                             null,
                             false,
-                            false);
+                            null);
 
             assertThatThrownBy(() -> writerBuilder.addPreWriteTopology(input))
                     .isInstanceOf(IllegalArgumentException.class)

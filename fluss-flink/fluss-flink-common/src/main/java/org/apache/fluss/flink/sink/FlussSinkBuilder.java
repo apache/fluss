@@ -245,10 +245,7 @@ public class FlussSinkBuilder<InputT> {
                             enableUndoRecovery,
                             producerId,
                             enableRetract,
-                            enableRetract
-                                    && tableInfo
-                                            .getTableConfig()
-                                            .isAggregationRemoveRecordOnDelete());
+                            null);
         } else {
             LOG.info("Initializing Fluss append sink writer ...");
             writerBuilder =
