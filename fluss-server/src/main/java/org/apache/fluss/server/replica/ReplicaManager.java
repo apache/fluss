@@ -73,14 +73,12 @@ import org.apache.fluss.rpc.gateway.CoordinatorGateway;
 import org.apache.fluss.rpc.messages.NotifyKvSnapshotOffsetResponse;
 import org.apache.fluss.rpc.messages.NotifyLakeTableOffsetResponse;
 import org.apache.fluss.rpc.messages.NotifyRemoteLogOffsetsResponse;
-import org.apache.fluss.rpc.messages.ReportFrozenBucketsTieredRequest;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.server.coordinator.CoordinatorContext;
 import org.apache.fluss.server.entity.FetchReqInfo;
-import org.apache.fluss.server.entity.FreezePartitionResultForBucket;
 import org.apache.fluss.server.entity.LakeBucketOffset;
 import org.apache.fluss.server.entity.LookupDataForBucket;
 import org.apache.fluss.server.entity.NotifyKvSnapshotOffsetData;
@@ -130,6 +128,7 @@ import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
 import org.apache.fluss.server.zk.data.TableRegistration;
+import org.apache.fluss.server.zk.data.lake.LakeTable;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocator;
 import org.apache.fluss.utils.ByteArraySlice;
@@ -161,10 +160,9 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Lock;
@@ -177,7 +175,6 @@ import static org.apache.fluss.config.ConfigOptions.KV_FORMAT_VERSION_2;
 import static org.apache.fluss.server.TabletManagerBase.getPartitionRegistration;
 import static org.apache.fluss.server.TabletManagerBase.getSchemaInfo;
 import static org.apache.fluss.server.TabletManagerBase.getTableRegistration;
-import static org.apache.fluss.server.utils.ServerRpcMessageUtils.fromTableBucket;
 import static org.apache.fluss.utils.ExceptionUtils.firstOrSuppressed;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
@@ -258,9 +255,11 @@ public class ReplicaManager implements ServerReconfigurable {
     private final ScannerManager scannerManager;
 
     private final HistoricalPartitionManager historicalPartitionManager;
-    private final CoordinatorGateway coordinatorGateway;
-    private final AtomicBoolean tieredReportInFlight = new AtomicBoolean();
-    private ScheduledFuture<?> tieredReportTask;
+    // Guarded by replicaStateChangeLock. One remote read per table, with per-instance application.
+    private final Map<Long, CompletableFuture<CachedFrozenLakeProgress>> frozenLakeRefreshes =
+            new HashMap<>();
+    private final Map<Long, CachedFrozenLakeProgress> frozenLakeProgress = new HashMap<>();
+    private final Map<Long, Long> lakeNotificationVersions = new HashMap<>();
 
     public ReplicaManager(
             Configuration conf,
@@ -369,7 +368,6 @@ public class ReplicaManager implements ServerReconfigurable {
                         this,
                         (nodeId) -> metadataCache.getTabletServer(nodeId, internalListenerName));
         this.adjustIsrManager = new AdjustIsrManager(scheduler, coordinatorGateway, serverId);
-        this.coordinatorGateway = coordinatorGateway;
         this.fatalErrorHandler = fatalErrorHandler;
 
         // for kv snapshot
@@ -401,15 +399,6 @@ public class ReplicaManager implements ServerReconfigurable {
 
     public void startup() {
         historicalPartitionManager.startup(scheduler);
-        // Repeat even acknowledged reports: a new coordinator must rebuild its set of fully tiered
-        // buckets.
-        tieredReportTask =
-                scheduler.schedule(
-                        "report-frozen-buckets-tiered",
-                        this::reportFrozenBucketsTiered,
-                        0L,
-                        1_000L);
-
         // start up ISR expiration thread.
         // A follower can log behind leader for up tp configOptions#LOG_REPLICA_MAX_LAG_TIME x 1.5
         // before it is removed from ISR.
@@ -789,94 +778,6 @@ public class ReplicaManager implements ServerReconfigurable {
         }
         FutureUtils.combineAll(resultFutures)
                 .thenAccept(results -> responseCallback.accept(new ArrayList<>(results)));
-    }
-
-    /** Freeze writes to partition bucket leaders and restore their committed lake progress. */
-    public void freezePartitions(
-            Map<TableBucket, Integer> leaderEpochs,
-            Consumer<List<FreezePartitionResultForBucket>> responseCallback) {
-        List<FreezePartitionResultForBucket> results = new ArrayList<>();
-        Map<Long, LakeTableSnapshot> lakeSnapshots = new HashMap<>();
-        inLock(
-                replicaStateChangeLock,
-                () -> {
-                    for (Map.Entry<TableBucket, Integer> entry : leaderEpochs.entrySet()) {
-                        TableBucket tableBucket = entry.getKey();
-                        try {
-                            Replica replica = getReplicaOrException(tableBucket);
-                            replica.freezeWrites(entry.getValue());
-                            if (replica.isDataLakeEnabled()) {
-                                long tableId = tableBucket.getTableId();
-                                if (!lakeSnapshots.containsKey(tableId)) {
-                                    lakeSnapshots.put(
-                                            tableId,
-                                            zkClient.getLakeTableSnapshot(tableId, null)
-                                                    .orElse(null));
-                                }
-                                LakeTableSnapshot snapshot = lakeSnapshots.get(tableId);
-                                if (snapshot != null) {
-                                    replica.getLogTablet()
-                                            .updateLakeTableSnapshotId(snapshot.getSnapshotId());
-                                    snapshot.getLogEndOffset(tableBucket)
-                                            .ifPresent(
-                                                    replica.getLogTablet()::updateLakeLogEndOffset);
-                                }
-                            }
-                            results.add(new FreezePartitionResultForBucket(tableBucket));
-                        } catch (Exception e) {
-                            results.add(
-                                    new FreezePartitionResultForBucket(
-                                            tableBucket, ApiError.fromThrowable(e)));
-                        }
-                    }
-                });
-        responseCallback.accept(results);
-    }
-
-    @VisibleForTesting
-    void reportFrozenBucketsTiered() {
-        if (!tieredReportInFlight.compareAndSet(false, true)) {
-            return;
-        }
-        try {
-            ReportFrozenBucketsTieredRequest request = new ReportFrozenBucketsTieredRequest();
-            inLock(
-                    replicaStateChangeLock,
-                    () -> {
-                        request.setServerId(serverId).setCoordinatorEpoch(coordinatorEpoch);
-                        for (Replica replica : getOnlineReplicaList()) {
-                            replica.getFrozenTieredLeaderEpoch()
-                                    .ifPresent(
-                                            epoch ->
-                                                    request.addBucket()
-                                                            .setTableBucket(
-                                                                    fromTableBucket(
-                                                                            replica
-                                                                                    .getTableBucket()))
-                                                            .setLeaderEpoch(epoch));
-                        }
-                    });
-            if (request.getBucketsCount() == 0) {
-                tieredReportInFlight.set(false);
-                return;
-            }
-            FutureUtils.orTimeout(
-                            coordinatorGateway.reportFrozenBucketsTiered(request),
-                            conf.get(ConfigOptions.CLIENT_REQUEST_TIMEOUT).toMillis(),
-                            TimeUnit.MILLISECONDS,
-                            "Frozen bucket report timed out")
-                    .whenComplete(
-                            (response, error) -> {
-                                tieredReportInFlight.set(false);
-                                if (error != null) {
-                                    LOG.debug(
-                                            "Failed to report frozen buckets; will retry.", error);
-                                }
-                            });
-        } catch (Exception e) {
-            tieredReportInFlight.set(false);
-            LOG.warn("Failed to report frozen buckets; will retry.", e);
-        }
     }
 
     /**
@@ -1557,6 +1458,10 @@ public class ReplicaManager implements ServerReconfigurable {
 
     private void applyLakeTableOffset(TableBucket tb, LakeBucketOffset lakeBucketOffset) {
         Replica replica = getReplicaOrException(tb);
+        if (frozenLakeRefreshes.containsKey(tb.getTableId())
+                || frozenLakeProgress.containsKey(tb.getTableId())) {
+            lakeNotificationVersions.merge(tb.getTableId(), 1L, Long::sum);
+        }
         LogTablet logTablet = replica.getLogTablet();
         logTablet.updateLakeTableSnapshotId(lakeBucketOffset.getSnapshotId());
         lakeBucketOffset.getLogStartOffset().ifPresent(logTablet::updateLakeLogStartOffset);
@@ -1605,15 +1510,22 @@ public class ReplicaManager implements ServerReconfigurable {
                 // check the partition frozen status
                 PhysicalTablePath tablePath = data.getPhysicalTablePath();
                 Boolean isFrozen = frozenPartitions.get(tablePath);
+                if (data.isFrozen()) {
+                    isFrozen = true;
+                }
                 if (isFrozen == null) {
-                    isFrozen = isPartitionFrozen(tablePath);
+                    isFrozen =
+                            !replica.isHistoricalPartition()
+                                    && tb.getPartitionId() != null
+                                    && isPartitionFrozen(tablePath);
                     frozenPartitions.put(tablePath, isFrozen);
                 }
 
                 // Frozen leaders must recover lake progress even if no new commits arrive.
                 // Historical KV recovery also requires its lake log end offset.
-                if (replica.isDataLakeEnabled()) {
-                    updateWithLakeTableSnapshot(replica, isFrozen);
+                if (replica.isDataLakeEnabled()
+                        && replica.requiresLeaderActivation(data.getLeaderEpoch())) {
+                    updateWithLakeTableSnapshot(replica);
                 }
                 // An import always advances the leader epoch. Observe that publication before
                 // reading its recovery snapshot on this ZooKeeper session.
@@ -1634,12 +1546,134 @@ public class ReplicaManager implements ServerReconfigurable {
 
                 // start the remote log tiering tasks for leaders
                 remoteLogManager.startLogTiering(replica);
-                result.put(tb, new NotifyLeaderAndIsrResultForBucket(tb));
+                boolean safeToDrop = replica.isSafeToDrop();
+                result.put(tb, new NotifyLeaderAndIsrResultForBucket(tb, safeToDrop));
+                if (isFrozen && !safeToDrop) {
+                    refreshFrozenLakeProgress(replica, data.getLeaderEpoch());
+                }
             } catch (Exception e) {
                 LOG.error("Error make replica {} to leader", tb, e);
                 result.put(
                         tb, new NotifyLeaderAndIsrResultForBucket(tb, ApiError.fromThrowable(e)));
             }
+        }
+    }
+
+    private void refreshFrozenLakeProgress(Replica replica, int leaderEpoch) {
+        long tableId = replica.getTableBucket().getTableId();
+        CompletableFuture<CachedFrozenLakeProgress> refresh = frozenLakeRefreshes.get(tableId);
+        if (refresh == null) {
+            long notificationVersion = lakeNotificationVersions.getOrDefault(tableId, 0L);
+            CachedFrozenLakeProgress previous = frozenLakeProgress.get(tableId);
+            refresh = new CompletableFuture<>();
+            frozenLakeRefreshes.put(tableId, refresh);
+            CompletableFuture<CachedFrozenLakeProgress> captured = refresh;
+            CompletableFuture<CachedFrozenLakeProgress> loaded;
+            try {
+                loaded =
+                        CompletableFuture.supplyAsync(
+                                () -> {
+                                    try {
+                                        LakeTable descriptor =
+                                                zkClient.getLakeTable(tableId).orElse(null);
+                                        if (descriptor == null) {
+                                            return null;
+                                        }
+                                        if (previous != null
+                                                && descriptor.equals(previous.descriptor)) {
+                                            return previous;
+                                        }
+                                        LakeTableSnapshot snapshot =
+                                                descriptor.getOrReadLatestTableSnapshot();
+                                        return snapshot == null
+                                                ? null
+                                                : new CachedFrozenLakeProgress(
+                                                        descriptor, snapshot);
+                                    } catch (Exception e) {
+                                        throw new CompletionException(e);
+                                    }
+                                },
+                                ioExecutor);
+            } catch (RuntimeException e) {
+                loaded = FutureUtils.completedExceptionally(e);
+            }
+            loaded.whenComplete(
+                    (progress, failure) ->
+                            inLock(
+                                    replicaStateChangeLock,
+                                    () -> {
+                                        frozenLakeRefreshes.remove(tableId, captured);
+                                        if (failure != null) {
+                                            LOG.warn(
+                                                    "Failed to refresh lake progress for frozen table {}; will retry.",
+                                                    tableId,
+                                                    failure);
+                                        } else if (progress != null
+                                                && notificationVersion
+                                                        == lakeNotificationVersions.getOrDefault(
+                                                                tableId, 0L)) {
+                                            frozenLakeProgress.put(tableId, progress);
+                                        }
+                                        captured.complete(
+                                                failure == null
+                                                                && notificationVersion
+                                                                        == lakeNotificationVersions
+                                                                                .getOrDefault(
+                                                                                        tableId, 0L)
+                                                        ? progress
+                                                        : null);
+                                    }));
+        }
+        refresh.thenAccept(
+                progress ->
+                        inLock(
+                                replicaStateChangeLock,
+                                () -> {
+                                    if (progress == null
+                                            || progress != frozenLakeProgress.get(tableId)
+                                            || getReplica(replica.getTableBucket())
+                                                    instanceof NoneReplica) {
+                                        return;
+                                    }
+                                    // Reject callbacks for a stopped/recreated replica even if its
+                                    // epoch was reused.
+                                    if (!(getReplica(replica.getTableBucket())
+                                                    instanceof OnlineReplica)
+                                            || getReplicaOrException(replica.getTableBucket())
+                                                    != replica
+                                            || (progress.applied.get(replica.getTableBucket())
+                                                            == replica
+                                                    && Integer.valueOf(leaderEpoch)
+                                                            .equals(
+                                                                    progress.appliedEpochs.get(
+                                                                            replica
+                                                                                    .getTableBucket())))) {
+                                        return;
+                                    }
+                                    Optional<Long> offset =
+                                            progress.snapshot.getLogEndOffset(
+                                                    replica.getTableBucket());
+                                    if (offset.isPresent()
+                                            && replica.applyFrozenLakeProgress(
+                                                    leaderEpoch,
+                                                    progress.snapshot.getSnapshotId(),
+                                                    offset.get())) {
+                                        progress.applied.put(replica.getTableBucket(), replica);
+                                        progress.appliedEpochs.put(
+                                                replica.getTableBucket(), leaderEpoch);
+                                    }
+                                }));
+    }
+
+    private static final class CachedFrozenLakeProgress {
+        private final LakeTable descriptor;
+        private final LakeTableSnapshot snapshot;
+        private final Map<TableBucket, Replica> applied = new HashMap<>();
+        private final Map<TableBucket, Integer> appliedEpochs = new HashMap<>();
+
+        private CachedFrozenLakeProgress(LakeTable descriptor, LakeTableSnapshot snapshot) {
+            this.descriptor = descriptor;
+            this.snapshot = snapshot;
         }
     }
 
@@ -1650,7 +1684,7 @@ public class ReplicaManager implements ServerReconfigurable {
     }
 
     // Restore the committed progress needed by historical recovery and frozen bucket lake tiering.
-    private void updateWithLakeTableSnapshot(Replica replica, boolean frozen) throws Exception {
+    private void updateWithLakeTableSnapshot(Replica replica) throws Exception {
         TableBucket tb = replica.getTableBucket();
         try {
             Optional<LakeTableSnapshot> optLakeTableSnapshot =
@@ -1671,7 +1705,7 @@ public class ReplicaManager implements ServerReconfigurable {
                 }
             }
         } catch (Exception e) {
-            if (replica.isHistoricalPartition() || frozen) {
+            if (replica.isHistoricalPartition()) {
                 // Frozen buckets may never receive another lake update; retry recovery rather
                 // than waiting indefinitely. Historical recovery also requires a durable base.
                 throw e;
@@ -2526,6 +2560,17 @@ public class ReplicaManager implements ServerReconfigurable {
         if (replica instanceof OnlineReplica) {
             Replica replicaToDelete = ((OnlineReplica) replica).getReplica();
             if (deleteLocal) {
+                CachedFrozenLakeProgress progress = frozenLakeProgress.get(tb.getTableId());
+                if (progress != null) {
+                    progress.applied.remove(tb);
+                    progress.appliedEpochs.remove(tb);
+                    if (progress.applied.isEmpty()) {
+                        frozenLakeProgress.remove(tb.getTableId(), progress);
+                        if (!frozenLakeRefreshes.containsKey(tb.getTableId())) {
+                            lakeNotificationVersions.remove(tb.getTableId());
+                        }
+                    }
+                }
                 if (allReplicas.remove(tb) != null) {
                     serverMetricGroup.removeTableBucketMetricGroup(
                             replicaToDelete.getPhysicalTablePath().getTablePath(), tb);
@@ -2878,9 +2923,6 @@ public class ReplicaManager implements ServerReconfigurable {
     public static final class OfflineReplica implements HostedReplica {}
 
     public void shutdown() throws InterruptedException {
-        if (tieredReportTask != null) {
-            tieredReportTask.cancel(false);
-        }
         // Close the resources for snapshot kv
         kvSnapshotResource.close();
         historicalPartitionManager.close();

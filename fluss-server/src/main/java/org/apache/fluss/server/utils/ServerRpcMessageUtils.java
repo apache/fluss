@@ -88,8 +88,6 @@ import org.apache.fluss.rpc.messages.FetchLogResponse;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerResponse;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsResponse;
-import org.apache.fluss.rpc.messages.FreezePartitionRequest;
-import org.apache.fluss.rpc.messages.FreezePartitionResponse;
 import org.apache.fluss.rpc.messages.GetFileSystemSecurityTokenResponse;
 import org.apache.fluss.rpc.messages.GetKvSnapshotMetadataResponse;
 import org.apache.fluss.rpc.messages.GetLakeSnapshotResponse;
@@ -147,8 +145,6 @@ import org.apache.fluss.rpc.messages.PbGetConsumerOffsetsRequestBucket;
 import org.apache.fluss.rpc.messages.PbGetConsumerOffsetsRequestTable;
 import org.apache.fluss.rpc.messages.PbGetConsumerOffsetsResponseBucket;
 import org.apache.fluss.rpc.messages.PbGetConsumerOffsetsResponseTable;
-import org.apache.fluss.rpc.messages.PbFreezePartitionReqForBucket;
-import org.apache.fluss.rpc.messages.PbFreezePartitionRespForBucket;
 import org.apache.fluss.rpc.messages.PbKeyValue;
 import org.apache.fluss.rpc.messages.PbKvSnapshot;
 import org.apache.fluss.rpc.messages.PbKvSnapshotLeaseForBucket;
@@ -213,7 +209,6 @@ import org.apache.fluss.server.entity.AdjustIsrResultForBucket;
 import org.apache.fluss.server.entity.CommitLakeTableSnapshotsData;
 import org.apache.fluss.server.entity.CommitRemoteLogManifestData;
 import org.apache.fluss.server.entity.FetchReqInfo;
-import org.apache.fluss.server.entity.FreezePartitionResultForBucket;
 import org.apache.fluss.server.entity.LakeBucketOffset;
 import org.apache.fluss.server.entity.LookupDataForBucket;
 import org.apache.fluss.server.entity.NotifyKvSnapshotOffsetData;
@@ -862,6 +857,9 @@ public class ServerRpcMessageUtils {
             reqForBucket.setBucketCountEpoch(notifyLeaderAndIsrData.getBucketCountEpoch());
         }
 
+        if (notifyLeaderAndIsrData.isFrozen()) {
+            reqForBucket.setFrozen(true);
+        }
         return reqForBucket;
     }
 
@@ -901,7 +899,8 @@ public class ServerRpcMessageUtils {
                             reqForBucket.hasBucketCount() ? reqForBucket.getBucketCount() : null,
                             reqForBucket.hasBucketCountEpoch()
                                     ? reqForBucket.getBucketCountEpoch()
-                                    : null));
+                                    : null,
+                            reqForBucket.hasFrozen() && reqForBucket.isFrozen()));
         }
         return notifyLeaderAndIsrDataList;
     }
@@ -925,6 +924,9 @@ public class ServerRpcMessageUtils {
             if (bucketResult.failed()) {
                 respForBucket.setError(bucketResult.getErrorCode(), bucketResult.getErrorMessage());
             }
+            if (!bucketResult.failed()) {
+                respForBucket.setSafeToDrop(bucketResult.isSafeToDrop());
+            }
             respForBuckets.add(respForBucket);
         }
         notifyLeaderAndIsrResponse.addAllNotifyBucketsLeaderResps(respForBuckets);
@@ -945,7 +947,10 @@ public class ServerRpcMessageUtils {
                             ? new NotifyLeaderAndIsrResultForBucket(
                                     tableBucket,
                                     ApiError.fromErrorMessage(protoNotifyLeaderRespForBucket))
-                            : new NotifyLeaderAndIsrResultForBucket(tableBucket);
+                            : new NotifyLeaderAndIsrResultForBucket(
+                                    tableBucket,
+                                    protoNotifyLeaderRespForBucket.hasSafeToDrop()
+                                            && protoNotifyLeaderRespForBucket.isSafeToDrop());
             notifyLeaderAndIsrResultForBuckets.add(notifyLeaderAndIsrResultForBucket);
         }
         return notifyLeaderAndIsrResultForBuckets;
@@ -1021,44 +1026,6 @@ public class ServerRpcMessageUtils {
         }
         stopReplicaResponse.addAllStopReplicasResps(stopReplicaRespForBucketList);
         return stopReplicaResponse;
-    }
-
-    public static FreezePartitionRequest makeFreezePartitionRequest(
-            Map<TableBucket, Integer> leaderEpochs) {
-        FreezePartitionRequest request = new FreezePartitionRequest();
-        List<PbFreezePartitionReqForBucket> bucketRequests = new ArrayList<>();
-        leaderEpochs.forEach(
-                (tableBucket, leaderEpoch) ->
-                        bucketRequests.add(
-                                new PbFreezePartitionReqForBucket()
-                                        .setTableBucket(fromTableBucket(tableBucket))
-                                        .setLeaderEpoch(leaderEpoch)));
-        return request.addAllBucketsReqs(bucketRequests);
-    }
-
-    public static Map<TableBucket, Integer> getFreezePartitionData(FreezePartitionRequest request) {
-        Map<TableBucket, Integer> leaderEpochs = new HashMap<>();
-        for (PbFreezePartitionReqForBucket bucketRequest : request.getBucketsReqsList()) {
-            leaderEpochs.put(
-                    toTableBucket(bucketRequest.getTableBucket()), bucketRequest.getLeaderEpoch());
-        }
-        return leaderEpochs;
-    }
-
-    public static FreezePartitionResponse makeFreezePartitionResponse(
-            List<FreezePartitionResultForBucket> results) {
-        FreezePartitionResponse response = new FreezePartitionResponse();
-        List<PbFreezePartitionRespForBucket> bucketResponses = new ArrayList<>();
-        for (FreezePartitionResultForBucket result : results) {
-            PbFreezePartitionRespForBucket bucketResponse =
-                    new PbFreezePartitionRespForBucket()
-                            .setTableBucket(fromTableBucket(result.getTableBucket()));
-            if (result.failed()) {
-                bucketResponse.setError(result.getErrorCode(), result.getErrorMessage());
-            }
-            bucketResponses.add(bucketResponse);
-        }
-        return response.addAllBucketsResps(bucketResponses);
     }
 
     /** Converts produce-log requests while preserving their historical partition context. */
