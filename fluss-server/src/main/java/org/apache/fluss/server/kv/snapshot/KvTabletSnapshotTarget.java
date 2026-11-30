@@ -34,6 +34,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nonnull;
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
 import java.io.IOException;
@@ -78,6 +79,10 @@ public class KvTabletSnapshotTarget implements PeriodicSnapshotManager.SnapshotT
 
     private volatile long logOffsetOfLatestSnapshot;
 
+    @Nullable private volatile Long indexPushedOffsetOfLatestSnapshot;
+    @Nullable private volatile Long syncIndexPushedOffsetOfLatestSnapshot;
+    @Nullable private final Supplier<Long> syncIndexPushedOffsetSupplier;
+
     private volatile long snapshotSize;
 
     @VisibleForTesting
@@ -108,10 +113,13 @@ public class KvTabletSnapshotTarget implements PeriodicSnapshotManager.SnapshotT
                 cancelStreamRegistry,
                 snapshotIdCounter,
                 tabletStateSupplier,
+                null,
                 updateMinRetainOffset,
                 bucketLeaderEpoch,
                 coordinatorEpochSupplier,
                 logOffsetOfLatestSnapshot,
+                null,
+                null,
                 snapshotSize);
     }
 
@@ -126,10 +134,13 @@ public class KvTabletSnapshotTarget implements PeriodicSnapshotManager.SnapshotT
             CloseableRegistry cancelStreamRegistry,
             SequenceIDCounter snapshotIdCounter,
             Supplier<TabletState> tabletStateSupplier,
+            @Nullable Supplier<Long> syncIndexPushedOffsetSupplier,
             Consumer<Long> updateMinRetainOffset,
             int bucketLeaderEpoch,
             Supplier<Integer> coordinatorEpochSupplier,
             long logOffsetOfLatestSnapshot,
+            @Nullable Long indexPushedOffsetOfLatestSnapshot,
+            @Nullable Long syncIndexPushedOffsetOfLatestSnapshot,
             long snapshotSize)
             throws IOException {
         this.tableBucket = tableBucket;
@@ -143,10 +154,13 @@ public class KvTabletSnapshotTarget implements PeriodicSnapshotManager.SnapshotT
         this.remoteFileSystem = remoteKvTabletDir.getFileSystem();
         this.snapshotIdCounter = snapshotIdCounter;
         this.tabletStateSupplier = tabletStateSupplier;
+        this.syncIndexPushedOffsetSupplier = syncIndexPushedOffsetSupplier;
+        this.syncIndexPushedOffsetOfLatestSnapshot = syncIndexPushedOffsetOfLatestSnapshot;
         this.updateMinRetainOffset = updateMinRetainOffset;
         this.bucketLeaderEpoch = bucketLeaderEpoch;
         this.coordinatorEpochSupplier = coordinatorEpochSupplier;
         this.logOffsetOfLatestSnapshot = logOffsetOfLatestSnapshot;
+        this.indexPushedOffsetOfLatestSnapshot = indexPushedOffsetOfLatestSnapshot;
         this.snapshotSize = snapshotSize;
         this.snapshotRunner = createSnapshotRunner(cancelStreamRegistry);
     }
@@ -165,13 +179,17 @@ public class KvTabletSnapshotTarget implements PeriodicSnapshotManager.SnapshotT
     public Optional<PeriodicSnapshotManager.SnapshotRunnable> initSnapshot() throws Exception {
         TabletState tabletState = tabletStateSupplier.get();
         long logOffset = tabletState.getFlushedLogOffset();
-        if (logOffset <= logOffsetOfLatestSnapshot) {
+        if (!shouldCreateSnapshot(
+                        tabletState, logOffsetOfLatestSnapshot, indexPushedOffsetOfLatestSnapshot)
+                && !syncSnapshotBecameReadable(logOffset)) {
             LOG.debug(
-                    "The current offset for the log whose kv data is flushed is {}, "
-                            + "which is not greater than the log offset in the latest snapshot {}, "
+                    "The current flushed log offset is {} and index-pushed-offset is {}, "
+                            + "which do not advance beyond the latest snapshot offsets ({}, {}), "
                             + "so skip one snapshot for it.",
                     logOffset,
-                    logOffsetOfLatestSnapshot);
+                    tabletState.getAllIndexPushedOffset(),
+                    logOffsetOfLatestSnapshot,
+                    indexPushedOffsetOfLatestSnapshot);
             return Optional.empty();
         }
         // init snapshot stream factory for this snapshot
@@ -188,25 +206,36 @@ public class KvTabletSnapshotTarget implements PeriodicSnapshotManager.SnapshotT
                         snapshotLocation));
     }
 
-    private long reconcileUnconfirmedSnapshot(long snapshotId, long previousSnapshotId)
-            throws Exception {
+    private long reconcileUnconfirmedSnapshot(
+            CompletedSnapshot snapshotToCommit, long previousSnapshotId) throws Exception {
         Set<Long> unconfirmed = rocksIncrementalSnapshot.getUnconfirmedSnapshotIds();
-        unconfirmed.remove(snapshotId);
+        unconfirmed.remove(snapshotToCommit.getSnapshotID());
         if (unconfirmed.isEmpty()) {
             return previousSnapshotId;
         }
-        Optional<BucketSnapshot> selected =
-                zooKeeperClient.getTableBucketLatestSnapshot(tableBucket);
+        Optional<BucketSnapshot> selected = getRecoverySnapshot(snapshotToCommit);
         if (selected.isPresent() && unconfirmed.contains(selected.get().getSnapshotId())) {
             CompletedSnapshot snapshot =
                     selected.get().toCompletedSnapshotHandle().retrieveCompleteSnapshot();
             updateStateOnCommitSuccess(
-                    snapshot.getSnapshotID(),
-                    snapshot.getLogOffset(),
-                    snapshot.getKvSnapshotHandle().getSnapshotSize());
+                    snapshot,
+                    snapshot.getKvSnapshotHandle().getSnapshotSize(),
+                    snapshot.getMinRetainLogOffset(selected.get()));
             return snapshot.getSnapshotID();
         }
         return previousSnapshotId;
+    }
+
+    private boolean syncSnapshotBecameReadable(long logOffset) {
+        // Reader startup uses the SYNC progress in the committed snapshot metadata.
+        // Publish this KV cut again when it first qualifies as a startup snapshot.
+        if (syncIndexPushedOffsetSupplier == null
+                || syncIndexPushedOffsetOfLatestSnapshot == null
+                || syncIndexPushedOffsetOfLatestSnapshot >= logOffset) {
+            return false;
+        }
+        Long syncIndexPushedOffset = syncIndexPushedOffsetSupplier.get();
+        return syncIndexPushedOffset != null && syncIndexPushedOffset >= logOffset;
     }
 
     private SnapshotLocation initSnapshotLocation(long snapshotId) {
@@ -228,6 +257,13 @@ public class KvTabletSnapshotTarget implements PeriodicSnapshotManager.SnapshotT
             SnapshotResult snapshotResult)
             throws Throwable {
         TabletState tabletState = snapshotResult.getTabletState();
+        // Sample after upload, without changing the snapshot's data or recovery offset.
+        // The captured all-index prefix is also confirmed for every SYNC index.
+        Long allIndexPushedOffset = tabletState.getAllIndexPushedOffset();
+        Long syncIndexPushedOffset =
+                syncIndexPushedOffsetSupplier == null || allIndexPushedOffset == null
+                        ? null
+                        : syncIndexPushedOffsetSupplier.get();
         CompletedSnapshot completedSnapshot =
                 new CompletedSnapshot(
                         tableBucket,
@@ -236,18 +272,21 @@ public class KvTabletSnapshotTarget implements PeriodicSnapshotManager.SnapshotT
                         snapshotResult.getKvSnapshotHandle(),
                         tabletState.getFlushedLogOffset(),
                         tabletState.getRowCount(),
+                        allIndexPushedOffset,
+                        syncIndexPushedOffset == null
+                                ? null
+                                : Math.max(allIndexPushedOffset, syncIndexPushedOffset),
                         tabletState.getAutoIncIDRanges());
         try {
-            completedKvSnapshotCommitter.commitKvSnapshot(
-                    completedSnapshot,
-                    coordinatorEpoch,
-                    bucketLeaderEpoch,
-                    reconcileUnconfirmedSnapshot(
-                            snapshotId, snapshotResult.getPreviousSnapshotId()));
+            long minRetainOffset =
+                    completedKvSnapshotCommitter.commitKvSnapshot(
+                            completedSnapshot,
+                            coordinatorEpoch,
+                            bucketLeaderEpoch,
+                            reconcileUnconfirmedSnapshot(
+                                    completedSnapshot, snapshotResult.getPreviousSnapshotId()));
             updateStateOnCommitSuccess(
-                    snapshotId,
-                    tabletState.getFlushedLogOffset(),
-                    snapshotResult.getSnapshotSize());
+                    completedSnapshot, snapshotResult.getSnapshotSize(), minRetainOffset);
         } catch (Exception e) {
             Throwable cause = ExceptionUtils.stripExecutionException(e);
             try {
@@ -268,13 +307,12 @@ public class KvTabletSnapshotTarget implements PeriodicSnapshotManager.SnapshotT
                                         }
                                     });
                 } else {
-                    Optional<BucketSnapshot> selected =
-                            zooKeeperClient.getTableBucketLatestSnapshot(tableBucket);
+                    Optional<BucketSnapshot> selected = getRecoverySnapshot(completedSnapshot);
                     if (selected.isPresent() && selected.get().getSnapshotId() == snapshotId) {
                         updateStateOnCommitSuccess(
-                                snapshotId,
-                                tabletState.getFlushedLogOffset(),
-                                snapshotResult.getSnapshotSize());
+                                completedSnapshot,
+                                snapshotResult.getSnapshotSize(),
+                                completedSnapshot.getMinRetainLogOffset(selected.get()));
                         return;
                     }
                 }
@@ -304,6 +342,28 @@ public class KvTabletSnapshotTarget implements PeriodicSnapshotManager.SnapshotT
     }
 
     @VisibleForTesting
+    static boolean shouldCreateSnapshot(
+            TabletState tabletState,
+            long logOffsetOfLatestSnapshot,
+            @Nullable Long indexPushedOffsetOfLatestSnapshot) {
+        long logOffset = tabletState.getFlushedLogOffset();
+        if (logOffset > logOffsetOfLatestSnapshot) {
+            return true;
+        }
+        if (logOffset < logOffsetOfLatestSnapshot) {
+            return false;
+        }
+        Long indexPushedOffset = tabletState.getAllIndexPushedOffset();
+        if (indexPushedOffset == null) {
+            return indexPushedOffsetOfLatestSnapshot != null;
+        }
+        return indexPushedOffset
+                > (indexPushedOffsetOfLatestSnapshot == null
+                        ? 0L
+                        : indexPushedOffsetOfLatestSnapshot);
+    }
+
+    @VisibleForTesting
     protected RocksIncrementalSnapshot getRocksIncrementalSnapshot() {
         return rocksIncrementalSnapshot;
     }
@@ -319,14 +379,25 @@ public class KvTabletSnapshotTarget implements PeriodicSnapshotManager.SnapshotT
      * before the outward state catches up — see FLUSS-2624. The {@code finally} block also
      * guarantees the internal SST bookkeeping cleanup runs even if any outward update throws.
      */
-    private void updateStateOnCommitSuccess(long snapshotId, long flushedLogOffset, long size) {
+    private void updateStateOnCommitSuccess(
+            CompletedSnapshot snapshot, long size, long minRetainOffset) {
         try {
-            logOffsetOfLatestSnapshot = flushedLogOffset;
+            logOffsetOfLatestSnapshot = snapshot.getLogOffset();
+            indexPushedOffsetOfLatestSnapshot = snapshot.getAllIndexPushedOffset();
+            syncIndexPushedOffsetOfLatestSnapshot = snapshot.getSyncIndexPushedOffset();
             snapshotSize = size;
-            updateMinRetainOffset.accept(flushedLogOffset);
+            updateMinRetainOffset.accept(minRetainOffset);
         } finally {
-            rocksIncrementalSnapshot.notifySnapshotComplete(snapshotId);
+            rocksIncrementalSnapshot.notifySnapshotComplete(snapshot.getSnapshotID());
         }
+    }
+
+    private Optional<BucketSnapshot> getRecoverySnapshot(CompletedSnapshot snapshot)
+            throws Exception {
+        // The unselected legacy reference fallback cannot certify an indexed commit.
+        return snapshot.getAllIndexPushedOffset() == null
+                ? zooKeeperClient.getTableBucketLatestSnapshot(tableBucket)
+                : zooKeeperClient.getRecoveryBucketSnapshot(tableBucket);
     }
 
     private SnapshotRunner createSnapshotRunner(CloseableRegistry cancelStreamRegistry) {

@@ -126,6 +126,25 @@ public interface TableChange {
         return new DropColumn(columnName);
     }
 
+    /** Removes a secondary index declared on the table. */
+    static DropIndex dropIndex(String indexName) {
+        return new DropIndex(indexName);
+    }
+
+    /** A change that removes one secondary index definition. */
+    final class DropIndex implements TableChange {
+        private final String indexName;
+
+        private DropIndex(String indexName) {
+            this.indexName = Objects.requireNonNull(indexName, "indexName");
+        }
+
+        /** Returns the declared name of the secondary index to remove. */
+        public String getIndexName() {
+            return indexName;
+        }
+    }
+
     static SetOption set(String key, String value) {
         return new SetOption(key, value);
     }

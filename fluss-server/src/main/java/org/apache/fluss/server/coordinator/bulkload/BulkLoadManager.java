@@ -129,6 +129,9 @@ public final class BulkLoadManager {
         if (!table.hasPrimaryKey()) {
             throw new InvalidRequestException("BulkLoad requires a primary key table.");
         }
+        if (table.isIndexTable() || !table.getSchema().getIndexes().isEmpty()) {
+            throw new InvalidRequestException("BulkLoad does not support secondary indexes.");
+        }
         if (!table.getSchema().getAutoIncrementColumnNames().isEmpty()) {
             throw new InvalidRequestException("BulkLoad does not support auto-increment columns.");
         }

@@ -58,6 +58,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import static org.apache.fluss.record.LogRecordBatch.CURRENT_LOG_MAGIC_VALUE;
 import static org.apache.fluss.record.TestData.DATA2;
 import static org.apache.fluss.record.TestData.DATA2_PHYSICAL_TABLE_PATH;
 import static org.apache.fluss.record.TestData.DATA2_ROW_TYPE;
@@ -67,6 +68,7 @@ import static org.apache.fluss.record.TestData.DATA2_TABLE_INFO;
 import static org.apache.fluss.record.TestData.DATA2_TABLE_PATH;
 import static org.apache.fluss.record.TestData.DEFAULT_REMOTE_DATA_DIR;
 import static org.apache.fluss.record.TestData.DEFAULT_SCHEMA_ID;
+import static org.apache.fluss.testutils.DataTestUtils.createRecordsWithoutBaseLogOffset;
 import static org.apache.fluss.testutils.DataTestUtils.genLogFile;
 import static org.apache.fluss.utils.FlussPaths.remoteLogSegmentDir;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -137,6 +139,63 @@ class RemoteCompletedFetchTest {
         assertThat(scanRecords.size()).isEqualTo(0);
     }
 
+    @Test
+    void testRemoteSyncReadStopsAtWatermarkAndResumesInSameFile() throws Exception {
+        TableBucket bucket = new TableBucket(DATA2_TABLE_ID, 0);
+        File file = genLogFile(DATA2_ROW_TYPE, tempDir, DATA2.subList(0, 4), 0L, LogFormat.ARROW);
+        try (FileLogRecords mutable = FileLogRecords.open(file, true)) {
+            mutable.append(
+                    createRecordsWithoutBaseLogOffset(
+                            DATA2_ROW_TYPE,
+                            DEFAULT_SCHEMA_ID,
+                            4L,
+                            System.currentTimeMillis(),
+                            CURRENT_LOG_MAGIC_VALUE,
+                            DATA2.subList(4, 10),
+                            LogFormat.ARROW));
+        }
+
+        AtomicBoolean recycled = new AtomicBoolean();
+        FileLogRecords firstFile = FileLogRecords.open(file, false);
+        RemoteCompletedFetch first =
+                new RemoteCompletedFetch(
+                        bucket,
+                        DATA2_TABLE_PATH,
+                        firstFile,
+                        4L,
+                        true,
+                        remoteReadContext,
+                        logScannerStatus,
+                        true,
+                        0L,
+                        () -> recycled.set(true));
+        assertThat(first.fetchRecords(10))
+                .extracting(ScanRecord::logOffset)
+                .containsExactly(0L, 1L, 2L, 3L);
+        assertThat(first.nextFetchOffset()).isEqualTo(4L);
+        assertThat(firstFile.channel().isOpen()).isFalse();
+        assertThat(recycled).isTrue();
+
+        FileLogRecords secondFile = FileLogRecords.open(file, false);
+        RemoteCompletedFetch second =
+                new RemoteCompletedFetch(
+                        bucket,
+                        DATA2_TABLE_PATH,
+                        secondFile,
+                        10L,
+                        true,
+                        remoteReadContext,
+                        logScannerStatus,
+                        true,
+                        first.nextFetchOffset(),
+                        () -> {});
+        assertThat(second.fetchRecords(10))
+                .extracting(ScanRecord::logOffset)
+                .containsExactly(4L, 5L, 6L, 7L, 8L, 9L);
+        assertThat(second.nextFetchOffset()).isEqualTo(10L);
+        assertThat(secondFile.channel().isOpen()).isFalse();
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void testProjectedFileReadRespectsCrcSetting(boolean checkCrc) throws Exception {
@@ -167,6 +226,7 @@ class RemoteCompletedFetchTest {
                             DATA2_TABLE_PATH,
                             file,
                             10L,
+                            false,
                             context,
                             logScannerStatus,
                             checkCrc,
@@ -362,6 +422,7 @@ class RemoteCompletedFetchTest {
                 DATA2_TABLE_PATH,
                 fileLogRecords,
                 10L,
+                false,
                 LogRecordReadContext.createReadContext(
                         tableInfo,
                         true,

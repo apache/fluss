@@ -17,6 +17,8 @@
 
 package org.apache.fluss.server.log;
 
+import org.apache.fluss.rpc.protocol.ReadMode;
+
 /** Enum to define log fetch isolation levels. */
 public enum FetchIsolation {
     // Indicates that fetching can be up to the end of the log, like follower can fetch record whose
@@ -24,13 +26,19 @@ public enum FetchIsolation {
     LOG_END,
     // Indicates that fetching should be up to the high watermark, which is the offset
     // up to which all replicas have caught up.
-    HIGH_WATERMARK;
+    HIGH_WATERMARK,
+    // Further restricts the high watermark to synchronous index progress.
+    SYNC_INDEX;
 
     public static FetchIsolation of(boolean isFromFollower) {
+        return of(isFromFollower, ReadMode.HIGH_WATERMARK);
+    }
+
+    /** Selects replication isolation for followers and read visibility for clients. */
+    public static FetchIsolation of(boolean isFromFollower, ReadMode readMode) {
         if (isFromFollower) {
             return LOG_END;
-        } else {
-            return HIGH_WATERMARK;
         }
+        return readMode == ReadMode.SYNC_INDEX ? SYNC_INDEX : HIGH_WATERMARK;
     }
 }

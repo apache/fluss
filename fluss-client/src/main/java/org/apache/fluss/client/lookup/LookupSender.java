@@ -29,6 +29,7 @@ import org.apache.fluss.exception.InvalidMetadataException;
 import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.RetriableException;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePartition;
@@ -220,6 +221,13 @@ class LookupSender implements Runnable {
                 lookupsByBucket.entrySet()) {
             TableBucket tb = entry.getKey();
             List<AbstractLookupQuery<?>> bucketLookups = entry.getValue();
+            AbstractLookupQuery<?> firstLookup = bucketLookups.get(0);
+            boolean verifyTableIdentity =
+                    bucketLookups.stream()
+                            .anyMatch(
+                                    lookup ->
+                                            lookup instanceof PrefixLookupQuery
+                                                    && ((PrefixLookupQuery) lookup).isIndexTable());
             LeaderlessBucket leaderlessBucket = leaderlessBuckets.get(tb);
             if (leaderlessBucket != null
                     && clock.milliseconds() < leaderlessBucket.nextLeaderLookupTimeMs
@@ -237,7 +245,10 @@ class LookupSender implements Runnable {
                     // TODO Metadata requests are being sent too frequently here. consider first
                     // collecting the tables that need to be updated and then sending them together
                     // in one request.
-                    leader = metadataUpdater.leaderFor(bucketLookups.get(0).tablePath(), tb);
+                    leader =
+                            verifyTableIdentity
+                                    ? metadataUpdater.leaderForIndex(firstLookup.tablePath(), tb)
+                                    : metadataUpdater.leaderFor(firstLookup.tablePath(), tb);
                 } catch (Exception e) {
                     leader = null;
                     leaderLookupError = e;
@@ -246,11 +257,11 @@ class LookupSender implements Runnable {
             } else {
                 leader = metadataUpdater.getCluster().leaderFor(tb);
             }
-            if (leader == null) {
-                if (leaderLookupError instanceof PartitionNotExistException) {
-                    // Metadata refresh confirmed that the queued lookups carry a deleted partition
-                    // id. Complete them instead of repeatedly enqueueing the stale TableBucket; a
-                    // primary key lookuper can then reroute by partition name.
+            boolean indexGone =
+                    verifyTableIdentity && leaderLookupError instanceof TableNotExistException;
+            if (leader == null || indexGone) {
+                if (leaderLookupError instanceof PartitionNotExistException || indexGone) {
+                    // Metadata refresh confirmed that this lookup's table or partition is gone.
                     failLookups(bucketLookups, leaderLookupError);
                     // Completing a lookup runs its callbacks on this thread, e.g. that reroute.
                     // So the bucket's waiting lookups, however many, go back to the queue and fail
@@ -485,6 +496,41 @@ class LookupSender implements Runnable {
 
     private void sendPrefixLookupRequest(
             int destination, List<AbstractLookupQuery<?>> prefixLookups) {
+        if (!prefixLookups.isEmpty()) {
+            PrefixLookupQuery first = (PrefixLookupQuery) prefixLookups.get(0);
+            boolean sameLimit = true;
+            for (AbstractLookupQuery<?> query : prefixLookups) {
+                PrefixLookupQuery prefix = (PrefixLookupQuery) query;
+                if (prefix.limit() != first.limit()
+                        || prefix.failOnLimitExceeded() != first.failOnLimitExceeded()) {
+                    sameLimit = false;
+                    break;
+                }
+            }
+            if (sameLimit) {
+                sendPrefixLookupRequest(
+                        destination, prefixLookups, first.limit(), first.failOnLimitExceeded());
+                return;
+            }
+        }
+        Map<Tuple2<Integer, Boolean>, List<AbstractLookupQuery<?>>> byLimit = new HashMap<>();
+        for (AbstractLookupQuery<?> query : prefixLookups) {
+            PrefixLookupQuery prefix = (PrefixLookupQuery) query;
+            byLimit.computeIfAbsent(
+                            Tuple2.of(prefix.limit(), prefix.failOnLimitExceeded()),
+                            ignored -> new ArrayList<>())
+                    .add(prefix);
+        }
+        byLimit.forEach(
+                (options, queries) ->
+                        sendPrefixLookupRequest(destination, queries, options.f0, options.f1));
+    }
+
+    private void sendPrefixLookupRequest(
+            int destination,
+            List<AbstractLookupQuery<?>> prefixLookups,
+            int limit,
+            boolean failOnLimitExceeded) {
         // table id -> (bucket -> lookups)
         Map<Long, Map<TableBucket, PrefixLookupBatch>> lookupByTableId = new HashMap<>();
         for (AbstractLookupQuery<?> abstractLookupQuery : prefixLookups) {
@@ -516,7 +562,11 @@ class LookupSender implements Runnable {
                         sendPrefixLookupRequestAndHandleResponse(
                                 destination,
                                 gateway,
-                                makePrefixLookupRequest(tableId, prefixLookupBatch.values()),
+                                makePrefixLookupRequest(
+                                        tableId,
+                                        prefixLookupBatch.values(),
+                                        limit,
+                                        failOnLimitExceeded),
                                 tableId,
                                 prefixLookupBatch));
     }

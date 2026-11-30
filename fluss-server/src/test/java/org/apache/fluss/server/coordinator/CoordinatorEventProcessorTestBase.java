@@ -141,7 +141,7 @@ class CoordinatorEventProcessorTestBase {
     void beforeEach() {
         serverMetadataCache = new CoordinatorMetadataCache();
         // set a test channel manager for the context
-        testCoordinatorChannelManager = new TestCoordinatorChannelManager();
+        testCoordinatorChannelManager = createCoordinatorChannelManager();
         lakeTableTieringManager =
                 new LakeTableTieringManager(TestingMetricGroups.LAKE_TIERING_METRICS);
         remoteDataDir = zookeeperClient.getDefaultRemoteDataDir();
@@ -179,6 +179,9 @@ class CoordinatorEventProcessorTestBase {
         if (eventProcessor != null) {
             eventProcessor.shutdown();
         }
+        if (testCoordinatorChannelManager != null) {
+            testCoordinatorChannelManager.close();
+        }
         if (scheduler != null) {
             scheduler.shutdown();
         }
@@ -188,16 +191,26 @@ class CoordinatorEventProcessorTestBase {
         ZOO_KEEPER_EXTENSION_WRAPPER.getCustomExtension().cleanupPath(PartitionIdsZNode.path());
     }
 
+    /** Creates the channel manager owned and closed by this test. */
+    protected TestCoordinatorChannelManager createCoordinatorChannelManager() {
+        return new TestCoordinatorChannelManager();
+    }
+
     protected CoordinatorEventProcessor buildCoordinatorEventProcessor() {
         return buildCoordinatorEventProcessor(SystemClock.getInstance());
     }
 
     protected CoordinatorEventProcessor buildCoordinatorEventProcessor(Clock clock) {
+        return buildCoordinatorEventProcessor(clock, zookeeperClient);
+    }
+
+    protected CoordinatorEventProcessor buildCoordinatorEventProcessor(
+            Clock clock, ZooKeeperClient client) {
         Configuration conf = new Configuration();
         conf.set(ConfigOptions.REMOTE_DATA_DIR, remoteDataDir);
         conf.set(ConfigOptions.COORDINATOR_OFFLINE_LEADER_RETRY_DELAY, Duration.ofDays(1));
         return new CoordinatorEventProcessor(
-                zookeeperClient,
+                client,
                 serverMetadataCache,
                 testCoordinatorChannelManager,
                 new CoordinatorContext(zkEpoch),

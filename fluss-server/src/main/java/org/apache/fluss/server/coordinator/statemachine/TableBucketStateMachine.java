@@ -587,7 +587,10 @@ public class TableBucketStateMachine {
         // filter out the live servers
         List<Integer> liveServers =
                 assignedServers.stream()
-                        .filter((server) -> coordinatorContext.isReplicaOnline(server, tableBucket))
+                        .filter(
+                                server ->
+                                        coordinatorContext.isReplicaEligibleForLeadership(
+                                                server, tableBucket))
                         .collect(Collectors.toList());
         // todo, consider this case, may reassign with other servers?
         if (liveServers.isEmpty()) {
@@ -803,7 +806,10 @@ public class TableBucketStateMachine {
         // filter out the live servers
         List<Integer> liveReplicas =
                 assignment.stream()
-                        .filter(replica -> coordinatorContext.isReplicaOnline(replica, tableBucket))
+                        .filter(
+                                replica ->
+                                        coordinatorContext.isReplicaEligibleForLeadership(
+                                                replica, tableBucket))
                         .collect(Collectors.toList());
         // we'd like use the first live replica as the new leader
         if (liveReplicas.isEmpty()) {

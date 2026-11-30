@@ -45,6 +45,7 @@ import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypeRoot;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.AutoPartitionStrategy;
+import org.apache.fluss.utils.IndexTableUtils;
 import org.apache.fluss.utils.StringUtils;
 
 import javax.annotation.Nullable;
@@ -103,7 +104,10 @@ public class TableDescriptorValidation {
         // check properties should only contain table.* options,
         // and this cluster know it, and value is valid
         for (String key : tableConf.keySet()) {
-            ConfigOption<?> option = TABLE_OPTIONS.get(key);
+            ConfigOption<?> option =
+                    IndexTableUtils.TABLE_INDEX_META_MAIN_TABLE_ID.key().equals(key)
+                            ? IndexTableUtils.TABLE_INDEX_META_MAIN_TABLE_ID
+                            : TABLE_OPTIONS.get(key);
             if (option != null) {
                 validateOptionValue(tableConf, option);
                 continue;
@@ -140,9 +144,11 @@ public class TableDescriptorValidation {
         checkHistoricalPartition(tableDescriptor, tableConf);
         checkKvTTL(tableConf, schema, hasPrimaryKey);
         checkKvFormatVersion(tableConf);
-        checkKvValueLayout(tableConf, hasPrimaryKey);
+        checkKvValueLayout(tableDescriptor, tableConf, hasPrimaryKey);
         checkPartition(tableConf, tableDescriptor.getPartitionKeys(), schema.getRowType());
         checkSystemColumns(schema.getRowType());
+        checkSecondaryIndexes(schema);
+        checkSecondaryIndexChangelogImage(schema, tableConf);
         validateStatisticsConfig(tableDescriptor);
         checkTableLakeFormatMatchesCluster(tableConf, clusterDataLakeFormat);
         checkCustomLakePathSupported(tableConf, clusterDataLakeFormat);
@@ -189,6 +195,13 @@ public class TableDescriptorValidation {
             TableDescriptor tableDescriptor, Configuration tableConf) {
         if (!tableConf.get(ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED)) {
             return;
+        }
+
+        // TODO: Support secondary indexes with historical partition access by persisting index
+        // recovery progress and preserving index candidates across partition retirement.
+        if (!tableDescriptor.getSchema().getIndexes().isEmpty()) {
+            throw new InvalidConfigException(
+                    "Secondary indexes with historical partition access are not supported yet.");
         }
 
         List<String> unmetRequirements = new ArrayList<>();
@@ -362,6 +375,14 @@ public class TableDescriptorValidation {
 
         validateKvTTLDuration(rowTTL.get());
 
+        if (!schema.getIndexes().isEmpty()) {
+            throw new InvalidConfigException(
+                    String.format(
+                            "Tables with secondary indexes do not support '%s' yet "
+                                    + "because TTL cleanup does not emit changelog deletes.",
+                            ConfigOptions.TABLE_KV_TTL.key()));
+        }
+
         if (timeColumn.isPresent()) {
             Schema.Column column = getKvTTLTimeColumn(schema, timeColumn.get());
             validateKvTTLTimeColumnType(column.getDataType());
@@ -414,8 +435,10 @@ public class TableDescriptorValidation {
         }
     }
 
-    private static void checkKvValueLayout(Configuration tableConf, boolean hasPrimaryKey) {
+    private static void checkKvValueLayout(
+            TableDescriptor tableDescriptor, Configuration tableConf, boolean hasPrimaryKey) {
         boolean rowTtlEnabled = tableConf.getOptional(ConfigOptions.TABLE_KV_TTL).isPresent();
+        boolean partitionedIndexTable = isPartitionedIndexTable(tableDescriptor);
         Optional<Integer> layoutVersion =
                 tableConf.getOptional(ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION);
         if (!layoutVersion.isPresent()) {
@@ -446,7 +469,7 @@ public class TableDescriptorValidation {
                             layoutVersion.get()));
         }
 
-        if (layout.hasValueTag() != rowTtlEnabled) {
+        if (layout.hasValueTag() != (rowTtlEnabled || partitionedIndexTable)) {
             throw new InvalidConfigException(
                     String.format(
                             "'%s' version %d is incompatible with '%s'.",
@@ -542,6 +565,14 @@ public class TableDescriptorValidation {
                                                 replicationFactor));
                             }
                         });
+    }
+
+    private static boolean isPartitionedIndexTable(TableDescriptor tableDescriptor) {
+        return tableDescriptor.isIndexTable()
+                && tableDescriptor
+                        .getSchema()
+                        .getPrimaryKeyColumnNames()
+                        .contains(IndexTableUtils.PARTITION_ID_SYSTEM_COLUMN);
     }
 
     private static void checkLogFormat(Configuration tableConf, boolean hasPrimaryKey) {
@@ -892,6 +923,51 @@ public class TableDescriptorValidation {
                     String.format(
                             "Invalid value for config '%s'. Reason: %s",
                             option.key(), t.getMessage()));
+        }
+    }
+
+    private static void checkSecondaryIndexChangelogImage(Schema schema, ReadableConfig tableConf) {
+        if (schema.getIndexes().isEmpty()) {
+            return;
+        }
+        ChangelogImage changelogImage = tableConf.get(ConfigOptions.TABLE_CHANGELOG_IMAGE);
+        if (changelogImage != ChangelogImage.FULL) {
+            throw new InvalidTableException(
+                    String.format(
+                            "Tables with secondary indexes require '%s' = '%s' "
+                                    + "(pre-image is needed for index mutation extraction). "
+                                    + "Current value: '%s'.",
+                            ConfigOptions.TABLE_CHANGELOG_IMAGE.key(),
+                            ChangelogImage.FULL,
+                            changelogImage));
+        }
+    }
+
+    private static void checkSecondaryIndexes(Schema schema) {
+        if (!schema.getIndexes().isEmpty() && !schema.getPrimaryKey().isPresent()) {
+            throw new InvalidTableException(
+                    "Tables with secondary indexes must define a primary key.");
+        }
+
+        for (Schema.Index index : schema.getIndexes()) {
+            String indexName = index.getIndexName();
+            for (String columnName : index.getColumnNames()) {
+                int columnIndex = schema.getRowType().getFieldIndex(columnName);
+                if (columnIndex < 0) {
+                    throw new InvalidTableException(
+                            String.format(
+                                    "Index '%s' references unknown column '%s'.",
+                                    indexName, columnName));
+                }
+
+                DataType columnType = schema.getRowType().getTypeAt(columnIndex);
+                if (KEY_UNSUPPORTED_TYPES.contains(columnType.getTypeRoot())) {
+                    throw new InvalidTableException(
+                            String.format(
+                                    "Index '%s' column '%s' has unsupported type %s.",
+                                    indexName, columnName, columnType));
+                }
+            }
         }
     }
 }

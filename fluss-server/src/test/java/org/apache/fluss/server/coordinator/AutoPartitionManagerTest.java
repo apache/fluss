@@ -132,7 +132,7 @@ class AutoPartitionManagerTest {
                     @Override
                     public void createPartition(
                             TablePath tablePath,
-                            long tableId,
+                            Schema tableSchema,
                             String remoteDir,
                             PartitionAssignment assignment,
                             ResolvedPartitionSpec partition,
@@ -153,7 +153,7 @@ class AutoPartitionManagerTest {
                         }
                         super.createPartition(
                                 tablePath,
-                                tableId,
+                                tableSchema,
                                 remoteDir,
                                 assignment,
                                 partition,
@@ -451,7 +451,7 @@ class AutoPartitionManagerTest {
         for (String partitionName : params.manualCreatedPartitions) {
             metadataManager.createPartition(
                     tablePath,
-                    tableId,
+                    table.getSchema(),
                     remoteDataDir,
                     partitionAssignment,
                     fromPartitionName(table.getPartitionKeys(), partitionName),
@@ -464,7 +464,10 @@ class AutoPartitionManagerTest {
         // manually drop partitions.
         for (String partitionName : params.manualDroppedPartitions) {
             metadataManager.dropPartition(
-                    tablePath, fromPartitionName(table.getPartitionKeys(), partitionName), false);
+                    tablePath,
+                    tableId,
+                    fromPartitionName(table.getPartitionKeys(), partitionName),
+                    false);
             // mock the partition is dropped in zk.
             autoPartitionManager.removePartition(tableId, partitionName);
         }
@@ -536,7 +539,7 @@ class AutoPartitionManagerTest {
                 new PartitionAssignment(table.getTableId(), bucketAssignments);
         metadataManager.createPartition(
                 tablePath,
-                table.getTableId(),
+                table.getSchema(),
                 remoteDataDir,
                 partitionAssignment,
                 fromPartitionName(table.getPartitionKeys(), "2024-09-15"),
@@ -545,7 +548,10 @@ class AutoPartitionManagerTest {
         autoPartitionManager.addPartition(table.getTableId(), "2024-09-15");
 
         metadataManager.dropPartition(
-                tablePath, fromPartitionName(table.getPartitionKeys(), "2024-09-10"), false);
+                tablePath,
+                table.getTableId(),
+                fromPartitionName(table.getPartitionKeys(), "2024-09-10"),
+                false);
         autoPartitionManager.removePartition(table.getTableId(), "2024-09-10");
 
         clock.advanceTime(Duration.ofDays(3).plus(Duration.ofHours(23)));
@@ -634,7 +640,7 @@ class AutoPartitionManagerTest {
         for (int i = 20250101; i <= 20250104; i++) {
             metadataManager.createPartition(
                     tablePath,
-                    tableId,
+                    table.getSchema(),
                     remoteDataDir,
                     partitionAssignment,
                     fromPartitionName(table.getPartitionKeys(), i + ""),
@@ -977,7 +983,7 @@ class AutoPartitionManagerTest {
         PartitionAssignment partitionAssignment = partitionAssignment(table);
         metadataManager.createPartition(
                 tablePath,
-                table.getTableId(),
+                table.getSchema(),
                 remoteDataDir,
                 partitionAssignment,
                 fromPartitionName(table.getPartitionKeys(), "2025042600"),
@@ -985,7 +991,7 @@ class AutoPartitionManagerTest {
                 table.getNumBuckets());
         metadataManager.createPartition(
                 tablePath,
-                table.getTableId(),
+                table.getSchema(),
                 remoteDataDir,
                 partitionAssignment,
                 fromPartitionName(table.getPartitionKeys(), "2025042601"),
@@ -1402,7 +1408,7 @@ class AutoPartitionManagerTest {
                 new PartitionAssignment(tableInfo.getTableId(), bucketAssignments);
         metadataManager.createPartition(
                 tableInfo.getTablePath(),
-                tableInfo.getTableId(),
+                tableInfo.getSchema(),
                 remoteDataDir,
                 partitionAssignment,
                 fromPartitionName(tableInfo.getPartitionKeys(), partitionName),
@@ -1531,6 +1537,7 @@ class AutoPartitionManagerTest {
         TableRegistration registration =
                 TableRegistration.newTable(tableId, remoteDataDir, descriptor);
         zookeeperClient.registerTable(tablePath, registration);
+        zookeeperClient.registerFirstSchema(tablePath, descriptor.getSchema());
         return tableInfo;
     }
 
@@ -1581,6 +1588,7 @@ class AutoPartitionManagerTest {
         TableRegistration registration =
                 TableRegistration.newTable(tableId, remoteDataDir, descriptor);
         zookeeperClient.registerTable(tablePath, registration);
+        zookeeperClient.registerFirstSchema(tablePath, descriptor.getSchema());
         return tableInfo;
     }
 

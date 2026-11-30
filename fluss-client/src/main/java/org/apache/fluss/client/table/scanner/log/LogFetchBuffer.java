@@ -108,15 +108,13 @@ public class LogFetchBuffer implements AutoCloseable {
      * buffer.
      */
     void tryComplete(TableBucket tableBucket, Throwable t) {
+        if (t != null) {
+            recordException(t);
+            return;
+        }
         inLock(
                 lock,
                 () -> {
-                    if (t != null) {
-                        this.throwable = t;
-                        notEmptyCondition.signalAll();
-                        return;
-                    }
-
                     boolean hasCompleted = false;
                     LinkedList<PendingFetch> pendings = this.pendingFetches.get(tableBucket);
                     while (pendings != null && !pendings.isEmpty()) {
@@ -137,6 +135,15 @@ public class LogFetchBuffer implements AutoCloseable {
                             this.pendingFetches.remove(tableBucket);
                         }
                     }
+                });
+    }
+
+    void recordException(Throwable failure) {
+        inLock(
+                lock,
+                () -> {
+                    throwable = failure;
+                    notEmptyCondition.signalAll();
                 });
     }
 

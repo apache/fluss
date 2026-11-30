@@ -193,6 +193,9 @@ pub struct AlterTableRequest {
     pub modify_columns: ::prost::alloc::vec::Vec<PbModifyColumn>,
     #[prost(message, optional, tag = "8")]
     pub modify_bucket_count: ::core::option::Option<PbModifyBucketCount>,
+    /// Names of secondary indexes to remove. Requires API version 2.
+    #[prost(string, repeated, tag = "9")]
+    pub drop_index_names: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PbModifyBucketCount {
@@ -310,6 +313,10 @@ pub struct UpdateMetadataRequest {
     pub partition_metadata: ::prost::alloc::vec::Vec<PbPartitionMetadata>,
     #[prost(int32, optional, tag = "5")]
     pub coordinator_epoch: ::core::option::Option<i32>,
+    /// Per-main-table partition tombstones propagated from the Coordinator.
+    /// Each entry replaces the cached tombstone for the given table_id on the receiver.
+    #[prost(message, repeated, tag = "6")]
+    pub partition_tombstones: ::prost::alloc::vec::Vec<PbPartitionTombstone>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct UpdateMetadataResponse {}
@@ -363,6 +370,9 @@ pub struct FetchLogRequest {
     pub min_bytes: ::core::option::Option<i32>,
     #[prost(int32, optional, tag = "6")]
     pub read_preference: ::core::option::Option<i32>,
+    /// Requires API version 1. 0 = HIGH_WATERMARK, 1 = SYNC_INDEX.
+    #[prost(int32, optional, tag = "7")]
+    pub read_mode: ::core::option::Option<i32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct FetchLogResponse {
@@ -394,6 +404,25 @@ pub struct PutKvResponse {
     #[prost(message, repeated, tag = "1")]
     pub buckets_resp: ::prost::alloc::vec::Vec<PbPutKvRespForBucket>,
 }
+/// Internal application-level write for Global Secondary Index Tables.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PutIndexRequest {
+    #[prost(int32, required, tag = "1")]
+    pub acks: i32,
+    #[prost(int64, required, tag = "2")]
+    pub table_id: i64,
+    #[prost(int32, required, tag = "3")]
+    pub timeout_ms: i32,
+    #[prost(int64, required, tag = "4")]
+    pub source_table_id: i64,
+    #[prost(message, repeated, tag = "5")]
+    pub buckets_req: ::prost::alloc::vec::Vec<PbPutIndexReqForBucket>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PutIndexResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub buckets_resp: ::prost::alloc::vec::Vec<PbPutIndexRespForBucket>,
+}
 /// lookup request and response
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct LookupRequest {
@@ -420,6 +449,11 @@ pub struct PrefixLookupRequest {
     pub table_id: i64,
     #[prost(message, repeated, tag = "2")]
     pub buckets_req: ::prost::alloc::vec::Vec<PbPrefixLookupReqForBucket>,
+    /// Per-prefix candidate limit. Absent means unlimited. Requires API version 2.
+    #[prost(int32, optional, tag = "3")]
+    pub limit: ::core::option::Option<i32>,
+    #[prost(bool, optional, tag = "4")]
+    pub fail_on_limit_exceeded: ::core::option::Option<bool>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PrefixLookupResponse {
@@ -534,6 +568,9 @@ pub struct NotifyLeaderAndIsrRequest {
     pub notify_buckets_leader_req: ::prost::alloc::vec::Vec<
         PbNotifyLeaderAndIsrReqForBucket,
     >,
+    /// Requires API version 1 when any bucket belongs to an indexed main table or Index Table.
+    #[prost(bool, optional, tag = "3")]
+    pub contains_indexed_replicas: ::core::option::Option<bool>,
 }
 /// response for notify bucket leader and isr request
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -710,7 +747,11 @@ pub struct CommitKvSnapshotRequest {
     pub previous_recovery_snapshot_id: ::core::option::Option<i64>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct CommitKvSnapshotResponse {}
+pub struct CommitKvSnapshotResponse {
+    /// The committed retention bound including the SYNC reader anchor.
+    #[prost(int64, optional, tag = "1")]
+    pub min_retain_offset: ::core::option::Option<i64>,
+}
 /// notify the log offset about kv snapshot
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct NotifyKvSnapshotOffsetRequest {
@@ -733,6 +774,9 @@ pub struct GetLatestKvSnapshotsRequest {
     pub table_path: PbTablePath,
     #[prost(string, optional, tag = "2")]
     pub partition_name: ::core::option::Option<::prost::alloc::string::String>,
+    /// v1: explicit read mode (0 = HIGH_WATERMARK, 1 = SYNC_INDEX).
+    #[prost(int32, optional, tag = "3")]
+    pub read_mode: ::core::option::Option<i32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetLatestKvSnapshotsResponse {
@@ -1563,6 +1607,21 @@ pub struct PbBucketInfo {
     #[prost(int32, repeated, tag = "8")]
     pub isr: ::prost::alloc::vec::Vec<i32>,
 }
+/// Per-main-table partition tombstone snapshot propagated via UpdateMetadataRequest.
+/// Encodes the blacklist of dropped partitions for a partitioned source table:
+/// a partitionId is tombstoned iff partitionId <= floor || explicit_set contains it.
+/// The version is monotonic per table_id; receivers may use it to avoid stale overwrites.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PbPartitionTombstone {
+    #[prost(int64, required, tag = "1")]
+    pub table_id: i64,
+    #[prost(int64, required, tag = "2")]
+    pub floor: i64,
+    #[prost(int64, repeated, tag = "3")]
+    pub explicit_set: ::prost::alloc::vec::Vec<i64>,
+    #[prost(int64, required, tag = "4")]
+    pub version: i64,
+}
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PbProduceLogReqForBucket {
     #[prost(int64, optional, tag = "1")]
@@ -1699,6 +1758,32 @@ pub struct PbPutKvRespForBucket {
     /// The original partition name for historical PK writes. It is unset for normal writes.
     #[prost(string, optional, tag = "7")]
     pub original_partition_name: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PbPutIndexReqForBucket {
+    #[prost(int32, required, tag = "1")]
+    pub bucket_id: i32,
+    #[prost(int64, optional, tag = "2")]
+    pub source_partition_id: ::core::option::Option<i64>,
+    #[prost(int32, required, tag = "3")]
+    pub source_bucket_id: i32,
+    #[prost(int64, required, tag = "4")]
+    pub source_end_offset: i64,
+    #[prost(bytes = "vec", required, tag = "5")]
+    pub progress_key: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", required, tag = "6")]
+    pub records: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PbPutIndexRespForBucket {
+    #[prost(int32, required, tag = "1")]
+    pub bucket_id: i32,
+    #[prost(int32, optional, tag = "2")]
+    pub error_code: ::core::option::Option<i32>,
+    #[prost(string, optional, tag = "3")]
+    pub error_message: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(int64, optional, tag = "4")]
+    pub log_end_offset: ::core::option::Option<i64>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PbLookupReqForBucket {

@@ -26,6 +26,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.StaleMetadataException;
 import org.apache.fluss.metadata.PhysicalTablePath;
+import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TableOrPartition;
 import org.apache.fluss.metadata.TablePath;
@@ -47,6 +48,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.fluss.record.TestData.DATA1_PARTITIONED_TABLE_DESCRIPTOR;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_DESCRIPTOR;
@@ -177,6 +179,44 @@ public class MetadataUpdaterTest {
 
         assertThat(rpcClient.getDisconnectedNodes()).containsExactly(failedNode);
         assertThat(rpcClient.getDisconnectedServerUids()).isEmpty();
+    }
+
+    @Test
+    void testIndexedTableRoutingRecoversAfterBootstrapWithoutTableMetadata() throws Exception {
+        Configuration configuration = new Configuration();
+        configuration.set(
+                ConfigOptions.BOOTSTRAP_SERVERS, Collections.singletonList("localhost:9001"));
+        MetadataResponse activeTable = routingResponse(1, 0, true);
+        Cluster beforeFailure = updateRouting(activeTable, null, false);
+        activeTable
+                .getTableMetadatasList()
+                .get(0)
+                .getBucketMetadatasList()
+                .get(0)
+                .setLeaderId(TS_NODE.id());
+        AtomicInteger tableRequests = new AtomicInteger();
+        TestingRpcClient rpcClient =
+                new TestingRpcClient(
+                        (node, apiKey) -> {
+                            assertThat(apiKey).isEqualTo(ApiKeys.GET_METADATA);
+                            if (node.serverType() == ServerType.UNKNOWN) {
+                                return CompletableFuture.completedFuture(
+                                        buildMetadataResponse(
+                                                CS_NODE,
+                                                Collections.singleton(TS_NODE),
+                                                Collections.emptyList(),
+                                                Collections.emptyList()));
+                            }
+                            if (tableRequests.getAndIncrement() == 0) {
+                                throw new StaleMetadataException("Tablet metadata unavailable");
+                            }
+                            return CompletableFuture.completedFuture(activeTable);
+                        });
+
+        MetadataUpdater updater = new MetadataUpdater(rpcClient, configuration, beforeFailure);
+        assertThat(updater.leaderForIndex(TablePath.of("db", "table"), new TableBucket(1, 0)))
+                .isEqualTo(TS_NODE.id());
+        assertThat(tableRequests).hasValue(2);
     }
 
     @ParameterizedTest

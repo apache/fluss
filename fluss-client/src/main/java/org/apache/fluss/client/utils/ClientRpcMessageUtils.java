@@ -324,9 +324,16 @@ public class ClientRpcMessageUtils {
         return request;
     }
 
+    /** Builds a request whose limit applies independently to every prefix. */
     public static PrefixLookupRequest makePrefixLookupRequest(
-            long tableId, Collection<PrefixLookupBatch> lookupBatches) {
+            long tableId,
+            Collection<PrefixLookupBatch> lookupBatches,
+            int limit,
+            boolean failOnLimitExceeded) {
         PrefixLookupRequest request = new PrefixLookupRequest().setTableId(tableId);
+        if (limit > 0) {
+            request.setLimit(limit).setFailOnLimitExceeded(failOnLimitExceeded);
+        }
         lookupBatches.forEach(
                 (batch) -> {
                     TableBucket tb = batch.tableBucket();
@@ -356,11 +363,8 @@ public class ClientRpcMessageUtils {
             snapshotIds.put(bucketId, snapshotId);
             Long logOffset = pbKvSnapshot.hasLogOffset() ? pbKvSnapshot.getLogOffset() : null;
             logOffsets.put(bucketId, logOffset);
-            boolean bothNull = snapshotId == null && logOffset == null;
-            boolean bothNotNull = snapshotId != null && logOffset != null;
             checkState(
-                    bothNull || bothNotNull,
-                    "snapshotId and logOffset should be both null or not null");
+                    snapshotId == null || logOffset != null, "A snapshot must have a log offset");
         }
         return new KvSnapshots(tableId, partitionId, snapshotIds, logOffsets);
     }
@@ -518,6 +522,8 @@ public class ClientRpcMessageUtils {
                 renameColumns.add(toPbRenameColumn((TableChange.RenameColumn) tableChange));
             } else if (tableChange instanceof TableChange.ModifyColumn) {
                 modifyColumns.add(toPbModifyColumn((TableChange.ModifyColumn) tableChange));
+            } else if (tableChange instanceof TableChange.DropIndex) {
+                request.addDropIndexName(((TableChange.DropIndex) tableChange).getIndexName());
             } else if (tableChange instanceof TableChange.ModifyBucketCount) {
                 if (modifyBucketCount != null) {
                     throw new IllegalArgumentException(

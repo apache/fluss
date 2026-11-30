@@ -250,7 +250,7 @@ public class FlinkConversionsTest {
         String expectFlussTableString =
                 "TableDescriptor{schema=Schema{columns=[order_id STRING NOT NULL, item ROW<`item_id` STRING, `item_price` STRING, `item_details` ROW<`category` STRING, `specifications` STRING>>, orig_ts TIMESTAMP(6)], "
                         + "primaryKey=CONSTRAINT PK_order_id PRIMARY KEY (order_id), "
-                        + "autoIncrementColumnNames=[], highestFieldId=7}, comment='test comment', partitionKeys=[], "
+                        + "autoIncrementColumnNames=[], indexes=[], highestFieldId=7}, comment='test comment', partitionKeys=[], "
                         + "tableDistribution={bucketKeys=[order_id] bucketCount=null}, "
                         + "properties={}, "
                         + "customProperties={"
@@ -307,6 +307,52 @@ public class FlinkConversionsTest {
         bucketKeyOption.put(BUCKET_NUMBER.key(), "1");
         CatalogTable expectedTable = addOptions(flinkTable, bucketKeyOption);
         checkEqualsIgnoreSchema(convertedFlinkTable, expectedTable);
+    }
+
+    @Test
+    void testSecondaryIndexOptionsRoundTrip() {
+        ResolvedSchema schema =
+                new ResolvedSchema(
+                        Arrays.asList(
+                                Column.physical(
+                                        "id", org.apache.flink.table.api.DataTypes.INT().notNull()),
+                                Column.physical(
+                                        "region", org.apache.flink.table.api.DataTypes.STRING()),
+                                Column.physical(
+                                        "tenant", org.apache.flink.table.api.DataTypes.INT())),
+                        Collections.emptyList(),
+                        UniqueConstraint.primaryKey("pk", Collections.singletonList("id")));
+        Map<String, String> options = new HashMap<>();
+        options.put("secondary-index.by_region.columns", "region,tenant");
+        options.put("secondary-index.by_region.visibility", "ASYNC");
+        options.put("secondary-index.by_region.bucket.num", "7");
+        CatalogTable input =
+                CatalogTable.of(
+                        Schema.newBuilder().fromResolvedSchema(schema).build(),
+                        "",
+                        Collections.emptyList(),
+                        options);
+        TableDescriptor descriptor =
+                FlinkConversions.toFlussTable(new ResolvedCatalogTable(input, schema));
+        assertThat(descriptor.getSchema().getIndexes()).hasSize(1);
+        assertThat(descriptor.getCustomProperties())
+                .doesNotContainKeys(options.keySet().toArray(new String[0]));
+        CatalogTable output =
+                (CatalogTable)
+                        FlinkConversions.toFlinkTable(
+                                TableInfo.of(
+                                        TablePath.of("db", "table"),
+                                        1L,
+                                        1,
+                                        descriptor.withBucketCount(3),
+                                        DEFAULT_REMOTE_DATA_DIR,
+                                        1L,
+                                        1L));
+        assertThat(
+                        FlinkConversions.toFlussTable(new ResolvedCatalogTable(output, schema))
+                                .getSchema()
+                                .getIndexes())
+                .isEqualTo(descriptor.getSchema().getIndexes());
     }
 
     @Test
@@ -422,6 +468,15 @@ public class FlinkConversionsTest {
     }
 
     @Test
+    void rejectsInvalidIndexColumnArrays() {
+        for (String columns :
+                Arrays.asList("[42]", "[true]", "[\"a\"] [\"b\"]", "[\"a\"] trailing")) {
+            assertThatThrownBy(() -> SecondaryIndexColumnNames.decode(columns))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
     void testOptionConversions() {
         ConfigOption<?> flinkOption = FlinkConversions.toFlinkOption(ConfigOptions.TABLE_KV_FORMAT);
         assertThat(flinkOption)
@@ -513,7 +568,7 @@ public class FlinkConversionsTest {
         String expectFlussTableString =
                 "TableDescriptor{schema=Schema{columns=[order_id STRING NOT NULL, orig_ts TIMESTAMP(6)], "
                         + "primaryKey=CONSTRAINT PK_order_id PRIMARY KEY (order_id), "
-                        + "autoIncrementColumnNames=[], highestFieldId=1}, comment='test comment', partitionKeys=[], "
+                        + "autoIncrementColumnNames=[], indexes=[], highestFieldId=1}, comment='test comment', partitionKeys=[], "
                         + "tableDistribution={bucketKeys=[order_id] bucketCount=null}, "
                         + "properties={}, "
                         + "customProperties={materialized-table.definition-query=select order_id, orig_ts from t, "

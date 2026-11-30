@@ -34,6 +34,9 @@ public class BucketSnapshotJsonSerde
 
     private static final String SNAPSHOT_ID = "snapshot_id";
     private static final String LOG_OFFSET = "log_offset";
+    private static final String SYNC_INDEX_PUSHED_OFFSET = "sync_index_pushed_offset";
+    private static final String SYNC_READABLE_SNAPSHOT_ID = "sync_readable_snapshot_id";
+    private static final String SYNC_READER_START_OFFSET = "sync_reader_start_offset";
     private static final String METADATA_PATH = "metadata_path";
 
     private static final String VERSION_KEY = "version";
@@ -44,7 +47,17 @@ public class BucketSnapshotJsonSerde
         long snapshotId = node.get(SNAPSHOT_ID).asLong();
         long logOffset = node.get(LOG_OFFSET).asLong();
         String metadataPath = node.get(METADATA_PATH).asText();
-        return new BucketSnapshot(snapshotId, logOffset, metadataPath);
+        return new BucketSnapshot(
+                snapshotId,
+                logOffset,
+                metadataPath,
+                getOptionalLong(node, SYNC_INDEX_PUSHED_OFFSET),
+                getOptionalLong(node, SYNC_READABLE_SNAPSHOT_ID),
+                getOptionalLong(node, SYNC_READER_START_OFFSET));
+    }
+
+    private static Long getOptionalLong(JsonNode node, String field) {
+        return node.has(field) ? node.get(field).asLong() : null;
     }
 
     @Override
@@ -58,6 +71,18 @@ public class BucketSnapshotJsonSerde
         generator.writeNumberField(LOG_OFFSET, bucketSnapshot.getLogOffset());
         generator.writeStringField(METADATA_PATH, bucketSnapshot.getMetadataPath());
 
+        if (bucketSnapshot.getSyncIndexPushedOffset() != null) {
+            generator.writeNumberField(
+                    SYNC_INDEX_PUSHED_OFFSET, bucketSnapshot.getSyncIndexPushedOffset());
+        }
+        if (bucketSnapshot.getSyncReadableSnapshotId() != null) {
+            generator.writeNumberField(
+                    SYNC_READABLE_SNAPSHOT_ID, bucketSnapshot.getSyncReadableSnapshotId());
+        }
+        if (bucketSnapshot.getSyncReaderStartOffset() != null) {
+            generator.writeNumberField(
+                    SYNC_READER_START_OFFSET, bucketSnapshot.getSyncReaderStartOffset());
+        }
         generator.writeEndObject();
     }
 }

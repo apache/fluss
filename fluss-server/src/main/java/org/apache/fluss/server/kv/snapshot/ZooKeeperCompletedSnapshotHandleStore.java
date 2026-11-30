@@ -67,12 +67,31 @@ public class ZooKeeperCompletedSnapshotHandleStore implements CompletedSnapshotH
             TableBucket tableBucket, long snapshotId, CompletedSnapshotHandle snapshotHandle)
             throws Exception {
         checkNotNull(snapshotHandle, "completed snapshot handle");
-        BucketSnapshot reference =
-                new BucketSnapshot(
-                        snapshotId,
-                        snapshotHandle.getLogOffset(),
-                        snapshotHandle.getMetadataFilePath().toString());
-        client.registerTableBucketSnapshot(tableBucket, reference);
+        client.registerTableBucketSnapshot(tableBucket, reference(snapshotId, snapshotHandle));
+    }
+
+    @Override
+    public void commitSyncSnapshot(
+            TableBucket bucket,
+            CompletedSnapshotHandle snapshot,
+            long previousSnapshotId,
+            int expectedLeaderEpoch)
+            throws Exception {
+        client.commitSyncBucketSnapshot(
+                bucket,
+                reference(snapshot.getSnapshotId(), snapshot),
+                previousSnapshotId,
+                expectedLeaderEpoch);
+    }
+
+    private static BucketSnapshot reference(long snapshotId, CompletedSnapshotHandle handle) {
+        return new BucketSnapshot(
+                snapshotId,
+                handle.getLogOffset(),
+                handle.getMetadataFilePath().toString(),
+                handle.getSyncIndexPushedOffset(),
+                handle.getSyncReadableSnapshotId(),
+                handle.getSyncReaderStartOffset());
     }
 
     @Override
@@ -96,6 +115,12 @@ public class ZooKeeperCompletedSnapshotHandleStore implements CompletedSnapshotH
     public void remove(TableBucket tableBucket, long snapshotId) throws Exception {
         checkNotNull(tableBucket, "Table bucket");
         client.deleteTableBucketSnapshot(tableBucket, snapshotId);
+    }
+
+    @Override
+    public void removeIfRecoverySelected(
+            TableBucket bucket, long snapshotId, long expectedRecoverySnapshotId) throws Exception {
+        client.deleteSnapshotIfRecoverySelected(bucket, snapshotId, expectedRecoverySnapshotId);
     }
 
     @Override

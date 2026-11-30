@@ -198,13 +198,6 @@ public class ReplicaTestBase {
     @BeforeEach
     public void setup(TestInfo testInfo) throws Exception {
         conf = getServerConf();
-        tabletServerMetricGroup =
-                new TabletServerMetricGroup(
-                        NOPMetricRegistry.INSTANCE,
-                        "fluss",
-                        "host",
-                        TABLET_SERVER_RACK,
-                        TABLET_SERVER_ID);
         conf.set(ConfigOptions.TABLET_SERVER_ID, TABLET_SERVER_ID);
         // Keep unrelated tests independent of the host machine's actual disk usage.
         conf.set(ConfigOptions.SERVER_DATA_DISK_WRITE_LIMIT_RATIO, 1.0);
@@ -220,7 +213,6 @@ public class ReplicaTestBase {
         conf.setString(ConfigOptions.COORDINATOR_HOST, "localhost");
         conf.set(ConfigOptions.REMOTE_DATA_DIR, tempDir.getAbsolutePath() + "/remote_data_dir");
         conf.set(ConfigOptions.SERVER_IO_POOL_SIZE, 2);
-        // set snapshot interval to 1 seconds for test purpose
         conf.set(ConfigOptions.KV_SNAPSHOT_INTERVAL, Duration.ofSeconds(1));
 
         conf.set(ConfigOptions.CLIENT_WRITER_BUFFER_MEMORY_SIZE, MemorySize.parse("10kb"));
@@ -234,6 +226,9 @@ public class ReplicaTestBase {
         ioExecutor = Executors.newSingleThreadExecutor();
 
         manualClock = new ManualClock(System.currentTimeMillis());
+        tabletServerMetricGroup =
+                new TabletServerMetricGroup(
+                        NOPMetricRegistry.INSTANCE, "fluss", "rack", "host", TABLET_SERVER_ID);
         localDiskManager = LocalDiskManager.create(conf);
         logManager =
                 LogManager.create(
@@ -384,6 +379,7 @@ public class ReplicaTestBase {
                 zkClient,
                 TABLET_SERVER_ID,
                 serverMetadataCache,
+                null,
                 rpcClient,
                 coordinatorGateway,
                 snapshotReporter,
@@ -642,7 +638,9 @@ public class ReplicaTestBase {
                 remoteDataDir,
                 manualClock,
                 remoteLogManager,
-                scannerManager);
+                scannerManager,
+                ioExecutor,
+                replicaManager.getIndexReplicationManager());
     }
 
     private void initRemoteLogEnv() throws Exception {

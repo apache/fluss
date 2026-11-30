@@ -60,6 +60,7 @@ import org.apache.fluss.metadata.LakeTableUtil;
 import org.apache.fluss.metadata.MergeEngineType;
 import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
@@ -209,6 +210,7 @@ import org.apache.fluss.server.entity.CommitKvSnapshotData;
 import org.apache.fluss.server.entity.DatabasePropertyChanges;
 import org.apache.fluss.server.entity.LakeTieringTableInfo;
 import org.apache.fluss.server.entity.TablePropertyChanges;
+import org.apache.fluss.server.index.IndexTableDescriptorFactory;
 import org.apache.fluss.server.kv.snapshot.CompletedSnapshot;
 import org.apache.fluss.server.kv.snapshot.CompletedSnapshotJsonSerde;
 import org.apache.fluss.server.metadata.CoordinatorMetadataCache;
@@ -223,6 +225,7 @@ import org.apache.fluss.server.zk.data.CoordinatorAddress;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.TableAssignment;
+import org.apache.fluss.server.zk.data.TableMetadataRegistration;
 import org.apache.fluss.server.zk.data.TableRegistration;
 import org.apache.fluss.server.zk.data.bulkload.BulkLoadBucket;
 import org.apache.fluss.server.zk.data.lake.LakeTable;
@@ -231,6 +234,7 @@ import org.apache.fluss.server.zk.data.producer.ProducerOffsets;
 import org.apache.fluss.shaded.zookeeper3.org.apache.zookeeper.KeeperException;
 import org.apache.fluss.utils.ExceptionUtils;
 import org.apache.fluss.utils.IOUtils;
+import org.apache.fluss.utils.IndexTableUtils;
 import org.apache.fluss.utils.concurrent.FutureUtils;
 import org.apache.fluss.utils.json.TableBucketOffsets;
 
@@ -310,6 +314,7 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
     private final int defaultReplicationFactor;
     private final boolean logTableAllowCreation;
     private final boolean kvTableAllowCreation;
+    private final Supplier<CoordinatorContext> coordinatorContextSupplier;
     private final Supplier<EventManager> eventManagerSupplier;
     private final Supplier<Integer> coordinatorEpochSupplier;
     private final Supplier<Integer> coordinatorZkVersionSupplier;
@@ -355,6 +360,8 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         this.defaultReplicationFactor = conf.getInt(ConfigOptions.DEFAULT_REPLICATION_FACTOR);
         this.logTableAllowCreation = conf.getBoolean(ConfigOptions.LOG_TABLE_ALLOW_CREATION);
         this.kvTableAllowCreation = conf.getBoolean(ConfigOptions.KV_TABLE_ALLOW_CREATION);
+        this.coordinatorContextSupplier =
+                () -> coordinatorEventProcessorSupplier.get().getCoordinatorContext();
         this.eventManagerSupplier =
                 () -> coordinatorEventProcessorSupplier.get().getCoordinatorEventManager();
         this.coordinatorEpochSupplier =
@@ -589,18 +596,30 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
      */
     private void authorizeTableWithSession(
             Session session, OperationType operationType, long tableId) {
-        TablePath tablePath = getTablePathById(tableId);
+        TablePath tablePath =
+                getTablePathById(
+                        tableId,
+                        operationType == OperationType.READ
+                                || operationType == OperationType.DESCRIBE);
         authorizer.authorize(session, operationType, Resource.table(tablePath));
     }
 
     private TablePath getTablePathById(long tableId) {
+        return getTablePathById(tableId, false);
+    }
+
+    private TablePath getTablePathById(long tableId, boolean inheritMainTable) {
         TablePath tablePath;
         try {
             // TODO: this will block on the coordinator event thread, consider refactor
             //  CoordinatorMetadataCache to hold the mapping of table_id to table_path, and then
             //  we don't need this async request.
             AccessContextEvent<TablePath> getTablePathEvent =
-                    new AccessContextEvent<>(ctx -> ctx.getTablePathById(tableId));
+                    new AccessContextEvent<>(
+                            ctx ->
+                                    inheritMainTable
+                                            ? getReadAuthorizationTablePath(ctx, tableId)
+                                            : ctx.getTablePathById(tableId));
             eventManagerSupplier.get().put(getTablePathEvent);
             tablePath = getTablePathEvent.getResultFuture().get();
         } catch (Exception e) {
@@ -621,6 +640,43 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
     protected TableInfo getTableInfo(long tableId) {
         TablePath tablePath = getTablePathById(tableId);
         return metadataManager.getTable(tablePath);
+    }
+
+    @Override
+    protected TablePath getReadAuthorizationTablePath(TablePath tablePath) {
+        AccessContextEvent<TablePath> event =
+                new AccessContextEvent<>(ctx -> getReadAuthorizationTablePath(ctx, tablePath));
+        TablePath authorizationPath;
+        try {
+            eventManagerSupplier.get().put(event);
+            authorizationPath = event.getResultFuture().get();
+        } catch (Exception e) {
+            throw new UnknownServerException("Failed to resolve authorization for " + tablePath, e);
+        }
+        if (authorizationPath == null) {
+            throw new UnknownTableOrBucketException(
+                    "Missing authorization table metadata for " + tablePath);
+        }
+        return authorizationPath;
+    }
+
+    @Nullable
+    private static TablePath getReadAuthorizationTablePath(
+            CoordinatorContext ctx, TablePath tablePath) {
+        long tableId = ctx.getTableIdByPath(tablePath);
+        if (ctx.getTablePathById(tableId) == null) {
+            return tablePath;
+        }
+        return getReadAuthorizationTablePath(ctx, tableId);
+    }
+
+    @Nullable
+    private static TablePath getReadAuthorizationTablePath(CoordinatorContext ctx, long tableId) {
+        TableInfo tableInfo = ctx.getTableInfoById(tableId);
+        if (tableInfo == null) {
+            return null;
+        }
+        return ctx.getTablePathById(tableInfo.getMainTableId().orElse(tableId));
     }
 
     private TableInfo validateKvTable(long tableId) {
@@ -837,23 +893,41 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         // to avoid orphaned lake tables when validation fails
         metadataManager.validateTableDescriptor(tablePath, tableDescriptor);
 
-        // the distribution and bucket count must be set now
-        //noinspection OptionalGetWithoutIsPresent
-        int bucketCount = tableDescriptor.getTableDistribution().get().getBucketCount().get();
-        long newKvLeaderReplicaCount = getNewKvLeaderReplicaCount(tableDescriptor);
-
-        // first, generate the assignment
-        TableAssignment tableAssignment = null;
-        // only when it's no partitioned table do we generate the assignment for it
-        if (!tableDescriptor.isPartitioned()) {
-            // the replication factor must be set now
-            int replicaFactor = tableDescriptor.getReplicationFactor();
-            TabletServerInfo[] servers = metadataCache.getLiveServers();
-            tableAssignment = generateAssignment(bucketCount, replicaFactor, servers);
-        }
-
+        boolean hasIndexes = !tableDescriptor.getSchema().getIndexes().isEmpty();
         if (ignoreIfExists && metadataManager.tableExists(tablePath)) {
             return;
+        }
+        if (hasIndexes) {
+            coordinatorContextSupplier.get().checkIndexTableCreationSupported();
+        }
+
+        long newKvLeaderReplicaCount = getNewKvLeaderReplicaCount(tableDescriptor);
+        TableAssignment tableAssignment =
+                tableDescriptor.isPartitioned() ? null : generateTableAssignment(tableDescriptor);
+
+        TableMetadataRegistration mainTableRegistration = null;
+        List<TableMetadataRegistration> indexTableRegistrations = Collections.emptyList();
+        if (hasIndexes) {
+            long tableId = metadataManager.allocateTableId();
+            String remoteDataDir = remoteDirDynamicLoader.getRemoteDirSelector().nextDataDir();
+            mainTableRegistration =
+                    new TableMetadataRegistration(
+                            tablePath,
+                            TableRegistration.newTable(tableId, remoteDataDir, tableDescriptor),
+                            tableDescriptor.getSchema(),
+                            tableAssignment);
+            try {
+                indexTableRegistrations =
+                        deriveIndexTableRegistrations(tablePath, tableId, tableDescriptor);
+            } catch (TableAlreadyExistException conflict) {
+                if (ignoreIfExists && metadataManager.tableExists(tablePath)) {
+                    return;
+                }
+                throw conflict;
+            }
+            for (TableMetadataRegistration indexTable : indexTableRegistrations) {
+                newKvLeaderReplicaCount += indexTable.tableRegistration.bucketCount;
+            }
         }
 
         replicaCapacityController.checkCanCreateKvLeaderReplicas(newKvLeaderReplicaCount);
@@ -879,12 +953,17 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
             }
         }
 
-        // select remote data dir for table.
-        // remote data dir will be used to store table data for non-partitioned table and metadata
-        // (such as lake snapshot offset file) for partitioned table
+        if (hasIndexes) {
+            metadataManager.createTableWithIndexes(
+                    checkNotNull(mainTableRegistration),
+                    indexTableRegistrations,
+                    ignoreIfExists,
+                    coordinatorZkVersionSupplier.get());
+            return;
+        }
+        // Remote data dir is used to store table data for non-partitioned table and metadata
+        // (such as lake snapshot offset file) for partitioned table.
         String remoteDataDir = remoteDirDynamicLoader.getRemoteDirSelector().nextDataDir();
-
-        // then create table;
         long tableId =
                 metadataManager.createTable(
                         tablePath, remoteDataDir, tableDescriptor, tableAssignment, ignoreIfExists);
@@ -1029,9 +1108,50 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         if (tableDescriptor.isPartitioned() && !isHistoricalPartitionEnabled(tableDescriptor)) {
             return 0;
         }
-        // the distribution and bucket count must be set now
-        //noinspection OptionalGetWithoutIsPresent
-        return tableDescriptor.getTableDistribution().get().getBucketCount().get();
+        return getBucketCount(tableDescriptor);
+    }
+
+    private TableAssignment generateTableAssignment(TableDescriptor descriptor) {
+        return generateAssignment(
+                getBucketCount(descriptor),
+                descriptor.getReplicationFactor(),
+                metadataCache.getLiveServers());
+    }
+
+    private List<TableMetadataRegistration> deriveIndexTableRegistrations(
+            TablePath mainTablePath, long mainTableId, TableDescriptor mainDescriptor) {
+        List<Schema.Index> indexes = mainDescriptor.getSchema().getIndexes();
+        List<TablePath> indexTablePaths = new ArrayList<>(indexes.size());
+        List<TableDescriptor> indexDescriptors = new ArrayList<>(indexes.size());
+        for (Schema.Index index : indexes) {
+            TableDescriptor indexDescriptor =
+                    IndexTableDescriptorFactory.derive(mainDescriptor, mainTableId, index);
+            TablePath indexTablePath =
+                    IndexTableUtils.indexTablePath(mainTablePath, index.getIndexName());
+            metadataManager.validateTableDescriptor(indexTablePath, indexDescriptor);
+            if (metadataManager.tableExists(indexTablePath)) {
+                throw new TableAlreadyExistException(
+                        "Table " + indexTablePath + " already exists.");
+            }
+            indexTablePaths.add(indexTablePath);
+            indexDescriptors.add(indexDescriptor);
+        }
+
+        List<TableMetadataRegistration> registrations = new ArrayList<>(indexes.size());
+        for (int i = 0; i < indexes.size(); i++) {
+            TableDescriptor indexDescriptor = indexDescriptors.get(i);
+            TableAssignment indexAssignment = generateTableAssignment(indexDescriptor);
+            long indexTableId = metadataManager.allocateTableId();
+            String remoteDataDir = remoteDirDynamicLoader.getRemoteDirSelector().nextDataDir();
+            registrations.add(
+                    new TableMetadataRegistration(
+                            indexTablePaths.get(i),
+                            TableRegistration.newTable(
+                                    indexTableId, remoteDataDir, indexDescriptor),
+                            indexDescriptor.getSchema(),
+                            indexAssignment));
+        }
+        return registrations;
     }
 
     @Override
@@ -1055,6 +1175,18 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
             throw new InvalidAlterTableException(
                     "Table alteration can only be applied to one of the following: "
                             + "table properties, table schema, or table distribution.");
+        }
+
+        if (request.getDropIndexNamesCount() > 0) {
+            if (hasSchemaChanges || hasConfigChanges || hasDistributionChanges) {
+                throw new InvalidAlterTableException(
+                        "Dropping secondary indexes cannot be combined with other table alterations.");
+            }
+            metadataManager.dropIndexes(
+                    tablePath,
+                    new HashSet<>(request.getDropIndexNamesList()),
+                    request.isIgnoreIfNotExists(),
+                    coordinatorZkVersionSupplier.get());
         }
 
         if (hasSchemaChanges) {
@@ -1114,7 +1246,8 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
 
         TablePath tablePath = currentTable.getTablePath();
         try {
-            metadataManager.dropPartition(tablePath, historicalPartitionSpec(updatedTable), true);
+            metadataManager.dropPartition(
+                    currentTable, historicalPartitionSpec(updatedTable), true);
         } catch (Exception e) {
             throw historicalPartitionDisableException(tablePath, e);
         }
@@ -1133,7 +1266,7 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
 
         metadataManager.createPartition(
                 tablePath,
-                tableId,
+                tableDescriptor.getSchema(),
                 remoteDataDir,
                 partitionAssignment,
                 historicalPartitionSpec(tableDescriptor),
@@ -1343,8 +1476,72 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         authorizeTable(OperationType.DROP, tablePath);
 
         DropTableResponse response = new DropTableResponse();
-        metadataManager.dropTable(tablePath, request.isIgnoreIfNotExists());
+        TableInfo tableInfo = getTableInfoForDrop(tablePath, request.isIgnoreIfNotExists());
+        if (tableInfo == null) {
+            return CompletableFuture.completedFuture(response);
+        }
+        if (tableInfo.isIndexTable() || tableInfo.getSchema().getIndexes().isEmpty()) {
+            metadataManager.dropTable(tablePath, request.isIgnoreIfNotExists());
+            return CompletableFuture.completedFuture(response);
+        }
+
+        List<TablePath> indexTablePaths = ownedIndexTablePaths(tableInfo);
+        metadataManager.dropTable(tablePath, false);
+
+        List<TablePath> failedPaths = new ArrayList<>();
+        List<RuntimeException> failures = new ArrayList<>();
+        for (TablePath indexTablePath : indexTablePaths) {
+            try {
+                metadataManager.dropTable(indexTablePath, false);
+            } catch (RuntimeException failure) {
+                failedPaths.add(indexTablePath);
+                failures.add(failure);
+            }
+        }
+        if (!failures.isEmpty()) {
+            FlussRuntimeException failure =
+                    new FlussRuntimeException(
+                            String.format(
+                                    "Main table %s was dropped, but failed to drop secondary index tables %s.",
+                                    tablePath, failedPaths),
+                            failures.get(0));
+            failures.subList(1, failures.size()).forEach(failure::addSuppressed);
+            throw failure;
+        }
         return CompletableFuture.completedFuture(response);
+    }
+
+    private List<TablePath> ownedIndexTablePaths(TableInfo mainTableInfo) {
+        List<TablePath> indexTablePaths = new ArrayList<>();
+        TablePath mainTablePath = mainTableInfo.getTablePath();
+        for (Schema.Index index : mainTableInfo.getSchema().getIndexes()) {
+            TablePath indexTablePath =
+                    IndexTableUtils.indexTablePath(mainTablePath, index.getIndexName());
+            try {
+                TableInfo indexTableInfo = metadataManager.getTable(indexTablePath);
+                if (indexTableInfo.isIndexTable()
+                        && indexTableInfo.getMainTableId().isPresent()
+                        && indexTableInfo.getMainTableId().getAsLong()
+                                == mainTableInfo.getTableId()) {
+                    indexTablePaths.add(indexTablePath);
+                }
+            } catch (TableNotExistException ignored) {
+                // An already absent Index Table needs no further cleanup.
+            }
+        }
+        return indexTablePaths;
+    }
+
+    @Nullable
+    private TableInfo getTableInfoForDrop(TablePath tablePath, boolean ignoreIfNotExists) {
+        try {
+            return metadataManager.getTable(tablePath);
+        } catch (TableNotExistException e) {
+            if (ignoreIfNotExists) {
+                return null;
+            }
+            throw e;
+        }
     }
 
     @Override
@@ -1400,7 +1597,7 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
 
         metadataManager.createPartition(
                 tablePath,
-                tableInfo.getTableId(),
+                tableInfo.getSchema(),
                 remoteDataDir,
                 partitionAssignment,
                 partitionToCreate,
@@ -1433,7 +1630,8 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
                             + "dropped manually.");
         }
 
-        metadataManager.dropPartition(tablePath, partitionToDrop, request.isIgnoreIfNotExists());
+        metadataManager.dropPartition(
+                tablePath, table.tableId, partitionToDrop, request.isIgnoreIfNotExists());
         return CompletableFuture.completedFuture(response);
     }
 
@@ -1452,7 +1650,17 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
                                         authorizer,
                                         metadataCache,
                                         new CoordinatorMetadataProvider(
-                                                zkClient, metadataManager, ctx)));
+                                                zkClient, metadataManager, ctx),
+                                        tablePath -> {
+                                            TablePath authorizationPath =
+                                                    getReadAuthorizationTablePath(ctx, tablePath);
+                                            if (authorizationPath == null) {
+                                                throw new UnknownTableOrBucketException(
+                                                        "Missing authorization table metadata for "
+                                                                + tablePath);
+                                            }
+                                            return authorizationPath;
+                                        }));
         eventManagerSupplier.get().put(metadataResponseAccessContextEvent);
         return metadataResponseAccessContextEvent.getResultFuture();
     }
@@ -2338,6 +2546,12 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
      */
     private void validateTableCreationPermission(
             TableDescriptor tableDescriptor, TablePath tablePath) {
+        if (tableDescriptor.isIndexTable()) {
+            throw new InvalidTableException(
+                    String.format(
+                            "Table %s cannot be created as an internal secondary index table.",
+                            tablePath));
+        }
         if (SystemTables.isSystemTable(tablePath)) {
             return;
         }

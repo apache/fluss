@@ -72,6 +72,7 @@ import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.metadata.TableStats;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.security.acl.AclBinding;
 import org.apache.fluss.security.acl.AclBindingFilter;
 
@@ -530,6 +531,27 @@ public interface Admin extends AutoCloseable {
      *     for the format of the partition name.
      */
     CompletableFuture<KvSnapshots> getLatestKvSnapshots(TablePath tablePath, String partitionName);
+
+    /**
+     * Discovers the starting KV snapshot or WAL offset for each bucket in the given read mode.
+     *
+     * @param tablePath the path of the primary-key table
+     * @param partitionName the partition name, or null for a non-partitioned table
+     * @param readMode the visibility boundary also used when scanning the WAL
+     */
+    default CompletableFuture<KvSnapshots> getLatestKvSnapshots(
+            TablePath tablePath, @Nullable String partitionName, ReadMode readMode) {
+        if (readMode == ReadMode.HIGH_WATERMARK) {
+            return partitionName == null
+                    ? getLatestKvSnapshots(tablePath)
+                    : getLatestKvSnapshots(tablePath, partitionName);
+        }
+        CompletableFuture<KvSnapshots> result = new CompletableFuture<>();
+        result.completeExceptionally(
+                new UnsupportedVersionException(
+                        "This Admin does not support SYNC_INDEX snapshots."));
+        return result;
+    }
 
     /**
      * Get the kv snapshot metadata of the given kv snapshot asynchronously. The kv snapshot

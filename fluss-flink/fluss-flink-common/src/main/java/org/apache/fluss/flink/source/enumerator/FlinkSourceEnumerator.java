@@ -52,6 +52,7 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.predicate.Predicate;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.shaded.guava32.com.google.common.collect.Lists;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.ExceptionUtils;
@@ -157,6 +158,7 @@ public class FlinkSourceEnumerator
 
     private final boolean streaming;
     private final Boundedness boundedness;
+    private final ReadMode readMode;
     private final OffsetsInitializer startingOffsetsInitializer;
     private final OffsetsInitializer stoppingOffsetsInitializer;
 
@@ -597,6 +599,9 @@ public class FlinkSourceEnumerator
                 splitPerAssignmentBatchSize);
         this.tablePath = checkNotNull(tablePath);
         this.flussConf = checkNotNull(flussConf);
+        this.readMode =
+                org.apache.flink.configuration.Configuration.fromMap(flussConf.toMap())
+                        .get(FlinkConnectorOptions.SCAN_READ_MODE);
         this.hasPrimaryKey = hasPrimaryKey;
         this.isPartitioned = isPartitioned;
         this.context = checkNotNull(context);
@@ -1175,11 +1180,7 @@ public class FlinkSourceEnumerator
     }
 
     private KvSnapshots getLatestKvSnapshots(@Nullable String partitionName) throws Exception {
-        if (partitionName == null) {
-            return flussAdmin.getLatestKvSnapshots(tablePath).get();
-        } else {
-            return flussAdmin.getLatestKvSnapshots(tablePath, partitionName).get();
-        }
+        return flussAdmin.getLatestKvSnapshots(tablePath, partitionName, readMode).get();
     }
 
     private List<SourceSplitBase> getSnapshotAndLogSplits(
@@ -1197,9 +1198,9 @@ public class FlinkSourceEnumerator
                 continue;
             }
             OptionalLong snapshotId = snapshots.getSnapshotId(bucketId);
+            OptionalLong logOffset = snapshots.getLogOffset(bucketId);
             if (snapshotId.isPresent()) {
                 // hybrid snapshot log split;
-                OptionalLong logOffset = snapshots.getLogOffset(bucketId);
                 checkState(
                         logOffset.isPresent(),
                         "Log offset should be present if snapshot id is present.");
@@ -1213,6 +1214,9 @@ public class FlinkSourceEnumerator
                                 logOffset.getAsLong(),
                                 LogSplit.NO_STOPPING_OFFSET,
                                 false));
+            } else if (logOffset.isPresent()) {
+                // A SYNC reader without a readable snapshot needs the WAL from offset zero.
+                splits.add(new LogSplit(tb, partitionName, logOffset.getAsLong()));
             } else {
                 bucketsNeedInitOffset.add(bucketId);
             }

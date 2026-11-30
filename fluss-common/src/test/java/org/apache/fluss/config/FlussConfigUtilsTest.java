@@ -270,6 +270,18 @@ class FlussConfigUtilsTest {
         // valid defaults should pass
         Configuration validConf = new Configuration();
         FlussConfigUtils.validateClientConfigs(validConf);
+        assertThat(validConf.get(ConfigOptions.CLIENT_LOOKUP_CONTINUATION_THREADS)).isEqualTo(4);
+
+        validConf.set(ConfigOptions.CLIENT_LOOKUP_CONTINUATION_THREADS, 1);
+        FlussConfigUtils.validateClientConfigs(validConf);
+
+        Configuration zeroContinuationThreadsConf = new Configuration();
+        zeroContinuationThreadsConf.set(ConfigOptions.CLIENT_LOOKUP_CONTINUATION_THREADS, 0);
+        assertThatThrownBy(
+                        () -> FlussConfigUtils.validateClientConfigs(zeroContinuationThreadsConf))
+                .isInstanceOf(IllegalConfigurationException.class)
+                .hasMessageContaining(ConfigOptions.CLIENT_LOOKUP_CONTINUATION_THREADS.key())
+                .hasMessageContaining("must be greater than or equal 1");
 
         // max-poll-records = 0 should fail
         Configuration zeroPollConf = new Configuration();

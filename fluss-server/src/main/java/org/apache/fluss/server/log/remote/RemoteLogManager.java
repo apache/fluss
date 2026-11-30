@@ -25,6 +25,7 @@ import org.apache.fluss.exception.RemoteStorageException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.remote.RemoteLogFetchInfo;
 import org.apache.fluss.remote.RemoteLogManifest;
 import org.apache.fluss.remote.RemoteLogSegment;
 import org.apache.fluss.rpc.gateway.CoordinatorGateway;
@@ -299,6 +300,41 @@ public class RemoteLogManager implements Closeable {
     public List<RemoteLogSegment> relevantRemoteLogSegmentsForFetchV0(
             TableBucket tableBucket, long offset) {
         return remoteLogTablet(tableBucket).relevantRemoteLogSegmentsForFetchV0(offset);
+    }
+
+    /** Returns remote segments up to the read bound, optionally including the boundary file. */
+    public @Nullable RemoteLogFetchInfo fetchLogFromRemote(
+            Replica replica, long fetchOffset, long maxOffset, boolean allowPartialFile) {
+        if (fetchOffset >= maxOffset) {
+            return null;
+        }
+        List<RemoteLogSegment> segments =
+                relevantRemoteLogSegmentsForFetchV0(replica.getTableBucket(), fetchOffset);
+        // Readers requesting SYNC_INDEX stop at the reported watermark within the last file.
+        // Followers use an unbounded offset, so they can still copy uncommitted records.
+        if (!segments.isEmpty()
+                && segments.get(segments.size() - 1).remoteLogEndOffset() > maxOffset) {
+            segments =
+                    segments.stream()
+                            .filter(
+                                    segment ->
+                                            allowPartialFile
+                                                    ? segment.remoteLogStartOffset() < maxOffset
+                                                    : segment.remoteLogEndOffset() <= maxOffset)
+                            .collect(Collectors.toList());
+        }
+        if (segments.isEmpty()) {
+            return null;
+        }
+        int firstStartPos = lookupPositionForOffset(segments.get(0), fetchOffset);
+        PhysicalTablePath tablePath = replica.getPhysicalTablePath();
+        FsPath remoteDir = FlussPaths.remoteLogDir(replica.getRemoteDataDir());
+        return new RemoteLogFetchInfo(
+                FlussPaths.remoteLogTabletDir(remoteDir, tablePath, replica.getTableBucket())
+                        .toString(),
+                tablePath.getPartitionName(),
+                segments,
+                firstStartPos);
     }
 
     private boolean remoteDisabled() {

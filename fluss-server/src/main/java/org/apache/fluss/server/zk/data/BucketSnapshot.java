@@ -20,6 +20,8 @@ package org.apache.fluss.server.zk.data;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.server.kv.snapshot.CompletedSnapshotHandle;
 
+import javax.annotation.Nullable;
+
 import java.util.Objects;
 
 /**
@@ -31,12 +33,36 @@ public class BucketSnapshot {
 
     private final long snapshotId;
     private final long logOffset;
+    @Nullable private final Long syncIndexPushedOffset;
+    @Nullable private final Long syncReadableSnapshotId;
+    @Nullable private final Long syncReaderStartOffset;
     private final String metadataPath;
 
     public BucketSnapshot(long snapshotId, long logOffset, String metadataPath) {
+        this(snapshotId, logOffset, metadataPath, null);
+    }
+
+    public BucketSnapshot(
+            long snapshotId,
+            long logOffset,
+            String metadataPath,
+            @Nullable Long syncIndexPushedOffset) {
+        this(snapshotId, logOffset, metadataPath, syncIndexPushedOffset, null, null);
+    }
+
+    public BucketSnapshot(
+            long snapshotId,
+            long logOffset,
+            String metadataPath,
+            @Nullable Long syncIndexPushedOffset,
+            @Nullable Long syncReadableSnapshotId,
+            @Nullable Long syncReaderStartOffset) {
         this.snapshotId = snapshotId;
         this.metadataPath = metadataPath;
         this.logOffset = logOffset;
+        this.syncIndexPushedOffset = syncIndexPushedOffset;
+        this.syncReadableSnapshotId = syncReadableSnapshotId;
+        this.syncReaderStartOffset = syncReaderStartOffset;
     }
 
     public long getSnapshotId() {
@@ -51,8 +77,30 @@ public class BucketSnapshot {
         return logOffset;
     }
 
+    @Nullable
+    public Long getSyncIndexPushedOffset() {
+        return syncIndexPushedOffset;
+    }
+
+    @Nullable
+    public Long getSyncReadableSnapshotId() {
+        return syncReadableSnapshotId;
+    }
+
+    /** Null for legacy metadata, or zero when the reader must start from the beginning of WAL. */
+    @Nullable
+    public Long getSyncReaderStartOffset() {
+        return syncReaderStartOffset;
+    }
+
     public CompletedSnapshotHandle toCompletedSnapshotHandle() {
-        return new CompletedSnapshotHandle(snapshotId, new FsPath(metadataPath), logOffset);
+        return new CompletedSnapshotHandle(
+                snapshotId,
+                new FsPath(metadataPath),
+                logOffset,
+                syncIndexPushedOffset,
+                syncReadableSnapshotId,
+                syncReaderStartOffset);
     }
 
     @Override
@@ -63,11 +111,20 @@ public class BucketSnapshot {
         BucketSnapshot that = (BucketSnapshot) o;
         return snapshotId == that.snapshotId
                 && logOffset == that.logOffset
-                && Objects.equals(metadataPath, that.metadataPath);
+                && Objects.equals(metadataPath, that.metadataPath)
+                && Objects.equals(syncIndexPushedOffset, that.syncIndexPushedOffset)
+                && Objects.equals(syncReadableSnapshotId, that.syncReadableSnapshotId)
+                && Objects.equals(syncReaderStartOffset, that.syncReaderStartOffset);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(snapshotId, logOffset, metadataPath);
+        return Objects.hash(
+                snapshotId,
+                logOffset,
+                metadataPath,
+                syncIndexPushedOffset,
+                syncReadableSnapshotId,
+                syncReaderStartOffset);
     }
 }

@@ -31,6 +31,8 @@ import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.exception.NotCoordinatorLeaderException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.DatabaseDescriptor;
+import org.apache.fluss.metadata.IndexType;
+import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.KvSnapshotFileMetadata;
 import org.apache.fluss.metadata.KvSnapshotFileMetadataJsonSerde;
 import org.apache.fluss.metadata.PartitionSpec;
@@ -256,6 +258,31 @@ class BulkLoadBucketCommitTest {
     }
 
     @Test
+    void testBeginRejectsTableWithSecondaryIndex() throws Exception {
+        startCluster(
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("a", DataTypes.INT())
+                                        .column("b", DataTypes.STRING())
+                                        .primaryKey("a")
+                                        .index(
+                                                "idx_b",
+                                                IndexType.SECONDARY,
+                                                Collections.singletonList("b"),
+                                                IndexVisibility.ASYNC,
+                                                1)
+                                        .build())
+                        .distributedBy(1, "a")
+                        .build(),
+                null,
+                1);
+        assertThatThrownBy(() -> begin("indexed-table"))
+                .hasRootCauseInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining("BulkLoad does not support secondary indexes");
+    }
+
+    @Test
     void testSnapshotOffsetMustMatchAllocation() throws Exception {
         prepareAllocatedBucket();
         uploadSnapshot(snapshotId, offset + 1);
@@ -393,6 +420,23 @@ class BulkLoadBucketCommitTest {
 
     private void start(TableDescriptor descriptor, String partitionName, int replicas)
             throws Exception {
+        startCluster(descriptor, partitionName, replicas);
+        PbBulkLoadHandle handle =
+                (partitionName == null ? begin(LOAD_ID) : begin(LOAD_ID, partitionName))
+                        .getStatus()
+                        .getHandle();
+        allocateRequest =
+                new AllocateBulkLoadBucketSnapshotRequest().setHandle(handle).setBucketId(0);
+        commitRequest = new CommitBulkLoadBucketSnapshotRequest().setHandle(handle).setBucketId(0);
+        Long partitionId = bucket.getPartitionId();
+        if (partitionId != null) {
+            allocateRequest.setPartitionId(partitionId);
+            commitRequest.setPartitionId(partitionId);
+        }
+    }
+
+    private void startCluster(TableDescriptor descriptor, String partitionName, int replicas)
+            throws Exception {
         Configuration conf =
                 new Configuration()
                         .set(ConfigOptions.KV_MAX_RETAINED_SNAPSHOTS, 1)
@@ -431,17 +475,6 @@ class BulkLoadBucketCommitTest {
                 cluster.getCoordinatorServer()
                         .getCoordinatorEventProcessor()
                         .completedSnapshotStoreManager();
-        PbBulkLoadHandle handle =
-                (partitionName == null ? begin(LOAD_ID) : begin(LOAD_ID, partitionName))
-                        .getStatus()
-                        .getHandle();
-        allocateRequest =
-                new AllocateBulkLoadBucketSnapshotRequest().setHandle(handle).setBucketId(0);
-        commitRequest = new CommitBulkLoadBucketSnapshotRequest().setHandle(handle).setBucketId(0);
-        if (partitionId != null) {
-            allocateRequest.setPartitionId(partitionId);
-            commitRequest.setPartitionId(partitionId);
-        }
     }
 
     private void start() throws Exception {

@@ -1,0 +1,819 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.fluss.client.table;
+
+import org.apache.fluss.client.Connection;
+import org.apache.fluss.client.ConnectionFactory;
+import org.apache.fluss.client.admin.ClientToServerITCaseBase;
+import org.apache.fluss.client.lookup.LookupResult;
+import org.apache.fluss.client.lookup.Lookuper;
+import org.apache.fluss.client.table.scanner.batch.BatchScanUtils;
+import org.apache.fluss.client.table.writer.UpsertWriter;
+import org.apache.fluss.config.AutoPartitionTimeUnit;
+import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.LookupLimitExceededException;
+import org.apache.fluss.metadata.IndexType;
+import org.apache.fluss.metadata.IndexVisibility;
+import org.apache.fluss.metadata.PartitionSpec;
+import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableChange;
+import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.row.Decimal;
+import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.row.TimestampNtz;
+import org.apache.fluss.types.DataTypes;
+import org.apache.fluss.types.RowType;
+import org.apache.fluss.utils.IndexTableUtils;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import java.math.BigDecimal;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+
+import static org.apache.fluss.testutils.DataTestUtils.row;
+import static org.apache.fluss.testutils.InternalRowAssert.assertThatRow;
+import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * Integration tests for secondary index lookup, covering non-partitioned and partitioned tables.
+ */
+class FlussTableSecondaryIndexITCase extends ClientToServerITCaseBase {
+
+    private static final String DB = "test_db_sec_idx";
+
+    /** Bounded poll deadline for index visibility checks. */
+    private static final Duration INDEX_VISIBILITY_TIMEOUT = Duration.ofSeconds(30);
+
+    @Test
+    void indexTableRejectsPublicUpsertWriterCreation() throws Exception {
+        TablePath mainPath = TablePath.of(DB, "test_public_index_write_guard");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("name", DataTypes.STRING())
+                        .primaryKey("id")
+                        .index("idx_name", "name")
+                        .build();
+        long mainTableId =
+                createTable(
+                        mainPath,
+                        TableDescriptor.builder().schema(schema).distributedBy(2, "id").build(),
+                        true);
+
+        TablePath indexPath = IndexTableUtils.indexTablePath(mainPath, "idx_name");
+        waitAllReplicasReady(admin.getTableInfo(indexPath).get().getTableId(), 2);
+        try (Table mainTable = conn.getTable(mainPath);
+                Table indexTable = conn.getTable(indexPath)) {
+            assertThat(indexTable.getTableInfo().isIndexTable()).isTrue();
+            assertThat(
+                            BatchScanUtils.collectRows(
+                                    indexTable.newScan().limit(1).createBatchScanner()))
+                    .isEmpty();
+
+            assertThatThrownBy(indexTable::newUpsert)
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining(indexPath.toString())
+                    .hasMessageContaining("internal secondary index table");
+
+            assertThat(mainTable.newUpsert()).isNotNull();
+        }
+    }
+
+    private static InternalRow lookupSingleRow(Table table, String indexName, Object key)
+            throws Exception {
+        Lookuper lookuper = table.getSecondaryIndexLookuper(indexName);
+        List<InternalRow> rows = lookuper.lookup(row(key)).get().getRowList();
+        assertThat(rows).hasSize(1);
+        assertThat(rows.get(0).getInt(0)).isEqualTo(1);
+        return rows.get(0);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {2, 1024})
+    void testCandidateLimitOnlyAffectsSecondaryIndexes(int limit) throws Exception {
+        TablePath path = TablePath.of(DB, "candidate_limit_" + limit);
+        Schema schema =
+                Schema.newBuilder()
+                        .column("tenant", DataTypes.INT())
+                        .column("id", DataTypes.INT())
+                        .column("tag", DataTypes.STRING())
+                        .primaryKey("tenant", "id")
+                        .index("idx_tag", "tag")
+                        .build();
+        createTable(
+                path,
+                TableDescriptor.builder().schema(schema).distributedBy(1, "tenant").build(),
+                true);
+        try (Table table = conn.getTable(path)) {
+            UpsertWriter writer = table.newUpsert().createWriter();
+            for (int i = 0; i < limit * 2 + 1; i++) {
+                writer.upsert(row(1, i, i < limit ? "exact" : "overflow"));
+            }
+            writer.flush();
+        }
+        Configuration config = new Configuration(clientConf);
+        if (limit != 1024) {
+            config.set(ConfigOptions.CLIENT_LOOKUP_SECONDARY_INDEX_MAX_CANDIDATES, limit);
+        }
+        try (Connection limited = ConnectionFactory.createConnection(config);
+                Table table = limited.getTable(path)) {
+            Lookuper index = table.getSecondaryIndexLookuper("idx_tag");
+            assertThat(index.lookup(row("exact")).get().getRowList()).hasSize(limit);
+            assertThatThrownBy(() -> index.lookup(row("overflow")).get())
+                    .hasRootCauseInstanceOf(LookupLimitExceededException.class)
+                    .hasStackTraceContaining("candidate limit of " + limit);
+            assertThat(
+                            table.newLookup()
+                                    .lookupBy("tenant")
+                                    .createLookuper()
+                                    .lookup(row(1))
+                                    .get()
+                                    .getRowList())
+                    .hasSize(limit * 2 + 1);
+            assertThat(table.newLookup().createLookuper().lookup(row(1, 0)).get().getRowList())
+                    .hasSize(1);
+        }
+        config.set(ConfigOptions.CLIENT_LOOKUP_SECONDARY_INDEX_MAX_CANDIDATES, limit + 1);
+        try (Connection raised = ConnectionFactory.createConnection(config);
+                Table table = raised.getTable(path)) {
+            assertThat(
+                            table.getSecondaryIndexLookuper("idx_tag")
+                                    .lookup(row("overflow"))
+                                    .get()
+                                    .getRowList())
+                    .hasSize(limit + 1);
+        }
+    }
+
+    @Test
+    void testCompositeSecondaryIndexLookup() throws Exception {
+        TablePath tablePath = TablePath.of(DB, "test_composite_sec_idx_lookup");
+
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("city", DataTypes.STRING())
+                        .column("age", DataTypes.INT())
+                        .primaryKey("id")
+                        .index("idx_city_age", "city", "age")
+                        .build();
+
+        TableDescriptor descriptor =
+                TableDescriptor.builder().schema(schema).distributedBy(3, "id").build();
+
+        createTable(tablePath, descriptor, true);
+
+        try (Table table = conn.getTable(tablePath)) {
+            UpsertWriter upsertWriter = table.newUpsert().createWriter();
+            upsertWriter.upsert(row(1, "Shanghai", 30));
+            upsertWriter.upsert(row(2, "Shanghai", 40));
+            upsertWriter.upsert(row(3, "Beijing", 30));
+            upsertWriter.flush();
+
+            Lookuper lookuper = table.getSecondaryIndexLookuper("idx_city_age");
+
+            assertThatRow(lookupRow(lookuper, row("Shanghai", 30)))
+                    .withSchema(schema.getRowType())
+                    .isEqualTo(row(1, "Shanghai", 30));
+            assertThatRow(lookupRow(lookuper, row("Beijing", 30)))
+                    .withSchema(schema.getRowType())
+                    .isEqualTo(row(3, "Beijing", 30));
+
+            // Decisive for a composite key: both components exist on their own ("Beijing" on id 3,
+            // 40 on id 2) but never together, so keying on either column alone would wrongly match.
+            assertThat(lookuper.lookup(row("Beijing", 40)).get().getRowList()).isEmpty();
+
+            // Moving only the second component must relocate the row across index keys.
+            upsertWriter.upsert(row(1, "Shanghai", 31));
+            upsertWriter.flush();
+            assertThat(lookuper.lookup(row("Shanghai", 30)).get().getRowList()).isEmpty();
+            assertThatRow(lookupRow(lookuper, row("Shanghai", 31)))
+                    .withSchema(schema.getRowType())
+                    .isEqualTo(row(1, "Shanghai", 31));
+        }
+    }
+
+    @Test
+    void testPartitionedTableSecondaryIndexLookup() throws Exception {
+        TablePath tablePath = TablePath.of(DB, "test_partitioned_sec_idx_lookup");
+
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("name", DataTypes.STRING())
+                        .column("email", DataTypes.STRING())
+                        .column("year", DataTypes.STRING())
+                        .primaryKey("id", "year")
+                        .index("idx_name", "name")
+                        .index("idx_email", "email")
+                        .build();
+
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .distributedBy(3, "id")
+                        .partitionedBy("year")
+                        .property(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED, true)
+                        .property(
+                                ConfigOptions.TABLE_AUTO_PARTITION_TIME_UNIT,
+                                AutoPartitionTimeUnit.YEAR)
+                        .property(ConfigOptions.TABLE_AUTO_PARTITION_NUM_PRECREATE, 0)
+                        .build();
+
+        long mainTableId = createTable(tablePath, descriptor, true);
+
+        // Wait for non-partitioned index tables to have their replicas ready.
+        TablePath nameIdxPath = IndexTableUtils.indexTablePath(tablePath, "idx_name");
+        TablePath emailIdxPath = IndexTableUtils.indexTablePath(tablePath, "idx_email");
+        long nameIdxTableId = admin.getTableInfo(nameIdxPath).get().getTableId();
+        long emailIdxTableId = admin.getTableInfo(emailIdxPath).get().getTableId();
+        waitAllReplicasReady(nameIdxTableId, 3);
+        waitAllReplicasReady(emailIdxTableId, 3);
+
+        // Manually create partitions "2023" and "2024".
+        admin.createPartition(tablePath, newPartitionSpec("year", "2023"), true).get();
+        admin.createPartition(tablePath, newPartitionSpec("year", "2024"), true).get();
+
+        // Wait for both partitions to be registered.
+        FLUSS_CLUSTER_EXTENSION.waitUntilPartitionsCreated(tablePath, 2);
+
+        try (Table table = conn.getTable(tablePath)) {
+            UpsertWriter upsertWriter = table.newUpsert().createWriter();
+            // Write cross-partition data.
+            upsertWriter.upsert(row(1, "Alice", "alice@example.com", "2023"));
+            upsertWriter.upsert(row(2, "Bob", "bob@example.com", "2023"));
+            upsertWriter.upsert(row(3, "Charlie", "charlie@example.com", "2024"));
+            upsertWriter.upsert(row(4, "Diana", "diana@example.com", "2024"));
+            upsertWriter.flush();
+
+            Lookuper nameLookuper = table.getSecondaryIndexLookuper("idx_name");
+            Lookuper emailLookuper = table.getSecondaryIndexLookuper("idx_email");
+
+            assertThatRow(lookupRow(nameLookuper, row("Alice")))
+                    .withSchema(schema.getRowType())
+                    .isEqualTo(row(1, "Alice", "alice@example.com", "2023"));
+            assertThatRow(lookupRow(emailLookuper, row("charlie@example.com")))
+                    .withSchema(schema.getRowType())
+                    .isEqualTo(row(3, "Charlie", "charlie@example.com", "2024"));
+        }
+    }
+
+    @Test
+    void testDefaultIndexBucketCountSurvivesMainTableRescale() throws Exception {
+        TablePath tablePath = TablePath.of(DB, "test_index_bucket_count_after_rescale");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("name", DataTypes.STRING())
+                        .column("year", DataTypes.STRING())
+                        .primaryKey("id", "year")
+                        .index("idx_name", "name")
+                        .build();
+        long mainTableId =
+                createTable(
+                        tablePath,
+                        TableDescriptor.builder()
+                                .schema(schema)
+                                .distributedBy(2, "id")
+                                .partitionedBy("year")
+                                .build(),
+                        false);
+        TablePath indexPath = IndexTableUtils.indexTablePath(tablePath, "idx_name");
+        TableInfo indexInfo = admin.getTableInfo(indexPath).get();
+        assertThat(indexInfo.getNumBuckets()).isEqualTo(2);
+        waitAllReplicasReady(indexInfo.getTableId(), 2);
+        admin.createPartition(tablePath, newPartitionSpec("year", "2023"), false).get();
+        long oldPartition =
+                FLUSS_CLUSTER_EXTENSION.waitUntilPartitionsCreated(tablePath, 1).get("2023");
+
+        try (Table table = conn.getTable(tablePath)) {
+            UpsertWriter writer = table.newUpsert().createWriter();
+            Lookuper lookuper = table.getSecondaryIndexLookuper("idx_name");
+            writer.upsert(row(1, "Alice", "2023"));
+            writer.flush();
+            assertSinglePartitionedRow(lookuper, "Alice", 1, "2023");
+
+            admin.alterTable(
+                            tablePath,
+                            Collections.singletonList(TableChange.modifyBucketCount(5)),
+                            false)
+                    .get();
+            assertThat(admin.getTableInfo(tablePath).get().getNumBuckets()).isEqualTo(5);
+            assertThat(admin.getTableInfo(indexPath).get().getNumBuckets()).isEqualTo(2);
+            admin.createPartition(tablePath, newPartitionSpec("year", "2024"), false).get();
+            long newPartition =
+                    FLUSS_CLUSTER_EXTENSION.waitUntilPartitionsCreated(tablePath, 2).get("2024");
+            assertThat(admin.listPartitionInfos(tablePath).get())
+                    .extracting(partition -> partition.getBucketCount())
+                    .containsExactlyInAnyOrder(2, 5);
+            writer.upsert(row(2, "Bob", "2024"));
+            writer.flush();
+            assertSinglePartitionedRow(lookuper, "Bob", 2, "2024");
+
+            for (int server = 0; server < 3; server++) {
+                FLUSS_CLUSTER_EXTENSION.restartTabletServer(server, new Configuration());
+                for (int bucket = 0; bucket < 5; bucket++) {
+                    FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(
+                            new TableBucket(mainTableId, newPartition, bucket));
+                    if (bucket < 2) {
+                        FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(
+                                new TableBucket(mainTableId, oldPartition, bucket));
+                    }
+                }
+                waitAllReplicasReady(indexInfo.getTableId(), 2);
+            }
+
+            try (Connection recoveredConnection =
+                            ConnectionFactory.createConnection(
+                                    FLUSS_CLUSTER_EXTENSION.getClientConfig());
+                    Table recoveredTable = recoveredConnection.getTable(tablePath)) {
+                UpsertWriter recoveredWriter = recoveredTable.newUpsert().createWriter();
+                Lookuper recoveredLookuper = recoveredTable.getSecondaryIndexLookuper("idx_name");
+                recoveredWriter.upsert(row(1, "Alice-updated", "2023"));
+                recoveredWriter.upsert(row(2, "Bob-updated", "2024"));
+                recoveredWriter.flush();
+                assertSinglePartitionedRow(recoveredLookuper, "Alice-updated", 1, "2023");
+                assertSinglePartitionedRow(recoveredLookuper, "Bob-updated", 2, "2024");
+            }
+            assertThat(admin.getTableInfo(indexPath).get().getNumBuckets()).isEqualTo(2);
+        }
+    }
+
+    @Test
+    void testSecondaryIndexSurvivesRepeatedPartitionRecreation() throws Exception {
+        TablePath tablePath = TablePath.of(DB, "test_partition_recreation_churn");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("name", DataTypes.STRING())
+                        .column("year", DataTypes.STRING())
+                        .primaryKey("id", "year")
+                        .index("idx_name", "name")
+                        .build();
+        long mainTableId =
+                createTable(
+                        tablePath,
+                        TableDescriptor.builder()
+                                .schema(schema)
+                                .distributedBy(3, "id")
+                                .partitionedBy("year")
+                                .build(),
+                        true);
+        waitAllReplicasReady(
+                admin.getTableInfo(IndexTableUtils.indexTablePath(tablePath, "idx_name"))
+                        .get()
+                        .getTableId(),
+                3);
+
+        PartitionSpec stablePartition = newPartitionSpec("year", "stable");
+        PartitionSpec churnPartition = newPartitionSpec("year", "churn");
+        admin.createPartition(tablePath, stablePartition, false).get();
+        long stablePartitionId =
+                FLUSS_CLUSTER_EXTENSION.waitUntilPartitionsCreated(tablePath, 1).get("stable");
+
+        try (Table table = conn.getTable(tablePath)) {
+            UpsertWriter stableWriter = table.newUpsert().createWriter();
+            Lookuper primaryLookuper = table.newLookup().createLookuper();
+            Lookuper lookuper = table.getSecondaryIndexLookuper("idx_name");
+            stableWriter.upsert(row(1, "stable-anchor", "stable")).get();
+            assertSinglePartitionedRow(lookuper, "stable-anchor", 1, "stable");
+
+            long previousPartitionId = stablePartitionId;
+            for (int generation = 0; generation < 4; generation++) {
+                admin.createPartition(tablePath, churnPartition, false).get();
+                Map<String, Long> partitions =
+                        FLUSS_CLUSTER_EXTENSION.waitUntilPartitionsCreated(tablePath, 2);
+                long partitionId = partitions.get("churn");
+                assertThat(partitionId).isGreaterThan(previousPartitionId);
+
+                String indexValue = "churn-generation-" + generation;
+                int rowId = 100 + generation;
+                writeRecreatedPartitionRow(tablePath, primaryLookuper, rowId, indexValue);
+                assertSinglePartitionedRow(lookuper, indexValue, rowId, "churn");
+                assertSinglePartitionedRow(lookuper, "stable-anchor", 1, "stable");
+
+                admin.dropPartition(tablePath, churnPartition, false).get();
+                waitUntil(
+                        () -> admin.listPartitionInfos(tablePath, churnPartition).get().isEmpty(),
+                        INDEX_VISIBILITY_TIMEOUT,
+                        "wait for churn generation " + generation + " to be removed");
+                waitUntil(
+                        () ->
+                                FLUSS_CLUSTER_EXTENSION.getTabletServers().stream()
+                                        .allMatch(
+                                                tabletServer ->
+                                                        tabletServer
+                                                                .getMetadataCache()
+                                                                .getPartitionTombstoneIfInitialized(
+                                                                        mainTableId)
+                                                                .map(
+                                                                        tombstone ->
+                                                                                tombstone
+                                                                                        .isTombstoned(
+                                                                                                partitionId))
+                                                                .orElse(false)),
+                        INDEX_VISIBILITY_TIMEOUT,
+                        "all tablet servers observe churn tombstone " + partitionId);
+                waitUntil(
+                        () -> lookuper.lookup(row(indexValue)).get().getRowList().isEmpty(),
+                        INDEX_VISIBILITY_TIMEOUT,
+                        "retired churn generation " + generation + " is invisible");
+                assertSinglePartitionedRow(lookuper, "stable-anchor", 1, "stable");
+
+                if (generation == 0) {
+                    stableWriter.upsert(row(2, "after-drop", "stable")).get();
+                    assertSinglePartitionedRow(lookuper, "after-drop", 2, "stable");
+                    assertThat(lookuper.lookup(row(indexValue)).get().getRowList()).isEmpty();
+                }
+                previousPartitionId = partitionId;
+            }
+
+            admin.dropPartition(tablePath, stablePartition, false).get();
+            waitUntil(
+                    () -> admin.listPartitionInfos(tablePath, stablePartition).get().isEmpty(),
+                    INDEX_VISIBILITY_TIMEOUT,
+                    "wait for stable partition to be removed");
+            long highestRetiredPartitionId = previousPartitionId;
+            waitUntil(
+                    () ->
+                            FLUSS_CLUSTER_EXTENSION.getTabletServers().stream()
+                                    .allMatch(
+                                            tabletServer ->
+                                                    tabletServer
+                                                            .getMetadataCache()
+                                                            .getPartitionTombstoneIfInitialized(
+                                                                    mainTableId)
+                                                            .map(
+                                                                    tombstone ->
+                                                                            tombstone.getFloor()
+                                                                                            >= highestRetiredPartitionId
+                                                                                    && tombstone
+                                                                                            .getExplicitSet()
+                                                                                            .isEmpty())
+                                                            .orElse(false)),
+                    INDEX_VISIBILITY_TIMEOUT,
+                    "all tablet servers compact retired generations into the tombstone floor");
+            waitUntil(
+                    () -> lookuper.lookup(row("stable-anchor")).get().getRowList().isEmpty(),
+                    INDEX_VISIBILITY_TIMEOUT,
+                    "stable partition row is invisible after drop");
+
+            admin.createPartition(tablePath, churnPartition, false).get();
+            long latestPartitionId =
+                    FLUSS_CLUSTER_EXTENSION.waitUntilPartitionsCreated(tablePath, 1).get("churn");
+            assertThat(latestPartitionId).isGreaterThan(highestRetiredPartitionId);
+            writeRecreatedPartitionRow(tablePath, primaryLookuper, 999, "latest-generation");
+            assertSinglePartitionedRow(lookuper, "latest-generation", 999, "churn");
+            for (int generation = 0; generation < 4; generation++) {
+                assertThat(
+                                lookuper.lookup(row("churn-generation-" + generation))
+                                        .get()
+                                        .getRowList())
+                        .isEmpty();
+            }
+        }
+    }
+
+    private void writeRecreatedPartitionRow(
+            TablePath tablePath, Lookuper primaryLookuper, int id, String indexValue)
+            throws Exception {
+        // A fresh write connection resolves the recreated partition while the lookuper stays live.
+        try (Connection writeConnection = ConnectionFactory.createConnection(clientConf);
+                Table table = writeConnection.getTable(tablePath)) {
+            table.newUpsert().createWriter().upsert(row(id, indexValue, "churn")).get();
+        }
+        // A lookup on the reader connection may still route to the retired partition ID.
+        waitUntil(
+                () -> !primaryLookuper.lookup(row(id, "churn")).get().getRowList().isEmpty(),
+                INDEX_VISIBILITY_TIMEOUT,
+                "wait for the reader to see source row " + id + " in the recreated partition");
+    }
+
+    @Test
+    void testSecondaryIndexLookupReturnsEveryWrittenRow() throws Exception {
+        TablePath tablePath = TablePath.of(DB, "test_massive_data");
+
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("name", DataTypes.STRING())
+                        .column("email", DataTypes.STRING())
+                        .primaryKey("id")
+                        .index("idx_name", "name")
+                        .index("idx_email", "email")
+                        .build();
+
+        TableDescriptor descriptor =
+                TableDescriptor.builder().schema(schema).distributedBy(3, "id").build();
+
+        createTable(tablePath, descriptor, true);
+
+        try (Table table = conn.getTable(tablePath)) {
+            UpsertWriter upsertWriter = table.newUpsert().createWriter();
+            int totalRows = 120;
+            int nameGroups = 12;
+            for (int id = 0; id < totalRows; id++) {
+                upsertWriter.upsert(row(id, "name-" + (id % nameGroups), "user-" + id));
+            }
+            upsertWriter.flush();
+
+            Lookuper nameLookuper = table.getSecondaryIndexLookuper("idx_name");
+            Lookuper emailLookuper = table.getSecondaryIndexLookuper("idx_email");
+
+            for (int group = 0; group < nameGroups; group++) {
+                String name = "name-" + group;
+                List<InternalRow> rows = nameLookuper.lookup(row(name)).get().getRowList();
+                assertThat(rows)
+                        .extracting(r -> r.getInt(0))
+                        .containsExactlyInAnyOrderElementsOf(
+                                expectedIds(group, totalRows, nameGroups));
+                assertThat(rows)
+                        .allSatisfy(r -> assertThat(r.getString(1).toString()).isEqualTo(name));
+            }
+            for (int id = 0; id < totalRows; id++) {
+                int expectedId = id;
+                List<InternalRow> rows = emailLookuper.lookup(row("user-" + id)).get().getRowList();
+                assertThat(rows)
+                        .singleElement()
+                        .satisfies(r -> assertThat(r.getInt(0)).isEqualTo(expectedId));
+            }
+
+            assertThat(
+                            nameLookuper
+                                    .lookup(row("NoSuchName_42"))
+                                    .get(INDEX_VISIBILITY_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)
+                                    .getRowList())
+                    .isEmpty();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testSecondaryIndexLookupWithIntIndexColumn(boolean defaultDistribution) throws Exception {
+        TablePath tablePath = TablePath.of(DB, "test_int_index_lookup_" + defaultDistribution);
+
+        Schema schema =
+                Schema.newBuilder()
+                        .column("fact_id", DataTypes.INT())
+                        .column("__partition_id", DataTypes.INT())
+                        .column("amount", DataTypes.INT())
+                        .primaryKey("fact_id")
+                        .index(
+                                "idx_product_id",
+                                IndexType.SECONDARY,
+                                Arrays.asList("__partition_id"),
+                                IndexVisibility.SYNC,
+                                3)
+                        .build();
+
+        TableDescriptor.Builder descriptor = TableDescriptor.builder().schema(schema);
+        if (!defaultDistribution) {
+            descriptor.distributedBy(3, "fact_id");
+        }
+
+        createTable(tablePath, descriptor.build(), true);
+
+        try (Table table = conn.getTable(tablePath)) {
+            UpsertWriter upsertWriter = table.newUpsert().createWriter();
+            for (int i = 1; i <= 15; i++) {
+                upsertWriter.upsert(row(i, 1000 + i, i * 100));
+            }
+            upsertWriter.flush();
+
+            Lookuper indexLookuper = table.getSecondaryIndexLookuper("idx_product_id");
+
+            for (int i = 1; i <= 15; i++) {
+                List<InternalRow> rows = indexLookuper.lookup(row(1000 + i)).get().getRowList();
+                assertThat(rows).hasSize(1);
+                assertThat(rows.get(0).getInt(0)).isEqualTo(i);
+                assertThat(rows.get(0).getInt(1)).isEqualTo(1000 + i);
+                assertThat(rows.get(0).getInt(2)).isEqualTo(i * 100);
+            }
+        }
+    }
+
+    @Test
+    void testSecondaryIndexLookupRoundTripsSupportedKeyTypes() throws Exception {
+        TablePath tablePath = TablePath.of(DB, "test_index_key_type_round_trip");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("fact_id", DataTypes.INT())
+                        .column("order_id", DataTypes.BIGINT())
+                        .column("price", DataTypes.DECIMAL(10, 2))
+                        .column("event_time", DataTypes.TIMESTAMP())
+                        .column("payload", DataTypes.BYTES())
+                        .column("amount", DataTypes.INT())
+                        .column("active", DataTypes.BOOLEAN())
+                        .primaryKey("fact_id")
+                        .index("idx_order_id", "order_id")
+                        .index("idx_price", "price")
+                        .index("idx_event_time", "event_time")
+                        .index("idx_payload", "payload")
+                        .index("idx_active", "active")
+                        .build();
+        createTable(
+                tablePath,
+                TableDescriptor.builder().schema(schema).distributedBy(3, "fact_id").build(),
+                true);
+
+        long orderId = 9_000_000_000L;
+        BigDecimal priceValue = new BigDecimal("123.45");
+        Decimal price = Decimal.fromBigDecimal(priceValue, 10, 2);
+        TimestampNtz eventTime = TimestampNtz.fromMillis(1_700_000_000_000L);
+        byte[] payload = new byte[] {1, 2, 3};
+        try (Table table = conn.getTable(tablePath)) {
+            UpsertWriter writer = table.newUpsert().createWriter();
+            writer.upsert(row(1, orderId, price, eventTime, payload, 100, true));
+            writer.upsert(row(2, null, null, null, null, 200, false));
+            writer.upsert(row(3, null, null, null, null, 300, true));
+            writer.flush();
+
+            InternalRow bigintRow = lookupSingleRow(table, "idx_order_id", orderId);
+            assertThat(bigintRow.getLong(1)).isEqualTo(orderId);
+
+            InternalRow decimalRow = lookupSingleRow(table, "idx_price", price);
+            assertThat(decimalRow.getDecimal(2, 10, 2).toBigDecimal())
+                    .isEqualByComparingTo(priceValue);
+
+            InternalRow timestampRow = lookupSingleRow(table, "idx_event_time", eventTime);
+            assertThat(timestampRow.getTimestampNtz(3, 6)).isEqualTo(eventTime);
+
+            InternalRow bytesRow = lookupSingleRow(table, "idx_payload", new byte[] {1, 2, 3});
+            assertThat(bytesRow.getBytes(4)).containsExactly(1, 2, 3);
+            Lookuper active = table.getSecondaryIndexLookuper("idx_active");
+            assertThat(active.lookup(row(true)).get().getRowList())
+                    .allSatisfy(r -> assertThat(r.getBoolean(6)).isTrue())
+                    .extracting(r -> r.getInt(0))
+                    .containsExactlyInAnyOrder(1, 3);
+            assertThat(active.lookup(row(false)).get().getRowList())
+                    .allSatisfy(r -> assertThat(r.getBoolean(6)).isFalse())
+                    .extracting(r -> r.getInt(0))
+                    .containsExactly(2);
+        }
+    }
+
+    @Test
+    void testPartialUpdatePreservesOmittedNullableIndexColumn() throws Exception {
+        TablePath tablePath = TablePath.of(DB, "test_pu_nullable_idx_accepted");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.BIGINT().copy(false))
+                        .column("user_id", DataTypes.BIGINT().copy(true)) // nullable index column
+                        .column("note", DataTypes.STRING().copy(true))
+                        .primaryKey("id")
+                        .index("idx_user", "user_id")
+                        .build();
+        TableDescriptor descriptor =
+                TableDescriptor.builder().schema(schema).distributedBy(3, "id").build();
+        createTable(tablePath, descriptor, true);
+
+        try (Table table = conn.getTable(tablePath)) {
+            UpsertWriter fullWriter = table.newUpsert().createWriter();
+            fullWriter.upsert(row(1L, 42L, "before"));
+            fullWriter.flush();
+
+            UpsertWriter partialWriter =
+                    table.newUpsert().partialUpdate("id", "note").createWriter();
+            partialWriter.upsert(row(1L, null, "after"));
+            partialWriter.flush();
+
+            InternalRow expected = row(1L, 42L, "after");
+            assertThatRow(lookupRow(table.newLookup().createLookuper(), row(1L)))
+                    .withSchema(schema.getRowType())
+                    .isEqualTo(expected);
+            assertThatRow(lookupRow(table.getSecondaryIndexLookuper("idx_user"), row(42L)))
+                    .withSchema(schema.getRowType())
+                    .isEqualTo(expected);
+        }
+    }
+
+    @Test
+    void testSparseIndexWithNullIndexColumn() throws Exception {
+        TablePath tablePath = TablePath.of(DB, "test_sparse_null");
+
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("name", DataTypes.STRING())
+                        .column("email", DataTypes.STRING())
+                        .primaryKey("id")
+                        .index("idx_name", "name")
+                        .index("idx_email", "email")
+                        .build();
+
+        TableDescriptor descriptor =
+                TableDescriptor.builder().schema(schema).distributedBy(3, "id").build();
+
+        createTable(tablePath, descriptor, true);
+
+        // Verify schema nullability via admin API
+        TableInfo tableInfo = admin.getTableInfo(tablePath).get();
+        Schema serverSchema = tableInfo.getSchema();
+        RowType rowType = serverSchema.getRowType();
+
+        assertThat(rowType.getField("name").getType().isNullable())
+                .as("Index column 'name' should remain nullable for sparse index")
+                .isTrue();
+        assertThat(rowType.getField("email").getType().isNullable())
+                .as("Index column 'email' should remain nullable for sparse index")
+                .isTrue();
+        assertThat(rowType.getField("id").getType().isNullable())
+                .as("Primary key 'id' should be NOT NULL")
+                .isFalse();
+
+        try (Table table = conn.getTable(tablePath)) {
+            UpsertWriter upsertWriter = table.newUpsert().createWriter();
+
+            // Write rows with NULL index columns — sparse index skips them
+            upsertWriter.upsert(row(1, null, "test1@example.com"));
+            upsertWriter.upsert(row(2, "TestName", null));
+            upsertWriter.upsert(row(3, null, null));
+            // Also write a normal row for contrast
+            upsertWriter.upsert(row(4, "ValidName", "valid@example.com"));
+            upsertWriter.flush();
+
+            // Verify PK lookup still works for all rows
+            Lookuper pkLookuper = table.newLookup().createLookuper();
+            assertThat(pkLookuper.lookup(row(1)).get().getRowList()).hasSize(1);
+            assertThat(pkLookuper.lookup(row(2)).get().getRowList()).hasSize(1);
+            assertThat(pkLookuper.lookup(row(3)).get().getRowList()).hasSize(1);
+
+            // Verify the valid row IS indexed
+            Lookuper nameLookuper = table.getSecondaryIndexLookuper("idx_name");
+            LookupResult validResult = nameLookuper.lookup(row("ValidName")).get();
+            assertThat(validResult.getRowList()).hasSize(1);
+            assertThat(validResult.getRowList().get(0).getInt(0)).isEqualTo(4);
+            assertThat(
+                            table.getSecondaryIndexLookuper("idx_email")
+                                    .lookup(row("test1@example.com"))
+                                    .get()
+                                    .getRowList())
+                    .extracting(indexedRow -> indexedRow.getInt(0))
+                    .containsExactly(1);
+            assertThat(nameLookuper.lookup(row("TestName")).get().getRowList())
+                    .extracting(indexedRow -> indexedRow.getInt(0))
+                    .containsExactly(2);
+            upsertWriter.upsert(row(4, null, "updated@example.com"));
+            upsertWriter.flush();
+            InternalRow updated = pkLookuper.lookup(row(4)).get().getRowList().get(0);
+            assertThat(updated.isNullAt(1)).isTrue();
+            assertThat(updated.getString(2).toString()).isEqualTo("updated@example.com");
+            assertThat(nameLookuper.lookup(row("ValidName")).get().getRowList()).isEmpty();
+            assertThat(
+                            table.getSecondaryIndexLookuper("idx_email")
+                                    .lookup(row("updated@example.com"))
+                                    .get()
+                                    .getRowList())
+                    .extracting(r -> r.getInt(0))
+                    .containsExactly(4);
+        }
+    }
+
+    private static void assertSinglePartitionedRow(
+            Lookuper lookuper, String indexValue, int expectedId, String expectedPartition)
+            throws Exception {
+        List<InternalRow> rows = lookuper.lookup(row(indexValue)).get().getRowList();
+        assertThat(rows).hasSize(1);
+        InternalRow actual = rows.get(0);
+        assertThat(actual.getInt(0)).isEqualTo(expectedId);
+        assertThat(actual.getString(1).toString()).isEqualTo(indexValue);
+        assertThat(actual.getString(2).toString()).isEqualTo(expectedPartition);
+    }
+
+    private static List<Integer> expectedIds(int group, int rowCount, int groupCount) {
+        List<Integer> ids = new ArrayList<>();
+        for (int id = group; id < rowCount; id += groupCount) {
+            ids.add(id);
+        }
+        return ids;
+    }
+}

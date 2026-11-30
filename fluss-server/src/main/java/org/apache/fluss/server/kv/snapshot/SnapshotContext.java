@@ -20,6 +20,7 @@ package org.apache.fluss.server.kv.snapshot;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.server.zk.ZooKeeperClient;
+import org.apache.fluss.server.zk.data.BucketSnapshot;
 import org.apache.fluss.utils.function.FunctionWithException;
 
 import java.util.concurrent.ExecutorService;
@@ -46,6 +47,21 @@ public interface SnapshotContext {
     ScheduledExecutorService getSnapshotScheduler();
 
     /** Get a reporter to report completed snapshot. */
+    /** Resolves the committed WAL retention bound for one recovery snapshot. */
+    default long getMinRetainLogOffset(CompletedSnapshot snapshot, boolean hasSyncIndexes)
+            throws Exception {
+        if (!hasSyncIndexes) {
+            return snapshot.getMinRetainLogOffset();
+        }
+        BucketSnapshot reference =
+                getZooKeeperClient()
+                        .getRecoveryBucketSnapshot(snapshot.getTableBucket())
+                        .filter(info -> info.getSnapshotId() == snapshot.getSnapshotID())
+                        .orElse(null);
+        return Math.min(
+                snapshot.getMinRetainLogOffset(), snapshot.getSyncReaderStartOffset(reference));
+    }
+
     CompletedKvSnapshotCommitter getCompletedSnapshotReporter();
 
     /** Get the interval of kv snapshot. */

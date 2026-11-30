@@ -44,6 +44,7 @@ import org.apache.fluss.flink.utils.CatalogExceptionUtils;
 import org.apache.fluss.flink.utils.FlinkConversions;
 import org.apache.fluss.metadata.DatabaseChange;
 import org.apache.fluss.metadata.DatabaseDescriptor;
+import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.TableChange;
@@ -1167,8 +1168,17 @@ public class FlinkCatalog extends AbstractCatalog {
         if (!indexKeys.isEmpty()) {
             indexes.add(indexKeys);
         }
+
+        for (org.apache.fluss.metadata.Schema.Index index : tableInfo.getSchema().getIndexes()) {
+            if (index.getVisibility() == IndexVisibility.SYNC) {
+                indexes.add(index.getColumnNames());
+            }
+        }
+
         return CatalogTableAdapter.toCatalogTable(
-                withIndex(table.getUnresolvedSchema(), indexes),
+                withIndex(
+                        table.getUnresolvedSchema(),
+                        indexes.stream().distinct().collect(Collectors.toList())),
                 table.getComment(),
                 table.getPartitionKeys(),
                 table.getOptions());

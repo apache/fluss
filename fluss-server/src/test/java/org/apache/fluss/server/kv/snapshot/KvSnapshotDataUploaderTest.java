@@ -95,6 +95,7 @@ class KvSnapshotDataUploaderTest {
         List<Path> sstFilePaths =
                 generateRandomSstFiles(localFolder, sstFileCount, fileSizeThreshold);
 
+        sstFilePaths.add(Files.createFile(temporaryFolder.resolve("empty")));
         KvSnapshotDataUploader snapshotUploader = new KvSnapshotDataUploader(uploaderThreadPool);
         Counter counter = new ThreadSafeSimpleCounter();
         List<KvFileHandleAndLocalPath> sstFiles =
@@ -106,6 +107,7 @@ class KvSnapshotDataUploaderTest {
                         new CloseableRegistry(),
                         counter);
 
+        assertThat(sstFiles).hasSize(sstFilePaths.size());
         long expectedBytes = 0L;
         for (Path path : sstFilePaths) {
             expectedBytes += Files.size(path);
@@ -115,6 +117,7 @@ class KvSnapshotDataUploaderTest {
                             .findFirst()
                             .get()
                             .getKvFileHandle();
+            assertThat(kvFileHandle.getSize()).isEqualTo(Files.size(path));
             assertThat(kvFileHandle.getFilePath())
                     .startsWith(LocalFileSystem.getLocalFsURI().getScheme());
             FsPath fsPath = new FsPath(kvFileHandle.getFilePath());

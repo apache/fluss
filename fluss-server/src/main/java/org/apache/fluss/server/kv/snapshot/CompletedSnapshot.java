@@ -18,10 +18,12 @@
 package org.apache.fluss.server.kv.snapshot;
 
 import org.apache.fluss.annotation.VisibleForTesting;
+import org.apache.fluss.exception.KvStorageException;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.server.kv.autoinc.AutoIncIDRange;
+import org.apache.fluss.server.zk.data.BucketSnapshot;
 import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import javax.annotation.Nullable;
@@ -30,6 +32,7 @@ import javax.annotation.concurrent.NotThreadSafe;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.nio.file.NoSuchFileException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
@@ -79,6 +82,10 @@ public class CompletedSnapshot {
      */
     @Nullable private final Long rowCount;
 
+    @Nullable private final Long allIndexPushedOffset;
+
+    @Nullable private final Long syncIndexPushedOffset;
+
     /**
      * The auto-increment ID ranges of the snapshot, null for legacy tables that doesn't support or
      * doesn't have auto-increment columns.
@@ -101,12 +108,36 @@ public class CompletedSnapshot {
             long logOffset,
             @Nullable Long rowCount,
             @Nullable List<AutoIncIDRange> autoIncIDRanges) {
+        this(
+                tableBucket,
+                snapshotID,
+                snapshotLocation,
+                kvSnapshotHandle,
+                logOffset,
+                rowCount,
+                null,
+                null,
+                autoIncIDRanges);
+    }
+
+    public CompletedSnapshot(
+            TableBucket tableBucket,
+            long snapshotID,
+            FsPath snapshotLocation,
+            KvSnapshotHandle kvSnapshotHandle,
+            long logOffset,
+            @Nullable Long rowCount,
+            @Nullable Long allIndexPushedOffset,
+            @Nullable Long syncIndexPushedOffset,
+            @Nullable List<AutoIncIDRange> autoIncIDRanges) {
         this.tableBucket = tableBucket;
         this.snapshotID = snapshotID;
         this.snapshotLocation = snapshotLocation;
         this.kvSnapshotHandle = kvSnapshotHandle;
         this.logOffset = logOffset;
         this.rowCount = rowCount;
+        this.allIndexPushedOffset = allIndexPushedOffset;
+        this.syncIndexPushedOffset = syncIndexPushedOffset;
         this.autoIncIDRanges = autoIncIDRanges;
     }
 
@@ -116,7 +147,16 @@ public class CompletedSnapshot {
             long snapshotID,
             FsPath snapshotLocation,
             KvSnapshotHandle kvSnapshotHandle) {
-        this(tableBucket, snapshotID, snapshotLocation, kvSnapshotHandle, 0, null, null);
+        this(
+                tableBucket,
+                snapshotID,
+                snapshotLocation,
+                kvSnapshotHandle,
+                0,
+                null,
+                null,
+                null,
+                null);
     }
 
     public long getSnapshotID() {
@@ -135,9 +175,77 @@ public class CompletedSnapshot {
         return logOffset;
     }
 
+    /**
+     * Returns the lowest WAL offset that must be retained to recover all state represented by this
+     * completed snapshot. Data recovery starts from {@link #getLogOffset()}, but secondary index
+     * recovery may need to replay from an earlier index-pushed watermark.
+     */
+    public long getMinRetainLogOffset() {
+        return allIndexPushedOffset == null ? logOffset : Math.min(logOffset, allIndexPushedOffset);
+    }
+
+    /** Applies the reader anchor recorded in the already selected recovery reference. */
+    public long getMinRetainLogOffset(@Nullable BucketSnapshot selected) {
+        return syncIndexPushedOffset == null
+                ? getMinRetainLogOffset()
+                : Math.min(getMinRetainLogOffset(), getSyncReaderStartOffset(selected));
+    }
+
+    /** Uses only the recovery snapshot itself as an anchor when its reference predates the pin. */
+    public long getSyncReaderStartOffset(@Nullable BucketSnapshot selected) {
+        if (selected == null) {
+            return 0L;
+        }
+        if (selected.getSyncReaderStartOffset() != null) {
+            return selected.getSyncReaderStartOffset();
+        }
+        Long visibleOffset = getSyncIndexPushedOffsetOrAll();
+        return visibleOffset != null && logOffset <= visibleOffset ? logOffset : 0L;
+    }
+
     @Nullable
     public Long getRowCount() {
         return rowCount;
+    }
+
+    /**
+     * Returns the minimum exclusive next WAL offset across all indexes, including ASYNC indexes,
+     * captured for replay and WAL retention. Null when index progress is not applicable.
+     */
+    @Nullable
+    public Long getAllIndexPushedOffset() {
+        return allIndexPushedOffset;
+    }
+
+    /** Validates the progress needed to recover an indexed main table from this snapshot. */
+    public void validateIndexProgress(boolean hasSyncIndexes) {
+        if (allIndexPushedOffset == null || allIndexPushedOffset < 0) {
+            throw new KvStorageException(
+                    String.format(
+                            "KV Snapshot %s for main table bucket %s with secondary indexes "
+                                    + "must contain a non-negative indexPushedOffset, but was %s",
+                            snapshotID, tableBucket, allIndexPushedOffset));
+        }
+        if (hasSyncIndexes
+                && syncIndexPushedOffset != null
+                && syncIndexPushedOffset < allIndexPushedOffset) {
+            throw new KvStorageException(
+                    String.format(
+                            "KV snapshot %s for %s has invalid SYNC index progress: %s",
+                            snapshotID, tableBucket, syncIndexPushedOffset));
+        }
+    }
+
+    /** Returns the confirmed SYNC index prefix recorded before snapshot commit. */
+    @Nullable
+    public Long getSyncIndexPushedOffset() {
+        return syncIndexPushedOffset;
+    }
+
+    /** Older snapshots confirm at least the prefix already pushed to every index. */
+    @Nullable
+    public Long getSyncIndexPushedOffsetOrAll() {
+        return syncIndexPushedOffset != null ? syncIndexPushedOffset : allIndexPushedOffset;
     }
 
     @Nullable
@@ -241,6 +349,25 @@ public class CompletedSnapshot {
         }
     }
 
+    /** Confirms that a failed download is missing at least one file belonging to this snapshot. */
+    public boolean isSnapshotFileMissing(Throwable throwable) {
+        if (!isSnapshotDataNotExists(throwable)) {
+            return false;
+        }
+
+        List<KvFileHandleAndLocalPath> fileHandles =
+                new ArrayList<>(kvSnapshotHandle.getSharedKvFileHandles());
+        fileHandles.addAll(kvSnapshotHandle.getPrivateFileHandles());
+
+        for (KvFileHandleAndLocalPath fileHandle : fileHandles) {
+            FsPath filePath = new FsPath(fileHandle.getKvFileHandle().getFilePath());
+            if (isSnapshotDataNotExists(throwable, filePath)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void disposeMetadata() throws IOException {
         FsPath metadataFilePath = getMetadataFilePath();
         FileSystem fileSystem = metadataFilePath.getFileSystem();
@@ -272,6 +399,8 @@ public class CompletedSnapshot {
                 && Objects.equals(tableBucket, that.tableBucket)
                 && Objects.equals(kvSnapshotHandle, that.kvSnapshotHandle)
                 && Objects.equals(rowCount, that.rowCount)
+                && Objects.equals(allIndexPushedOffset, that.allIndexPushedOffset)
+                && Objects.equals(syncIndexPushedOffset, that.syncIndexPushedOffset)
                 && Objects.equals(autoIncIDRanges, that.autoIncIDRanges)
                 && Objects.equals(snapshotLocation, that.snapshotLocation);
     }
@@ -284,6 +413,8 @@ public class CompletedSnapshot {
                 kvSnapshotHandle,
                 logOffset,
                 rowCount,
+                allIndexPushedOffset,
+                syncIndexPushedOffset,
                 autoIncIDRanges,
                 snapshotLocation);
     }

@@ -86,6 +86,7 @@ public class ProcedureManager {
         LIST_REBALANCE_PROGRESS("sys.list_rebalance", ListRebalanceProcessProcedure.class),
         LIST_PARTITION_INFOS("sys.list_partition_infos", ListPartitionInfosProcedure.class),
         DROP_KV_SNAPSHOT_LEASE("sys.drop_kv_snapshot_lease", DropKvSnapshotLeaseProcedure.class),
+        DROP_INDEX("sys.drop_index", DropIndexProcedure.class),
         ENABLE_FLUSS_ON_LAKE_TABLE(
                 "sys.enable_fluss_on_lake_table",
                 EnableFlussOnLakeTableProcedure.getProcedureClass());

@@ -18,6 +18,8 @@
 package org.apache.fluss.flink.source.reader;
 
 import org.apache.fluss.client.admin.OffsetMetadata;
+import org.apache.fluss.client.initializer.NoStoppingOffsetsInitializer;
+import org.apache.fluss.client.initializer.OffsetsInitializer;
 import org.apache.fluss.client.metadata.KvSnapshots;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.scanner.log.OffsetCommitCallback;
@@ -25,11 +27,13 @@ import org.apache.fluss.client.table.writer.UpsertResult;
 import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.FetchException;
 import org.apache.fluss.exception.InvalidConsumerGroupIdException;
 import org.apache.fluss.flink.FlinkConnectorOptions;
 import org.apache.fluss.flink.lake.split.LakeSnapshotAndFlussLogSplit;
 import org.apache.fluss.flink.lake.split.LakeSnapshotSplit;
 import org.apache.fluss.flink.lake.state.LakeSnapshotAndFlussLogSplitState;
+import org.apache.fluss.flink.source.FlinkSource;
 import org.apache.fluss.flink.source.deserializer.DeserializerInitContextImpl;
 import org.apache.fluss.flink.source.deserializer.RowDataDeserializationSchema;
 import org.apache.fluss.flink.source.emitter.FlinkRecordEmitter;
@@ -43,6 +47,7 @@ import org.apache.fluss.flink.source.split.LogSplitState;
 import org.apache.fluss.flink.source.split.SourceSplitBase;
 import org.apache.fluss.flink.source.split.SourceSplitSerializer;
 import org.apache.fluss.flink.source.split.SourceSplitState;
+import org.apache.fluss.flink.source.state.SourceEnumeratorState;
 import org.apache.fluss.flink.utils.FlinkConnectorOptionsUtils;
 import org.apache.fluss.flink.utils.FlinkTestBase;
 import org.apache.fluss.lake.source.LakeSource;
@@ -50,6 +55,8 @@ import org.apache.fluss.lake.source.LakeSplit;
 import org.apache.fluss.lake.source.RecordReader;
 import org.apache.fluss.lake.source.TestingLakeSource;
 import org.apache.fluss.lake.source.TestingLakeSplit;
+import org.apache.fluss.metadata.IndexType;
+import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
@@ -59,22 +66,37 @@ import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.record.GenericRecord;
 import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.rpc.protocol.ReadMode;
+import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
+import org.apache.fluss.server.kv.snapshot.CompletedSnapshot;
+import org.apache.fluss.server.replica.Replica;
+import org.apache.fluss.server.replica.delay.DelayedFetchLog;
+import org.apache.fluss.server.replica.delay.DelayedOperationManager;
 import org.apache.fluss.server.zk.ZooKeeperClient;
+import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.CloseableIterator;
+import org.apache.fluss.utils.IndexTableUtils;
 
+import org.apache.flink.api.connector.source.Boundedness;
+import org.apache.flink.api.connector.source.ReaderInfo;
 import org.apache.flink.api.connector.source.SourceEvent;
+import org.apache.flink.api.connector.source.SourceReader;
 import org.apache.flink.api.connector.source.SourceReaderContext;
+import org.apache.flink.api.connector.source.SplitEnumerator;
+import org.apache.flink.api.connector.source.mocks.MockSplitEnumeratorContext;
 import org.apache.flink.connector.base.source.reader.RecordsWithSplitIds;
 import org.apache.flink.connector.base.source.reader.synchronization.FutureCompletingBlockingQueue;
 import org.apache.flink.connector.testutils.source.reader.TestingReaderContext;
 import org.apache.flink.connector.testutils.source.reader.TestingReaderOutput;
+import org.apache.flink.core.io.SimpleVersionedSerializer;
 import org.apache.flink.metrics.Gauge;
 import org.apache.flink.metrics.testutils.MetricListener;
 import org.apache.flink.runtime.metrics.MetricNames;
 import org.apache.flink.runtime.metrics.groups.InternalSourceReaderMetricGroup;
 import org.apache.flink.table.data.RowData;
+import org.apache.flink.util.InstantiationUtil;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -90,11 +112,13 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
+import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -210,6 +234,115 @@ class FlinkSourceReaderTest extends FlinkTestBase {
                                 .isEqualTo(
                                         Collections.singletonMap(bucket, new OffsetMetadata(2L)));
                     });
+        }
+    }
+
+    @Test
+    void testSyncCheckpointWaitsForRecoveredIndexProgress() throws Throwable {
+        TablePath tablePath = TablePath.of(DEFAULT_DB, "test_sync_checkpoint_recovery");
+        TableBucket bucket = createSyncIndexedTable(tablePath);
+        FlinkSource<RowData> syncSource = fullSource(tablePath, ReadMode.SYNC_INDEX);
+        FlinkSource<RowData> restoredSource = InstantiationUtil.clone(syncSource);
+        FlinkSource<RowData> ordinarySource = fullSource(tablePath, ReadMode.HIGH_WATERMARK);
+
+        LogSplit startup = initialLogSplit(syncSource);
+        assertThat(startup.getStartingOffset()).isZero();
+
+        upsert(tablePath, row(1, "in-recovery-snapshot"));
+        CompletedSnapshot recoverySnapshot = FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(bucket);
+        assertThat(recoverySnapshot.getLogOffset()).isEqualTo(1L);
+        assertThat(recoverySnapshot.getSyncIndexPushedOffset()).isEqualTo(1L);
+
+        upsert(tablePath, row(2, "in-checkpoint"));
+        SourceSplitBase restoredSplit;
+        try (SourceReader<RowData, SourceSplitBase> reader =
+                syncSource.createReader(new TestingReaderContext())) {
+            reader.addSplits(Collections.singletonList(startup));
+            TestingReaderOutput<RowData> output = new TestingReaderOutput<>();
+            assertRows(reader, output, "+I(1,in-recovery-snapshot)", "+I(2,in-checkpoint)");
+            List<SourceSplitBase> checkpoint = reader.snapshotState(1L);
+            assertThat(checkpoint)
+                    .singleElement()
+                    .isInstanceOfSatisfying(
+                            LogSplit.class,
+                            split -> assertThat(split.getStartingOffset()).isEqualTo(2L));
+
+            SimpleVersionedSerializer<SourceSplitBase> serializer = syncSource.getSplitSerializer();
+            restoredSplit =
+                    serializer.deserialize(
+                            serializer.getVersion(), serializer.serialize(checkpoint.get(0)));
+        }
+        upsert(tablePath, row(3, "at-checkpoint-offset"));
+        upsert(tablePath, row(4, "next-offset"));
+
+        long indexTableId =
+                FLUSS_CLUSTER_EXTENSION
+                        .getZooKeeperClient()
+                        .getTable(IndexTableUtils.indexTablePath(tablePath, "idx_name"))
+                        .get()
+                        .tableId;
+        TableBucket indexBucket = new TableBucket(indexTableId, 0);
+        int indexServer = FLUSS_CLUSTER_EXTENSION.waitAndGetLeader(indexBucket);
+        Replica indexReplica = FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(indexBucket);
+        int sourceServer = FLUSS_CLUSTER_EXTENSION.waitAndGetLeader(bucket);
+        Replica sourceReplica = FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(bucket);
+        DelayedOperationManager<DelayedFetchLog> delayedFetches =
+                FLUSS_CLUSTER_EXTENSION
+                        .getTabletServerById(sourceServer)
+                        .getReplicaManager()
+                        .getDelayedFetchLogManager();
+        waitUntil(
+                () -> delayedFetches.numDelayed() == 0,
+                Duration.ofSeconds(10),
+                "old fetches drained");
+
+        // Keep the index target unavailable while the source recovers its older committed snapshot.
+        indexReplica.makeFollower(replicaRole(indexReplica, indexServer, LeaderAndIsr.NO_LEADER));
+        try {
+            sourceReplica.makeFollower(
+                    replicaRole(sourceReplica, sourceServer, LeaderAndIsr.NO_LEADER));
+            sourceReplica.makeLeader(replicaRole(sourceReplica, sourceServer, sourceServer));
+
+            assertThat(sourceReplica.getSyncIndexPushedOffset()).isEqualTo(1L);
+            assertThat(sourceReplica.getLogStartOffset()).isZero();
+            assertThat(sourceReplica.getLogHighWatermark()).isEqualTo(4L);
+            TestingReaderOutput<RowData> restoredOutput = new TestingReaderOutput<>();
+            try (SourceReader<RowData, SourceSplitBase> restored =
+                            restoredSource.createReader(new TestingReaderContext());
+                    SourceReader<RowData, SourceSplitBase> ordinary =
+                            ordinarySource.createReader(new TestingReaderContext())) {
+                restored.addSplits(Collections.singletonList(restoredSplit));
+                restored.pollNext(restoredOutput);
+                waitUntil(
+                        () -> delayedFetches.numDelayed() > 0,
+                        Duration.ofSeconds(15),
+                        "restored SYNC reader waits despite available WAL");
+                ordinary.addSplits(Collections.singletonList(restoredSplit));
+                assertRows(
+                        ordinary,
+                        new TestingReaderOutput<>(),
+                        "+I(3,at-checkpoint-offset)",
+                        "+I(4,next-offset)");
+                restored.pollNext(restoredOutput);
+                assertThat(restoredOutput.getEmittedRecords()).isEmpty();
+                assertThat(restored.snapshotState(2L)).containsExactly(restoredSplit);
+
+                indexReplica.makeLeader(replicaRole(indexReplica, indexServer, indexServer));
+                assertRows(
+                        restored,
+                        restoredOutput,
+                        "+I(3,at-checkpoint-offset)",
+                        "+I(4,next-offset)");
+                assertThat(restored.snapshotState(3L))
+                        .singleElement()
+                        .isInstanceOfSatisfying(
+                                LogSplit.class,
+                                split -> assertThat(split.getStartingOffset()).isEqualTo(4L));
+            }
+        } finally {
+            if (!indexReplica.isLeader()) {
+                indexReplica.makeLeader(replicaRole(indexReplica, indexServer, indexServer));
+            }
         }
     }
 
@@ -352,6 +485,33 @@ class FlinkSourceReaderTest extends FlinkTestBase {
             assertThat(reader.getOffsetsToCommitForTest().get(2L))
                     .containsEntry(
                             tableBucket, new OffsetMetadata(snapshots.getLogOffset(0).getAsLong()));
+        }
+    }
+
+    @Test
+    void testSyncStartupFailsWhenZeroOffsetIsUnavailable() throws Throwable {
+        TablePath tablePath = TablePath.of(DEFAULT_DB, "test_sync_startup_missing_log");
+        TableBucket bucket = createSyncIndexedTable(tablePath);
+        Replica replica = FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(bucket);
+        replica.truncateFullyAndStartAt(1L);
+        assertThat(replica.getLogStartOffset()).isEqualTo(1L);
+
+        FlinkSource<RowData> syncSource = fullSource(tablePath, ReadMode.SYNC_INDEX);
+        LogSplit startup = initialLogSplit(syncSource);
+        assertThat(startup.getStartingOffset()).isZero();
+        try (SourceReader<RowData, SourceSplitBase> reader =
+                syncSource.createReader(new TestingReaderContext())) {
+            reader.addSplits(Collections.singletonList(startup));
+            TestingReaderOutput<RowData> output = new TestingReaderOutput<>();
+            assertThatThrownBy(
+                            () -> {
+                                reader.pollNext(output);
+                                reader.isAvailable().get(15L, TimeUnit.SECONDS);
+                                reader.pollNext(output);
+                            })
+                    .hasRootCauseInstanceOf(FetchException.class)
+                    .hasStackTraceContaining("The fetching offset 0 is out of range");
+            assertThat(output.getEmittedRecords()).isEmpty();
         }
     }
 
@@ -1181,6 +1341,99 @@ class FlinkSourceReaderTest extends FlinkTestBase {
             removePartitionAndWaitForFetcherShutdown(reader, secondPartition, output);
             assertThat((long) registeredPendingRecords.getValue()).isZero();
         }
+    }
+
+    private TableBucket createSyncIndexedTable(TablePath tablePath) throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .fromColumns(DEFAULT_PK_TABLE_SCHEMA.getColumns())
+                        .primaryKey("id")
+                        .index(
+                                "idx_name",
+                                IndexType.SECONDARY,
+                                Collections.singletonList("name"),
+                                IndexVisibility.SYNC,
+                                1)
+                        .build();
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .distributedBy(1, "id")
+                        .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 1)
+                        .build();
+        return new TableBucket(createTable(tablePath, descriptor), 0);
+    }
+
+    private FlinkSource<RowData> fullSource(TablePath tablePath, ReadMode readMode) {
+        Configuration sourceConfig = new Configuration(clientConf);
+        sourceConfig.setString(FlinkConnectorOptions.SCAN_READ_MODE.key(), readMode.name());
+        return new FlinkSource<>(
+                sourceConfig,
+                tablePath,
+                true,
+                false,
+                DEFAULT_PK_TABLE_SCHEMA.getRowType(),
+                null,
+                null,
+                OffsetsInitializer.full(),
+                new NoStoppingOffsetsInitializer(),
+                Boundedness.CONTINUOUS_UNBOUNDED,
+                0L,
+                FlinkConnectorOptions.SCAN_SPLIT_ASSIGNMENT_BATCH_SIZE.defaultValue(),
+                new RowDataDeserializationSchema(),
+                null,
+                true,
+                null,
+                null,
+                LeaseContext.DEFAULT,
+                false);
+    }
+
+    private LogSplit initialLogSplit(FlinkSource<RowData> source) throws Throwable {
+        try (MockSplitEnumeratorContext<SourceSplitBase> context =
+                        new MockSplitEnumeratorContext<>(1);
+                SplitEnumerator<SourceSplitBase, SourceEnumeratorState> enumerator =
+                        source.createEnumerator(context)) {
+            enumerator.start();
+            context.registerReader(new ReaderInfo(0, "test"));
+            enumerator.addReader(0);
+            context.runNextOneTimeCallable();
+            List<SourceSplitBase> splits =
+                    context.getSplitsAssignmentSequence().get(0).assignment().get(0);
+            assertThat(splits).singleElement().isInstanceOf(LogSplit.class);
+            return (LogSplit) splits.get(0);
+        }
+    }
+
+    private static void assertRows(
+            SourceReader<RowData, SourceSplitBase> reader,
+            TestingReaderOutput<RowData> output,
+            String... rows)
+            throws Exception {
+        retry(
+                Duration.ofSeconds(15),
+                () -> {
+                    reader.pollNext(output);
+                    assertThat(output.getEmittedRecords())
+                            .extracting(Object::toString)
+                            .containsExactly(rows);
+                });
+    }
+
+    private static NotifyLeaderAndIsrData replicaRole(Replica replica, int server, int leader) {
+        return new NotifyLeaderAndIsrData(
+                replica.getPhysicalTablePath(),
+                replica.getTableBucket(),
+                Collections.singletonList(server),
+                new LeaderAndIsr(
+                        leader,
+                        replica.getLeaderEpoch() + 1,
+                        leader == server
+                                ? Collections.singletonList(server)
+                                : Collections.emptyList(),
+                        Collections.emptyList(),
+                        replica.getCoordinatorEpoch(),
+                        replica.getBucketEpoch() + 1));
     }
 
     private UpsertResult upsert(TablePath tablePath, InternalRow row) throws Exception {

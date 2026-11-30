@@ -25,10 +25,12 @@ import org.apache.fluss.exception.DatabaseNotExistException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.InvalidAlterTableException;
 import org.apache.fluss.exception.InvalidPartitionException;
+import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.LakeTableAlreadyExistException;
 import org.apache.fluss.exception.PartitionAlreadyExistsException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.SchemaNotExistException;
+import org.apache.fluss.exception.StaleMetadataException;
 import org.apache.fluss.exception.TableAlreadyExistException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.exception.TableNotPartitionedException;
@@ -42,6 +44,7 @@ import org.apache.fluss.metadata.DatabaseSummary;
 import org.apache.fluss.metadata.KafkaTableSchema;
 import org.apache.fluss.metadata.LakeTableUtil;
 import org.apache.fluss.metadata.MergeEngineType;
+import org.apache.fluss.metadata.PartitionTombstone;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaInfo;
@@ -58,11 +61,15 @@ import org.apache.fluss.server.zk.data.DatabaseRegistration;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
 import org.apache.fluss.server.zk.data.TableAssignment;
+import org.apache.fluss.server.zk.data.TableMetadataRegistration;
 import org.apache.fluss.server.zk.data.TableRegistration;
+import org.apache.fluss.server.zk.data.ZkData.PartitionTombstoneZNode;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
 import org.apache.fluss.shaded.zookeeper3.org.apache.zookeeper.KeeperException;
+import org.apache.fluss.utils.IndexTableUtils;
 import org.apache.fluss.utils.function.RunnableWithException;
 import org.apache.fluss.utils.function.ThrowingRunnable;
+import org.apache.fluss.utils.types.Tuple2;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -83,6 +90,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
 
 import static org.apache.fluss.server.utils.TableDescriptorValidation.validateAlterTableProperties;
 import static org.apache.fluss.server.utils.TableDescriptorValidation.validateAlterTableSchema;
@@ -92,6 +100,7 @@ import static org.apache.fluss.utils.concurrent.LockUtils.inLock;
 public class MetadataManager {
 
     private static final Logger LOG = LoggerFactory.getLogger(MetadataManager.class);
+    private static final int PARTITION_TOMBSTONE_CAS_RETRY_LIMIT = 3;
 
     /**
      * Max internal retries for the side-effect-free ALTER read-modify-write when a CAS/epoch
@@ -382,16 +391,58 @@ public class MetadataManager {
     }
 
     private void dropTableLocked(TablePath tablePath, boolean ignoreIfNotExists) {
-        if (!tableExists(tablePath)) {
+        Optional<TableRegistration> registration =
+                uncheck(
+                        () -> zookeeperClient.getTable(tablePath),
+                        "Fail to read table: " + tablePath);
+        if (!registration.isPresent()) {
             if (ignoreIfNotExists) {
                 return;
             }
             throw new TableNotExistException("Table " + tablePath + " does not exist.");
         }
 
+        Optional<Long> ownerId =
+                Configuration.fromMap(registration.get().properties)
+                        .getOptional(IndexTableUtils.TABLE_INDEX_META_MAIN_TABLE_ID);
+        if (ownerId.isPresent() && isDeclaredIndexTable(tablePath, ownerId.get())) {
+            throw new InvalidTableException(
+                    String.format(
+                            "internal secondary index table %s cannot be dropped directly while it is declared on its owning main table.",
+                            tablePath));
+        }
+
         // in here, we just delete the table node in zookeeper, which will then trigger
         // the physical deletion in tablet servers and assignments in zk
         uncheck(() -> zookeeperClient.deleteTable(tablePath), "Fail to drop table: " + tablePath);
+    }
+
+    private boolean isDeclaredIndexTable(TablePath indexPath, long ownerId) {
+        String database = indexPath.getDatabaseName();
+        // Table and index names may both contain "__". Confirm ownership by registration ID.
+        return uncheck(
+                () -> {
+                    List<TablePath> candidates = new ArrayList<>();
+                    for (String name : zookeeperClient.listTables(database)) {
+                        TablePath candidate = TablePath.of(database, name);
+                        if (indexPath
+                                .getTableName()
+                                .startsWith(
+                                        IndexTableUtils.indexTablePath(candidate, "")
+                                                .getTableName())) {
+                            candidates.add(candidate);
+                        }
+                    }
+                    for (Map.Entry<TablePath, TableRegistration> owner :
+                            zookeeperClient.getRawTableRegistrations(candidates).entrySet()) {
+                        if (owner.getValue().tableId == ownerId) {
+                            return IndexTableUtils.isDeclaredIndexTable(
+                                    getTable(owner.getKey()), indexPath);
+                        }
+                    }
+                    return false;
+                },
+                "Fail to resolve the owner of " + indexPath);
     }
 
     public void completeDeleteTable(long tableId) {
@@ -472,6 +523,116 @@ public class MetadataManager {
                 "Fail to create table " + tablePath);
     }
 
+    long allocateTableId() {
+        return uncheck(zookeeperClient::getTableIdAndIncrement, "Fail to allocate table id");
+    }
+
+    void createTableWithIndexes(
+            TableMetadataRegistration mainTable,
+            List<TableMetadataRegistration> indexTables,
+            boolean ignoreIfExists,
+            int coordinatorZkVersion) {
+        if (indexTables.isEmpty()) {
+            throw new IllegalArgumentException("At least one index table is required.");
+        }
+
+        TablePath mainTablePath = mainTable.tablePath;
+        if (!databaseExists(mainTablePath.getDatabaseName())) {
+            throw new DatabaseNotExistException(
+                    "Database " + mainTablePath.getDatabaseName() + " does not exist.");
+        }
+        if (tableExists(mainTablePath)) {
+            if (ignoreIfExists) {
+                return;
+            }
+            throw new TableAlreadyExistException("Table " + mainTablePath + " already exists.");
+        }
+
+        List<TableMetadataRegistration> registrations = new java.util.ArrayList<>();
+        registrations.add(mainTable);
+        registrations.addAll(indexTables);
+        try {
+            zookeeperClient.registerTablesAtomically(registrations, coordinatorZkVersion);
+        } catch (KeeperException.NodeExistsException e) {
+            if (ignoreIfExists && tableExists(mainTablePath)) {
+                return;
+            }
+            throw new TableAlreadyExistException(
+                    "One of the tables in the atomic creation already exists.", e);
+        } catch (Exception e) {
+            throw new FlussRuntimeException("Fail to atomically create tables.", e);
+        }
+    }
+
+    /**
+     * Removes index definitions without altering the lake schema or waiting for target replicas.
+     */
+    public void dropIndexes(
+            TablePath tablePath,
+            Set<String> indexNames,
+            boolean ignoreIfNotExists,
+            int coordinatorZkVersion) {
+        inLock(
+                partitionRegistrationLock,
+                () -> {
+                    TableInfo table;
+                    try {
+                        table = getTable(tablePath);
+                    } catch (TableNotExistException e) {
+                        if (ignoreIfNotExists) {
+                            return;
+                        }
+                        throw e;
+                    }
+                    Set<String> missing = new HashSet<>(indexNames);
+                    for (Schema.Index index : table.getSchema().getIndexes()) {
+                        missing.remove(index.getIndexName());
+                    }
+                    if (!missing.isEmpty()) {
+                        throw new InvalidAlterTableException(
+                                "Unknown secondary indexes " + missing + " on table " + tablePath);
+                    }
+                    uncheck(
+                            () ->
+                                    zookeeperClient.registerSchema(
+                                            tablePath,
+                                            table.getSchema().withoutIndexes(indexNames),
+                                            table.getSchemaId() + 1,
+                                            coordinatorZkVersion),
+                            "Fail to drop secondary indexes from " + tablePath);
+                    for (String name : indexNames) {
+                        tryCleanupDetachedIndex(table, name, coordinatorZkVersion);
+                    }
+                });
+    }
+
+    private void tryCleanupDetachedIndex(
+            TableInfo mainTable, String indexName, int coordinatorZkVersion) {
+        TablePath childPath = IndexTableUtils.indexTablePath(mainTable.getTablePath(), indexName);
+        Long childId = null;
+        try {
+            Optional<ZooKeeperClient.VersionedData<TableRegistration>> child =
+                    zookeeperClient.getTableWithVersion(childPath);
+            if (child.isPresent()
+                    && Configuration.fromMap(child.get().data().properties)
+                            .getOptional(IndexTableUtils.TABLE_INDEX_META_MAIN_TABLE_ID)
+                            .filter(ownerId -> ownerId == mainTable.getTableId())
+                            .isPresent()) {
+                childId = child.get().data().tableId;
+                zookeeperClient.deleteIndexTable(
+                        childPath, child.get().zkVersion(), coordinatorZkVersion);
+            }
+        } catch (Exception failure) {
+            LOG.warn(
+                    "Secondary index {} (ID {}) was detached from main table {} (ID {}), but its metadata cleanup failed.",
+                    childPath,
+                    childId,
+                    mainTable.getTablePath(),
+                    mainTable.getTableId(),
+                    failure);
+        }
+    }
+
     public void alterTableSchema(
             TablePath tablePath,
             List<TableChange> schemaChanges,
@@ -485,6 +646,13 @@ public class MetadataManager {
 
             // validate the table column changes
             if (!schemaChanges.isEmpty()) {
+                // Internal secondary index tables never support schema evolution; they derive
+                // their schema from the main table at creation time and must never be altered
+                // independently.
+                if (table.isIndexTable()) {
+                    throw new InvalidAlterTableException(
+                            "Schema evolution is not supported for internal secondary index tables.");
+                }
                 Schema newSchema =
                         SchemaUpdate.applySchemaChanges(table.getSchema(), schemaChanges);
                 validateAlterTableSchema(table, newSchema);
@@ -1279,7 +1447,7 @@ public class MetadataManager {
      */
     public void createPartition(
             TablePath tablePath,
-            long tableId,
+            Schema tableSchema,
             String remoteDataDir,
             PartitionAssignment partitionAssignment,
             ResolvedPartitionSpec partition,
@@ -1290,7 +1458,7 @@ public class MetadataManager {
                 () ->
                         createPartitionLocked(
                                 tablePath,
-                                tableId,
+                                tableSchema,
                                 remoteDataDir,
                                 partitionAssignment,
                                 partition,
@@ -1300,12 +1468,13 @@ public class MetadataManager {
 
     private void createPartitionLocked(
             TablePath tablePath,
-            long tableId,
+            Schema tableSchema,
             String remoteDataDir,
             PartitionAssignment partitionAssignment,
             ResolvedPartitionSpec partition,
             boolean ignoreIfExists,
             int bucketCount) {
+        long tableId = partitionAssignment.getTableId();
         // A delayed task must not register partitions under a replacement table, even if
         // ignoreIfExists is true and the new table already has a partition with this name.
         if (getTableRegistration(tablePath).tableId != tableId) {
@@ -1356,16 +1525,28 @@ public class MetadataManager {
         }
 
         try {
-            long partitionId = zookeeperClient.getPartitionIdAndIncrement();
-            // register partition assignments and partition metadata to zk in transaction
-            zookeeperClient.registerPartitionAssignmentAndMetadata(
-                    partitionId,
-                    partitionName,
-                    partitionAssignment,
-                    remoteDataDir,
-                    tablePath,
-                    tableId,
-                    bucketCount);
+            boolean guardPartitionTombstone = !tableSchema.getIndexes().isEmpty();
+            for (int attempt = 0; ; attempt++) {
+                long partitionId = zookeeperClient.getPartitionIdAndIncrement();
+                try {
+                    zookeeperClient.registerPartitionAssignmentAndMetadata(
+                            partitionId,
+                            partitionName,
+                            partitionAssignment,
+                            remoteDataDir,
+                            tablePath,
+                            tableId,
+                            bucketCount,
+                            guardPartitionTombstone);
+                    break;
+                } catch (StaleMetadataException e) {
+                    // A drop may cover an allocated but unpublished ID. Allocate again rather
+                    // than publish a partition that index cleanup already considers deleted.
+                    if (attempt + 1 >= PARTITION_TOMBSTONE_CAS_RETRY_LIMIT) {
+                        throw e;
+                    }
+                }
+            }
             LOG.info(
                     "Register partition {} to zookeeper for table [{}].", partitionName, tablePath);
         } catch (KeeperException.NodeExistsException nodeExistsException) {
@@ -1385,7 +1566,34 @@ public class MetadataManager {
     }
 
     public void dropPartition(
-            TablePath tablePath, ResolvedPartitionSpec partition, boolean ignoreIfNotExists) {
+            TablePath tablePath,
+            long expectedTableId,
+            ResolvedPartitionSpec partition,
+            boolean ignoreIfNotExists) {
+        dropPartition(
+                tablePath,
+                expectedTableId,
+                partition,
+                ignoreIfNotExists,
+                () -> !getLatestSchema(tablePath).getSchema().getIndexes().isEmpty());
+    }
+
+    void dropPartition(
+            TableInfo table, ResolvedPartitionSpec partition, boolean ignoreIfNotExists) {
+        dropPartition(
+                table.getTablePath(),
+                table.getTableId(),
+                partition,
+                ignoreIfNotExists,
+                () -> !table.getSchema().getIndexes().isEmpty());
+    }
+
+    private void dropPartition(
+            TablePath tablePath,
+            long expectedTableId,
+            ResolvedPartitionSpec partition,
+            boolean ignoreIfNotExists,
+            BooleanSupplier hasSecondaryIndexes) {
         String partitionName = partition.getPartitionName();
         Optional<PartitionRegistration> optionalPartitionRegistration =
                 getOptionalPartitionRegistration(tablePath, partitionName);
@@ -1401,13 +1609,88 @@ public class MetadataManager {
         }
 
         try {
-            zookeeperClient.deletePartition(tablePath, partitionName);
+            if (hasSecondaryIndexes.getAsBoolean()) {
+                dropPartitionAndPersistTombstone(
+                        tablePath,
+                        expectedTableId,
+                        partitionName,
+                        optionalPartitionRegistration.get());
+            } else {
+                zookeeperClient.deletePartition(tablePath, partitionName);
+            }
         } catch (Exception e) {
             throw new FlussRuntimeException(
                     String.format(
                             "Fail to delete partition '%s' from zookeeper for table %s.",
                             partitionName, tablePath),
                     e);
+        }
+    }
+
+    private void dropPartitionAndPersistTombstone(
+            TablePath tablePath,
+            long expectedTableId,
+            String partitionName,
+            PartitionRegistration partitionRegistration)
+            throws Exception {
+        long partitionId = partitionRegistration.getPartitionId();
+        Exception lastConflict = null;
+        for (int attempt = 0; attempt < PARTITION_TOMBSTONE_CAS_RETRY_LIMIT; attempt++) {
+            // Read the CAS version before live partitions. Partition publication touches the
+            // same node, invalidating a floor calculated without the newly registered partition.
+            Tuple2<PartitionTombstone, Optional<Integer>> current =
+                    zookeeperClient.getPartitionTombstoneWithVersion(tablePath, expectedTableId);
+            int version =
+                    current.f1.orElseThrow(
+                            () ->
+                                    new KeeperException.NoNodeException(
+                                            PartitionTombstoneZNode.path(
+                                                    tablePath, expectedTableId)));
+            Set<Long> alivePartitionIdsAfterDrop =
+                    loadAlivePartitionIdsAfterDrop(tablePath, partitionId);
+            PartitionTombstone updated =
+                    PartitionTombstoneAdvancer.advanceAfterDrop(
+                            current.f0, partitionId, alivePartitionIdsAfterDrop);
+            try {
+                zookeeperClient.deletePartitionAndSetTombstone(
+                        tablePath, partitionName, expectedTableId, partitionId, updated, version);
+                return;
+            } catch (KeeperException.BadVersionException e) {
+                lastConflict = e;
+                LOG.warn(
+                        "Retrying atomic partition drop for table {} partition {} after tombstone version conflict.",
+                        tablePath,
+                        partitionName,
+                        e);
+            }
+        }
+        throw new FlussRuntimeException(
+                String.format(
+                        "Failed to atomically drop partition '%s' for table %s after %s retries.",
+                        partitionName, tablePath, PARTITION_TOMBSTONE_CAS_RETRY_LIMIT),
+                lastConflict);
+    }
+
+    @Nullable
+    private Set<Long> loadAlivePartitionIdsAfterDrop(TablePath tablePath, long droppedPartitionId) {
+        try {
+            Set<Long> alivePartitionIds = new HashSet<>();
+            for (PartitionRegistration registration :
+                    zookeeperClient.getPartitionRegistrations(tablePath).values()) {
+                long partitionId = registration.getPartitionId();
+                if (partitionId != droppedPartitionId) {
+                    alivePartitionIds.add(partitionId);
+                }
+            }
+            return alivePartitionIds;
+        } catch (Exception e) {
+            LOG.warn(
+                    "Failed to load alive partition ids for table {} while dropping partition {}, "
+                            + "falling back to conservative tombstone advancement.",
+                    tablePath,
+                    droppedPartitionId,
+                    e);
+            return null;
         }
     }
 

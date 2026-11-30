@@ -63,6 +63,7 @@ impl AlterTableRequest {
                 modify_bucket_count: changes
                     .new_bucket_count
                     .map(|new_bucket_count| proto::PbModifyBucketCount { new_bucket_count }),
+                drop_index_names: Vec::new(),
             },
         }
     }

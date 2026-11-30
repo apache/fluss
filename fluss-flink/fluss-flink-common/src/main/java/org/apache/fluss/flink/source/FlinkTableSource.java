@@ -18,6 +18,7 @@
 package org.apache.fluss.flink.source;
 
 import org.apache.fluss.client.initializer.OffsetsInitializer;
+import org.apache.fluss.client.lookup.LookupType;
 import org.apache.fluss.client.table.getter.PartitionGetter;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
@@ -47,11 +48,13 @@ import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.DeleteBehavior;
 import org.apache.fluss.metadata.MergeEngineType;
 import org.apache.fluss.metadata.PartitionSpec;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.predicate.PartitionPredicateVisitor;
 import org.apache.fluss.predicate.Predicate;
 import org.apache.fluss.predicate.PredicateBuilder;
 import org.apache.fluss.predicate.PredicateVisitor;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.types.RowType;
 
 import org.apache.flink.annotation.VisibleForTesting;
@@ -61,6 +64,7 @@ import org.apache.flink.api.connector.source.Boundedness;
 import org.apache.flink.api.connector.source.Source;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.connector.ChangelogMode;
 import org.apache.flink.table.connector.ProviderContext;
 import org.apache.flink.table.connector.RowLevelModificationScanContext;
@@ -111,6 +115,7 @@ import static org.apache.fluss.flink.utils.LakeSourceUtils.createLakeSource;
 import static org.apache.fluss.flink.utils.PredicateConverter.convertToFlussPredicate;
 import static org.apache.fluss.flink.utils.PushdownUtils.ValueConversion.FLINK_INTERNAL_VALUE;
 import static org.apache.fluss.flink.utils.PushdownUtils.extractFieldEquals;
+import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /** Flink table source to scan Fluss data. */
@@ -176,6 +181,8 @@ public class FlinkTableSource
     @Nullable private Predicate partitionFilters;
 
     private final Map<String, String> tableOptions;
+
+    private final List<Schema.Index> secondaryIndexes;
 
     @Nullable private LakeSource<LakeSplit> lakeSource;
     @Nullable private List<ResolvedExpression> deferredLakeFilters;
@@ -362,6 +369,15 @@ public class FlinkTableSource
         this.leaseContext = leaseContext;
         this.mergeEngineType = mergeEngineType;
         this.tableOptions = tableOptions;
+        this.secondaryIndexes = FlinkConversions.readSecondaryIndexes(tableOptions);
+        for (Schema.Index index : secondaryIndexes) {
+            for (String column : index.getColumnNames()) {
+                checkArgument(
+                        tableOutputType.getFieldIndex(column) >= 0,
+                        "Index column '%s' not found in table schema",
+                        column);
+            }
+        }
         // A FULL lookup reads Fluss snapshots and logs, without requiring a lake reader plugin.
         // Defer creating the lake source until this instance is actually used for a full scan.
         if (isDataLakeEnabled && lookupCacheType != LookupOptions.LookupCacheType.FULL) {
@@ -408,6 +424,7 @@ public class FlinkTableSource
         this.limit = source.limit;
         this.partitionFilters = source.partitionFilters;
         this.tableOptions = new HashMap<>(source.tableOptions);
+        this.secondaryIndexes = source.secondaryIndexes;
         this.lakeSource = source.lakeSource == null ? null : source.lakeSource.copy();
         this.deferredLakeFilters =
                 source.deferredLakeFilters == null
@@ -482,6 +499,21 @@ public class FlinkTableSource
 
     @Override
     public ScanRuntimeProvider getScanRuntimeProvider(ScanContext scanContext) {
+        ReadMode readMode =
+                org.apache.flink.configuration.Configuration.fromMap(flussConfig.toMap())
+                        .get(FlinkConnectorOptions.SCAN_READ_MODE);
+        if (readMode == ReadMode.SYNC_INDEX
+                && (!streaming
+                        || !hasPrimaryKey()
+                        || startupOptions.startupMode != FlinkConnectorOptions.ScanStartupMode.FULL
+                        || isDataLakeEnabled
+                        || singleRowFilter != null
+                        || limit > 0
+                        || selectRowCount)) {
+            throw new ValidationException(
+                    "'scan.read-mode' = 'SYNC_INDEX' requires a streaming primary-key full scan "
+                            + "without a lake source or direct scan pushdown.");
+        }
         // handle single row filter scan
         if (singleRowFilter != null || limit > 0 || selectRowCount) {
             Collection<RowData> results;
@@ -696,8 +728,13 @@ public class FlinkTableSource
                         bucketKeyIndexes,
                         partitionKeyIndexes,
                         tableOutputType,
-                        projectedFields);
+                        projectedFields,
+                        secondaryIndexes);
         if (lookupCacheType == LookupOptions.LookupCacheType.FULL) {
+            if (lookupNormalizer.getLookupType() == LookupType.SECONDARY_INDEX_LOOKUP) {
+                throw new UnsupportedOperationException(
+                        "Full lookup cache supports only primary-key and prefix lookups.");
+            }
             int numBuckets = getResolvedNumBuckets();
             FlussLookupInputPartitioner bucketPartitioner =
                     createLookupInputPartitioner(lookupNormalizer);
@@ -778,7 +815,8 @@ public class FlinkTableSource
     @Nullable
     private FlussLookupInputPartitioner createLookupInputPartitioner(
             LookupNormalizer lookupNormalizer) {
-        if (bucketKeyIndexes.length == 0) {
+        if (lookupNormalizer.getLookupType() == LookupType.SECONDARY_INDEX_LOOKUP
+                || bucketKeyIndexes.length == 0) {
             return null;
         }
 

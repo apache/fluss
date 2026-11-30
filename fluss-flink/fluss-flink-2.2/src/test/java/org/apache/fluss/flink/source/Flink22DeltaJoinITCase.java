@@ -154,6 +154,53 @@ public class Flink22DeltaJoinITCase extends FlinkTestBase {
     }
 
     @Test
+    void testForceDeltaJoinRequiresSyncSecondaryIndex() {
+        createSource(
+                "left_secondary",
+                "a1 int, b1 varchar, c1 bigint, d1 int",
+                "c1, d1",
+                "c1",
+                null,
+                ImmutableMap.of(
+                        "table.merge-engine", "first_row",
+                        "secondary-index.left_sync.columns", "a1,b1"));
+        createSource(
+                "right_secondary",
+                "a2 int, b2 varchar, c2 bigint, d2 int",
+                "c2, d2",
+                "c2",
+                null,
+                ImmutableMap.<String, String>builder()
+                        .put("table.merge-engine", "first_row")
+                        .put("secondary-index.right_async.columns", "a2,b2")
+                        .put("secondary-index.right_async.visibility", "async")
+                        .put("secondary-index.right_wider_async.columns", "a2,b2,d2")
+                        .put("secondary-index.right_wider_async.visibility", "async")
+                        .put("secondary-index.right_sync.columns", "b2,a2")
+                        .build());
+        createSink(
+                "sink_secondary",
+                "a1 int, b1 varchar, c1 bigint, d1 int, a2 int, b2 varchar, c2 bigint, d2 int",
+                "c1, d1, c2, d2");
+        String sql =
+                "INSERT INTO sink_secondary SELECT * FROM left_secondary INNER JOIN right_secondary"
+                        + " ON a1 = a2 AND b1 = b2";
+        assertThat(tEnv.explainSql(sql)).contains("DeltaJoin(joinType=[InnerJoin]");
+        assertThat(tEnv.explainSql(sql + " AND d1 = d2"))
+                .contains("DeltaJoin(joinType=[InnerJoin]");
+
+        tEnv.executeSql(
+                "CALL "
+                        + CATALOG_NAME
+                        + ".sys.drop_index('"
+                        + DEFAULT_DB
+                        + ".right_secondary', 'right_sync')");
+        assertThatThrownBy(() -> tEnv.explainSql(sql))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("doesn't support to do delta join optimization");
+    }
+
+    @Test
     void testDeltaJoin() throws Exception {
         // disable cache to get stable results with updating
         tEnv.getConfig().set(ExecutionConfigOptions.TABLE_EXEC_DELTA_JOIN_CACHE_ENABLED, false);

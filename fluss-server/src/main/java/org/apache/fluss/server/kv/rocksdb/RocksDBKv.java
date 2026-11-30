@@ -19,6 +19,7 @@ package org.apache.fluss.server.kv.rocksdb;
 
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.LookupLimitExceededException;
 import org.apache.fluss.metrics.Counter;
 import org.apache.fluss.metrics.Histogram;
 import org.apache.fluss.rocksdb.RocksDBOperationUtils;
@@ -51,6 +52,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Predicate;
 
 /** A wrapper for the operation of {@link io.github.fluss_contrib.rocksdb.RocksDB}. */
 public class RocksDBKv implements AutoCloseable {
@@ -348,6 +350,13 @@ public class RocksDBKv implements AutoCloseable {
 
         /** Seeks and collects values from the view fixed when this lookup was opened. */
         public List<byte[]> readAll() throws IOException {
+            return readAll(0, false, null);
+        }
+
+        /** Collects up to {@code limit} values after filtering; zero preserves unlimited reads. */
+        public List<byte[]> readAll(
+                int limit, boolean failOnLimitExceeded, @Nullable Predicate<byte[]> skipValue)
+                throws IOException {
             if (closed) {
                 throw new IOException("Prefix lookup is closed.");
             }
@@ -355,7 +364,22 @@ public class RocksDBKv implements AutoCloseable {
             try {
                 iterator.seek(prefixKey);
                 while (iterator.isValid()) {
-                    values.add(iterator.value());
+                    byte[] value = null;
+                    if (skipValue != null) {
+                        value = iterator.value();
+                        if (skipValue.test(value)) {
+                            iterator.next();
+                            continue;
+                        }
+                    }
+                    if (limit > 0 && values.size() == limit) {
+                        throw new LookupLimitExceededException(
+                                "Prefix lookup exceeded the candidate limit of " + limit + '.');
+                    }
+                    values.add(value == null ? iterator.value() : value);
+                    if (limit > 0 && values.size() == limit && !failOnLimitExceeded) {
+                        break;
+                    }
                     iterator.next();
                 }
             } catch (RuntimeException e) {

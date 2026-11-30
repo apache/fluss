@@ -75,7 +75,11 @@ public class DelayedWrite<T extends WriteResultForBucket> extends DelayedOperati
                         ((tableBucket, delayedBucketStatus) -> {
                             WriteResultForBucket writeResult =
                                     delayedBucketStatus.getWriteResultForBucket();
-                            if (writeResult.succeeded()) {
+                            if (writeResult.succeeded()
+                                    && delayedBucketStatus.getRequiredOffset() < 0L) {
+                                delayedBucketStatus.setAcksPending(false);
+                                delayedBucketStatus.setDelayedError(Errors.NONE);
+                            } else if (writeResult.succeeded()) {
                                 // Timeout error state will be cleared when required acks are
                                 // received.
                                 delayedBucketStatus.setAcksPending(true);
@@ -120,20 +124,42 @@ public class DelayedWrite<T extends WriteResultForBucket> extends DelayedOperati
             // skip those buckets that have already been satisfied.
             if (delayedBucketStatus.isAcksPending()) {
                 Tuple2<Boolean, Errors> result;
+                Replica replica = null;
                 try {
-                    Replica replica = replicaManager.getReplicaOrException(tableBucket);
-                    result =
-                            replica.checkEnoughReplicasReachOffset(
-                                    delayedBucketStatus.getRequiredOffset());
+                    replica = replicaManager.getReplicaOrException(tableBucket);
+                    if (delayedWriteMetadata.requiredAcks == -1) {
+                        result =
+                                replica.checkEnoughReplicasReachOffset(
+                                        delayedBucketStatus.getRequiredOffset());
+                    } else if (replica.isLeader()) {
+                        result = Tuple2.of(true, Errors.NONE);
+                    } else {
+                        result = Tuple2.of(false, Errors.NOT_LEADER_OR_FOLLOWER);
+                    }
                 } catch (Exception e) {
                     result = Tuple2.of(false, Errors.forException(e));
                 }
 
                 // Case B || C.1 || C.2.
                 Errors errors = result.f1;
-                if (errors != Errors.NONE || result.f0) {
+                if (errors != Errors.NONE) {
+                    // Error path: errors don't wait on index-pushed-offset; complete immediately.
                     delayedBucketStatus.setAcksPending(false);
                     delayedBucketStatus.setDelayedError(errors);
+                } else if (result.f0) {
+                    // HW satisfied; additionally gate on the sync index-pushed-offset watermark
+                    // when a requirement is configured (replica is non-null here because no
+                    // exception was thrown above).
+                    boolean indexOk =
+                            !delayedBucketStatus.waitForSyncIndex
+                                    || !replica.hasSyncIndexes()
+                                    || replica.getSyncIndexPushedOffset()
+                                            >= delayedBucketStatus.getRequiredOffset();
+                    if (indexOk) {
+                        delayedBucketStatus.setAcksPending(false);
+                        delayedBucketStatus.setDelayedError(errors);
+                    }
+                    // else: keep pending; wait for sync index-pushed-offset to advance.
                 }
 
                 if (delayedBucketStatus.isAcksPending()) {
@@ -209,22 +235,20 @@ public class DelayedWrite<T extends WriteResultForBucket> extends DelayedOperati
 
     /** DelayedProduceMetadata. */
     public static class DelayedBucketStatus<T extends WriteResultForBucket> {
-        private final long requiredOffset;
+        private final boolean waitForSyncIndex;
         private final T writeResultForBucket;
         /** Whether this bucket is waiting acks. */
         private volatile boolean acksPending;
         /** The error code of the delayed operation. */
         private volatile Errors delayedError;
 
-        public DelayedBucketStatus(long requiredOffset, T writeResultForBucket) {
-            this.requiredOffset = requiredOffset;
+        public DelayedBucketStatus(T writeResultForBucket, boolean waitForSyncIndex) {
             this.writeResultForBucket = writeResultForBucket;
-            this.acksPending = false;
-            this.delayedError = null;
+            this.waitForSyncIndex = waitForSyncIndex;
         }
 
         public long getRequiredOffset() {
-            return requiredOffset;
+            return writeResultForBucket.getWriteLogEndOffset();
         }
 
         public T getWriteResultForBucket() {
@@ -250,8 +274,8 @@ public class DelayedWrite<T extends WriteResultForBucket> extends DelayedOperati
         @Override
         public String toString() {
             return "DelayedBucketStatus{"
-                    + "requiredOffset="
-                    + requiredOffset
+                    + "waitForSyncIndex="
+                    + waitForSyncIndex
                     + ", writeResultForBucket="
                     + writeResultForBucket
                     + ", acksPending="

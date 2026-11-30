@@ -20,6 +20,7 @@ package org.apache.fluss.flink;
 import org.apache.fluss.config.FlussConfigUtils;
 import org.apache.fluss.flink.sink.shuffle.DistributionMode;
 import org.apache.fluss.flink.utils.FlinkConversions;
+import org.apache.fluss.rpc.protocol.ReadMode;
 
 import org.apache.flink.configuration.ConfigOption;
 import org.apache.flink.configuration.ConfigOptions;
@@ -161,6 +162,15 @@ public class FlinkConnectorOptions {
     // --------------------------------------------------------------------------------------------
     // Scan specific options
     // --------------------------------------------------------------------------------------------
+
+    public static final ConfigOption<ReadMode> SCAN_READ_MODE =
+            ConfigOptions.key("scan.read-mode")
+                    .enumType(ReadMode.class)
+                    .defaultValue(ReadMode.HIGH_WATERMARK)
+                    .withDescription(
+                            "Visibility mode for Fluss scans. SYNC_INDEX waits for synchronous "
+                                    + "secondary indexes and is supported for streaming primary-key "
+                                    + "scans in full startup mode without a lake source.");
 
     public static final ConfigOption<ScanStartupMode> SCAN_STARTUP_MODE =
             ConfigOptions.key("scan.startup.mode")

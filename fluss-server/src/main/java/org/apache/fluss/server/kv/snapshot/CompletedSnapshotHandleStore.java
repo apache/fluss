@@ -47,6 +47,16 @@ public interface CompletedSnapshotHandleStore {
             CompletedSnapshotHandle completedSnapshotHandle)
             throws Exception;
 
+    /** Publishes one SYNC snapshot and its anchor at the recovery-selection commit point. */
+    default void commitSyncSnapshot(
+            TableBucket bucket,
+            CompletedSnapshotHandle snapshot,
+            long previousSnapshotId,
+            int expectedLeaderEpoch)
+            throws Exception {
+        throw new UnsupportedOperationException("Atomic SYNC snapshot commit is unavailable.");
+    }
+
     /** Advances recovery selection independently of ordinary reference registration. */
     void updateRecoverySnapshot(
             TableBucket bucket,
@@ -63,6 +73,12 @@ public interface CompletedSnapshotHandleStore {
      * @throws Exception if removing the handle failed
      */
     void remove(TableBucket tableBucket, long snapshotId) throws Exception;
+
+    /** Removes a SYNC snapshot only while its cleanup decision still matches recovery selection. */
+    default void removeIfRecoverySelected(
+            TableBucket bucket, long snapshotId, long expectedRecoverySnapshotId) throws Exception {
+        throw new UnsupportedOperationException("Fenced SYNC snapshot removal is unavailable.");
+    }
 
     /**
      * Get the snapshot handle for the given snapshot id of the given table bucket.

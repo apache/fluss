@@ -21,6 +21,8 @@ import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.utils.IOUtils;
 
+import javax.annotation.Nullable;
+
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.Objects;
@@ -42,12 +44,36 @@ public class CompletedSnapshotHandle {
     private final long snapshotId;
     private final FsPath metadataFilePath;
     private final long logOffset;
+    @Nullable private final Long syncIndexPushedOffset;
+    @Nullable private final Long syncReadableSnapshotId;
+    @Nullable private final Long syncReaderStartOffset;
 
     public CompletedSnapshotHandle(long snapshotId, FsPath metadataFilePath, long logOffset) {
+        this(snapshotId, metadataFilePath, logOffset, null);
+    }
+
+    public CompletedSnapshotHandle(
+            long snapshotId,
+            FsPath metadataFilePath,
+            long logOffset,
+            @Nullable Long syncIndexPushedOffset) {
+        this(snapshotId, metadataFilePath, logOffset, syncIndexPushedOffset, null, null);
+    }
+
+    public CompletedSnapshotHandle(
+            long snapshotId,
+            FsPath metadataFilePath,
+            long logOffset,
+            @Nullable Long syncIndexPushedOffset,
+            @Nullable Long syncReadableSnapshotId,
+            @Nullable Long syncReaderStartOffset) {
         checkNotNull(metadataFilePath);
         this.snapshotId = snapshotId;
         this.metadataFilePath = metadataFilePath;
         this.logOffset = logOffset;
+        this.syncIndexPushedOffset = syncIndexPushedOffset;
+        this.syncReadableSnapshotId = syncReadableSnapshotId;
+        this.syncReaderStartOffset = syncReaderStartOffset;
     }
 
     public CompletedSnapshot retrieveCompleteSnapshot() throws IOException {
@@ -77,6 +103,22 @@ public class CompletedSnapshotHandle {
 
     public long getLogOffset() {
         return logOffset;
+    }
+
+    @Nullable
+    public Long getSyncIndexPushedOffset() {
+        return syncIndexPushedOffset;
+    }
+
+    @Nullable
+    public Long getSyncReadableSnapshotId() {
+        return syncReadableSnapshotId;
+    }
+
+    /** Null for legacy metadata, or zero when the reader must start from the beginning of WAL. */
+    @Nullable
+    public Long getSyncReaderStartOffset() {
+        return syncReaderStartOffset;
     }
 
     public long getSnapshotId() {

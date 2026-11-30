@@ -35,14 +35,24 @@ public class TabletState {
 
     private final long flushedLogOffset;
     @Nullable private final Long rowCount;
+    @Nullable private final Long allIndexPushedOffset;
     @Nullable private final List<AutoIncIDRange> autoIncIDRanges;
 
     public TabletState(
             long flushedLogOffset,
             @Nullable Long rowCount,
             @Nullable List<AutoIncIDRange> autoIncIDRanges) {
+        this(flushedLogOffset, rowCount, null, autoIncIDRanges);
+    }
+
+    public TabletState(
+            long flushedLogOffset,
+            @Nullable Long rowCount,
+            @Nullable Long allIndexPushedOffset,
+            @Nullable List<AutoIncIDRange> autoIncIDRanges) {
         this.flushedLogOffset = flushedLogOffset;
         this.rowCount = rowCount;
+        this.allIndexPushedOffset = allIndexPushedOffset;
         this.autoIncIDRanges = autoIncIDRanges;
     }
 
@@ -53,6 +63,15 @@ public class TabletState {
     @Nullable
     public Long getRowCount() {
         return rowCount;
+    }
+
+    /**
+     * Returns the minimum exclusive next WAL offset across all indexes, including ASYNC indexes,
+     * captured for replay and WAL retention. Null when index progress is not applicable.
+     */
+    @Nullable
+    public Long getAllIndexPushedOffset() {
+        return allIndexPushedOffset;
     }
 
     @Nullable
@@ -67,6 +86,8 @@ public class TabletState {
                 + flushedLogOffset
                 + ", rowCount="
                 + rowCount
+                + ", indexPushedOffset="
+                + allIndexPushedOffset
                 + ", autoIncIDRanges="
                 + autoIncIDRanges
                 + '}';

@@ -18,6 +18,7 @@
 package org.apache.fluss.flink.procedure;
 
 import org.apache.fluss.client.admin.Admin;
+import org.apache.fluss.metadata.TablePath;
 
 import org.apache.flink.table.procedures.Procedure;
 
@@ -29,5 +30,27 @@ public abstract class ProcedureBase implements Procedure {
     void withContext(FlussProcedureContext context) {
         this.flussProcedureContext = context;
         this.admin = context.getAdmin();
+    }
+
+    static TablePath parseTablePath(String table, String defaultDatabase) {
+        if (table == null) {
+            throw new IllegalArgumentException("Table identifier must not be null.");
+        }
+        String[] identifiers = table.trim().split("\\.", -1);
+        TablePath tablePath;
+        if (identifiers.length == 1 && !identifiers[0].trim().isEmpty()) {
+            tablePath = TablePath.of(defaultDatabase, identifiers[0].trim());
+        } else if (identifiers.length == 2
+                && !identifiers[0].trim().isEmpty()
+                && !identifiers[1].trim().isEmpty()) {
+            tablePath = TablePath.of(identifiers[0].trim(), identifiers[1].trim());
+        } else {
+            throw new IllegalArgumentException(
+                    "Table identifier must be in the form 'table' or 'database.table', but was '"
+                            + table
+                            + "'.");
+        }
+        tablePath.validate();
+        return tablePath;
     }
 }

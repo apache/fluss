@@ -20,6 +20,8 @@ package org.apache.fluss.client.table;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.client.FlussConnection;
 import org.apache.fluss.client.lookup.Lookup;
+import org.apache.fluss.client.lookup.Lookuper;
+import org.apache.fluss.client.lookup.SecondaryIndexLookuper;
 import org.apache.fluss.client.lookup.TableLookup;
 import org.apache.fluss.client.metadata.ClientSchemaGetter;
 import org.apache.fluss.client.table.scanner.Scan;
@@ -30,9 +32,11 @@ import org.apache.fluss.client.table.writer.TableAppend;
 import org.apache.fluss.client.table.writer.TableBulkLoad;
 import org.apache.fluss.client.table.writer.TableUpsert;
 import org.apache.fluss.client.table.writer.Upsert;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.utils.IndexTableUtils;
 
 import static org.apache.fluss.utils.Preconditions.checkState;
 
@@ -87,10 +91,39 @@ public class FlussTable implements Table {
     @Override
     public Upsert newUpsert() {
         checkState(
+                !tableInfo.isIndexTable(),
+                "Table %s is an internal secondary index table and doesn't support public UpsertWriter.",
+                tablePath);
+        checkState(
                 hasPrimaryKey,
                 "Table %s is not a Primary Key Table and doesn't support UpsertWriter.",
                 tablePath);
         return new TableUpsert(tablePath, tableInfo, conn.getOrCreateWriterClient());
+    }
+
+    /** The returned lookuper can be reused by concurrent callers. */
+    @Override
+    public Lookuper getSecondaryIndexLookuper(String indexName) {
+        Schema mainSchema = tableInfo.getSchema();
+        Schema.Index index = findIndexOrThrow(mainSchema, tablePath, indexName);
+        TablePath indexTablePath = IndexTableUtils.indexTablePath(tablePath, indexName);
+        return SecondaryIndexLookuper.create(
+                mainSchema,
+                index.getColumnNames(),
+                conn.getTable(indexTablePath),
+                this.newLookup().createLookuper(),
+                conn.getOrCreateLookupClient());
+    }
+
+    private static Schema.Index findIndexOrThrow(
+            Schema schema, TablePath tablePath, String indexName) {
+        for (Schema.Index i : schema.getIndexes()) {
+            if (i.getIndexName().equals(indexName)) {
+                return i;
+            }
+        }
+        throw new IllegalArgumentException(
+                "Unknown secondary index '" + indexName + "' on table " + tablePath);
     }
 
     @Override

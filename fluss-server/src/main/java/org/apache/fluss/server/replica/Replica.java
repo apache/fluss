@@ -33,9 +33,11 @@ import org.apache.fluss.exception.LogStorageException;
 import org.apache.fluss.exception.NonPrimaryKeyTableException;
 import org.apache.fluss.exception.NotEnoughReplicasException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.exception.TooManyScannersException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.ChangelogImage;
+import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
@@ -59,6 +61,11 @@ import org.apache.fluss.rpc.util.PredicateMessageUtils;
 import org.apache.fluss.server.SequenceIDCounter;
 import org.apache.fluss.server.coordinator.CoordinatorContext;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
+import org.apache.fluss.server.entity.PutIndexDataForBucket;
+import org.apache.fluss.server.index.IndexPartitionTombstoneFilter;
+import org.apache.fluss.server.index.IndexReplicationApplier;
+import org.apache.fluss.server.index.IndexReplicationManager;
+import org.apache.fluss.server.index.IndexReplicationSupervisor;
 import org.apache.fluss.server.kv.KvManager;
 import org.apache.fluss.server.kv.KvRecoverHelper;
 import org.apache.fluss.server.kv.KvStateLookupResult;
@@ -76,11 +83,11 @@ import org.apache.fluss.server.kv.snapshot.CompletedSnapshot;
 import org.apache.fluss.server.kv.snapshot.KvFileHandleAndLocalPath;
 import org.apache.fluss.server.kv.snapshot.KvSnapshotDataDownloader;
 import org.apache.fluss.server.kv.snapshot.KvSnapshotDownloadSpec;
-import org.apache.fluss.server.kv.snapshot.KvSnapshotHandle;
 import org.apache.fluss.server.kv.snapshot.KvTabletSnapshotTarget;
 import org.apache.fluss.server.kv.snapshot.PeriodicSnapshotManager;
 import org.apache.fluss.server.kv.snapshot.RocksIncrementalSnapshot;
 import org.apache.fluss.server.kv.snapshot.SnapshotContext;
+import org.apache.fluss.server.kv.snapshot.TabletState;
 import org.apache.fluss.server.log.FetchDataInfo;
 import org.apache.fluss.server.log.FetchIsolation;
 import org.apache.fluss.server.log.FetchParams;
@@ -95,7 +102,6 @@ import org.apache.fluss.server.log.LogReadInfo;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.log.checkpoint.OffsetCheckpointFile;
 import org.apache.fluss.server.log.remote.RemoteLogManager;
-import org.apache.fluss.server.metadata.ServerMetadataCache;
 import org.apache.fluss.server.metadata.TabletServerMetadataCache;
 import org.apache.fluss.server.metrics.group.BucketMetricGroup;
 import org.apache.fluss.server.metrics.group.TableMetricGroup;
@@ -114,6 +120,7 @@ import org.apache.fluss.utils.ByteArraySlice;
 import org.apache.fluss.utils.CloseableRegistry;
 import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.IOUtils;
+import org.apache.fluss.utils.IndexTableUtils;
 import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.function.FunctionWithException;
 import org.apache.fluss.utils.types.Tuple2;
@@ -141,6 +148,8 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -180,7 +189,7 @@ public final class Replica {
     private final CloseableRegistry closeableRegistry;
 
     private final IntSupplier minInSyncReplicasSupplier;
-    private final ServerMetadataCache metadataCache;
+    private final TabletServerMetadataCache metadataCache;
     private final FatalErrorHandler fatalErrorHandler;
     private final BucketMetricGroup bucketMetricGroup;
 
@@ -191,6 +200,8 @@ public final class Replica {
     private final int localTabletServerId;
     private final DelayedOperationManager<DelayedWrite<?>> delayedWriteManager;
     private final DelayedOperationManager<DelayedFetchLog> delayedFetchLogManager;
+    private final Executor ioExecutor;
+    private final AtomicBoolean delayedFetchCompletionScheduled = new AtomicBoolean();
     /** The manger to manger the isr expand and shrink. */
     private final AdjustIsrManager adjustIsrManager;
 
@@ -233,12 +244,19 @@ public final class Replica {
     private volatile @Nullable CloseableRegistry closeableRegistryForKv;
     private @Nullable PeriodicSnapshotManager kvSnapshotManager;
 
-    /**
-     * Server-wide {@link ScannerManager}. Active sessions for this bucket are closed in {@link
-     * #dropKv()} under the {@code leaderIsrUpdateLock} write lock; {@link #openScan} registers
-     * under the read lock, so registration cannot race a leadership flip.
-     */
+    /** Scanner sessions register under the replica read lock and close under its write lock. */
     private final ScannerManager scannerManager;
+
+    @Nullable private final IndexReplicationSupervisor indexReplicationSupervisor;
+    @Nullable private volatile IndexReplicationLag indexReplicationLag;
+    @Nullable private final IndexReplicationApplier indexReplicationApplier;
+
+    private volatile boolean hasSyncIndexes;
+    private volatile boolean detachedIndex;
+    /** SYNC index progress used by PutKv acknowledgements and SYNC_INDEX reads. */
+    private volatile long syncIndexPushedOffset;
+    /** Conservative all-index replay floor, persisted in snapshots and restored on startup. */
+    private volatile long allIndexPushedOffset;
 
     // ------- metrics
     private Counter isrShrinks;
@@ -268,7 +286,9 @@ public final class Replica {
             String remoteDataDir,
             Clock clock,
             RemoteLogManager remoteLogManager,
-            ScannerManager scannerManager)
+            ScannerManager scannerManager,
+            Executor ioExecutor,
+            IndexReplicationManager indexReplicationManager)
             throws Exception {
         this.physicalPath = physicalPath;
         this.tableBucket = tableBucket;
@@ -280,6 +300,7 @@ public final class Replica {
         this.localTabletServerId = localTabletServerId;
         this.delayedWriteManager = delayedWriteManager;
         this.delayedFetchLogManager = delayedFetchLogManager;
+        this.ioExecutor = checkNotNull(ioExecutor, "ioExecutor");
         this.adjustIsrManager = adjustIsrManager;
         this.fatalErrorHandler = fatalErrorHandler;
         this.bucketMetricGroup = bucketMetricGroup;
@@ -305,6 +326,19 @@ public final class Replica {
         this.clock = clock;
         this.remoteLogManager = remoteLogManager;
         this.scannerManager = checkNotNull(scannerManager, "scannerManager");
+        this.indexReplicationApplier =
+                tableInfo.isIndexTable()
+                        ? new IndexReplicationApplier(
+                                tableInfo, tableBucket, metadataCache, schemaGetter)
+                        : null;
+        List<Schema.Index> secondaryIndexes = tableInfo.getSchema().getIndexes();
+        this.indexReplicationSupervisor =
+                secondaryIndexes.isEmpty()
+                        ? null
+                        : indexReplicationManager.createSupervisor(tableBucket);
+        this.hasSyncIndexes = hasSyncIndexes(secondaryIndexes);
+        this.syncIndexPushedOffset = hasSyncIndexes ? 0L : -1L;
+        this.allIndexPushedOffset = secondaryIndexes.isEmpty() ? -1L : 0L;
         registerMetrics();
     }
 
@@ -407,6 +441,14 @@ public final class Replica {
 
     public long getLogHighWatermark() {
         return logTablet.getHighWatermark();
+    }
+
+    /** Returns the high watermark reported by the requested fetch isolation. */
+    public long getFetchHighWatermark(FetchIsolation isolation) {
+        long highWatermark = getLogHighWatermark();
+        return isolation == FetchIsolation.SYNC_INDEX && hasSyncIndexes
+                ? Math.min(highWatermark, syncIndexPushedOffset)
+                : highWatermark;
     }
 
     public TableBucket getTableBucket() {
@@ -639,6 +681,8 @@ public final class Replica {
 
     /** Delete the replica including drop the kv and log. */
     public void delete() {
+        indexReplicationLag = null;
+        stopIndexReplication();
         // need to hold the lock to prevent appendLog, putKv from hitting I/O exceptions due
         // to log/kv being deleted
         inWriteLock(
@@ -664,6 +708,19 @@ public final class Replica {
                 });
     }
 
+    /** Returns offsets for determining completion of the selected fetch isolation. */
+    public LogOffsetSnapshot fetchOffsetSnapshot(FetchParams params) throws IOException {
+        return inReadLock(
+                leaderIsrUpdateLock,
+                () -> {
+                    LogTablet logTablet = localLogOrThrow(params.fetchOnlyLeader());
+                    return params.isolation() == FetchIsolation.SYNC_INDEX
+                            ? logTablet.fetchOffsetSnapshot(
+                                    getFetchHighWatermark(params.isolation()))
+                            : logTablet.fetchOffsetSnapshot();
+                });
+    }
+
     // -------------------------------------------------------------------------------------------
 
     private void onBecomeNewLeader(@Nullable KvRecovery recovery) {
@@ -675,12 +732,18 @@ public final class Replica {
         }
 
         if (isKvTable()) {
-            // if it's become new leader, we must
-            // first destroy the old kv tablet
-            // if exist. Otherwise, it'll use still the old kv tablet which will cause data loss
+            // Install the index compaction filter when opening RocksDB.
+            stopIndexReplication();
+            IndexPartitionTombstoneFilter indexPartitionTombstoneFilter =
+                    IndexPartitionTombstoneFilter.forIndexTable(tableInfo, metadataCache);
+            indexReplicationLag = null;
+            if (!tableInfo.getSchema().getIndexes().isEmpty()) {
+                syncIndexPushedOffset = hasSyncIndexes ? 0L : -1L;
+                allIndexPushedOffset = 0L;
+            }
             dropKv();
-            // now, we can create a new kv tablet
-            createKv(checkNotNull(recovery));
+            createKv(checkNotNull(recovery), indexPartitionTombstoneFilter);
+            startIndexReplicationForLeader();
         }
 
         updateLeaderEndOffsetSnapshot();
@@ -711,6 +774,9 @@ public final class Replica {
     }
 
     private void onBecomeNewFollower(int standbyReplica) {
+        indexReplicationLag = null;
+        stopIndexReplication();
+
         if (isKvTable()) {
             boolean isNowStandby = (standbyReplica == localTabletServerId);
             boolean wasLeader = isLeader();
@@ -746,8 +812,32 @@ public final class Replica {
     public void updateTableInfo(TableInfo tableInfo) {
         TableInfo oldTableInfo = this.tableInfo;
         TableInfo newTableInfo = checkNotNull(tableInfo, "tableInfo");
+        if (indexReplicationSupervisor != null
+                && newTableInfo.getSchemaId() < oldTableInfo.getSchemaId()) {
+            return;
+        }
         boolean wasDataLakeEnabled = isDataLakeEnabled();
+        boolean indexesChanged =
+                indexReplicationSupervisor != null
+                        && !oldTableInfo
+                                .getSchema()
+                                .getIndexes()
+                                .equals(newTableInfo.getSchema().getIndexes());
+        if (indexesChanged) {
+            stopIndexReplication();
+        }
         this.tableInfo = newTableInfo;
+        if (indexesChanged) {
+            boolean previouslyHadSyncIndexes = hasSyncIndexes;
+            hasSyncIndexes = hasSyncIndexes(newTableInfo.getSchema().getIndexes());
+            if (isLeader()) {
+                startIndexReplicationForLeader();
+                delayedWriteManager.checkAndComplete(new DelayedTableBucketKey(tableBucket));
+                if (previouslyHadSyncIndexes && !hasSyncIndexes) {
+                    scheduleDelayedFetchCompletion();
+                }
+            }
+        }
         logTablet.applyTableConfig(newTableInfo.getTableConfig());
 
         boolean isDataLakeEnabled = isDataLakeEnabled();
@@ -761,6 +851,19 @@ public final class Replica {
         }
 
         logTableConfigChanges(oldTableInfo, newTableInfo);
+    }
+
+    /** Marks a physical Index Table detached after observing removal on its exact main table. */
+    void updateIndexOwner(TableInfo mainTable) {
+        if (tableInfo.getMainTableId().isPresent()
+                && tableInfo.getMainTableId().getAsLong() == mainTable.getTableId()
+                && !IndexTableUtils.isDeclaredIndexTable(mainTable, physicalPath.getTablePath())) {
+            detachedIndex = true;
+        }
+    }
+
+    private static boolean hasSyncIndexes(List<Schema.Index> indexes) {
+        return indexes.stream().anyMatch(index -> index.getVisibility() == IndexVisibility.SYNC);
     }
 
     private void logTableConfigChanges(TableInfo oldTableInfo, TableInfo newTableInfo) {
@@ -784,11 +887,29 @@ public final class Replica {
         }
     }
 
-    private void createKv(KvRecovery recovery) {
+    private TabletState augmentTabletState(TabletState base) {
+        if (tableInfo.getSchema().getIndexes().isEmpty()) {
+            return base;
+        }
+        long currentOffset = allIndexPushedOffset;
+        if (currentOffset < 0) {
+            throw new IllegalStateException(
+                    "Indexed main table "
+                            + tableBucket
+                            + " has invalid allIndexPushedOffset "
+                            + currentOffset);
+        }
+        return new TabletState(
+                base.getFlushedLogOffset(),
+                base.getRowCount(),
+                currentOffset,
+                base.getAutoIncIDRanges());
+    }
+
+    private void createKv(
+            KvRecovery recovery, @Nullable IndexPartitionTombstoneFilter indexFilter) {
         try {
-            // create a closeable registry for the closable related to kv
             closeableRegistryForKv = new CloseableRegistry();
-            // resister the closeable registry for kv
             closeableRegistry.registerCloseable(closeableRegistryForKv);
         } catch (IOException e) {
             LOG.warn(
@@ -797,7 +918,6 @@ public final class Replica {
                     e);
         }
 
-        // init kv tablet and get the snapshot it uses to init if have any
         Optional<CompletedSnapshot> snapshotUsed = Optional.empty();
         Exception lastError = null;
         for (int i = 1; i <= INIT_KV_TABLET_MAX_RETRY_TIMES; i++) {
@@ -805,7 +925,7 @@ public final class Replica {
                 if (i > 1) {
                     recovery = prepareKvRecovery();
                 }
-                snapshotUsed = initKvTablet(recovery);
+                snapshotUsed = initKvTablet(recovery, indexFilter);
                 lastError = null;
                 break;
             } catch (Exception e) {
@@ -888,12 +1008,110 @@ public final class Replica {
         }
     }
 
+    @Nullable
+    IndexReplicationLag indexReplicationLag() {
+        return isLeader() ? indexReplicationLag : null;
+    }
+
+    private void updateIndexReplicationLag() {
+        IndexReplicationLag lag = indexReplicationLag;
+        if (lag != null) {
+            lag.update(getLogHighWatermark(), syncIndexPushedOffset, allIndexPushedOffset);
+        }
+    }
+
+    void retryDeferredIndexReplication(IndexReplicationSupervisor.MetadataRetry retry) {
+        if (indexReplicationSupervisor != null && indexReplicationSupervisor.isAwaitingMetadata()) {
+            startIndexReplication(retry);
+        }
+    }
+
+    private void startIndexReplicationForLeader() {
+        if (tableInfo.getSchema().getIndexes().isEmpty()) {
+            indexReplicationLag = null;
+            return;
+        }
+        indexReplicationLag =
+                new IndexReplicationLag(
+                        tableBucket,
+                        clock,
+                        hasSyncIndexes,
+                        getLogHighWatermark(),
+                        syncIndexPushedOffset,
+                        allIndexPushedOffset);
+        startIndexReplication(null);
+    }
+
+    private void startIndexReplication(@Nullable IndexReplicationSupervisor.MetadataRetry retry) {
+        indexReplicationSupervisor.start(
+                tableInfo,
+                logTablet,
+                schemaGetter,
+                this::advanceIndexProgress,
+                allIndexPushedOffset,
+                retry);
+    }
+
+    void stopIndexReplication() {
+        if (indexReplicationSupervisor != null) {
+            indexReplicationSupervisor.stop();
+        }
+    }
+
+    // The active replicator publishes progress while holding its lifecycle lock.
+    void advanceIndexProgress(long syncIndexOffset, long allIndexOffset) {
+        boolean syncAdvanced = hasSyncIndexes && syncIndexOffset > syncIndexPushedOffset;
+        if (syncAdvanced) {
+            syncIndexPushedOffset = syncIndexOffset;
+        }
+        if (allIndexOffset > allIndexPushedOffset) {
+            allIndexPushedOffset = allIndexOffset;
+        }
+        updateIndexReplicationLag();
+        if (syncAdvanced) {
+            delayedWriteManager.checkAndComplete(new DelayedTableBucketKey(tableBucket));
+            scheduleDelayedFetchCompletion();
+        }
+    }
+
+    private void scheduleDelayedFetchCompletion() {
+        // Fetch completion must run outside the replicator lock: demotion holds the
+        // replica lock while closing the replicator, reversing the lock order otherwise.
+        if (delayedFetchCompletionScheduled.compareAndSet(false, true)) {
+            try {
+                ioExecutor.execute(
+                        () -> {
+                            // Re-arm before checking so concurrent progress can schedule a wakeup.
+                            delayedFetchCompletionScheduled.set(false);
+                            delayedFetchLogManager.checkAndComplete(
+                                    new DelayedTableBucketKey(tableBucket));
+                        });
+            } catch (RejectedExecutionException e) {
+                delayedFetchCompletionScheduled.set(false);
+                LOG.debug("Unable to schedule delayed fetch completion for {}", tableBucket, e);
+            }
+        }
+    }
+
+    public boolean hasSyncIndexes() {
+        return hasSyncIndexes;
+    }
+
+    public long getSyncIndexPushedOffset() {
+        return syncIndexPushedOffset;
+    }
+
+    public long getAllIndexPushedOffset() {
+        return allIndexPushedOffset;
+    }
+
     /**
      * Init kv tablet from snapshot if any or just from log.
      *
      * @return the snapshot used to init kv tablet, empty if no any snapshot.
      */
-    private Optional<CompletedSnapshot> initKvTablet(KvRecovery recovery) {
+    private Optional<CompletedSnapshot> initKvTablet(
+            KvRecovery recovery, @Nullable IndexPartitionTombstoneFilter indexFilter) {
         checkNotNull(kvManager);
         TableConfig tableConfig = getTableConfig();
         long startTime = clock.milliseconds();
@@ -928,6 +1146,9 @@ public final class Replica {
                         tableBucket,
                         physicalPath);
                 CompletedSnapshot completedSnapshot = optCompletedSnapshot.get();
+                if (!tableInfo.getSchema().getIndexes().isEmpty()) {
+                    completedSnapshot.validateIndexProgress(hasSyncIndexes);
+                }
                 // always create a new dir for the kv tablet
                 File tabletDir =
                         kvManager.createTabletDir(
@@ -936,13 +1157,16 @@ public final class Replica {
                 downloadKvSnapshots(completedSnapshot, tabletDir.toPath());
 
                 // as we have downloaded kv files into the tablet dir, now, we can load it
-                kvTablet = kvManager.loadKv(tabletDir, schemaGetter, this::onKvFlushComplete);
+                kvTablet =
+                        kvManager.loadKv(
+                                tabletDir, schemaGetter, this::onKvFlushComplete, indexFilter);
 
                 checkNotNull(kvTablet, "kv tablet should not be null.");
                 restoreStartOffset = completedSnapshot.getLogOffset();
                 if (recovery.initializeLocalLog) {
                     logManager.initializeEmptyLocalTail(tableBucket, restoreStartOffset);
                 }
+                restoreIndexProgress(completedSnapshot);
                 rowCount =
                         supportsExactRowCount(tableConfig) ? completedSnapshot.getRowCount() : null;
                 // currently, we only support one auto-increment column.
@@ -952,7 +1176,6 @@ public final class Replica {
                         "No snapshot found for {} of {}, restore from log.",
                         tableBucket,
                         physicalPath);
-
                 // Rebuild state in a fresh directory, as with snapshot recovery.
                 // Recovery retries can reuse the tablet opened by the first attempt.
                 if (kvTablet == null) {
@@ -967,7 +1190,8 @@ public final class Replica {
                                 schemaGetter,
                                 tableConfig,
                                 arrowCompressionInfo,
-                                this::onKvFlushComplete);
+                                this::onKvFlushComplete,
+                                indexFilter);
 
                 rowCount =
                         isHistoricalPartition()
@@ -983,7 +1207,11 @@ public final class Replica {
                 autoIncIDRange = null;
             }
 
-            logTablet.updateMinRetainOffset(restoreStartOffset);
+            logTablet.updateMinRetainOffset(
+                    optCompletedSnapshot.isPresent()
+                            ? snapshotContext.getMinRetainLogOffset(
+                                    optCompletedSnapshot.get(), hasSyncIndexes)
+                            : restoreStartOffset);
             if (isHistoricalPartition()) {
                 checkNotNull(kvTablet, "kv tablet should not be null.")
                         .advanceHistoricalCleanupOffset(restoreStartOffset);
@@ -1013,6 +1241,17 @@ public final class Replica {
         return optCompletedSnapshot;
     }
 
+    private void restoreIndexProgress(CompletedSnapshot snapshot) {
+        Long indexPushedOffset = snapshot.getAllIndexPushedOffset();
+        if (indexPushedOffset == null || tableInfo.getSchema().getIndexes().isEmpty()) {
+            return;
+        }
+        if (hasSyncIndexes) {
+            syncIndexPushedOffset = snapshot.getSyncIndexPushedOffsetOrAll();
+        }
+        allIndexPushedOffset = indexPushedOffset;
+    }
+
     private void downloadKvSnapshots(CompletedSnapshot completedSnapshot, Path kvTabletDir)
             throws IOException {
         Path kvDbPath = kvTabletDir.resolve(RocksDBKvBuilder.DB_INSTANCE_DIR_STRING);
@@ -1025,7 +1264,7 @@ public final class Replica {
         try {
             kvSnapshotDataDownloader.transferAllDataToDirectory(downloadSpec, closeableRegistry);
         } catch (Exception e) {
-            if (isSnapshotDataNotExists(e, downloadSpec)) {
+            if (completedSnapshot.isSnapshotFileMissing(e)) {
                 try {
                     snapshotContext.handleSnapshotBroken(completedSnapshot);
                 } catch (Exception t) {
@@ -1040,26 +1279,6 @@ public final class Replica {
                 completedSnapshot,
                 kvDbPath,
                 end - start);
-    }
-
-    private static boolean isSnapshotDataNotExists(
-            Throwable throwable, KvSnapshotDownloadSpec downloadSpec) {
-        if (!CompletedSnapshot.isSnapshotDataNotExists(throwable)) {
-            return false;
-        }
-
-        List<KvFileHandleAndLocalPath> fileHandles = new ArrayList<>();
-        KvSnapshotHandle handle = downloadSpec.getKvSnapshotHandle();
-        fileHandles.addAll(handle.getSharedKvFileHandles());
-        fileHandles.addAll(handle.getPrivateFileHandles());
-
-        for (KvFileHandleAndLocalPath fileHandle : fileHandles) {
-            FsPath filePath = new FsPath(fileHandle.getKvFileHandle().getFilePath());
-            if (CompletedSnapshot.isSnapshotDataNotExists(throwable, filePath)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private KvRecovery prepareKvRecovery() {
@@ -1188,7 +1407,6 @@ public final class Replica {
 
     private void startPeriodicKvSnapshot(@Nullable CompletedSnapshot completedSnapshot) {
         checkNotNull(kvTablet);
-        KvTabletSnapshotTarget kvTabletSnapshotTarget;
         try {
             // get the snapshot reporter to report the completed snapshot
             CompletedKvSnapshotCommitter completedKvSnapshotCommitter =
@@ -1199,11 +1417,17 @@ public final class Replica {
             RocksIncrementalSnapshot rocksIncrementalSnapshot;
             long lastCompletedSnapshotId = -1;
             long lastCompletedSnapshotLogOffset = 0;
+            Long lastCompletedSnapshotIndexPushedOffset = null;
+            Long lastCompletedSnapshotSyncIndexPushedOffset = null;
             long snapshotSize = 0L;
             Map<Long, Collection<KvFileHandleAndLocalPath>> uploadedSstFiles = new HashMap<>();
             if (completedSnapshot != null) {
                 lastCompletedSnapshotId = completedSnapshot.getSnapshotID();
                 lastCompletedSnapshotLogOffset = completedSnapshot.getLogOffset();
+                lastCompletedSnapshotIndexPushedOffset =
+                        completedSnapshot.getAllIndexPushedOffset();
+                lastCompletedSnapshotSyncIndexPushedOffset =
+                        completedSnapshot.getSyncIndexPushedOffsetOrAll();
                 snapshotSize = completedSnapshot.getSnapshotSize();
                 uploadedSstFiles.put(
                         completedSnapshot.getSnapshotID(),
@@ -1228,7 +1452,7 @@ public final class Replica {
             FsPath remoteKvTabletDir =
                     FlussPaths.remoteKvTabletDir(remoteKvDir, physicalPath, tableBucket);
 
-            kvTabletSnapshotTarget =
+            KvTabletSnapshotTarget kvTabletSnapshotTarget =
                     new KvTabletSnapshotTarget(
                             tableBucket,
                             completedKvSnapshotCommitter,
@@ -1239,11 +1463,16 @@ public final class Replica {
                             snapshotContext.getAsyncOperationsThreadPool(),
                             closeableRegistryForKv,
                             snapshotIDCounter,
-                            kvTablet::getTabletState,
+                            () -> augmentTabletState(kvTablet.getTabletState()),
+                            hasSyncIndexes
+                                    ? () -> hasSyncIndexes ? syncIndexPushedOffset : null
+                                    : null,
                             logTablet::updateMinRetainOffset,
                             leaderEpoch,
                             coordinatorEpochSupplier,
                             lastCompletedSnapshotLogOffset,
+                            lastCompletedSnapshotIndexPushedOffset,
+                            lastCompletedSnapshotSyncIndexPushedOffset,
                             snapshotSize);
             this.kvSnapshotManager =
                     PeriodicSnapshotManager.create(
@@ -1347,15 +1576,19 @@ public final class Replica {
                                         "Leader not local for bucket %s on tabletServer %d",
                                         tableBucket, localTabletServerId));
                     }
+                    if (tableInfo.isIndexTable()) {
+                        throw new InvalidTableException(
+                                "Put-kv request must not target a system-managed Index Table.");
+                    }
                     if (isHistoricalPartition()) {
                         throw new InvalidPartitionException(
                                 "Normal write request must not target a historical partition.");
                     }
 
-                    validateInSyncReplicaSize(requiredAcks);
                     KvTablet kv = this.kvTablet;
                     checkNotNull(
                             kv, "KvTablet for the replica to put kv records shouldn't be null.");
+                    validateInSyncReplicaSize(requiredAcks);
                     LogAppendInfo logAppendInfo;
                     try {
                         logAppendInfo = kv.putAsLeader(kvRecords, targetColumns, mergeMode);
@@ -1368,6 +1601,38 @@ public final class Replica {
                     // we may need to increment high watermark.
                     maybeIncrementLeaderHW(logTablet, clock.milliseconds());
                     return logAppendInfo;
+                });
+    }
+
+    /** Applies one internal secondary-index window using application-level progress. */
+    public long putIndexRecordsToLeader(PutIndexDataForBucket data, int requiredAcks)
+            throws Exception {
+        return inReadLock(
+                leaderIsrUpdateLock,
+                () -> {
+                    if (!isLeader()) {
+                        throw new NotLeaderOrFollowerException(
+                                String.format(
+                                        "Leader not local for bucket %s on tabletServer %d",
+                                        tableBucket, localTabletServerId));
+                    }
+                    if (!tableInfo.isIndexTable()) {
+                        throw new InvalidTableException(
+                                tableBucket + " is not a system-managed Index Table");
+                    }
+                    validateInSyncReplicaSize(requiredAcks);
+                    KvTablet kv =
+                            checkNotNull(
+                                    kvTablet,
+                                    "KvTablet for the Index Table replica must not be null.");
+                    @Nullable
+                    LogAppendInfo appendInfo =
+                            checkNotNull(indexReplicationApplier).apply(kv, data);
+                    if (appendInfo == null) {
+                        return -1L;
+                    }
+                    maybeIncrementLeaderHW(logTablet, clock.milliseconds());
+                    return appendInfo.lastOffset() + 1;
                 });
     }
 
@@ -1613,6 +1878,10 @@ public final class Replica {
                     oldWatermark.get(),
                     newHighWatermark,
                     tableBucket);
+            updateIndexReplicationLag();
+            if (indexReplicationSupervisor != null) {
+                indexReplicationSupervisor.onHighWatermarkAdvanced();
+            }
             return true;
         } else {
             return false;
@@ -1780,6 +2049,12 @@ public final class Replica {
     }
 
     public List<ByteArraySlice> prefixLookup(byte[] prefixKey) {
+        return prefixLookup(prefixKey, 0, false);
+    }
+
+    /** Reads a prefix with a candidate limit; zero preserves unlimited reads. */
+    public List<ByteArraySlice> prefixLookup(
+            byte[] prefixKey, int limit, boolean failOnLimitExceeded) {
         if (!isKvTable()) {
             throw new NonPrimaryKeyTableException(
                     "Try to do prefix lookup on a non primary key table: " + getTablePath());
@@ -1789,6 +2064,12 @@ public final class Replica {
                 leaderIsrUpdateLock,
                 () -> {
                     try {
+                        if (detachedIndex) {
+                            throw new TableNotExistException(
+                                    "Secondary index table "
+                                            + getTablePath()
+                                            + " has been detached.");
+                        }
                         if (!isLeader()) {
                             throw new NotLeaderOrFollowerException(
                                     String.format(
@@ -1797,7 +2078,7 @@ public final class Replica {
                         }
                         checkNotNull(
                                 kvTablet, "KvTablet for the replica to get key shouldn't be null.");
-                        return kvTablet.prefixLookup(prefixKey);
+                        return kvTablet.prefixLookup(prefixKey, limit, failOnLimitExceeded);
                     } catch (IOException e) {
                         String errorMsg =
                                 String.format(
@@ -2052,7 +2333,7 @@ public final class Replica {
     private long getLatestOffset(int followerServerId) {
         // the request is come from client.
         if (followerServerId < 0) {
-            return logTablet.getHighWatermark();
+            return getLogHighWatermark();
         } else {
             return logTablet.localLogEndOffset();
         }
@@ -2079,7 +2360,7 @@ public final class Replica {
             throws IOException {
         // Note we use the log end offset prior to the read. This ensures that any appends following
         // the fetch do not prevent a follower from coming into sync.
-        long initialHighWatermark = logTablet.getHighWatermark();
+        long initialHighWatermark = getFetchHighWatermark(fetchParams.isolation());
         long initialLogEndOffset = logTablet.localLogEndOffset();
         long initialMinRetainOffset =
                 fetchParams.isFromFollower() && isKvTable() ? logTablet.getMinRetainOffset() : -1L;
@@ -2101,7 +2382,8 @@ public final class Replica {
                             fetchParams.isolation(),
                             fetchParams.minOneMessage(),
                             fetchParams.projection(),
-                            filterContext);
+                            filterContext,
+                            initialHighWatermark);
         } finally {
             // Close readContext eagerly — it is only used for statistics extraction during
             // batch filtering and is NOT referenced by the returned FetchDataInfo records.
