@@ -33,6 +33,7 @@ import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.server.replica.ReplicaManager;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
+import org.apache.fluss.utils.IOUtils;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -70,16 +71,23 @@ public class RebalanceITCase {
 
     @AfterEach
     protected void teardown() throws Exception {
-        admin.cancelRebalance(null).get();
-        FLUSS_CLUSTER_EXTENSION.getZooKeeperClient().deleteRebalanceTask();
-
-        if (admin != null) {
-            admin.close();
+        try {
+            admin.cancelRebalance(null).get();
+            // Running migrations may still be draining after cancellation is accepted.
+            retry(
+                    Duration.ofMinutes(2),
+                    () -> {
+                        Optional<RebalanceProgress> progress =
+                                admin.listRebalanceProgress(null).get();
+                        if (progress.isPresent()) {
+                            assertThat(progress.get().status())
+                                    .isIn(RebalanceStatus.FINAL_STATUSES);
+                        }
+                    });
+            FLUSS_CLUSTER_EXTENSION.getZooKeeperClient().deleteRebalanceTask();
+        } finally {
+            IOUtils.closeAll(admin, conn);
             admin = null;
-        }
-
-        if (conn != null) {
-            conn.close();
             conn = null;
         }
     }
