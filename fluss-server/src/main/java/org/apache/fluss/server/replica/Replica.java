@@ -33,6 +33,7 @@ import org.apache.fluss.exception.LogStorageException;
 import org.apache.fluss.exception.NonPrimaryKeyTableException;
 import org.apache.fluss.exception.NotEnoughReplicasException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
+import org.apache.fluss.exception.PartitionFrozenException;
 import org.apache.fluss.exception.TooManyScannersException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.ChangelogImage;
@@ -229,6 +230,9 @@ public final class Replica {
     private volatile boolean isStandbyReplica = false;
 
     private volatile boolean frozen = false;
+    // A restored zero-offset base can contain data absent from the WAL. Offset coverage alone
+    // cannot prove that such a base has reached the lake.
+    private boolean hasUnloggedBase;
 
     // null if table without pk or haven't become leader
     private volatile @Nullable KvTablet kvTablet;
@@ -538,7 +542,13 @@ public final class Replica {
                                 leaderEpoch = requestLeaderEpoch;
                                 // The write fence is monotonic and must never be cleared by a later
                                 // or duplicate leader notification.
-                                this.frozen |= frozen;
+                                this.frozen |= frozen || data.isFrozen();
+                                if (recovery != null && recovery.snapshot.isPresent()) {
+                                    CompletedSnapshot base = recovery.snapshot.get();
+                                    hasUnloggedBase |=
+                                            base.getLogOffset() == 0
+                                                    && !Long.valueOf(0).equals(base.getRowCount());
+                                }
                                 onBecomeNewLeader(recovery);
                                 leaderReplicaIdOpt.set(localTabletServerId);
                                 // onBecomeNewLeader may recover a KV snapshot, so start the ISR lag
@@ -560,7 +570,7 @@ public final class Replica {
                                         tableBucket);
                             } else if (requestLeaderEpoch == leaderEpoch) {
                                 // Also restore the fence when replaying the current leader state.
-                                this.frozen |= frozen;
+                                this.frozen |= frozen || data.isFrozen();
                                 LOG.info(
                                         "Skipped the become-leader state change for bucket {} since "
                                                 + "it's already the leader with leader epoch {}",
@@ -638,6 +648,7 @@ public final class Replica {
                         throw new FencedLeaderEpochException(errorMessage);
                     }
 
+                    this.frozen |= data.isFrozen();
                     leaderReplicaIdOpt.set(data.getLeader());
                     leaderEpoch = requestLeaderEpoch;
                     bucketEpoch = data.getBucketEpoch();
@@ -1515,53 +1526,44 @@ public final class Replica {
                 });
     }
 
-    /** Freeze leader writes for partition retention. */
-    public void freezeWrites(int expectedLeaderEpoch) {
-        inWriteLock(
-                leaderIsrUpdateLock,
-                () -> {
-                    if (!isLeader()) {
-                        throw new NotLeaderOrFollowerException(
-                                String.format(
-                                        "Leader not local for bucket %s on tabletServer %d",
-                                        tableBucket, localTabletServerId));
-                    }
-                    if (leaderEpoch != expectedLeaderEpoch) {
-                        throw new FencedLeaderEpochException(
-                                String.format(
-                                        "Expected leader epoch %s for bucket %s, but current epoch is %s.",
-                                        expectedLeaderEpoch, tableBucket, leaderEpoch));
-                    }
-                    frozen = true;
-                });
-    }
-
     private void checkNotFrozen() {
         if (frozen) {
-            throw new InvalidPartitionException(
+            throw new PartitionFrozenException(
                     String.format(
                             "Partition %s is frozen and no longer accepts writes.", physicalPath));
         }
     }
 
-    /**
-     * Returns the current leader epoch only while this frozen bucket's entire log is committed to
-     * the data lake.
-     */
-    Optional<Integer> getFrozenTieredLeaderEpoch() {
+    /** Returns whether this frozen leader's entire log is committed to the data lake. */
+    boolean isSafeToDrop() {
         if (!frozen) {
-            return Optional.empty();
+            return false;
         }
         return inReadLock(
                 leaderIsrUpdateLock,
                 () ->
                         frozen
-                                        && isLeader()
-                                        && tableBucket.getPartitionId() != null
-                                        && logTablet.getLakeLogEndOffset()
-                                                >= logTablet.localLogEndOffset()
-                                ? Optional.of(leaderEpoch)
-                                : Optional.empty());
+                                && isLeader()
+                                && tableBucket.getPartitionId() != null
+                                && !isHistoricalPartition()
+                                && !hasUnloggedBase
+                                && (logTablet.localLogEndOffset() == 0
+                                        || logTablet.getLakeLogEndOffset()
+                                                >= logTablet.localLogEndOffset()));
+    }
+
+    /** Applies repaired lake progress only while the captured frozen leader remains current. */
+    boolean applyFrozenLakeProgress(int expectedLeaderEpoch, long snapshotId, long offset) {
+        return inWriteLock(
+                leaderIsrUpdateLock,
+                () -> {
+                    if (!frozen || !isLeader() || leaderEpoch != expectedLeaderEpoch) {
+                        return false;
+                    }
+                    logTablet.updateLakeTableSnapshotId(snapshotId);
+                    logTablet.updateLakeLogEndOffset(offset);
+                    return true;
+                });
     }
 
     public LogReadInfo fetchRecords(FetchParams fetchParams) throws IOException {

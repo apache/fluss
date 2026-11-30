@@ -51,6 +51,11 @@ public class NotifyLeaderAndIsrResponseReceivedEvent implements CoordinatorEvent
         this.requestContexts = Collections.unmodifiableMap(new HashMap<>(requestContexts));
     }
 
+    /** The immutable contexts of all buckets sent, including those missing from the response. */
+    public Map<TableBucket, NotifyLeaderAndIsrRequestContext> getRequestContexts() {
+        return requestContexts;
+    }
+
     public int getResponseServerId() {
         return responseServerId;
     }

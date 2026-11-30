@@ -66,7 +66,6 @@ import org.apache.fluss.rpc.messages.PbCommitLakeTableSnapshotRespForTable;
 import org.apache.fluss.rpc.messages.RebalanceResponse;
 import org.apache.fluss.rpc.messages.RemoveServerTagByRackResponse;
 import org.apache.fluss.rpc.messages.RemoveServerTagResponse;
-import org.apache.fluss.rpc.messages.ReportFrozenBucketsTieredResponse;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.server.coordinator.bulkload.BulkLoadManager;
 import org.apache.fluss.server.coordinator.event.AbortBulkLoadEvent;
@@ -76,6 +75,7 @@ import org.apache.fluss.server.coordinator.event.AddServerTagEvent;
 import org.apache.fluss.server.coordinator.event.AdjustIsrReceivedEvent;
 import org.apache.fluss.server.coordinator.event.BeginBulkLoadEvent;
 import org.apache.fluss.server.coordinator.event.CancelRebalanceEvent;
+import org.apache.fluss.server.coordinator.event.CheckPartitionDropTasksEvent;
 import org.apache.fluss.server.coordinator.event.CheckRebalanceTimeoutEvent;
 import org.apache.fluss.server.coordinator.event.CommitBulkLoadBucketEvent;
 import org.apache.fluss.server.coordinator.event.CommitBulkLoadEvent;
@@ -107,7 +107,6 @@ import org.apache.fluss.server.coordinator.event.ReconcileRebalanceTaskEvent;
 import org.apache.fluss.server.coordinator.event.RecoverRebalanceEvent;
 import org.apache.fluss.server.coordinator.event.RemoveServerTagByRackEvent;
 import org.apache.fluss.server.coordinator.event.RemoveServerTagEvent;
-import org.apache.fluss.server.coordinator.event.ReportFrozenBucketsTieredEvent;
 import org.apache.fluss.server.coordinator.event.ResumeDropEvent;
 import org.apache.fluss.server.coordinator.event.RetryOfflineLeaderEvent;
 import org.apache.fluss.server.coordinator.event.SchemaChangeEvent;
@@ -221,6 +220,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
     private final String internalListenerName;
     private final CoordinatorMetricGroup coordinatorMetricGroup;
     private final RebalanceManager rebalanceManager;
+    private final LakeAwarePartitionDropManager lakeAwarePartitionDropManager;
     private final Scheduler scheduler;
     private final long zkRetryDelayMs;
     private final long offlineLeaderRetryDelayMs;
@@ -270,6 +270,17 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         this.coordinatorContext = coordinatorContext;
         this.replicaCapacityController = replicaCapacityController;
         this.coordinatorEventManager = new CoordinatorEventManager(this, coordinatorMetricGroup);
+        this.lakeAwarePartitionDropManager =
+                new LakeAwarePartitionDropManager(
+                        metadataManager,
+                        zooKeeperClient,
+                        coordinatorChannelManager,
+                        coordinatorEventManager,
+                        coordinatorContext,
+                        autoPartitionManager,
+                        scheduler,
+                        clock);
+        autoPartitionManager.setLakeAwarePartitionDropManager(lakeAwarePartitionDropManager);
         this.rebalanceManager =
                 new RebalanceManager(
                         this, zooKeeperClient, coordinatorEventManager, clock, conf, scheduler);
@@ -386,7 +397,8 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         TablePartition tablePartition = new TablePartition(table.getTableId(), partitionId);
         Integer bucketCount = coordinatorContext.getPartitionBucketCount(tablePartition);
         if (bucketCount == null
-                || coordinatorContext.isPartitionQueuedForDeletion(tablePartition)) {
+                || coordinatorContext.isPartitionQueuedForDeletion(tablePartition)
+                || lakeAwarePartitionDropManager.isFrozen(tablePartition)) {
             return null;
         }
         PartitionInfo partition = coordinatorContext.getPartitionInfoById(partitionId);
@@ -440,7 +452,8 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
 
     private boolean isBulkLoadPartitionActive(TablePartition partition) {
         return coordinatorContext.containsPartitionId(partition.getPartitionId())
-                && !coordinatorContext.isPartitionQueuedForDeletion(partition);
+                && !coordinatorContext.isPartitionQueuedForDeletion(partition)
+                && !lakeAwarePartitionDropManager.isFrozen(partition);
     }
 
     private void processCommitBulkLoadBucket(CommitBulkLoadBucketEvent event) {
@@ -677,6 +690,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         // start the event manager which will then process the event
         coordinatorEventManager.start();
 
+        lakeAwarePartitionDropManager.startup();
         // start rebalance manager.
         rebalanceManager.startup();
         bulkLoadManager.startMetadataReclamation(
@@ -684,6 +698,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
     }
 
     public void shutdown() {
+        lakeAwarePartitionDropManager.close();
         bulkLoadManager.stopMetadataReclamation();
         clearOfflineLeaderRetryTask();
         // Cancel periodic event producers before stopping the event loop.
@@ -1114,16 +1129,8 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
             processNotifyKvSnapshotOffsetEvent((NotifyKvSnapshotOffsetEvent) event);
         } else if (event instanceof NotifyLakeTableOffsetEvent) {
             processNotifyLakeTableOffsetEvent((NotifyLakeTableOffsetEvent) event);
-        } else if (event instanceof ReportFrozenBucketsTieredEvent) {
-            ReportFrozenBucketsTieredEvent report = (ReportFrozenBucketsTieredEvent) event;
-            completeFromCallable(
-                    report.getResponse(),
-                    () -> {
-                        autoPartitionManager
-                                .getLakeAwarePartitionDropManager()
-                                .reportTiered(report.getRequest(), coordinatorContext);
-                        return new ReportFrozenBucketsTieredResponse();
-                    });
+        } else if (event instanceof CheckPartitionDropTasksEvent) {
+            lakeAwarePartitionDropManager.checkTasks();
         } else if (event instanceof CommitRemoteLogManifestEvent) {
             CommitRemoteLogManifestEvent commitRemoteLogManifestEvent =
                     (CommitRemoteLogManifestEvent) event;
@@ -1773,6 +1780,8 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
             // trigger replicas to offline
             onReplicaBecomeOffline(offlineReplicas);
         }
+
+        lakeAwarePartitionDropManager.onResponse(notifyLeaderAndIsrResponseReceivedEvent);
 
         // Try to complete rebalance tasks for the buckets in the response.
         // This is essential for leader-only migrations to ensure they wait for the tablet

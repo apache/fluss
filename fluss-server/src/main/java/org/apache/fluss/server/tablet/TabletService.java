@@ -55,8 +55,6 @@ import org.apache.fluss.rpc.messages.FetchLogRequest;
 import org.apache.fluss.rpc.messages.FetchLogResponse;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerRequest;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerResponse;
-import org.apache.fluss.rpc.messages.FreezePartitionRequest;
-import org.apache.fluss.rpc.messages.FreezePartitionResponse;
 import org.apache.fluss.rpc.messages.GetClusterHealthRequest;
 import org.apache.fluss.rpc.messages.GetClusterHealthResponse;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsRequest;
@@ -171,7 +169,6 @@ import static org.apache.fluss.server.utils.ServerRpcMessageUtils.decodeCommitCo
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.decodeDeleteConsumerOffsetsRequest;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.decodeGetConsumerOffsetsRequest;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getFetchLogData;
-import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getFreezePartitionData;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getListOffsetsData;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getNotifyLakeTableOffset;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getNotifyLeaderAndIsrRequestData;
@@ -184,7 +181,6 @@ import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getTargetColum
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getUpdateMetadataRequestData;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeCommitConsumerOffsetsResponse;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeFetchLogResponse;
-import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeFreezePartitionResponse;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeGetTableStatsResponse;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeInitWriterResponse;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeLimitScanResponse;
@@ -720,18 +716,6 @@ public final class TabletService extends RpcServiceBase
                                 coordinatorEpoch,
                                 stopReplicaData,
                                 value -> result.complete(makeStopReplicaResponse(value))));
-    }
-
-    @Override
-    public CompletableFuture<FreezePartitionResponse> freezePartition(
-            FreezePartitionRequest request) {
-        CompletableFuture<FreezePartitionResponse> response = new CompletableFuture<>();
-        return submitReplicaStateChange(
-                response,
-                result ->
-                        replicaManager.freezePartitions(
-                                getFreezePartitionData(request),
-                                results -> result.complete(makeFreezePartitionResponse(results))));
     }
 
     @Override
