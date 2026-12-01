@@ -1109,6 +1109,8 @@ public final class FlussClusterExtension
             // reduce testing resources
             clusterConf.set(ConfigOptions.NETTY_SERVER_NUM_NETWORK_THREADS, 1);
             clusterConf.set(ConfigOptions.NETTY_SERVER_NUM_WORKER_THREADS, 3);
+            // Keep pending work available for tests that inspect or cancel a running rebalance.
+            clusterConf.set(ConfigOptions.COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS, 1);
             // Use short cleanup timeouts so that a slow in-flight drop does not block
             // subsequent drops beyond the test's retry window.
             clusterConf.set(
