@@ -17,7 +17,9 @@
 
 package org.apache.fluss.flink.source.reader;
 
+import org.apache.fluss.client.FlussConnection;
 import org.apache.fluss.client.metadata.KvSnapshots;
+import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.client.table.writer.AppendWriter;
@@ -32,6 +34,7 @@ import org.apache.fluss.flink.source.split.KvBatchSplit;
 import org.apache.fluss.flink.source.split.LogSplit;
 import org.apache.fluss.flink.source.split.SourceSplitBase;
 import org.apache.fluss.flink.utils.FlinkTestBase;
+import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
@@ -471,6 +474,7 @@ class FlinkSourceSplitReaderTest extends FlinkTestBase {
                                 .schema(schema)
                                 .distributedBy(DEFAULT_BUCKET_NUM)
                                 .build());
+        FLUSS_CLUSTER_EXTENSION.waitUntilTableReady(tableId);
         // Keep each row in a separate log batch so each fetch leaves observable lag behind.
         appendRowsInSeparateBatches(tablePath, recordsPerBucket * DEFAULT_BUCKET_NUM);
 
@@ -512,11 +516,17 @@ class FlinkSourceSplitReaderTest extends FlinkTestBase {
 
             Map<String, Integer> fetchedRowsBySplit = new HashMap<>();
             Set<String> finishedSplits = new HashSet<>();
+            long startTimeNanos = System.nanoTime();
             while (fetchedRowsBySplit.getOrDefault(firstStreamingSplit.splitId(), 0)
                             < recordsPerBucket
                     || fetchedRowsBySplit.getOrDefault(secondStreamingSplit.splitId(), 0)
                             < recordsPerBucket
                     || !finishedSplits.contains(boundedSplit.splitId())) {
+                assertThat(System.nanoTime() - startTimeNanos)
+                        .as(
+                                "Timed out consuming splits: fetched rows %s, finished splits %s",
+                                fetchedRowsBySplit, finishedSplits)
+                        .isLessThan(Duration.ofMinutes(1).toNanos());
                 RecordsWithSplitIds<RecordAndPos> records = splitReader.fetch();
                 int rowsInFetch = 0;
                 String splitId = records.nextSplit();
@@ -871,6 +881,19 @@ class FlinkSourceSplitReaderTest extends FlinkTestBase {
 
     private void appendRowsInSeparateBatches(TablePath tablePath, int rows) throws Exception {
         try (Table table = conn.getTable(tablePath)) {
+            MetadataUpdater metadataUpdater = ((FlussConnection) conn).getMetadataUpdater();
+            // Round-robin skips unknown leaders, so a partial layout would skew the row counts.
+            retry(
+                    Duration.ofMinutes(1),
+                    () -> {
+                        metadataUpdater.updateTableOrPartitionMetadata(tablePath, null);
+                        assertThat(
+                                        metadataUpdater
+                                                .getCluster()
+                                                .getAvailableBucketsForPhysicalTablePath(
+                                                        PhysicalTablePath.of(tablePath)))
+                                .hasSize(DEFAULT_BUCKET_NUM);
+                    });
             AppendWriter appendWriter = table.newAppend().createWriter();
             for (int i = 0; i < rows; i++) {
                 appendWriter.append(row(i, "v" + i));
