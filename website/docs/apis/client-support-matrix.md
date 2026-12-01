@@ -98,6 +98,7 @@ Admin operations are available under FlussAdmin interface.
 | Snapshot  | GetLakeSnapshot        | ✔️                                  | ✔️          |               |            |
 | Bucket    | ListOffsets            | ✔️                                  | ✔️          | ✔️            | ✔️         |
 | Cluster   | GetClusterHealth       | ✔️                                  | ✔️          |               |            |
+| Cluster   | DescribeCluster        | ✔️                                  | ✔️          |               |            |
 | Cluster   | AlterClusterConfigs    | ✔️                                  | ✔️          |               |            |
 | Cluster   | DescribeClusterConfigs | ✔️                                  | ✔️          |               |            |
 | Cluster   | Rebalance              | ✔️                                  | ✔️          |               |            |

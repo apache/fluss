@@ -20,27 +20,29 @@ use crate::client::metadata::Metadata;
 use crate::cluster::{Cluster, ServerNode};
 use crate::metadata::{
     AclFilter, AclInfo, AcquireKvSnapshotLeaseResult, ActiveKvSnapshots, AlterConfig,
-    AlterTableChanges, BucketStatsRequest, ClusterHealth, CreateAclResult, DatabaseDescriptor,
-    DatabaseInfo, DatabaseSummary, DescribeConfig, DropAclsFilterResult, GoalType, JsonSerde,
-    KvSnapshotLeaseForTable, KvSnapshotMetadata, LakeSnapshot, LakeSnapshotInfo, LatestKvSnapshots,
-    PartitionInfo, PartitionSpec, PhysicalTablePath, ProducerOffsets, ProducerTableOffsets,
-    RebalanceProgress, RegisterProducerResult, RemoteLogManifestEntry, Schema, SchemaInfo,
-    ServerTag, TableBucket, TableDescriptor, TableInfo, TableOrPartition, TablePath, TableStats,
+    AlterTableChanges, BucketStatsRequest, ClusterDescription, ClusterHealth, CreateAclResult,
+    DatabaseDescriptor, DatabaseInfo, DatabaseSummary, DescribeConfig, DropAclsFilterResult,
+    GoalType, JsonSerde, KvSnapshotLeaseForTable, KvSnapshotMetadata, LakeSnapshot,
+    LakeSnapshotInfo, LatestKvSnapshots, PartitionInfo, PartitionSpec, PhysicalTablePath,
+    ProducerOffsets, ProducerTableOffsets, RebalanceProgress, RegisterProducerResult,
+    RemoteLogManifestEntry, Schema, SchemaInfo, ServerTag, TableBucket, TableDescriptor, TableInfo,
+    TableOrPartition, TablePath, TableStats,
 };
 use crate::rpc::RpcClient;
 use crate::rpc::message::{
     AcquireKvSnapshotLeaseRequest, AddServerTagRequest, AlterClusterConfigsRequest,
     AlterDatabaseRequest, AlterTableRequest, CancelRebalanceRequest, CreateAclsRequest,
     CreateDatabaseRequest, CreatePartitionRequest, CreateTableRequest, DatabaseExistsRequest,
-    DeleteProducerOffsetsRequest, DescribeClusterConfigsRequest, DropAclsRequest,
-    DropDatabaseRequest, DropKvSnapshotLeaseRequest, DropPartitionRequest, DropTableRequest,
-    GetClusterHealthRequest, GetDatabaseInfoRequest, GetKvSnapshotMetadataRequest,
-    GetLakeSnapshotRequest, GetLatestKvSnapshotsRequest, GetLatestLakeSnapshotRequest,
-    GetProducerOffsetsRequest, GetTableRequest, GetTableSchemaRequestMsg, GetTableStatsRequest,
-    ListAclsRequest, ListDatabaseSummariesRequest, ListDatabasesRequest, ListKvSnapshotsRequest,
-    ListPartitionInfosRequest, ListRebalanceProgressRequest, ListRemoteLogManifestsRequest,
-    ListTablesRequest, RebalanceRequest, RegisterProducerOffsetsRequest,
-    ReleaseKvSnapshotLeaseRequest, RemoveServerTagRequest, TableExistsRequest,
+    DeleteProducerOffsetsRequest, DescribeClusterConfigsRequest, DescribeClusterRequest,
+    DropAclsRequest, DropDatabaseRequest, DropKvSnapshotLeaseRequest, DropPartitionRequest,
+    DropTableRequest, GetClusterHealthRequest, GetDatabaseInfoRequest,
+    GetKvSnapshotMetadataRequest, GetLakeSnapshotRequest, GetLatestKvSnapshotsRequest,
+    GetLatestLakeSnapshotRequest, GetProducerOffsetsRequest, GetTableRequest,
+    GetTableSchemaRequestMsg, GetTableStatsRequest, ListAclsRequest, ListDatabaseSummariesRequest,
+    ListDatabasesRequest, ListKvSnapshotsRequest, ListPartitionInfosRequest,
+    ListRebalanceProgressRequest, ListRemoteLogManifestsRequest, ListTablesRequest,
+    RebalanceRequest, RegisterProducerOffsetsRequest, ReleaseKvSnapshotLeaseRequest,
+    RemoveServerTagRequest, TableExistsRequest,
 };
 use crate::rpc::message::{ListOffsetsRequest, OffsetSpec};
 
@@ -850,6 +852,20 @@ impl FlussAdmin {
             .request(DeleteProducerOffsetsRequest::new(producer_id))
             .await?;
         Ok(())
+    }
+
+    /// Describe the coordinators, live tablet servers and per-server replica loads.
+    ///
+    /// Requires Fluss 1.1 or later and cluster DESCRIBE permission. A missing load
+    /// is unknown, not an empty server. A retriable failure refreshes metadata and
+    /// retries once; an unsupported server returns [`Error::UnsupportedVersion`].
+    /// Avoid polling frequently: each request aggregates loads on the coordinator.
+    pub async fn describe_cluster(&self) -> Result<ClusterDescription> {
+        let response = self
+            .coordinator_gateway
+            .request(DescribeClusterRequest::default())
+            .await?;
+        Ok(ClusterDescription::from_pb(response))
     }
 
     /// Get cluster health status.

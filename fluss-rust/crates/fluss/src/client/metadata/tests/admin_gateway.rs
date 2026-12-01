@@ -243,6 +243,39 @@ async fn concurrent_admin_reads_refresh_once_and_retry_once() {
 }
 
 #[tokio::test]
+async fn describe_cluster_retries_a_lost_response_on_the_new_coordinator() {
+    let tablet = listen().await;
+    let old = listen().await;
+    let new = listen().await;
+    let mut nodes = server_metadata(&[1], tablet.local_addr().unwrap().port());
+    nodes.coordinator_server = Some(node(&old));
+    let admin = admin(nodes.clone(), "");
+    nodes.coordinator_server = Some(node(&new));
+    let server = async {
+        let api = ApiKey::DescribeCluster;
+        let mut cs = accept_handshake(&old, CoordinatorServer, &[api]).await;
+        let denied = read_request(&mut cs, api).await;
+        reply_error(&mut cs, denied, FlussError::AuthorizationException).await;
+        read_request(&mut cs, api).await;
+        drop(cs);
+        serve_metadata_as(tablet, TabletServer, Ok(nodes)).await;
+        let mut cs = accept_handshake(&new, CoordinatorServer, &[api]).await;
+        serve_success(
+            &mut cs,
+            api,
+            &crate::proto::DescribeClusterResponse::default(),
+        )
+        .await;
+    };
+    exchange(server, async {
+        let denied = admin.describe_cluster().await.unwrap_err();
+        assert_eq!(denied.api_error(), Some(FlussError::AuthorizationException));
+        admin.describe_cluster().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn coordinator_mutation_retries_after_connection_refusal() {
     let tablet = listen().await;
     let new = listen().await;
