@@ -1007,6 +1007,9 @@ public class RebalanceManagerTest {
     }
 
     private RebalanceManager createManager(Configuration conf, ZooKeeperClient client) {
+        Configuration testConf =
+                new Configuration().set(COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS, 1);
+        testConf.addAll(conf);
         timeoutChecker = new ManuallyTriggeredScheduledExecutorService();
         RebalanceManager manager =
                 new RebalanceManager(
@@ -1014,7 +1017,7 @@ public class RebalanceManagerTest {
                         client,
                         eventManager,
                         clock,
-                        conf,
+                        testConf,
                         new TestingScheduler(timeoutChecker));
         manager.startup();
         return manager;

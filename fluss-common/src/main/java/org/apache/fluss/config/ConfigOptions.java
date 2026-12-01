@@ -294,7 +294,7 @@ public class ConfigOptions {
     public static final ConfigOption<Integer> COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS =
             key("coordinator.rebalance.max-inflight-tasks")
                     .intType()
-                    .defaultValue(1)
+                    .defaultValue(4)
                     .withDescription(
                             "The maximum number of bucket-level rebalance tasks that can be "
                                     + "executed concurrently by the coordinator. A higher value "
