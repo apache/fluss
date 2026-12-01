@@ -115,15 +115,13 @@ impl Metadata {
         Ok(addresses)
     }
 
-    async fn retry_bootstrap<T, Operation, OperationFuture, Disconnect>(
+    async fn retry_bootstrap<T, Operation, OperationFuture>(
         bootstrap: &str,
         mut operation: Operation,
-        mut disconnect: Disconnect,
     ) -> Result<T>
     where
         Operation: FnMut() -> OperationFuture,
         OperationFuture: Future<Output = Result<T>>,
-        Disconnect: FnMut(),
     {
         let mut retry_count = 0;
 
@@ -131,7 +129,6 @@ impl Metadata {
             match operation().await {
                 Ok(result) => return Ok(result),
                 Err(err) if err.is_retriable() && retry_count < MAX_BOOTSTRAP_RETRIES => {
-                    disconnect();
                     let delay_ms = BOOTSTRAP_RETRY_INTERVAL_MS * (1_u64 << retry_count);
                     retry_count += 1;
                     warn!(
@@ -153,16 +150,17 @@ impl Metadata {
         target: Option<GatewayTarget>,
     ) -> Result<MetadataResponse> {
         let addresses = Self::bootstrap_addresses(bootstrap)?;
+        let request = async |server: &ServerNode| {
+            Self::request_server_nodes(connections, server, timeout, target)
+                .await
+                // A load balancer may keep this connection on a stale backend.
+                .inspect_err(|_| connections.disconnect_endpoint(server))
+        };
         if target.is_none()
             && let [address] = addresses.as_slice()
         {
             let server = Self::resolve_bootstrap(address).await?;
-            return Self::retry_bootstrap(
-                address,
-                || Self::request_server_nodes(connections, &server, timeout, None),
-                || connections.disconnect_endpoint(&server),
-            )
-            .await;
+            return Self::retry_bootstrap(address, || request(&server)).await;
         }
 
         let round = || async {
@@ -176,16 +174,12 @@ impl Metadata {
                         continue;
                     }
                 };
-                match Self::request_server_nodes(connections, &server, timeout, target).await {
+                match request(&server).await {
                     Ok(nodes) => return Ok(nodes),
                     Err(error) if target.is_some() && !GatewayTarget::needs_refresh(&error) => {
                         return Err(error);
                     }
                     Err(error) => {
-                        if target.is_some() {
-                            // A load balancer may keep this connection on a stale backend.
-                            connections.disconnect_endpoint(&server);
-                        }
                         errors.push(format!("{address}: {error}"));
                         last_connection_error = Some(error);
                     }
@@ -201,7 +195,7 @@ impl Metadata {
         // Multi-address startup tries one round. Recovery repeats whole rounds so a
         // responsive bootstrap with a stale node list doesn't delay the next address.
         if target.is_some() {
-            Self::retry_bootstrap(bootstrap, round, || {}).await
+            Self::retry_bootstrap(bootstrap, round).await
         } else {
             round().await
         }
@@ -411,10 +405,7 @@ impl Metadata {
 
     /// A rolling replacement can invalidate every cached address. Try each known tablet
     /// once, then rediscover nodes from bootstrap using the existing backoff.
-    pub(super) async fn refresh_server_nodes(
-        &self,
-        target: Option<GatewayTarget>,
-    ) -> Result<Option<ServerNode>> {
+    pub(super) async fn refresh_server_nodes(&self, target: Option<GatewayTarget>) -> Result<()> {
         let mut tablets = self.get_cluster().get_server_nodes();
         tablets.retain(|s| s.server_type() == &ServerType::TabletServer);
         tablets.shuffle(&mut rand::rng());
@@ -427,10 +418,7 @@ impl Metadata {
             )
             .await
             {
-                Ok(response) => {
-                    self.update(response).await?;
-                    return Ok(Some(tablet));
-                }
+                Ok(response) => return self.update(response).await,
                 Err(error) if GatewayTarget::needs_refresh(&error) => continue,
                 Err(error) => return Err(error),
             }
@@ -442,8 +430,7 @@ impl Metadata {
             target,
         )
         .await?;
-        self.update(response).await?;
-        Ok(None)
+        self.update(response).await
     }
 
     pub async fn update_tables_metadata(
@@ -737,7 +724,6 @@ mod tests {
         pb_table_metadata,
     };
     use prost::Message;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
@@ -1082,40 +1068,21 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn bootstrap_retry_succeeds_after_retriable_failures() {
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let disconnects = Arc::new(AtomicUsize::new(0));
+        let mut attempts = 0;
         let started_at = tokio::time::Instant::now();
 
-        let result = Metadata::retry_bootstrap(
-            "localhost:9123",
-            {
-                let attempts = attempts.clone();
-                move || {
-                    let attempt = attempts.fetch_add(1, Ordering::SeqCst);
-                    async move {
-                        if attempt < 2 {
-                            Err(crate::rpc::RpcError::ConnectionError(
-                                "bootstrap is recovering".to_string(),
-                            )
-                            .into())
-                        } else {
-                            Ok(Cluster::default())
-                        }
-                    }
-                }
-            },
-            {
-                let disconnects = disconnects.clone();
-                move || {
-                    disconnects.fetch_add(1, Ordering::SeqCst);
-                }
-            },
-        )
+        let result = Metadata::retry_bootstrap("localhost:9123", || {
+            attempts += 1;
+            std::future::ready(if attempts < 3 {
+                Err(crate::rpc::RpcError::ConnectionError("bootstrap is recovering".into()).into())
+            } else {
+                Ok(())
+            })
+        })
         .await;
 
         assert!(result.is_ok());
-        assert_eq!(attempts.load(Ordering::SeqCst), 3);
-        assert_eq!(disconnects.load(Ordering::SeqCst), 2);
+        assert_eq!(attempts, 3);
         assert_eq!(
             tokio::time::Instant::now().duration_since(started_at),
             std::time::Duration::from_millis(300)
@@ -1124,41 +1091,22 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn bootstrap_retry_returns_last_error_after_exhaustion() {
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let disconnects = Arc::new(AtomicUsize::new(0));
+        let mut attempts = 0;
         let started_at = tokio::time::Instant::now();
 
-        let result = Metadata::retry_bootstrap(
-            "localhost:9123",
-            {
-                let attempts = attempts.clone();
-                move || {
-                    attempts.fetch_add(1, Ordering::SeqCst);
-                    async {
-                        Err::<Cluster, Error>(
-                            FlussError::RequestTimeOut
-                                .to_api_error(Some("bootstrap is recovering".to_string()))
-                                .into(),
-                        )
-                    }
-                }
-            },
-            {
-                let disconnects = disconnects.clone();
-                move || {
-                    disconnects.fetch_add(1, Ordering::SeqCst);
-                }
-            },
-        )
+        let result = Metadata::retry_bootstrap("localhost:9123", || {
+            attempts += 1;
+            std::future::ready(Err::<(), Error>(
+                FlussError::RequestTimeOut
+                    .to_api_error(Some("bootstrap is recovering".into()))
+                    .into(),
+            ))
+        })
         .await;
 
-        let error = match result {
-            Ok(_) => panic!("retries should be exhausted"),
-            Err(error) => error,
-        };
+        let error = result.unwrap_err();
         assert_eq!(error.api_error(), Some(FlussError::RequestTimeOut));
-        assert_eq!(attempts.load(Ordering::SeqCst), 4);
-        assert_eq!(disconnects.load(Ordering::SeqCst), 3);
+        assert_eq!(attempts, 4);
         assert_eq!(
             tokio::time::Instant::now().duration_since(started_at),
             std::time::Duration::from_millis(700)
@@ -1167,34 +1115,18 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn bootstrap_retry_does_not_retry_non_retriable_error() {
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let disconnects = Arc::new(AtomicUsize::new(0));
+        let mut attempts = 0;
 
-        let result = Metadata::retry_bootstrap(
-            "localhost:9123",
-            {
-                let attempts = attempts.clone();
-                move || {
-                    attempts.fetch_add(1, Ordering::SeqCst);
-                    async {
-                        Err::<Cluster, Error>(Error::IllegalArgument {
-                            message: "invalid bootstrap response".to_string(),
-                        })
-                    }
-                }
-            },
-            {
-                let disconnects = disconnects.clone();
-                move || {
-                    disconnects.fetch_add(1, Ordering::SeqCst);
-                }
-            },
-        )
+        let result = Metadata::retry_bootstrap("localhost:9123", || {
+            attempts += 1;
+            std::future::ready(Err::<(), Error>(Error::IllegalArgument {
+                message: "invalid bootstrap response".into(),
+            }))
+        })
         .await;
 
         assert!(matches!(result, Err(Error::IllegalArgument { .. })));
-        assert_eq!(attempts.load(Ordering::SeqCst), 1);
-        assert_eq!(disconnects.load(Ordering::SeqCst), 0);
+        assert_eq!(attempts, 1);
     }
 
     #[tokio::test]

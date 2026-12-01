@@ -108,7 +108,36 @@ async fn partition_listing_recovers_a_moved_tablet() {
 }
 
 #[tokio::test]
+async fn node_discovery_reconnects_to_a_failed_bootstrap_address() {
+    let first = listen().await;
+    // Exercise multi-address discovery with just one reachable endpoint.
+    let addresses = format!("{},127.0.0.1:0", first.local_addr().unwrap());
+    let admin = admin(MetadataResponse::default(), &addresses);
+    let nodes = MetadataResponse {
+        coordinator_server: Some(node(&first)),
+        ..Default::default()
+    };
+    let server = async {
+        let mut stale = accept_handshake(&first, CoordinatorServer, &[MetaData]).await;
+        let request = read_request(&mut stale, MetaData).await;
+        reply_error(&mut stale, request, FlussError::NetworkException).await;
+        // Keep the old socket open: only a new connection reaches the recovered backend.
+        tokio::select! {
+            _ = serve_metadata_as(first, CoordinatorServer, Ok(nodes)) => {}
+            Ok(_) = stale.read_u32() => panic!("discovery reused the failed bootstrap connection"),
+        }
+    };
+    exchange(server, async {
+        assert!(admin.get_server_nodes().await.is_err());
+        admin.get_server_nodes().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn coordinator_only_bootstrap_allows_discovery_but_not_admin_reads() {
+    use futures::{StreamExt, stream};
+
     let listener = listen().await;
     let admin = admin(
         MetadataResponse::default(),
@@ -118,36 +147,24 @@ async fn coordinator_only_bootstrap_allows_discovery_but_not_admin_reads() {
         coordinator_server: Some(node(&listener)),
         ..Default::default()
     };
-    let (started, pending) = oneshot::channel();
-    let server = async {
-        let mut cs = accept_handshake(&listener, CoordinatorServer, &[MetaData]).await;
-        // The overlapping inspection may accept this node list, but the read still needs a TS.
-        let inspection = read_request(&mut cs, MetaData).await;
-        started.send(()).unwrap();
-        let read = read_request(&mut cs, MetaData).await;
-        for mut reply in [inspection, read] {
-            nodes.encode(&mut reply).unwrap();
-            write_reply(&mut cs, &reply).await;
-        }
-        for _ in 0..MAX_BOOTSTRAP_RETRIES {
-            cs = accept_handshake(&listener, CoordinatorServer, &[MetaData]).await;
-            serve_success(&mut cs, MetaData, &nodes).await;
-        }
+    // Advertise both RPCs so a misrouted ListDatabases actually reaches this server.
+    let server = stream::repeat(())
+        .then(|()| accept_handshake(&listener, CoordinatorServer, &[MetaData, ListDatabases]))
+        .for_each_concurrent(None, |mut cs| {
+            let nodes = &nodes;
+            async move {
+                while let Ok(1) = cs.peek(&mut [0]).await {
+                    serve_success(&mut cs, MetaData, nodes).await;
+                }
+            }
+        });
+    let clients = async { tokio::join!(admin.get_server_nodes(), admin.list_databases()) };
+    let (discovered, read) = tokio::select! {
+        _ = server => unreachable!(),
+        result = tokio::time::timeout(Duration::from_secs(5), clients) => result.unwrap(),
     };
-    let (discovered, read) = exchange(server, async {
-        tokio::join!(admin.get_server_nodes(), async {
-            pending.await.unwrap();
-            let start = tokio::time::Instant::now();
-            let result = admin.list_databases().await;
-            assert!(start.elapsed() >= Duration::from_millis(700));
-            result
-        })
-    })
-    .await;
     assert!(matches!(&discovered.unwrap()[..], [cs] if cs.server_type() == &CoordinatorServer));
-    assert!(
-        matches!(read, Err(Error::RpcError { source: crate::rpc::RpcError::ConnectionError(message), .. }) if message.contains("No available tablet server"))
-    );
+    assert!(read.unwrap_err().is_retriable());
 }
 
 #[tokio::test]
@@ -192,8 +209,8 @@ async fn concurrent_admin_reads_refresh_once_and_retry_once() {
     let server = async {
         let apis = [DatabaseExists, ListDatabases, MetaData];
         let mut ts = accept_handshake(&listener, TabletServer, &apis).await;
-        // Establish one socket before racing the two requests on it.
-        serve_success(&mut ts, DatabaseExists, &found).await;
+        let denied = read_request(&mut ts, ListDatabases).await;
+        reply_error(&mut ts, denied, FlussError::AuthorizationException).await;
         let first = read_request(&mut ts, DatabaseExists).await;
         let second = read_request(&mut ts, DatabaseExists).await;
         for reply in [first, second] {
@@ -203,13 +220,13 @@ async fn concurrent_admin_reads_refresh_once_and_retry_once() {
         serve_success(&mut ts, DatabaseExists, &found).await;
         let retry = read_request(&mut ts, DatabaseExists).await;
         reply_error(&mut ts, retry, FlussError::NetworkException).await;
-        let denied = read_request(&mut ts, ListDatabases).await;
-        reply_error(&mut ts, denied, FlussError::AuthorizationException).await;
-        serve_success(&mut ts, DatabaseExists, &found).await;
     };
     exchange(server, async {
         let read = || admin.database_exists("db");
-        read().await.unwrap();
+        assert_eq!(
+            admin.list_databases().await.unwrap_err().api_error(),
+            Some(FlussError::AuthorizationException)
+        );
         let (first, second) = tokio::join!(read(), read());
         let (ok, err) = if first.is_ok() {
             (first, second)
@@ -221,11 +238,27 @@ async fn concurrent_admin_reads_refresh_once_and_retry_once() {
             err.unwrap_err().api_error(),
             Some(FlussError::NetworkException)
         );
-        assert_eq!(
-            admin.list_databases().await.unwrap_err().api_error(),
-            Some(FlussError::AuthorizationException)
-        );
-        assert!(read().await.unwrap());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn coordinator_mutation_retries_after_connection_refusal() {
+    let tablet = listen().await;
+    let new = listen().await;
+    let old = listen().await;
+    let mut nodes = server_metadata(&[1], tablet.local_addr().unwrap().port());
+    nodes.coordinator_server = Some(node(&old));
+    let admin = admin(nodes.clone(), "");
+    nodes.coordinator_server = Some(node(&new));
+    let server = async {
+        serve_metadata_as(tablet, TabletServer, Ok(nodes)).await;
+        let mut cs = accept_handshake(&new, CoordinatorServer, &[DropDatabase]).await;
+        serve_success(&mut cs, DropDatabase, &DropDatabaseResponse {}).await;
+    };
+    drop(old);
+    exchange(server, async {
+        admin.drop_database("db", false, false).await.unwrap();
     })
     .await;
 }

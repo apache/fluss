@@ -18,6 +18,7 @@
 use super::Metadata;
 use crate::cluster::ServerNode;
 use crate::error::{Error, FlussError, Result};
+use crate::metadata::TablePath;
 use crate::proto::MetadataResponse;
 use crate::rpc::message::{ReadType, RequestBody, WriteType};
 use crate::rpc::{RpcClient, RpcError};
@@ -45,22 +46,19 @@ impl GatewayTarget {
         error.is_retriable() || matches!(error, Error::InvalidServerType { .. })
     }
 
-    fn can_replay(self, error: &Error) -> bool {
-        // A standby rejects the RPC before applying it; a role mismatch fails the handshake.
+    fn can_replay_request(self, error: &Error) -> bool {
+        // A standby rejects the RPC before applying it.
         // A lost response, on the other hand, can hide a successful coordinator mutation.
         matches!(self, Self::TabletServer)
-            || matches!(error, Error::InvalidServerType { .. })
             || error.api_error() == Some(FlussError::NotCoordinatorLeaderException)
     }
 }
-
-type RefreshRound = OnceCell<Option<ServerNode>>;
 
 pub(super) struct RetryableGateway {
     target: GatewayTarget,
     metadata: Arc<Metadata>,
     client: Arc<RpcClient>,
-    refresh: ArcSwap<RefreshRound>,
+    refresh: ArcSwap<OnceCell<()>>,
 }
 
 impl RetryableGateway {
@@ -77,15 +75,11 @@ impl RetryableGateway {
         }
     }
 
-    fn select(&self, responding_tablet: Option<&ServerNode>) -> Result<ServerNode> {
+    fn select(&self) -> Result<ServerNode> {
         let cluster = self.metadata.get_cluster();
         let (server, missing) = match self.target {
-            // A recovered peer may still advertise stale addresses. Prefer the tablet that
-            // answered discovery only while its endpoint still matches this snapshot.
             GatewayTarget::TabletServer => (
-                responding_tablet
-                    .filter(|t| cluster.get_tablet_server(t.id()) == Some(*t))
-                    .or_else(|| cluster.get_one_available_server()),
+                cluster.get_one_available_server(),
                 "No available tablet server for a read-only Admin request",
             ),
             GatewayTarget::Coordinator => (
@@ -105,47 +99,59 @@ impl RetryableGateway {
     {
         let request = &request;
         self.call(|server| async move {
-            self.client
+            // The Admin RPC has not been sent if connecting or handshaking fails.
+            let connection = self
+                .client
                 .get_connection(&server)
-                .await?
-                .request(request)
                 .await
+                .map_err(|e| (e, true))?;
+            connection.request(request).await.map_err(|e| {
+                let replay = self.target.can_replay_request(&e);
+                (e, replay)
+            })
         })
         .await
     }
 
-    pub(super) async fn call<T, F: Future<Output = Result<T>>>(
+    pub(super) async fn refresh_table_routing(&self, table: &TablePath) -> Result<()> {
+        self.call(|server| async move {
+            self.metadata
+                .refresh_table_routing(server, table)
+                .await
+                .map_err(|e| (e, true))
+        })
+        .await
+    }
+
+    async fn call<T, F: Future<Output = std::result::Result<T, (Error, bool)>>>(
         &self,
         send: impl Fn(ServerNode) -> F,
     ) -> Result<T> {
         // Capture the round before sending: even a late failure from the same batch can
         // reuse discovery already completed by a sibling.
         let round = self.refresh.load_full();
-        let (error, replay) = match self.select(None) {
+        let (error, replay) = match self.select() {
             Ok(server) => match send(server).await {
                 Ok(response) => return Ok(response),
-                Err(e) if GatewayTarget::needs_refresh(&e) => {
-                    let replay = self.target.can_replay(&e);
-                    (e, replay)
-                }
-                Err(e) => return Err(e),
+                Err(failure) => failure,
             },
             // No destination was selected, so nothing has been sent, even for a mutation.
             Err(e) => (e, true),
         };
-        let responding_tablet = round
+        if !GatewayTarget::needs_refresh(&error) {
+            return Err(error);
+        }
+        round
             .get_or_init(|| async {
-                let result = self.metadata.refresh_server_nodes(Some(self.target)).await;
-                self.refresh.store(Arc::new(OnceCell::new()));
-                result.unwrap_or_else(|e| {
+                if let Err(e) = self.metadata.refresh_server_nodes(Some(self.target)).await {
                     log::warn!("Failed to refresh {:?}: {e}", self.target);
-                    None
-                })
+                }
+                self.refresh.store(Arc::new(OnceCell::new()));
             })
             .await;
         // A concurrent update can install a usable endpoint even if this refresh failed.
-        if replay && let Ok(server) = self.select(responding_tablet.as_ref()) {
-            return send(server).await;
+        if replay && let Ok(server) = self.select() {
+            return send(server).await.map_err(|(e, _)| e);
         }
         Err(error)
     }

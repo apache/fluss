@@ -154,7 +154,7 @@ impl FlussAdmin {
         let info = self.fetch_table_info(table_path).await?;
         // Refresh bucket routing for callers that use the table id to request table stats.
         self.tablet_gateway
-            .call(|server| self.metadata.refresh_table_routing(server, table_path))
+            .refresh_table_routing(table_path)
             .await?;
         Ok(info)
     }
