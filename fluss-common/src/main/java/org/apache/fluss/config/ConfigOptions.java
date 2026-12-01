@@ -1644,7 +1644,8 @@ public class ConfigOptions {
                                     + "An unrecoverable out-of-order error, terminal request failure or exhausted write retries "
                                     + "stop the writer across all buckets, even outside recovery. If the last attempt failed "
                                     + "before send, at the disk write lock or at a full historical write queue, only that batch "
-                                    + "fails when the client can confirm every attempt was rejected and reclaim the bucket's last assigned sequence.");
+                                    + "fails when the client can confirm every attempt was rejected and reclaim the bucket's last assigned sequence. "
+                                    + "A disk lock can reject a multi-batch historical log request after earlier batches have been appended.");
 
     public static final ConfigOption<Integer> CLIENT_WRITER_MAX_INFLIGHT_REQUESTS_PER_BUCKET =
             key("client.writer.max-inflight-requests-per-bucket")

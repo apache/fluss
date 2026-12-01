@@ -81,6 +81,7 @@ public class Sender implements Runnable {
     private enum WriteFailureSource {
         BEFORE_SEND,
         REQUEST,
+        POSSIBLE_PARTIAL_APPEND,
         BUCKET
     }
 
@@ -740,6 +741,14 @@ public class Sender implements Runnable {
         }
 
         ApiError error = ApiError.fromThrowable(t);
+        if (source == WriteFailureSource.REQUEST
+                && error.error() == Errors.DISK_WRITE_LOCKED
+                && writeBatches.size() > 1
+                && isLogBatches(writeBatches)
+                && writeBatches.get(0).writeBatch().isHistoricalPartition()) {
+            // Historical log appends check the disk lock per batch. Earlier batches may be written.
+            source = WriteFailureSource.POSSIBLE_PARTIAL_APPEND;
+        }
 
         // if batch failed because of retrievable exception, we need to retry send all those
         // batches.
@@ -793,7 +802,8 @@ public class Sender implements Runnable {
         boolean sequenceRejected = source == WriteFailureSource.BUCKET && outOfOrder;
         boolean rejectedBeforeWrite =
                 source == WriteFailureSource.BEFORE_SEND
-                        || error.error() == Errors.DISK_WRITE_LOCKED
+                        || (error.error() == Errors.DISK_WRITE_LOCKED
+                                && source != WriteFailureSource.POSSIBLE_PARTIAL_APPEND)
                         || error.error() == Errors.HISTORICAL_PARTITION_THROTTLED;
         // Historical queues use the original path as their accumulator key, so capture the actual
         // RPC target before any retry handling.

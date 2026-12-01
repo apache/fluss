@@ -38,11 +38,8 @@ import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.exception.TimeoutException;
 import org.apache.fluss.exception.TooManyPartitionsException;
 import org.apache.fluss.exception.UnknownWriterIdException;
-import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
-import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
-import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TableOrPartition;
 import org.apache.fluss.metadata.TablePath;
@@ -62,7 +59,6 @@ import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.server.entity.ProduceLogDataForBucket;
 import org.apache.fluss.server.entity.PutKvDataForBucket;
 import org.apache.fluss.server.tablet.TestTabletServerGateway;
-import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.utils.ExponentialBackoff;
 import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.clock.ManualClock;
@@ -97,6 +93,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.apache.fluss.client.write.PartitionedTableTestUtils.createHistoricalTableInfo;
+import static org.apache.fluss.client.write.PartitionedTableTestUtils.createPartitionedTableInfo;
+import static org.apache.fluss.client.write.PartitionedTableTestUtils.partitionedCluster;
 import static org.apache.fluss.record.LogRecordBatchFormat.NO_WRITER_ID;
 import static org.apache.fluss.record.TestData.DATA1_ROW_TYPE;
 import static org.apache.fluss.record.TestData.DATA1_SCHEMA_PK;
@@ -352,14 +351,7 @@ final class SenderTest {
             if (kv) {
                 results.add(appendKvRecord(info, original, 1, metadataUpdater.getCluster()));
             } else {
-                CompletableFuture<Exception> result = new CompletableFuture<>();
-                results.add(result);
-                bucketAssigner.setBucketId(0);
-                accumulator.append(
-                        WriteRecord.forArrowAppend(
-                                info, original, row(1, original.getPartitionName()), null),
-                        (tb, offset, error) -> result.complete(error),
-                        metadataUpdater.getCluster());
+                results.add(appendHistoricalLogRecord(info, original));
             }
         }
         sender.runOnce();
@@ -2320,61 +2312,6 @@ final class SenderTest {
         metadataUpdater.updateTableInfos(tableInfos);
     }
 
-    private static TableInfo createHistoricalTableInfo() {
-        return createPartitionedTableInfo(AutoPartitionTimeUnit.DAY, 7, true);
-    }
-
-    private static TableInfo createHistoricalTableInfo(
-            AutoPartitionTimeUnit timeUnit, int numToRetain) {
-        return createHistoricalTableInfo(timeUnit, numToRetain, true);
-    }
-
-    private static TableInfo createHistoricalTableInfo(
-            AutoPartitionTimeUnit timeUnit, int numToRetain, boolean primaryKey) {
-        return createPartitionedTableInfo(timeUnit, numToRetain, true, primaryKey);
-    }
-
-    private static TableInfo createPartitionedTableInfo(
-            AutoPartitionTimeUnit timeUnit, int numToRetain, boolean historicalPartitionEnabled) {
-        return createPartitionedTableInfo(timeUnit, numToRetain, historicalPartitionEnabled, true);
-    }
-
-    private static TableInfo createPartitionedTableInfo(
-            AutoPartitionTimeUnit timeUnit,
-            int numToRetain,
-            boolean historicalPartitionEnabled,
-            boolean primaryKey) {
-        Schema.Builder schemaBuilder =
-                Schema.newBuilder().column("id", DataTypes.INT()).column("dt", DataTypes.STRING());
-        if (primaryKey) {
-            schemaBuilder.primaryKey("id", "dt");
-        }
-        Schema schema = schemaBuilder.build();
-        TableDescriptor descriptor =
-                TableDescriptor.builder()
-                        .schema(schema)
-                        .partitionedBy("dt")
-                        .distributedBy(1)
-                        .property(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED, true)
-                        .property(ConfigOptions.TABLE_AUTO_PARTITION_TIME_UNIT, timeUnit)
-                        .property(ConfigOptions.TABLE_AUTO_PARTITION_NUM_RETENTION, numToRetain)
-                        .property(ConfigOptions.TABLE_AUTO_PARTITION_TIMEZONE, "UTC")
-                        .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
-                        .property(ConfigOptions.TABLE_DATALAKE_FORMAT, DataLakeFormat.PAIMON)
-                        .property(
-                                ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED,
-                                historicalPartitionEnabled)
-                        .build();
-        return TableInfo.of(
-                DATA1_TABLE_PATH_PK,
-                DATA1_TABLE_ID_PK,
-                1,
-                descriptor,
-                DEFAULT_REMOTE_DATA_DIR,
-                1L,
-                1L);
-    }
-
     private static TestingMetadataUpdater missingPartitionMetadataUpdater(
             TableInfo tableInfo, PhysicalTablePath missingPath) {
         return new TestingMetadataUpdater(
@@ -2396,47 +2333,6 @@ final class SenderTest {
                 return getCluster().getPartitionId(physicalTablePath).isPresent();
             }
         };
-    }
-
-    private static Cluster partitionedCluster(
-            TableInfo tableInfo, Map<PhysicalTablePath, TableBucket> tableBucketsByPath) {
-        Map<TableOrPartition, Integer> bucketCounts = new HashMap<>();
-        for (TableBucket bucket : tableBucketsByPath.values()) {
-            bucketCounts.put(
-                    TableOrPartition.ofPartition(bucket.getPartitionId()),
-                    tableInfo.getNumBuckets());
-        }
-        return partitionedCluster(tableInfo, tableBucketsByPath, bucketCounts);
-    }
-
-    private static Cluster partitionedCluster(
-            TableInfo tableInfo,
-            Map<PhysicalTablePath, TableBucket> tableBucketsByPath,
-            Map<TableOrPartition, Integer> bucketCountByTableOrPartition) {
-        int[] replicas = new int[] {TestingMetadataUpdater.NODE1.id()};
-        Map<PhysicalTablePath, List<BucketLocation>> bucketLocationsByPath = new HashMap<>();
-        Map<PhysicalTablePath, Long> partitionIdsByPath = new HashMap<>();
-        tableBucketsByPath.forEach(
-                (physicalTablePath, tableBucket) -> {
-                    bucketLocationsByPath.put(
-                            physicalTablePath,
-                            Collections.singletonList(
-                                    new BucketLocation(
-                                            physicalTablePath,
-                                            tableBucket,
-                                            TestingMetadataUpdater.NODE1.id(),
-                                            replicas)));
-                    partitionIdsByPath.put(physicalTablePath, tableBucket.getPartitionId());
-                });
-        return new Cluster(
-                Collections.singletonMap(
-                        TestingMetadataUpdater.NODE1.id(), TestingMetadataUpdater.NODE1),
-                TestingMetadataUpdater.COORDINATOR,
-                bucketLocationsByPath,
-                Collections.singletonMap(tableInfo.getTablePath(), tableInfo.getTableId()),
-                partitionIdsByPath,
-                bucketCountByTableOrPartition,
-                Collections.emptyMap());
     }
 
     private CompletableFuture<Exception> appendKvRecord(
@@ -2847,12 +2743,7 @@ final class SenderTest {
         sender = setupWithIdempotenceState();
         accumulator.checkAndCacheHistoricalPartitionEnabled(info);
         accumulator.routeWritesTo(info, original, historical, bucket.getPartitionId());
-        CompletableFuture<Exception> result = new CompletableFuture<>();
-        bucketAssigner.setBucketId(bucket.getBucket());
-        accumulator.append(
-                WriteRecord.forArrowAppend(info, original, row(1, "20000101"), null),
-                (tb, offset, error) -> result.complete(error),
-                metadataUpdater.getCluster());
+        CompletableFuture<Exception> result = appendHistoricalLogRecord(info, original);
         sender.runOnce();
         TestTabletServerGateway gateway = node1Gateway();
         if (rpcFailure) {
@@ -2883,6 +2774,116 @@ final class SenderTest {
                                 ProduceLogResultForBucket.historicalSuccess(
                                         bucket, 0L, 1L, original.getPartitionName()))));
         assertThat(result.get()).isNull();
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "0, OUT_OF_ORDER_SEQUENCE_EXCEPTION",
+        "1, DISK_WRITE_LOCKED",
+        "2, OUT_OF_ORDER_SEQUENCE_EXCEPTION"
+    })
+    void testRecoveryAfterHistoricalLogDiskLock(int acknowledgedRetries, Errors nextError)
+            throws Exception {
+        sender.destroyResources();
+        ManualClock manualClock = new ManualClock();
+        clock = manualClock;
+        TableInfo info = createHistoricalTableInfo(AutoPartitionTimeUnit.DAY, 7, false);
+        PhysicalTablePath first = PhysicalTablePath.of(info.getTablePath(), "20000101");
+        PhysicalTablePath second = PhysicalTablePath.of(info.getTablePath(), "20000102");
+        PhysicalTablePath historical =
+                PhysicalTablePath.of(info.getTablePath(), HISTORICAL_PARTITION_VALUE);
+        TableBucket bucket = new TableBucket(info.getTableId(), 22L, 0);
+        metadataUpdater =
+                new TestingMetadataUpdater(Collections.singletonMap(info.getTablePath(), info));
+        metadataUpdater.updateCluster(
+                partitionedCluster(info, Collections.singletonMap(historical, bucket)));
+        IdempotenceManager manager = createIdempotenceManager(true, true);
+        sender =
+                setupWithIdempotenceState(
+                        manager, nextError == Errors.DISK_WRITE_LOCKED ? 1 : 3, 0);
+        accumulator.checkAndCacheHistoricalPartitionEnabled(info);
+        accumulator.routeWritesTo(info, first, historical, bucket.getPartitionId());
+        accumulator.routeWritesTo(info, second, historical, bucket.getPartitionId());
+        TestTabletServerGateway gateway = node1Gateway();
+        CompletableFuture<Exception> seed = appendHistoricalLogRecord(info, first);
+        sender.runOnce();
+        long writerId = manager.writerId();
+        respondToHistoricalLogRequest(bucket, 0, writerId, Errors.NONE);
+        assertThat(seed).isCompletedWithValue(null);
+
+        CompletableFuture<Exception> firstResult = appendHistoricalLogRecord(info, first);
+        CompletableFuture<Exception> secondResult = appendHistoricalLogRecord(info, second);
+        sender.runOnce();
+        ProduceLogRequest combined = (ProduceLogRequest) gateway.getRequest(0);
+        assertThat(combined.getBucketsReqsCount()).isEqualTo(2);
+        // The server may have appended sequence 1 before hitting the disk lock on sequence 2.
+        gateway.failRequest(0, new DiskWriteLockedException("disk full"));
+
+        manualClock.advanceTime(Duration.ofSeconds(1));
+        for (int sequence = 1; sequence <= acknowledgedRetries; sequence++) {
+            sender.runOnce();
+            respondToHistoricalLogRequest(bucket, sequence, writerId, Errors.NONE);
+        }
+        if (acknowledgedRetries == 2) {
+            assertThat(firstResult).isCompletedWithValue(null);
+            assertThat(secondResult).isCompletedWithValue(null);
+            // Once both original batches are confirmed, a later cold write can safely switch IDs.
+            CompletableFuture<Exception> cold = appendHistoricalLogRecord(info, first);
+            sender.runOnce();
+            respondToHistoricalLogRequest(bucket, 3, writerId, nextError);
+            sender.runOnce();
+            assertThat(manager.writerId()).isNotEqualTo(writerId);
+            respondToHistoricalLogRequest(bucket, 0, manager.writerId(), Errors.NONE);
+            assertThat(cold).isCompletedWithValue(null);
+        } else {
+            sender.runOnce();
+            respondToHistoricalLogRequest(bucket, acknowledgedRetries + 1, writerId, nextError);
+            sender.runOnce();
+            assertThat(sender.getFatalError()).isInstanceOf(nextError.exception().getClass());
+            assertThat(manager.writerId()).isEqualTo(writerId);
+            assertThat(gateway.pendingRequestSize()).isZero();
+            assertThat(firstResult).isDone();
+            assertThat(secondResult).isDone();
+            assertThat(Arrays.asList(firstResult.join(), secondResult.join()))
+                    .filteredOn(error -> error != null)
+                    .hasSize(2 - acknowledgedRetries)
+                    .extracting(Errors::forException)
+                    .containsOnly(nextError);
+        }
+    }
+
+    private void respondToHistoricalLogRequest(
+            TableBucket bucket, int sequence, long writerId, Errors error) {
+        TestTabletServerGateway gateway = node1Gateway();
+        ProduceLogRequest request = (ProduceLogRequest) gateway.getRequest(0);
+        assertThat(request.getBucketsReqsCount()).isOne();
+        assertBatchSequenceEquals(bucket, request, sequence);
+        assertThat(getProduceLogRecords(request, bucket).batchIterator().next().writerId())
+                .isEqualTo(writerId);
+        if (error == Errors.DISK_WRITE_LOCKED) {
+            gateway.failRequest(0, error.exception());
+        } else {
+            String partition = request.getBucketsReqAt(0).getOriginalPartitionName();
+            ProduceLogResultForBucket result =
+                    error == Errors.NONE
+                            ? ProduceLogResultForBucket.historicalSuccess(
+                                    bucket, sequence, sequence + 1, partition)
+                            : ProduceLogResultForBucket.historicalFailure(
+                                    bucket, error.toApiError(), partition);
+            gateway.response(0, makeProduceLogResponse(Collections.singletonList(result)));
+        }
+    }
+
+    private CompletableFuture<Exception> appendHistoricalLogRecord(
+            TableInfo info, PhysicalTablePath original) throws Exception {
+        CompletableFuture<Exception> result = new CompletableFuture<>();
+        bucketAssigner.setBucketId(0);
+        accumulator.append(
+                WriteRecord.forArrowAppend(
+                        info, original, row(1, original.getPartitionName()), null),
+                (tb, offset, error) -> result.complete(error),
+                metadataUpdater.getCluster());
+        return result;
     }
 
     private CompletableFuture<Exception> appendDiskTestRecord(
