@@ -482,24 +482,23 @@ async fn callbacks_are_delivered_in_order_by_the_next_sync_commit() {
 async fn dropping_handle_preserves_queue_order_and_capacity() {
     let peer = CommitPeer::start([]).await;
     let connection = peer.connection().await;
-    let mut last = None;
-    connection
+    let last = connection
         .with_write_lock_for_test(async {
             drop(peer.enqueue(0).unwrap());
-            for offset in 1..MAX_PENDING_COMMITS {
-                last = Some(peer.enqueue(offset as i64).unwrap());
+            // Fill the queue without requiring 64 serial TCP exchanges within one deadline.
+            for _ in 2..MAX_PENDING_COMMITS {
+                drop(peer.group.enqueue(HashMap::new()).unwrap());
             }
+            let last = peer.enqueue(1).unwrap();
             assert!(matches!(
                 peer.enqueue(100),
                 Err(Error::BufferExhausted { .. })
             ));
+            last
         })
         .await;
-    last.unwrap().await.unwrap();
-    assert_eq!(
-        *peer.received.lock(),
-        (0..MAX_PENDING_COMMITS as i64).collect::<Vec<_>>()
-    );
+    last.await.unwrap();
+    assert_eq!(*peer.received.lock(), [0, 1]);
     peer.commit(100).await.unwrap();
 }
 
