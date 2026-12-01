@@ -113,26 +113,35 @@ public final class NettyClient implements RpcClient {
         SslConfig sslConfig = SslConfig.fromClientConfig(conf).orElse(null);
         this.sslContextProvider =
                 sslConfig == null ? null : SslContextProvider.forClient(sslConfig);
-        this.handshakeListener =
-                sslContextProvider == null
-                        ? null
-                        : new SslHandshakeListener(sslContextProvider::onHandshakeFailure);
-        this.endpointIdentificationAlgorithm =
-                sslConfig == null ? null : sslConfig.endpointIdentificationAlgorithm();
+        try {
+            this.handshakeListener =
+                    sslContextProvider == null
+                            ? null
+                            : new SslHandshakeListener(
+                                    sslContextProvider::onHandshakeFailure,
+                                    clientMetricGroup.addGroup("tls"));
+            this.endpointIdentificationAlgorithm =
+                    sslConfig == null ? null : sslConfig.endpointIdentificationAlgorithm();
 
-        // build bootstrap
-        this.eventGroup = NettyUtils.newEventLoopGroup(numNetworkThreads, "fluss-netty-client");
-        PooledByteBufAllocator allocator = PooledByteBufAllocator.DEFAULT;
-        this.bootstrap =
-                new Bootstrap()
-                        .group(eventGroup)
-                        .channel(NettyUtils.getClientSocketChannelClass(eventGroup))
-                        .option(ChannelOption.ALLOCATOR, allocator)
-                        .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, connectTimeoutMs)
-                        .option(ChannelOption.TCP_NODELAY, true)
-                        .option(ChannelOption.SO_KEEPALIVE, true)
-                        .handler(new ClientChannelInitializer(connectionMaxIdle, preferHeap));
-        NettyMetrics.registerNettyMetrics(clientMetricGroup, allocator);
+            // build bootstrap
+            this.eventGroup = NettyUtils.newEventLoopGroup(numNetworkThreads, "fluss-netty-client");
+            PooledByteBufAllocator allocator = PooledByteBufAllocator.DEFAULT;
+            this.bootstrap =
+                    new Bootstrap()
+                            .group(eventGroup)
+                            .channel(NettyUtils.getClientSocketChannelClass(eventGroup))
+                            .option(ChannelOption.ALLOCATOR, allocator)
+                            .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, connectTimeoutMs)
+                            .option(ChannelOption.TCP_NODELAY, true)
+                            .option(ChannelOption.SO_KEEPALIVE, true)
+                            .handler(new ClientChannelInitializer(connectionMaxIdle, preferHeap));
+            NettyMetrics.registerNettyMetrics(clientMetricGroup, allocator);
+        } catch (Throwable t) {
+            if (sslContextProvider != null) {
+                sslContextProvider.close();
+            }
+            throw t;
+        }
     }
 
     /**

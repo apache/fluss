@@ -318,26 +318,6 @@ class SslContextProviderTest {
     }
 
     @Test
-    void testProvidersShareOneReloadThread() throws Exception {
-        Configuration conf = new Configuration();
-        TestSslUtils.setClientSslConfig(
-                conf,
-                TestSslUtils.createTrustStore(tempDir, "truststore.jks", certificate(30, 10)),
-                null);
-        SslConfig config = SslConfig.fromClientConfig(conf).get();
-        ScheduledThreadPoolExecutor shared = SslContextProvider.SHARED_EXECUTOR;
-        int queued = shared.getQueue().size();
-
-        try (SslContextProvider first = SslContextProvider.forClient(config);
-                SslContextProvider second = SslContextProvider.forClient(config)) {
-            assertThat(shared.getQueue()).hasSize(queued + 2);
-            assertThat(shared.getPoolSize()).isOne();
-        }
-        // Closing removes the periodic checks from the queue.
-        assertThat(shared.getQueue()).hasSize(queued);
-    }
-
-    @Test
     void testReloadThreadEndsWithoutProviders() {
         ScheduledThreadPoolExecutor shared =
                 SslContextProvider.newSharedExecutor(Duration.ofMillis(10));

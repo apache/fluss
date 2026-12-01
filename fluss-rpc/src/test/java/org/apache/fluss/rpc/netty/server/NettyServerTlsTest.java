@@ -22,8 +22,12 @@ import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.AuthenticationException;
-import org.apache.fluss.metrics.groups.MetricGroup;
-import org.apache.fluss.metrics.util.NOPMetricsGroup;
+import org.apache.fluss.metrics.Counter;
+import org.apache.fluss.metrics.Gauge;
+import org.apache.fluss.metrics.MetricNames;
+import org.apache.fluss.metrics.groups.AbstractMetricGroup;
+import org.apache.fluss.metrics.groups.GenericMetricGroup;
+import org.apache.fluss.metrics.registry.NOPMetricRegistry;
 import org.apache.fluss.rpc.TestingGatewayService;
 import org.apache.fluss.rpc.messages.ApiVersionsRequest;
 import org.apache.fluss.rpc.messages.ApiVersionsResponse;
@@ -55,6 +59,7 @@ class NettyServerTlsTest {
     @TempDir private Path tempDir;
 
     private Configuration clientSslConf;
+    private GenericMetricGroup metricGroup;
     private NettyServer server;
 
     @BeforeEach
@@ -68,7 +73,7 @@ class NettyServerTlsTest {
         clientSslConf = new Configuration();
         TestSslUtils.setClientSslConfig(clientSslConf, trustStore, null);
 
-        MetricGroup metricGroup = NOPMetricsGroup.newInstance();
+        metricGroup = new GenericMetricGroup(NOPMetricRegistry.INSTANCE, null, "coordinator");
         server =
                 new NettyServer(
                         serverConf,
@@ -101,6 +106,14 @@ class NettyServerTlsTest {
                                     .get();
             assertThat(response.getApiVersionsList()).isNotEmpty();
         }
+        retry(
+                Duration.ofSeconds(30),
+                () -> assertThat(tlsCount(MetricNames.TLS_HANDSHAKE_SUCCESSES)).isOne());
+        assertThat(tlsCount(MetricNames.TLS_HANDSHAKE_FAILURES)).isZero();
+        // Netty's SelfSignedCertificate is valid until the year 9999.
+        Gauge<?> daysToExpiry =
+                (Gauge<?>) tlsGroup().getMetrics().get(MetricNames.TLS_CERTIFICATE_DAYS_TO_EXPIRY);
+        assertThat((Long) daysToExpiry.getValue()).isGreaterThan(365L);
     }
 
     @Test
@@ -120,6 +133,12 @@ class NettyServerTlsTest {
                     .isInstanceOf(AuthenticationException.class)
                     .hasMessageContaining("requires TLS");
         }
+        // The listener counts the rejection once: the SslHandler then fails its handshake with a
+        // ClosedChannelException, which is not counted again.
+        retry(
+                Duration.ofSeconds(30),
+                () -> assertThat(tlsCount(MetricNames.TLS_HANDSHAKE_FAILURES)).isOne());
+        assertThat(tlsCount(MetricNames.TLS_HANDSHAKE_SUCCESSES)).isZero();
     }
 
     @Test
@@ -161,6 +180,9 @@ class NettyServerTlsTest {
                     .isInstanceOf(AuthenticationException.class)
                     .hasMessageContaining("TLS handshake");
         }
+        retry(
+                Duration.ofSeconds(30),
+                () -> assertThat(tlsCount(MetricNames.TLS_HANDSHAKE_FAILURES)).isOne());
 
         // The server reloads on its own thread, so a reconnect may still see the old certificate.
         retry(
@@ -180,6 +202,15 @@ class NettyServerTlsTest {
                                 .doesNotThrowAnyException();
                     }
                 });
+    }
+
+    private AbstractMetricGroup tlsGroup() {
+        return (AbstractMetricGroup)
+                metricGroup.addGroup("tls").addGroup("listener", TestSslUtils.TLS_LISTENER);
+    }
+
+    private long tlsCount(String name) {
+        return ((Counter) tlsGroup().getMetrics().get(name)).getCount();
     }
 
     private Endpoint bindEndpoint(String listenerName) {

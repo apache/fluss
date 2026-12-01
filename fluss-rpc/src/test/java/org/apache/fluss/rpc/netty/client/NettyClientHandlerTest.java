@@ -18,6 +18,10 @@
 package org.apache.fluss.rpc.netty.client;
 
 import org.apache.fluss.exception.AuthenticationException;
+import org.apache.fluss.metrics.Counter;
+import org.apache.fluss.metrics.MetricNames;
+import org.apache.fluss.metrics.groups.GenericMetricGroup;
+import org.apache.fluss.metrics.registry.NOPMetricRegistry;
 import org.apache.fluss.rpc.messages.ApiMessage;
 import org.apache.fluss.rpc.netty.ssl.SslHandshakeListener;
 import org.apache.fluss.rpc.protocol.ApiMethod;
@@ -42,9 +46,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 /** Tests for {@link NettyClientHandler}. */
 class NettyClientHandlerTest {
 
+    private final GenericMetricGroup tlsMetricGroup =
+            new GenericMetricGroup(NOPMetricRegistry.INSTANCE, null, "tls");
     private final AtomicInteger reloadChecks = new AtomicInteger();
     private final SslHandshakeListener listener =
-            new SslHandshakeListener(reloadChecks::incrementAndGet);
+            new SslHandshakeListener(reloadChecks::incrementAndGet, tlsMetricGroup);
 
     @Test
     void testHandshakeFailureWithoutMessage() {
@@ -80,7 +86,7 @@ class NettyClientHandlerTest {
     }
 
     @Test
-    void testTlsErrorBeforeResponseChecksKeyMaterialOnce() {
+    void testTlsErrorBeforeResponseIsCountedOnceAsHandshakeFailure() {
         List<Throwable> failures = new ArrayList<>();
         EmbeddedChannel channel =
                 new EmbeddedChannel(
@@ -99,6 +105,7 @@ class NettyClientHandlerTest {
                                 assertThat(failure)
                                         .isInstanceOf(AuthenticationException.class)
                                         .hasCause(rejection));
+        assertThat(handshakeFailures()).isOne();
         assertThat(reloadChecks).hasValue(1);
         channel.close();
     }
@@ -120,8 +127,14 @@ class NettyClientHandlerTest {
         channel.pipeline().fireExceptionCaught(cause);
 
         assertThat(failures).containsExactly(cause);
+        assertThat(handshakeFailures()).isZero();
         assertThat(reloadChecks).hasValue(0);
         channel.close();
+    }
+
+    private long handshakeFailures() {
+        return ((Counter) tlsMetricGroup.getMetrics().get(MetricNames.TLS_HANDSHAKE_FAILURES))
+                .getCount();
     }
 
     /** Records the failures that reach the callback; the request callbacks are unused here. */

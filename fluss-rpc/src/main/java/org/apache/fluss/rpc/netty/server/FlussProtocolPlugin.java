@@ -23,6 +23,8 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.cluster.ServerReconfigurable;
 import org.apache.fluss.exception.ConfigException;
 import org.apache.fluss.exception.IllegalConfigurationException;
+import org.apache.fluss.metrics.MetricNames;
+import org.apache.fluss.metrics.groups.MetricGroup;
 import org.apache.fluss.rpc.RpcGatewayService;
 import org.apache.fluss.rpc.netty.ssl.SslConfig;
 import org.apache.fluss.rpc.netty.ssl.SslContextProvider;
@@ -110,7 +112,15 @@ public class FlussProtocolPlugin implements NetworkProtocolPlugin, ServerReconfi
         SslContextProvider provider = isTlsListener(listenerName) ? sslContextProvider : null;
         SslHandshakeListener handshakeListener = null;
         if (provider != null) {
-            handshakeListener = new SslHandshakeListener(provider::onHandshakeFailure);
+            MetricGroup tlsMetricGroup =
+                    requestsMetrics
+                            .serverMetricGroup()
+                            .addGroup("tls")
+                            .addGroup("listener", listenerName);
+            tlsMetricGroup.gauge(
+                    MetricNames.TLS_CERTIFICATE_DAYS_TO_EXPIRY, provider::certificateDaysToExpiry);
+            handshakeListener =
+                    new SslHandshakeListener(provider::onHandshakeFailure, tlsMetricGroup);
         }
         return new ServerChannelInitializer(
                 requestChannels,

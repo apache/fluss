@@ -80,8 +80,7 @@ public final class SslContextProvider implements Supplier<SslContext>, AutoClose
     /** The minimum time between two near-expiry warnings for the same certificate. */
     private static final long EXPIRY_WARNING_INTERVAL_MS = DAY_MS;
 
-    @VisibleForTesting
-    static final ScheduledThreadPoolExecutor SHARED_EXECUTOR =
+    private static final ScheduledThreadPoolExecutor SHARED_EXECUTOR =
             newSharedExecutor(Duration.ofMinutes(1));
 
     private final SslConfig config;

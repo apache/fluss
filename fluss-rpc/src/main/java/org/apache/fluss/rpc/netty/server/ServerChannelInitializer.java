@@ -98,7 +98,9 @@ final class ServerChannelInitializer extends NettyChannelInitializer {
                     .handshakeFuture()
                     .addListener(
                             future -> {
-                                if (!future.isSuccess()) {
+                                if (future.isSuccess()) {
+                                    handshakeListener.handshakeSucceeded();
+                                } else {
                                     handshakeListener.handshakeFailed(future.cause());
                                 }
                             });
@@ -177,6 +179,7 @@ final class ServerChannelInitializer extends NettyChannelInitializer {
             }
             rejected = true;
             buf.release();
+            handshakeListener.plaintextPeerRejected();
             ApiError error =
                     ApiError.fromThrowable(
                             new AuthenticationException(

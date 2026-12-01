@@ -25,6 +25,9 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.AuthenticationException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.RetriableException;
+import org.apache.fluss.metrics.Counter;
+import org.apache.fluss.metrics.MetricNames;
+import org.apache.fluss.metrics.groups.AbstractMetricGroup;
 import org.apache.fluss.metrics.groups.MetricGroup;
 import org.apache.fluss.metrics.util.NOPMetricsGroup;
 import org.apache.fluss.rpc.TestingGatewayService;
@@ -229,7 +232,8 @@ class NettyClientTlsTest {
         SelfSignedCertificate serverCert = startServer("localhost");
         // The client starts with a truststore that does not trust the server.
         Configuration conf = clientConf(TestSslUtils.generateCertificate("localhost"));
-        try (NettyClient client = newClient(conf)) {
+        TestingClientMetricGroup metricGroup = TestingClientMetricGroup.newInstance();
+        try (NettyClient client = new NettyClient(conf, metricGroup)) {
             TestSslUtils.createTrustStore(tempDir, "truststore.jks", serverCert);
             ServerNode node = serverNode(TestSslUtils.TLS_LISTENER);
 
@@ -237,6 +241,8 @@ class NettyClientTlsTest {
             // client reload the truststore on its reload thread.
             assertThatThrownBy(() -> sendApiVersions(client, node).get())
                     .hasCauseInstanceOf(AuthenticationException.class);
+            assertThat(tlsCount(metricGroup, MetricNames.TLS_HANDSHAKE_FAILURES)).isOne();
+            assertThat(tlsCount(metricGroup, MetricNames.TLS_HANDSHAKE_SUCCESSES)).isZero();
 
             // The failed connection stays for a while, then the client reconnects.
             retry(
@@ -244,6 +250,10 @@ class NettyClientTlsTest {
                     () ->
                             assertThatCode(() -> sendApiVersions(client, node).get())
                                     .doesNotThrowAnyException());
+            // Netty reports the failed handshake both as an event and as an exception. The
+            // client counts it once.
+            assertThat(tlsCount(metricGroup, MetricNames.TLS_HANDSHAKE_FAILURES)).isOne();
+            assertThat(tlsCount(metricGroup, MetricNames.TLS_HANDSHAKE_SUCCESSES)).isOne();
         }
     }
 
@@ -270,18 +280,25 @@ class NettyClientTlsTest {
                                 TestSslUtils.generateCertificate("client"))
                         .toString());
         conf.setString(ConfigOptions.CLIENT_SSL_KEYSTORE_PASSWORD.key(), TestSslUtils.PASSWORD);
-        try (NettyClient client = newClient(conf)) {
+        TestingClientMetricGroup metricGroup = TestingClientMetricGroup.newInstance();
+        try (NettyClient client = new NettyClient(conf, metricGroup)) {
             TestSslUtils.createKeyStore(tempDir, "client-keystore.jks", trustedClientCert);
             ServerNode node = serverNode(TestSslUtils.TLS_LISTENER);
 
             assertThatThrownBy(() -> sendApiVersions(client, node).get())
                     .hasCauseInstanceOf(AuthenticationException.class);
+            assertThat(tlsCount(metricGroup, MetricNames.TLS_HANDSHAKE_FAILURES)).isOne();
 
             retry(
                     Duration.ofSeconds(30),
                     () ->
                             assertThatCode(() -> sendApiVersions(client, node).get())
                                     .doesNotThrowAnyException());
+            assertThat(tlsCount(metricGroup, MetricNames.TLS_HANDSHAKE_FAILURES)).isOne();
+            // With TLS 1.3 the server rejects the client certificate after the client has
+            // completed its handshake. The rejected connection then also counts as a success.
+            assertThat(tlsCount(metricGroup, MetricNames.TLS_HANDSHAKE_SUCCESSES))
+                    .isBetween(1L, 2L);
         }
     }
 
@@ -357,6 +374,11 @@ class NettyClientTlsTest {
         assertThat(client.connections()).containsExactly(failed);
 
         retry(Duration.ofSeconds(20), () -> assertThat(client.connections()).isEmpty());
+    }
+
+    private static long tlsCount(TestingClientMetricGroup metricGroup, String name) {
+        AbstractMetricGroup tlsGroup = (AbstractMetricGroup) metricGroup.addGroup("tls");
+        return ((Counter) tlsGroup.getMetrics().get(name)).getCount();
     }
 
     private static NettyClient newClient(Configuration conf) {

@@ -339,7 +339,7 @@ class FlussProtocolPluginTest {
                 .hasMessageContaining(proxyUsersKey);
     }
 
-    /** A plugin with a TLS listener. The test closes it, which stops its reload thread. */
+    /** A plugin with a TLS listener. The test closes it, which cancels its periodic file check. */
     private FlussProtocolPlugin tlsPlugin() {
         FlussProtocolPlugin plugin =
                 new FlussProtocolPlugin(

@@ -213,6 +213,9 @@ public final class NettyClientHandler extends ChannelInboundHandlerAdapter {
      */
     private void onHandshakeCompletion(ChannelHandlerContext ctx, SslHandshakeCompletionEvent evt) {
         if (evt.isSuccess()) {
+            if (handshakeListener != null) {
+                handshakeListener.handshakeSucceeded();
+            }
             if (LOG.isDebugEnabled()) {
                 SSLSession session = ctx.pipeline().get(SslHandler.class).engine().getSession();
                 LOG.debug(

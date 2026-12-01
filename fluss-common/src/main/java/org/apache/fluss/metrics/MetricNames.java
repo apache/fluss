@@ -395,6 +395,11 @@ public class MetricNames {
     public static final String NETTY_NUM_HUGE_ALLOCATIONS_PER_SECONDS =
             "numHugeAllocationsPerSecond";
 
+    // for TLS, on the server and the client
+    public static final String TLS_HANDSHAKE_FAILURES = "handshakeFailures";
+    public static final String TLS_HANDSHAKE_SUCCESSES = "handshakeSuccesses";
+    public static final String TLS_CERTIFICATE_DAYS_TO_EXPIRY = "certificateDaysToExpiry";
+
     // --------------------------------------------------------------------------------------------
     // metrics for tiering service
     // --------------------------------------------------------------------------------------------

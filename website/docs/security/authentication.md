@@ -240,18 +240,20 @@ Two events also trigger the check, at most once every 10 seconds:
 * A failed TLS handshake. The peer may already use a certificate that only the new files trust.
 * A new connection while the certificate in the keystore is close to expiry. The certificate counts as close to expiry from 7 days before it expires, or from the last quarter of its validity period if that is shorter.
 
-These checks also run with a reload interval of `0 ms`, which only turns off the background check.
+These checks also run with a reload interval of `0 ms`, which only turns off the periodic check.
 
 If the new files cannot be loaded, for example while they are only partly written, the server or client logs a warning and keeps using the previous certificates. The next check tries again. Each successful reload logs the subject, the serial number, and the expiry of the old and the new certificate.
 
 Servers connect to each other with the `client.security.ssl.*` options of `conf/server.yaml`, so the same applies to the certificate in `client.security.ssl.keystore.path`. To replace a certificate that peers must trust, add the new certificate, or its certificate authority, to every truststore first. Replace the keystores once all servers and clients have loaded the new truststore, and remove the old certificate from the truststores last.
+
+With an [mTLS internal listener](#mtls-on-the-internal-listener), the server checks new `security.ssl.*` files before it uses them: its internal listener must accept the certificate in `client.security.ssl.keystore.path`. If the new files fail this check, the server logs the warning with the reason and keeps using the previous certificates. Each later check tries the files again. The server loads them once the check passes, for example when the new truststore trusts the certificate in the client keystore. The order above avoids this state. The server does not run this check when only the `client.security.ssl.*` files change.
 
 Only the file contents are reloaded. A change to a password, a path, or any other option needs a restart.
 
 ### Certificate Validity
 The server validates the client certificate during the TLS handshake only. A connection stays open after its client certificate expires. The server checks the certificate again only when the client opens a new connection. The same applies to a rotated truststore: it applies to new connections only.
 
-The server and the client log a warning when their own certificate is close to expiry, as defined above, or has expired. They log it at startup, after each reload, and then at most once a day.
+The server and the client log a warning when their own certificate is close to expiry, as defined above, or has expired. They log it at startup, after each reload, and then at most once a day. The server reports the days until its certificate expires in the `certificateDaysToExpiry` metric, see [TLS metrics](../maintenance/observability/monitor-metrics.md#tls).
 
 ## Extending Authentication Methods (For Developers)
 
