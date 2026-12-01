@@ -109,6 +109,7 @@ import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH_PK;
 import static org.apache.fluss.record.TestData.DATA_1_WITH_KEY_AND_VALUE;
 import static org.apache.fluss.record.TestData.DEFAULT_SCHEMA_ID;
 import static org.apache.fluss.record.TestData.TEST_SCHEMA_GETTER;
+import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
 import static org.apache.fluss.server.testutils.KvTestUtils.assertLookupResponse;
 import static org.apache.fluss.server.testutils.KvTestUtils.assertPrefixLookupResponse;
 import static org.apache.fluss.server.testutils.RpcMessageTestUtils.assertFetchLogResponse;
@@ -527,6 +528,7 @@ public class TabletServiceITCase {
                                 newPutKvRequest(
                                         tableId, 0, 1, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)))
                         .get());
+        waitUntilKvFlushed(tb);
 
         // second lookup in table, key = 1, value = 1, "a1".
         Object[] value1 = DATA_1_WITH_KEY_AND_VALUE.get(3).f1;
@@ -634,6 +636,7 @@ public class TabletServiceITCase {
                                         1,
                                         genKvRecordBatch(primaryKeyType, rowType, data1)))
                         .get());
+        waitUntilKvFlushed(tb);
 
         // second prefix lookup in table, prefix key = (1, "a").
         List<byte[]> key1ExpectedValues =
@@ -720,6 +723,7 @@ public class TabletServiceITCase {
                 (DefaultKvRecordBatch) genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE);
         assertPutKvResponse(
                 leaderGateWay.putKv(newPutKvRequest(tableId, 0, 1, kvRecordBatch)).get());
+        waitUntilKvFlushed(tb);
         builder.append(DEFAULT_SCHEMA_ID, compactedRow(DATA1_ROW_TYPE, new Object[] {1, "a1"}));
         // second limit scan from table
         assertLimitScanResponse(
@@ -1628,5 +1632,15 @@ public class TabletServiceITCase {
                                                 makeStopBucketReplica(
                                                         tb, false, false, la.leaderEpoch()))))
                 .get();
+    }
+
+    /**
+     * Lookups and scans read RocksDB only, never the kv pre-write buffer, so wait until the
+     * asynchronous flush has published what was just written to the bucket.
+     */
+    private static void waitUntilKvFlushed(TableBucket tableBucket) {
+        flushAndWait(
+                FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(tableBucket).getKvTablet(),
+                Long.MAX_VALUE);
     }
 }
