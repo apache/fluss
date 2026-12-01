@@ -133,7 +133,17 @@ defmodule Fluss.Native do
   def log_scanner_subscribe_buckets(_scanner, _bucket_offsets),
     do: :erlang.nif_error(:nif_not_loaded)
 
+  def log_scanner_subscribe_partition(_scanner, _partition_id, _bucket, _offset),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def log_scanner_subscribe_partition_buckets(_scanner, _partition_bucket_offsets),
+    do: :erlang.nif_error(:nif_not_loaded)
+
   def log_scanner_unsubscribe(_scanner, _bucket), do: :erlang.nif_error(:nif_not_loaded)
+
+  def log_scanner_unsubscribe_partition(_scanner, _partition_id, _bucket),
+    do: :erlang.nif_error(:nif_not_loaded)
+
   def log_scanner_poll(_scanner, _timeout_ms), do: :erlang.nif_error(:nif_not_loaded)
 
   # WriteHandle
