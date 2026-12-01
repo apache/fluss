@@ -21,6 +21,7 @@ import org.apache.fluss.exception.AuthenticationException;
 import org.apache.fluss.exception.CorruptMessageException;
 import org.apache.fluss.rpc.messages.ApiMessage;
 import org.apache.fluss.rpc.messages.ErrorResponse;
+import org.apache.fluss.rpc.netty.ssl.SslHandshakeListener;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.ApiMethod;
 import org.apache.fluss.rpc.protocol.ResponseType;
@@ -36,6 +37,7 @@ import org.apache.fluss.shaded.netty4.io.netty.handler.timeout.IdleStateEvent;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
 import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLSession;
 
@@ -56,14 +58,24 @@ public final class NettyClientHandler extends ChannelInboundHandlerAdapter {
 
     private final ClientHandlerCallback callback;
 
+    @Nullable private final SslHandshakeListener handshakeListener;
+
     /** Whether the server has sent any response on this connection. Used on the event loop only. */
     private boolean responseReceived;
 
     /** Whether this handler has reported a TLS handshake failure. Used on the event loop only. */
-    private boolean handshakeFailed;
+    private boolean handshakeFailureReported;
 
-    public NettyClientHandler(ClientHandlerCallback callback) {
+    /**
+     * Whether the handshake listener handled a failure on this connection. Used on the event loop
+     * only.
+     */
+    private boolean handshakeListenerNotified;
+
+    public NettyClientHandler(
+            ClientHandlerCallback callback, @Nullable SslHandshakeListener handshakeListener) {
         this.callback = callback;
+        this.handshakeListener = handshakeListener;
     }
 
     @Override
@@ -211,7 +223,8 @@ public final class NettyClientHandler extends ChannelInboundHandlerAdapter {
             }
             return;
         }
-        if (handshakeFailed) {
+        notifyHandshakeFailure(evt.cause());
+        if (handshakeFailureReported) {
             // Closing the connection after the reported failure fails the handshake of the
             // SslHandler once more, with a ClosedChannelException.
             return;
@@ -226,11 +239,20 @@ public final class NettyClientHandler extends ChannelInboundHandlerAdapter {
                     evt.cause().toString());
             return;
         }
-        handshakeFailed = true;
+        handshakeFailureReported = true;
         try {
             callback.onFailure(handshakeFailure(ctx, evt.cause()));
         } catch (Throwable t) {
             LOG.error("Failed to notify callback about failure", t);
+        }
+    }
+
+    /**
+     * Netty can report the same TLS failure through both the handshake event and exceptionCaught.
+     */
+    private void notifyHandshakeFailure(Throwable cause) {
+        if (handshakeListener != null && !handshakeListenerNotified) {
+            handshakeListenerNotified = handshakeListener.handshakeFailed(cause);
         }
     }
 
@@ -245,6 +267,7 @@ public final class NettyClientHandler extends ChannelInboundHandlerAdapter {
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) throws Exception {
         Optional<SSLException> sslCause = findThrowable(cause, SSLException.class);
         if (!responseReceived && sslCause.isPresent()) {
+            notifyHandshakeFailure(sslCause.get());
             cause = handshakeFailure(ctx, sslCause.get());
         }
         try {

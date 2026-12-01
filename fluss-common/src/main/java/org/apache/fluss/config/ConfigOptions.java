@@ -811,6 +811,16 @@ public class ConfigOptions {
                                     + "RFC 2253 form, to the principal name of an `mTLS` listener. "
                                     + "`DEFAULT` keeps the full distinguished name.");
 
+    public static final ConfigOption<Duration> SERVER_SSL_RELOAD_INTERVAL =
+            key("security.ssl.reload.interval")
+                    .durationType()
+                    .defaultValue(Duration.ofMinutes(5))
+                    .withDescription(
+                            "The interval to check the keystore and truststore files of the "
+                                    + "server for changes. A changed file is loaded for new "
+                                    + "connections; open connections keep their session. `0 ms` "
+                                    + "disables the periodic check.");
+
     public static final ConfigOption<Integer> TABLET_SERVER_ID =
             key("tablet-server.id")
                     .intType()
@@ -1817,6 +1827,16 @@ public class ConfigOptions {
                             "Algorithm verifying the server hostname against its certificate: "
                                     + "`https` or `ldaps`. Empty disables the check, which is not "
                                     + "recommended in production.");
+
+    public static final ConfigOption<Duration> CLIENT_SSL_RELOAD_INTERVAL =
+            key("client.security.ssl.reload.interval")
+                    .durationType()
+                    .defaultValue(Duration.ofMinutes(5))
+                    .withDescription(
+                            "The interval to check the keystore and truststore files of the "
+                                    + "client for changes. A changed file is loaded for new "
+                                    + "connections; open connections keep their session. `0 ms` "
+                                    + "disables the periodic check.");
 
     public static final ConfigOption<MemorySize> CLIENT_SCANNER_LOG_FETCH_MAX_BYTES =
             key("client.scanner.log.fetch.max-bytes")

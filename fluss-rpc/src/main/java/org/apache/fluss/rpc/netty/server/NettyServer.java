@@ -49,6 +49,7 @@ import java.io.IOException;
 import java.net.BindException;
 import java.net.InetSocketAddress;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
@@ -383,9 +384,12 @@ public final class NettyServer implements RpcServer {
                             resources.forEach(resource -> futures.add(resource.closeAsync()));
                             return FutureUtils.completeAll(futures);
                         });
-        // Handlers are shared by both resource groups and outlive all request processors.
+        // Handlers are shared by both resource groups and outlive all request processors. The
+        // protocols are closed last, as they may own the TLS key material of the listeners.
+        List<AutoCloseable> closeables = new ArrayList<>(Arrays.asList(requestHandlers));
+        closeables.addAll(protocols);
         terminationFuture =
-                FutureUtils.runAfterwards(resourcesClosed, () -> IOUtils.closeAll(requestHandlers));
+                FutureUtils.runAfterwards(resourcesClosed, () -> IOUtils.closeAll(closeables));
         return terminationFuture;
     }
 }

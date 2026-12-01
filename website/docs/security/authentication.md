@@ -158,6 +158,7 @@ A listener uses mTLS when its `security.protocol.map` entry is `mTLS`. Such a li
 | security.ssl.truststore.path          | String | (none)        | Truststore with the certificates the server trusts. Required for `mTLS` listeners. The server accepts only client certificates it can verify with this truststore. |
 | security.ssl.truststore.password      | String | (none)        | The password of the server truststore.                                                                                                        |
 | security.ssl.principal.mapping.rules  | String | DEFAULT       | Rules that map the DN of a client certificate to a principal name. See [Principal Mapping Rules](#principal-mapping-rules).                    |
+| security.ssl.reload.interval          | Duration | 5 min       | The interval to check the keystore and truststore files of the server for changes. `0 ms` disables the periodic check. See [Certificate Rotation](#certificate-rotation). |
 
 ### Principal Mapping Rules
 The server reads the DN in the RFC 2253 form, for example `CN=alice,OU=Engineering,O=Example`. It applies the rules in `security.ssl.principal.mapping.rules` in order and uses the first rule that matches. The principal type is always `User`.
@@ -190,6 +191,7 @@ A name may contain commas and colons, e.g. `User:spiffe://example.org/fluss`. A 
 | client.security.ssl.keystore.password   | String  | (none)        | The password of the client keystore.                                                                |
 | client.security.ssl.truststore.path     | String  | (none)        | Truststore with the certificates the client trusts. If unset, the JVM default truststore is used. |
 | client.security.ssl.truststore.password | String  | (none)        | The password of the client truststore.                                                              |
+| client.security.ssl.reload.interval     | Duration | 5 min        | The interval to check the keystore and truststore files of the client for changes. `0 ms` disables the periodic check. See [Certificate Rotation](#certificate-rotation). |
 
 The client certificate must allow TLS client authentication. If it has an extended key usage (EKU) extension, the extension must include `clientAuth`. Otherwise the server rejects the TLS handshake, and the client fails without a retry.
 
@@ -229,8 +231,27 @@ The server skips ACL checks for every request on the internal listener. An mTLS 
 
 A certificate that a server uses both as server certificate and as client certificate needs `serverAuth` and `clientAuth` in its EKU extension, if it has one.
 
+### Certificate Rotation
+Servers and clients load new certificates without a restart. Replace the keystore or truststore file at the configured path. New connections then use the new file, and open connections keep their TLS session.
+
+Every `security.ssl.reload.interval` (server) or `client.security.ssl.reload.interval` (client), 5 minutes by default, a background thread compares the content of both files with the files it loaded last. When either file changed, it builds a new TLS context from them. Reading a file follows symbolic links. This detects an in-place rewrite, a file renamed over the path, and the symbolic link swap with which Kubernetes updates a mounted secret.
+
+Two events also trigger the check, at most once every 10 seconds:
+* A failed TLS handshake. The peer may already use a certificate that only the new files trust.
+* A new connection while the certificate in the keystore is close to expiry. The certificate counts as close to expiry from 7 days before it expires, or from the last quarter of its validity period if that is shorter.
+
+These checks also run with a reload interval of `0 ms`, which only turns off the background check.
+
+If the new files cannot be loaded, for example while they are only partly written, the server or client logs a warning and keeps using the previous certificates. The next check tries again. Each successful reload logs the subject, the serial number, and the expiry of the old and the new certificate.
+
+Servers connect to each other with the `client.security.ssl.*` options of `conf/server.yaml`, so the same applies to the certificate in `client.security.ssl.keystore.path`. To replace a certificate that peers must trust, add the new certificate, or its certificate authority, to every truststore first. Replace the keystores once all servers and clients have loaded the new truststore, and remove the old certificate from the truststores last.
+
+Only the file contents are reloaded. A change to a password, a path, or any other option needs a restart.
+
 ### Certificate Validity
-The server validates the client certificate during the TLS handshake only. A connection stays open after its client certificate expires. The server checks the certificate again only when the client opens a new connection.
+The server validates the client certificate during the TLS handshake only. A connection stays open after its client certificate expires. The server checks the certificate again only when the client opens a new connection. The same applies to a rotated truststore: it applies to new connections only.
+
+The server and the client log a warning when their own certificate is close to expiry, as defined above, or has expired. They log it at startup, after each reload, and then at most once a day.
 
 ## Extending Authentication Methods (For Developers)
 

@@ -39,9 +39,12 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.Arrays;
 
+import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for a {@link NettyServer} serving a TLS listener next to a plaintext one. */
@@ -132,6 +135,51 @@ class NettyServerTlsTest {
                                     .get();
             assertThat(response.getApiVersionsList()).isNotEmpty();
         }
+    }
+
+    @Test
+    void testRotatedKeystoreIsServedToNewConnections() throws Exception {
+        SelfSignedCertificate rotated = TestSslUtils.generateCertificate("localhost");
+        TestSslUtils.createKeyStore(tempDir, "keystore.jks", rotated);
+        Path rotatedTrustStore =
+                TestSslUtils.createTrustStore(tempDir, "rotated-truststore.jks", rotated);
+        Configuration rotatedClientConf = new Configuration();
+        TestSslUtils.setClientSslConfig(rotatedClientConf, rotatedTrustStore, null);
+
+        // The server still serves the certificate it loaded at startup, which this client does
+        // not trust. The failed handshake makes the server reload the keystore.
+        try (NettyClient client =
+                new NettyClient(rotatedClientConf, TestingClientMetricGroup.newInstance())) {
+            assertThatThrownBy(
+                            () ->
+                                    client.sendRequest(
+                                                    serverNode(TestSslUtils.TLS_LISTENER),
+                                                    ApiKeys.API_VERSIONS,
+                                                    apiVersionsRequest())
+                                            .get())
+                    .cause()
+                    .isInstanceOf(AuthenticationException.class)
+                    .hasMessageContaining("TLS handshake");
+        }
+
+        // The server reloads on its own thread, so a reconnect may still see the old certificate.
+        retry(
+                Duration.ofSeconds(30),
+                () -> {
+                    try (NettyClient client =
+                            new NettyClient(
+                                    rotatedClientConf, TestingClientMetricGroup.newInstance())) {
+                        assertThatCode(
+                                        () ->
+                                                client.sendRequest(
+                                                                serverNode(
+                                                                        TestSslUtils.TLS_LISTENER),
+                                                                ApiKeys.API_VERSIONS,
+                                                                apiVersionsRequest())
+                                                        .get())
+                                .doesNotThrowAnyException();
+                    }
+                });
     }
 
     private Endpoint bindEndpoint(String listenerName) {

@@ -69,6 +69,15 @@ public class TestSslUtils {
     }
 
     /**
+     * Generate a self-signed certificate whose subject CN is {@code fqdn}, valid from {@code
+     * notBefore} to {@code notAfter}. X.509 stores both times in whole seconds.
+     */
+    public static SelfSignedCertificate generateCertificate(
+            String fqdn, Date notBefore, Date notAfter) throws Exception {
+        return new SelfSignedCertificate(fqdn, notBefore, notAfter);
+    }
+
+    /**
      * Generate a self-signed key and certificate for {@code fqdn} that lists {@code fqdn} and the
      * given IP addresses as subject alternative names (SAN).
      *
