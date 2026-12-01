@@ -89,7 +89,8 @@ public class TableDescriptorValidation {
                                     COMMIT_TIMESTAMP_COLUMN)));
 
     private static final List<DataTypeRoot> KEY_UNSUPPORTED_TYPES =
-            Arrays.asList(DataTypeRoot.ARRAY, DataTypeRoot.MAP, DataTypeRoot.ROW);
+            Arrays.asList(
+                    DataTypeRoot.ARRAY, DataTypeRoot.MAP, DataTypeRoot.ROW, DataTypeRoot.VARIANT);
 
     /** Validate table descriptor to create is valid and contain all necessary information. */
     public static void validateTableDescriptor(
@@ -131,6 +132,7 @@ public class TableDescriptorValidation {
         // check individual options
         checkReplicationFactor(tableConf);
         checkMinInSyncReplicas(tableConf);
+        checkVariantStorageFormat(tableConf, schema);
         checkLogFormat(tableConf, hasPrimaryKey);
         checkArrowCompression(tableConf);
         checkMergeEngine(tableConf, hasPrimaryKey, schema);
@@ -152,6 +154,7 @@ public class TableDescriptorValidation {
     @Internal
     public static void validateAlterTableSchema(TableInfo table, Schema newSchema) {
         checkSystemColumns(newSchema.getRowType());
+        checkVariantStorageFormat(table.getProperties(), newSchema);
         if (table.getTableConfig()
                 .getMergeEngineType()
                 .map(MergeEngineType.AGGREGATION::equals)
@@ -542,6 +545,38 @@ public class TableDescriptorValidation {
                                                 replicationFactor));
                             }
                         });
+    }
+
+    private static void checkVariantStorageFormat(Configuration tableConf, Schema schema) {
+        if (!containsVariant(schema.getRowType())) {
+            return;
+        }
+        LogFormat logFormat = tableConf.get(ConfigOptions.TABLE_LOG_FORMAT);
+        if (logFormat != LogFormat.COMPACTED) {
+            throw new InvalidTableException(
+                    String.format(
+                            "VARIANT fields require COMPACTED log format, but '%s' is %s.",
+                            ConfigOptions.TABLE_LOG_FORMAT.key(), logFormat));
+        }
+        KvFormat kvFormat = tableConf.get(ConfigOptions.TABLE_KV_FORMAT);
+        if (schema.getPrimaryKey().isPresent() && kvFormat != KvFormat.COMPACTED) {
+            throw new InvalidTableException(
+                    String.format(
+                            "VARIANT fields require COMPACTED KV format, but '%s' is %s.",
+                            ConfigOptions.TABLE_KV_FORMAT.key(), kvFormat));
+        }
+    }
+
+    private static boolean containsVariant(DataType type) {
+        if (type.getTypeRoot() == DataTypeRoot.VARIANT) {
+            return true;
+        }
+        for (DataType child : type.getChildren()) {
+            if (containsVariant(child)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void checkLogFormat(Configuration tableConf, boolean hasPrimaryKey) {
