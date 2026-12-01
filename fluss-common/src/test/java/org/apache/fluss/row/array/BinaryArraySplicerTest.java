@@ -106,6 +106,9 @@ class BinaryArraySplicerTest {
     void testSpliceMatchesTheArrayWriter(BinaryRowFormat format) {
         Random random = new Random(42);
         for (DataType type : ELEMENT_TYPES) {
+            if (type.getTypeRoot() == DataTypeRoot.VARIANT && format != BinaryRowFormat.COMPACTED) {
+                continue;
+            }
             for (int round = 0; round < ROUNDS; round++) {
                 BinaryArray first = write(type, format, randomTopLevelElements(type, random));
                 BinaryArray second = write(type, format, randomTopLevelElements(type, random));

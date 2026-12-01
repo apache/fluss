@@ -32,6 +32,7 @@ import javax.annotation.Nullable;
 
 import java.io.Serializable;
 
+import static org.apache.fluss.row.BinaryRow.BinaryRowFormat.COMPACTED;
 import static org.apache.fluss.types.DataTypeChecks.getLength;
 import static org.apache.fluss.types.DataTypeChecks.getPrecision;
 
@@ -186,6 +187,10 @@ public interface BinaryWriter {
                 return (writer, pos, value) ->
                         writer.writeRow(pos, (InternalRow) value, rowSerializer);
             case VARIANT:
+                if (rowFormat != COMPACTED) {
+                    throw new IllegalArgumentException(
+                            "VARIANT is only supported in COMPACTED binary rows, not " + rowFormat);
+                }
                 return (writer, pos, value) -> writer.writeBytes(pos, ((Variant) value).toBytes());
             default:
                 String msg =

@@ -19,7 +19,6 @@ package org.apache.fluss.row;
 
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.row.BinaryRow.BinaryRowFormat;
-import org.apache.fluss.row.aligned.AlignedRow;
 import org.apache.fluss.row.array.BinaryArraySplicer;
 import org.apache.fluss.row.columnar.ColumnarRow;
 import org.apache.fluss.row.serializer.ArraySerializer;
@@ -32,15 +31,15 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
+import static org.apache.fluss.row.BinaryRow.BinaryRowFormat.COMPACTED;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests Variant access and serialization through the row and array APIs. */
 class VariantRowTest {
 
-    @ParameterizedTest
-    @EnumSource(BinaryRowFormat.class)
-    void testRoundTripAndNullSemantics(BinaryRowFormat format) {
+    @Test
+    void testRoundTripAndNullSemantics() {
         Variant value = Variant.fromJson("{\"name\":\"Fluss\",\"items\":[1,null,true]}");
         DataType[] types = {
             DataTypes.STRING(),
@@ -56,7 +55,7 @@ class VariantRowTest {
                         Variant.ofNull(),
                         null,
                         new byte[] {1, 2, 3});
-        RowSerializer serializer = new RowSerializer(types, format);
+        RowSerializer serializer = new RowSerializer(types, COMPACTED);
         BinaryRow encoded = serializer.toBinaryRow(input);
         // Exercise a non-zero row offset with other variable-length fields on both sides.
         byte[] bytes = new byte[encoded.getSizeInBytes() + 13];
@@ -74,18 +73,10 @@ class VariantRowTest {
             assertThat(row.getBytes(4)).containsExactly(1, 2, 3);
         }
         assertThat(InternalRow.getDataClass(DataTypes.VARIANT())).isEqualTo(Variant.class);
-        assertThat(
-                        AlignedRow.from(
-                                        DataTypes.ROW(
-                                                DataTypes.FIELD("payload", DataTypes.VARIANT())),
-                                        GenericRow.of(value))
-                                .getVariant(0))
-                .isEqualTo(value);
     }
 
-    @ParameterizedTest
-    @EnumSource(BinaryRowFormat.class)
-    void testNestedValues(BinaryRowFormat format) {
+    @Test
+    void testNestedValues() {
         Variant value = Variant.fromJson("{\"a\":[1,2]}");
         DataType nestedType = DataTypes.ROW(DataTypes.FIELD("value", DataTypes.VARIANT()));
         DataType[] types = {
@@ -95,7 +86,7 @@ class VariantRowTest {
             DataTypes.ARRAY(nestedType)
         };
         InternalRow row =
-                new RowSerializer(types, format)
+                new RowSerializer(types, COMPACTED)
                         .toBinaryRow(
                                 GenericRow.of(
                                         GenericRow.of(value),
@@ -117,9 +108,8 @@ class VariantRowTest {
         assertThat(row.getArray(3).getRow(0, 1).getVariant(0)).isEqualTo(value);
     }
 
-    @ParameterizedTest
-    @EnumSource(BinaryRowFormat.class)
-    void testProjectedAndPaddedRows(BinaryRowFormat format) {
+    @Test
+    void testProjectedAndPaddedRows() {
         Variant value = Variant.ofString("payload");
         InternalRow source = GenericRow.of(7, value, Variant.ofNull(), null);
         ProjectedRow projected = ProjectedRow.from(new int[] {1, 2, 3, -1}).replaceRow(source);
@@ -132,7 +122,9 @@ class VariantRowTest {
             DataTypes.VARIANT()
         };
         for (InternalRow row :
-                new InternalRow[] {padded, new RowSerializer(types, format).toBinaryRow(padded)}) {
+                new InternalRow[] {
+                    padded, new RowSerializer(types, COMPACTED).toBinaryRow(padded)
+                }) {
             assertThat(row.getVariant(0)).isEqualTo(value);
             assertThat(row.isNullAt(1)).isFalse();
             assertThat(row.getVariant(1).isNull()).isTrue();
@@ -142,12 +134,11 @@ class VariantRowTest {
         }
     }
 
-    @ParameterizedTest
-    @EnumSource(BinaryRowFormat.class)
-    void testArraySplicing(BinaryRowFormat format) {
+    @Test
+    void testArraySplicing() {
         Variant value = Variant.ofString("long enough to require a variable-length slot");
         BinaryArray array =
-                new ArraySerializer(DataTypes.VARIANT(), format)
+                new ArraySerializer(DataTypes.VARIANT(), COMPACTED)
                         .toBinaryArray(
                                 new GenericArray(
                                         new Object[] {
@@ -180,6 +171,33 @@ class VariantRowTest {
         value.value()[1] = 9;
         assertThat(rowCopy.getInt()).isEqualTo(7);
         assertThat(arrayCopy.getInt()).isEqualTo(7);
+    }
+
+    @ParameterizedTest
+    @EnumSource(
+            value = BinaryRowFormat.class,
+            names = {"ALIGNED", "INDEXED"})
+    void testUnsupportedRowFormats(BinaryRowFormat format) {
+        DataType[] types = {
+            DataTypes.VARIANT(),
+            DataTypes.ROW(DataTypes.VARIANT()),
+            DataTypes.ARRAY(DataTypes.VARIANT()),
+            DataTypes.MAP(DataTypes.STRING(), DataTypes.VARIANT())
+        };
+        Variant value = Variant.ofInt(7);
+        Object[] values = {
+            value,
+            GenericRow.of(value),
+            GenericArray.of(value),
+            GenericMap.of(BinaryString.fromString("key"), value)
+        };
+        for (int i = 0; i < types.length; i++) {
+            RowSerializer serializer = new RowSerializer(new DataType[] {types[i]}, format);
+            GenericRow row = GenericRow.of(values[i]);
+            assertThatThrownBy(() -> serializer.toBinaryRow(row))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("VARIANT");
+        }
     }
 
     @Test

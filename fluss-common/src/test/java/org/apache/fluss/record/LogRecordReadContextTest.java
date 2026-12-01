@@ -434,17 +434,21 @@ class LogRecordReadContextTest {
             value = LogFormat.class,
             names = {"INDEXED", "COMPACTED"})
     void testSelectedFieldGettersCopyOutOfBatch(LogFormat logFormat) throws Exception {
-        GenericRow expected = (GenericRow) sampleValue(ROW_TYPE);
+        RowType rowType = allTypesRowType(logFormat == LogFormat.COMPACTED);
+        GenericRow expected = (GenericRow) sampleValue(rowType);
         for (SchemaResolution schemaResolution : SchemaResolution.values()) {
-            byte[] batchBytes = buildBatch(logFormat, expected);
+            byte[] batchBytes = buildBatch(logFormat, rowType, expected);
             List<GenericRow> copies = new ArrayList<>();
             try (LogRecordReadContext readContext =
                     LogRecordReadContext.createReadContext(
-                            tableInfo(logFormat),
+                            tableInfo(
+                                    logFormat,
+                                    Schema.newBuilder().fromRowType(rowType).build(),
+                                    DEFAULT_SCHEMA_ID),
                             false,
                             schemaResolution,
                             null,
-                            new TestingSchemaGetter(DEFAULT_SCHEMA_ID, ROW_TYPE),
+                            new TestingSchemaGetter(DEFAULT_SCHEMA_ID, rowType),
                             null)) {
                 LogRecordBatch batch =
                         MemoryLogRecords.pointToBytes(batchBytes).batches().iterator().next();
@@ -466,12 +470,12 @@ class LogRecordReadContextTest {
             Arrays.fill(batchBytes, (byte) 0);
 
             assertThat(copies).hasSize(1);
-            for (int i = 0; i < ROW_TYPE.getFieldCount(); i++) {
-                DataType fieldType = ROW_TYPE.getTypeAt(i);
+            for (int i = 0; i < rowType.getFieldCount(); i++) {
+                DataType fieldType = rowType.getTypeAt(i);
                 assertThat(toJava(copies.get(0).getField(i), fieldType))
                         .as(
                                 "%s, %s schema, field %s",
-                                logFormat, schemaResolution, ROW_TYPE.getFieldNames().get(i))
+                                logFormat, schemaResolution, rowType.getFieldNames().get(i))
                         .isEqualTo(toJava(expected.getField(i), fieldType));
             }
         }
@@ -656,11 +660,12 @@ class LogRecordReadContextTest {
         }
     }
 
-    private static byte[] buildBatch(LogFormat logFormat, GenericRow row) throws Exception {
+    private static byte[] buildBatch(LogFormat logFormat, RowType rowType, GenericRow row)
+            throws Exception {
         KvFormat rowFormat = logFormat == LogFormat.INDEXED ? KvFormat.INDEXED : KvFormat.COMPACTED;
-        RowEncoder rowEncoder = RowEncoder.create(rowFormat, ROW_TYPE);
+        RowEncoder rowEncoder = RowEncoder.create(rowFormat, rowType);
         rowEncoder.startNewRow();
-        for (int i = 0; i < ROW_TYPE.getFieldCount(); i++) {
+        for (int i = 0; i < rowType.getFieldCount(); i++) {
             rowEncoder.encodeField(i, row.getField(i));
         }
         BinaryRow binaryRow = rowEncoder.finishRow();
@@ -690,11 +695,6 @@ class LogRecordReadContextTest {
         byte[] bytes = new byte[records.sizeInBytes()];
         records.getMemorySegment().get(records.getPosition(), bytes, 0, bytes.length);
         return bytes;
-    }
-
-    private static TableInfo tableInfo(LogFormat logFormat) {
-        return tableInfo(
-                logFormat, Schema.newBuilder().fromRowType(ROW_TYPE).build(), DEFAULT_SCHEMA_ID);
     }
 
     private static TableInfo tableInfo(LogFormat logFormat, Schema schema, int schemaId) {

@@ -44,7 +44,11 @@ for SQL `NULL`, and `getVariant(pos).isNull()` for JSON `null` in a non-null fie
 Variant columns can be regular value columns in log and primary-key table schemas,
 but cannot be primary keys, bucket keys, or partition keys.
 
-The logical type, schema serialization, and COMPACTED, ALIGNED, and INDEXED row
-formats support Variant. Arrow storage and native Flink, Spark, and lake format
-mappings are not supported yet; this does not enable Variant in the default
-Arrow log format or through those connectors.
+Variant storage currently requires `table.log.format = COMPACTED`. Primary-key
+tables also require `table.kv.format = COMPACTED` (the default KV format).
+These restrictions also apply to Variant fields nested in ROW, ARRAY, and MAP
+types and are checked during table creation and schema alteration.
+
+INDEXED and ALIGNED rows do not support Variant. Arrow storage and native Flink,
+Spark, and lake format mappings remain separate follow-ups. Since the default
+log format is Arrow, specify COMPACTED explicitly when creating a Variant table.
