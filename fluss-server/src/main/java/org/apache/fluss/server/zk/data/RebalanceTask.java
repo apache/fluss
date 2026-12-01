@@ -61,6 +61,12 @@ public class RebalanceTask {
     private final Map<TablePartition, List<RebalancePlanForBucket>>
             planForBucketsOfPartitionedTable;
 
+    /** The time when this rebalance task was started, or {@code -1} if unset. */
+    private final long startedAtMs;
+
+    /** The time when this rebalance task reached a final status, or {@code -1} if unset. */
+    private final long completedAtMs;
+
     public RebalanceTask(
             String rebalanceId,
             RebalanceStatus rebalanceStatus,
@@ -82,10 +88,24 @@ public class RebalanceTask {
             Map<TableBucket, RebalancePlanForBucket> bucketPlan,
             boolean cancelRequested,
             Set<TableBucket> canceledBuckets) {
+        this(rebalanceId, rebalanceStatus, bucketPlan, cancelRequested, canceledBuckets, -1, -1);
+    }
+
+    /** Creates a task with the started and completed timestamps, -1 if unset. */
+    public RebalanceTask(
+            String rebalanceId,
+            RebalanceStatus rebalanceStatus,
+            Map<TableBucket, RebalancePlanForBucket> bucketPlan,
+            boolean cancelRequested,
+            Set<TableBucket> canceledBuckets,
+            long startedAtMs,
+            long completedAtMs) {
         this.rebalanceId = rebalanceId;
         this.rebalanceStatus = rebalanceStatus;
         this.cancelRequested = cancelRequested;
         this.canceledBuckets = new HashSet<>(canceledBuckets);
+        this.startedAtMs = startedAtMs;
+        this.completedAtMs = completedAtMs;
         this.planForBuckets = new HashMap<>();
         this.planForBucketsOfPartitionedTable = new HashMap<>();
 
@@ -120,6 +140,18 @@ public class RebalanceTask {
 
     public Set<TableBucket> getCanceledBuckets() {
         return Collections.unmodifiableSet(canceledBuckets);
+    }
+
+    /** The time when this rebalance task was started, in epoch milliseconds. -1 if unset. */
+    public long getStartedAtMs() {
+        return startedAtMs;
+    }
+
+    /**
+     * The time when this rebalance task reached a final status, in epoch milliseconds. -1 if unset.
+     */
+    public long getCompletedAtMs() {
+        return completedAtMs;
     }
 
     public Map<Long, List<RebalancePlanForBucket>> getPlanForBuckets() {
@@ -165,6 +197,10 @@ public class RebalanceTask {
                 + planForBuckets
                 + ", planForBucketsOfPartitionedTable="
                 + planForBucketsOfPartitionedTable
+                + ", startedAtMs="
+                + startedAtMs
+                + ", completedAtMs="
+                + completedAtMs
                 + '}';
     }
 
@@ -179,6 +215,8 @@ public class RebalanceTask {
 
         RebalanceTask that = (RebalanceTask) o;
         return cancelRequested == that.cancelRequested
+                && startedAtMs == that.startedAtMs
+                && completedAtMs == that.completedAtMs
                 && rebalanceStatus == that.rebalanceStatus
                 && Objects.equals(rebalanceId, that.rebalanceId)
                 && Objects.equals(canceledBuckets, that.canceledBuckets)
@@ -195,6 +233,8 @@ public class RebalanceTask {
                 cancelRequested,
                 canceledBuckets,
                 planForBuckets,
-                planForBucketsOfPartitionedTable);
+                planForBucketsOfPartitionedTable,
+                startedAtMs,
+                completedAtMs);
     }
 }
