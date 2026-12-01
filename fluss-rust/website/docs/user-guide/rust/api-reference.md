@@ -205,32 +205,24 @@ Both log scanner types support persisted offsets for manually assigned buckets. 
 nonempty group ID, restore subscriptions, process a poll, then commit:
 
 ```rust
-use fluss::client::{ConsumerGroupOptions, OffsetCommitOutcome};
-use fluss::metadata::TableBucket;
+use fluss::client::ConsumerGroupOptions;
 
-let bucket = TableBucket::new(table.get_table_info().table_id, 0);
 let scanner = table.new_scan()
     .with_consumer_group(ConsumerGroupOptions::new("orders-worker"))?
     .create_log_scanner()?;
-scanner.subscribe_from_committed(&[bucket])?;
+scanner.subscribe_from_committed(0)?;
 let records = scanner.poll(std::time::Duration::from_secs(5)).await?;
 process_all(&records)?; // Commit only after processing succeeds.
-let outcomes = scanner.commit_sync().await?;
-for (bucket, outcome) in outcomes {
-    match outcome {
-        OffsetCommitOutcome::Committed => {}
-        failure => return Err(format!("Commit failed for {bucket}: {failure:?}").into()),
-    }
-}
+scanner.commit_sync().await?;
 ```
 
 | Method | Contract |
 | --- | --- |
-| `subscribe_from_committed(buckets)` | On poll, resume each bucket at this group’s saved offset, or earliest if it has no commit. Lookup errors propagate. |
+| `subscribe_from_committed(bucket_id)` / `subscribe_partition_from_committed(partition_id, bucket_id)` / `subscribe_buckets_from_committed(buckets)` | On poll, resume each bucket at this group’s saved offset, or earliest if it has no commit. Lookup errors propagate. |
 | `admin.get_consumer_offsets(group_id, buckets).await` | Query saved positions across tables independently of a scanner. Missing commits are `None`, distinct from zero; any bucket error fails the query. |
 | `commit_sync().await` | Commit the explicit start position even before the first poll. After polling, commit the next position, including ranges skipped by the filter. Prefetch is excluded. Process all returned records first. |
 | `commit_offsets_sync(offsets).await` | Commit explicit next offsets, with optional metadata. Use for partially processed poll results. |
-| `commit_async(callback)` / `commit_offsets_async(offsets, callback)` | Call from a Tokio runtime to enqueue and capture the offsets. Outside a runtime, the call returns an error. A later poll, commit or explicit close invokes the callback in submission order. Inspect each bucket outcome. Enqueue errors are returned directly. |
+| `commit_async(callback)` / `commit_offsets_async(offsets, callback)` | Call from a Tokio runtime to enqueue and capture the offsets. Outside a runtime, the call returns an error. A later poll, commit or explicit close invokes the callback in submission order. The callback receives the final commit result. Enqueue errors are returned directly. |
 
 For a timestamp or another group’s position, query Admin and pass the resulting offset to `subscribe` or `subscribe_partition`.
 Existing explicit-offset subscriptions keep their behavior. Rust uses distinct names for explicit
@@ -251,7 +243,7 @@ Reading after processing without a successful commit can replay records after re
 closing a scanner or connection does not commit automatically.
 
 On a broken connection or an owner change, the scanner rediscovers the owner and retries the same
-offsets and metadata within the operation deadline. Inspect every bucket in a partial response;
+offsets and metadata within the operation deadline. If any bucket fails, sync commits and async callbacks return `OffsetCommitError::BucketFailures(outcomes)`, including the acknowledged buckets;
 do not retry successful buckets just because another failed. A rejection means the write is known
 not to have applied. If a dispatched attempt may have applied, the result can be unknown even if a
 retry was rejected.
@@ -263,20 +255,24 @@ be committed separately. A late write can overwrite a higher acknowledged offset
 replay records. Neither reading the stored offset nor creating a new scanner fences that write:
 settle outstanding writes before intentionally rewinding.
 
-Processing
-followed by commit provides at-least-once recovery while the required records remain retained and
-each group/bucket has one active consumer. Downstream effects must tolerate replay: a crash after
-processing but before a successful commit can deliver the same records again. Offset commits are
-not atomic with writes to an external sink. No cross-process fencing token is sent, so replacing a
-consumer requires stopping the previous writer before the replacement starts committing.
+Process each batch before committing. A crash between processing and commit can replay that
+batch, so downstream effects must tolerate replay.
 
-`ConsumerGroupOptions::timeout` defaults to 30 seconds, covering discovery, connections and retries
-after preceding queued commits finish. If the owner does not answer before this deadline, the next
-commit discovers the owner again. A scanner admits up to 64 pending commits. If admission returns
-`Error::BufferExhausted`, wait for an outstanding commit to finish before retrying. A deadline reached before any attempt starts writing rejects only that commit. Background auto-commit is disabled. Existing scanners with
-no group retain their behavior. Offset persistence requires a server implementing discovery,
-commit and fetch; unsupported APIs return an error. Bounded readers and UnionRead do not manage
-consumer offsets. A committed offset that has expired from log retention is not silently reset.
+A successful synchronous commit delivers earlier async callbacks on this scanner before
+returning. Check each callback: confirming offset 150 does not imply an earlier commit of 100
+succeeded. To hand off a bucket, stop submitting on the old scanner, check the final commit
+and callback results, then close it before starting the replacement.
+
+The commit timeout (30 seconds by default) starts at submission and includes queueing, discovery
+and retries. Application callbacks run inline; keep them short. If no attempt started writing,
+the expired commit is rejected and cannot be sent later. Close waits for pending results, delivers callbacks, and reports a drain timeout.
+Check the callbacks even if close succeeds: draining a failed commit does not make it succeed.
+At most 64 commits may be pending. If admission returns `Error::BufferExhausted`, wait for
+a pending commit to finish before retrying.
+
+Scanners without a group keep their existing behavior. Bounded readers and UnionRead do not
+manage group offsets. Unsupported server APIs return an error, as does a committed position
+that has fallen behind log retention.
 
 ## `RecordBatchLogReader`
 

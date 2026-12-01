@@ -16,7 +16,8 @@
 // under the License.
 
 use fluss::client::{
-    ConsumerGroupOptions, FlussConnection, OffsetAndMetadata, OffsetCommitOutcome,
+    ConsumerGroupOptions, FlussConnection, OffsetAndMetadata, OffsetCommitError,
+    OffsetCommitOutcome,
 };
 use fluss::config::Config;
 use fluss::metadata::{DataTypes, PartitionSpec, Schema, TableBucket, TableDescriptor, TablePath};
@@ -127,7 +128,7 @@ async fn restore_skips_a_range_consumed_by_a_zero_row_poll() {
         .create_log_scanner()
         .unwrap();
     restored
-        .subscribe_from_committed(std::slice::from_ref(&bucket))
+        .subscribe_from_committed(bucket.bucket_id())
         .unwrap();
     let poll = restored.poll(Duration::from_secs(10)).await.unwrap();
     assert_eq!(
@@ -160,7 +161,9 @@ async fn explicit_and_polled_offsets_restore_without_committing_prefetch() {
         .unwrap()
         .create_log_scanner()
         .unwrap();
-    scanner.subscribe_from_committed(buckets).unwrap();
+    scanner
+        .subscribe_from_committed(bucket.bucket_id())
+        .unwrap();
     let records = scanner.poll(Duration::from_secs(10)).await.unwrap();
     assert_eq!(
         records
@@ -188,7 +191,9 @@ async fn explicit_and_polled_offsets_restore_without_committing_prefetch() {
         .unwrap()
         .create_log_scanner()
         .unwrap();
-    restored.subscribe_from_committed(buckets).unwrap();
+    restored
+        .subscribe_from_committed(bucket.bucket_id())
+        .unwrap();
     let records = restored.poll(Duration::from_secs(10)).await.unwrap();
     assert_eq!(
         records
@@ -226,45 +231,8 @@ async fn explicit_and_polled_offsets_restore_without_committing_prefetch() {
 async fn partition_commits_keep_partial_failures_and_missing_positions_distinct() {
     let connection = connection().await;
     let admin = connection.get_admin().unwrap();
-    let path = table_path();
-    let descriptor = TableDescriptor::builder()
-        .schema(
-            Schema::builder()
-                .column("id", DataTypes::int())
-                .column("region", DataTypes::string())
-                .build()
-                .unwrap(),
-        )
-        .distributed_by(Some(1), vec![])
-        .partitioned_by(vec!["region"])
-        .build()
-        .unwrap();
-    admin.create_table(&path, &descriptor, false).await.unwrap();
-    for region in ["a", "b"] {
-        admin
-            .create_partition(
-                &path,
-                &PartitionSpec::new(HashMap::from([("region", region)])),
-                false,
-            )
-            .await
-            .unwrap();
-    }
-    super::utils::wait_for_partitions_ready(&admin, &path, &["a", "b"]).await;
+    let (path, buckets) = partitioned_table(&connection).await;
     let table = connection.get_table(&path).await.unwrap();
-    let buckets: Vec<_> = admin
-        .list_partition_infos(&path)
-        .await
-        .unwrap()
-        .iter()
-        .map(|p| {
-            TableBucket::new_with_partition(
-                table.get_table_info().table_id,
-                Some(p.get_partition_id()),
-                0,
-            )
-        })
-        .collect();
     let group = format!("group-{}", table.get_table_info().table_id);
     let scanner = table
         .new_scan()
@@ -276,7 +244,7 @@ async fn partition_commits_keep_partial_failures_and_missing_positions_distinct(
         offset: 10,
         metadata: Some("中文".into()),
     };
-    let result = scanner
+    let Err(OffsetCommitError::BucketFailures(result)) = scanner
         .commit_offsets_sync(HashMap::from([
             (buckets[0].clone(), first.clone()),
             (
@@ -288,7 +256,9 @@ async fn partition_commits_keep_partial_failures_and_missing_positions_distinct(
             ),
         ]))
         .await
-        .unwrap();
+    else {
+        panic!("expected per-bucket failures")
+    };
     assert!(matches!(
         result[&buckets[0]],
         OffsetCommitOutcome::Committed
@@ -299,17 +269,11 @@ async fn partition_commits_keep_partial_failures_and_missing_positions_distinct(
     let saved = admin.get_consumer_offsets(&group, &buckets).await.unwrap();
     assert_eq!(saved[&buckets[0]], Some(first.clone()));
     assert_eq!(saved[&buckets[1]], None);
-    let writer = table.new_append().unwrap().create_writer().unwrap();
-    for region in ["a", "b"] {
-        for id in 0..12 {
-            let mut row = GenericRow::new(2);
-            row.set_field(0, id);
-            row.set_field(1, region);
-            writer.append(&row).unwrap();
-        }
+    for bucket in &buckets {
+        scanner
+            .subscribe_partition_from_committed(bucket.partition_id().unwrap(), bucket.bucket_id())
+            .unwrap();
     }
-    writer.flush().await.unwrap();
-    scanner.subscribe_from_committed(&buckets).unwrap();
     let mut starts = HashMap::new();
     tokio::time::timeout(Duration::from_secs(30), async {
         while starts.len() < 2 {
@@ -363,7 +327,9 @@ async fn arrow_commits_track_delivered_batches_and_explicit_seek_positions() {
         .unwrap()
         .create_record_batch_log_scanner()
         .unwrap();
-    scanner.subscribe_from_committed(buckets).unwrap();
+    scanner
+        .subscribe_from_committed(bucket.bucket_id())
+        .unwrap();
     assert!(matches!(
         fluss::client::RecordBatchLogReader::new_until_offsets(
             scanner.new_shared_handle(),
@@ -392,4 +358,330 @@ async fn arrow_commits_track_delivered_batches_and_explicit_seek_positions() {
     );
     admin.drop_table(&path, false).await.unwrap();
     connection.close(Duration::from_secs(10)).await.unwrap();
+}
+
+#[tokio::test]
+async fn original_scanner_commits_after_offsets_owner_stops() {
+    use fluss_test_cluster::FlussTestingClusterBuilder;
+
+    let cluster = FlussTestingClusterBuilder::new_with_cluster_conf(
+        "offset-owner-failover",
+        &HashMap::from([
+            (
+                "server.consumer-offsets.table.bucket-count".into(),
+                "1".into(),
+            ),
+            (
+                "server.consumer-offsets.table.replication-factor".into(),
+                "3".into(),
+            ),
+            ("default.replication.factor".into(), "3".into()),
+            ("zookeeper.client.session-timeout".into(), "6s".into()),
+        ]),
+    )
+    .with_tablet_servers(3)
+    .with_port(19623)
+    .build()
+    .await;
+    let conn = cluster.get_fluss_connection().await;
+    let admin = conn.get_admin().unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while admin.get_server_nodes().await.unwrap().len() != 4 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("three tablet servers must be registered");
+    let (path, bucket) = log_table(&conn).await;
+    let t = conn.get_table(&path).await.unwrap();
+    let group = format!("failover-{}", uuid::Uuid::new_v4());
+    let scanner = {
+        t.new_scan()
+            .with_consumer_group(ConsumerGroupOptions::new(&group))
+            .unwrap()
+            .create_log_scanner()
+            .unwrap()
+    };
+    scanner.subscribe(0, 3).await.unwrap();
+    scanner.commit_sync().await.unwrap();
+
+    let system = TablePath::new("sys", "consumer_offsets");
+    let offsets_bucket = TableBucket::new(admin.get_table_info(&system).await.unwrap().table_id, 0);
+    let observer = cluster.get_fluss_connection().await;
+    let metadata = observer.get_metadata();
+    metadata.update_table_metadata(&system).await.unwrap();
+    let owner = metadata
+        .get_cluster()
+        .leader_for(&offsets_bucket)
+        .unwrap()
+        .id();
+    cluster.kill_tablet_server(owner as u16).await;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if metadata.update_table_metadata(&system).await.is_ok()
+                && metadata
+                    .get_cluster()
+                    .leader_for(&offsets_bucket)
+                    .is_some_and(|node| node.id() != owner)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("offsets bucket did not elect a new owner");
+    scanner
+        .commit_offsets_sync(HashMap::from([(bucket.clone(), OffsetAndMetadata::new(5))]))
+        .await
+        .unwrap();
+
+    let fresh_conn = cluster.get_fluss_connection().await;
+    let fresh_table = fresh_conn.get_table(&path).await.unwrap();
+    let fresh = fresh_table
+        .new_scan()
+        .with_consumer_group(ConsumerGroupOptions::new(&group))
+        .unwrap()
+        .create_log_scanner()
+        .unwrap();
+    fresh.subscribe_from_committed(0).unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let rows = fresh.poll(Duration::from_secs(2)).await.unwrap();
+            if let Some(first) = rows.records(&bucket).first() {
+                break first.offset();
+            }
+        }
+    })
+    .await
+    .expect("fresh scanner did not resume");
+    assert_eq!(first, 5);
+}
+
+async fn partitioned_table(connection: &FlussConnection) -> (TablePath, Vec<TableBucket>) {
+    let admin = connection.get_admin().unwrap();
+    let path = table_path();
+    let descriptor = TableDescriptor::builder()
+        .schema(
+            Schema::builder()
+                .column("id", DataTypes::int())
+                .column("region", DataTypes::string())
+                .build()
+                .unwrap(),
+        )
+        .distributed_by(Some(1), vec![])
+        .partitioned_by(vec!["region"])
+        .build()
+        .unwrap();
+    admin.create_table(&path, &descriptor, false).await.unwrap();
+    for region in ["a", "b"] {
+        admin
+            .create_partition(
+                &path,
+                &PartitionSpec::new(HashMap::from([("region", region)])),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    super::utils::wait_for_partitions_ready(&admin, &path, &["a", "b"]).await;
+    let table = connection.get_table(&path).await.unwrap();
+    let buckets: Vec<_> = admin
+        .list_partition_infos(&path)
+        .await
+        .unwrap()
+        .iter()
+        .map(|p| {
+            TableBucket::new_with_partition(
+                table.get_table_info().table_id,
+                Some(p.get_partition_id()),
+                0,
+            )
+        })
+        .collect();
+    let writer = table.new_append().unwrap().create_writer().unwrap();
+    for region in ["a", "b"] {
+        for id in 0..12 {
+            let mut row = GenericRow::new(2);
+            row.set_field(0, id);
+            row.set_field(1, region);
+            writer.append(&row).unwrap();
+        }
+    }
+    writer.flush().await.unwrap();
+    (path, buckets)
+}
+
+#[tokio::test]
+#[ignore = "requires FLUSS_JAVA_CLASSPATH with the Java consumer group client"]
+async fn java_and_rust_resume_each_others_partition_offsets() {
+    let cp = std::env::var("FLUSS_JAVA_CLASSPATH").expect("set the Java client classpath");
+    let bootstrap = std::env::var("FLUSS_BOOTSTRAP_SERVERS").unwrap_or_else(|_| {
+        super::utils::get_shared_cluster()
+            .plaintext_bootstrap_servers()
+            .to_owned()
+    });
+    let conn = connection().await;
+    let (path, buckets) = partitioned_table(&conn).await;
+    let table = conn.get_table(&path).await.unwrap();
+    let group = format!("interop-{}", buckets[0].table_id());
+    let partition = buckets[0].partition_id().unwrap().to_string();
+    let java = |action| {
+        let status = std::process::Command::new("java")
+            .args([
+                "--add-opens=java.base/java.nio=ALL-UNNAMED",
+                "--class-path",
+                &cp,
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/integration/ConsumerOffsetInterop.java"
+                ),
+                action,
+                &bootstrap,
+                path.database(),
+                path.table(),
+                &group,
+                &partition,
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "Java {action} failed: {status}");
+    };
+    java("commit");
+    let admin = conn.get_admin().unwrap();
+    let saved = admin.get_consumer_offsets(&group, &buckets).await.unwrap();
+    assert_eq!(
+        saved[&buckets[0]],
+        Some(OffsetAndMetadata {
+            offset: 3,
+            metadata: Some("java".into())
+        })
+    );
+    assert_eq!(saved[&buckets[1]], None);
+    let scanner = table
+        .new_scan()
+        .with_consumer_group(ConsumerGroupOptions::new(&group))
+        .unwrap()
+        .create_log_scanner()
+        .unwrap();
+    for bucket in &buckets {
+        scanner
+            .subscribe_partition_from_committed(bucket.partition_id().unwrap(), 0)
+            .unwrap();
+    }
+    let mut starts = HashMap::new();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while starts.len() < 2 {
+            for (bucket, rows) in scanner
+                .poll(Duration::from_secs(2))
+                .await
+                .unwrap()
+                .records_by_buckets()
+            {
+                if let Some(first) = rows.first() {
+                    starts.entry(bucket.clone()).or_insert(first.offset());
+                }
+            }
+        }
+    })
+    .await
+    .expect("missing partition records");
+    assert_eq!([starts[&buckets[0]], starts[&buckets[1]]], [3, 0]);
+    scanner
+        .commit_offsets_sync(HashMap::from([(
+            buckets[0].clone(),
+            OffsetAndMetadata {
+                offset: 5,
+                metadata: Some("rust".into()),
+            },
+        )]))
+        .await
+        .unwrap();
+    java("restore");
+    admin.drop_table(&path, false).await.unwrap();
+}
+
+#[tokio::test]
+async fn denied_group_restore_propagates_instead_of_reading_from_earliest() {
+    use fluss::metadata::{AclInfo, OperationType, PermissionType, ResourceType};
+    use fluss_test_cluster::FlussTestingClusterBuilder;
+
+    let cluster = FlussTestingClusterBuilder::new_with_cluster_conf(
+        "offset-authorization",
+        &HashMap::from([
+            ("authorizer.enabled".into(), "true".into()),
+            ("super.users".into(), "User:admin".into()),
+            (
+                "server.consumer-offsets.table.replication-factor".into(),
+                "1".into(),
+            ),
+        ]),
+    )
+    .with_port(19823)
+    .with_sasl(vec![
+        ("admin".into(), "admin-secret".into()),
+        ("reader".into(), "reader-secret".into()),
+    ])
+    .build()
+    .await;
+    super::utils::wait_for_cluster_ready_with_sasl(&cluster).await;
+    let privileged = cluster
+        .get_fluss_connection_with_sasl("admin", "admin-secret")
+        .await;
+    let admin = privileged.get_admin().unwrap();
+    let (path, bucket) = log_table(&privileged).await;
+    let group = format!("restricted-{}", bucket.table_id());
+    let table = privileged.get_table(&path).await.unwrap();
+    let writer = table
+        .new_scan()
+        .with_consumer_group(ConsumerGroupOptions::new(&group))
+        .unwrap()
+        .create_log_scanner()
+        .unwrap();
+    writer.subscribe(0, 3).await.unwrap();
+    writer.commit_sync().await.unwrap();
+    let grant = AclInfo {
+        resource_name: format!("{}.{}", path.database(), path.table()),
+        resource_type: ResourceType::Table,
+        principal_type: "User".into(),
+        principal_name: "reader".into(),
+        host: "*".into(),
+        operation_type: OperationType::Read,
+        permission_type: PermissionType::Allow,
+    };
+    let result = admin.create_acls(vec![grant]).await.unwrap();
+    assert!(
+        result[0].error.as_ref().is_none_or(|e| e.code == 0),
+        "{result:?}"
+    );
+    let user = cluster
+        .get_fluss_connection_with_sasl("reader", "reader-secret")
+        .await;
+    let table = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Ok(table) = user.get_table(&path).await {
+                break table;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("reader did not get table access");
+    let scanner = table
+        .new_scan()
+        .with_consumer_group(ConsumerGroupOptions::new(&group))
+        .unwrap()
+        .create_log_scanner()
+        .unwrap();
+    scanner.subscribe_from_committed(0).unwrap();
+    let error = scanner
+        .poll(Duration::from_secs(10))
+        .await
+        .err()
+        .expect("denied restore must fail");
+    assert_eq!(
+        error.api_error(),
+        Some(fluss::rpc::FlussError::AuthorizationException),
+        "{error}"
+    );
 }

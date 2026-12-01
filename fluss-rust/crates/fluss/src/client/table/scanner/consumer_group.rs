@@ -143,9 +143,30 @@ impl LogScannerInner {
 macro_rules! group_methods {
     ($scanner:ty) => {
         impl $scanner {
+            /// Restores a non-partitioned bucket from this group's committed offset on poll.
+            pub fn subscribe_from_committed(&self, bucket_id: i32) -> Result<()> {
+                self.subscribe_buckets_from_committed(&[TableBucket::new(
+                    self.inner.table_id,
+                    bucket_id,
+                )])
+            }
+
+            /// Restores a bucket of the specified partition from this group's committed offset on poll.
+            pub fn subscribe_partition_from_committed(
+                &self,
+                partition_id: crate::PartitionId,
+                bucket_id: i32,
+            ) -> Result<()> {
+                self.subscribe_buckets_from_committed(&[TableBucket::new_with_partition(
+                    self.inner.table_id,
+                    Some(partition_id),
+                    bucket_id,
+                )])
+            }
+
             /// Registers buckets now; poll looks up this group's committed offsets before reading.
             /// A missing commit starts at earliest. A lookup error is returned by poll.
-            pub fn subscribe_from_committed(&self, buckets: &[TableBucket]) -> Result<()> {
+            pub fn subscribe_buckets_from_committed(&self, buckets: &[TableBucket]) -> Result<()> {
                 self.inner.subscribe_from_committed(buckets)
             }
 
@@ -153,7 +174,7 @@ macro_rules! group_methods {
             /// Process all returned records first; use `commit_offsets_async` for partial batches.
             /// Call from a Tokio runtime. Drive subscriptions, seeks and polls from one consumer task.
             /// Ready callbacks run on subsequent polls, commits or explicit close, in submission order.
-            /// Callbacks still pending at the close deadline receive an unknown outcome.
+            /// Expired unsent commits are rejected; a dispatched commit can have an unknown outcome.
             pub fn commit_async(
                 &self,
                 callback: impl FnOnce(std::result::Result<OffsetCommitResult, OffsetCommitError>)
@@ -182,19 +203,21 @@ macro_rules! group_methods {
                 self.inner.check_no_active_reader()?;
                 self.inner.validate_group_buckets(offsets.keys())?;
                 let group = self.inner.group()?;
-                group.invoke_callbacks(false);
+                group.invoke_callbacks();
                 group.enqueue_callback(offsets, callback)
             }
 
             /// Waits up to the group timeout and delivers outstanding callbacks before closing.
-            pub async fn close(self) {
+            pub async fn close(self) -> Result<()> {
                 if let Some(group) = &self.inner.consumer_group {
-                    group.await_pending_commits().await;
+                    group.await_pending_commits().await?;
                 }
+                Ok(())
             }
 
             /// Awaits persistence of the current positions, including explicitly assigned offsets.
-            /// Inspect every bucket result even when the request succeeds.
+            /// On success, callbacks for earlier commits on this scanner have run.
+            /// Check those callbacks for their individual outcomes.
             pub async fn commit_sync(
                 &self,
             ) -> std::result::Result<OffsetCommitResult, OffsetCommitError> {
@@ -206,7 +229,7 @@ macro_rules! group_methods {
             }
 
             /// Awaits persistence of explicit next offsets and optional metadata.
-            /// Inspect every bucket outcome. The rewind rules of `commit_offsets_async` apply.
+            /// Bucket failures retain all outcomes. The rewind rules of `commit_offsets_async` apply.
             pub async fn commit_offsets_sync(
                 &self,
                 offsets: HashMap<TableBucket, OffsetAndMetadata>,

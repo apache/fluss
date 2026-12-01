@@ -278,14 +278,16 @@ async fn bucket_admission_errors_retry_on_the_same_owner_but_after_append_is_unk
     *bootstrap.group.client.owner.lock() = Some(owner.group.client.owner().await.unwrap());
     let a = TableBucket::new(1, 0);
     let b = TableBucket::new(1, 1);
-    let results = bootstrap
+    let Err(OffsetCommitError::BucketFailures(results)) = bootstrap
         .group
         .commit_sync(HashMap::from([
             (a.clone(), OffsetAndMetadata::new(10)),
             (b.clone(), OffsetAndMetadata::new(20)),
         ]))
         .await
-        .unwrap();
+    else {
+        panic!("expected per-bucket failures")
+    };
     assert!(matches!(results[&a], OffsetCommitOutcome::Committed));
     assert!(
         matches!(&results[&b], OffsetCommitOutcome::Unknown(e) if e.code == NotEnoughReplicasAfterAppendException.code())
@@ -313,14 +315,16 @@ async fn bucket_retry_keeps_uncertainty_only_for_the_redirected_offset() {
     *new.group.client.owner.lock() = Some(old.group.client.owner().await.unwrap());
     let a = TableBucket::new(1, 0);
     let b = TableBucket::new(1, 1);
-    let results = new
+    let Err(OffsetCommitError::BucketFailures(results)) = new
         .group
         .commit_sync(HashMap::from([
             (a.clone(), OffsetAndMetadata::new(10)),
             (b.clone(), OffsetAndMetadata::new(20)),
         ]))
         .await
-        .unwrap();
+    else {
+        panic!("expected per-bucket failures")
+    };
     assert!(matches!(&results[&a], OffsetCommitOutcome::Rejected(e) if e.code == 48));
     assert!(matches!(&results[&b], OffsetCommitOutcome::Unknown(e) if e.code == 48));
     assert!(matches!(
@@ -346,14 +350,22 @@ async fn failed_retry_keeps_acknowledged_buckets_and_lost_reply_uncertainty() {
     *new.group.client.owner.lock() = Some(old.group.client.owner().await.unwrap());
     let a = TableBucket::new(1, 0);
     let b = TableBucket::new(1, 1);
-    let results = new
-        .group
-        .commit_sync(HashMap::from([
-            (a.clone(), OffsetAndMetadata::new(10)),
-            (b.clone(), OffsetAndMetadata::new(20)),
-        ]))
-        .await
+    let (done, reply) = tokio::sync::oneshot::channel();
+    new.group
+        .enqueue_callback(
+            HashMap::from([
+                (a.clone(), OffsetAndMetadata::new(10)),
+                (b.clone(), OffsetAndMetadata::new(20)),
+            ]),
+            move |result| {
+                let _ = done.send(result);
+            },
+        )
         .unwrap();
+    new.group.await_pending_commits().await.unwrap();
+    let Err(OffsetCommitError::BucketFailures(results)) = reply.await.unwrap() else {
+        panic!("expected per-bucket failures in callback")
+    };
     assert!(matches!(results[&a], OffsetCommitOutcome::Committed));
     assert!(matches!(&results[&b], OffsetCommitOutcome::Unknown(e) if e.code == 48));
     assert!(matches!(
@@ -462,7 +474,7 @@ async fn callbacks_are_delivered_in_order_by_the_next_sync_commit() {
     assert!(received.lock().is_empty());
     peer.group.commit_sync(offsets(4)).await.unwrap();
     assert_eq!(*received.lock(), [1, 2]);
-    peer.group.await_pending_commits().await;
+    peer.group.await_pending_commits().await.unwrap();
     assert_eq!(*received.lock(), [1, 2]);
 }
 
@@ -531,6 +543,17 @@ async fn enqueue_without_runtime_returns_an_error() {
 }
 
 #[tokio::test]
+async fn empty_commit_completes_without_a_server() {
+    let group = Arc::new(ConsumerGroup::new(
+        1,
+        ConsumerGroupOptions::new("group"),
+        Arc::new(RpcClient::new()),
+        Arc::new(Metadata::new_for_test(Default::default())),
+    ));
+    assert!(group.commit_sync(HashMap::new()).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn empty_admin_selections_complete_without_a_server() {
     let admin = crate::client::FlussAdmin::new(
         Arc::new(RpcClient::new()),
@@ -543,4 +566,31 @@ async fn empty_admin_selections_complete_without_a_server() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn queued_commit_expires_before_close_can_release_its_predecessor() {
+    let peer = CommitPeer::start([]).await;
+    // Hold the previous operation's completion, not a network response. The queued
+    // commit must publish its own timeout without starting any request.
+    let (release, prior) = tokio::sync::oneshot::channel();
+    *peer.group.tail.lock() = Some(prior);
+    let (callback, result) = tokio::sync::oneshot::channel();
+    peer.group
+        .enqueue_callback(
+            HashMap::from([(TableBucket::new(1, 0), OffsetAndMetadata::new(100))]),
+            move |outcome| {
+                let _ = callback.send(outcome);
+            },
+        )
+        .unwrap();
+    let _ = peer.group.await_pending_commits().await;
+    assert!(matches!(
+        result.await.unwrap(),
+        Err(OffsetCommitError::Rejected(_))
+    ));
+    let finished = peer.group.tail.lock().take().unwrap();
+    release.send(()).unwrap();
+    let _ = finished.await;
+    assert!(peer.received.lock().is_empty());
 }

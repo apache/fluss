@@ -876,12 +876,13 @@ where
         &self,
         msg: R,
         write_started: &mut bool,
+        deadline: Option<Instant>,
     ) -> Result<R::ResponseBody, RequestFailure>
     where
         R: RequestBody + Send + WriteType<Vec<u8>>,
         R::ResponseBody: ReadType<Cursor<Vec<u8>>>,
     {
-        self.dispatch_with_send_status(msg, write_started)
+        self.dispatch_with_send_status(msg, write_started, deadline)
             .await?
             .receive()
             .await
@@ -925,7 +926,7 @@ where
         R: RequestBody + Send + WriteType<Vec<u8>>,
         R::ResponseBody: ReadType<Cursor<Vec<u8>>>,
     {
-        self.dispatch_with_send_status(msg, &mut false)
+        self.dispatch_with_send_status(msg, &mut false, None)
             .await
             .map_err(RequestFailure::into_error)
     }
@@ -934,6 +935,7 @@ where
         &self,
         msg: R,
         write_started: &mut bool,
+        deadline: Option<Instant>,
     ) -> Result<PendingResponse<R::ResponseBody>, RequestFailure>
     where
         R: RequestBody + Send + WriteType<Vec<u8>>,
@@ -982,7 +984,7 @@ where
         let request_body_bytes = buf.len().saturating_sub(REQUEST_HEADER_LENGTH) as u64;
         let mut request_metrics = RequestMetricsLifecycle::begin(R::API_KEY, request_body_bytes);
 
-        self.send_message(buf, write_started)
+        self.send_message(buf, write_started, deadline)
             .await
             .inspect_err(|_| request_metrics.complete(0))?;
         Ok(PendingResponse {
@@ -999,8 +1001,16 @@ where
         &self,
         msg: Vec<u8>,
         write_started: &mut bool,
+        deadline: Option<Instant>,
     ) -> Result<(), RequestFailure> {
         let mut stream_write = Arc::clone(&self.stream_write).lock_owned().await;
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(RequestFailure::NotSent(
+                crate::rpc::fluss_api_error::FlussError::RequestTimeOut
+                    .to_api_error(Some("Commit deadline expired before dispatch".into()))
+                    .into(),
+            ));
+        }
         let state = Arc::clone(&self.state);
         let last_activity = Arc::clone(&self.last_activity);
         let closed = Arc::clone(&self.closed);
@@ -1439,7 +1449,7 @@ mod tests {
         let (conn, _server) = duplex_conn(4096);
         conn.close_if_idle(Instant::now(), Duration::ZERO).unwrap();
         assert!(matches!(
-            conn.request_with_send_status(TestProduceRequest, &mut false)
+            conn.request_with_send_status(TestProduceRequest, &mut false, None)
                 .await,
             Err(RequestFailure::NotSent(_))
         ));
@@ -1449,7 +1459,7 @@ mod tests {
         let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
             let mut started = false;
             tokio::join!(
-                conn.request_with_send_status(TestProduceRequest, &mut started),
+                conn.request_with_send_status(TestProduceRequest, &mut started, None),
                 async {
                     server.read_u8().await.unwrap();
                     drop(server);
@@ -1459,6 +1469,27 @@ mod tests {
         .await
         .expect("partial write did not fail after disconnect");
         assert!(matches!(result, Err(RequestFailure::MaybeSent(_))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dispatch_cannot_start_writing_after_the_commit_deadline() {
+        use futures::FutureExt;
+        let (conn, _peer) = duplex_conn(4096);
+        let lock = conn.stream_write.lock().await;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut started = false;
+        {
+            let send =
+                conn.dispatch_with_send_status(TestProduceRequest, &mut started, Some(deadline));
+            tokio::pin!(send);
+            assert!(send.as_mut().now_or_never().is_none());
+            tokio::time::advance(Duration::from_secs(1)).await;
+            drop(lock);
+            assert!(
+                matches!(send.await, Err(RequestFailure::NotSent(e)) if e.api_error() == Some(crate::rpc::FlussError::RequestTimeOut))
+            );
+        }
+        assert!(!started);
     }
 
     /// ProduceLog-only version table, so `dispatch_request` skips the real handshake.

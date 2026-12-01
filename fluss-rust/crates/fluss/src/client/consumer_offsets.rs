@@ -36,7 +36,7 @@ use std::time::Duration;
 pub struct ConsumerGroupOptions {
     /// Nonempty group ID, sent unchanged and subject to the server's naming rules.
     pub group_id: String,
-    /// Deadline after preceding commits finish, including discovery, connections and retries.
+    /// Commit deadline from admission, including queueing, discovery and retries.
     pub timeout: Duration,
 }
 
@@ -111,9 +111,12 @@ impl Future for PendingCommit {
     }
 }
 
-/// Request-level commit failure, distinct from per-bucket results.
+/// Failure to commit all requested offsets.
 #[derive(Debug, thiserror::Error)]
 pub enum OffsetCommitError {
+    /// At least one bucket was rejected or has an unknown outcome. Includes successful buckets.
+    #[error("Not all consumer offsets were committed: {0:?}")]
+    BucketFailures(OffsetCommitResult),
     /// No write was dispatched, or the server explicitly rejected the request.
     #[error("Offset commit rejected: {0}")]
     Rejected(#[source] Error),
@@ -133,6 +136,12 @@ pub(crate) fn invalid(message: &str) -> Error {
     Error::IllegalArgument {
         message: message.to_owned(),
     }
+}
+
+fn commit_timeout() -> Error {
+    FlussError::RequestTimeOut
+        .to_api_error(Some("Consumer offset commit deadline exceeded".into()))
+        .into()
 }
 
 fn timeout_error() -> Error {
@@ -226,17 +235,15 @@ impl ConsumerGroup {
         Ok(())
     }
 
-    pub(crate) fn invoke_callbacks(&self, closing: bool) {
+    pub(crate) fn invoke_callbacks(&self) {
         loop {
             let (callback, result) = {
                 let mut callbacks = self.callbacks.lock();
                 let Some((pending, _)) = callbacks.front_mut() else {
                     return;
                 };
-                let result = match pending.now_or_never() {
-                    Some(result) => result,
-                    None if closing => Err(OffsetCommitError::Unknown(timeout_error())),
-                    None => return,
+                let Some(result) = pending.now_or_never() else {
+                    return;
                 };
                 (callbacks.pop_front().unwrap().1, result)
             };
@@ -251,25 +258,32 @@ impl ConsumerGroup {
         self: &Arc<Self>,
         offsets: HashMap<TableBucket, OffsetAndMetadata>,
     ) -> CommitResult {
-        self.invoke_callbacks(false);
+        self.invoke_callbacks();
         let result = self
             .enqueue(offsets)
             .map_err(OffsetCommitError::Rejected)?
             .await;
-        self.invoke_callbacks(false);
+        self.invoke_callbacks();
         result
     }
 
-    pub(crate) async fn await_pending_commits(&self) {
-        // Each queued operation releases its permit only after its outcome is known locally.
+    pub(crate) async fn await_pending_commits(&self) -> Result<()> {
         let drain = self.slots.acquire_many(MAX_PENDING_COMMITS as u32);
-        if tokio::time::timeout(self.client.options.timeout, drain)
+        tokio::pin!(drain);
+        let expired = tokio::time::timeout(self.client.options.timeout, &mut drain)
             .await
-            .is_err()
-        {
-            log::warn!("Timed out waiting for pending consumer offset commits during close");
+            .is_err();
+        if expired {
+            // All admitted deadlines have passed. Let the workers publish their actual
+            // outcomes before delivering callbacks; this does not start another RPC budget.
+            let _ = drain.await;
         }
-        self.invoke_callbacks(true);
+        self.invoke_callbacks();
+        if expired {
+            Err(commit_timeout())
+        } else {
+            Ok(())
+        }
     }
 
     pub(crate) async fn fetch_committed_offsets(
@@ -289,14 +303,29 @@ impl ConsumerGroup {
             message: format!("All {MAX_PENDING_COMMITS} consumer commit slots are occupied; wait for a pending commit before retrying"),
         })?;
         let (done, next) = tokio::sync::oneshot::channel();
+        let deadline = tokio::time::Instant::now() + self.client.options.timeout;
         let previous = self.tail.lock().replace(next);
         let group = self.clone();
         let (reply, response) = tokio::sync::oneshot::channel();
         runtime.spawn(async move {
-            if let Some(previous) = previous {
-                let _ = previous.await;
+            if let Some(mut previous) = previous {
+                if tokio::time::timeout_at(deadline, &mut previous)
+                    .await
+                    .is_err()
+                {
+                    let _ = reply.send(Err(OffsetCommitError::Rejected(commit_timeout())));
+                    drop(slot);
+                    // Keep the chain intact for later submissions even after reporting this timeout.
+                    let _ = previous.await;
+                    return;
+                }
             }
-            let _ = reply.send(group.commit(offsets).await);
+            let result = if tokio::time::Instant::now() >= deadline {
+                Err(OffsetCommitError::Rejected(commit_timeout()))
+            } else {
+                group.commit(offsets, deadline).await
+            };
+            let _ = reply.send(result);
             drop(slot);
             let _ = done.send(());
         });
@@ -321,21 +350,21 @@ impl ConsumerGroup {
         }
         Ok(proto::CommitConsumerOffsetsRequest {
             group_id: self.client.options.group_id.clone(),
-            tables: if requested.is_empty() {
-                Vec::new()
-            } else {
-                vec![proto::PbCommitConsumerOffsetsRequestTable {
-                    table_id: self.table_id,
-                    buckets: requested,
-                }]
-            },
+            tables: vec![proto::PbCommitConsumerOffsetsRequestTable {
+                table_id: self.table_id,
+                buckets: requested,
+            }],
         })
     }
 
     async fn commit(
         &self,
         offsets: HashMap<TableBucket, OffsetAndMetadata>,
+        deadline: tokio::time::Instant,
     ) -> std::result::Result<OffsetCommitResult, OffsetCommitError> {
+        if offsets.is_empty() {
+            return Ok(HashMap::new());
+        }
         let mut request = self
             .commit_request(&offsets)
             .map_err(OffsetCommitError::Rejected)?;
@@ -355,7 +384,7 @@ impl ConsumerGroup {
         };
         let mut outcomes = HashMap::new();
         let mut lost_reply = false;
-        let result = tokio::time::timeout(self.client.options.timeout, async {
+        let result = tokio::time::timeout_at(deadline, async {
             loop {
                 let owner = self.client.owner().await?;
                 let response = match self.client.connections.get_connection(&owner).await {
@@ -366,6 +395,7 @@ impl ConsumerGroup {
                                     inner_request: request.clone(),
                                 },
                                 &mut attempt.started,
+                                Some(deadline),
                             )
                             .await
                     }
@@ -448,9 +478,7 @@ impl ConsumerGroup {
         let timed_out = result.is_err();
         let result = result.unwrap_or_else(|_| {
             self.client.invalidate_owner();
-            Err(FlussError::RequestTimeOut
-                .to_api_error(Some(timeout_error().to_string()))
-                .into())
+            Err(commit_timeout())
         });
         if let Err(error) = result {
             let uncertain = attempt.started || lost_reply;
@@ -487,7 +515,14 @@ impl ConsumerGroup {
                 outcomes.insert(bucket.clone(), outcome);
             }
         }
-        Ok(outcomes)
+        if outcomes
+            .values()
+            .all(|v| matches!(v, OffsetCommitOutcome::Committed))
+        {
+            Ok(outcomes)
+        } else {
+            Err(OffsetCommitError::BucketFailures(outcomes))
+        }
     }
 }
 

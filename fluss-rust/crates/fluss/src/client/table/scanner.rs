@@ -798,7 +798,7 @@ impl LogScannerInner {
         let _poll_guard = PollGuard::new(self);
         let deadline = tokio::time::Instant::now() + timeout;
         if let Some(group) = &self.consumer_group {
-            group.invoke_callbacks(false);
+            group.invoke_callbacks();
         }
         if !self.restore_committed_offsets(deadline).await? {
             return Ok(ScanRecords::empty());
@@ -1206,7 +1206,7 @@ impl LogScannerInner {
         let _poll_guard = PollGuard::new(self);
         let deadline = tokio::time::Instant::now() + timeout;
         if let Some(group) = &self.consumer_group {
-            group.invoke_callbacks(false);
+            group.invoke_callbacks();
         }
         if !self.restore_committed_offsets(deadline).await? {
             return Ok(PolledBatches::default());
