@@ -86,6 +86,25 @@ class RocksDBResourceContainerTest {
     }
 
     @Test
+    void testStatisticsWithoutInMemoryStatsHistory() throws Exception {
+        try (RocksDBResourceContainer container =
+                new RocksDBResourceContainer(new Configuration(), null, true)) {
+            DBOptions dbOptions = container.getDbOptions();
+            assertThat(dbOptions.statistics()).isNotNull();
+            assertThat(dbOptions.statsPersistPeriodSec()).isZero();
+        }
+
+        RocksDBStatisticsRegistry registry = new RocksDBStatisticsRegistry();
+        try (RocksDBResourceContainer container =
+                new RocksDBResourceContainer(new Configuration(), null, true)) {
+            container.useSharedStatistics(registry.acquire(1));
+            DBOptions dbOptions = container.getDbOptions();
+            assertThat(dbOptions.statistics()).isNotNull();
+            assertThat(dbOptions.statsPersistPeriodSec()).isZero();
+        }
+    }
+
+    @Test
     void testPartitioningDefaultsAndOverrides() throws Exception {
         for (boolean caching : new boolean[] {false, true}) {
             for (Boolean partitioning : new Boolean[] {null, false, true}) {
