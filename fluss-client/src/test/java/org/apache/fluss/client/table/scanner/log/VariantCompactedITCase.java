@@ -17,6 +17,8 @@
 
 package org.apache.fluss.client.table.scanner.log;
 
+import org.apache.fluss.client.Connection;
+import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.ClientToServerITCaseBase;
 import org.apache.fluss.client.lookup.Lookuper;
 import org.apache.fluss.client.table.Table;
@@ -39,6 +41,7 @@ import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.variant.Variant;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -151,6 +154,65 @@ class VariantCompactedITCase extends ClientToServerITCaseBase {
             TableInfo after = admin.getTableInfo(path).get();
             assertThat(after.getSchemaId()).isEqualTo(before.getSchemaId());
             assertThat(after.getSchema()).isEqualTo(before.getSchema());
+        }
+    }
+
+    @Test
+    void testScanAcrossVariantColumnAddition() throws Exception {
+        TablePath path = tableNames.tablePath("variant_db", "variant_evolution");
+        createTable(
+                path,
+                TableDescriptor.builder()
+                        .schema(Schema.newBuilder().column("id", DataTypes.INT()).build())
+                        .distributedBy(1)
+                        .logFormat(LogFormat.COMPACTED)
+                        .build(),
+                false);
+        try (Table table = conn.getTable(path)) {
+            table.newAppend().createWriter().append(GenericRow.of(0)).get();
+        }
+        admin.alterTable(
+                        path,
+                        Collections.singletonList(
+                                TableChange.addColumn(
+                                        "payload",
+                                        DataTypes.VARIANT(),
+                                        null,
+                                        TableChange.ColumnPosition.last())),
+                        false)
+                .get();
+        Variant value = Variant.fromJson("{\"items\":[1,null,true]}");
+        List<Variant> expected = Arrays.asList(null, value, Variant.ofNull(), null);
+        try (Connection connection = ConnectionFactory.createConnection(clientConf);
+                Table table = connection.getTable(path)) {
+            AppendWriter writer = table.newAppend().createWriter();
+            for (int i = 1; i < expected.size(); i++) {
+                writer.append(GenericRow.of(i, expected.get(i))).get();
+            }
+            for (boolean projected : new boolean[] {false, true}) {
+                try (LogScanner scanner =
+                        projected
+                                ? table.newScan().project(new int[] {1, 0}).createLogScanner()
+                                : table.newScan().createLogScanner()) {
+                    scanner.subscribeFromBeginning(0);
+                    long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+                    int count = 0;
+                    while (count < expected.size() && System.nanoTime() < deadline) {
+                        for (ScanRecord record : scanner.poll(Duration.ofSeconds(1))) {
+                            InternalRow row = record.getRow();
+                            assertThat(row.getFieldCount()).isEqualTo(2);
+                            assertThat(row.getInt(projected ? 1 : 0)).isEqualTo(count);
+                            int payload = projected ? 0 : 1;
+                            Variant variant = expected.get(count++);
+                            assertThat(row.isNullAt(payload)).isEqualTo(variant == null);
+                            if (variant != null) {
+                                assertThat(row.getVariant(payload)).isEqualTo(variant);
+                            }
+                        }
+                    }
+                    assertThat(count).isEqualTo(expected.size());
+                }
+            }
         }
     }
 

@@ -166,9 +166,6 @@ public interface InternalArray extends DataGetters {
     static ElementGetter createDeepElementGetter(DataType fieldType, boolean copyStrings) {
         final ElementGetter elementGetter;
         switch (fieldType.getTypeRoot()) {
-            case VARIANT:
-                elementGetter = (array, pos) -> array.getVariant(pos).copy();
-                break;
             case CHAR:
                 final int charLen = getLength(fieldType);
                 elementGetter =
@@ -233,7 +230,7 @@ public interface InternalArray extends DataGetters {
                         };
                 break;
             default:
-                // for primitive types, we can directly return the element getter
+                // Scalar getters, including BYTES and VARIANT, do not retain the storage buffer.
                 elementGetter = createElementGetter(fieldType);
         }
         if (!fieldType.isNullable()) {

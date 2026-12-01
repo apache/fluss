@@ -30,6 +30,9 @@ import org.apache.fluss.types.variant.Variant;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import java.util.Arrays;
 
 import static org.apache.fluss.row.BinaryRow.BinaryRowFormat.COMPACTED;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -157,20 +160,36 @@ class VariantRowTest {
         assertThat(spliced.isNullAt(3)).isTrue();
     }
 
-    @Test
-    void testDeepGettersDetachVariantBuffers() {
-        Variant value = Variant.ofInt(7);
-        Variant rowCopy =
-                (Variant)
-                        InternalRow.createDeepFieldGetter(DataTypes.VARIANT(), 0, true)
-                                .getFieldOrNull(GenericRow.of(value));
-        Variant arrayCopy =
-                (Variant)
-                        InternalArray.createDeepElementGetter(DataTypes.VARIANT(), true)
-                                .getElementOrNull(new GenericArray(new Object[] {value}), 0);
-        value.value()[1] = 9;
-        assertThat(rowCopy.getInt()).isEqualTo(7);
-        assertThat(arrayCopy.getInt()).isEqualTo(7);
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testDeepGettersDetachVariantBuffers(boolean copyStrings) {
+        Variant value = Variant.fromJson("{\"items\":[1,null,true]}");
+        DataType[] types = {DataTypes.VARIANT(), DataTypes.VARIANT(), DataTypes.VARIANT()};
+        BinaryRow row =
+                new RowSerializer(types, COMPACTED)
+                        .toBinaryRow(GenericRow.of(value, Variant.ofNull(), null));
+        byte[] rowBytes = new byte[row.getSizeInBytes()];
+        row.copyTo(rowBytes, 0);
+        row.pointTo(MemorySegment.wrap(rowBytes), 0, rowBytes.length);
+        BinaryArray array =
+                new ArraySerializer(DataTypes.VARIANT(), COMPACTED)
+                        .toBinaryArray(GenericArray.of(value, Variant.ofNull(), null));
+        byte[] arrayBytes = array.toBytes();
+        array.pointTo(MemorySegment.wrap(arrayBytes), 0, arrayBytes.length);
+        Object[] rowValues = new Object[types.length];
+        Object[] arrayValues = new Object[types.length];
+        InternalArray.ElementGetter arrayGetter =
+                InternalArray.createDeepElementGetter(DataTypes.VARIANT(), copyStrings);
+        for (int i = 0; i < types.length; i++) {
+            rowValues[i] =
+                    InternalRow.createDeepFieldGetter(types[i], i, copyStrings).getFieldOrNull(row);
+            arrayValues[i] = arrayGetter.getElementOrNull(array, i);
+        }
+        // Simulate reuse of the storage buffers after decoding the values.
+        Arrays.fill(rowBytes, (byte) 0);
+        Arrays.fill(arrayBytes, (byte) 0);
+        assertThat(rowValues).containsExactly(value, Variant.ofNull(), null);
+        assertThat(arrayValues).containsExactly(value, Variant.ofNull(), null);
     }
 
     @ParameterizedTest

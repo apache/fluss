@@ -255,9 +255,6 @@ public interface InternalRow extends DataGetters {
             DataType fieldType, int fieldPos, boolean copyStrings) {
         final FieldGetter fieldGetter;
         switch (fieldType.getTypeRoot()) {
-            case VARIANT:
-                fieldGetter = row -> row.getVariant(fieldPos).copy();
-                break;
             case CHAR:
                 final int charLen = getLength(fieldType);
                 fieldGetter =
@@ -323,7 +320,7 @@ public interface InternalRow extends DataGetters {
                         };
                 break;
             default:
-                // for primitive types, use the normal field getter
+                // Scalar getters, including BYTES and VARIANT, do not retain the storage buffer.
                 fieldGetter = createFieldGetter(fieldType, fieldPos);
                 break;
         }
