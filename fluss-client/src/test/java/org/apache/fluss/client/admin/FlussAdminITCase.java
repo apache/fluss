@@ -1073,9 +1073,7 @@ class FlussAdminITCase extends ClientToServerITCaseBase {
 
         // now, let start the tablet server again
         FLUSS_CLUSTER_EXTENSION.startTabletServer(0);
-
-        // assert the cluster should have tablet server number to be 3
-        FLUSS_CLUSTER_EXTENSION.assertHasTabletServerNumber(3);
+        FLUSS_CLUSTER_EXTENSION.waitUntilAllGatewayHasSameMetadata();
 
         // we can create the table now
         admin.createTable(tablePath, DEFAULT_TABLE_DESCRIPTOR, false).get();
