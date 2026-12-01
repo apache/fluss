@@ -356,6 +356,11 @@ Result Admin::TableExists(const TablePath& table_path, bool& out) {
     return result;
 }
 
+static ServerNode to_server_node(const ffi::FfiServerNode& node) {
+    return {node.node_id, std::string(node.host), node.port, std::string(node.server_type),
+            std::string(node.uid)};
+}
+
 Result Admin::GetServerNodes(std::vector<ServerNode>& out) {
     if (!Available()) {
         return utils::make_client_error("Admin not available");
@@ -367,8 +372,43 @@ Result Admin::GetServerNodes(std::vector<ServerNode>& out) {
         out.clear();
         out.reserve(ffi_result.server_nodes.size());
         for (const auto& node : ffi_result.server_nodes) {
-            out.push_back({node.node_id, std::string(node.host), node.port,
-                           std::string(node.server_type), std::string(node.uid)});
+            out.push_back(to_server_node(node));
+        }
+    }
+    return result;
+}
+
+static DescribedServer to_described_server(const ffi::FfiDescribedServer& s) {
+    auto optional_string = [](const ffi::FfiOptionalString& v) -> std::optional<std::string> {
+        return v.present ? std::optional<std::string>(v.value) : std::nullopt;
+    };
+    return {to_server_node(s.node), optional_string(s.rack),
+            s.server_tag < 0 ? std::nullopt : std::optional(static_cast<ServerTag>(s.server_tag)),
+            optional_string(s.software_version)};
+}
+
+Result Admin::DescribeCluster(ClusterDescription& out) {
+    if (!Available()) {
+        return utils::make_client_error("Admin not available");
+    }
+    ffi::FfiClusterDescription data{};
+    auto result = utils::from_ffi_result(admin_->describe_cluster(data));
+    if (result.Ok()) {
+        out = {};
+        if (data.has_coordinator) {
+            out.coordinator_server = to_described_server(data.coordinator_server);
+        }
+        for (const auto& s : data.coordinator_standbys) {
+            out.coordinator_standbys.push_back(to_described_server(s));
+        }
+        for (const auto& s : data.tablet_servers) {
+            out.tablet_servers.emplace(s.node.node_id, to_described_server(s));
+        }
+        for (const auto& l : data.tablet_server_loads) {
+            out.tablet_server_loads.emplace(
+                l.server_id,
+                TabletServerLoad{l.num_replicas, l.in_sync_replicas, l.num_leader_replicas,
+                                 l.active_leader_replicas, l.leaderless_replicas});
         }
     }
     return result;

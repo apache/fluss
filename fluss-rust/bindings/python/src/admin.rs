@@ -17,6 +17,7 @@
 
 use crate::*;
 use pyo3::conversion::IntoPyObject;
+use pyo3::types::{IntoPyDict, PyDict, PyList};
 use pyo3_async_runtimes::tokio::future_into_py;
 use std::sync::Arc;
 
@@ -501,6 +502,21 @@ impl FlussAdmin {
         })
     }
 
+    /// Fetch cluster nodes and per-tablet-server replica counts (Fluss 1.1+).
+    /// Older coordinators raise FlussError with ErrorCode.UNSUPPORTED_VERSION.
+    pub fn describe_cluster<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let admin = self.__admin.clone();
+        future_into_py(py, async move {
+            let description = admin.describe_cluster().await.map_err(|e| match e {
+                fcore::error::Error::UnsupportedVersion { message } => PyErr::new::<FlussError, _>(
+                    (message, fcore::rpc::FlussError::UnsupportedVersion.code()),
+                ),
+                e => FlussError::from_core_error(&e),
+            })?;
+            Python::attach(|py| ClusterDescription::from_core(py, description))
+        })
+    }
+
     /// Get all alive server nodes in the cluster.
     ///
     /// Returns:
@@ -625,6 +641,90 @@ impl ServerNode {
             "ServerNode(id={}, host='{}', port={}, server_type='{}')",
             self.id, self.host, self.port, self.server_type
         )
+    }
+}
+
+/// Cluster nodes and replica counts keyed by tablet server ID.
+#[pyclass(get_all)]
+pub struct ClusterDescription {
+    coordinator_server: Option<Py<DescribedServer>>,
+    coordinator_standbys: Py<PyList>,
+    tablet_servers: Py<PyDict>,
+    /// Includes offline servers with assigned replicas; a missing count is unknown.
+    tablet_server_loads: Py<PyDict>,
+}
+
+impl ClusterDescription {
+    fn from_core(py: Python<'_>, value: fcore::metadata::ClusterDescription) -> PyResult<Self> {
+        let server = |s| DescribedServer::from_core(py, s);
+        let standbys = PyList::empty(py);
+        for s in value.coordinator_standbys {
+            standbys.append(server(s)?)?;
+        }
+        let tablets = PyDict::new(py);
+        for (id, s) in value.tablet_servers {
+            tablets.set_item(id, server(s)?)?;
+        }
+        let loads = value
+            .tablet_server_loads
+            .into_iter()
+            .map(|(id, l)| (id, TabletServerLoad::from(l)))
+            .into_py_dict(py)?;
+        Ok(Self {
+            coordinator_server: value.coordinator_server.map(server).transpose()?,
+            coordinator_standbys: standbys.unbind(),
+            tablet_servers: tablets.unbind(),
+            tablet_server_loads: loads.unbind(),
+        })
+    }
+}
+
+/// A server's identity and optional inspection attributes.
+#[pyclass(get_all)]
+pub struct DescribedServer {
+    node: Py<ServerNode>,
+    rack: Option<String>,
+    server_tag: Option<&'static str>,
+    software_version: Option<String>,
+}
+
+impl DescribedServer {
+    fn from_core(py: Python<'_>, s: fcore::metadata::DescribedServer) -> PyResult<Py<Self>> {
+        use fcore::metadata::ServerTag;
+        Py::new(
+            py,
+            Self {
+                node: Py::new(py, ServerNode::from_core(s.node))?,
+                rack: s.rack,
+                server_tag: s.server_tag.map(|tag| match tag {
+                    ServerTag::PermanentOffline => "PERMANENT_OFFLINE",
+                    ServerTag::TemporaryOffline => "TEMPORARY_OFFLINE",
+                }),
+                software_version: s.software_version,
+            },
+        )
+    }
+}
+
+/// Replica and leader counts for one tablet server.
+#[pyclass(get_all)]
+pub struct TabletServerLoad {
+    num_replicas: i32,
+    in_sync_replicas: i32,
+    num_leader_replicas: i32,
+    active_leader_replicas: i32,
+    leaderless_replicas: i32,
+}
+
+impl From<fcore::metadata::TabletServerLoad> for TabletServerLoad {
+    fn from(load: fcore::metadata::TabletServerLoad) -> Self {
+        Self {
+            num_replicas: load.num_replicas,
+            in_sync_replicas: load.in_sync_replicas,
+            num_leader_replicas: load.num_leader_replicas,
+            active_leader_replicas: load.active_leader_replicas,
+            leaderless_replicas: load.leaderless_replicas,
+        }
     }
 }
 

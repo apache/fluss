@@ -317,6 +317,28 @@ TEST_F(AdminTest, ErrorTableAlreadyExist) {
     ASSERT_OK(adm.DropDatabase(db_name, true, true));
 }
 
+TEST_F(AdminTest, DescribeCluster) {
+    fluss::ClusterDescription description;
+    const auto result = admin().DescribeCluster(description);
+    const char* version = std::getenv("FLUSS_VERSION");
+    const bool expect_unsupported =
+        version ? std::strncmp(version, "0.", 2) == 0 || std::strncmp(version, "1.0.", 4) == 0
+                : !result.Ok();
+    if (expect_unsupported) {
+        EXPECT_EQ(result.error_code, fluss::ErrorCode::UNSUPPORTED_VERSION) << result.error_message;
+        return;
+    }
+    ASSERT_OK(result);
+    ASSERT_TRUE(description.coordinator_server.has_value());
+    EXPECT_EQ(description.coordinator_server->node.server_type, "CoordinatorServer");
+    ASSERT_FALSE(description.tablet_servers.empty());
+    for (const auto& [id, server] : description.tablet_servers) {
+        EXPECT_EQ(server.node.id, id);
+        EXPECT_EQ(server.node.server_type, "TabletServer");
+        EXPECT_GE(description.tablet_server_loads.at(id).num_replicas, 0);
+    }
+}
+
 TEST_F(AdminTest, GetServerNodes) {
     auto& adm = admin();
 

@@ -103,6 +103,23 @@ defmodule Fluss.Admin do
     end
   end
 
+  @doc """
+  Fetches cluster nodes and replica counts (Fluss 1.1+).
+  Older coordinators return a `Fluss.Error` with code `:unsupported_version`.
+  """
+  @spec describe_cluster(t()) :: {:ok, Fluss.ClusterDescription.t()} | {:error, Fluss.Error.t()}
+  def describe_cluster(admin) do
+    admin |> Native.admin_describe_cluster() |> Native.await_nif()
+  end
+
+  @spec describe_cluster!(t()) :: Fluss.ClusterDescription.t()
+  def describe_cluster!(admin) do
+    case describe_cluster(admin) do
+      {:ok, description} -> description
+      {:error, %Fluss.Error{} = err} -> raise err
+    end
+  end
+
   @spec get_server_nodes(t()) :: {:ok, [Fluss.ServerNode.t()]} | {:error, Fluss.Error.t()}
   def get_server_nodes(admin) do
     admin

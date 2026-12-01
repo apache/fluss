@@ -88,6 +88,7 @@ defmodule Fluss.MixProject do
         "Connection & Configuration": [Fluss, Fluss.Config, Fluss.Connection, Fluss.Error],
         Admin: [
           Fluss.Admin,
+          Fluss.ClusterDescription,
           Fluss.Column,
           Fluss.DatabaseDescriptor,
           Fluss.DatabaseInfo,

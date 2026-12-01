@@ -35,6 +35,7 @@ mod create_partition;
 mod create_table;
 mod database_exists;
 mod delete_producer_offsets;
+mod describe_cluster;
 mod describe_cluster_configs;
 mod drop_acls;
 mod drop_database;
@@ -92,6 +93,7 @@ pub use create_partition::*;
 pub use create_table::*;
 pub use database_exists::*;
 pub use delete_producer_offsets::*;
+pub(crate) use describe_cluster::DescribeClusterRequest;
 pub use describe_cluster_configs::*;
 pub use drop_acls::*;
 pub use drop_database::*;
@@ -160,6 +162,12 @@ where
     W: BufMut,
 {
     fn write(&self, writer: &mut W) -> Result<(), WriteError>;
+}
+
+impl<T: WriteType<W>, W: BufMut> WriteType<W> for &T {
+    fn write(&self, writer: &mut W) -> Result<(), WriteError> {
+        (**self).write(writer)
+    }
 }
 
 pub trait ReadType<R>: Sized

@@ -558,6 +558,32 @@ mod admin_test {
     }
 
     #[tokio::test]
+    async fn test_describe_cluster() {
+        let cluster = get_shared_cluster();
+        let connection = cluster.get_fluss_connection().await;
+        let admin = connection.get_admin().unwrap();
+        let result = admin.describe_cluster().await;
+        let version = fluss_test_cluster::fluss_version();
+        if version.starts_with("0.") || version.starts_with("1.0.") {
+            assert!(matches!(
+                result,
+                Err(fluss::error::Error::UnsupportedVersion { .. })
+            ));
+            return;
+        }
+
+        let description = result.unwrap();
+        assert_eq!(
+            description.coordinator_server.unwrap().node.server_type(),
+            &fluss::ServerType::CoordinatorServer
+        );
+        assert!(!description.tablet_servers.is_empty());
+        for id in description.tablet_servers.keys() {
+            assert!(description.tablet_server_loads.contains_key(id));
+        }
+    }
+
+    #[tokio::test]
     async fn test_get_server_nodes() {
         let cluster = get_shared_cluster();
         let connection = cluster.get_fluss_connection().await;

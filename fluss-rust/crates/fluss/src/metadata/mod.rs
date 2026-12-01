@@ -16,6 +16,7 @@
 // under the License.
 
 mod acl;
+mod cluster_description;
 mod cluster_health;
 mod config;
 mod data_lake_format;
@@ -38,6 +39,7 @@ mod table_change;
 mod table_stats;
 
 pub use acl::*;
+pub use cluster_description::*;
 pub use cluster_health::*;
 pub use config::*;
 pub use data_lake_format::*;

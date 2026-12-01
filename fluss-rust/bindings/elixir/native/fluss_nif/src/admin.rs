@@ -65,6 +65,65 @@ impl NifServerNode {
     }
 }
 
+#[derive(NifUnitEnum)]
+enum NifServerTag {
+    PermanentOffline,
+    TemporaryOffline,
+}
+
+#[derive(NifMap)]
+struct NifDescribedServer {
+    node: NifServerNode,
+    rack: Option<String>,
+    server_tag: Option<NifServerTag>,
+    software_version: Option<String>,
+}
+
+impl From<fluss::metadata::DescribedServer> for NifDescribedServer {
+    fn from(s: fluss::metadata::DescribedServer) -> Self {
+        use fluss::metadata::ServerTag;
+        Self {
+            node: NifServerNode::from_core(&s.node),
+            rack: s.rack,
+            server_tag: s.server_tag.map(|tag| match tag {
+                ServerTag::PermanentOffline => NifServerTag::PermanentOffline,
+                ServerTag::TemporaryOffline => NifServerTag::TemporaryOffline,
+            }),
+            software_version: s.software_version,
+        }
+    }
+}
+
+#[derive(NifMap)]
+struct NifTabletServerLoad {
+    num_replicas: i32,
+    in_sync_replicas: i32,
+    num_leader_replicas: i32,
+    active_leader_replicas: i32,
+    leaderless_replicas: i32,
+}
+
+impl From<fluss::metadata::TabletServerLoad> for NifTabletServerLoad {
+    fn from(load: fluss::metadata::TabletServerLoad) -> Self {
+        Self {
+            num_replicas: load.num_replicas,
+            in_sync_replicas: load.in_sync_replicas,
+            num_leader_replicas: load.num_leader_replicas,
+            active_leader_replicas: load.active_leader_replicas,
+            leaderless_replicas: load.leaderless_replicas,
+        }
+    }
+}
+
+#[derive(NifStruct)]
+#[module = "Fluss.ClusterDescription"]
+struct NifClusterDescription {
+    coordinator_server: Option<NifDescribedServer>,
+    coordinator_standbys: Vec<NifDescribedServer>,
+    tablet_servers: HashMap<i32, NifDescribedServer>,
+    tablet_server_loads: HashMap<i32, NifTabletServerLoad>,
+}
+
 #[derive(NifStruct)]
 #[module = "Fluss.DatabaseDescriptor"]
 pub struct NifDatabaseDescriptor {
@@ -227,6 +286,36 @@ fn admin_new(
     let inner = conn.inner.get_admin().map_err(to_nif_err)?;
     let metadata = conn.inner.get_metadata();
     Ok(ResourceArc::new(AdminResource { inner, metadata }))
+}
+
+#[rustler::nif]
+fn admin_describe_cluster<'a>(env: Env<'a>, admin: ResourceArc<AdminResource>) -> Term<'a> {
+    async_nif::spawn_task_with_result(env, async move {
+        let d = admin
+            .inner
+            .describe_cluster()
+            .await
+            .map_err(|err| match err {
+                Error::UnsupportedVersion { message } => fluss::rpc::FlussError::UnsupportedVersion
+                    .to_api_error(Some(message))
+                    .into(),
+                err => err,
+            })?;
+        Ok(NifClusterDescription {
+            coordinator_server: d.coordinator_server.map(Into::into),
+            coordinator_standbys: d.coordinator_standbys.into_iter().map(Into::into).collect(),
+            tablet_servers: d
+                .tablet_servers
+                .into_iter()
+                .map(|(id, s)| (id, s.into()))
+                .collect(),
+            tablet_server_loads: d
+                .tablet_server_loads
+                .into_iter()
+                .map(|(id, load)| (id, load.into()))
+                .collect(),
+        })
+    })
 }
 
 #[rustler::nif]
