@@ -104,7 +104,7 @@
         <!-- Spark and Scala versions, also used by shared test utilities. -->
         <spark34.version>3.4.3</spark34.version>
         <spark35.version>3.5.7</spark35.version>
-        <spark4.version>4.2.0</spark4.version>
+        <spark4.version>4.2.1</spark4.version>
         <spark.version>${spark35.version}</spark.version>
         <scala212.version>2.12.18</scala212.version>
         <scala213.version>2.13.18</scala213.version>
