@@ -20,6 +20,8 @@ package org.apache.fluss.client.utils;
 import org.apache.fluss.client.admin.OffsetMetadata;
 import org.apache.fluss.client.write.KvWriteBatch;
 import org.apache.fluss.client.write.ReadyWriteBatch;
+import org.apache.fluss.cluster.rebalance.RebalanceInfo;
+import org.apache.fluss.cluster.rebalance.RebalanceStatus;
 import org.apache.fluss.exception.ConsumerGroupIdNotFoundException;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.memory.PreAllocatedPagedOutputView;
@@ -40,6 +42,7 @@ import org.apache.fluss.rpc.messages.DescribeBucketsResponse;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsResponse;
 import org.apache.fluss.rpc.messages.ListPartitionInfosResponse;
+import org.apache.fluss.rpc.messages.ListRebalanceProgressResponse;
 import org.apache.fluss.rpc.messages.PbBucketInfo;
 import org.apache.fluss.rpc.messages.PbCommitConsumerOffsetsRequestBucket;
 import org.apache.fluss.rpc.messages.PbCommitConsumerOffsetsRequestTable;
@@ -50,6 +53,7 @@ import org.apache.fluss.rpc.messages.PbGetConsumerOffsetsRequestTable;
 import org.apache.fluss.rpc.messages.PbKeyValue;
 import org.apache.fluss.rpc.messages.PbPartitionInfo;
 import org.apache.fluss.rpc.messages.PbPartitionSpec;
+import org.apache.fluss.rpc.messages.PbRebalanceInfo;
 import org.apache.fluss.rpc.messages.PutKvRequest;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.Errors;
@@ -429,6 +433,66 @@ class ClientRpcMessageUtilsTest {
         assertThat(withoutBucketCount.getPartitionName()).isEqualTo("20240102");
         assertThat(withoutBucketCount.getRemoteDataDir()).isNull();
         assertThat(withoutBucketCount.getBucketCount()).isEqualTo(4);
+    }
+
+    @Test
+    void testToRebalanceInfosWithUnsetTimestampsMapToMinusOne() {
+        ListRebalanceProgressResponse response = new ListRebalanceProgressResponse();
+        PbRebalanceInfo pbRebalanceInfo = response.addRebalanceInfo();
+        pbRebalanceInfo
+                .setRebalanceId("rebalance-1")
+                .setRebalanceStatus(RebalanceStatus.COMPLETED.getCode());
+
+        List<RebalanceInfo> rebalanceInfos = ClientRpcMessageUtils.toRebalanceInfos(response);
+
+        assertThat(rebalanceInfos)
+                .containsExactly(
+                        new RebalanceInfo("rebalance-1", RebalanceStatus.COMPLETED, -1, -1, null));
+    }
+
+    @Test
+    void testToRebalanceInfosWithSetTimestampsPassThrough() {
+        ListRebalanceProgressResponse response = new ListRebalanceProgressResponse();
+        PbRebalanceInfo pbRebalanceInfo = response.addRebalanceInfo();
+        pbRebalanceInfo
+                .setRebalanceId("rebalance-1")
+                .setRebalanceStatus(RebalanceStatus.COMPLETED.getCode())
+                .setStartedAtMs(1_000L)
+                .setCompletedAtMs(2_000L);
+
+        List<RebalanceInfo> rebalanceInfos = ClientRpcMessageUtils.toRebalanceInfos(response);
+
+        assertThat(rebalanceInfos)
+                .containsExactly(
+                        new RebalanceInfo(
+                                "rebalance-1", RebalanceStatus.COMPLETED, 1_000L, 2_000L, null));
+    }
+
+    @Test
+    void testToRebalanceInfosKeepsFailureReason() {
+        ListRebalanceProgressResponse response = new ListRebalanceProgressResponse();
+        response.addRebalanceInfo()
+                .setRebalanceId("rebalance-1")
+                .setRebalanceStatus(RebalanceStatus.FAILED.getCode())
+                .setFailureReason("no progress");
+
+        assertThat(ClientRpcMessageUtils.toRebalanceInfos(response))
+                .containsExactly(
+                        new RebalanceInfo(
+                                "rebalance-1", RebalanceStatus.FAILED, -1, -1, "no progress"));
+    }
+
+    @Test
+    void testToRebalanceInfosSkipsUnknownStatus() {
+        ListRebalanceProgressResponse response = new ListRebalanceProgressResponse();
+        response.addRebalanceInfo().setRebalanceId("future").setRebalanceStatus(99);
+        response.addRebalanceInfo()
+                .setRebalanceId("rebalance-1")
+                .setRebalanceStatus(RebalanceStatus.COMPLETED.getCode());
+
+        assertThat(ClientRpcMessageUtils.toRebalanceInfos(response))
+                .containsExactly(
+                        new RebalanceInfo("rebalance-1", RebalanceStatus.COMPLETED, -1, -1, null));
     }
 
     private static PbPartitionInfo makePbPartitionInfo(

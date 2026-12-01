@@ -21,6 +21,7 @@ import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.cluster.Endpoint;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.ServerType;
+import org.apache.fluss.cluster.rebalance.RebalanceInfo;
 import org.apache.fluss.cluster.rebalance.RebalancePlanForBucket;
 import org.apache.fluss.cluster.rebalance.RebalanceProgress;
 import org.apache.fluss.cluster.rebalance.RebalanceResultForBucket;
@@ -171,6 +172,7 @@ import org.apache.fluss.rpc.messages.PbProduceLogRespForBucket;
 import org.apache.fluss.rpc.messages.PbProducerTableOffsets;
 import org.apache.fluss.rpc.messages.PbPutKvReqForBucket;
 import org.apache.fluss.rpc.messages.PbPutKvRespForBucket;
+import org.apache.fluss.rpc.messages.PbRebalanceInfo;
 import org.apache.fluss.rpc.messages.PbRebalancePlanForBucket;
 import org.apache.fluss.rpc.messages.PbRebalanceProgressForBucket;
 import org.apache.fluss.rpc.messages.PbRemoteLogManifestEntry;
@@ -2640,6 +2642,29 @@ public class ServerRpcMessageUtils {
                     .addAllBucketsProgresses(entry.getValue());
         }
 
+        return response;
+    }
+
+    /**
+     * Converts the rebalance summaries to the response of a request with include_history. An unset
+     * timestamp (-1) is left absent on the wire.
+     */
+    public static ListRebalanceProgressResponse makeListAllRebalancesResponse(
+            List<RebalanceInfo> rebalanceInfos) {
+        ListRebalanceProgressResponse response = new ListRebalanceProgressResponse();
+        for (RebalanceInfo rebalanceInfo : rebalanceInfos) {
+            PbRebalanceInfo pbRebalanceInfo =
+                    response.addRebalanceInfo()
+                            .setRebalanceId(rebalanceInfo.rebalanceId())
+                            .setRebalanceStatus(rebalanceInfo.status().getCode());
+            if (rebalanceInfo.startedAtMs() >= 0) {
+                pbRebalanceInfo.setStartedAtMs(rebalanceInfo.startedAtMs());
+            }
+            if (rebalanceInfo.completedAtMs() >= 0) {
+                pbRebalanceInfo.setCompletedAtMs(rebalanceInfo.completedAtMs());
+            }
+            rebalanceInfo.failureReason().ifPresent(pbRebalanceInfo::setFailureReason);
+        }
         return response;
     }
 
