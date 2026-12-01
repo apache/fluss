@@ -33,7 +33,6 @@
         <scala.version>${scala213.version}</scala.version>
         <spark.version>${spark4.version}</spark.version>
         <target.java.version>17</target.java.version>
-        <antlr4.version>4.13.1</antlr4.version>
         <scalatest.version>3.2.19</scalatest.version>
         <slf4j.version>2.0.17</slf4j.version>
         <spark.jackson.version>2.21.2</spark.jackson.version>
@@ -67,12 +66,6 @@
             <groupId>org.apache.spark</groupId>
             <artifactId>spark-catalyst_${scala.binary.version}</artifactId>
             <version>${spark.version}</version>
-            <scope>provided</scope>
-        </dependency>
-        <dependency>
-            <groupId>org.antlr</groupId>
-            <artifactId>antlr4-runtime</artifactId>
-            <version>${antlr4.version}</version>
             <scope>provided</scope>
         </dependency>
         <dependency>
@@ -291,21 +284,6 @@
                         </configuration>
                     </execution>
                 </executions>
-            </plugin>
-            <plugin>
-                <groupId>org.antlr</groupId>
-                <artifactId>antlr4-maven-plugin</artifactId>
-                <version>${antlr4.version}</version>
-                <executions>
-                    <execution>
-                        <goals><goal>antlr4</goal></goals>
-                    </execution>
-                </executions>
-                <configuration>
-                    <visitor>true</visitor>
-                    <listener>true</listener>
-                    <sourceDirectory>${project.basedir}/../fluss-spark-common/src/main/antlr4</sourceDirectory>
-                </configuration>
             </plugin>
             <plugin>
                 <groupId>net.alchim31.maven</groupId>
