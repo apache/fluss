@@ -32,6 +32,7 @@ import java.util.HashMap;
 import java.util.Map;
 
 import static org.apache.fluss.cluster.rebalance.RebalanceStatus.COMPLETED;
+import static org.apache.fluss.cluster.rebalance.RebalanceStatus.FAILED;
 import static org.apache.fluss.cluster.rebalance.RebalanceStatus.NOT_STARTED;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -109,7 +110,29 @@ public class RebalanceTaskJsonSerdeTest extends JsonSerdeTestBase<RebalanceTask>
                     false,
                     Collections.emptySet(),
                     1000L,
-                    2000L)
+                    2000L),
+            // A finished task whose bucket ended with a status other than the task status.
+            new RebalanceTask(
+                    "rebalance-task-bucket-status",
+                    COMPLETED,
+                    finishedBucketPlan,
+                    false,
+                    Collections.emptySet(),
+                    Collections.singletonMap(finishedBucket, FAILED),
+                    1000L,
+                    2000L,
+                    null),
+            // A failed task keeps why its bucket was given up on.
+            new RebalanceTask(
+                    "rebalance-task-failed",
+                    FAILED,
+                    finishedBucketPlan,
+                    false,
+                    Collections.emptySet(),
+                    Collections.emptyMap(),
+                    1000L,
+                    2000L,
+                    "no progress")
         };
     }
 
@@ -128,6 +151,14 @@ public class RebalanceTaskJsonSerdeTest extends JsonSerdeTestBase<RebalanceTask>
                     + "{\"bucket_id\":0,\"original_leader\":0,\"new_leader\":3,\"origin_replicas\":[0,1,2],\"new_replicas\":[3,4,5]}]}]}",
             "{\"version\":3,\"rebalance_id\":\"rebalance-task-finished\",\"rebalance_status\":3,\"cancel_requested\":false,"
                     + "\"started_at_ms\":1000,\"completed_at_ms\":2000,\"rebalance_plan\":"
+                    + "[{\"table_id\":2,\"buckets\":"
+                    + "[{\"bucket_id\":0,\"original_leader\":0,\"new_leader\":1,\"origin_replicas\":[0,1],\"new_replicas\":[1,0]}]}]}",
+            "{\"version\":3,\"rebalance_id\":\"rebalance-task-bucket-status\",\"rebalance_status\":3,\"cancel_requested\":false,"
+                    + "\"started_at_ms\":1000,\"completed_at_ms\":2000,\"rebalance_plan\":"
+                    + "[{\"table_id\":2,\"buckets\":"
+                    + "[{\"bucket_id\":0,\"bucket_status\":2,\"original_leader\":0,\"new_leader\":1,\"origin_replicas\":[0,1],\"new_replicas\":[1,0]}]}]}",
+            "{\"version\":3,\"rebalance_id\":\"rebalance-task-failed\",\"rebalance_status\":2,\"cancel_requested\":false,"
+                    + "\"started_at_ms\":1000,\"completed_at_ms\":2000,\"failure_reason\":\"no progress\",\"rebalance_plan\":"
                     + "[{\"table_id\":2,\"buckets\":"
                     + "[{\"bucket_id\":0,\"original_leader\":0,\"new_leader\":1,\"origin_replicas\":[0,1],\"new_replicas\":[1,0]}]}]}"
         };
@@ -153,5 +184,45 @@ public class RebalanceTaskJsonSerdeTest extends JsonSerdeTestBase<RebalanceTask>
         // Tasks written before version 3 carry no timestamps.
         assertThat(rebalanceTask.getStartedAtMs()).isEqualTo(-1L);
         assertThat(rebalanceTask.getCompletedAtMs()).isEqualTo(-1L);
+        assertThat(rebalanceTask.getFailureReason()).isNull();
+    }
+
+    @Test
+    void testUnknownBucketStatusFallsBackToTaskStatus() throws IOException {
+        String json =
+                "{\"version\":3,\"rebalance_id\":\"r\",\"rebalance_status\":3,"
+                        + "\"rebalance_plan\":[{\"table_id\":2,\"buckets\":[{\"bucket_id\":0,"
+                        + "\"bucket_status\":99,\"original_leader\":0,\"new_leader\":1,"
+                        + "\"origin_replicas\":[0,1],\"new_replicas\":[1,0]}]}]}";
+        RebalanceTask actual =
+                JsonSerdeUtils.readValue(
+                        json.getBytes(StandardCharsets.UTF_8), RebalanceTaskJsonSerde.INSTANCE);
+
+        assertThat(actual.getBucketStatus(new TableBucket(2L, 0))).isEqualTo(COMPLETED);
+    }
+
+    @Test
+    void testBucketStatusEqualToTaskStatusIsDropped() {
+        TableBucket tb = new TableBucket(2L, 0);
+        Map<TableBucket, RebalancePlanForBucket> plan =
+                Collections.singletonMap(
+                        tb,
+                        new RebalancePlanForBucket(tb, 0, 1, Arrays.asList(0), Arrays.asList(1)));
+        RebalanceTask withOwnStatus =
+                new RebalanceTask(
+                        "r",
+                        COMPLETED,
+                        plan,
+                        false,
+                        Collections.emptySet(),
+                        Collections.singletonMap(tb, COMPLETED),
+                        -1L,
+                        -1L,
+                        null);
+        RebalanceTask withoutOwnStatus = new RebalanceTask("r", COMPLETED, plan);
+
+        assertThat(withOwnStatus).isEqualTo(withoutOwnStatus);
+        assertThat(withOwnStatus.hashCode()).isEqualTo(withoutOwnStatus.hashCode());
+        assertThat(withOwnStatus.getBucketStatus(tb)).isEqualTo(COMPLETED);
     }
 }
