@@ -863,7 +863,7 @@ impl FlussAdmin {
     pub async fn describe_cluster(&self) -> Result<ClusterDescription> {
         let response = self
             .coordinator_gateway
-            .request(DescribeClusterRequest::default())
+            .request_read_only(DescribeClusterRequest::default())
             .await?;
         Ok(ClusterDescription::from_pb(response))
     }

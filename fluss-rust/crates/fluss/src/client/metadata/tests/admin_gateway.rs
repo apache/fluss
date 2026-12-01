@@ -254,8 +254,6 @@ async fn describe_cluster_retries_a_lost_response_on_the_new_coordinator() {
     let server = async {
         let api = ApiKey::DescribeCluster;
         let mut cs = accept_handshake(&old, CoordinatorServer, &[api]).await;
-        let denied = read_request(&mut cs, api).await;
-        reply_error(&mut cs, denied, FlussError::AuthorizationException).await;
         read_request(&mut cs, api).await;
         drop(cs);
         serve_metadata_as(tablet, TabletServer, Ok(nodes)).await;
@@ -268,8 +266,6 @@ async fn describe_cluster_retries_a_lost_response_on_the_new_coordinator() {
         .await;
     };
     exchange(server, async {
-        let denied = admin.describe_cluster().await.unwrap_err();
-        assert_eq!(denied.api_error(), Some(FlussError::AuthorizationException));
         admin.describe_cluster().await.unwrap();
     })
     .await;

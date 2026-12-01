@@ -21,7 +21,7 @@ use crate::error::{Error, FlussError, Result};
 use crate::metadata::TablePath;
 use crate::proto::MetadataResponse;
 use crate::rpc::message::{ReadType, RequestBody, WriteType};
-use crate::rpc::{ApiKey, RpcClient, RpcError};
+use crate::rpc::{RpcClient, RpcError};
 use arc_swap::ArcSwap;
 use std::future::Future;
 use std::io::Cursor;
@@ -44,14 +44,6 @@ impl GatewayTarget {
 
     pub(super) fn needs_refresh(error: &Error) -> bool {
         error.is_retriable() || matches!(error, Error::InvalidServerType { .. })
-    }
-
-    fn can_replay_request(self, api_key: ApiKey, error: &Error) -> bool {
-        // A standby rejects the RPC before applying it.
-        // A lost response, on the other hand, can hide a successful coordinator mutation.
-        matches!(self, Self::TabletServer)
-            || api_key == ApiKey::DescribeCluster
-            || error.api_error() == Some(FlussError::NotCoordinatorLeaderException)
     }
 }
 
@@ -98,6 +90,23 @@ impl RetryableGateway {
         R: RequestBody + Sync + WriteType<Vec<u8>>,
         R::ResponseBody: ReadType<Cursor<Vec<u8>>>,
     {
+        self.send_request(request, matches!(self.target, GatewayTarget::TabletServer))
+            .await
+    }
+
+    pub(super) async fn request_read_only<R>(&self, request: R) -> Result<R::ResponseBody>
+    where
+        R: RequestBody + Sync + WriteType<Vec<u8>>,
+        R::ResponseBody: ReadType<Cursor<Vec<u8>>>,
+    {
+        self.send_request(request, true).await
+    }
+
+    async fn send_request<R>(&self, request: R, read_only: bool) -> Result<R::ResponseBody>
+    where
+        R: RequestBody + Sync + WriteType<Vec<u8>>,
+        R::ResponseBody: ReadType<Cursor<Vec<u8>>>,
+    {
         let request = &request;
         self.call(|server| async move {
             // The Admin RPC has not been sent if connecting or handshaking fails.
@@ -107,7 +116,9 @@ impl RetryableGateway {
                 .await
                 .map_err(|e| (e, true))?;
             connection.request(request).await.map_err(|e| {
-                let replay = self.target.can_replay_request(R::API_KEY, &e);
+                // A lost response can hide a successful mutation; a standby rejects it before execution.
+                let replay =
+                    read_only || e.api_error() == Some(FlussError::NotCoordinatorLeaderException);
                 (e, replay)
             })
         })
