@@ -19,9 +19,6 @@ package org.apache.fluss.spark.lake
 
 import org.apache.fluss.config.Configuration
 import org.apache.fluss.metadata.DataLakeFormat
-import org.apache.fluss.spark.SparkFlussConf
-
-import org.apache.spark.sql.DataFrame
 
 import java.nio.file.Files
 
@@ -45,13 +42,5 @@ class Spark4LakeIcebergTimeRangeReadTest extends SparkLakeTimeRangeReadTest {
     conf.setString("type", "hadoop")
     conf.setString("warehouse", warehousePath)
     conf
-  }
-
-  override protected def readTimeRange(tableName: String, start: Long, end: Long): DataFrame = {
-    spark.read
-      .option(SparkFlussConf.SCAN_INCREMENTAL_START_TIMESTAMP.key(), start.toString)
-      .option(SparkFlussConf.SCAN_INCREMENTAL_END_TIMESTAMP.key(), end.toString)
-      .table(s"$DEFAULT_DATABASE.$tableName")
-      .orderBy("id")
   }
 }
