@@ -437,7 +437,25 @@ async fn original_scanner_commits_after_offsets_owner_stops() {
         .unwrap();
 
     let fresh_conn = cluster.get_fluss_connection().await;
-    let fresh_table = fresh_conn.get_table(&path).await.unwrap();
+    // The source bucket and the offsets bucket can finish failover at different times.
+    let fresh_table = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            match fresh_conn.get_table(&path).await {
+                Ok(table) => {
+                    let view = fresh_conn.get_metadata().get_cluster();
+                    if view.get_tablet_server(owner).is_none() && view.leader_for(&bucket).is_some()
+                    {
+                        break table;
+                    }
+                }
+                Err(err) if !err.is_retriable() => panic!("opening source table: {err}"),
+                Err(_) => {}
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("source table routing did not recover after the owner stopped");
     let fresh = fresh_table
         .new_scan()
         .with_consumer_group(ConsumerGroupOptions::new(&group))
