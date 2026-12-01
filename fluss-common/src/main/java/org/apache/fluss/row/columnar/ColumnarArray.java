@@ -25,6 +25,7 @@ import org.apache.fluss.row.InternalMap;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.TimestampLtz;
 import org.apache.fluss.row.TimestampNtz;
+import org.apache.fluss.types.variant.Variant;
 
 import java.io.Serializable;
 import java.util.Arrays;
@@ -136,6 +137,11 @@ public final class ColumnarArray implements InternalArray, Serializable {
     @Override
     public InternalArray getArray(int pos) {
         return ((ArrayColumnVector) data).getArray(offset + pos);
+    }
+
+    @Override
+    public Variant getVariant(int pos) {
+        return ((VariantColumnVector) data).getVariant(offset + pos);
     }
 
     @Override

@@ -552,10 +552,10 @@ public class TableDescriptorValidation {
             return;
         }
         LogFormat logFormat = tableConf.get(ConfigOptions.TABLE_LOG_FORMAT);
-        if (logFormat != LogFormat.COMPACTED) {
+        if (logFormat != LogFormat.COMPACTED && logFormat != LogFormat.ARROW) {
             throw new InvalidTableException(
                     String.format(
-                            "VARIANT fields require COMPACTED log format, but '%s' is %s.",
+                            "VARIANT fields require ARROW or COMPACTED log format, but '%s' is %s.",
                             ConfigOptions.TABLE_LOG_FORMAT.key(), logFormat));
         }
         KvFormat kvFormat = tableConf.get(ConfigOptions.TABLE_KV_FORMAT);

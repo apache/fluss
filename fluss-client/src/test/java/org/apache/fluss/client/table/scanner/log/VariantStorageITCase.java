@@ -41,29 +41,30 @@ import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.variant.Variant;
 
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.stream.Stream;
 
 import static org.apache.fluss.row.BinaryString.fromString;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests Variant storage and schema validation through the Java client and Fluss servers. */
-class VariantCompactedITCase extends ClientToServerITCaseBase {
+class VariantStorageITCase extends ClientToServerITCaseBase {
 
     private final TestTableNames tableNames = new TestTableNames();
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testWriteAndRead(boolean primaryKeyTable) throws Exception {
-        TablePath path = tableNames.tablePath("variant_db", "compacted_variants");
+    @MethodSource("supportedStorageFormats")
+    void testWriteAndRead(LogFormat logFormat, boolean primaryKeyTable) throws Exception {
+        TablePath path = tableNames.tablePath("variant_db", "stored_variants");
         Schema.Builder schema =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
@@ -81,7 +82,7 @@ class VariantCompactedITCase extends ClientToServerITCaseBase {
                 TableDescriptor.builder()
                         .schema(schema.build())
                         .distributedBy(1)
-                        .logFormat(LogFormat.COMPACTED)
+                        .logFormat(logFormat)
                         .build(),
                 false);
         List<Variant> values =
@@ -136,7 +137,7 @@ class VariantCompactedITCase extends ClientToServerITCaseBase {
                                 "payload", nested, null, TableChange.ColumnPosition.last()));
         TablePath createPath = tableNames.tablePath("variant_db", "variant_create");
         TableDescriptor withVariant = TableDescriptor.builder(descriptor).schema(newSchema).build();
-        if (logFormat == LogFormat.COMPACTED) {
+        if (logFormat == LogFormat.COMPACTED || logFormat == LogFormat.ARROW) {
             admin.createTable(createPath, withVariant, false).get();
             admin.alterTable(path, changes, false).get();
             assertThat(admin.getTableInfo(path).get().getRowType())
@@ -157,15 +158,18 @@ class VariantCompactedITCase extends ClientToServerITCaseBase {
         }
     }
 
-    @Test
-    void testScanAcrossVariantColumnAddition() throws Exception {
+    @ParameterizedTest
+    @EnumSource(
+            value = LogFormat.class,
+            names = {"COMPACTED", "ARROW"})
+    void testScanAcrossVariantColumnAddition(LogFormat logFormat) throws Exception {
         TablePath path = tableNames.tablePath("variant_db", "variant_evolution");
         createTable(
                 path,
                 TableDescriptor.builder()
                         .schema(Schema.newBuilder().column("id", DataTypes.INT()).build())
                         .distributedBy(1)
-                        .logFormat(LogFormat.COMPACTED)
+                        .logFormat(logFormat)
                         .build(),
                 false);
         try (Table table = conn.getTable(path)) {
@@ -214,6 +218,14 @@ class VariantCompactedITCase extends ClientToServerITCaseBase {
                 }
             }
         }
+    }
+
+    private static Stream<Arguments> supportedStorageFormats() {
+        return Stream.of(
+                Arguments.of(LogFormat.COMPACTED, false),
+                Arguments.of(LogFormat.COMPACTED, true),
+                Arguments.of(LogFormat.ARROW, false),
+                Arguments.of(LogFormat.ARROW, true));
     }
 
     private static GenericRow row(int id, Variant value) {

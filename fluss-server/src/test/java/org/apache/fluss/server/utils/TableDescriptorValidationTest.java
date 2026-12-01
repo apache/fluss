@@ -93,7 +93,7 @@ class TableDescriptorValidationTest {
             DataType payloadType, LogFormat logFormat, KvFormat kvFormat, boolean primaryKeyTable) {
         TableDescriptor descriptor =
                 variantTable(payloadType, logFormat, kvFormat, primaryKeyTable);
-        if (logFormat != LogFormat.COMPACTED) {
+        if (logFormat != LogFormat.COMPACTED && logFormat != LogFormat.ARROW) {
             assertThatThrownBy(() -> validate(descriptor, null))
                     .isInstanceOf(InvalidTableException.class)
                     .hasMessageContaining("VARIANT")
@@ -123,7 +123,7 @@ class TableDescriptorValidationTest {
                         1L);
         Schema newSchema =
                 variantTable(payloadType, logFormat, kvFormat, primaryKeyTable).getSchema();
-        if (logFormat != LogFormat.COMPACTED) {
+        if (logFormat != LogFormat.COMPACTED && logFormat != LogFormat.ARROW) {
             assertThatThrownBy(
                             () ->
                                     TableDescriptorValidation.validateAlterTableSchema(
@@ -149,17 +149,14 @@ class TableDescriptorValidationTest {
     }
 
     @Test
-    void testVariantDefaultLogFormatRejected() {
+    void testVariantDefaultLogFormat() {
         TableDescriptor descriptor =
                 TableDescriptor.builder()
                         .schema(Schema.newBuilder().column("payload", DataTypes.VARIANT()).build())
                         .distributedBy(1)
                         .build()
                         .withReplicationFactor(1);
-        assertThatThrownBy(() -> validate(descriptor, null))
-                .isInstanceOf(InvalidTableException.class)
-                .hasMessageContaining("VARIANT")
-                .hasMessageContaining("ARROW");
+        assertThatCode(() -> validate(descriptor, null)).doesNotThrowAnyException();
     }
 
     private static Stream<Arguments> variantStorageFormats() {

@@ -41,6 +41,7 @@ import org.apache.fluss.row.arrow.vectors.ArrowTimestampNtzColumnVector;
 import org.apache.fluss.row.arrow.vectors.ArrowTinyIntColumnVector;
 import org.apache.fluss.row.arrow.vectors.ArrowVarBinaryColumnVector;
 import org.apache.fluss.row.arrow.vectors.ArrowVarCharColumnVector;
+import org.apache.fluss.row.arrow.vectors.ArrowVariantColumnVector;
 import org.apache.fluss.row.arrow.writers.ArrowArrayWriter;
 import org.apache.fluss.row.arrow.writers.ArrowBigIntWriter;
 import org.apache.fluss.row.arrow.writers.ArrowBinaryWriter;
@@ -60,6 +61,7 @@ import org.apache.fluss.row.arrow.writers.ArrowTimestampNtzWriter;
 import org.apache.fluss.row.arrow.writers.ArrowTinyIntWriter;
 import org.apache.fluss.row.arrow.writers.ArrowVarBinaryWriter;
 import org.apache.fluss.row.arrow.writers.ArrowVarCharWriter;
+import org.apache.fluss.row.arrow.writers.ArrowVariantWriter;
 import org.apache.fluss.row.columnar.ColumnVector;
 import org.apache.fluss.row.columnar.VectorizedColumnBatch;
 import org.apache.fluss.shaded.arrow.com.google.flatbuffers.FlatBufferBuilder;
@@ -137,6 +139,7 @@ import org.apache.fluss.types.StringType;
 import org.apache.fluss.types.TimeType;
 import org.apache.fluss.types.TimestampType;
 import org.apache.fluss.types.TinyIntType;
+import org.apache.fluss.types.VariantType;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -146,7 +149,9 @@ import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 import static org.apache.fluss.shaded.arrow.org.apache.arrow.vector.ipc.message.MessageSerializer.deserializeRecordBatch;
@@ -385,13 +390,22 @@ public class ArrowUtils {
         }
     }
 
+    /** Estimates the IPC body size, including child buffers and per-buffer 8-byte padding. */
     public static long estimateArrowBodyLength(VectorSchemaRoot root) {
         long bufferSize = 0;
         for (FieldVector vector : root.getFieldVectors()) {
-            for (ArrowBuf buf : vector.getFieldBuffers()) {
-                bufferSize += buf.readableBytes();
-                bufferSize = DataSizeRoundingUtil.roundUpTo8Multiple(bufferSize);
-            }
+            bufferSize += estimateArrowBodyLength(vector);
+        }
+        return bufferSize;
+    }
+
+    private static long estimateArrowBodyLength(FieldVector vector) {
+        long bufferSize = 0;
+        for (ArrowBuf buffer : vector.getFieldBuffers()) {
+            bufferSize += DataSizeRoundingUtil.roundUpTo8Multiple(buffer.readableBytes());
+        }
+        for (FieldVector child : vector.getChildrenFromFields()) {
+            bufferSize += estimateArrowBodyLength(child);
         }
         return bufferSize;
     }
@@ -589,6 +603,8 @@ public class ArrowUtils {
                                 fieldVectors.get(i), rowType.getTypeAt(i));
             }
             return new ArrowRowWriter(vector, fieldWriters);
+        } else if (vector instanceof StructVector && dataType instanceof VariantType) {
+            return new ArrowVariantWriter((StructVector) vector);
         } else {
             throw new UnsupportedOperationException(
                     String.format("Unsupported type %s.", dataType));
@@ -653,6 +669,8 @@ public class ArrowUtils {
                                 fieldVectors.get(i), rowType.getTypeAt(i));
             }
             return new ArrowRowColumnVector(structVector, new VectorizedColumnBatch(columnVectors));
+        } else if (vector instanceof StructVector && dataType instanceof VariantType) {
+            return new ArrowVariantColumnVector((StructVector) vector);
         } else {
             throw new UnsupportedOperationException(
                     String.format("Unsupported type %s.", dataType));
@@ -660,6 +678,26 @@ public class ArrowUtils {
     }
 
     private static Field toArrowField(String fieldName, DataType logicalType) {
+        if (logicalType instanceof VariantType) {
+            // Arrow 15 preserves extension metadata on the storage struct without requiring
+            // a registered extension type or a newer Arrow dependency.
+            Map<String, String> metadata = new HashMap<>();
+            metadata.put("ARROW:extension:name", "arrow.parquet.variant");
+            metadata.put("ARROW:extension:metadata", "");
+            List<Field> children = new ArrayList<>();
+            children.add(
+                    new Field(
+                            "metadata",
+                            new FieldType(false, ArrowType.Binary.INSTANCE, null),
+                            null));
+            children.add(
+                    new Field("value", new FieldType(true, ArrowType.Binary.INSTANCE, null), null));
+            return new Field(
+                    fieldName,
+                    new FieldType(
+                            logicalType.isNullable(), ArrowType.Struct.INSTANCE, null, metadata),
+                    children);
+        }
         FieldType fieldType =
                 new FieldType(
                         logicalType.isNullable(),

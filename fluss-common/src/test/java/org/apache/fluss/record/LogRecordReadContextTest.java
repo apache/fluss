@@ -189,8 +189,7 @@ class LogRecordReadContextTest {
     @MethodSource("nestedReadModes")
     void testArrowProjectionWithNestedColumns(ArrowCompressionType compression, boolean fromFile)
             throws Exception {
-        // Arrow mapping for Variant is introduced separately from row-oriented support.
-        RowType rowType = allTypesRowType(false);
+        RowType rowType = ROW_TYPE;
         Schema schema = Schema.newBuilder().fromRowType(rowType).build();
         GenericRow expected = (GenericRow) sampleValue(rowType);
         int count = rowType.getFieldCount();
