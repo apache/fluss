@@ -454,7 +454,10 @@ impl LakeSource for Baseline {
 }
 
 // Model a slow file without relying on timing: each lake read waits for its permit.
-struct GatedFiles(tokio::sync::mpsc::UnboundedSender<(u8, tokio::sync::oneshot::Sender<()>)>);
+struct GatedFiles {
+    files: std::ops::Range<u8>,
+    opened: tokio::sync::mpsc::UnboundedSender<(u8, tokio::sync::oneshot::Sender<()>)>,
+}
 
 impl LakeSource for GatedFiles {
     fn format(&self) -> &str {
@@ -466,7 +469,9 @@ impl LakeSource for GatedFiles {
         ctx: LakePlannerContext<'a>,
     ) -> BoxFuture<'a, fluss_lake::Result<Vec<LakeSplit>>> {
         Box::pin(async move {
-            Ok((0..3)
+            Ok(self
+                .files
+                .clone()
                 .map(|id| baseline_file(ctx.snapshot_id, id))
                 .collect())
         })
@@ -479,7 +484,7 @@ impl LakeSource for GatedFiles {
         Box::pin(async move {
             let id = ctx.splits[0].payload[0];
             let (allow, wait) = tokio::sync::oneshot::channel();
-            self.0.send((id, allow)).unwrap();
+            self.opened.send((id, allow)).unwrap();
             wait.await.unwrap();
             Baseline(append_batch(vec![i32::from(id)], vec!["file"]))
                 .read(ctx)
@@ -504,10 +509,16 @@ async fn bootstrap_refills_free_slots_and_resumes_only_unfinished_files() {
     let table = conn.get_table(&path).await.unwrap();
     let ctx = lake_context(table.get_table_info(), 0, 0);
     let (opened, mut reads) = tokio::sync::mpsc::unbounded_channel();
-    let reader = FlussLakeTable::new(conn.clone(), &path)
-        .new_scan()
-        .with_lake_source(Arc::new(GatedFiles(opened)))
-        .new_stream();
+    let scan = FlussLakeTable::new(conn.clone(), &path).new_scan();
+    let plan_files = |files| {
+        scan.clone()
+            .with_lake_source(Arc::new(GatedFiles {
+                files,
+                opened: opened.clone(),
+            }))
+            .new_stream()
+    };
+    let reader = plan_files(0..3);
     let mut stream = reader.start(&ctx).await.unwrap();
     let scenario = async {
         let gates = async {
@@ -535,6 +546,11 @@ async fn bootstrap_refills_free_slots_and_resumes_only_unfinished_files() {
         assert!(slow.send(()).is_err(), "dropped reader still owns a file");
         let saved = serde_json::to_vec(&done).unwrap();
         let done: Vec<_> = serde_json::from_slice(&saved).unwrap();
+        // Same boundary and task indices, but the files belong to another plan.
+        assert!(matches!(
+            plan_files(3..6).resume_bootstrap(&ctx, &done).await,
+            Err(FlussLakeError::InvalidReadContext(_))
+        ));
         let mut restored = reader.resume_bootstrap(&ctx, &done).await.unwrap();
         let release_remaining = async {
             let (id, permit) = reads.recv().await.unwrap();
@@ -1221,6 +1237,12 @@ async fn stream_pk_lake_handoff_and_checkpoint_resume() {
     ids.sort();
     assert_eq!(ids, [1, 2]);
     assert_eq!(checkpoint.next_offsets[&bucket], 2);
+    let mut before_stop = checkpoint.clone();
+    before_stop.next_offsets.insert(bucket.clone(), 1);
+    assert!(matches!(
+        source.resume(&ctx, before_stop).await,
+        Err(FlussLakeError::InvalidReadContext(_))
+    ));
     // A missing-key delete advances the log without emitting a CDC row.
     writer.delete(&pk_row(99, "")).unwrap().await.unwrap();
     let stop = admin
@@ -1446,7 +1468,7 @@ async fn discovery_follows_new_append_partitions_and_restores_by_id() {
     support::create_table(&admin, &path, &desc).await;
     let source = FlussLakeTable::new(conn.clone(), &path);
     let ctx = source
-        .capture_read_context_with_partition_scope(&col("name").is_in(["east", "west"]))
+        .capture_read_context_with_partition_scope(&col("name").is_in(["east", "west", "north"]))
         .await
         .unwrap();
     let scan = source.new_scan().with_projection(vec![0]);
@@ -1495,20 +1517,23 @@ async fn discovery_follows_new_append_partitions_and_restores_by_id() {
     );
     cp.next_offsets.extend(next_offsets);
     assert_eq!(cp.next_offsets[&east], 1);
-    // A second discovery tick adds west without resetting east or including outside.
-    admin
-        .create_partition(&path, &region_partition("west"), false)
-        .await
-        .unwrap();
-    let BucketReady {
-        bucket: west,
-        next_offset: 0,
-    } = next_stream_event(&mut events).await
-    else {
-        panic!()
-    };
-    cp.next_offsets.insert(west.clone(), 0);
     drop(events);
+    let bucket_for = async |name: &str| {
+        let partitions = admin
+            .list_partition_infos_with_spec(&path, Some(&region_partition(name)))
+            .await
+            .unwrap();
+        let [partition] = partitions.as_slice() else {
+            panic!("expected partition {name}")
+        };
+        TableBucket::new_with_partition(ctx.table_id(), Some(partition.get_partition_id()), 0)
+    };
+    let mut outside = cp.clone();
+    outside.next_offsets.insert(bucket_for("outside").await, 0);
+    assert!(matches!(
+        reader.resume(&ctx, outside).await,
+        Err(FlussLakeError::InvalidReadContext(_))
+    ));
     assert!(scan.new_stream().resume(&ctx, cp.clone()).await.is_err());
     let mut resumed = scan
         .new_stream()
@@ -1516,6 +1541,22 @@ async fn discovery_follows_new_append_partitions_and_restores_by_id() {
         .resume(&ctx, cp.clone())
         .await
         .unwrap();
+    // Create north only after west is admitted so we observe two discovery rounds.
+    for name in ["west", "north"] {
+        admin
+            .create_partition(&path, &region_partition(name), false)
+            .await
+            .unwrap();
+        let BucketReady {
+            bucket,
+            next_offset: 0,
+        } = next_stream_event(&mut resumed).await
+        else {
+            panic!("expected new partition {name}")
+        };
+        assert_eq!(bucket, bucket_for(name).await);
+        cp.next_offsets.insert(bucket, 0);
+    }
     writer
         .append_arrow_batch(append_batch(vec![2, 3], vec!["east", "west"]))
         .unwrap();
