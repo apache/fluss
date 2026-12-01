@@ -857,8 +857,8 @@ impl FlussAdmin {
     /// Describe the coordinators, live tablet servers and per-server replica loads.
     ///
     /// Requires Fluss 1.1 or later and cluster DESCRIBE permission. A missing load
-    /// is unknown, not an empty server. A retriable failure refreshes metadata and
-    /// retries once; an unsupported server returns [`Error::UnsupportedVersion`].
+    /// is unknown, not an empty server. The client may retry once after refreshing metadata;
+    /// an unsupported server returns [`Error::UnsupportedVersion`].
     /// Avoid polling frequently: each request aggregates loads on the coordinator.
     pub async fn describe_cluster(&self) -> Result<ClusterDescription> {
         let response = self

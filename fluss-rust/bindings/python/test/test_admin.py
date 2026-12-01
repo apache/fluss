@@ -20,10 +20,32 @@
 Mirrors the Rust integration tests in crates/fluss/tests/integration/admin.rs.
 """
 
+import os
+
 import pyarrow as pa
 import pytest
 
 import fluss
+
+
+async def test_describe_cluster(admin):
+    version = os.environ.get("FLUSS_VERSION")
+    legacy = version is not None and version.startswith(("0.", "1.0."))
+    try:
+        description = await admin.describe_cluster()
+    except fluss.FlussError as err:
+        if version and not legacy:
+            raise
+        assert err.error_code == fluss.ErrorCode.UNSUPPORTED_VERSION
+        return
+
+    assert not legacy
+    assert description.coordinator_server.node.server_type == "CoordinatorServer"
+    assert description.tablet_servers
+    for server_id, server in description.tablet_servers.items():
+        assert server.node.id == server_id
+        assert server.node.server_type == "TabletServer"
+        assert description.tablet_server_loads[server_id].num_replicas >= 0
 
 
 async def test_create_database(admin):

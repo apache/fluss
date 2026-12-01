@@ -20,6 +20,27 @@ defmodule Fluss.Integration.AdminTest do
 
   @database "fluss"
 
+  test "describe_cluster/1 returns nodes and loads keyed by tablet server ID", %{admin: admin} do
+    version = System.get_env("FLUSS_VERSION")
+    legacy? = version != nil and String.starts_with?(version, ["0.", "1.0."])
+
+    case Fluss.Admin.describe_cluster(admin) do
+      {:ok, %Fluss.ClusterDescription{} = cluster} ->
+        refute legacy?
+        assert cluster.coordinator_server.node.server_type == :coordinator_server
+        assert map_size(cluster.tablet_servers) > 0
+
+        for {id, server} <- cluster.tablet_servers do
+          assert %Fluss.ServerNode{id: ^id, server_type: :tablet_server} = server.node
+          assert %{num_replicas: n} = Map.fetch!(cluster.tablet_server_loads, id)
+          assert is_integer(n) and n >= 0
+        end
+
+      {:error, %Fluss.Error{code: :unsupported_version, error_code: 2}} ->
+        assert is_nil(version) or legacy?
+    end
+  end
+
   describe "get_server_nodes/1" do
     test "returns a non-empty list of %Fluss.ServerNode{} structs", %{admin: admin} do
       assert {:ok, nodes} = Fluss.Admin.get_server_nodes(admin)

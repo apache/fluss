@@ -416,6 +416,35 @@ mod ffi {
         uid: String,
     }
 
+    struct FfiOptionalString {
+        present: bool,
+        value: String,
+    }
+
+    struct FfiDescribedServer {
+        node: FfiServerNode,
+        rack: FfiOptionalString,
+        server_tag: i32, // -1 if absent
+        software_version: FfiOptionalString,
+    }
+
+    struct FfiTabletServerLoad {
+        server_id: i32,
+        num_replicas: i32,
+        in_sync_replicas: i32,
+        num_leader_replicas: i32,
+        active_leader_replicas: i32,
+        leaderless_replicas: i32,
+    }
+
+    struct FfiClusterDescription {
+        has_coordinator: bool,
+        coordinator_server: FfiDescribedServer,
+        coordinator_standbys: Vec<FfiDescribedServer>,
+        tablet_servers: Vec<FfiDescribedServer>,
+        tablet_server_loads: Vec<FfiTabletServerLoad>,
+    }
+
     struct FfiServerNodesResult {
         result: FfiResult,
         server_nodes: Vec<FfiServerNode>,
@@ -528,6 +557,7 @@ mod ffi {
         fn list_tables(self: &Admin, database_name: &str) -> FfiListTablesResult;
         fn table_exists(self: &Admin, table_path: &FfiTablePath) -> FfiBoolResult;
         fn get_server_nodes(self: &Admin) -> FfiServerNodesResult;
+        fn describe_cluster(self: &Admin, out: &mut FfiClusterDescription) -> FfiResult;
 
         // Table
         unsafe fn delete_table(table: *mut Table);
@@ -1753,16 +1783,8 @@ impl Admin {
 
         match result {
             Ok(nodes) => {
-                let server_nodes: Vec<ffi::FfiServerNode> = nodes
-                    .into_iter()
-                    .map(|node| ffi::FfiServerNode {
-                        node_id: node.id(),
-                        host: node.host().to_string(),
-                        port: node.port(),
-                        server_type: node.server_type().to_string(),
-                        uid: node.uid().to_string(),
-                    })
-                    .collect();
+                let server_nodes: Vec<ffi::FfiServerNode> =
+                    nodes.into_iter().map(Into::into).collect();
                 ffi::FfiServerNodesResult {
                     result: ok_result(),
                     server_nodes,
@@ -1772,6 +1794,75 @@ impl Admin {
                 result: err_from_core_error(&e),
                 server_nodes: vec![],
             },
+        }
+    }
+
+    fn describe_cluster(&self, out: &mut ffi::FfiClusterDescription) -> ffi::FfiResult {
+        let description = match RUNTIME.block_on(self.inner.describe_cluster()) {
+            Ok(description) => description,
+            Err(Error::UnsupportedVersion { message }) => {
+                return err_result(CoreFlussError::UnsupportedVersion.code(), message);
+            }
+            Err(e) => return err_from_core_error(&e),
+        };
+        out.has_coordinator = description.coordinator_server.is_some();
+        if let Some(s) = description.coordinator_server {
+            out.coordinator_server = s.into();
+        }
+        out.coordinator_standbys = description
+            .coordinator_standbys
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        out.tablet_servers = description
+            .tablet_servers
+            .into_values()
+            .map(Into::into)
+            .collect();
+        out.tablet_server_loads = description
+            .tablet_server_loads
+            .into_iter()
+            .map(|(server_id, load)| ffi::FfiTabletServerLoad {
+                server_id,
+                num_replicas: load.num_replicas,
+                in_sync_replicas: load.in_sync_replicas,
+                num_leader_replicas: load.num_leader_replicas,
+                active_leader_replicas: load.active_leader_replicas,
+                leaderless_replicas: load.leaderless_replicas,
+            })
+            .collect();
+        ok_result()
+    }
+}
+
+impl From<fcore::ServerNode> for ffi::FfiServerNode {
+    fn from(node: fcore::ServerNode) -> Self {
+        Self {
+            node_id: node.id(),
+            host: node.host().to_string(),
+            port: node.port(),
+            server_type: node.server_type().to_string(),
+            uid: node.uid().to_string(),
+        }
+    }
+}
+
+impl From<Option<String>> for ffi::FfiOptionalString {
+    fn from(s: Option<String>) -> Self {
+        Self {
+            present: s.is_some(),
+            value: s.unwrap_or_default(),
+        }
+    }
+}
+
+impl From<fcore::metadata::DescribedServer> for ffi::FfiDescribedServer {
+    fn from(s: fcore::metadata::DescribedServer) -> Self {
+        Self {
+            node: s.node.into(),
+            rack: s.rack.into(),
+            server_tag: s.server_tag.map_or(-1, |tag| tag.to_i32()),
+            software_version: s.software_version.into(),
         }
     }
 }

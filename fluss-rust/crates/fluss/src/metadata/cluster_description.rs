@@ -21,7 +21,7 @@ use crate::proto::{DescribeClusterResponse, PbServerNode};
 use crate::rpc::from_pb_server_node;
 use std::collections::BTreeMap;
 
-/// Cluster topology and replica assignments reported by the coordinator.
+/// Cluster nodes and per-tablet-server replica counts reported by the coordinator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterDescription {
     pub coordinator_server: Option<DescribedServer>,

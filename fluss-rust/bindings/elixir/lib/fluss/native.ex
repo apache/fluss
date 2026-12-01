@@ -29,6 +29,8 @@ defmodule Fluss.Native do
   # Admin
   def admin_new(_conn), do: :erlang.nif_error(:nif_not_loaded)
 
+  def admin_describe_cluster(_admin), do: :erlang.nif_error(:nif_not_loaded)
+
   def admin_get_server_nodes(_admin), do: :erlang.nif_error(:nif_not_loaded)
 
   def admin_create_database(_admin, _name, _descriptor, _opts),

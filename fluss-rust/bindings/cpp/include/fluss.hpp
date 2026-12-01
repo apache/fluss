@@ -1536,6 +1536,31 @@ struct ServerNode {
     std::string uid;
 };
 
+enum class ServerTag { PermanentOffline = 0, TemporaryOffline = 1 };
+
+struct DescribedServer {
+    ServerNode node;
+    std::optional<std::string> rack;
+    std::optional<ServerTag> server_tag;
+    std::optional<std::string> software_version;
+};
+
+struct TabletServerLoad {
+    int32_t num_replicas;
+    int32_t in_sync_replicas;
+    int32_t num_leader_replicas;
+    int32_t active_leader_replicas;
+    int32_t leaderless_replicas;
+};
+
+struct ClusterDescription {
+    std::optional<DescribedServer> coordinator_server;
+    std::vector<DescribedServer> coordinator_standbys;
+    std::unordered_map<int32_t, DescribedServer> tablet_servers;
+    /// Includes offline servers with assigned replicas. A missing entry means the load is unknown.
+    std::unordered_map<int32_t, TabletServerLoad> tablet_server_loads;
+};
+
 /// Descriptor for create_database (optional). Leave comment and properties empty for default.
 struct DatabaseDescriptor {
     std::string comment;
@@ -1814,6 +1839,10 @@ class Admin {
     Result TableExists(const TablePath& table_path, bool& out);
 
     Result GetServerNodes(std::vector<ServerNode>& out);
+
+    /// Fetch cluster nodes and replica counts (Fluss 1.1+).
+    /// Older coordinators return UNSUPPORTED_VERSION.
+    Result DescribeCluster(ClusterDescription& out);
 
    private:
     Result DoListOffsets(const TablePath& table_path, const std::vector<int32_t>& bucket_ids,

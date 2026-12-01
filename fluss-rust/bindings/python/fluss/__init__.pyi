@@ -26,6 +26,7 @@ from typing import (
     Dict,
     Iterator,
     List,
+    Literal,
     Optional,
     Tuple,
     Union,
@@ -376,6 +377,41 @@ class ServerNode:
     def __repr__(self) -> str: ...
 
 @final
+class DescribedServer:
+    @property
+    def node(self) -> ServerNode: ...
+    @property
+    def rack(self) -> Optional[str]: ...
+    @property
+    def server_tag(self) -> Optional[Literal["PERMANENT_OFFLINE", "TEMPORARY_OFFLINE"]]: ...
+    @property
+    def software_version(self) -> Optional[str]: ...
+
+@final
+class TabletServerLoad:
+    @property
+    def num_replicas(self) -> int: ...
+    @property
+    def in_sync_replicas(self) -> int: ...
+    @property
+    def num_leader_replicas(self) -> int: ...
+    @property
+    def active_leader_replicas(self) -> int: ...
+    @property
+    def leaderless_replicas(self) -> int: ...
+
+@final
+class ClusterDescription:
+    @property
+    def coordinator_server(self) -> Optional[DescribedServer]: ...
+    @property
+    def coordinator_standbys(self) -> List[DescribedServer]: ...
+    @property
+    def tablet_servers(self) -> Dict[int, DescribedServer]: ...
+    @property
+    def tablet_server_loads(self) -> Dict[int, TabletServerLoad]: ...
+
+@final
 class FlussAdmin:
     async def create_database(
         self,
@@ -496,6 +532,12 @@ class FlussAdmin:
 
         Returns:
             List of PartitionInfo objects
+        """
+        ...
+    async def describe_cluster(self) -> ClusterDescription:
+        """Fetch cluster nodes and replica counts (Fluss 1.1+). Missing loads are unknown.
+
+        Older coordinators raise FlussError with ErrorCode.UNSUPPORTED_VERSION.
         """
         ...
     async def get_server_nodes(self) -> List[ServerNode]:
