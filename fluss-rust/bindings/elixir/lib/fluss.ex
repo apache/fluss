@@ -39,9 +39,9 @@ defmodule Fluss do
 
       scanner = Fluss.LogScanner.new!(table)
       :ok = Fluss.LogScanner.subscribe(scanner, 0, Fluss.earliest_offset())
-      :ok = Fluss.LogScanner.poll(scanner, 5_000)
+      {:ok, ref} = Fluss.LogScanner.poll(scanner, 5_000)
       receive do
-        {:fluss_records, records} -> records
+        {:fluss_records, ^ref, %Fluss.ScanRecords{records: records}} -> records
       end
 
   """
