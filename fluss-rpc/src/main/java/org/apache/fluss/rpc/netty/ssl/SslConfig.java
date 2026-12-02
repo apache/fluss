@@ -36,6 +36,7 @@ import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.security.KeyStoreException;
 import java.security.Security;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
@@ -113,6 +114,9 @@ public final class SslConfig {
      */
     private final String endpointIdentificationAlgorithm;
 
+    /** How often to check the store files for changes. {@link Duration#ZERO} disables it. */
+    private final Duration reloadInterval;
+
     private SslConfig(
             List<String> enabledListeners,
             Set<String> clientAuthListeners,
@@ -125,7 +129,8 @@ public final class SslConfig {
             @Nullable String truststorePath,
             @Nullable String truststorePassword,
             String truststoreType,
-            String endpointIdentificationAlgorithm) {
+            String endpointIdentificationAlgorithm,
+            Duration reloadInterval) {
         this.enabledListeners = enabledListeners;
         this.clientAuthListeners = clientAuthListeners;
         this.enabledProtocols = enabledProtocols;
@@ -138,6 +143,7 @@ public final class SslConfig {
         this.truststorePassword = truststorePassword;
         this.truststoreType = truststoreType;
         this.endpointIdentificationAlgorithm = endpointIdentificationAlgorithm;
+        this.reloadInterval = reloadInterval;
     }
 
     /**
@@ -240,7 +246,8 @@ public final class SslConfig {
                         truststorePath,
                         password(conf.get(ConfigOptions.SERVER_SSL_TRUSTSTORE_PASSWORD)),
                         truststoreType,
-                        ""));
+                        "",
+                        reloadInterval(conf, ConfigOptions.SERVER_SSL_RELOAD_INTERVAL)));
     }
 
     /**
@@ -307,7 +314,8 @@ public final class SslConfig {
                         truststorePath,
                         conf.getString(ConfigOptions.CLIENT_SSL_TRUSTSTORE_PASSWORD),
                         truststoreType,
-                        endpointIdentificationAlgorithm));
+                        endpointIdentificationAlgorithm,
+                        reloadInterval(conf, ConfigOptions.CLIENT_SSL_RELOAD_INTERVAL)));
     }
 
     /**
@@ -457,6 +465,16 @@ public final class SslConfig {
         }
     }
 
+    private static Duration reloadInterval(Configuration conf, ConfigOption<Duration> option) {
+        Duration interval = conf.get(option);
+        if (interval.isNegative() || (!interval.isZero() && interval.toMillis() == 0)) {
+            throw new IllegalConfigurationException(
+                    "'%s' must be 0 ms or at least 1 ms, but is %s. Use 0 ms to disable the check.",
+                    option.key(), interval);
+        }
+        return interval;
+    }
+
     @Nullable
     private static String password(@Nullable Password password) {
         return password == null ? null : password.value();
@@ -536,5 +554,9 @@ public final class SslConfig {
 
     public String endpointIdentificationAlgorithm() {
         return endpointIdentificationAlgorithm;
+    }
+
+    public Duration reloadInterval() {
+        return reloadInterval;
     }
 }

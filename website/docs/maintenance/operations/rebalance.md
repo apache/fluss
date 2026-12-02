@@ -159,7 +159,7 @@ Both durations must be at least `1 ms` and fit in a signed 64-bit millisecond va
 
 ### 4. Control Rebalance Speed
 
-The coordinator controls rebalance parallelism with `coordinator.rebalance.max-inflight-tasks`, which limits how many bucket-level rebalance tasks can run at the same time. The default value is `1`, which keeps rebalance conservative.
+The coordinator controls rebalance parallelism with `coordinator.rebalance.max-inflight-tasks`, which limits how many bucket-level rebalance tasks can run at the same time. The default value is `4`.
 
 Increase the value to speed up rebalance when the cluster has enough network, disk, and TabletServer capacity. Decrease the value to reduce the number of simultaneous bucket movements. The value must be at least `1`. A new value is used the next time the coordinator admits pending work; lowering it does not cancel tasks that are already running.
 

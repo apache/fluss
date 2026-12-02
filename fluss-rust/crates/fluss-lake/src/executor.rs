@@ -42,6 +42,13 @@ pub(crate) struct ReadResources {
     metadata: OnceCell<TableInfo>,
     binding: std::sync::OnceLock<(fluss::TableId, i32, Arc<BoundScan>)>,
     lake_source: OnceCell<Arc<dyn crate::LakeSource>>,
+    #[cfg(feature = "kv-snapshot")]
+    pub(crate) queued_kv: std::sync::Mutex<
+        std::collections::HashMap<
+            fluss::metadata::TableBucket,
+            Arc<fluss::client::KvSnapshotReadLease>,
+        >,
+    >,
 }
 
 /// Executes a frozen task using the reader's immutable scan configuration.
@@ -155,6 +162,7 @@ async fn open_logical_stream(
                 id,
                 &physical.field_indexes,
                 pk_batch_size,
+                &resources,
             )
             .await?
         }
@@ -230,18 +238,23 @@ async fn open_kv_baseline(
     snapshot_id: i64,
     projection: &[usize],
     batch_size: usize,
+    resources: &ReadResources,
 ) -> Result<RecordBatchStream> {
-    let reader = table
-        .create_kv_snapshot_reader_with_options(
-            descriptor.table_bucket().clone(),
-            snapshot_id,
-            fluss::client::KvSnapshotReaderOptions {
-                projected_fields: Some(projection.to_vec()),
-                ..Default::default()
-            },
-        )
-        .await
-        .map_err(|error| execution_client_error("open frozen KV snapshot", error))?;
+    let bucket = descriptor.table_bucket().clone();
+    let options = fluss::client::KvSnapshotReaderOptions {
+        projected_fields: Some(projection.to_vec()),
+        ..Default::default()
+    };
+    let queued = resources.queued_kv.lock().unwrap().remove(&bucket);
+    let reader = match queued {
+        Some(guard) => guard.open_reader(table, bucket, snapshot_id, options).await,
+        None => {
+            table
+                .create_kv_snapshot_reader_with_options(bucket, snapshot_id, options)
+                .await
+        }
+    }
+    .map_err(|error| execution_client_error("open frozen KV snapshot", error))?;
     if reader.log_offset() != descriptor.start_offset() {
         return Err(FlussLakeError::InvalidReadContext(format!(
             "KV snapshot {snapshot_id} for {} ends at {}, but the frozen log range starts at {}",
@@ -320,13 +333,13 @@ async fn fold_logical_changelog_tail(
 }
 
 /// Output columns come first so predicate-only columns can be stripped after filtering.
-struct PhysicalProjection {
-    field_indexes: Vec<usize>,
+pub(crate) struct PhysicalProjection {
+    pub(crate) field_indexes: Vec<usize>,
     key_positions: Vec<usize>,
 }
 
 impl PhysicalProjection {
-    fn resolve(
+    pub(crate) fn resolve(
         row_type: &RowType,
         output_projection: Option<&[usize]>,
         filter: &BoundPredicate,
@@ -519,34 +532,41 @@ fn apply_filter_and_projection(
     };
     let projection = output_column_count.map(|count| (0..count).collect::<Vec<_>>());
     let process = move |batch: RecordBatch| {
-        let batch = if let Some(filter) = &evaluator {
-            let mask = filter
-                .evaluate_batch(&batch)
-                .map_err(predicate_evaluation_error)?;
-            match mask.true_count() {
-                0 => return Ok(None),
-                count if count == batch.num_rows() => batch,
-                _ => filter_record_batch(&batch, &mask).map_err(|error| {
-                    FlussLakeError::Internal(format!(
-                        "failed to apply filter to record batch: {error}"
-                    ))
-                })?,
-            }
-        } else {
-            batch
-        };
-        if let Some(indices) = &projection
-            && indices.len() != batch.num_columns()
-        {
-            return batch.project(indices).map(Some).map_err(|error| {
-                FlussLakeError::Internal(format!(
-                    "failed to strip hidden UnionRead columns after filtering: {error}"
-                ))
-            });
-        }
-        Ok(Some(batch))
+        let mask = evaluator
+            .as_ref()
+            .map(|f| f.evaluate_batch(&batch))
+            .transpose()
+            .map_err(predicate_evaluation_error)?;
+        select_output_rows(batch, mask.as_ref(), projection.as_deref())
     };
     Box::pin(stream.try_filter_map(move |batch| futures::future::ready(process(batch))))
+}
+
+/// Filter physical rows before removing any predicate-only columns.
+pub(crate) fn select_output_rows(
+    mut batch: RecordBatch,
+    mask: Option<&arrow::array::BooleanArray>,
+    projection: Option<&[usize]>,
+) -> Result<Option<RecordBatch>> {
+    if let Some(mask) = mask {
+        match mask.true_count() {
+            0 => return Ok(None),
+            n if n == batch.num_rows() => (),
+            _ => {
+                batch = filter_record_batch(&batch, mask).map_err(|e| {
+                    FlussLakeError::Internal(format!("failed to filter UnionRead batch: {e}"))
+                })?
+            }
+        }
+    }
+    if let Some(indices) = projection
+        && indices.len() != batch.num_columns()
+    {
+        batch = batch.project(indices).map_err(|e| {
+            FlussLakeError::Internal(format!("failed to project UnionRead batch: {e}"))
+        })?;
+    }
+    Ok(Some(batch))
 }
 
 /// Slices oversized batches so every emitted batch contains at most
@@ -584,7 +604,7 @@ fn resize_batches(stream: RecordBatchStream, batch_size: usize) -> RecordBatchSt
     ))
 }
 
-fn predicate_evaluation_error(error: ClientError) -> FlussLakeError {
+pub(crate) fn predicate_evaluation_error(error: ClientError) -> FlussLakeError {
     match error {
         ClientError::IllegalArgument { message } => FlussLakeError::SchemaIncompatible(message),
         error => FlussLakeError::Internal(error_message("evaluate UnionRead predicate", &error)),

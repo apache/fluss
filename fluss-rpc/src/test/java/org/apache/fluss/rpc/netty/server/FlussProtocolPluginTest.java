@@ -27,6 +27,7 @@ import org.apache.fluss.rpc.netty.ssl.TestSslUtils;
 import org.apache.fluss.security.acl.FlussPrincipal;
 import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.util.SelfSignedCertificate;
 
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -35,8 +36,10 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Path;
 import java.security.KeyStore;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -46,6 +49,13 @@ class FlussProtocolPluginTest {
 
     private static final FlussPrincipal ROOT = new FlussPrincipal("root", "User");
     private static final FlussPrincipal OPERATOR = new FlussPrincipal("operator", "User");
+
+    private final List<FlussProtocolPlugin> plugins = new ArrayList<>();
+
+    @AfterEach
+    void closePlugins() {
+        plugins.forEach(FlussProtocolPlugin::close);
+    }
 
     @Test
     void testAuthorizeSuperUserCredentialChanges() {
@@ -329,9 +339,14 @@ class FlussProtocolPluginTest {
                 .hasMessageContaining(proxyUsersKey);
     }
 
-    private static FlussProtocolPlugin tlsPlugin() {
-        return new FlussProtocolPlugin(
-                ServerType.COORDINATOR, Arrays.asList(TestSslUtils.TLS_LISTENER, "INTERNAL"));
+    /** A plugin with a TLS listener. The test closes it, which cancels its periodic file check. */
+    private FlussProtocolPlugin tlsPlugin() {
+        FlussProtocolPlugin plugin =
+                new FlussProtocolPlugin(
+                        ServerType.COORDINATOR,
+                        Arrays.asList(TestSslUtils.TLS_LISTENER, "INTERNAL"));
+        plugins.add(plugin);
+        return plugin;
     }
 
     private static FlussProtocolPlugin createPlugin(boolean principalIgnoreCase) {

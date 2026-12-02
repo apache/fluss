@@ -126,6 +126,7 @@ public class ServerConnectionTest {
                         clientAuthenticator,
                         null,
                         null,
+                        null,
                         (con, ignored) -> {});
         try {
             CommitKvSnapshotRequest request = new CommitKvSnapshotRequest();
@@ -183,6 +184,7 @@ public class ServerConnectionTest {
                         clientAuthenticator,
                         null,
                         null,
+                        null,
                         (con, ignore) -> {});
         ConnectionState connectionState = connection.getConnectionState();
         assertThat(connectionState).isEqualTo(ConnectionState.CONNECTING);
@@ -219,6 +221,7 @@ public class ServerConnectionTest {
                         clientAuthenticator,
                         null,
                         null,
+                        null,
                         (con, ignore) -> {});
         ServerConnection connection2 =
                 new ServerConnection(
@@ -226,6 +229,7 @@ public class ServerConnectionTest {
                         serverNode2,
                         client,
                         clientAuthenticator,
+                        null,
                         null,
                         null,
                         (con, ignore) -> {});
@@ -280,6 +284,7 @@ public class ServerConnectionTest {
                         clientAuthenticator,
                         null,
                         null,
+                        null,
                         (con, ignore) -> {});
         try {
             OutOfMemoryError error = new OutOfMemoryError("Direct buffer memory");
@@ -332,6 +337,7 @@ public class ServerConnectionTest {
                         clientAuthenticator,
                         null,
                         null,
+                        null,
                         (con, ignore) -> {});
 
         // Pending request will be rejected with InvalidServerTypeException which is
@@ -364,6 +370,7 @@ public class ServerConnectionTest {
                         serverNode,
                         TestingClientMetricGroup.newInstance(),
                         clientAuthenticator,
+                        null,
                         null,
                         null,
                         (con, ignore) -> {});
@@ -424,7 +431,8 @@ public class ServerConnectionTest {
                         serverNode,
                         TestingClientMetricGroup.newInstance(),
                         clientAuthenticator,
-                        failingSslContext,
+                        () -> failingSslContext,
+                        null,
                         null,
                         (con, ignore) -> {});
 
@@ -449,6 +457,7 @@ public class ServerConnectionTest {
                         serverNode,
                         TestingClientMetricGroup.newInstance(),
                         clientAuthenticator,
+                        null,
                         null,
                         null,
                         (con, ignore) -> {});
@@ -481,6 +490,7 @@ public class ServerConnectionTest {
                         serverNode,
                         TestingClientMetricGroup.newInstance(),
                         clientAuthenticator,
+                        null,
                         null,
                         null,
                         (con, ignore) -> {});
@@ -553,6 +563,7 @@ public class ServerConnectionTest {
                         serverNode,
                         TestingClientMetricGroup.newInstance(),
                         clientAuthenticator,
+                        null,
                         null,
                         null,
                         (con, ignore) -> {});

@@ -294,7 +294,7 @@ public class ConfigOptions {
     public static final ConfigOption<Integer> COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS =
             key("coordinator.rebalance.max-inflight-tasks")
                     .intType()
-                    .defaultValue(1)
+                    .defaultValue(4)
                     .withDescription(
                             "The maximum number of bucket-level rebalance tasks that can be "
                                     + "executed concurrently by the coordinator. A higher value "
@@ -810,6 +810,16 @@ public class ConfigOptions {
                             "Rules that map the distinguished name of a client certificate, in "
                                     + "RFC 2253 form, to the principal name of an `mTLS` listener. "
                                     + "`DEFAULT` keeps the full distinguished name.");
+
+    public static final ConfigOption<Duration> SERVER_SSL_RELOAD_INTERVAL =
+            key("security.ssl.reload.interval")
+                    .durationType()
+                    .defaultValue(Duration.ofMinutes(5))
+                    .withDescription(
+                            "The interval to check the keystore and truststore files of the "
+                                    + "server for changes. A changed file is loaded for new "
+                                    + "connections; open connections keep their session. `0 ms` "
+                                    + "disables the periodic check.");
 
     public static final ConfigOption<Integer> TABLET_SERVER_ID =
             key("tablet-server.id")
@@ -1818,6 +1828,16 @@ public class ConfigOptions {
                                     + "`https` or `ldaps`. Empty disables the check, which is not "
                                     + "recommended in production.");
 
+    public static final ConfigOption<Duration> CLIENT_SSL_RELOAD_INTERVAL =
+            key("client.security.ssl.reload.interval")
+                    .durationType()
+                    .defaultValue(Duration.ofMinutes(5))
+                    .withDescription(
+                            "The interval to check the keystore and truststore files of the "
+                                    + "client for changes. A changed file is loaded for new "
+                                    + "connections; open connections keep their session. `0 ms` "
+                                    + "disables the periodic check.");
+
     public static final ConfigOption<MemorySize> CLIENT_SCANNER_LOG_FETCH_MAX_BYTES =
             key("client.scanner.log.fetch.max-bytes")
                     .memoryType()
@@ -1879,8 +1899,8 @@ public class ConfigOptions {
                                     + "on the tablet server instead, which avoids downloading snapshot files "
                                     + "and replaying the changelog, but the scan is not resumable and each "
                                     + "bucket is read at the point in time its scanner was opened. "
-                                    + "This option has no effect when a lake snapshot already exists: the "
-                                    + "bounded read then performs the lake + Fluss-log union read. "
+                                    + "A lake-union read uses the lake snapshot and Fluss log without "
+                                    + "consulting this option; Fluss-only reads still follow this option. "
                                     + "Currently only the Flink connector honours this option.");
 
     public static final ConfigOption<Integer> CLIENT_LOOKUP_QUEUE_SIZE =

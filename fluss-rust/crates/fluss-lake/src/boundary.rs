@@ -79,7 +79,9 @@ pub(crate) async fn freeze_read_context(
             .into_iter()
             .map(|partition| {
                 let count = partition_bucket_count(&partition)?;
-                let (id, name, identity) = partition_identity(partition);
+                let id = Some(partition.get_partition_id());
+                let name = Some(partition.get_partition_name());
+                let identity = partition_identity(&partition);
                 Ok(scope
                     .matches(&identity)?
                     .then_some((id, name, identity, count)))
@@ -271,7 +273,7 @@ async fn validate_source_identity(
     context.validate_table(&live_table)
 }
 
-fn retain_live_ranges(
+pub(crate) fn retain_live_ranges(
     captured: Vec<(Option<i64>, Result<Vec<FlussLakeLogRange>>)>,
     live_ids: Result<HashSet<i64>>,
 ) -> Result<Vec<FlussLakeLogRange>> {
@@ -295,7 +297,7 @@ fn retain_live_ranges(
 }
 
 /// Admin resolves legacy counts; never substitute the table default here.
-fn partition_bucket_count(partition: &PartitionInfo) -> Result<i32> {
+pub(crate) fn partition_bucket_count(partition: &PartitionInfo) -> Result<i32> {
     let count = partition.get_bucket_count();
     if count <= 0 {
         return Err(FlussLakeError::PlanningFailed(format!(
@@ -306,20 +308,15 @@ fn partition_bucket_count(partition: &PartitionInfo) -> Result<i32> {
     Ok(count)
 }
 
-fn partition_identity(
-    partition_info: PartitionInfo,
-) -> (Option<i64>, Option<String>, FlussLakePartitionIdentity) {
-    let resolved = partition_info.get_resolved_partition_spec();
-    let key_values = resolved
-        .get_partition_keys()
-        .iter()
-        .cloned()
-        .zip(resolved.get_partition_values().iter().cloned())
-        .collect();
-    (
-        Some(partition_info.get_partition_id()),
-        Some(partition_info.get_partition_name()),
-        FlussLakePartitionIdentity::KeyValues(key_values),
+pub(crate) fn partition_identity(partition: &PartitionInfo) -> FlussLakePartitionIdentity {
+    let resolved = partition.get_resolved_partition_spec();
+    FlussLakePartitionIdentity::KeyValues(
+        resolved
+            .get_partition_keys()
+            .iter()
+            .cloned()
+            .zip(resolved.get_partition_values().iter().cloned())
+            .collect(),
     )
 }
 
@@ -356,7 +353,7 @@ fn collect_snapshot_offsets(
     Ok(offsets)
 }
 
-fn collect_kv_snapshots(
+pub(crate) fn collect_kv_snapshots(
     snapshots: LatestKvSnapshots,
     table_id: i64,
     partition_id: Option<i64>,
@@ -414,7 +411,7 @@ async fn load_server_offsets(
     futures::try_join!(earliest, latest)
 }
 
-async fn list_server_offsets(
+pub(crate) async fn list_server_offsets(
     admin: &FlussAdmin,
     table_path: &TablePath,
     partition_name: Option<&str>,
@@ -443,7 +440,7 @@ async fn list_server_offsets(
     })
 }
 
-fn required_offset(
+pub(crate) fn required_offset(
     offsets: &HashMap<i32, i64>,
     table_bucket: &TableBucket,
     offset_name: &str,

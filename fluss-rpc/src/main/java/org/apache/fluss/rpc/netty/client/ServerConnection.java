@@ -39,6 +39,7 @@ import org.apache.fluss.rpc.messages.UpdateMetadataRequest;
 import org.apache.fluss.rpc.metrics.ClientMetricGroup;
 import org.apache.fluss.rpc.metrics.ConnectionMetrics;
 import org.apache.fluss.rpc.netty.ssl.SslContextFactory;
+import org.apache.fluss.rpc.netty.ssl.SslHandshakeListener;
 import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.ApiManager;
 import org.apache.fluss.rpc.protocol.ApiMethod;
@@ -76,6 +77,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
+import java.util.function.Supplier;
 
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasHistoricalProduce;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasHistoricalPut;
@@ -97,7 +99,8 @@ final class ServerConnection {
     private final ConnectionMetrics connectionMetrics;
     private final ClientAuthenticator authenticator;
     private final ExponentialBackoff backoff;
-    @Nullable private final SslContext sslContext;
+    @Nullable private final Supplier<SslContext> sslContextSupplier;
+    @Nullable private final SslHandshakeListener handshakeListener;
     @Nullable private final String endpointIdentificationAlgorithm;
     private final Object lock = new Object();
 
@@ -132,7 +135,8 @@ final class ServerConnection {
             ServerNode node,
             ClientMetricGroup clientMetricGroup,
             ClientAuthenticator authenticator,
-            @Nullable SslContext sslContext,
+            @Nullable Supplier<SslContext> sslContextSupplier,
+            @Nullable SslHandshakeListener handshakeListener,
             @Nullable String endpointIdentificationAlgorithm,
             BiConsumer<ServerConnection, Throwable> closeCallback) {
         this.node = node;
@@ -142,7 +146,8 @@ final class ServerConnection {
                         node.uid() + "@" + node.host() + ":" + node.port());
         this.authenticator = authenticator;
         this.backoff = new ExponentialBackoff(100L, 2, 5000L, 0.2);
-        this.sslContext = sslContext;
+        this.sslContextSupplier = sslContextSupplier;
+        this.handshakeListener = handshakeListener;
         this.endpointIdentificationAlgorithm = endpointIdentificationAlgorithm;
         whenClose(closeCallback);
 
@@ -294,13 +299,15 @@ final class ServerConnection {
                 LOG.debug("Established connection to server {}.", node);
                 channel = future.channel();
                 channel.pipeline()
-                        .addLast("handler", new NettyClientHandler(new ResponseCallback()));
-                if (sslContext != null) {
+                        .addLast(
+                                "handler",
+                                new NettyClientHandler(new ResponseCallback(), handshakeListener));
+                if (sslContextSupplier != null) {
                     SslHandler sslHandler;
                     try {
                         sslHandler =
                                 SslContextFactory.createClientSslHandler(
-                                        sslContext,
+                                        sslContextSupplier.get(),
                                         channel.alloc(),
                                         node.host(),
                                         node.port(),

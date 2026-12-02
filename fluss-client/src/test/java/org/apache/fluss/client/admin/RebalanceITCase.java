@@ -33,6 +33,7 @@ import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.server.replica.ReplicaManager;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
+import org.apache.fluss.utils.IOUtils;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -70,16 +71,23 @@ public class RebalanceITCase {
 
     @AfterEach
     protected void teardown() throws Exception {
-        admin.cancelRebalance(null).get();
-        FLUSS_CLUSTER_EXTENSION.getZooKeeperClient().deleteRebalanceTask();
-
-        if (admin != null) {
-            admin.close();
+        try {
+            admin.cancelRebalance(null).get();
+            // Running migrations may still be draining after cancellation is accepted.
+            retry(
+                    Duration.ofMinutes(2),
+                    () -> {
+                        Optional<RebalanceProgress> progress =
+                                admin.listRebalanceProgress(null).get();
+                        if (progress.isPresent()) {
+                            assertThat(progress.get().status())
+                                    .isIn(RebalanceStatus.FINAL_STATUSES);
+                        }
+                    });
+            FLUSS_CLUSTER_EXTENSION.getZooKeeperClient().deleteRebalanceTask();
+        } finally {
+            IOUtils.closeAll(admin, conn);
             admin = null;
-        }
-
-        if (conn != null) {
-            conn.close();
             conn = null;
         }
     }
@@ -186,24 +194,28 @@ public class RebalanceITCase {
                     assertThat(progressOpt).isPresent();
                     assertThat(rebalanceId2).isEqualTo(progressOpt.get().rebalanceId());
                     assertThat(progressOpt.get().status()).isEqualTo(RebalanceStatus.COMPLETED);
+
+                    // Removed replicas can still be stopping after the leader acknowledges
+                    // completion.
+                    ReplicaManager replicaManager0 =
+                            FLUSS_CLUSTER_EXTENSION.getTabletServerById(0).getReplicaManager();
+                    // TODO It needs to be 0 here, but currently there might be an issue
+                    // where one leader remains unmigrated. However, since the reproduction
+                    // probability is extremely low, we'll prioritize test stability first.
+                    // The issue will be tracked at:
+                    // https://github.com/apache/fluss/issues/2405
+                    assertThat(replicaManager0.onlineReplicas().count()).isLessThanOrEqualTo(1);
+                    assertThat(replicaManager0.leaderCount()).isLessThanOrEqualTo(1);
+                    for (int i = 1; i < 4; i++) {
+                        ReplicaManager replicaManager =
+                                FLUSS_CLUSTER_EXTENSION.getTabletServerById(i).getReplicaManager();
+                        // average will be 12
+                        assertThat(replicaManager.onlineReplicas().count()).isBetween(10L, 14L);
+                        long leaderCount = replicaManager.leaderCount();
+                        // average will be 4
+                        assertThat(leaderCount).isBetween(2L, 7L);
+                    }
                 });
-        ReplicaManager replicaManager0 =
-                FLUSS_CLUSTER_EXTENSION.getTabletServerById(0).getReplicaManager();
-        // TODO It needs to be 0 here, but currently there might be an issue where one leader
-        // remains unmigrated. However, since the reproduction probability is extremely low, we'll
-        // prioritize test stability first. The issue will be tracked at:
-        // https://github.com/apache/fluss/issues/2405
-        assertThat(replicaManager0.onlineReplicas().count()).isLessThanOrEqualTo(1);
-        assertThat(replicaManager0.leaderCount()).isLessThanOrEqualTo(1);
-        for (int i = 1; i < 4; i++) {
-            ReplicaManager replicaManager =
-                    FLUSS_CLUSTER_EXTENSION.getTabletServerById(i).getReplicaManager();
-            // average will be 12
-            assertThat(replicaManager.onlineReplicas().count()).isBetween(10L, 14L);
-            long leaderCount = replicaManager.leaderCount();
-            // average will be 4
-            assertThat(leaderCount).isBetween(2L, 7L);
-        }
 
         // clean the server tag.
         admin.removeServerTag(Collections.singletonList(0), ServerTag.PERMANENT_OFFLINE).get();

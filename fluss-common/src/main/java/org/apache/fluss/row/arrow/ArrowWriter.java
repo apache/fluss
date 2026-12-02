@@ -68,6 +68,8 @@ public class ArrowWriter implements AutoCloseable {
      */
     public static final float BUFFER_USAGE_RATIO = 0.95f;
 
+    private static final int MAX_RECORDS_BETWEEN_SIZE_CHECKS = 64;
+
     /**
      * The identifier of the writer which is used to identify the writer in the {@link
      * ArrowWriterPool}.
@@ -99,7 +101,7 @@ public class ArrowWriter implements AutoCloseable {
 
     private int writeLimitInBytes;
 
-    private int estimatedMaxRecordsCount;
+    private int nextSizeCheckRecordsCount;
     private int recordsCount;
 
     /** The latest estimated compression ratio for this ArrowWriter. */
@@ -128,7 +130,7 @@ public class ArrowWriter implements AutoCloseable {
                 ArrowUtils.estimateArrowMetadataLength(
                         root.getSchema(), CompressionUtil.createBodyCompression(compressionCodec));
         this.writeLimitInBytes = (int) (bufferSizeInBytes * BUFFER_USAGE_RATIO);
-        this.estimatedMaxRecordsCount = -1;
+        this.nextSizeCheckRecordsCount = 1;
         this.recordsCount = 0;
         this.epoch = 0;
         this.fieldWriters = new ArrowFieldWriter[schema.getFieldCount()];
@@ -152,7 +154,7 @@ public class ArrowWriter implements AutoCloseable {
     }
 
     public boolean isFull() {
-        if (recordsCount > 0 && recordsCount >= estimatedMaxRecordsCount) {
+        if (recordsCount >= nextSizeCheckRecordsCount) {
             root.setRowCount(recordsCount);
             int metadataLength = getMetadataLength();
             int estimatedBodyLength = estimatedBytesWritten(getBodyLength());
@@ -160,33 +162,31 @@ public class ArrowWriter implements AutoCloseable {
             if (currentSize >= writeLimitInBytes) {
                 return true;
             } else {
-                // update the estimated max records count
-                estimatedMaxRecordsCount =
+                int estimatedMaxRecordsCount =
                         (int)
                                 Math.ceil(
                                         (writeLimitInBytes - metadataLength)
                                                 / (estimatedBodyLength / (recordsCount * 1.0)));
+                // Small samples must not postpone the next check arbitrarily far when later
+                // rows can be much larger. Grow the interval with the sample, capped at 64 rows.
+                int checkInterval = Math.min(recordsCount, MAX_RECORDS_BETWEEN_SIZE_CHECKS);
+                nextSizeCheckRecordsCount =
+                        (int)
+                                Math.min(
+                                        estimatedMaxRecordsCount,
+                                        (long) recordsCount + checkInterval);
                 return false;
             }
         } else {
-            // skip the size check if the records count is less than the estimated
-            // max records count, this avoids lots of heavy sizeInBytes() calls.
+            // Avoid visiting all nested vectors between scheduled size checks.
             return false;
         }
     }
 
     public void reset(int bufferSizeInBytes) {
-        int newWriteLimit = (int) (bufferSizeInBytes * BUFFER_USAGE_RATIO);
-        if (newWriteLimit == writeLimitInBytes) {
-            // write limit is not changed, estimate from half records
-            // for better performance and accuracy.
-            estimatedMaxRecordsCount = recordsCount / 2;
-        } else {
-            // initial estimated count from -1 for new write limit,
-            // so estimate the count from the first row
-            estimatedMaxRecordsCount = -1;
-        }
-        writeLimitInBytes = newWriteLimit;
+        // The next batch may have a different row-size distribution, even with the same limit.
+        nextSizeCheckRecordsCount = 1;
+        writeLimitInBytes = (int) (bufferSizeInBytes * BUFFER_USAGE_RATIO);
         for (int i = 0; i < fieldWriters.length; i++) {
             FieldVector fieldVector = root.getVector(i);
             initFieldVector(fieldVector);

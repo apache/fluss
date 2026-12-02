@@ -47,11 +47,11 @@ class FlussSparkTestBase extends QueryTest with SharedSparkSession {
 
   private var tableNames = new TestTableNames()
 
-  protected val flussServer: FlussClusterExtension =
-    FlussClusterExtension.builder
-      .setClusterConf(flussConf)
-      .setNumOfTabletServers(3)
-      .build
+  protected lazy val flussServer: FlussClusterExtension = flussClusterBuilder().build
+
+  /** The builder of the Fluss cluster. */
+  protected def flussClusterBuilder(): FlussClusterExtension.Builder =
+    FlussClusterExtension.builder.setClusterConf(flussConf).setNumOfTabletServers(3)
 
   override protected def sparkConf: SparkConf = {
     super.sparkConf
