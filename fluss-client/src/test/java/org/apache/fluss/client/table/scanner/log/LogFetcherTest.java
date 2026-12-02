@@ -305,7 +305,11 @@ public class LogFetcherTest {
         assertThat(delayedGateway.getRequestCount()).isOne();
 
         blockingMetadataUpdater.invalidateTableMetadata();
-        CompletableFuture<Void> secondSend = CompletableFuture.runAsync(logFetcher::sendFetches);
+        // Keep the test thread free to release the metadata update latch.
+        CompletableFuture<Void> secondSend =
+                CompletableFuture.runAsync(
+                        logFetcher::sendFetches,
+                        task -> new Thread(task, "log-fetcher-second-send").start());
         try {
             blockingMetadataUpdater.metadataUpdateStarted.get(30, TimeUnit.SECONDS);
             delayedGateway.completeResponse();
