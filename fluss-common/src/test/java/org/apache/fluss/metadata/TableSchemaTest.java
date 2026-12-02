@@ -22,6 +22,7 @@ import org.apache.fluss.types.RowType;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
@@ -33,6 +34,140 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link org.apache.fluss.metadata.Schema}. */
 class TableSchemaTest {
+
+    @Test
+    void testIndexDeclarationsAndCopy() {
+        List<String> indexColumns = new ArrayList<>(Arrays.asList("b", "c"));
+        Schema.Builder builder = indexSchemaBuilder().index("idx_bc", indexColumns);
+        indexColumns.clear();
+        Schema schema = builder.build();
+        builder.index(
+                "idx_c",
+                IndexType.SECONDARY,
+                Collections.singletonList("c"),
+                IndexVisibility.ASYNC,
+                8);
+        Schema copy = Schema.newBuilder().fromSchema(schema).build();
+        assertThat(copy).isEqualTo(schema).hasSameHashCodeAs(schema);
+        assertThat(schema.getIndexes()).hasSize(1);
+        Schema.Index index = schema.getIndexes().get(0);
+        assertThat(index.getIndexName()).isEqualTo("idx_bc");
+        assertThat(index.getIndexType()).isEqualTo(IndexType.SECONDARY);
+        assertThat(index.getVisibility()).isEqualTo(IndexVisibility.SYNC);
+        assertThat(index.getBucketCount()).isNull();
+        assertThat(index.getColumnNames()).containsExactly("b", "c");
+        assertThat(schema.getColumn("b").getDataType().isNullable()).isTrue();
+        assertThatThrownBy(() -> schema.getIndexes().clear())
+                .isInstanceOf(UnsupportedOperationException.class);
+        assertThatThrownBy(() -> copy.getIndexes().get(0).getColumnNames().clear())
+                .isInstanceOf(UnsupportedOperationException.class);
+        assertThatThrownBy(() -> Schema.newBuilder().index("idx", "b").fromSchema(schema))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(builder.build()).isNotEqualTo(schema);
+        assertThat(schema.toString()).contains("idx_bc", "bucketCount=null");
+    }
+
+    @Test
+    void testIndexDeclarationOverloads() {
+        Schema schema =
+                indexSchemaBuilder()
+                        .index("i1", "b")
+                        .index("i2", Collections.singletonList("b"))
+                        .index("i3", IndexType.SECONDARY, "b")
+                        .index("i4", IndexType.SECONDARY, Collections.singletonList("b"))
+                        .build();
+        assertThat(schema.getIndexes())
+                .extracting(Schema.Index::getIndexName)
+                .containsExactly("i1", "i2", "i3", "i4");
+        assertThat(schema.getIndexes())
+                .allSatisfy(
+                        index -> {
+                            assertThat(index.getIndexType()).isEqualTo(IndexType.SECONDARY);
+                            assertThat(index.getVisibility()).isEqualTo(IndexVisibility.SYNC);
+                            assertThat(index.getBucketCount()).isNull();
+                        });
+    }
+
+    @Test
+    void testInvalidIndexDeclarations() {
+        for (String name : Arrays.asList("", "_idx", "idx__b", "idx-b", "idx b")) {
+            assertThatThrownBy(() -> indexSchemaBuilder().index(name, "b").build())
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Invalid index name");
+        }
+        assertThatThrownBy(() -> indexSchemaBuilder().index("idx", Collections.emptyList()).build())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("at least one column");
+        assertThatThrownBy(() -> indexSchemaBuilder().index("idx", "b", "b").build())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("duplicate columns");
+        assertThatThrownBy(() -> indexSchemaBuilder().index("idx", "missing").build())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("not present in the schema");
+        assertThatThrownBy(() -> indexSchemaBuilder().index("idx", "b").index("idx", "c").build())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Duplicate index name");
+        assertThatThrownBy(
+                        () ->
+                                Schema.newBuilder()
+                                        .column("b", DataTypes.INT())
+                                        .index("idx", "b")
+                                        .build())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("primary-key table");
+        for (int buckets : new int[] {0, -1}) {
+            assertThatThrownBy(
+                            () ->
+                                    indexSchemaBuilder()
+                                            .index(
+                                                    "idx",
+                                                    IndexType.SECONDARY,
+                                                    Collections.singletonList("b"),
+                                                    IndexVisibility.SYNC,
+                                                    buckets)
+                                            .build())
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("bucket count must be positive");
+        }
+    }
+
+    @Test
+    void testIndexRequiredArguments() {
+        assertThatThrownBy(() -> indexSchemaBuilder().index(null, "b"))
+                .isInstanceOf(NullPointerException.class)
+                .hasMessageContaining("Index name");
+        assertThatThrownBy(() -> indexSchemaBuilder().index("idx", (String[]) null))
+                .isInstanceOf(NullPointerException.class)
+                .hasMessageContaining("column names");
+        assertThatThrownBy(() -> indexSchemaBuilder().index("idx", (List<String>) null))
+                .isInstanceOf(NullPointerException.class)
+                .hasMessageContaining("column names");
+        assertThatThrownBy(() -> indexSchemaBuilder().index("idx", (IndexType) null, "b"))
+                .isInstanceOf(NullPointerException.class)
+                .hasMessageContaining("Index type");
+        assertThatThrownBy(() -> indexSchemaBuilder().index("idx", Arrays.asList("b", null)))
+                .isInstanceOf(NullPointerException.class)
+                .hasMessageContaining("column name");
+        assertThatThrownBy(
+                        () ->
+                                indexSchemaBuilder()
+                                        .index(
+                                                "idx",
+                                                IndexType.SECONDARY,
+                                                Collections.singletonList("b"),
+                                                null,
+                                                null))
+                .isInstanceOf(NullPointerException.class)
+                .hasMessageContaining("visibility");
+    }
+
+    private static Schema.Builder indexSchemaBuilder() {
+        return Schema.newBuilder()
+                .column("a", DataTypes.INT())
+                .column("b", DataTypes.STRING())
+                .column("c", DataTypes.BIGINT())
+                .primaryKey("a");
+    }
 
     @Test
     void testAutoIncrementColumnSchema() {

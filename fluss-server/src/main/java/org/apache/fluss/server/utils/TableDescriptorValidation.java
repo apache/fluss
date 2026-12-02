@@ -98,6 +98,9 @@ public class TableDescriptorValidation {
             int maxBucketNum,
             @Nullable DataLakeFormat clusterDataLakeFormat) {
         Schema schema = tableDescriptor.getSchema();
+        if (!schema.getIndexes().isEmpty()) {
+            throw new InvalidTableException("Creating tables with indexes is not supported yet.");
+        }
         boolean hasPrimaryKey = schema.getPrimaryKey().isPresent();
         Configuration tableConf = Configuration.fromMap(tableDescriptor.getProperties());
 

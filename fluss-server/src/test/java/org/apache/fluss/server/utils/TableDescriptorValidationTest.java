@@ -60,6 +60,23 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Tests for {@link TableDescriptorValidation}. */
 class TableDescriptorValidationTest {
 
+    @Test
+    void testRejectIndexDeclarations() {
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column("value", DataTypes.STRING())
+                                        .primaryKey("id")
+                                        .index("idx_value", "value")
+                                        .build())
+                        .build();
+        assertThatThrownBy(() -> validate(descriptor, null))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessage("Creating tables with indexes is not supported yet.");
+    }
+
     @ParameterizedTest
     @ValueSource(ints = {0, -1, 4})
     void testRejectInvalidMinInSyncReplicas(int minInSyncReplicas) {
