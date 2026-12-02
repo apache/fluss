@@ -49,6 +49,12 @@ Primary-key tables also require `table.kv.format = COMPACTED` (the default KV fo
 These restrictions also apply to Variant fields nested in ROW, ARRAY, and MAP
 types and are checked during table creation and schema alteration.
 
+Before adding a Variant column, including a nested Variant field, to an existing
+Arrow table, upgrade all readers of that table to a version with Variant Arrow
+support. Readers without this support cannot read batches written with the new
+schema, even when they project only existing columns: the full source schema is
+converted before columns are pruned.
+
 INDEXED and ALIGNED rows do not support Variant. Arrow stores each complete value
 as an `arrow.parquet.variant` struct with binary `metadata` and `value` children.
 SQL `NULL` is represented by the struct validity bitmap, while JSON `null`

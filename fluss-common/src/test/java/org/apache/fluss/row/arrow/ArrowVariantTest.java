@@ -24,6 +24,7 @@ import org.apache.fluss.row.GenericArray;
 import org.apache.fluss.row.GenericMap;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalArray;
+import org.apache.fluss.row.InternalMap;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.columnar.VariantColumnVector;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocator;
@@ -116,12 +117,10 @@ class ArrowVariantTest {
                             assertThat(value).isNull();
                         } else {
                             assertVariant(value, expected.getVariant(1));
-                            assertThat(
-                                            storage.getChild("metadata", VarBinaryVector.class)
-                                                    .isNull(i))
-                                    .isFalse();
-                            assertThat(storage.getChild("value", VarBinaryVector.class).isNull(i))
-                                    .isFalse();
+                            assertThat(storage.getChild("metadata", VarBinaryVector.class).get(i))
+                                    .isEqualTo(expected.getVariant(1).metadata());
+                            assertThat(storage.getChild("value", VarBinaryVector.class).get(i))
+                                    .isEqualTo(expected.getVariant(1).value());
                             retainedValues.add(value);
                             expectedValues.add(expected.getVariant(1));
                         }
@@ -209,16 +208,18 @@ class ArrowVariantTest {
         }
     }
 
-    @Test
-    void testNestedVariantValues() throws IOException {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testNestedVariantValuesAcrossReusedBatches(boolean compressed) throws IOException {
         RowType rowType =
                 DataTypes.ROW(
                         DataTypes.ROW(DataTypes.FIELD("v", DataTypes.VARIANT())),
                         DataTypes.ARRAY(DataTypes.VARIANT()),
                         DataTypes.MAP(DataTypes.STRING(), DataTypes.VARIANT()));
         Variant value = Variant.fromJson("{\"nested\":[1,2]}");
+        Variant nextValue = Variant.fromJson("{\"second\":[false,3]}");
         Variant jsonNull = Variant.fromJson("null");
-        List<GenericRow> rows =
+        List<GenericRow> firstBatch =
                 Arrays.asList(
                         GenericRow.of(
                                 GenericRow.of(value),
@@ -228,26 +229,83 @@ class ArrowVariantTest {
                                 GenericRow.of(jsonNull),
                                 GenericArray.of(jsonNull, value),
                                 GenericMap.of(fromString("c"), jsonNull)));
+        List<List<GenericRow>> batches =
+                Arrays.asList(
+                        firstBatch,
+                        Collections.singletonList(
+                                GenericRow.of(
+                                        GenericRow.of((Object) null),
+                                        GenericArray.of(null, nextValue),
+                                        GenericMap.of(
+                                                fromString("c"),
+                                                null,
+                                                fromString("d"),
+                                                nextValue))));
+        ArrowCompressionInfo compression = compressed ? DEFAULT_COMPRESSION : NO_COMPRESSION;
         try (BufferAllocator allocator = new RootAllocator();
                 VectorSchemaRoot root =
                         VectorSchemaRoot.create(ArrowUtils.toArrowSchema(rowType), allocator);
                 ArrowWriterPool pool = new ArrowWriterPool(allocator)) {
-            for (int batch = 0; batch < 2; batch++) {
+            ArrowWriter previous = null;
+            for (List<GenericRow> rows : batches) {
                 try (ArrowWriter writer =
-                        pool.getOrCreateWriter(1L, 1, BUFFER_SIZE, rowType, NO_COMPRESSION)) {
+                        pool.getOrCreateWriter(1L, 1, BUFFER_SIZE, rowType, compression)) {
+                    if (previous != null) {
+                        assertThat(writer).isSameAs(previous);
+                    }
                     for (GenericRow row : rows) {
                         writer.writeRow(row);
                     }
                     ArrowReader reader = readBatch(writer, root, allocator, rowType);
+                    assertThat(reader.getRowCount()).isEqualTo(rows.size());
                     for (int i = 0; i < rows.size(); i++) {
                         InternalRow actual = reader.read(i);
                         GenericRow expected = rows.get(i);
-                        assertVariant(
-                                actual.getRow(0, 1).getVariant(0),
-                                expected.getRow(0, 1).getVariant(0));
+                        InternalRow actualNested = actual.getRow(0, 1);
+                        InternalRow expectedNested = expected.getRow(0, 1);
+                        assertThat(actualNested.isNullAt(0)).isEqualTo(expectedNested.isNullAt(0));
+                        if (expectedNested.isNullAt(0)) {
+                            assertThat(actualNested.getVariant(0)).isNull();
+                        } else {
+                            assertVariant(actualNested.getVariant(0), expectedNested.getVariant(0));
+                        }
                         assertArray(actual.getArray(1), expected.getArray(1));
                         assertArray(actual.getMap(2).valueArray(), expected.getMap(2).valueArray());
                     }
+                    previous = writer;
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testVariantMapKeys(boolean compressed) throws IOException {
+        RowType rowType = DataTypes.ROW(DataTypes.MAP(DataTypes.VARIANT(), DataTypes.STRING()));
+        GenericMap expected =
+                GenericMap.of(
+                        Variant.fromJson("{\"key\":1}"), fromString("object"),
+                        Variant.fromJson("null"), fromString("json-null"),
+                        Variant.fromJson("123"), null);
+        ArrowCompressionInfo compression = compressed ? DEFAULT_COMPRESSION : NO_COMPRESSION;
+        try (BufferAllocator allocator = new RootAllocator();
+                VectorSchemaRoot root =
+                        VectorSchemaRoot.create(ArrowUtils.toArrowSchema(rowType), allocator);
+                ArrowWriterPool pool = new ArrowWriterPool(allocator);
+                ArrowWriter writer =
+                        pool.getOrCreateWriter(1L, 1, BUFFER_SIZE, rowType, compression)) {
+            writer.writeRow(GenericRow.of(expected));
+            ArrowReader reader = readBatch(writer, root, allocator, rowType);
+            assertThat(reader.getRowCount()).isEqualTo(1);
+            InternalMap actual = reader.read(0).getMap(0);
+            assertThat(actual.size()).isEqualTo(expected.size());
+            assertArray(actual.keyArray(), expected.keyArray());
+            for (int i = 0; i < expected.size(); i++) {
+                assertThat(actual.valueArray().isNullAt(i))
+                        .isEqualTo(expected.valueArray().isNullAt(i));
+                if (!expected.valueArray().isNullAt(i)) {
+                    assertThat(actual.valueArray().getString(i))
+                            .isEqualTo(expected.valueArray().getString(i));
                 }
             }
         }
