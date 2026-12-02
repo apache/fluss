@@ -1176,11 +1176,11 @@ mod tests {
             ..Default::default()
         };
         let (_credentials_tx, credentials_rx) = tokio::sync::watch::channel(Some(HashMap::new()));
-        let (_error_tx, initial_error) = tokio::sync::watch::channel(None);
+        let (_error_tx, last_error) = tokio::sync::watch::channel(None);
         let fetcher: Arc<dyn RemoteLogFetcher> = Arc::new(ProductionFetcher {
             credentials: RemoteStorageCredentials {
                 properties: credentials_rx,
-                initial_error,
+                last_error,
             },
             local_log_dir: Arc::new(RemoteLogDirectory::new(&config)),
             remote_log_read_concurrency: 1,
@@ -1239,11 +1239,11 @@ mod tests {
         let error = Error::FlussAPIError {
             api_error: FlussError::SecurityTokenException.to_api_error(None),
         };
-        let (_error_tx, initial_error) = tokio::sync::watch::channel(Some(Arc::new(error)));
+        let (_error_tx, last_error) = tokio::sync::watch::channel(Some(Arc::new(error)));
         let fetcher = Arc::new(ProductionFetcher {
             credentials: RemoteStorageCredentials {
                 properties,
-                initial_error,
+                last_error,
             },
             local_log_dir: Arc::new(RemoteLogDirectory::new(&Config::default())),
             remote_log_read_concurrency: 1,

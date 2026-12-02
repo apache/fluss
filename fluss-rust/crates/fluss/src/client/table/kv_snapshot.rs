@@ -948,10 +948,10 @@ mod tests {
             ready.await.unwrap();
             let slots = Semaphore::new(1);
             let (_credentials_tx, properties) = watch::channel(Some(HashMap::new()));
-            let (_error_tx, initial_error) = watch::channel(None);
+            let (_error_tx, last_error) = watch::channel(None);
             let mut first_credentials = RemoteStorageCredentials {
                 properties,
-                initial_error,
+                last_error,
             };
             let mut second_credentials = first_credentials.clone();
             let (mut first_tx, _first_rx) = oneshot::channel();
@@ -998,10 +998,10 @@ mod tests {
         };
         let slots = Semaphore::new(1);
         let (_credentials_tx, properties) = watch::channel(None);
-        let (_error_tx, initial_error) = watch::channel(None);
+        let (_error_tx, last_error) = watch::channel(None);
         let mut credentials = RemoteStorageCredentials {
             properties,
-            initial_error,
+            last_error,
         };
         let (mut caller, receiver) = oneshot::channel();
         let mut download = Box::pin(download_snapshot_file(

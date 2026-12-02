@@ -840,6 +840,18 @@ mod tests {
         write_reply(stream, &reply).await;
     }
 
+    async fn serve_error(stream: &mut TcpStream, api: ApiKey, error: FlussError) {
+        let mut reply = read_request(stream, api).await;
+        reply[0] = 1;
+        ErrorResponse {
+            error_code: error.code(),
+            error_message: Some(error.message().to_string()),
+        }
+        .encode(&mut reply)
+        .unwrap();
+        write_reply(stream, &reply).await;
+    }
+
     #[tokio::test]
     async fn terminal_token_error_reaches_waiting_readers() {
         use crate::client::SecurityTokenManager;
@@ -854,15 +866,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let mut stream =
                 accept_handshake(listener, ServerType::TabletServer, &[token_api]).await;
-            let mut reply = read_request(&mut stream, token_api).await;
-            reply[0] = 1;
-            ErrorResponse {
-                error_code: FlussError::SecurityTokenException.code(),
-                error_message: Some("Test token request failed".into()),
-            }
-            .encode(&mut reply)
-            .unwrap();
-            write_reply(&mut stream, &reply).await;
+            serve_error(&mut stream, token_api, FlussError::SecurityTokenException).await;
         });
 
         manager.start();
@@ -871,6 +875,57 @@ mod tests {
             .expect("the credential wait should return the RPC failure without retrying first")
             .unwrap_err();
         assert_eq!(error.api_error(), Some(FlussError::SecurityTokenException));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn token_manager_recovers_from_a_retriable_error() {
+        use crate::client::SecurityTokenManager;
+        use crate::proto::GetFileSystemSecurityTokenResponse;
+
+        let token_api = ApiKey::GetFileSystemSecurityToken;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nodes = server_metadata(&[1], listener.local_addr().unwrap().port());
+        let cluster = Arc::new(Cluster::from_metadata_response(nodes, None).unwrap());
+        let metadata = Arc::new(Metadata::new_for_test(cluster));
+        let manager = SecurityTokenManager::new(metadata.connections.clone(), metadata)
+            .with_retry_backoff_for_test(Duration::ZERO);
+        let mut credentials = manager.subscribe_for_download();
+        let mut last_error = credentials.last_error.clone();
+        let (allow_success, observed_failure) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut stream =
+                accept_handshake(listener, ServerType::TabletServer, &[token_api]).await;
+            serve_error(&mut stream, token_api, FlussError::NetworkException).await;
+            observed_failure.await.unwrap();
+            serve_success(
+                &mut stream,
+                token_api,
+                &GetFileSystemSecurityTokenResponse {
+                    schema: "s3".into(),
+                    token: br#"{"access_key_id":"test-key","access_key_secret":"test-secret"}"#
+                        .to_vec(),
+                    ..Default::default()
+                },
+            )
+            .await;
+        });
+
+        manager.start();
+        let properties = tokio::time::timeout(Duration::from_secs(5), async {
+            let (properties, ()) = tokio::join!(credentials.get(), async {
+                let error = last_error.wait_for(Option::is_some).await.unwrap();
+                assert_eq!(
+                    error.as_ref().unwrap().api_error(),
+                    Some(FlussError::NetworkException)
+                );
+                allow_success.send(()).unwrap();
+            });
+            properties.unwrap()
+        })
+        .await
+        .expect("the token manager should retry within the credential wait");
+        assert_eq!(properties["access_key_id"], "test-key");
         server.await.unwrap();
     }
 
