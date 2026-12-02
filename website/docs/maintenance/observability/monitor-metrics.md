@@ -280,6 +280,53 @@ Some metrics might not be exposed when using other JVM implementations (e.g. IBM
   </tbody>
 </table>
 
+### TLS
+
+The server reports these metrics for each listener in `security.ssl.enabled.listeners`, labeled with <code>listener</code>. The client reports them when `client.security.ssl.enabled` is true. A handshake counts as failed when it ends with a TLS error, including a handshake timeout and a peer that does not speak TLS. A connection that closes during the handshake without a TLS error, such as a TCP health check, does not count.
+
+<table class="table table-bordered">
+  <thead>
+    <tr>
+      <th class="text-left" style={{width: '30pt'}}>Scope</th>
+      <th class="text-left" style={{width: '150pt'}}>Infix</th>
+      <th class="text-left" style={{width: '80pt'}}>Metrics</th>
+      <th class="text-left" style={{width: '300pt'}}>Description</th>
+      <th class="text-left" style={{width: '40pt'}}>Type</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th rowspan="3"><strong>coordinator/tabletserver</strong></th>
+      <td rowspan="3">tls_listener</td>
+      <td>handshakeFailures</td>
+      <td>The number of failed TLS handshakes on the listener.</td>
+      <td>Counter</td>
+    </tr>
+    <tr>
+      <td>handshakeSuccesses</td>
+      <td>The number of completed TLS handshakes on the listener.</td>
+      <td>Counter</td>
+    </tr>
+    <tr>
+      <td>certificateDaysToExpiry</td>
+      <td>The days until the server certificate that expires first in <code>security.ssl.keystore.path</code> expires, rounded up. A value of 0 or less means that the certificate has expired. The value follows a reloaded keystore.</td>
+      <td>Gauge</td>
+    </tr>
+    <tr>
+      <th rowspan="2"><strong>client</strong></th>
+      <td rowspan="2">tls</td>
+      <td>handshakeFailures</td>
+      <td>The number of failed TLS handshakes of the client. With TLS 1.3 and mTLS, a server that rejects the client certificate does so after the client completed its handshake. Such a connection counts as one success and one failure.</td>
+      <td>Counter</td>
+    </tr>
+    <tr>
+      <td>handshakeSuccesses</td>
+      <td>The number of completed TLS handshakes of the client.</td>
+      <td>Counter</td>
+    </tr>
+  </tbody>
+</table>
+
 ### Coordinator Server
 
 <table class="table table-bordered">

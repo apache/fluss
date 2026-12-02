@@ -112,6 +112,11 @@ public class RequestsMetrics {
         }
     }
 
+    /** The metric group of the server, which holds the request metric group. */
+    MetricGroup serverMetricGroup() {
+        return serverMetricsGroup;
+    }
+
     /** Create a gauge metric in the request metric group. */
     <T, G extends Gauge<T>> void gauge(String name, G gauge) {
         requestMetricGroup.gauge(name, gauge);

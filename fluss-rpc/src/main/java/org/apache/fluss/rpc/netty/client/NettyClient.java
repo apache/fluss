@@ -27,7 +27,8 @@ import org.apache.fluss.rpc.metrics.ClientMetricGroup;
 import org.apache.fluss.rpc.netty.NettyMetrics;
 import org.apache.fluss.rpc.netty.NettyUtils;
 import org.apache.fluss.rpc.netty.ssl.SslConfig;
-import org.apache.fluss.rpc.netty.ssl.SslContextFactory;
+import org.apache.fluss.rpc.netty.ssl.SslContextProvider;
+import org.apache.fluss.rpc.netty.ssl.SslHandshakeListener;
 import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.security.auth.AuthenticationFactory;
 import org.apache.fluss.security.auth.ClientAuthenticator;
@@ -35,7 +36,6 @@ import org.apache.fluss.shaded.netty4.io.netty.bootstrap.Bootstrap;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.PooledByteBufAllocator;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelOption;
 import org.apache.fluss.shaded.netty4.io.netty.channel.EventLoopGroup;
-import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.SslContext;
 import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import org.slf4j.Logger;
@@ -92,7 +92,9 @@ public final class NettyClient implements RpcClient {
      * Shared by every connection of this client; {@code null} when {@code
      * client.security.ssl.enabled} is false.
      */
-    @Nullable private final SslContext sslContext;
+    @Nullable private final SslContextProvider sslContextProvider;
+
+    @Nullable private final SslHandshakeListener handshakeListener;
 
     @Nullable private final String endpointIdentificationAlgorithm;
 
@@ -102,31 +104,44 @@ public final class NettyClient implements RpcClient {
         this.connections = new ConcurrentHashMap<>();
         this.clientMetricGroup = clientMetricGroup;
         this.authenticatorSupplier = AuthenticationFactory.loadClientAuthenticatorSupplier(conf);
-        SslConfig sslConfig = SslConfig.fromClientConfig(conf).orElse(null);
-        this.sslContext =
-                sslConfig == null ? null : SslContextFactory.createClientSslContext(sslConfig);
-        this.endpointIdentificationAlgorithm =
-                sslConfig == null ? null : sslConfig.endpointIdentificationAlgorithm();
         int numNetworkThreads = conf.getInt(ConfigOptions.NETTY_CLIENT_NUM_NETWORK_THREADS);
         int connectTimeoutMs = (int) conf.get(ConfigOptions.CLIENT_CONNECT_TIMEOUT).toMillis();
         int connectionMaxIdle =
                 (int) conf.get(ConfigOptions.NETTY_CONNECTION_MAX_IDLE_TIME).getSeconds();
         boolean preferHeap =
                 conf.getBoolean(ConfigOptions.NETTY_CLIENT_ALLOCATOR_HEAP_BUFFER_FIRST);
+        SslConfig sslConfig = SslConfig.fromClientConfig(conf).orElse(null);
+        this.sslContextProvider =
+                sslConfig == null ? null : SslContextProvider.forClient(sslConfig);
+        try {
+            this.handshakeListener =
+                    sslContextProvider == null
+                            ? null
+                            : new SslHandshakeListener(
+                                    sslContextProvider::onHandshakeFailure,
+                                    clientMetricGroup.addGroup("tls"));
+            this.endpointIdentificationAlgorithm =
+                    sslConfig == null ? null : sslConfig.endpointIdentificationAlgorithm();
 
-        // build bootstrap
-        this.eventGroup = NettyUtils.newEventLoopGroup(numNetworkThreads, "fluss-netty-client");
-        PooledByteBufAllocator allocator = PooledByteBufAllocator.DEFAULT;
-        this.bootstrap =
-                new Bootstrap()
-                        .group(eventGroup)
-                        .channel(NettyUtils.getClientSocketChannelClass(eventGroup))
-                        .option(ChannelOption.ALLOCATOR, allocator)
-                        .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, connectTimeoutMs)
-                        .option(ChannelOption.TCP_NODELAY, true)
-                        .option(ChannelOption.SO_KEEPALIVE, true)
-                        .handler(new ClientChannelInitializer(connectionMaxIdle, preferHeap));
-        NettyMetrics.registerNettyMetrics(clientMetricGroup, allocator);
+            // build bootstrap
+            this.eventGroup = NettyUtils.newEventLoopGroup(numNetworkThreads, "fluss-netty-client");
+            PooledByteBufAllocator allocator = PooledByteBufAllocator.DEFAULT;
+            this.bootstrap =
+                    new Bootstrap()
+                            .group(eventGroup)
+                            .channel(NettyUtils.getClientSocketChannelClass(eventGroup))
+                            .option(ChannelOption.ALLOCATOR, allocator)
+                            .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, connectTimeoutMs)
+                            .option(ChannelOption.TCP_NODELAY, true)
+                            .option(ChannelOption.SO_KEEPALIVE, true)
+                            .handler(new ClientChannelInitializer(connectionMaxIdle, preferHeap));
+            NettyMetrics.registerNettyMetrics(clientMetricGroup, allocator);
+        } catch (Throwable t) {
+            if (sslContextProvider != null) {
+                sslContextProvider.close();
+            }
+            throw t;
+        }
     }
 
     /**
@@ -234,7 +249,13 @@ public final class NettyClient implements RpcClient {
                 // Shut down the event loop only after the connections are closed, as it
                 // terminates without a quiet period. It is shut down even if closing a
                 // connection failed or timed out.
-                NettyUtils.shutdownGroup(eventGroup).get(10, TimeUnit.SECONDS);
+                try {
+                    NettyUtils.shutdownGroup(eventGroup).get(10, TimeUnit.SECONDS);
+                } finally {
+                    if (sslContextProvider != null) {
+                        sslContextProvider.close();
+                    }
+                }
             }
             LOG.info("Netty client was shutdown successfully.");
         } catch (Exception e) {
@@ -255,7 +276,8 @@ public final class NettyClient implements RpcClient {
                                     node,
                                     clientMetricGroup,
                                     authenticatorSupplier.get(),
-                                    sslContext,
+                                    sslContextProvider,
+                                    handshakeListener,
                                     endpointIdentificationAlgorithm,
                                     // A synchronous failure must not update this map recursively.
                                     (con, cause) -> {
