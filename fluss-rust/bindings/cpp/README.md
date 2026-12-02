@@ -256,11 +256,16 @@ fluss::UnionReadEvent event;
 for (;;) {
     Check(reader.Next(1000, event));
     switch (event.kind) {
-        case fluss::UnionReadKind::Snapshot: Stage(event.snapshot); break;
+        case fluss::UnionReadKind::Snapshot: Stage(event.task_token, event.snapshot); break;
+        case fluss::UnionReadKind::SnapshotTaskFinished:
+            CommitStagedTask(event.task_token); break;
         case fluss::UnionReadKind::SnapshotFinished:
             CommitBootstrap(context, *event.checkpoint); break;
         case fluss::UnionReadKind::Changes:
             ApplyAndCheckpoint(event.changes, event.next_offsets); break;
+        case fluss::UnionReadKind::BucketSnapshot: StageBucket(*event.bucket, event.snapshot); break;
+        case fluss::UnionReadKind::BucketReady: CommitBucket(event.next_offsets.front()); break;
+        case fluss::UnionReadKind::SchemaChanged: ObserveSchema(event.observed_schema_id); break;
         case fluss::UnionReadKind::PartitionsDropped:
             RemoveBucketsFromCheckpoint(event.next_offsets); break;
         case fluss::UnionReadKind::TimedOut: continue;
@@ -273,12 +278,16 @@ Here the capitalized helpers are application code. Commit output and next unread
 offsets together. At the marker the offsets cover each selected bucket;
 afterwards merge each poll's advances into that checkpoint, including buckets
 with no visible rows. Resume with `scan.ResumeStreamingUnionReader(context,
-checkpoint, reader)` using the same filter and projection. If bootstrap was
-not committed, discard staged rows and start again from the saved boundary.
+checkpoint, reader)` using the same filter, projection and discovery mode. If bootstrap
+was interrupted, discard incomplete task output and call
+`ResumeUnionReadBootstrap(context, completed_tasks, reader, options)`. Persist only
+tokens received at `SnapshotTaskFinished`, together with the corresponding staged rows.
 
-Streaming follows only the partitions and buckets in the captured boundary. A partition created
-later needs a new capture. On `PartitionsDropped`, remove the retired buckets from the
-checkpoint; their last consumed offsets do not guarantee that the reader reached the end.
+The default reader follows the captured buckets. To discover new partitions, set a
+positive `partition_discovery_interval_ms` on one reader per subscription. Publish
+each new bucket's staged rows with its `BucketReady` cursor. On `PartitionsDropped`,
+remove the retired buckets from the checkpoint. `SchemaChanged` reports a newer
+source schema; output retains the captured schema.
 
 For each PK bucket, bounded reads and streaming bootstrap use the baseline captured in
 the context: a readable Paimon snapshot, a Fluss KV snapshot, or the complete log.

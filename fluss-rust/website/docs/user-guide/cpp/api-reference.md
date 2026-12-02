@@ -167,16 +167,18 @@ explicitly empty projection returns zero columns and preserves the row count.
 | Method | What `UnionReadReader::Next` returns |
 |---|---|
 | `CreateBoundedUnionReader` | Arrow snapshot batches, then `Finished`. |
-| `CreateStreamingUnionReader` | Snapshot batches, one `SnapshotFinished` with a typed checkpoint, then Arrow `Changes` or `PartitionsDropped`. |
-| `ResumeStreamingUnionReader` | Changes from the saved checkpoint, using the original boundary, projection and filter. |
+| `CreateStreamingUnionReader` | Snapshot batches tagged with a task token, then `SnapshotTaskFinished` for each task. `SnapshotFinished` hands off to live changes. |
+| `ResumeUnionReadBootstrap` | Skips tasks whose tokens were committed with their staged rows; reads the remaining snapshot tasks and follows changes. |
+| `ResumeStreamingUnionReader` | Continues from the committed checkpoint with the same boundary, projection, filter and discovery mode. |
 
-Commit the snapshot and its checkpoint together. PK streaming requires FULL images. After the handoff, commit changes
-and offset advances together, even if filtering removes every row in a batch.
-`TimedOut` means no event was ready; continue polling the same reader.
+Stage rows by task token. On `SnapshotTaskFinished`, persist the opaque token with that task's staged rows. Discard incomplete task output before retrying. On `SnapshotFinished`, publish the snapshot and its checkpoint together. For each `Changes` event, commit the rows and merge its offset advances into the checkpoint, including when no row passes the filter. PK streaming requires FULL changelog images.
 
-Streaming follows only the partitions and buckets in the captured boundary. A partition created
-later needs a new capture. On `PartitionsDropped`, remove the retired buckets from the
-checkpoint; their last consumed offsets do not guarantee that the reader reached the end.
+By default the assignment is fixed. A single reader can follow new partitions by setting
+`UnionReadOptions::partition_discovery_interval_ms` to a positive interval. Stage any
+`BucketSnapshot` rows by bucket; at `BucketReady`, publish them and add the supplied cursor together.
+On `PartitionsDropped`, remove the retired cursors. `SchemaChanged` reports both schema IDs;
+output still uses the captured schema. On `TimedOut`, continue polling the same reader.
+Use `bootstrap_concurrency` to limit active snapshot tasks per reader (default: two).
 
 For each PK bucket, bounded reads and streaming bootstrap use the baseline captured in
 the context: a readable Paimon snapshot, a Fluss KV snapshot, or the complete log.

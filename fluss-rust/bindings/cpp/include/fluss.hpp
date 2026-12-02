@@ -1946,10 +1946,18 @@ class TableLookup {
 struct UnionReadOptions {
     std::unordered_map<std::string, std::string> catalog_properties;
     std::optional<size_t> pk_memory_budget_bytes;
+    /// Streaming only. Unset uses the Rust reader default (two active bootstrap tasks).
+    std::optional<size_t> bootstrap_concurrency;
+    /// Streaming only. Unset keeps the bucket assignment fixed.
+    std::optional<int64_t> partition_discovery_interval_ms;
 };
 
 enum class UnionReadKind {
     Snapshot,
+    SnapshotTaskFinished,
+    BucketSnapshot,
+    BucketReady,
+    SchemaChanged,
     SnapshotFinished,
     Changes,
     PartitionsDropped,
@@ -1971,9 +1979,16 @@ struct UnionReadEvent {
     UnionReadKind kind{UnionReadKind::Finished};
     std::shared_ptr<arrow::RecordBatch> snapshot;
     std::vector<UnionReadChangeBatch> changes;
+    /// Opaque task token on streaming Snapshot and SnapshotTaskFinished.
+    std::string task_token;
+    /// Identifies the staged rows on BucketSnapshot. BucketReady carries one next_offset.
+    std::optional<TableBucket> bucket;
+    /// Valid on SchemaChanged. Output continues to use the captured schema.
+    int32_t captured_schema_id{};
+    int32_t observed_schema_id{};
     /// Full checkpoint on SnapshotFinished.
     std::optional<UnionReadCheckpoint> checkpoint;
-    /// Advances on Changes; last consumed positions (not end offsets) on PartitionsDropped.
+    /// Advances on Changes, initial cursor on BucketReady, retired cursors on PartitionsDropped.
     std::vector<ReaderStopOffset> next_offsets;
 };
 
@@ -2048,10 +2063,14 @@ class TableScan {
     /// Read the filtered snapshot as Arrow batches until Finished.
     Result CreateBoundedUnionReader(const std::vector<uint8_t>& context, UnionReadReader& out,
                                     const UnionReadOptions& options = {}) const;
-    /// Read snapshot batches, SnapshotFinished, then changes in the captured buckets.
-    /// Partitions created after capture are not subscribed.
+    /// Bootstrap then follow changes. Set a discovery interval to include new partitions.
     Result CreateStreamingUnionReader(const std::vector<uint8_t>& context, UnionReadReader& out,
                                       const UnionReadOptions& options = {}) const;
+    /// Retry bootstrap using only tokens committed with the corresponding staged task output.
+    Result ResumeUnionReadBootstrap(const std::vector<uint8_t>& context,
+                                    const std::vector<std::string>& completed_tasks,
+                                    UnionReadReader& out,
+                                    const UnionReadOptions& options = {}) const;
     /// Resume the original query from the last committed checkpoint.
     Result ResumeStreamingUnionReader(const std::vector<uint8_t>& context,
                                       const UnionReadCheckpoint& checkpoint, UnionReadReader& out,
@@ -2070,7 +2089,8 @@ class TableScan {
     EncodedPredicate EncodePredicate() const;
 #ifdef FLUSS_ENABLE_UNION_READ
     Result OpenUnionReader(const std::vector<uint8_t>&, bool streaming, const UnionReadCheckpoint*,
-                           UnionReadReader&, const UnionReadOptions&) const;
+                           UnionReadReader&, const UnionReadOptions&,
+                           const std::vector<std::string>& completed_tasks = {}) const;
 #endif
 
     ffi::Table* table_{nullptr};

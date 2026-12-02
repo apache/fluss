@@ -1629,6 +1629,7 @@ dependencies = [
  "fluss-rs",
  "futures",
  "prost 0.14.3",
+ "serde_json",
  "tokio",
 ]
 

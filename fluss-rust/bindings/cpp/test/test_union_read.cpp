@@ -77,6 +77,14 @@ TEST(UnionReadTest, FrozenSnapshotAndResumedFullChanges) {
     ASSERT_OK(reader.Next(10000, event));
     ASSERT_EQ(event.kind, UnionReadKind::Snapshot);
     ASSERT_EQ(event.snapshot->num_columns(), 1);
+    auto task = event.task_token;
+    ASSERT_FALSE(task.empty());
+    ASSERT_OK(reader.Next(10000, event));
+    ASSERT_EQ(event.kind, UnionReadKind::SnapshotTaskFinished);
+    ASSERT_EQ(event.task_token, task);
+    reader = UnionReadReader{};
+    EXPECT_FALSE(scan.ResumeUnionReadBootstrap(context, {std::string(1, char(0xff))}, reader).Ok());
+    ASSERT_OK(scan.ResumeUnionReadBootstrap(context, {task}, reader));
     ASSERT_OK(reader.Next(10000, event));
     ASSERT_EQ(event.kind, UnionReadKind::SnapshotFinished);
     ASSERT_TRUE(event.checkpoint.has_value());
@@ -138,6 +146,8 @@ TEST(UnionReadTest, CheckpointAdvancesPastFilteredAppends) {
     UnionReadEvent event;
     ASSERT_OK(scan.CreateStreamingUnionReader(context, reader));
     ASSERT_OK(reader.Next(10000, event));
+    ASSERT_EQ(event.kind, UnionReadKind::SnapshotTaskFinished);
+    ASSERT_OK(reader.Next(10000, event));
     ASSERT_EQ(event.kind, UnionReadKind::SnapshotFinished);
     ASSERT_TRUE(event.checkpoint.has_value());
     auto checkpoint = *event.checkpoint;
@@ -159,6 +169,60 @@ TEST(UnionReadTest, CheckpointAdvancesPastFilteredAppends) {
     EXPECT_EQ(
         std::static_pointer_cast<arrow::Int32Array>(event.changes[0].batch->column(0))->Value(0),
         42);
+}
+
+TEST(UnionReadTest, DiscoverPartitionAfterHandoff) {
+    auto* env = fluss_test::FlussTestEnvironment::Instance();
+    TablePath path("fluss", "cpp_union_discovery");
+    auto desc = TableDescriptor::NewBuilder()
+                    .SetSchema(Schema::NewBuilder()
+                                   .AddColumn("id", DataType::Int())
+                                   .AddColumn("region", DataType::String())
+                                   .Build())
+                    .SetBucketCount(1)
+                    .SetBucketKeys({"id"})
+                    .SetPartitionKeys({"region"})
+                    .Build();
+    auto& admin = env->GetAdmin();
+    fluss_test::CreateTable(admin, path, desc);
+    Table table;
+    ASSERT_OK(env->GetConnection().GetTable(path, table));
+    std::vector<uint8_t> context;
+    ASSERT_OK(table.CaptureUnionReadContext(context));
+    UnionReadOptions opts;
+    opts.partition_discovery_interval_ms = 50;
+    UnionReadReader reader;
+    UnionReadEvent event;
+    auto scan = table.NewScan();
+    ASSERT_OK(scan.CreateStreamingUnionReader(context, reader, opts));
+    ASSERT_OK(reader.Next(10000, event));
+    ASSERT_EQ(event.kind, UnionReadKind::SnapshotFinished);
+    ASSERT_TRUE(event.checkpoint.has_value());
+    auto cp = *event.checkpoint;
+    ASSERT_OK(admin.CreatePartition(path, {{"region", "east"}}, false));
+    ASSERT_OK(reader.Next(10000, event));
+    ASSERT_EQ(event.kind, UnionReadKind::BucketReady);
+    ASSERT_EQ(event.next_offsets.size(), 1u);
+    auto cursor = event.next_offsets.front();
+    ASSERT_TRUE(cursor.bucket.partition_id.has_value());
+    ASSERT_EQ(cursor.offset, 0);
+    cp.next_offsets.push_back(cursor);
+    ASSERT_OK(scan.ResumeStreamingUnionReader(context, cp, reader, opts));
+    AppendWriter writer;
+    ASSERT_OK(table.NewAppend().CreateWriter(writer));
+    GenericRow row(2);
+    row.SetInt32(0, 7);
+    row.SetString(1, "east");
+    WriteResult ack;
+    ASSERT_OK(writer.Append(row, ack));
+    ASSERT_OK(ack.Wait());
+    ASSERT_OK(reader.Next(10000, event));
+    ASSERT_EQ(event.kind, UnionReadKind::Changes);
+    ASSERT_EQ(event.changes.size(), 1u);
+    EXPECT_EQ(event.changes.front().bucket, cursor.bucket);
+    EXPECT_EQ(std::static_pointer_cast<arrow::Int32Array>(event.changes.front().batch->column(0))
+                  ->Value(0),
+              7);
 }
 
 }  // namespace

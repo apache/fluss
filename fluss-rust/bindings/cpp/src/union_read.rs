@@ -17,13 +17,18 @@
 
 use super::*;
 use fluss_lake::{
-    FlussLakeError, FlussLakeTable, UnionReadCheckpoint, UnionReadEvent, UnionReadStream,
+    BootstrapTask, FlussLakeError, FlussLakeTable, UnionReadCheckpoint, UnionReadEvent,
 };
 use futures::{StreamExt, TryStreamExt};
 use prost::Message;
 
 pub struct UnionReader {
-    stream: UnionReadStream,
+    stream: futures::stream::BoxStream<'static, fluss_lake::Result<ReaderItem>>,
+}
+
+enum ReaderItem {
+    Bounded(arrow::record_batch::RecordBatch),
+    Streaming(UnionReadEvent),
 }
 
 fn lake_error(error: FlussLakeError) -> ffi::FfiResult {
@@ -109,7 +114,7 @@ impl Table {
                 reader
                     .read_splits(plan.splits())
                     .map_err(lake_error)?
-                    .map_ok(UnionReadEvent::Snapshot)
+                    .map_ok(ReaderItem::Bounded)
                     .boxed()
             }
             ffi::FfiUnionMode::Streaming | ffi::FfiUnionMode::Resume => {
@@ -117,7 +122,15 @@ impl Table {
                 if let Some(budget) = budget {
                     scan = scan.with_memory_budget(budget);
                 }
-                if opts.mode == ffi::FfiUnionMode::Resume {
+                if let Some(limit) = std::num::NonZeroUsize::new(opts.bootstrap_concurrency) {
+                    scan = scan.with_bootstrap_concurrency(limit);
+                }
+                if opts.discovery_interval_ms != 0 {
+                    scan = scan.with_partition_discovery(Duration::from_millis(
+                        opts.discovery_interval_ms,
+                    ));
+                }
+                let stream = if opts.mode == ffi::FfiUnionMode::Resume {
                     let mut offsets = HashMap::new();
                     for o in opts.offsets {
                         let bucket = reader_bucket_to_core(
@@ -139,9 +152,19 @@ impl Table {
                     )
                     .await
                 } else {
-                    scan.start(&ctx).await
+                    let tasks = opts
+                        .completed_tasks
+                        .iter()
+                        .map(|token| {
+                            serde_json::from_str::<BootstrapTask>(token).map_err(|e| {
+                                client_err(format!("Invalid UnionRead bootstrap token: {e}"))
+                            })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    scan.resume_bootstrap(&ctx, &tasks).await
                 }
-                .map_err(lake_error)?
+                .map_err(lake_error)?;
+                stream.map_ok(ReaderItem::Streaming).boxed()
             }
             _ => return Err(client_err("Unknown UnionRead mode".into())),
         };
@@ -162,6 +185,15 @@ impl UnionReader {
         let mut out = ffi::FfiUnionEvent {
             result: ok_result(),
             kind: Kind::Finished,
+            task: String::new(),
+            bucket: ffi::FfiReaderBucket {
+                table_id: 0,
+                has_partition_id: false,
+                partition_id: 0,
+                bucket_id: 0,
+            },
+            captured_schema_id: 0,
+            observed_schema_id: 0,
             offsets: vec![],
             view_digest: [0; 32],
             changes: vec![],
@@ -173,49 +205,91 @@ impl UnionReader {
             Err(_) => out.kind = Kind::TimedOut,
             Ok(None) => (),
             Ok(Some(Err(e))) => out.result = lake_error(e),
-            Ok(Some(Ok(UnionReadEvent::Snapshot(batch)))) => {
+            Ok(Some(Ok(ReaderItem::Bounded(batch)))) => {
                 out.result = UnionArrowBatch(batch).export_union_batch(array, schema);
                 out.kind = Kind::Snapshot;
             }
-            Ok(Some(Ok(UnionReadEvent::SnapshotFinished(cp)))) => {
-                out.kind = Kind::SnapshotFinished;
-                out.view_digest = cp.view_digest;
-                out.offsets = cp
-                    .next_offsets
-                    .into_iter()
-                    .map(|(b, o)| offset(&b, o))
-                    .collect();
-            }
-            Ok(Some(Ok(UnionReadEvent::Changes {
-                batches,
-                next_offsets,
-            }))) => {
-                out.kind = Kind::Changes;
-                out.offsets = next_offsets
-                    .into_iter()
-                    .map(|(b, o)| offset(&b, o))
-                    .collect();
-                out.changes = batches
-                    .into_iter()
-                    .map(|c| ffi::FfiUnionBatch {
-                        table_id: c.bucket.table_id(),
-                        partition_id: c.bucket.partition_id().unwrap_or_default(),
-                        has_partition_id: c.bucket.partition_id().is_some(),
-                        bucket_id: c.bucket.bucket_id(),
-                        changes: c
-                            .change_types
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|k| k.to_byte_value())
-                            .collect(),
-                        data: Box::new(UnionArrowBatch(c.batch)),
-                    })
-                    .collect();
-            }
-            Ok(Some(Ok(UnionReadEvent::PartitionsDropped(offsets)))) => {
-                out.kind = Kind::PartitionsDropped;
-                out.offsets = offsets.into_iter().map(|(b, o)| offset(&b, o)).collect();
-            }
+            Ok(Some(Ok(ReaderItem::Streaming(event)))) => match event {
+                UnionReadEvent::Snapshot { task, batch } => {
+                    out.kind = Kind::Snapshot;
+                    match serde_json::to_string(&task) {
+                        Ok(token) => {
+                            out.task = token;
+                            out.result = UnionArrowBatch(batch).export_union_batch(array, schema);
+                        }
+                        Err(e) => out.result = client_err(e.to_string()),
+                    }
+                }
+                UnionReadEvent::SnapshotTaskFinished(task) => {
+                    out.kind = Kind::SnapshotTaskFinished;
+                    match serde_json::to_string(&task) {
+                        Ok(token) => out.task = token,
+                        Err(e) => out.result = client_err(e.to_string()),
+                    }
+                }
+                UnionReadEvent::BucketSnapshot { bucket, batch } => {
+                    out.kind = Kind::BucketSnapshot;
+                    out.bucket = ffi::FfiReaderBucket {
+                        table_id: bucket.table_id(),
+                        has_partition_id: bucket.partition_id().is_some(),
+                        partition_id: bucket.partition_id().unwrap_or_default(),
+                        bucket_id: bucket.bucket_id(),
+                    };
+                    out.result = UnionArrowBatch(batch).export_union_batch(array, schema);
+                }
+                UnionReadEvent::BucketReady {
+                    bucket,
+                    next_offset,
+                } => {
+                    out.kind = Kind::BucketReady;
+                    out.offsets.push(offset(&bucket, next_offset));
+                }
+                UnionReadEvent::SchemaChanged { captured, observed } => {
+                    out.kind = Kind::SchemaChanged;
+                    out.captured_schema_id = captured;
+                    out.observed_schema_id = observed;
+                }
+                UnionReadEvent::SnapshotFinished(cp) => {
+                    out.kind = Kind::SnapshotFinished;
+                    out.view_digest = cp.view_digest;
+                    out.offsets = cp
+                        .next_offsets
+                        .into_iter()
+                        .map(|(b, o)| offset(&b, o))
+                        .collect();
+                }
+                UnionReadEvent::Changes {
+                    batches,
+                    next_offsets,
+                } => {
+                    out.kind = Kind::Changes;
+                    out.offsets = next_offsets
+                        .into_iter()
+                        .map(|(b, o)| offset(&b, o))
+                        .collect();
+                    out.changes = batches
+                        .into_iter()
+                        .map(|c| ffi::FfiUnionBatch {
+                            table_id: c.bucket.table_id(),
+                            partition_id: c.bucket.partition_id().unwrap_or_default(),
+                            has_partition_id: c.bucket.partition_id().is_some(),
+                            bucket_id: c.bucket.bucket_id(),
+                            changes: c
+                                .change_types
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|k| k.to_byte_value())
+                                .collect(),
+                            data: Box::new(UnionArrowBatch(c.batch)),
+                        })
+                        .collect();
+                }
+                UnionReadEvent::PartitionsDropped(offsets) => {
+                    out.kind = Kind::PartitionsDropped;
+                    out.offsets = offsets.into_iter().map(|(b, o)| offset(&b, o)).collect();
+                }
+                _ => out.result = client_err("Unsupported Rust UnionRead event".into()),
+            },
         }
         out
     }

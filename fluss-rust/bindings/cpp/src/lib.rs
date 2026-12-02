@@ -289,6 +289,10 @@ mod ffi {
 
     #[cfg(feature = "union_read")]
     enum FfiUnionKind {
+        SnapshotTaskFinished,
+        BucketSnapshot,
+        BucketReady,
+        SchemaChanged,
         PartitionsDropped,
         Snapshot,
         SnapshotFinished,
@@ -300,6 +304,9 @@ mod ffi {
     #[cfg(feature = "union_read")]
     struct FfiUnionOptions {
         mode: FfiUnionMode,
+        completed_tasks: Vec<String>,
+        bootstrap_concurrency: usize,
+        discovery_interval_ms: u64,
         view_digest: [u8; 32],
         has_projection: bool,
         projection: Vec<usize>,
@@ -324,6 +331,10 @@ mod ffi {
     struct FfiUnionEvent {
         result: FfiResult,
         kind: FfiUnionKind,
+        task: String,
+        bucket: FfiReaderBucket,
+        captured_schema_id: i32,
+        observed_schema_id: i32,
         offsets: Vec<FfiReaderStopOffset>,
         changes: Vec<FfiUnionBatch>,
         view_digest: [u8; 32],

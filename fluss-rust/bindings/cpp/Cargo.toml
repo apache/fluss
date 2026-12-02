@@ -28,7 +28,7 @@ crate-type = ["staticlib"]
 
 [features]
 default = ["union_read"]
-union_read = ["dep:fluss-lake", "dep:futures", "dep:prost"]
+union_read = ["dep:fluss-lake", "dep:futures", "dep:prost", "dep:serde_json"]
 
 [dependencies]
 anyhow = "1.0"
@@ -39,6 +39,7 @@ fluss = { workspace = true, features = ["storage-all"] }
 fluss-lake = { path = "../../crates/fluss-lake", features = ["paimon", "kv-snapshot"], optional = true }
 futures = { version = "0.3", optional = true }
 prost = { version = "0.14", optional = true }
+serde_json = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync"] }
 
 [build-dependencies]

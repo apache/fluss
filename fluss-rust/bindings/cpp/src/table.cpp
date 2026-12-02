@@ -2446,6 +2446,13 @@ Result TableScan::CreateStreamingUnionReader(const std::vector<uint8_t>& ctx, Un
     return OpenUnionReader(ctx, true, nullptr, out, options);
 }
 
+Result TableScan::ResumeUnionReadBootstrap(const std::vector<uint8_t>& ctx,
+                                           const std::vector<std::string>& completed_tasks,
+                                           UnionReadReader& out,
+                                           const UnionReadOptions& options) const {
+    return OpenUnionReader(ctx, true, nullptr, out, options, completed_tasks);
+}
+
 Result TableScan::ResumeStreamingUnionReader(const std::vector<uint8_t>& ctx,
                                              const UnionReadCheckpoint& checkpoint,
                                              UnionReadReader& out,
@@ -2455,15 +2462,26 @@ Result TableScan::ResumeStreamingUnionReader(const std::vector<uint8_t>& ctx,
 
 Result TableScan::OpenUnionReader(const std::vector<uint8_t>& ctx, bool streaming,
                                   const UnionReadCheckpoint* checkpoint, UnionReadReader& out,
-                                  const UnionReadOptions& options) const {
+                                  const UnionReadOptions& options,
+                                  const std::vector<std::string>& completed_tasks) const {
     if (!table_) return utils::make_client_error("Table not available");
     if (limit_) return utils::make_client_error("UnionRead does not support Limit");
     ffi::FfiUnionOptions opts{};
     opts.mode = checkpoint  ? ffi::FfiUnionMode::Resume
                 : streaming ? ffi::FfiUnionMode::Streaming
                             : ffi::FfiUnionMode::Bounded;
+    if (!streaming && (options.bootstrap_concurrency || options.partition_discovery_interval_ms))
+        return utils::make_client_error("Streaming options require a streaming UnionRead reader");
+    if (options.bootstrap_concurrency == 0 ||
+        options.partition_discovery_interval_ms.value_or(1) <= 0)
+        return utils::make_client_error(
+            "Bootstrap concurrency and discovery interval must be positive");
+    opts.bootstrap_concurrency = options.bootstrap_concurrency.value_or(0);
+    opts.discovery_interval_ms = options.partition_discovery_interval_ms.value_or(0);
     opts.has_projection = has_projection_;
     try {
+        for (const auto& token : completed_tasks)
+            opts.completed_tasks.push_back(rust::String(token));
         opts.predicate = EncodePredicate().nodes;
         for (auto index : projection_) opts.projection.push_back(index);
         for (const auto& name : name_projection_) opts.names.push_back(rust::String(name));
@@ -2503,13 +2521,35 @@ Result UnionReadReader::Next(int64_t timeout_ms, UnionReadEvent& out) {
     if (!result.Ok()) return result;
     UnionReadEvent next;
     switch (event.kind) {
-        case ffi::FfiUnionKind::Snapshot: {
+        case ffi::FfiUnionKind::Snapshot:
+        case ffi::FfiUnionKind::BucketSnapshot: {
             auto imported = arrow::ImportRecordBatch(&array, &schema);
             if (!imported.ok()) return utils::make_client_error(imported.status().ToString());
             next.snapshot = std::move(imported).ValueOrDie();
-            next.kind = UnionReadKind::Snapshot;
+            if (event.kind == ffi::FfiUnionKind::BucketSnapshot) {
+                next.kind = UnionReadKind::BucketSnapshot;
+                const auto& b = event.bucket;
+                next.bucket = TableBucket{
+                    b.table_id, b.bucket_id,
+                    b.has_partition_id ? std::optional<int64_t>(b.partition_id) : std::nullopt};
+            } else {
+                next.kind = UnionReadKind::Snapshot;
+                next.task_token = std::string(event.task);
+            }
             break;
         }
+        case ffi::FfiUnionKind::SnapshotTaskFinished:
+            next.kind = UnionReadKind::SnapshotTaskFinished;
+            next.task_token = std::string(event.task);
+            break;
+        case ffi::FfiUnionKind::BucketReady:
+            next.kind = UnionReadKind::BucketReady;
+            break;
+        case ffi::FfiUnionKind::SchemaChanged:
+            next.kind = UnionReadKind::SchemaChanged;
+            next.captured_schema_id = event.captured_schema_id;
+            next.observed_schema_id = event.observed_schema_id;
+            break;
         case ffi::FfiUnionKind::SnapshotFinished:
             next.kind = UnionReadKind::SnapshotFinished;
             break;
