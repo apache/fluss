@@ -245,8 +245,7 @@ public final class Schema implements Serializable {
                 + primaryKey
                 + ", autoIncrementColumnNames="
                 + autoIncrementColumnNames
-                + ", indexes="
-                + indexes
+                + (indexes.isEmpty() ? "" : ", indexes=" + indexes)
                 + ", highestFieldId="
                 + highestFieldId
                 + '}';
