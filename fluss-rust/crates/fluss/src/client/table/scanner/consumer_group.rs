@@ -61,6 +61,15 @@ impl LogScannerInner {
         Ok(())
     }
 
+    pub(super) async fn cancel_committed_offset_lookup(&self) {
+        let lookup = self.pending_offset_restore.lock().lookup.take();
+        if let Some(task) = lookup {
+            task.abort();
+            // Wait until the task releases its scanner reference.
+            let _ = task.await;
+        }
+    }
+
     /// If a lookup was needed, only continue fetching data within the same poll deadline.
     pub(super) async fn restore_committed_offsets(
         self: &Arc<Self>,
@@ -209,6 +218,7 @@ macro_rules! group_methods {
 
             /// Waits up to the group timeout and delivers outstanding callbacks before closing.
             pub async fn close(self) -> Result<()> {
+                self.inner.cancel_committed_offset_lookup().await;
                 if let Some(group) = &self.inner.consumer_group {
                     group.await_pending_commits().await?;
                 }
@@ -258,8 +268,7 @@ mod poll_tests {
     use crate::client::ConsumerGroupOptions;
     use std::time::Duration;
 
-    #[tokio::test]
-    async fn expired_poll_applies_ready_offsets_without_fetching_data() -> Result<()> {
+    fn group_scanner() -> Result<Arc<LogScannerInner>> {
         let (mut scanner, _, _) = super::super::tests::scanner_fixture(false)?;
         let group = ConsumerGroup::new(
             scanner.table_id,
@@ -268,6 +277,24 @@ mod poll_tests {
             scanner.metadata.clone(),
         );
         Arc::get_mut(&mut scanner).unwrap().consumer_group = Some(Arc::new(group));
+        Ok(scanner)
+    }
+
+    #[tokio::test]
+    async fn close_cancels_pending_offset_restore() -> Result<()> {
+        let inner = group_scanner()?;
+        let task = tokio::spawn(std::future::pending());
+        let restore = task.abort_handle();
+        inner.pending_offset_restore.lock().lookup = Some(task);
+
+        LogScanner { inner }.close().await?;
+        assert!(restore.is_finished());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_poll_applies_ready_offsets_without_fetching_data() -> Result<()> {
+        let scanner = group_scanner()?;
         let bucket = TableBucket::new(1, 0);
         scanner.subscribe_from_committed(std::slice::from_ref(&bucket))?;
         // A pending restore must not hold a completed commit callback behind it.
