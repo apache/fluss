@@ -631,9 +631,10 @@ abstract class SparkLakeLogTableReadTest extends SparkLakeTableReadTestBase {
 
   test(
     "Spark Lake Read: partition whose lake files are all pruned reads its log from the lake offset") {
-    withTable("t_pd_pruned") {
+    val tableName = scopedTableName("t_pd_pruned")
+    withTable(tableName) {
       sql(s"""
-             |CREATE TABLE $DEFAULT_DATABASE.t_pd_pruned
+             |CREATE TABLE $DEFAULT_DATABASE.$tableName
              |  (id INT, amount INT, name STRING, dt STRING)
              | PARTITIONED BY (dt)
              | TBLPROPERTIES (
@@ -642,17 +643,17 @@ abstract class SparkLakeLogTableReadTest extends SparkLakeTableReadTestBase {
              |  '${BUCKET_NUMBER.key()}' = 1)
              |""".stripMargin)
       sql(s"""
-             |INSERT INTO $DEFAULT_DATABASE.t_pd_pruned VALUES
+             |INSERT INTO $DEFAULT_DATABASE.$tableName VALUES
              |(1, 100, 'alpha', '2026-01-01'),
              |(2, 200, 'beta', '2026-01-01'),
              |(3, 300, 'gamma', '2026-01-02')
              |""".stripMargin)
-      tierToLake("t_pd_pruned")
+      tierToLake(tableName)
 
       // no lake file of 2026-01-01 matches: that partition gets no lake split, and its log must not
       // be read from the earliest offset (the lake already holds it, and it may be remote-only)
       val query = sql(s"""
-                         |SELECT id, dt FROM $DEFAULT_DATABASE.t_pd_pruned
+                         |SELECT id, dt FROM $DEFAULT_DATABASE.$tableName
                          |WHERE amount >= 300""".stripMargin)
       checkAnswer(query, Row(3, "2026-01-02") :: Nil)
       val fromEarliest = lakeInputPartitions(query).collect {
