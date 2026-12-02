@@ -110,9 +110,9 @@ Enable lakehouse settings at runtime using Flink SQL:
 USE fluss_catalog;
 
 CALL sys.set_cluster_configs(
-  config_pairs => 'datalake.format', 'paimon',
-                  'datalake.paimon.metastore', 'filesystem',
-                  'datalake.paimon.warehouse', '/path/to/warehouse'
+  'datalake.format', 'paimon',
+  'datalake.paimon.metastore', 'filesystem',
+  'datalake.paimon.warehouse', '/path/to/warehouse'
 );
 ```
 
