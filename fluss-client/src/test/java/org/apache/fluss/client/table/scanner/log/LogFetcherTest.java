@@ -34,6 +34,8 @@ import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.predicate.Predicate;
+import org.apache.fluss.predicate.PredicateBuilder;
 import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.remote.RemoteLogFetchInfo;
@@ -48,10 +50,12 @@ import org.apache.fluss.rpc.messages.PbFetchLogReqForTable;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
+import org.apache.fluss.rpc.util.PredicateMessageUtils;
 import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.tablet.TestTabletServerGateway;
 import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.IOUtils;
+import org.apache.fluss.utils.Projection;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -145,7 +149,7 @@ public class LogFetcherTest {
                 TableInfo.of(
                         otherPath,
                         otherTableId,
-                        0,
+                        2,
                         DATA1_TABLE_DESCRIPTOR,
                         DATA1_TABLE_INFO.getRemoteDataDir(),
                         0,
@@ -162,18 +166,19 @@ public class LogFetcherTest {
                         null,
                         new Configuration());
         logFetcher = createLogFetcher(new Configuration());
+        Predicate filter = new PredicateBuilder(otherTable.getRowType()).greaterThan(0, 5);
         logFetcher.registerTable(
-                new TableScanSpec(otherTable, null, null),
+                new TableScanSpec(otherTable, Projection.of(new int[] {1}), filter),
                 new TestingClientSchemaGetter(
                         otherPath,
-                        new SchemaInfo(DATA1_SCHEMA, 0),
+                        otherTable.getSchemaInfo(),
                         metadataUpdater,
                         new Configuration()));
-        TableBucket a0 = new TableBucket(DATA1_TABLE_ID, 0);
-        TableBucket a1 = new TableBucket(DATA1_TABLE_ID, 1);
-        TableBucket a2 = new TableBucket(DATA1_TABLE_ID, 2);
-        TableBucket b0 = new TableBucket(otherTableId, 0);
-        TableBucket b1 = new TableBucket(otherTableId, 1);
+        TableBucket a0 = new TableBucket(otherTableId, 0);
+        TableBucket a1 = new TableBucket(otherTableId, 1);
+        TableBucket a2 = new TableBucket(otherTableId, 2);
+        TableBucket b0 = new TableBucket(DATA1_TABLE_ID, 0);
+        TableBucket b1 = new TableBucket(DATA1_TABLE_ID, 1);
         List<TableBucket> buckets = Arrays.asList(a0, a2, b0, b1, a1);
         Map<TableBucket, Long> offsets = new HashMap<>();
         buckets.forEach(bucket -> offsets.put(bucket, 0L));
@@ -184,7 +189,17 @@ public class LogFetcherTest {
         List<PbFetchLogReqForTable> tablesForLeader = requests.get(1).getTablesReqsList();
         assertThat(tablesForLeader)
                 .extracting(PbFetchLogReqForTable::getTableId)
-                .containsExactly(DATA1_TABLE_ID, otherTableId, DATA1_TABLE_ID);
+                .containsExactly(otherTableId, DATA1_TABLE_ID, otherTableId);
+        for (PbFetchLogReqForTable entry :
+                Arrays.asList(tablesForLeader.get(0), tablesForLeader.get(2))) {
+            assertThat(entry.isProjectionPushdownEnabled()).isTrue();
+            assertThat(entry.getProjectedFields()).containsExactly(1);
+            assertThat(
+                            PredicateMessageUtils.toPredicate(
+                                    entry.getFilterPredicate(), otherTable.getRowType()))
+                    .isEqualTo(filter);
+            assertThat(entry.getFilterSchemaId()).isEqualTo(otherTable.getSchemaId());
+        }
         assertThat(tablesForLeader.get(0).getBucketsReqsList())
                 .extracting(PbFetchLogReqForBucket::getBucketId)
                 .containsExactly(0);
