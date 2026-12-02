@@ -16,6 +16,9 @@
 # limitations under the License.
 #
 
+{{- /* The listener model, built once for this file. */}}
+{{- $model := include "fluss.listeners.model" . | fromYaml }}
+
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -98,7 +101,7 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.hostIP
-            {{- include "fluss.listeners.advertisedEnv" (dict "ctx" . "component" "coordinator") | trim | nindent 12 }}
+            {{- include "fluss.listeners.advertisedEnv" (dict "model" $model "component" "coordinator") | trim | nindent 12 }}
             {{- if (include "fluss.security.jaas.required" .) }}
             - name: FLUSS_ENV_JAVA_OPTS
               value: "-Djava.security.auth.login.config=/etc/fluss/conf/jaas.conf"
@@ -114,14 +117,7 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
           ports:
-            - name: internal
-              containerPort: {{ .Values.listeners.internal.port }}
-            - name: client
-              containerPort: {{ .Values.listeners.client.port }}
-            {{- if (include "fluss.listeners.external.enabled" .) }}
-            - name: external
-              containerPort: {{ include "fluss.listeners.external.port" . }}
-            {{- end }}
+            {{- include "fluss.listeners.containerPorts" $model | trim | nindent 12 }}
           command:
             - "/bin/sh"
             - "-c"
@@ -129,8 +125,12 @@ spec:
               export FLUSS_SERVER_ID=${POD_NAME##*-} && \
               cp /opt/conf/server.yaml $FLUSS_HOME/conf && \
 
-              BIND_LISTENERS="{{ include "fluss.listeners.bind" . }}" && \
-              ADVERTISED_LISTENERS="{{ include "fluss.listeners.advertised" (dict "ctx" . "component" "coordinator") }}" && \
+              BIND_LISTENERS="{{ include "fluss.listeners.bind" $model }}" && \
+              {{- $coordinatorOrdinal := include "fluss.listeners.ordinalSetup" (dict "model" $model "component" "coordinator") | trim }}
+              {{- if $coordinatorOrdinal }}
+              {{ $coordinatorOrdinal }} && \
+              {{- end }}
+              ADVERTISED_LISTENERS="{{ include "fluss.listeners.advertised" (dict "model" $model "component" "coordinator") }}" && \
 
               echo "" >> $FLUSS_HOME/conf/server.yaml && \
               echo "bind.listeners: ${BIND_LISTENERS}" >> $FLUSS_HOME/conf/server.yaml && \

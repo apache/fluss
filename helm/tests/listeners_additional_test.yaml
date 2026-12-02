@@ -1,0 +1,766 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+suite: additional in-cluster listener
+templates:
+  - templates/sts-tablet.yaml
+  - templates/sts-coordinator.yaml
+  - templates/svc-tablet.yaml
+  - templates/svc-coordinator.yaml
+  - templates/configmap.yaml
+tests:
+  - it: binds, advertises and exposes an in-cluster listener with a pass-through protocol
+    set:
+      listeners.additional.AUTH.port: 9126
+      security.additional.AUTH.protocol: TOKEN
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'BIND_LISTENERS="INTERNAL://\$\{POD_IP\}:9123, CLIENT://\$\{POD_IP\}:9124, AUTH://\$\{POD_IP\}:9126"'
+        template: templates/sts-tablet.yaml
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'ADVERTISED_LISTENERS="CLIENT://\$\{FLUSS_ADVERTISED_LISTENER_CLIENT\}, AUTH://\$\{FLUSS_ADVERTISED_LISTENER_AUTH\}"'
+        template: templates/sts-tablet.yaml
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'ADVERTISED_LISTENERS="CLIENT://\$\{FLUSS_ADVERTISED_LISTENER_CLIENT\}, AUTH://\$\{FLUSS_ADVERTISED_LISTENER_AUTH\}"'
+        template: templates/sts-coordinator.yaml
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            name: auth
+            containerPort: 9126
+        template: templates/sts-tablet.yaml
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            name: auth
+            containerPort: 9126
+        template: templates/sts-coordinator.yaml
+      - contains:
+          path: spec.ports
+          content:
+            name: auth
+            protocol: TCP
+            port: 9126
+            targetPort: auth
+        template: templates/svc-tablet.yaml
+      - contains:
+          path: spec.ports
+          content:
+            name: auth
+            protocol: TCP
+            port: 9126
+            targetPort: auth
+        template: templates/svc-coordinator.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_AUTH
+            value: $(POD_NAME).tablet-server-hs.$(POD_NAMESPACE).svc.cluster.local:9126
+        template: templates/sts-tablet.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_AUTH
+            value: $(POD_NAME).coordinator-server-hs.$(POD_NAMESPACE).svc.cluster.local:9126
+        template: templates/sts-coordinator.yaml
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: 'security\.protocol\.map: INTERNAL:PLAINTEXT,CLIENT:PLAINTEXT,AUTH:TOKEN'
+        template: templates/configmap.yaml
+      - notMatchRegex:
+          path: data["server.yaml"]
+          pattern: 'security\.sasl\.enabled\.mechanisms'
+        template: templates/configmap.yaml
+
+  - it: defaults the protocol to PLAINTEXT
+    set:
+      listeners.additional.AUTH.port: 9126
+    asserts:
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: 'security\.protocol\.map: INTERNAL:PLAINTEXT,CLIENT:PLAINTEXT,AUTH:PLAINTEXT'
+        template: templates/configmap.yaml
+
+  - it: does not write security.protocol.map without additional listeners or SASL
+    asserts:
+      - notMatchRegex:
+          path: data["server.yaml"]
+          pattern: 'security\.protocol\.map'
+        template: templates/configmap.yaml
+
+  - it: orders additional listeners by name after INTERNAL and CLIENT
+    set:
+      listeners.additional.ZETA.port: 9127
+      listeners.additional.AUTH.port: 9126
+      security.additional.ZETA.protocol: TOKEN
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'BIND_LISTENERS="INTERNAL://\$\{POD_IP\}:9123, CLIENT://\$\{POD_IP\}:9124, AUTH://\$\{POD_IP\}:9126, ZETA://\$\{POD_IP\}:9127"'
+        template: templates/sts-tablet.yaml
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: 'security\.protocol\.map: INTERNAL:PLAINTEXT,CLIENT:PLAINTEXT,AUTH:PLAINTEXT,ZETA:TOKEN'
+        template: templates/configmap.yaml
+
+  - it: derives a valid port name from a name with underscores
+    set:
+      listeners.additional.MY_AUTH.port: 9126
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            name: my-auth
+            containerPort: 9126
+        template: templates/sts-tablet.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_MY_AUTH
+            value: $(POD_NAME).tablet-server-hs.$(POD_NAMESPACE).svc.cluster.local:9126
+        template: templates/sts-tablet.yaml
+
+  - it: follows clusterDomain and unique resource names
+    release:
+      name: my-fluss
+    set:
+      clusterDomain: example.local
+      uniqueResourceNames: true
+      listeners.additional.AUTH.port: 9126
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_AUTH
+            value: $(POD_NAME).my-fluss-tablet-server-hs.$(POD_NAMESPACE).svc.example.local:9126
+        template: templates/sts-tablet.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_AUTH
+            value: $(POD_NAME).my-fluss-coordinator-server-hs.$(POD_NAMESPACE).svc.example.local:9126
+        template: templates/sts-coordinator.yaml
+
+  - it: allows an in-cluster listener with several coordinators
+    set:
+      coordinator.numberOfReplicas: 3
+      listeners.additional.AUTH.port: 9126
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'AUTH://\$\{FLUSS_ADVERTISED_LISTENER_AUTH\}'
+        template: templates/sts-coordinator.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_AUTH
+            value: $(POD_NAME).coordinator-server-hs.$(POD_NAMESPACE).svc.cluster.local:9126
+        template: templates/sts-coordinator.yaml
+
+---
+
+suite: additional listener sasl
+templates:
+  - templates/configmap.yaml
+  - templates/configmap-jaas-template.yaml
+  - templates/sts-tablet.yaml
+tests:
+  - it: renders a dedicated JAAS section and credentials for an in-cluster SASL listener
+    set:
+      listeners.additional.AUTH.port: 9126
+      security.additional.AUTH.sasl.mechanism: plain
+      security.additional.AUTH.sasl.plain.users:
+        - username: auth-user
+          password: auth-pass
+        - existingSecret:
+            name: fluss-auth-bob
+    asserts:
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: 'security\.protocol\.map: INTERNAL:PLAINTEXT,CLIENT:PLAINTEXT,AUTH:SASL'
+        template: templates/configmap.yaml
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: 'security\.sasl\.enabled\.mechanisms: PLAIN'
+        template: templates/configmap.yaml
+      - matchRegex:
+          path: data["jaas.conf"]
+          pattern: 'auth\.FlussServer \{\n\s+org\.apache\.fluss\.security\.auth\.sasl\.plain\.PlainLoginModule required\n\s+user_\$\{FLUSS_JAAS_AUTH_USERNAME_0\}="\$\{FLUSS_JAAS_AUTH_PASSWORD_0\}"\n\s+user_\$\{FLUSS_JAAS_AUTH_USERNAME_1\}="\$\{FLUSS_JAAS_AUTH_PASSWORD_1\}";'
+        template: templates/configmap-jaas-template.yaml
+      - contains:
+          path: spec.template.spec.initContainers[0].env
+          content:
+            name: FLUSS_JAAS_AUTH_USERNAME_0
+            value: auth-user
+        template: templates/sts-tablet.yaml
+      - contains:
+          path: spec.template.spec.initContainers[0].env
+          content:
+            name: FLUSS_JAAS_AUTH_PASSWORD_1
+            valueFrom:
+              secretKeyRef:
+                name: fluss-auth-bob
+                key: password
+        template: templates/sts-tablet.yaml
+
+  - it: mixes chart SASL and a pass-through protocol across listeners
+    set:
+      listeners.additional.AUTH.port: 9126
+      listeners.additional.EXTERNAL.port: 9125
+      listeners.additional.EXTERNAL.advertisedHost: fluss.example.com
+      tablet.listeners.additional.EXTERNAL.advertisedPorts: [31125, 31126, 31127]
+      security.additional.AUTH.protocol: TOKEN
+      security.additional.EXTERNAL.sasl.mechanism: plain
+      security.additional.EXTERNAL.sasl.plain.users:
+        - username: ext-user
+          password: ext-pass
+    asserts:
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: 'security\.protocol\.map: INTERNAL:PLAINTEXT,CLIENT:PLAINTEXT,AUTH:TOKEN,EXTERNAL:SASL'
+        template: templates/configmap.yaml
+      - notMatchRegex:
+          path: data["jaas.conf"]
+          pattern: 'auth\.FlussServer'
+        template: templates/configmap-jaas-template.yaml
+      - matchRegex:
+          path: data["jaas.conf"]
+          pattern: 'external\.FlussServer'
+        template: templates/configmap-jaas-template.yaml
+
+---
+
+suite: additional listener validation
+templates:
+  - templates/NOTES.txt
+tests:
+  - it: fails on a lower-case listener name
+    set:
+      listeners.additional.auth.port: 9126
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nlisteners.additional.auth: listener names must be upper case letters, digits and single underscores, start with a letter, and be at most 15 characters (they become Kubernetes port names)"
+
+  - it: fails on a listener name longer than 15 characters
+    set:
+      listeners.additional.AUTH_LISTENER_123.port: 9126
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nlisteners.additional.AUTH_LISTENER_123: listener names must be upper case letters, digits and single underscores, start with a letter, and be at most 15 characters (they become Kubernetes port names)"
+
+  - it: fails on a reserved listener name
+    set:
+      listeners.additional.CLIENT.port: 9126
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nlisteners.additional.CLIENT: CLIENT is reserved; configure it under listeners.client"
+
+  - it: fails when a listener has no port
+    set:
+      listeners.additional.AUTH: {}
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nlisteners.additional.AUTH.port must be set"
+
+  - it: fails when a listener port is not an integer
+    set:
+      listeners.additional.AUTH.port: "91x6"
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nlisteners.additional.AUTH.port must be an integer"
+
+  - it: fails on an unknown listener key
+    set:
+      listeners.additional.AUTH.port: 9126
+      listeners.additional.AUTH.advertiseHost: auth.example.com
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nlisteners.additional.AUTH.advertiseHost is not a known key; allowed: port, advertisedHost, advertisedPort"
+
+  - it: fails on an unknown tablet override key
+    set:
+      listeners.additional.AUTH.port: 9126
+      tablet.listeners.additional.AUTH.host: auth.example.com
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\ntablet.listeners.additional.AUTH.host is not a known key; allowed: advertisedHost, advertisedHosts, advertisedPort, advertisedPorts"
+
+  - it: fails on an unknown coordinator override key
+    set:
+      listeners.additional.AUTH.port: 9126
+      coordinator.listeners.additional.AUTH.host: auth.example.com
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\ncoordinator.listeners.additional.AUTH.host is not a known key; allowed: advertisedHost, advertisedPort"
+
+  - it: fails on an override for a listener that does not exist
+    set:
+      listeners.additional.AUTH.port: 9126
+      tablet.listeners.additional.AUHT.advertisedHost: auth.example.com
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\ntablet.listeners.additional.AUHT has no matching listeners.additional.AUHT"
+
+  - it: fails when an in-cluster listener sets only an advertised port
+    set:
+      listeners.additional.AUTH.port: 9126
+      listeners.additional.AUTH.advertisedPort: 30126
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nlisteners.additional.AUTH sets an advertised port but no advertisedHost; in-cluster listeners always advertise their bind port, so set an advertisedHost or remove the advertised port"
+
+  - it: fails when two additional listeners share a port
+    set:
+      listeners.additional.AUTH.port: 9126
+      listeners.additional.OTHER.port: 9126
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nlisteners AUTH and OTHER both use port 9126"
+
+  - it: fails when listeners.additional is not a map
+    set:
+      listeners.additional:
+        - name: AUTH
+          port: 9126
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nlisteners.additional must be a map keyed by listener name"
+
+  - it: fails on a listener name that starts with a digit
+    set:
+      listeners.additional.1EXTRA.port: 9126
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nlisteners.additional.1EXTRA: listener names must be upper case letters, digits and single underscores, start with a letter, and be at most 15 characters (they become Kubernetes port names)"
+
+  - it: fails on a listener name with a double underscore
+    set:
+      listeners.additional.A__B.port: 9126
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nlisteners.additional.A__B: listener names must be upper case letters, digits and single underscores, start with a letter, and be at most 15 characters (they become Kubernetes port names)"
+
+  - it: fails on INTERNAL as an additional listener name
+    set:
+      listeners.additional.INTERNAL.port: 9126
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nlisteners.additional.INTERNAL: INTERNAL is reserved; configure it under listeners.internal"
+
+  - it: fails when a listener's values are not a map
+    set:
+      listeners.additional.EXTRA: x
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nlisteners.additional.EXTRA must be a map with at least a port"
+
+  - it: fails when security.additional is not a map
+    set:
+      listeners.additional.EXTRA.port: 9126
+      security.additional: x
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nsecurity.additional must be a map keyed by listener name"
+
+  - it: fails when a listener's security values are not a map
+    set:
+      listeners.additional.EXTRA.port: 9126
+      security.additional.EXTRA: x
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nsecurity.additional.EXTRA must be a map with either sasl or protocol"
+
+  - it: fails when tablet.listeners.additional is not a map
+    set:
+      listeners.additional.EXTRA.port: 9126
+      tablet.listeners.additional: [x]
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\ntablet.listeners.additional must be a map keyed by listener name"
+
+  - it: fails when a coordinator override is not a map
+    set:
+      listeners.additional.EXTRA.port: 9126
+      coordinator.listeners.additional.EXTRA: x
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\ncoordinator.listeners.additional.EXTRA must be a map"
+
+  - it: fails when a listener port collides with the JMX port
+    set:
+      listeners.additional.EXTRA.port: 9250
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nlistener EXTRA port 9250 must differ from metrics.jmx.port"
+
+  - it: fails when clusterDomain is blank
+    set:
+      clusterDomain: "  "
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nclusterDomain must not be empty"
+
+  - it: fails when protocol is empty
+    set:
+      listeners.additional.EXTRA.port: 9126
+      security.additional.EXTRA.protocol: ""
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nsecurity.additional.EXTRA.protocol must not be empty"
+
+  - it: fails when protocol contains a colon
+    set:
+      listeners.additional.EXTRA.port: 9126
+      security.additional.EXTRA.protocol: "A:B"
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nsecurity.additional.EXTRA.protocol must not contain commas, colons or whitespace"
+
+  - it: fails when protocol contains whitespace
+    set:
+      listeners.additional.EXTRA.port: 9126
+      security.additional.EXTRA.protocol: "A B"
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nsecurity.additional.EXTRA.protocol must not contain commas, colons or whitespace"
+
+  - it: fails on an unknown security key
+    set:
+      listeners.additional.AUTH.port: 9126
+      security.additional.AUTH.protocl: TOKEN
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nsecurity.additional.AUTH.protocl is not a known key; allowed: sasl, protocol"
+
+  - it: fails when both sasl and protocol are set
+    set:
+      listeners.additional.AUTH.port: 9126
+      security.additional.AUTH.protocol: TOKEN
+      security.additional.AUTH.sasl.mechanism: plain
+      security.additional.AUTH.sasl.plain.users:
+        - username: auth-user
+          password: auth-pass
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nsecurity.additional.AUTH sets both sasl and protocol; set one of them"
+
+  - it: fails when protocol is SASL
+    set:
+      listeners.additional.AUTH.port: 9126
+      security.additional.AUTH.protocol: sasl
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nsecurity.additional.AUTH.protocol cannot be SASL; set security.additional.AUTH.sasl so the chart renders the listener's credentials"
+
+  - it: fails when protocol contains a separator
+    set:
+      listeners.additional.AUTH.port: 9126
+      security.additional.AUTH.protocol: "TOKEN,CLIENT:PLAINTEXT"
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nsecurity.additional.AUTH.protocol must not contain commas, colons or whitespace"
+
+  - it: fails when configurationOverrides sets security.protocol.map next to additional listeners
+    set:
+      listeners.additional.AUTH.port: 9126
+      configurationOverrides:
+        security.protocol.map: "INTERNAL:PLAINTEXT,CLIENT:PLAINTEXT"
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nconfigurationOverrides cannot set security.protocol.map while the chart writes it (chart-managed SASL or listeners.additional); set each listener's protocol through security.* values instead"
+
+  - it: allows security.protocol.map in configurationOverrides when the chart does not write it
+    set:
+      configurationOverrides:
+        security.protocol.map: "INTERNAL:PLAINTEXT,CLIENT:PLAINTEXT"
+    asserts:
+      - notFailedTemplate: {}
+
+---
+
+suite: advertised address publishing
+templates:
+  - templates/sts-tablet.yaml
+  - templates/sts-coordinator.yaml
+  - templates/configmap-jaas-template.yaml
+tests:
+  - it: publishes a shared out-of-cluster address once and advertises it through its env var
+    set:
+      tablet.numberOfReplicas: 1
+      listeners.additional.EXTERNAL.port: 9125
+      listeners.additional.EXTERNAL.advertisedHost: "${NODE_IP}"
+      listeners.additional.EXTERNAL.advertisedPort: 30125
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_EXTERNAL
+            value: $(NODE_IP):30125
+        template: templates/sts-tablet.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_EXTERNAL
+            value: $(NODE_IP):30125
+        template: templates/sts-coordinator.yaml
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'EXTERNAL://\$\{FLUSS_ADVERTISED_LISTENER_EXTERNAL\}'
+        template: templates/sts-tablet.yaml
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'eval '
+        template: templates/sts-tablet.yaml
+
+  - it: never picks a per-ordinal address for shared addresses or on the coordinator
+    set:
+      listeners.additional.EXTRA.port: 9126
+      listeners.additional.EXTERNAL.port: 9125
+      coordinator.listeners.additional.EXTERNAL.advertisedHost: coordinator.example.com
+      tablet.listeners.additional.EXTERNAL.advertisedHosts: [t0.example.com, t1.example.com, t2.example.com]
+    asserts:
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'eval '
+        template: templates/sts-coordinator.yaml
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'EXTRA_ADVERTISED_ADDRESS|CLIENT_ADVERTISED_ADDRESS'
+        template: templates/sts-tablet.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_EXTERNAL
+          any: true
+        template: templates/sts-tablet.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_EXTERNAL__1
+            value: t1.example.com:9125
+        template: templates/sts-tablet.yaml
+
+  - it: renders a port-forward listener with SASL and per-ordinal local ports
+    set:
+      listeners.additional.LOCAL.port: 9127
+      listeners.additional.LOCAL.advertisedHost: 127.0.0.1
+      coordinator.listeners.additional.LOCAL.advertisedPort: 19127
+      tablet.listeners.additional.LOCAL.advertisedPorts: [19128, 19129, 19130]
+      security.additional.LOCAL.sasl.mechanism: plain
+      security.additional.LOCAL.sasl.plain.users:
+        - username: dev
+          password: dev-pass
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_LOCAL__2
+            value: 127.0.0.1:19130
+        template: templates/sts-tablet.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_LOCAL
+            value: 127.0.0.1:19127
+        template: templates/sts-coordinator.yaml
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'LOCAL://\$LOCAL_ADVERTISED_ADDRESS'
+        template: templates/sts-tablet.yaml
+      - matchRegex:
+          path: data["jaas.conf"]
+          pattern: 'local\.FlussServer \{\n\s+org\.apache\.fluss\.security\.auth\.sasl\.plain\.PlainLoginModule required\n\s+user_\$\{FLUSS_JAAS_LOCAL_USERNAME_0\}="\$\{FLUSS_JAAS_LOCAL_PASSWORD_0\}";'
+        template: templates/configmap-jaas-template.yaml
+
+---
+
+suite: out-of-cluster per-ordinal validation
+templates:
+  - templates/NOTES.txt
+tests:
+  - it: fails when advertisedHosts values are not unique
+    set:
+      listeners.additional.EXTERNAL.port: 9125
+      coordinator.listeners.additional.EXTERNAL.advertisedHost: c.example.com
+      tablet.listeners.additional.EXTERNAL.advertisedHosts: [a.example.com, a.example.com, b.example.com]
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\ntablet.listeners.additional.EXTERNAL.advertisedHosts values must be unique"
+
+  - it: fails when an advertisedHosts entry is empty
+    set:
+      listeners.additional.EXTERNAL.port: 9125
+      coordinator.listeners.additional.EXTERNAL.advertisedHost: c.example.com
+      tablet.listeners.additional.EXTERNAL.advertisedHosts: ["", b.example.com, c.example.com]
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\ntablet.listeners.additional.EXTERNAL.advertisedHosts[0] must not be empty"
+
+  - it: fails when advertisedPorts values are not unique
+    set:
+      listeners.additional.EXTERNAL.port: 9125
+      listeners.additional.EXTERNAL.advertisedHost: lb.example.com
+      tablet.listeners.additional.EXTERNAL.advertisedPorts: [31001, 31001, 31002]
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\ntablet.listeners.additional.EXTERNAL.advertisedPorts values must be unique"
+
+  - it: fails when advertisedPorts length does not match replica count
+    set:
+      listeners.additional.EXTERNAL.port: 9125
+      listeners.additional.EXTERNAL.advertisedHost: lb.example.com
+      tablet.listeners.additional.EXTERNAL.advertisedPorts: [31001, 31002]
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\ntablet.listeners.additional.EXTERNAL.advertisedPorts length must equal tablet.numberOfReplicas (3)"
+
+  - it: fails when an advertisedPorts entry is not an integer
+    set:
+      listeners.additional.EXTERNAL.port: 9125
+      listeners.additional.EXTERNAL.advertisedHost: lb.example.com
+      tablet.listeners.additional.EXTERNAL.advertisedPorts: [31001, x, 31003]
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\ntablet.listeners.additional.EXTERNAL.advertisedPorts[1] must be an integer"
+
+  - it: fails when advertisedPort and advertisedPorts are both set
+    set:
+      listeners.additional.EXTERNAL.port: 9125
+      listeners.additional.EXTERNAL.advertisedHost: lb.example.com
+      tablet.listeners.additional.EXTERNAL.advertisedPort: 30000
+      tablet.listeners.additional.EXTERNAL.advertisedPorts: [31001, 31002, 31003]
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\ntablet.listeners.additional.EXTERNAL.advertisedPort and advertisedPorts cannot both be set"
+
+  - it: fails when advertisedHost contains whitespace
+    set:
+      tablet.numberOfReplicas: 1
+      listeners.additional.EXTERNAL.port: 9125
+      listeners.additional.EXTERNAL.advertisedHost: "a b"
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nlisteners.additional.EXTERNAL.advertisedHost must be a hostname/IP or ${NODE_IP} (shell formulas are not supported)"
+
+  - it: fails when advertisedHost contains characters Fluss does not accept in an address
+    set:
+      tablet.numberOfReplicas: 1
+      listeners.additional.EXTERNAL.port: 9125
+      listeners.additional.EXTERNAL.advertisedHost: "a;b"
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nlisteners.additional.EXTERNAL.advertisedHost must be a hostname/IP or ${NODE_IP} (shell formulas are not supported)"
+
+  - it: warns when a pass-through protocol is plaintext in lower case
+    set:
+      tablet.numberOfReplicas: 1
+      listeners.additional.EXTERNAL.port: 9125
+      listeners.additional.EXTERNAL.advertisedHost: lb.example.com
+      security.additional.EXTERNAL.protocol: plaintext
+    asserts:
+      - matchRegexRaw:
+          pattern: 'listeners.additional.EXTERNAL advertises an out-of-cluster address with PLAINTEXT'
+
+---
+
+suite: shared and per-pod addresses
+templates:
+  - templates/sts-tablet.yaml
+  - templates/configmap.yaml
+  - templates/configmap-jaas-template.yaml
+tests:
+  - it: publishes and advertises CLIENT with zero tablet replicas, for pods added later
+    set:
+      tablet.numberOfReplicas: 0
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_CLIENT
+            value: $(POD_NAME).tablet-server-hs.$(POD_NAMESPACE).svc.cluster.local:9124
+        template: templates/sts-tablet.yaml
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'ADVERTISED_LISTENERS="CLIENT://\$\{FLUSS_ADVERTISED_LISTENER_CLIENT\}"'
+        template: templates/sts-tablet.yaml
+
+  - it: keeps a one-entry per-ordinal list per pod, so a pod beyond it stops at start
+    set:
+      tablet.numberOfReplicas: 1
+      listeners.additional.EXTERNAL.port: 9125
+      coordinator.listeners.additional.EXTERNAL.advertisedHost: c.example.com
+      tablet.listeners.additional.EXTERNAL.advertisedHosts: [t0.example.com]
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_EXTERNAL__0
+            value: t0.example.com:9125
+        template: templates/sts-tablet.yaml
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'EXTERNAL://\$EXTERNAL_ADVERTISED_ADDRESS'
+        template: templates/sts-tablet.yaml
+
+  - it: stops the start when a pod has no per-ordinal address
+    set:
+      listeners.additional.EXTERNAL.port: 9125
+      coordinator.listeners.additional.EXTERNAL.advertisedHost: c.example.com
+      tablet.listeners.additional.EXTERNAL.advertisedHosts: [t0.example.com, t1.example.com, t2.example.com]
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'if \[ -z "\$EXTERNAL_ADVERTISED_ADDRESS" \]; then echo "[^"]*" >&2; exit 1; fi'
+        template: templates/sts-tablet.yaml
+
+  - it: renders a bracketed IPv6 advertised host
+    set:
+      tablet.numberOfReplicas: 1
+      listeners.additional.EXTERNAL.port: 9125
+      listeners.additional.EXTERNAL.advertisedHost: "[fd00::1]"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_EXTERNAL
+            value: "[fd00::1]:9125"
+        template: templates/sts-tablet.yaml
+
+  - it: accepts an upper-case SASL mechanism on an additional listener
+    set:
+      listeners.additional.EXTRA.port: 9126
+      security.additional.EXTRA.sasl.mechanism: PLAIN
+      security.additional.EXTRA.sasl.plain.users:
+        - username: extra-user
+          password: extra-pass
+    asserts:
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: 'security\.protocol\.map: INTERNAL:PLAINTEXT,CLIENT:PLAINTEXT,EXTRA:SASL'
+        template: templates/configmap.yaml
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: 'security\.sasl\.enabled\.mechanisms: PLAIN'
+        template: templates/configmap.yaml
+      - matchRegex:
+          path: data["jaas.conf"]
+          pattern: 'extra\.FlussServer \{'
+        template: templates/configmap-jaas-template.yaml

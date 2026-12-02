@@ -183,19 +183,19 @@ The following table lists the configurable parameters of the Fluss chart, and th
 
 | Parameter | Description | Default |
 |-----------|-------------|---------|
-| `clusterDomain` | Kubernetes cluster domain used in chart-owned CLIENT advertised FQDNs | `cluster.local` |
+| `clusterDomain` | Kubernetes cluster domain used in chart-owned in-cluster advertised FQDNs | `cluster.local` |
 | `listeners.internal.port` | Internal communication port | `9123` |
 | `listeners.client.port` | Client port (in-cluster advertised address) | `9124` |
-| `listeners.external.enabled` | Bind an extra EXTERNAL listener so out-of-cluster clients can be advertised separately from in-cluster CLIENT | `false` |
-| `listeners.external.port` | Bind port for the extra listener (must differ from internal, client, and metrics ports) | `9125` |
-| `listeners.external.advertisedHost` | Shared advertised host for EXTERNAL (`hostname`/`IP` or `${NODE_IP}`; required when enabled unless overridden per component) | `""` |
-| `listeners.external.advertisedPort` | Shared advertised port for EXTERNAL (defaults to `listeners.external.port`) | `""` |
-| `coordinator.listeners.external.advertisedHost` | Coordinator EXTERNAL advertised host (overrides the shared host) | `""` |
-| `coordinator.listeners.external.advertisedPort` | Coordinator EXTERNAL advertised port | `""` |
-| `tablet.listeners.external.advertisedHost` | Shared EXTERNAL host for every tablet (overrides the shared host) | `""` |
-| `tablet.listeners.external.advertisedHosts` | Per-ordinal EXTERNAL hosts; length must equal `tablet.numberOfReplicas` | `[]` |
-| `tablet.listeners.external.advertisedPort` | Shared EXTERNAL port for every tablet | `""` |
-| `tablet.listeners.external.advertisedPorts` | Per-ordinal EXTERNAL ports; length must equal `tablet.numberOfReplicas` | `[]` |
+| `listeners.additional` | Extra listeners, keyed by listener name. See [Additional listeners](#additional-listeners) | `{}` |
+| `listeners.additional.<NAME>.port` | Bind port of the listener (required; must differ from every other listener and metrics port) | |
+| `listeners.additional.<NAME>.advertisedHost` | Advertised host (`hostname`/`IP` or `${NODE_IP}`). Setting a host, here or per component, makes the listener out-of-cluster, which requires `coordinator.numberOfReplicas: 1` | `""` |
+| `listeners.additional.<NAME>.advertisedPort` | Advertised port of an out-of-cluster listener (defaults to its bind port) | `""` |
+| `coordinator.listeners.additional.<NAME>.advertisedHost` | Coordinator advertised host (overrides the listener's host) | `""` |
+| `coordinator.listeners.additional.<NAME>.advertisedPort` | Coordinator advertised port | `""` |
+| `tablet.listeners.additional.<NAME>.advertisedHost` | Shared advertised host for every tablet (overrides the listener's host) | `""` |
+| `tablet.listeners.additional.<NAME>.advertisedHosts` | Per-ordinal tablet hosts; length must equal `tablet.numberOfReplicas` | `[]` |
+| `tablet.listeners.additional.<NAME>.advertisedPort` | Shared advertised port for every tablet | `""` |
+| `tablet.listeners.additional.<NAME>.advertisedPorts` | Per-ordinal tablet ports; length must equal `tablet.numberOfReplicas` | `[]` |
 
 ### Security Configuration
 
@@ -203,9 +203,10 @@ The following table lists the configurable parameters of the Fluss chart, and th
 |-----------|-------------|---------|
 | `security.client.sasl.mechanism` | Client listener SASL mechanism (`""`, `plain`) | `""` |
 | `security.internal.sasl.mechanism` | Internal listener SASL mechanism (`""`, `plain`) | `""` |
-| `security.external.sasl.mechanism` | EXTERNAL listener SASL mechanism (`""`, `plain`). Empty is PLAINTEXT (warns when EXTERNAL is enabled) | `""` |
+| `security.additional.<NAME>.sasl.mechanism` | SASL mechanism of an additional listener (`""`, `plain`) | `""` |
 | `security.client.sasl.plain.users` | Client listener username and password pairs for PLAIN | `[]` |
-| `security.external.sasl.plain.users` | EXTERNAL listener username and password pairs for PLAIN | `[]` |
+| `security.additional.<NAME>.sasl.plain.users` | Additional listener username and password pairs for PLAIN, same shape as `security.client.sasl.plain.users` | `[]` |
+| `security.additional.<NAME>.protocol` | Protocol of an additional listener, written to `security.protocol.map` as-is, for example one supplied by an authentication plugin. Set either this or `sasl` | `PLAINTEXT` |
 | `security.internal.sasl.plain.username` | Internal listener PLAIN username | `""` |
 | `security.internal.sasl.plain.password` | Internal listener PLAIN password | `""` |
 | `security.internal.sasl.plain.existingSecret` | Reference to a pre-existing Secret for internal SASL credentials | `{}` |
@@ -639,120 +640,13 @@ first.
 
 ### Network Configuration
 
-By default the chart supports **in-cluster clients only**.
+By default the chart supports **in-cluster clients only**. Every coordinator and tablet server binds these listeners on the pod IP:
 
-Each server binds `INTERNAL` (inter-broker) and `CLIENT` on the pod IP, and advertises `CLIENT` as the StatefulSet pod FQDN:
+- **`INTERNAL`** (port `9123` by default): server-to-server communication.
+- **`CLIENT`** (port `9124` by default): in-cluster client connections.
+- **Additional listeners** (none by default): see [Additional listeners](#additional-listeners).
 
-```
-CLIENT://<pod>.tablet-server-hs.<ns>.svc.<clusterDomain>:9124
-```
-
-`clusterDomain` defaults to `cluster.local`. Set it if your cluster uses a different DNS domain. The headless service name in that FQDN is `tablet-server-hs` (or `coordinator-server-hs`) unless `uniqueResourceNames` prefixes it.
-
-- **Internal port (9123)**: server-to-server communication
-- **Client port (9124)**: in-cluster client connections (chart-owned advertised FQDN)
-- **External port (9125)**: optional extra listener for out-of-cluster clients (disabled by default)
-
-`bind.listeners` and `advertised.listeners` are always written by the StatefulSet startup command. Do not set them in `configurationOverrides`.
-If an existing deployment still sets either key there, upgrade will fail with `VALUES VALIDATION` until those overrides are moved to `listeners.*`.
-
-#### Out-of-cluster clients
-
-A client bootstraps against the coordinator, then metadata redirects produce/fetch/lookup to each tablet's advertised address. In-cluster `CLIENT` FQDNs do not resolve outside the cluster, so exposing only the coordinator (a port-forward or a shared LoadBalancer) lets bootstrap succeed and writes fail.
-
-Enable a second `EXTERNAL` listener and bootstrap against that advertised address, not the in-cluster CLIENT DNS. Keep the default `CLIENT` advertised FQDN for in-cluster workloads (Flink, Spark, other pods).
-
-Each tablet must advertise a **unique** host or port. A single hostname for every replica cannot work: the client connects directly to the bucket leader. Uniqueness is configured with per-ordinal arrays (`advertisedHosts` / `advertisedPorts`), not shell formulas.
-
-EXTERNAL requires `coordinator.numberOfReplicas: 1`. A standby coordinator rejects metadata, and per-ordinal coordinator addresses are not supported yet, so several coordinators would all advertise one EXTERNAL address. The chart fails the render in that case.
-
-The chart does **not** create NodePort or LoadBalancer Services per pod. You still have to make the advertised addresses resolve and route to the right pod.
-
-Per-pod DNS (recommended):
-
-```yaml
-listeners:
-  external:
-    enabled: true
-    port: 9125
-coordinator:
-  listeners:
-    external:
-      advertisedHost: coordinator-server-0.fluss.example.com
-tablet:
-  listeners:
-    external:
-      advertisedHosts:
-        - tablet-server-0.fluss.example.com
-        - tablet-server-1.fluss.example.com
-        - tablet-server-2.fluss.example.com
-```
-
-Host IP + unique port (for example when you create per-pod NodePorts yourself). `${NODE_IP}` is the only runtime token accepted in `advertisedHost`:
-
-```yaml
-listeners:
-  external:
-    enabled: true
-    port: 9125
-    advertisedHost: "${NODE_IP}"
-tablet:
-  listeners:
-    external:
-      advertisedPorts: [30001, 30002, 30003]
-```
-
-Coordinator and tablet can override host/port independently when they must not share a value. Example for `kubectl port-forward` from a laptop (unique localhost ports; coordinator-server-0 and tablet-server-0 both have ordinal 0):
-
-```yaml
-listeners:
-  external:
-    enabled: true
-    port: 9125
-coordinator:
-  listeners:
-    external:
-      advertisedHost: "127.0.0.1"
-      advertisedPort: "9125"
-tablet:
-  listeners:
-    external:
-      advertisedHost: "127.0.0.1"
-      advertisedPorts: [9126, 9127, 9128]
-```
-
-Every pod listens on `listeners.external.port` (9125). The ports in `advertisedPorts` are on your machine, not on the pod:
-
-```bash
-kubectl port-forward pod/coordinator-server-0 9125:9125
-kubectl port-forward pod/tablet-server-0 9126:9125
-kubectl port-forward pod/tablet-server-1 9127:9125
-kubectl port-forward pod/tablet-server-2 9128:9125
-```
-
-Bootstrap the client at `127.0.0.1:9125`.
-
-EXTERNAL security is independent of CLIENT. Default is PLAINTEXT, which prints a `VALUES WARNING` when EXTERNAL is enabled. Set `security.external.sasl.mechanism` to `plain` and provide `security.external.sasl.plain.users`. To share credentials between CLIENT and EXTERNAL, point both listeners' user entries at the same `existingSecret`:
-
-```yaml
-security:
-  client:
-    sasl:
-      mechanism: plain
-      plain:
-        users:
-          - existingSecret: { name: fluss-sasl-alice }
-  external:
-    sasl:
-      mechanism: plain
-      plain:
-        users:
-          - existingSecret: { name: fluss-sasl-alice }
-```
-
-Setting `security.external.sasl.*` without `listeners.external.enabled: true` has no effect and also prints a `VALUES WARNING`. SASL/PLAIN without TLS sends credentials in cleartext; keep EXTERNAL on a trusted network.
-
-Custom bind ports:
+To use other bind ports:
 
 ```yaml
 listeners:
@@ -762,12 +656,204 @@ listeners:
     port: 9124
 ```
 
-Each server pod publishes the advertised address of the `INTERNAL` and `CLIENT` listeners as environment variables named `FLUSS_ADVERTISED_LISTENER_<LISTENER_NAME>`, with a `<host>:<port>` value. These are the addresses the server registers for the two listeners. The chart does not publish the `EXTERNAL` listener this way, because its address can depend on the pod ordinal. With the default listeners, `tablet-server-0` in namespace `fluss` gets:
+`CLIENT` advertises the StatefulSet pod FQDN:
 
 ```
-FLUSS_ADVERTISED_LISTENER_CLIENT=tablet-server-0.tablet-server-hs.fluss.svc.cluster.local:9124
-FLUSS_ADVERTISED_LISTENER_INTERNAL=<pod IP>:9123
+CLIENT://<pod>.tablet-server-hs.<ns>.svc.<clusterDomain>:9124
 ```
+
+`clusterDomain` defaults to `cluster.local`. Set it if your cluster uses a different DNS domain. The headless service name in that FQDN is `tablet-server-hs` (or `coordinator-server-hs`) unless `uniqueResourceNames` prefixes it.
+
+`bind.listeners` and `advertised.listeners` are always written by the StatefulSet startup command. Do not set them in `configurationOverrides`.
+If an existing deployment still sets either key there, upgrade will fail with `VALUES VALIDATION` until those overrides are moved to `listeners.*`.
+
+Each server pod publishes the address it advertises for every listener as `FLUSS_ADVERTISED_LISTENER_*` environment variables. To check the addresses a pod registers, describe the pod:
+
+```bash
+kubectl describe pod tablet-server-0
+```
+
+#### Additional listeners
+
+`listeners.additional` adds listeners next to `INTERNAL` and `CLIENT`, keyed by listener name. Names use upper case letters, digits and underscores, start with a letter, and have at most 15 characters, because the lower-case name becomes the Kubernetes port name (`MY_EXTRA` becomes `my-extra`). `INTERNAL` and `CLIENT` are reserved.
+
+For each additional listener, the chart binds it on every coordinator and tablet pod, adds a container port and a headless Service port, and writes its protocol to `security.protocol.map`. A client that bootstraps on a listener reaches every server through that same listener.
+
+Keys under `listeners.additional`, `security.additional` and `<component>.listeners.additional` are validated: unknown keys, and entries for a listener that does not exist, fail the render.
+
+##### Security
+
+The protocol of an additional listener comes from `security.additional.<NAME>`, independently of `CLIENT`:
+
+- No entry: `PLAINTEXT`. For an out-of-cluster listener, the chart prints a `VALUES WARNING`.
+- `sasl`: chart-managed SASL/PLAIN, with the same shape as `security.client.sasl`. The chart renders the listener's own JAAS section (`<name>.FlussServer`) from its `users`.
+- `protocol`: written to `security.protocol.map` as-is. Use it for a protocol supplied by an authentication plugin, and configure the plugin through `configurationOverrides`. `SASL` is rejected here; use `sasl` instead.
+
+Once any additional listener exists, the chart always writes `security.protocol.map`, so no listener falls back to `PLAINTEXT` by being left out of the map. For the same reason, `configurationOverrides` cannot set `security.protocol.map` while the chart writes it.
+
+To share credentials between listeners, point their user entries at the same `existingSecret`:
+
+```yaml
+listeners:
+  additional:
+    EXTERNAL:
+      port: 9125
+security:
+  client:
+    sasl:
+      mechanism: plain
+      plain:
+        users:
+          - existingSecret: { name: fluss-sasl-alice }
+  additional:
+    EXTERNAL:
+      sasl:
+        mechanism: plain
+        plain:
+          users:
+            - existingSecret: { name: fluss-sasl-alice }
+```
+
+SASL/PLAIN without TLS sends credentials in cleartext; keep out-of-cluster listeners on a trusted network.
+
+##### Example: in-cluster listener with an authentication plugin
+
+```yaml
+listeners:
+  additional:
+    EXTRA:
+      port: 9126
+security:
+  additional:
+    EXTRA:
+      protocol: MY_PLUGIN_PROTOCOL
+```
+
+`EXTRA` advertises each pod's in-cluster DNS name, like `CLIENT`, and the chart writes `security.protocol.map: INTERNAL:PLAINTEXT,CLIENT:PLAINTEXT,EXTRA:MY_PLUGIN_PROTOCOL`.
+
+##### Example: out-of-cluster listener with per-pod DNS
+
+This is the recommended setup. Each tablet gets its own DNS name, which you route to the pod, for example with a per-pod LoadBalancer:
+
+```yaml
+listeners:
+  additional:
+    EXTERNAL:
+      port: 9125
+security:
+  additional:
+    EXTERNAL:
+      sasl:
+        mechanism: plain
+        plain:
+          users:
+            - existingSecret: { name: fluss-sasl-alice }
+coordinator:
+  listeners:
+    additional:
+      EXTERNAL:
+        advertisedHost: coordinator-server-0.fluss.example.com
+tablet:
+  listeners:
+    additional:
+      EXTERNAL:
+        advertisedHosts:
+          - tablet-server-0.fluss.example.com
+          - tablet-server-1.fluss.example.com
+          - tablet-server-2.fluss.example.com
+```
+
+##### Example: clients on the node network, with node IPs and NodePorts
+
+For clients outside Kubernetes that can reach the nodes' IPs, for example from the same VPC, over a VPN, or on an on-premises network. Every pod advertises the IP of its node and a unique port, for example a per-pod NodePort you create yourself:
+
+```yaml
+listeners:
+  additional:
+    EXTERNAL:
+      port: 9125
+      advertisedHost: "${NODE_IP}"
+security:
+  additional:
+    EXTERNAL:
+      sasl:
+        mechanism: plain
+        plain:
+          users:
+            - existingSecret: { name: fluss-sasl-alice }
+coordinator:
+  listeners:
+    additional:
+      EXTERNAL:
+        advertisedPort: 30000
+tablet:
+  listeners:
+    additional:
+      EXTERNAL:
+        advertisedPorts: [30001, 30002, 30003]
+```
+
+##### Example: `kubectl port-forward` from a laptop
+
+The `FWD` listener advertises `127.0.0.1` with one local port per server. The coordinator and the tablets override the port independently, because `coordinator-server-0` and `tablet-server-0` both have ordinal 0:
+
+```yaml
+listeners:
+  additional:
+    FWD:
+      port: 9127
+      advertisedHost: "127.0.0.1"
+security:
+  additional:
+    FWD:
+      sasl:
+        mechanism: plain
+        plain:
+          users:
+            - username: dev
+              password: dev-pass
+coordinator:
+  listeners:
+    additional:
+      FWD:
+        advertisedPort: 19127
+tablet:
+  listeners:
+    additional:
+      FWD:
+        advertisedPorts: [19128, 19129, 19130]
+```
+
+`kubectl port-forward` delivers traffic to `127.0.0.1` inside the target pod, but Fluss listens only on the pod IP, so a port-forward straight to a Fluss pod is refused. Port-forward to a relay pod instead: it listens on all its interfaces and forwards each local port to one Fluss server.
+
+The relay below assumes the release runs in namespace `fluss` without `uniqueResourceNames`:
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fluss-fwd-relay
+  namespace: fluss
+spec:
+  containers:
+    - name: relay
+      image: alpine/socat:1.8.0.3
+      command:
+        - sh
+        - -c
+        - |
+          socat TCP-LISTEN:19127,fork,reuseaddr TCP:coordinator-server-0.coordinator-server-hs.fluss.svc.cluster.local:9127 &
+          socat TCP-LISTEN:19128,fork,reuseaddr TCP:tablet-server-0.tablet-server-hs.fluss.svc.cluster.local:9127 &
+          socat TCP-LISTEN:19129,fork,reuseaddr TCP:tablet-server-1.tablet-server-hs.fluss.svc.cluster.local:9127 &
+          socat TCP-LISTEN:19130,fork,reuseaddr TCP:tablet-server-2.tablet-server-hs.fluss.svc.cluster.local:9127 &
+          wait
+```
+
+```bash
+kubectl -n fluss port-forward pod/fluss-fwd-relay 19127 19128 19129 19130
+```
+
+Bootstrap the client at `127.0.0.1:19127`, with SASL/PLAIN user `dev`.
 
 ### Enabling Secure Connection
 
@@ -1055,7 +1141,7 @@ helm upgrade fluss ./helm -f values-new.yaml
 
 ### Listener configuration overrides
 
-`bind.listeners` and `advertised.listeners` in `configurationOverrides` fail the render. The chart writes both from `listeners.*`. Move any existing overrides there before upgrading, or the upgrade stops with `VALUES VALIDATION`.
+`bind.listeners` and `advertised.listeners` in `configurationOverrides` fail the render. The chart writes both from `listeners.*`. Move any existing overrides there before upgrading, or the upgrade stops with `VALUES VALIDATION`. The same applies to `security.protocol.map` whenever the chart writes it, that is with chart-managed SASL or any `listeners.additional` entry: set each listener's protocol through `security.*` values instead.
 
 ### Enabling unique resource names on an existing release
 
