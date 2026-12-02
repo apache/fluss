@@ -20,7 +20,6 @@ package org.apache.fluss.row;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.row.BinaryRow.BinaryRowFormat;
 import org.apache.fluss.row.array.BinaryArraySplicer;
-import org.apache.fluss.row.columnar.ColumnarRow;
 import org.apache.fluss.row.serializer.ArraySerializer;
 import org.apache.fluss.row.serializer.RowSerializer;
 import org.apache.fluss.types.DataType;
@@ -255,8 +254,111 @@ class VariantRowTest {
 
     @Test
     void testExistingRowImplementationRejectsUnsupportedVariant() {
-        assertThatThrownBy(() -> new ColumnarRow().getVariant(0))
+        InternalRow row = new LegacyRow();
+        assertThat(row.getInt(0)).isEqualTo(42);
+        assertThatThrownBy(() -> row.getVariant(0))
                 .isInstanceOf(UnsupportedOperationException.class)
-                .hasMessageContaining("VARIANT");
+                .hasMessage("VARIANT is not supported by " + LegacyRow.class.getName());
+    }
+
+    /** Implements the row interface as it existed before the default Variant accessor. */
+    private static class LegacyRow implements InternalRow {
+
+        private final GenericRow delegate = GenericRow.of(42);
+
+        @Override
+        public int getFieldCount() {
+            return delegate.getFieldCount();
+        }
+
+        @Override
+        public boolean isNullAt(int pos) {
+            return delegate.isNullAt(pos);
+        }
+
+        @Override
+        public boolean getBoolean(int pos) {
+            return delegate.getBoolean(pos);
+        }
+
+        @Override
+        public byte getByte(int pos) {
+            return delegate.getByte(pos);
+        }
+
+        @Override
+        public short getShort(int pos) {
+            return delegate.getShort(pos);
+        }
+
+        @Override
+        public int getInt(int pos) {
+            return delegate.getInt(pos);
+        }
+
+        @Override
+        public long getLong(int pos) {
+            return delegate.getLong(pos);
+        }
+
+        @Override
+        public float getFloat(int pos) {
+            return delegate.getFloat(pos);
+        }
+
+        @Override
+        public double getDouble(int pos) {
+            return delegate.getDouble(pos);
+        }
+
+        @Override
+        public BinaryString getChar(int pos, int length) {
+            return delegate.getChar(pos, length);
+        }
+
+        @Override
+        public BinaryString getString(int pos) {
+            return delegate.getString(pos);
+        }
+
+        @Override
+        public Decimal getDecimal(int pos, int precision, int scale) {
+            return delegate.getDecimal(pos, precision, scale);
+        }
+
+        @Override
+        public TimestampNtz getTimestampNtz(int pos, int precision) {
+            return delegate.getTimestampNtz(pos, precision);
+        }
+
+        @Override
+        public TimestampLtz getTimestampLtz(int pos, int precision) {
+            return delegate.getTimestampLtz(pos, precision);
+        }
+
+        @Override
+        public byte[] getBinary(int pos, int length) {
+            return delegate.getBinary(pos, length);
+        }
+
+        @Override
+        public byte[] getBytes(int pos) {
+            return delegate.getBytes(pos);
+        }
+
+        @Override
+        public InternalArray getArray(int pos) {
+            return delegate.getArray(pos);
+        }
+
+        @Override
+        public InternalMap getMap(int pos) {
+            return delegate.getMap(pos);
+        }
+
+        @Override
+        public InternalRow getRow(int pos, int numFields) {
+            return delegate.getRow(pos, numFields);
+        }
     }
 }

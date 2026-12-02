@@ -44,11 +44,21 @@ for SQL `NULL`, and `getVariant(pos).isNull()` for JSON `null` in a non-null fie
 Variant columns can be regular value columns in log and primary-key table schemas,
 but cannot be primary keys, bucket keys, or partition keys.
 
-Variant storage currently requires `table.log.format = COMPACTED`. Primary-key
-tables also require `table.kv.format = COMPACTED` (the default KV format).
+Variant storage supports `table.log.format = ARROW` (the default) or `COMPACTED`.
+Primary-key tables also require `table.kv.format = COMPACTED` (the default KV format).
 These restrictions also apply to Variant fields nested in ROW, ARRAY, and MAP
 types and are checked during table creation and schema alteration.
 
-INDEXED and ALIGNED rows do not support Variant. Arrow storage and native Flink,
-Spark, and lake format mappings remain separate follow-ups. Since the default
-log format is Arrow, specify COMPACTED explicitly when creating a Variant table.
+Before adding a Variant column, including a nested Variant field, to an existing
+Arrow table, upgrade all readers of that table to a version with Variant Arrow
+support. Readers without this support cannot read batches written with the new
+schema, even when they project only existing columns: the full source schema is
+converted before columns are pruned.
+
+INDEXED and ALIGNED rows do not support Variant. Arrow stores each complete value
+as an `arrow.parquet.variant` struct with binary `metadata` and `value` children.
+SQL `NULL` is represented by the struct validity bitmap, while JSON `null`
+remains an encoded value in a valid struct.
+
+Arrow storage does not yet support shredding or sub-field projection. Native
+Flink, Spark, and lake format mappings are not supported yet.
