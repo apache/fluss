@@ -288,17 +288,26 @@ mod ffi {
     }
 
     #[cfg(feature = "union_read")]
-    enum FfiUnionKind {
+    #[namespace = "fluss"]
+    #[repr(i32)]
+    enum UnionReadKind {
+        Snapshot,
         SnapshotTaskFinished,
         BucketSnapshot,
         BucketReady,
         SchemaChanged,
-        PartitionsDropped,
-        Snapshot,
         SnapshotFinished,
         Changes,
+        PartitionsDropped,
         TimedOut,
         Finished,
+    }
+
+    #[cfg(feature = "union_read")]
+    #[namespace = "fluss"]
+    extern "C++" {
+        include!("fluss.hpp");
+        type UnionReadKind;
     }
 
     #[cfg(feature = "union_read")]
@@ -320,17 +329,14 @@ mod ffi {
 
     #[cfg(feature = "union_read")]
     struct FfiUnionBatch {
-        table_id: i64,
-        partition_id: i64,
-        has_partition_id: bool,
-        bucket_id: i32,
+        bucket: FfiReaderBucket,
         changes: Vec<u8>,
         data: Box<UnionArrowBatch>,
     }
     #[cfg(feature = "union_read")]
     struct FfiUnionEvent {
         result: FfiResult,
-        kind: FfiUnionKind,
+        kind: UnionReadKind,
         task: String,
         bucket: FfiReaderBucket,
         captured_schema_id: i32,
@@ -354,6 +360,7 @@ mod ffi {
         offset: i64,
     }
 
+    #[derive(Default)]
     struct FfiReaderBucket {
         table_id: i64,
         has_partition_id: bool,

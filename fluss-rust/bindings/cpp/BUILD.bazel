@@ -61,15 +61,15 @@ _CARGO_VARIANT = select({
     "//conditions:default": "CARGO_FLAGS=; TARGET_SUBDIR=target",
 })
 
+_CARGO_INPUTS = glob(["src/**/*.rs", "src/**/*.hpp", "include/**/*.hpp"]) + [
+    "build.rs",
+    "Cargo.toml",
+    "//:cpp_cargo_inputs",
+]
+
 genrule(
     name = "cargo_build_debug",
-    srcs = glob([
-        "src/**/*.rs",
-        "src/**/*.hpp",
-        "include/**/*.hpp",
-        "build.rs",
-        "Cargo.toml",
-    ]),
+    srcs = _CARGO_INPUTS,
     outs = [
         "rust_lib_debug.a",
         "rust_bridge_cc_debug.cc",
@@ -132,13 +132,7 @@ genrule(
 
 genrule(
     name = "cargo_build_release",
-    srcs = glob([
-        "src/**/*.rs",
-        "src/**/*.hpp",
-        "include/**/*.hpp",
-        "build.rs",
-        "Cargo.toml",
-    ]),
+    srcs = _CARGO_INPUTS,
     outs = [
         "rust_lib_release.a",
         "rust_bridge_cc_release.cc",

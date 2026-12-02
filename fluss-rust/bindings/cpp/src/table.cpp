@@ -964,7 +964,8 @@ ScanRecord ScanRecords::RecordAt(size_t bucket, size_t rec_idx) const {
                       RowView(data_, bucket, rec_idx)};
 }
 
-static TableBucket to_table_bucket(const ffi::FfiBucketInfo& g) {
+template <typename Bucket>
+static TableBucket to_table_bucket(const Bucket& g) {
     return TableBucket{g.table_id, g.bucket_id,
                        g.has_partition_id ? std::optional<int64_t>(g.partition_id) : std::nullopt};
 }
@@ -1427,14 +1428,17 @@ Result TableLookup::CreateLookuper(Lookuper& out) {
 TableScan::TableScan(ffi::Table* table) noexcept : table_(table) {}
 
 TableScan& TableScan::ProjectByIndex(std::vector<size_t> column_indices) {
-    has_projection_ = true;
     projection_ = std::move(column_indices);
     name_projection_.clear();
+    if (projection_.empty()) {
+        projection_.resize(1);
+        name_projection_.resize(1);
+    }
     return *this;
 }
 
 TableScan& TableScan::ProjectByName(std::vector<std::string> column_names) {
-    has_projection_ = true;
+    if (column_names.empty()) return ProjectByIndex({});
     name_projection_ = std::move(column_names);
     projection_.clear();
     return *this;
@@ -1445,7 +1449,15 @@ TableScan& TableScan::Filter(Predicate predicate) {
     return *this;
 }
 
-std::vector<size_t> TableScan::ResolveNameProjection() const {
+bool TableScan::HasEmptyProjection() const {
+    // Named and indexed projections are mutually exclusive. Populating both marks an
+    // explicit zero-column projection without extending the public TableScan layout.
+    return !projection_.empty() && !name_projection_.empty();
+}
+
+std::vector<size_t> TableScan::ResolveProjection() const {
+    if (HasEmptyProjection()) return {};
+    if (name_projection_.empty()) return projection_;
     auto ffi_info = table_->get_table_info_from_table();
     const auto& columns = ffi_info.schema.columns;
 
@@ -1534,7 +1546,7 @@ Result TableScan::DoCreateScanner(LogScanner& out, bool is_record_batch) {
     }
 
     try {
-        auto resolved_indices = !name_projection_.empty() ? ResolveNameProjection() : projection_;
+        auto resolved_indices = ResolveProjection();
         rust::Vec<size_t> rust_indices;
         for (size_t idx : resolved_indices) {
             rust_indices.push_back(idx);
@@ -1548,7 +1560,7 @@ Result TableScan::DoCreateScanner(LogScanner& out, bool is_record_batch) {
         }
         return result;
     } catch (const std::exception& e) {
-        // ResolveNameProjection() may throw
+        // ResolveProjection() may throw
         return utils::make_client_error(e.what());
     }
 }
@@ -1593,7 +1605,7 @@ Result TableScan::CreateBucketBatchScanner(const TableBucket& bucket, BatchScann
     }
 
     try {
-        auto resolved_indices = !name_projection_.empty() ? ResolveNameProjection() : projection_;
+        auto resolved_indices = ResolveProjection();
         rust::Vec<size_t> rust_indices;
         for (size_t idx : resolved_indices) {
             rust_indices.push_back(idx);
@@ -1608,7 +1620,7 @@ Result TableScan::CreateBucketBatchScanner(const TableBucket& bucket, BatchScann
         }
         return result;
     } catch (const std::exception& e) {
-        // ResolveNameProjection() may throw
+        // ResolveProjection() may throw
         return utils::make_client_error(e.what());
     }
 }
@@ -2478,13 +2490,15 @@ Result TableScan::OpenUnionReader(const std::vector<uint8_t>& ctx, bool streamin
             "Bootstrap concurrency and discovery interval must be positive");
     opts.bootstrap_concurrency = options.bootstrap_concurrency.value_or(0);
     opts.discovery_interval_ms = options.partition_discovery_interval_ms.value_or(0);
-    opts.has_projection = has_projection_;
+    opts.has_projection = !projection_.empty() || !name_projection_.empty();
     try {
         for (const auto& token : completed_tasks)
             opts.completed_tasks.push_back(rust::String(token));
         opts.predicate = EncodePredicate().nodes;
-        for (auto index : projection_) opts.projection.push_back(index);
-        for (const auto& name : name_projection_) opts.names.push_back(rust::String(name));
+        if (!HasEmptyProjection()) {
+            for (auto index : projection_) opts.projection.push_back(index);
+            for (const auto& name : name_projection_) opts.names.push_back(rust::String(name));
+        }
         for (const auto& [k, v] : options.catalog_properties)
             opts.properties.push_back({rust::String(k), rust::String(v)});
     } catch (const std::invalid_argument& e) {
@@ -2510,6 +2524,14 @@ void UnionReadReader::Deleter::operator()(ffi::UnionReader* ptr) const noexcept 
     ffi::delete_union_reader(ptr);
 }
 
+static Result import_union_batch(ArrowArray& data, ArrowSchema& schema,
+                                 std::shared_ptr<arrow::RecordBatch>& out) {
+    auto batch = arrow::ImportRecordBatch(&data, &schema);
+    if (!batch.ok()) return utils::make_client_error(batch.status().ToString());
+    out = std::move(batch).ValueOrDie();
+    return utils::make_ok();
+}
+
 Result UnionReadReader::Next(int64_t timeout_ms, UnionReadEvent& out) {
     if (!reader_) return utils::make_client_error("UnionRead reader not available");
     if (timeout_ms < 0) return utils::make_client_error("Negative UnionRead timeout");
@@ -2520,75 +2542,40 @@ Result UnionReadReader::Next(int64_t timeout_ms, UnionReadEvent& out) {
     auto result = utils::from_ffi_result(event.result);
     if (!result.Ok()) return result;
     UnionReadEvent next;
+    next.kind = event.kind;
+    next.task_token = std::string(event.task);
     switch (event.kind) {
-        case ffi::FfiUnionKind::Snapshot:
-        case ffi::FfiUnionKind::BucketSnapshot: {
-            auto imported = arrow::ImportRecordBatch(&array, &schema);
-            if (!imported.ok()) return utils::make_client_error(imported.status().ToString());
-            next.snapshot = std::move(imported).ValueOrDie();
-            if (event.kind == ffi::FfiUnionKind::BucketSnapshot) {
-                next.kind = UnionReadKind::BucketSnapshot;
-                const auto& b = event.bucket;
-                next.bucket = TableBucket{
-                    b.table_id, b.bucket_id,
-                    b.has_partition_id ? std::optional<int64_t>(b.partition_id) : std::nullopt};
-            } else {
-                next.kind = UnionReadKind::Snapshot;
-                next.task_token = std::string(event.task);
-            }
+        case UnionReadKind::Snapshot:
+        case UnionReadKind::BucketSnapshot: {
+            auto status = import_union_batch(array, schema, next.snapshot);
+            if (!status.Ok()) return status;
+            if (event.kind == UnionReadKind::BucketSnapshot)
+                next.bucket = to_table_bucket(event.bucket);
             break;
         }
-        case ffi::FfiUnionKind::SnapshotTaskFinished:
-            next.kind = UnionReadKind::SnapshotTaskFinished;
-            next.task_token = std::string(event.task);
-            break;
-        case ffi::FfiUnionKind::BucketReady:
-            next.kind = UnionReadKind::BucketReady;
-            break;
-        case ffi::FfiUnionKind::SchemaChanged:
-            next.kind = UnionReadKind::SchemaChanged;
+        case UnionReadKind::SchemaChanged:
             next.captured_schema_id = event.captured_schema_id;
             next.observed_schema_id = event.observed_schema_id;
             break;
-        case ffi::FfiUnionKind::SnapshotFinished:
-            next.kind = UnionReadKind::SnapshotFinished;
-            break;
-        case ffi::FfiUnionKind::Changes:
-            next.kind = UnionReadKind::Changes;
+        case UnionReadKind::Changes:
             for (const auto& b : event.changes) {
                 ArrowArray data{};
                 ArrowSchema type{};
                 auto status = utils::from_ffi_result(b.data->export_union_batch(
                     reinterpret_cast<size_t>(&data), reinterpret_cast<size_t>(&type)));
                 if (!status.Ok()) return status;
-                auto batch = arrow::ImportRecordBatch(&data, &type);
-                if (!batch.ok()) return utils::make_client_error(batch.status().ToString());
-                UnionReadChangeBatch change{
-                    {b.table_id, b.bucket_id,
-                     b.has_partition_id ? std::optional<int64_t>(b.partition_id) : std::nullopt},
-                    std::move(batch).ValueOrDie(),
-                    {}};
+                UnionReadChangeBatch change{to_table_bucket(b.bucket), nullptr, {}};
+                status = import_union_batch(data, type, change.batch);
+                if (!status.Ok()) return status;
                 for (auto kind : b.changes)
                     change.change_types.push_back(static_cast<ChangeType>(kind));
                 next.changes.push_back(std::move(change));
             }
             break;
-        case ffi::FfiUnionKind::PartitionsDropped:
-            next.kind = UnionReadKind::PartitionsDropped;
-            break;
-        case ffi::FfiUnionKind::TimedOut:
-            next.kind = UnionReadKind::TimedOut;
-            break;
-        case ffi::FfiUnionKind::Finished:
-            next.kind = UnionReadKind::Finished;
+        default:
             break;
     }
-    for (const auto& o : event.offsets) {
-        next.next_offsets.push_back(
-            {{o.table_id, o.bucket_id,
-              o.has_partition_id ? std::optional<int64_t>(o.partition_id) : std::nullopt},
-             o.offset});
-    }
+    for (const auto& o : event.offsets) next.next_offsets.push_back({to_table_bucket(o), o.offset});
     if (next.kind == UnionReadKind::SnapshotFinished)
         next.checkpoint = UnionReadCheckpoint{event.view_digest, std::move(next.next_offsets)};
     out = std::move(next);

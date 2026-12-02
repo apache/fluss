@@ -72,39 +72,17 @@ FetchContent_MakeAvailable(fluss-cpp)
 target_link_libraries(your_target PRIVATE fluss_cpp)
 ```
 
-**Option 2: Manual Integration**
+**Option 2: Local checkout**
 
-Copy the build artifacts and configure CMake:
-
-```cmake
-find_package(Arrow REQUIRED)
-
-add_library(fluss_cpp STATIC IMPORTED)
-set_target_properties(fluss_cpp PROPERTIES
-    IMPORTED_LOCATION ${CMAKE_SOURCE_DIR}/lib/libfluss_cpp.a
-    INTERFACE_INCLUDE_DIRECTORIES ${CMAKE_SOURCE_DIR}/include
-)
-
-target_link_libraries(your_target
-    PRIVATE
-    fluss_cpp
-    Arrow::arrow_shared
-    ${CMAKE_DL_LIBS}
-    Threads::Threads
-)
-
-# On macOS, also link these frameworks
-if(APPLE)
-    target_link_libraries(your_target PRIVATE
-        "-framework CoreFoundation"
-        "-framework Security"
-    )
-endif()
-```
-
-**Option 3: Subdirectory**
+Link the SDK target so the compile definitions, Rust archive and platform libraries match
+the selected UnionRead build.
 
 ```cmake
 add_subdirectory(vendor/fluss-rust/bindings/cpp)
 target_link_libraries(your_target PRIVATE fluss_cpp)
 ```
+
+If you distribute prebuilt archives, ship both the CMake wrapper and Cargo static library
+(both are named `libfluss_cpp.a` in their respective build directories). Use the example's
+link command from `cmake --build <build-dir> --verbose` for the platform libraries, and
+define `FLUSS_ENABLE_UNION_READ` for consumers only when the archives include UnionRead.

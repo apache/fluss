@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use fcore::metadata::TableBucket;
 use fluss_lake::{
     BootstrapTask, FlussLakeError, FlussLakeTable, UnionReadCheckpoint, UnionReadEvent,
 };
@@ -181,17 +182,12 @@ impl UnionReader {
         array: usize,
         schema: usize,
     ) -> ffi::FfiUnionEvent {
-        use ffi::FfiUnionKind as Kind;
+        use ffi::UnionReadKind as Kind;
         let mut out = ffi::FfiUnionEvent {
             result: ok_result(),
             kind: Kind::Finished,
             task: String::new(),
-            bucket: ffi::FfiReaderBucket {
-                table_id: 0,
-                has_partition_id: false,
-                partition_id: 0,
-                bucket_id: 0,
-            },
+            bucket: Default::default(),
             captured_schema_id: 0,
             observed_schema_id: 0,
             offsets: vec![],
@@ -229,12 +225,7 @@ impl UnionReader {
                 }
                 UnionReadEvent::BucketSnapshot { bucket, batch } => {
                     out.kind = Kind::BucketSnapshot;
-                    out.bucket = ffi::FfiReaderBucket {
-                        table_id: bucket.table_id(),
-                        has_partition_id: bucket.partition_id().is_some(),
-                        partition_id: bucket.partition_id().unwrap_or_default(),
-                        bucket_id: bucket.bucket_id(),
-                    };
+                    out.bucket = (&bucket).into();
                     out.result = UnionArrowBatch(batch).export_union_batch(array, schema);
                 }
                 UnionReadEvent::BucketReady {
@@ -252,28 +243,18 @@ impl UnionReader {
                 UnionReadEvent::SnapshotFinished(cp) => {
                     out.kind = Kind::SnapshotFinished;
                     out.view_digest = cp.view_digest;
-                    out.offsets = cp
-                        .next_offsets
-                        .into_iter()
-                        .map(|(b, o)| offset(&b, o))
-                        .collect();
+                    out.offsets = ffi_offsets(cp.next_offsets);
                 }
                 UnionReadEvent::Changes {
                     batches,
                     next_offsets,
                 } => {
                     out.kind = Kind::Changes;
-                    out.offsets = next_offsets
-                        .into_iter()
-                        .map(|(b, o)| offset(&b, o))
-                        .collect();
+                    out.offsets = ffi_offsets(next_offsets);
                     out.changes = batches
                         .into_iter()
                         .map(|c| ffi::FfiUnionBatch {
-                            table_id: c.bucket.table_id(),
-                            partition_id: c.bucket.partition_id().unwrap_or_default(),
-                            has_partition_id: c.bucket.partition_id().is_some(),
-                            bucket_id: c.bucket.bucket_id(),
+                            bucket: (&c.bucket).into(),
                             changes: c
                                 .change_types
                                 .unwrap_or_default()
@@ -286,7 +267,7 @@ impl UnionReader {
                 }
                 UnionReadEvent::PartitionsDropped(offsets) => {
                     out.kind = Kind::PartitionsDropped;
-                    out.offsets = offsets.into_iter().map(|(b, o)| offset(&b, o)).collect();
+                    out.offsets = ffi_offsets(offsets);
                 }
                 _ => out.result = client_err("Unsupported Rust UnionRead event".into()),
             },
@@ -295,7 +276,22 @@ impl UnionReader {
     }
 }
 
-fn offset(b: &fcore::metadata::TableBucket, o: i64) -> ffi::FfiReaderStopOffset {
+impl From<&TableBucket> for ffi::FfiReaderBucket {
+    fn from(b: &TableBucket) -> Self {
+        Self {
+            table_id: b.table_id(),
+            has_partition_id: b.partition_id().is_some(),
+            partition_id: b.partition_id().unwrap_or_default(),
+            bucket_id: b.bucket_id(),
+        }
+    }
+}
+
+fn ffi_offsets(offsets: HashMap<TableBucket, i64>) -> Vec<ffi::FfiReaderStopOffset> {
+    offsets.into_iter().map(|(b, o)| offset(&b, o)).collect()
+}
+
+fn offset(b: &TableBucket, o: i64) -> ffi::FfiReaderStopOffset {
     ffi::FfiReaderStopOffset {
         table_id: b.table_id(),
         has_partition_id: b.partition_id().is_some(),

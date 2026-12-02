@@ -1952,7 +1952,7 @@ struct UnionReadOptions {
     std::optional<int64_t> partition_discovery_interval_ms;
 };
 
-enum class UnionReadKind {
+enum class UnionReadKind : int32_t {
     Snapshot,
     SnapshotTaskFinished,
     BucketSnapshot,
@@ -2083,7 +2083,8 @@ class TableScan {
     friend class Table;
     explicit TableScan(ffi::Table* table) noexcept;
 
-    std::vector<size_t> ResolveNameProjection() const;
+    bool HasEmptyProjection() const;
+    std::vector<size_t> ResolveProjection() const;
     Result DoCreateScanner(LogScanner& out, bool is_record_batch);
     struct EncodedPredicate;
     EncodedPredicate EncodePredicate() const;
@@ -2098,7 +2099,6 @@ class TableScan {
     std::vector<std::string> name_projection_;
     std::optional<Predicate> predicate_;
     std::optional<int32_t> limit_;
-    bool has_projection_{false};
 };
 
 class WriteResult {
