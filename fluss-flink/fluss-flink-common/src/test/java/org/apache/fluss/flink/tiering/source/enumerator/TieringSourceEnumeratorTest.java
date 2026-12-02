@@ -506,7 +506,7 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
 
     @Test
     void testTableIsReportedWithEpochOfCoordinatorThatAssignedIt() throws Throwable {
-        TablePath tablePath = TablePath.of(DEFAULT_DB, "tiering-test-coordinator-epoch");
+        TablePath tablePath = tableNames.tablePath(DEFAULT_DB, "tiering-test-coordinator-epoch");
         long tableId = createTable(tablePath, DEFAULT_LOG_TABLE_DESCRIPTOR);
         int coordinatorEpoch =
                 coordinatorGateway

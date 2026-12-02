@@ -501,8 +501,8 @@ public class TieringSourceEnumerator
                                         tieringTable.getTablePath().getTableName()));
                 tieringTableEpochs.put(lakeTieringInfo.f0, lakeTieringInfo.f1);
                 // the coordinator may have changed since this tiering service registered
-                this.flussCoordinatorEpoch = heartbeatResponse.getCoordinatorEpoch();
-                tableCoordinatorEpochs.put(lakeTieringInfo.f0, flussCoordinatorEpoch);
+                tableCoordinatorEpochs.put(
+                        lakeTieringInfo.f0, heartbeatResponse.getCoordinatorEpoch());
                 LOG.info("Tiering table {} has been requested.", lakeTieringInfo);
             } else {
                 LOG.info("No available Tiering table found, will poll later.");
