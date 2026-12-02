@@ -851,7 +851,7 @@ mod tests {
         let mut credentials = manager.subscribe_for_download();
         let server = tokio::spawn(async move {
             let mut stream =
-                accept_handshake(listener, ServerType::TabletServer, &[token_api]).await;
+                accept_handshake(&listener, ServerType::TabletServer, &[token_api]).await;
             serve_error(&mut stream, token_api, FlussError::SecurityTokenException).await;
         });
 
@@ -881,7 +881,7 @@ mod tests {
         let (allow_success, observed_failure) = oneshot::channel();
         let server = tokio::spawn(async move {
             let mut stream =
-                accept_handshake(listener, ServerType::TabletServer, &[token_api]).await;
+                accept_handshake(&listener, ServerType::TabletServer, &[token_api]).await;
             serve_error(&mut stream, token_api, FlussError::NetworkException).await;
             observed_failure.await.unwrap();
             serve_success(
