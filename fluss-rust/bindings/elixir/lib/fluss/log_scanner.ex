@@ -43,7 +43,9 @@ defmodule Fluss.LogScanner do
 
   alias Fluss.Native
 
-  @type t :: reference()
+  @type t :: reference() | {:consumer, reference()}
+  @type bucket :: {integer(), integer() | nil, non_neg_integer()}
+  @type saved_offset :: {non_neg_integer(), String.t() | nil}
   @type record :: %{atom() => term()}
 
   @spec new(Fluss.Table.t()) :: {:ok, t()} | {:error, Fluss.Error.t()}
@@ -54,6 +56,40 @@ defmodule Fluss.LogScanner do
     end
   end
 
+  @doc "Creates a consumer scanner for explicit commits. Requires :group_id; :timeout_ms defaults to 30_000."
+  def new(table, opts) do
+    opts = Keyword.validate!(opts, [:group_id, timeout_ms: 30_000])
+
+    Native.consumer_scanner_new(table, %{
+      group_id: Keyword.fetch!(opts, :group_id),
+      timeout_ms: opts[:timeout_ms]
+    })
+    |> Native.await_nif()
+    |> wrap_consumer()
+  end
+
+  defp wrap_consumer({:ok, ref}), do: {:ok, {:consumer, ref}}
+  defp wrap_consumer(error), do: error
+
+  @doc "Resumes the configured group on poll. Missing offsets start at earliest."
+  def subscribe_from_committed({:consumer, scanner}, buckets) do
+    Native.consumer_scanner_subscribe_from_committed(scanner, buckets) |> Native.await_nif()
+  end
+
+  @doc """
+  Captures offsets immediately and returns a reference; receive `{ref, {:ok, result}}`.
+  Inspect `result.request.status` and every `result.buckets` entry. Status is
+  `:success`, `:rejected`, `:unknown`, or `:needs_recovery`. Offsets are a list of
+  `{bucket, {next_offset, metadata_or_nil}}`, or nil for all delivered positions.
+  A later poll or commit delivers the reply; use commit_sync to wait without polling.
+  """
+  def commit_async({:consumer, scanner}, offsets \\ nil),
+    do: Native.consumer_scanner_commit(scanner, offsets, false)
+
+  @doc "Waits for the ordered commit. After processing the last batch, call this before shutdown."
+  def commit_sync({:consumer, scanner}, offsets \\ nil),
+    do: Native.consumer_scanner_commit(scanner, offsets, true) |> Native.await_nif()
+
   @spec new!(Fluss.Table.t()) :: t()
   def new!(table) do
     case new(table) do
@@ -62,7 +98,10 @@ defmodule Fluss.LogScanner do
     end
   end
 
-  @spec subscribe(t(), integer(), integer()) :: :ok | {:error, Fluss.Error.t()}
+  @spec subscribe(t(), integer() | bucket(), integer()) :: :ok | {:error, Fluss.Error.t()}
+  def subscribe({:consumer, scanner}, bucket, offset),
+    do: Native.consumer_scanner_subscribe(scanner, bucket, offset) |> Native.await_nif()
+
   def subscribe(scanner, bucket, offset) do
     scanner
     |> Native.log_scanner_subscribe(bucket, offset)
@@ -72,14 +111,18 @@ defmodule Fluss.LogScanner do
   @doc """
   Subscribes to multiple buckets. Takes a list of `{bucket_id, offset}` tuples.
   """
-  @spec subscribe_buckets(t(), [{integer(), integer()}]) :: :ok | {:error, Fluss.Error.t()}
+  @spec subscribe_buckets(reference(), [{integer(), integer()}]) ::
+          :ok | {:error, Fluss.Error.t()}
   def subscribe_buckets(scanner, bucket_offsets) when is_list(bucket_offsets) do
     scanner
     |> Native.log_scanner_subscribe_buckets(bucket_offsets)
     |> Native.await_nif()
   end
 
-  @spec unsubscribe(t(), integer()) :: :ok | {:error, Fluss.Error.t()}
+  @spec unsubscribe(t(), integer() | bucket()) :: :ok | {:error, Fluss.Error.t()}
+  def unsubscribe({:consumer, scanner}, bucket),
+    do: Native.consumer_scanner_unsubscribe(scanner, bucket) |> Native.await_nif()
+
   def unsubscribe(scanner, bucket) do
     scanner
     |> Native.log_scanner_unsubscribe(bucket)
@@ -88,10 +131,15 @@ defmodule Fluss.LogScanner do
 
   @doc """
   Starts a non-blocking poll. Returns `:ok` immediately.
+  For consumer groups, receive and process each reply before polling or committing
+  again in the same process. Recreate the scanner after a failed delivery.
   Results arrive as `{:fluss_records, [record]}` or
   `{:fluss_poll_error, %Fluss.Error{}}`.
   """
   @spec poll(t(), non_neg_integer()) :: :ok
+  def poll({:consumer, scanner}, timeout_ms),
+    do: Native.consumer_scanner_poll(scanner, timeout_ms)
+
   def poll(scanner, timeout_ms),
     do: Native.log_scanner_poll(scanner, timeout_ms)
 end

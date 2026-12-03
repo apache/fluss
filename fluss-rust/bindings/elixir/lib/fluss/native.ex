@@ -23,6 +23,18 @@ defmodule Fluss.Native do
     crate: "fluss_nif",
     mode: if(Mix.env() == :prod, do: :release, else: :debug)
 
+  def consumer_scanner_new(_table, _options), do: :erlang.nif_error(:nif_not_loaded)
+
+  def consumer_scanner_subscribe_from_committed(_scanner, _buckets),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def consumer_scanner_subscribe(_scanner, _bucket, _offset),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def consumer_scanner_unsubscribe(_scanner, _bucket), do: :erlang.nif_error(:nif_not_loaded)
+  def consumer_scanner_commit(_scanner, _offsets, _sync), do: :erlang.nif_error(:nif_not_loaded)
+  def consumer_scanner_poll(_scanner, _timeout_ms), do: :erlang.nif_error(:nif_not_loaded)
+  def admin_get_consumer_offsets(_admin, _group, _buckets), do: :erlang.nif_error(:nif_not_loaded)
   # Connection
   def connection_new(_config), do: :erlang.nif_error(:nif_not_loaded)
 

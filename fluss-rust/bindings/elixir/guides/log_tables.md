@@ -74,3 +74,24 @@ Poll messages don't say which scanner they came from, so give each scanner its o
 and poll again only after the previous result arrives.
 
 Partitioned log tables can't be scanned yet.
+
+## Consumer groups and saved offsets
+
+```elixir
+{:ok, scanner} = Fluss.LogScanner.new(table, group_id: "orders")
+bucket = {table_info.table_id, nil, 0}
+:ok = Fluss.LogScanner.subscribe_from_committed(scanner, [bucket])
+:ok = Fluss.LogScanner.poll(scanner, 1_000)
+receive do
+  {:fluss_records, records} ->
+    Enum.each(records, &process/1)
+    {:ok, result} = Fluss.LogScanner.commit_sync(scanner)
+    true = result.request.status == :success
+    true = Enum.all?(result.buckets, fn {_, outcome} -> outcome.status == :success end)
+  {:fluss_poll_error, error} -> raise error
+end
+```
+
+Explicit commits take `[{bucket, {next_offset, metadata_or_nil}}]`; nil and empty metadata remain distinct. `commit_async/2` enqueues immediately and returns a reference for `{ref, {:ok, result}}`. A subsequent poll or commit delivers completed replies. Use commit_sync/2 when waiting for the final commit. Inspect `result.request` and every `result.buckets` outcome: statuses are `:success`, `:rejected`, `:unknown`, or `:needs_recovery`, with `:error_code` and `:message`. After a possibly late write, the scanner accepts a higher offset for that bucket or the same offset and metadata. An unsafe rewind returns `:needs_recovery`, even after a seek. A late write may cause replay.
+
+Read the saved next offsets with `Fluss.Admin.get_consumer_offsets/3`.

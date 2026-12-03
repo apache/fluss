@@ -53,6 +53,10 @@ mod ffi {
     unsafe extern "C++" {
         include!("write_callback.hpp");
 
+        include!("commit_callback.hpp");
+        type CommitCallback;
+        fn complete(self: Pin<&mut CommitCallback>, result: &mut FfiConsumerOffsetsResult);
+
         type WriteCallback;
 
         #[cxx_name = "Complete"]
@@ -111,6 +115,31 @@ mod ffi {
     struct FfiResult {
         error_code: i32,
         error_message: String,
+    }
+
+    struct FfiConsumerGroupOptions {
+        enabled: bool,
+        group_id: String,
+        timeout_ms: u64,
+    }
+    struct FfiConsumerOffset {
+        table_id: i64,
+        bucket_id: i32,
+        has_partition: bool,
+        partition_id: i64,
+        has_offset: bool,
+        offset: i64,
+        has_metadata: bool,
+        metadata: String,
+        result: FfiResult,
+        unknown: bool,
+    }
+
+    struct FfiConsumerOffsetsResult {
+        result: FfiResult,
+        unknown: bool,
+        needs_recovery: bool,
+        offsets: Vec<FfiConsumerOffset>,
     }
 
     struct FfiTablePath {
@@ -537,6 +566,7 @@ mod ffi {
             column_indices: Vec<usize>,
             predicate_nodes: Vec<FfiPredicateNode>,
             batch: bool,
+            group: FfiConsumerGroupOptions,
         ) -> FfiPtrResult;
         fn create_bucket_batch_scanner(
             self: &Table,
@@ -871,6 +901,28 @@ mod ffi {
         ) -> Result<Box<ValueInner>>;
 
         // LogScanner
+        fn subscribe_from_committed(
+            self: &LogScanner,
+            buckets: Vec<FfiConsumerOffset>,
+        ) -> FfiResult;
+        fn get_consumer_offsets(
+            self: &Admin,
+            group_id: &str,
+            buckets: Vec<FfiConsumerOffset>,
+        ) -> FfiConsumerOffsetsResult;
+        fn delivered(self: &LogScanner);
+        fn close_log_scanner(scanner: Box<LogScanner>) -> FfiResult;
+        fn begin_commit(
+            self: &LogScanner,
+            current: bool,
+            offsets: Vec<FfiConsumerOffset>,
+            callback: UniquePtr<CommitCallback>,
+        ) -> FfiResult;
+        fn commit_sync(
+            self: &LogScanner,
+            current: bool,
+            offsets: Vec<FfiConsumerOffset>,
+        ) -> FfiConsumerOffsetsResult;
         unsafe fn delete_log_scanner(scanner: *mut LogScanner);
         fn subscribe(self: &LogScanner, bucket_id: i32, start_offset: i64) -> FfiResult;
         fn subscribe_buckets(
@@ -1063,6 +1115,7 @@ enum ScannerKind {
 }
 
 pub struct LogScanner {
+    delivery_pending: Option<std::sync::atomic::AtomicBool>,
     scanner: ScannerKind,
     /// Fluss columns matching the projected Arrow fields (1:1 by index).
     /// For non-projected scanners this is the full table schema columns.
@@ -2055,10 +2108,22 @@ impl Table {
         column_indices: Vec<usize>,
         predicate_nodes: Vec<ffi::FfiPredicateNode>,
         batch: bool,
+        group: ffi::FfiConsumerGroupOptions,
     ) -> ffi::FfiPtrResult {
         RUNTIME.block_on(async {
             let fluss_table = self.fluss_table();
             let scan = fluss_table.new_scan();
+            let scan = if group.enabled {
+                match scan.with_consumer_group(fcore::client::ConsumerGroupOptions {
+                    group_id: group.group_id,
+                    timeout: Duration::from_millis(group.timeout_ms),
+                }) {
+                    Ok(scan) => scan,
+                    Err(error) => return err_ptr_from_core(&error),
+                }
+            } else {
+                scan
+            };
             let scan =
                 match predicate_from_ffi_nodes(&predicate_nodes, self.table_info.get_row_type()) {
                     Ok(Some(predicate)) => match scan.filter(predicate) {
@@ -2096,6 +2161,7 @@ impl Table {
             };
 
             let ptr = Box::into_raw(Box::new(LogScanner {
+                delivery_pending: group.enabled.then(Default::default),
                 scanner,
                 projected_columns,
             }));
@@ -2491,6 +2557,10 @@ unsafe fn delete_prefix_lookuper(lookuper: *mut PrefixLookuper) {
     }
 }
 
+fn close_log_scanner(scanner: Box<LogScanner>) -> ffi::FfiResult {
+    scanner.close()
+}
+
 // LogScanner implementation
 unsafe fn delete_log_scanner(scanner: *mut LogScanner) {
     if !scanner.is_null() {
@@ -2571,18 +2641,25 @@ impl LogScanner {
     }
 
     fn poll(&self, timeout_ms: i64) -> Box<ScanResultInner> {
-        let ScannerKind::Record(ref inner) = self.scanner else {
+        if let Err(error) = self.check_delivery() {
             return Box::new(ScanResultInner::from_error(
                 CLIENT_ERROR_CODE,
-                "Record-based scanner not available".to_string(),
+                error.to_string(),
             ));
-        };
-
+        }
         let timeout = Duration::from_millis(timeout_ms.max(0) as u64);
-        let result = RUNTIME.block_on(async { inner.poll(timeout).await });
+        let result = RUNTIME.block_on(async {
+            match &self.scanner {
+                ScannerKind::Record(inner) => inner.poll(timeout).await,
+                _ => Err(fcore::error::Error::IllegalArgument {
+                    message: "Record-based scanner not available".into(),
+                }),
+            }
+        });
 
         match result {
             Ok(records) => {
+                self.await_delivery();
                 let columns = self.projected_columns.clone();
                 let mut total_count = 0usize;
                 let mut buckets = Vec::new();
@@ -2618,18 +2695,24 @@ impl LogScanner {
     }
 
     fn poll_record_batch(&self, timeout_ms: i64) -> ffi::FfiArrowRecordBatchesResult {
-        let ScannerKind::Batch(ref inner_batch) = self.scanner else {
-            return ffi::FfiArrowRecordBatchesResult {
-                result: client_err("Batch-based scanner not available".to_string()),
-                arrow_batches: ffi::FfiArrowRecordBatches { batches: vec![] },
-            };
-        };
-
+        if let Err(error) = self.check_delivery() {
+            return empty_arrow_batches_result(err_from_core_error(&error));
+        }
         let timeout = Duration::from_millis(timeout_ms.max(0) as u64);
-        let result = RUNTIME.block_on(async { inner_batch.poll(timeout).await });
+        let result = RUNTIME.block_on(async {
+            match &self.scanner {
+                ScannerKind::Batch(inner) => inner.poll(timeout).await,
+                _ => Err(fcore::error::Error::IllegalArgument {
+                    message: "Batch-based scanner not available".into(),
+                }),
+            }
+        });
 
         match result {
-            Ok(batches) => arrow_batches_result(types::core_scan_batches_to_ffi(&batches)),
+            Ok(batches) => {
+                self.await_delivery();
+                arrow_batches_result(types::core_scan_batches_to_ffi(&batches))
+            }
             Err(e) => empty_arrow_batches_result(err_from_core_error(&e)),
         }
     }
@@ -4622,3 +4705,5 @@ fn structurally_compatible(a: &fcore::metadata::DataType, b: &fcore::metadata::D
         _ => false,
     }
 }
+
+mod consumer_offsets;

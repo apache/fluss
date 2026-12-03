@@ -448,6 +448,10 @@ defmodule Fluss.Admin do
     end
   end
 
+  @doc "Reads selected `{table_id, partition_id_or_nil, bucket_id}` keys. Missing commits are nil; values are `{next_offset, metadata_or_nil}`. Any unauthorized selected table fails the request."
+  def get_consumer_offsets(admin, group, buckets),
+    do: Native.admin_get_consumer_offsets(admin, group, buckets) |> Native.await_nif()
+
   @spec list_offsets(t(), String.t(), String.t(), [non_neg_integer()], offset_spec()) ::
           {:ok, %{non_neg_integer() => non_neg_integer()}} | {:error, Fluss.Error.t()}
   def list_offsets(admin, database, table, bucket_ids, spec) do

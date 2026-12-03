@@ -427,3 +427,24 @@ scanner.subscribe(bucket_id=0, start_offset=offsets[0])
 | `ChangeType.UpdateBefore` (2) | `-U`         | Previous value of updated row |
 | `ChangeType.UpdateAfter` (3)  | `+U`         | New value of updated row      |
 | `ChangeType.Delete` (4)       | `-D`         | Delete                        |
+
+## Consumer offset management
+
+Configure a group before creating a scanner. Committed offsets always identify the **next** record to read.
+
+```python
+scan = table.new_scan().with_consumer_group("orders")
+scanner = await scan.create_log_scanner()
+scanner.subscribe_from_committed([bucket])
+records = await scanner.poll(1000)
+# Finish processing every returned record before committing.
+result = scanner.commit_sync()
+assert result.request.status == "success"
+assert all(value.status == "success" for value in result.buckets.values())
+```
+
+`commit_sync()` blocks with the GIL released; `scanner.commit_async(on_commit)` enqueues immediately. A subsequent poll or commit calls `on_commit(result)`; use a short, synchronous callback. Use `commit_sync()` to confirm the final commit. Both accept an optional list of `(TableBucket, OffsetAndMetadata(next_offset, metadata))` for partial processing or rewinds. `None` metadata and an empty string are distinct. Commits on one scanner retain invocation order. After a possibly late write, the scanner accepts a higher offset for that bucket or the same offset and metadata. An unsafe rewind returns `needs_recovery`, even after a seek. A late write may cause replay. The server does not fence competing writers.
+
+Buckets with no saved position start at earliest; poll propagates authorization and transport errors.
+
+Await `admin.get_consumer_offsets(group, buckets)` to read the saved next offsets. Missing commits have no value.

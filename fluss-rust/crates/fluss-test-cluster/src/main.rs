@@ -19,6 +19,7 @@ use clap::{Parser, Subcommand};
 use fluss::ServerType;
 use fluss::config::Config;
 use fluss_test_cluster::FlussTestingClusterBuilder;
+use std::collections::HashMap;
 use std::time::Duration;
 
 #[derive(Parser)]
@@ -54,7 +55,15 @@ async fn main() {
         Command::Start { name, sasl, port } => {
             eprintln!("Starting Fluss test cluster '{}'...", name);
 
-            let mut builder = FlussTestingClusterBuilder::new(&name).with_port(port);
+            // The shared SDK test cluster has only one TabletServer.
+            let mut builder = FlussTestingClusterBuilder::new_with_cluster_conf(
+                &name,
+                &HashMap::from([(
+                    "server.consumer-offsets.table.replication-factor".into(),
+                    "1".into(),
+                )]),
+            )
+            .with_port(port);
 
             if sasl {
                 builder = builder.with_sasl(vec![

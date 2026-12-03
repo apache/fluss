@@ -40,6 +40,22 @@ fn validate_bucket_ids(bucket_ids: &[i32]) -> PyResult<()> {
 
 #[pymethods]
 impl FlussAdmin {
+    fn get_consumer_offsets<'py>(
+        &self,
+        py: Python<'py>,
+        group_id: String,
+        buckets: Vec<TableBucket>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let admin = self.__admin.clone();
+        let buckets: Vec<_> = buckets.iter().map(TableBucket::to_core).collect();
+        future_into_py(py, async move {
+            admin
+                .get_consumer_offsets(&group_id, &buckets)
+                .await
+                .map(crate::consumer_offsets::saved)
+                .map_err(|error| FlussError::from_core_error(&error))
+        })
+    }
     /// Create a database.
     ///
     /// Args:

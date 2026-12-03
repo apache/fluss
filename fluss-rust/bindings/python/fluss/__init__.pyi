@@ -22,10 +22,11 @@ from types import TracebackType
 from typing import (
     Any,
     AsyncIterator,
-    NoReturn,
+    Callable,
     Dict,
     Iterator,
     List,
+    NoReturn,
     Optional,
     Tuple,
     Union,
@@ -377,6 +378,9 @@ class ServerNode:
 
 @final
 class FlussAdmin:
+    async def get_consumer_offsets(
+        self, group_id: str, buckets: List[TableBucket]
+    ) -> Dict[TableBucket, Optional[OffsetAndMetadata]]: ...
     async def create_database(
         self,
         database_name: str,
@@ -669,6 +673,11 @@ class TableScan:
         ```
     """
 
+    def with_consumer_group(
+        self,
+        group_id: str,
+        timeout_ms: int = 30000,
+    ) -> TableScan: ...
     def project(self, indices: List[int]) -> "TableScan":
         """Project to specific columns by their indices.
 
@@ -1102,6 +1111,15 @@ class LogScanner:
         scanner = await table.new_scan().project([0, 1]).create_log_scanner()
     """
 
+    def subscribe_from_committed(self, buckets: List[TableBucket]) -> None: ...
+    def commit_async(
+        self,
+        callback: Callable[[OffsetCommitResult], None],
+        offsets: Optional[List[Tuple[TableBucket, OffsetAndMetadata]]] = None,
+    ) -> None: ...
+    def commit_sync(
+        self, offsets: Optional[List[Tuple[TableBucket, OffsetAndMetadata]]] = None
+    ) -> OffsetCommitResult: ...
     def subscribe(self, bucket_id: int, start_offset: int) -> None:
         """Subscribe to a single bucket at a specific offset (non-partitioned tables).
 
@@ -1556,3 +1574,31 @@ NO_COMMIT_TIMESTAMP: int
 NO_SCHEMA_ID: int
 
 __version__: str
+
+@final
+class OffsetAndMetadata:
+    def __new__(
+        cls, offset: int, metadata: Optional[str] = None
+    ) -> OffsetAndMetadata: ...
+    @property
+    def offset(self) -> int: ...
+    @property
+    def metadata(self) -> Optional[str]: ...
+
+@final
+class OffsetOperationOutcome:
+    @property
+    def status(self) -> str: ...
+    @property
+    def error_code(self) -> Optional[int]: ...
+    @property
+    def message(self) -> str: ...
+
+@final
+class OffsetCommitResult:
+    @property
+    def request(self) -> OffsetOperationOutcome: ...
+    @property
+    def buckets(self) -> Dict[TableBucket, OffsetOperationOutcome]: ...
+
+@final

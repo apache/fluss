@@ -185,8 +185,8 @@ impl RecordBatch {
 /// Returned by `LogScanner.poll()`. Records are grouped by `TableBucket`.
 #[pyclass]
 pub struct ScanRecords {
-    records_by_bucket: IndexMap<TableBucket, Vec<Py<ScanRecord>>>,
-    total_count: usize,
+    pub(crate) records_by_bucket: IndexMap<TableBucket, Vec<Py<ScanRecord>>>,
+    pub(crate) total_count: usize,
 }
 
 #[pymethods]
@@ -444,6 +444,7 @@ pub struct TableScan {
     fixed_schema: bool,
     limit: Option<i32>,
     filter: Option<Predicate>,
+    consumer_group: Option<fcore::client::ConsumerGroupOptions>,
 }
 
 /// Scanner type for internal use
@@ -454,6 +455,24 @@ enum ScannerType {
 
 #[pymethods]
 impl TableScan {
+    /// Configures a consumer group for explicit offset commits.
+    #[pyo3(signature=(group_id, timeout_ms=30000))]
+    fn with_consumer_group<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        group_id: String,
+        timeout_ms: u64,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        if group_id.is_empty() || timeout_ms == 0 {
+            return Err(FlussError::new_err(
+                "Group ID and timeout must be nonempty/nonzero",
+            ));
+        }
+        slf.consumer_group = Some(fcore::client::ConsumerGroupOptions {
+            group_id,
+            timeout: std::time::Duration::from_millis(timeout_ms),
+        });
+        Ok(slf)
+    }
     /// Project to specific columns by their indices.
     ///
     /// Args:
@@ -534,6 +553,11 @@ impl TableScan {
     /// Returns:
     ///     A BatchScanner for `bucket`.
     pub fn create_bucket_batch_scanner(&self, bucket: &TableBucket) -> PyResult<BatchScanner> {
+        if self.consumer_group.is_some() {
+            return Err(FlussError::new_err(
+                "Consumer offsets require a log scanner",
+            ));
+        }
         let limit = self.limit.ok_or_else(|| {
             FlussError::new_err("create_bucket_batch_scanner requires a limit set via .limit(n)")
         })?;
@@ -613,17 +637,24 @@ impl TableScan {
         let projection = self.projection.clone();
         let fixed_schema = self.fixed_schema;
         let filter = self.filter.clone();
+        let group = self.consumer_group.clone();
 
         future_into_py(py, async move {
             let fluss_table = fcore::client::FlussTable::new(&conn, metadata, table_info.clone());
 
             let projection_indices = resolve_projection_indices(&projection, &table_info)?;
-            let table_scan = apply_filter(
+            let mut table_scan = apply_filter(
                 apply_projection(fluss_table.new_scan(), projection)?,
                 &filter,
             )?
             .with_fixed_schema(fixed_schema);
 
+            let delivery = crate::consumer_offsets::PollDelivery::new(group.is_some())?;
+            if let Some(group) = group {
+                table_scan = table_scan
+                    .with_consumer_group(group)
+                    .map_err(|error| FlussError::from_core_error(&error))?;
+            }
             let admin = conn
                 .get_admin()
                 .map_err(|e| FlussError::from_core_error(&e))?;
@@ -636,17 +667,18 @@ impl TableScan {
                     let s = table_scan
                         .create_log_scanner()
                         .map_err(|e| FlussError::from_core_error(&e))?;
-                    ScannerKind::Record(s)
+                    ScannerKind::Record(Arc::new(s))
                 }
                 ScannerType::Batch => {
                     let s = table_scan
                         .create_record_batch_log_scanner()
                         .map_err(|e| FlussError::from_core_error(&e))?;
-                    ScannerKind::Batch(s)
+                    ScannerKind::Batch(Arc::new(s))
                 }
             };
 
             let py_scanner = LogScanner::new(
+                delivery,
                 scanner_kind,
                 admin,
                 table_info,
@@ -766,6 +798,7 @@ impl FlussTable {
             fixed_schema: false,
             limit: None,
             filter: None,
+            consumer_group: None,
         }
     }
 
@@ -2418,13 +2451,14 @@ impl PyRecordBatchLogReader {
 
 /// Wraps the two scanner variants so we never have an impossible state
 /// (both None or both Some).
-enum ScannerKind {
-    Record(fcore::client::LogScanner),
-    Batch(fcore::client::RecordBatchLogScanner),
+#[derive(Clone)]
+pub(crate) enum ScannerKind {
+    Record(Arc<fcore::client::LogScanner>),
+    Batch(Arc<fcore::client::RecordBatchLogScanner>),
 }
 
 impl ScannerKind {
-    fn as_record(&self) -> PyResult<&fcore::client::LogScanner> {
+    fn as_record(&self) -> PyResult<&Arc<fcore::client::LogScanner>> {
         match self {
             Self::Record(s) => Ok(s),
             Self::Batch(_) => Err(FlussError::new_err(
@@ -2433,7 +2467,7 @@ impl ScannerKind {
         }
     }
 
-    fn as_batch(&self) -> PyResult<&fcore::client::RecordBatchLogScanner> {
+    fn as_batch(&self) -> PyResult<&Arc<fcore::client::RecordBatchLogScanner>> {
         match self {
             Self::Batch(s) => Ok(s),
             Self::Record(_) => Err(FlussError::new_err(
@@ -2447,7 +2481,7 @@ impl ScannerKind {
 /// Both `LogScanner` and `RecordBatchLogScanner` share the same subscribe interface.
 macro_rules! with_scanner {
     ($scanner:expr, $method:ident($($arg:expr),*)) => {
-        match $scanner.as_ref() {
+        match $scanner {
             ScannerKind::Record(s) => s.$method($($arg),*).await,
             ScannerKind::Batch(s) => s.$method($($arg),*).await,
         }
@@ -2461,7 +2495,8 @@ macro_rules! with_scanner {
 /// - Batch-based scanning via `poll_arrow()` / `poll_record_batch()` - returns Arrow batches
 #[pyclass]
 pub struct LogScanner {
-    kind: Arc<ScannerKind>,
+    delivery: crate::consumer_offsets::PollDelivery,
+    kind: ScannerKind,
     admin: Arc<fcore::client::FlussAdmin>,
     table_info: fcore::metadata::TableInfo,
     /// The projected Arrow schema to use for empty table creation
@@ -2472,6 +2507,38 @@ pub struct LogScanner {
 
 #[pymethods]
 impl LogScanner {
+    /// Resume this group on poll; a bucket with no saved position starts at earliest.
+    fn subscribe_from_committed(&self, buckets: Vec<TableBucket>) -> PyResult<()> {
+        let buckets: Vec<_> = buckets.iter().map(TableBucket::to_core).collect();
+        match &self.kind {
+            ScannerKind::Record(s) => s.subscribe_buckets_from_committed(&buckets),
+            ScannerKind::Batch(s) => s.subscribe_buckets_from_committed(&buckets),
+        }
+        .map_err(|error| FlussError::from_core_error(&error))
+    }
+    /// Enqueues now. Subsequent polls or commits deliver ready results to the callback.
+    #[pyo3(signature=(callback, offsets=None))]
+    fn commit_async(
+        &self,
+        py: Python<'_>,
+        callback: Py<PyAny>,
+        offsets: Option<Vec<(TableBucket, OffsetAndMetadata)>>,
+    ) -> PyResult<()> {
+        self.delivery.check(py)?;
+        self.kind.enqueue(py, callback, offsets)
+    }
+
+    /// Blocks with the GIL released. Inspect request and bucket outcomes before shutdown.
+    #[pyo3(signature=(offsets=None))]
+    fn commit_sync(
+        &self,
+        py: Python<'_>,
+        offsets: Option<Vec<(TableBucket, OffsetAndMetadata)>>,
+    ) -> PyResult<OffsetCommitResult> {
+        self.delivery.check(py)?;
+        self.kind.commit_sync(py, offsets)
+    }
+
     /// Subscribe to a single bucket at a specific offset (non-partitioned tables).
     ///
     /// Args:
@@ -2592,34 +2659,36 @@ impl LogScanner {
         }
 
         let timeout = Duration::from_millis(timeout_ms as u64);
-        let scanner = Arc::clone(&self.kind);
+        let scanner = self.kind.as_record()?.clone();
         let projected_row_type = self.projected_row_type.clone();
 
-        future_into_py(py, async move {
-            let scan_records = scanner
-                .as_record()?
-                .poll(timeout)
-                .await
-                .map_err(|e| FlussError::from_core_error(&e))?;
+        self.delivery.poll(py, || {
+            future_into_py(py, async move {
+                let scan_records = scanner
+                    .poll(timeout)
+                    .await
+                    .map_err(|e| FlussError::from_core_error(&e))?;
 
-            Python::attach(|py| {
-                let mut records_by_bucket = IndexMap::new();
-                let mut total_count = 0usize;
+                Python::attach(|py| {
+                    let mut records_by_bucket = IndexMap::new();
+                    let mut total_count = 0usize;
 
-                for (bucket, records) in scan_records.into_records_by_buckets() {
-                    let py_bucket = TableBucket::from_core(bucket);
-                    let mut py_records = Vec::with_capacity(records.len());
-                    for record in &records {
-                        let scan_record = ScanRecord::from_core(py, record, &projected_row_type)?;
-                        py_records.push(Py::new(py, scan_record)?);
-                        total_count += 1;
+                    for (bucket, records) in scan_records.into_records_by_buckets() {
+                        let py_bucket = TableBucket::from_core(bucket);
+                        let mut py_records = Vec::with_capacity(records.len());
+                        for record in &records {
+                            let scan_record =
+                                ScanRecord::from_core(py, record, &projected_row_type)?;
+                            py_records.push(Py::new(py, scan_record)?);
+                            total_count += 1;
+                        }
+                        records_by_bucket.insert(py_bucket, py_records);
                     }
-                    records_by_bucket.insert(py_bucket, py_records);
-                }
 
-                Ok(ScanRecords {
-                    records_by_bucket,
-                    total_count,
+                    Ok(ScanRecords {
+                        records_by_bucket,
+                        total_count,
+                    })
                 })
             })
         })
@@ -2650,20 +2719,21 @@ impl LogScanner {
         }
 
         let timeout = Duration::from_millis(timeout_ms as u64);
-        let scanner = Arc::clone(&self.kind);
+        let scanner = self.kind.as_batch()?.clone();
 
-        future_into_py(py, async move {
-            let scan_batches = scanner
-                .as_batch()?
-                .poll(timeout)
-                .await
-                .map_err(|e| FlussError::from_core_error(&e))?;
+        self.delivery.poll(py, || {
+            future_into_py(py, async move {
+                let scan_batches = scanner
+                    .poll(timeout)
+                    .await
+                    .map_err(|e| FlussError::from_core_error(&e))?;
 
-            Python::attach(|py| {
-                scan_batches
-                    .into_iter()
-                    .map(|sb| Py::new(py, RecordBatch::from_scan_batch(sb)))
-                    .collect::<PyResult<Vec<_>>>()
+                Python::attach(|py| {
+                    scan_batches
+                        .into_iter()
+                        .map(|sb| Py::new(py, RecordBatch::from_scan_batch(sb)))
+                        .collect::<PyResult<Vec<_>>>()
+                })
             })
         })
     }
@@ -2688,22 +2758,25 @@ impl LogScanner {
         }
 
         let timeout = Duration::from_millis(timeout_ms as u64);
-        let scanner = Arc::clone(&self.kind);
+        let scanner = self.kind.as_batch()?.clone();
         let projected_schema = self.projected_schema.clone();
 
-        future_into_py(py, async move {
-            let scan_batches = scanner
-                .as_batch()?
-                .poll(timeout)
-                .await
-                .map_err(|e| FlussError::from_core_error(&e))?;
+        self.delivery.poll(py, || {
+            future_into_py(py, async move {
+                let scan_batches = scanner
+                    .poll(timeout)
+                    .await
+                    .map_err(|e| FlussError::from_core_error(&e))?;
 
-            let arrow_batches = scan_batches
-                .into_iter()
-                .map(|sb| Arc::new(sb.into_batch()))
-                .collect();
+                let arrow_batches = scan_batches
+                    .into_iter()
+                    .map(|sb| Arc::new(sb.into_batch()))
+                    .collect();
 
-            Python::attach(|py| Self::batches_to_arrow_table(py, arrow_batches, &projected_schema))
+                Python::attach(|py| {
+                    Self::batches_to_arrow_table(py, arrow_batches, &projected_schema)
+                })
+            })
         })
     }
 
@@ -2784,7 +2857,7 @@ impl LogScanner {
         future_into_py(
             py,
             Self::scan_to_arrow_table(
-                Arc::clone(&self.kind),
+                self.kind.clone(),
                 Arc::clone(&self.admin),
                 self.projected_schema.clone(),
             ),
@@ -2801,7 +2874,7 @@ impl LogScanner {
     /// Returns:
     ///     Pandas DataFrame containing all data from subscribed buckets
     fn to_pandas<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let kind = Arc::clone(&self.kind);
+        let kind = self.kind.clone();
         let admin = Arc::clone(&self.admin);
         let projected_schema = self.projected_schema.clone();
         future_into_py(py, async move {
@@ -2835,7 +2908,7 @@ async def _async_scan_generic(scanner, method_name, timeout_ms):
                 .unbind()
         });
 
-        let method_name = match slf.kind.as_ref() {
+        let method_name = match &slf.kind {
             ScannerKind::Record(_) => "poll",
             ScannerKind::Batch(_) => "poll_record_batch",
         };
@@ -2854,6 +2927,7 @@ async def _async_scan_generic(scanner, method_name, timeout_ms):
 
 impl LogScanner {
     fn new(
+        delivery: crate::consumer_offsets::PollDelivery,
         scanner: ScannerKind,
         admin: Arc<fcore::client::FlussAdmin>,
         table_info: fcore::metadata::TableInfo,
@@ -2861,7 +2935,8 @@ impl LogScanner {
         projected_row_type: Arc<fcore::metadata::RowType>,
     ) -> Self {
         Self {
-            kind: Arc::new(scanner),
+            delivery,
+            kind: scanner,
             admin,
             table_info,
             projected_schema,
@@ -2871,7 +2946,7 @@ impl LogScanner {
 
     /// Read until the latest offsets and build one PyArrow Table.
     async fn scan_to_arrow_table(
-        kind: Arc<ScannerKind>,
+        kind: ScannerKind,
         admin: Arc<fcore::client::FlussAdmin>,
         projected_schema: SchemaRef,
     ) -> PyResult<Py<PyAny>> {
