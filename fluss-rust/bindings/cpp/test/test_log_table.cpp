@@ -24,6 +24,7 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <set>
 #include <thread>
 #include <tuple>
 #include <unordered_map>
@@ -2703,4 +2704,109 @@ TEST_F(LogTableTest, RestoreExplicitOffset) {
     ASSERT_TRUE(saved[0].value);
     EXPECT_EQ(saved[0].value->offset, 2);
     ASSERT_OK(admin().DropTable(path, false));
+}
+
+TEST_F(LogTableTest, ConsumerOffsetsAcrossTablesAndBindings) {
+    auto& conn = connection();
+    auto& adm = admin();
+    const auto suffix = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::string group = "cpp-" + suffix;
+    std::vector<fluss::TablePath> paths{{"fluss", "offset_a_" + suffix},
+                                        {"fluss", "offset_b_" + suffix}};
+    std::vector<fluss::TableBucket> buckets;
+    for (size_t index = 0; index < paths.size(); ++index) {
+        auto schema = fluss::Schema::NewBuilder()
+                          .AddColumn(index == 0 ? "id" : "name",
+                                     index == 0 ? DataType::Int() : DataType::String())
+                          .Build();
+        auto descriptor = fluss::TableDescriptor::NewBuilder()
+                              .SetSchema(schema)
+                              .SetBucketCount(1)
+                              .SetProperty("table.replication.factor", "1")
+                              .Build();
+        fluss_test::CreateTable(adm, paths[index], descriptor);
+        fluss::Table table;
+        ASSERT_OK(conn.GetTable(paths[index], table));
+        buckets.push_back({table.GetTableInfo().table_id, 0});
+        fluss::AppendWriter writer;
+        ASSERT_OK(table.NewAppend().CreateWriter(writer));
+        std::shared_ptr<arrow::RecordBatch> batch;
+        if (index == 0) {
+            arrow::Int32Builder values;
+            ASSERT_TRUE(values.AppendValues({0, 1, 2}).ok());
+            batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("id", arrow::int32())}), 3,
+                                             {values.Finish().ValueOrDie()});
+        } else {
+            arrow::StringBuilder values;
+            ASSERT_TRUE(values.AppendValues({"0", "1", "2"}).ok());
+            batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("name", arrow::utf8())}),
+                                             3, {values.Finish().ValueOrDie()});
+        }
+        ASSERT_OK(writer.AppendArrowBatch(batch));
+        ASSERT_OK(writer.Flush());
+    }
+
+    fluss::ConsumerGroupOptions options{group};
+    fluss::ConsumerOffsetOptions offsets;
+    offsets.auto_commit_enabled = true;
+    offsets.auto_commit_interval_ms = 1;
+    fluss::LogScanner scanner;
+    ASSERT_OK(conn.CreateMultiTableLogScanner({paths[0]}, options, offsets, scanner));
+    int64_t id;
+    ASSERT_OK(scanner.RegisterTable(paths[1], id));
+    ASSERT_EQ(id, buckets[1].table_id);
+    ASSERT_OK(scanner.SubscribeFromCommitted(buckets));
+    fluss::ScanRecords first, second;
+    ASSERT_OK(scanner.Poll(10000, first));
+    ASSERT_OK(scanner.Poll(10000, second));
+    ASSERT_EQ(first.Count(), 3);
+    ASSERT_EQ(second.Count(), 3);
+    const auto& integers = first.Buckets()[0] == buckets[0] ? first : second;
+    const auto& strings = first.Buckets()[0] == buckets[1] ? first : second;
+    EXPECT_EQ(integers.Records(buckets[0])[1].row.GetInt32(0), 1);
+    EXPECT_EQ(strings.Records(buckets[1])[1].row.GetString(0), "1");
+
+    std::vector<fluss::CommittedOffset> saved;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    do {
+        fluss::ScanRecords empty;
+        ASSERT_OK(scanner.Poll(50, empty));
+        ASSERT_OK(adm.ListConsumerOffsets(group, saved));
+    } while (saved.size() < 2 && std::chrono::steady_clock::now() < deadline);
+    ASSERT_EQ(saved.size(), 2);
+    for (const auto& entry : saved) {
+        ASSERT_TRUE(entry.value);
+        EXPECT_EQ(entry.value->offset, 3);
+    }
+    ASSERT_OK(scanner.Close());
+    std::vector<std::string> groups;
+    ASSERT_OK(adm.ListConsumerGroups(groups));
+    EXPECT_NE(std::find(groups.begin(), groups.end(), group), groups.end());
+    ASSERT_TRUE(adm.AlterConsumerOffsets(group, {{buckets[0], {1, std::nullopt}},
+                                                 {buckets[1], {2, std::string("checkpoint")}}})
+                    .Ok());
+    fluss::RecordBatchLogScanner arrow;
+    ASSERT_OK(conn.CreateMultiTableRecordBatchLogScanner(paths, options, {}, arrow));
+    ASSERT_OK(arrow.SubscribeFromCommitted(buckets));
+    std::set<int64_t> seen;
+    for (size_t i = 0; i < paths.size(); ++i) {
+        fluss::ArrowRecordBatches batches;
+        ASSERT_OK(arrow.Poll(10000, batches));
+        ASSERT_FALSE(batches.Empty());
+        const auto table = batches[0]->GetTableId();
+        EXPECT_TRUE(seen.insert(table).second);
+        EXPECT_EQ(batches[0]->GetBaseOffset(), table == buckets[0].table_id ? 1 : 2);
+    }
+    ASSERT_OK(arrow.Close());
+    ASSERT_TRUE(adm.DeleteConsumerOffsets(group, {buckets[0]}).Ok());
+    ASSERT_OK(adm.ListConsumerOffsets(group, saved));
+    ASSERT_EQ(saved.size(), 1);
+    EXPECT_EQ(saved[0].bucket, buckets[1]);
+    std::vector<fluss::ConsumerGroupDeleteResult> deleted;
+    ASSERT_OK(adm.DeleteConsumerGroups({group}, deleted));
+    ASSERT_EQ(deleted.size(), 1);
+    EXPECT_TRUE(deleted[0].result.Ok());
+    ASSERT_OK(adm.ListConsumerOffsets(group, saved));
+    EXPECT_TRUE(saved.empty());
+    for (const auto& path : paths) ASSERT_OK(adm.DropTable(path, false));
 }

@@ -101,6 +101,8 @@ macro_rules! with_commit_scanner {
         match $kind {
             ScannerKind::Record($s) => $body,
             ScannerKind::Batch($s) => $body,
+            ScannerKind::MultiRecord($s) => $body,
+            ScannerKind::MultiBatch($s) => $body,
         }
     };
 }
@@ -111,11 +113,47 @@ impl LogScanner {
         buckets: Vec<ffi::FfiConsumerOffset>,
     ) -> ffi::FfiResult {
         let buckets: Vec<_> = buckets.iter().map(bucket).collect();
-        to_ffi_result(with_commit_scanner!(
-            &self.scanner,
-            s,
-            s.subscribe_buckets_from_committed(&buckets)
-        ))
+        let result = match &self.scanner {
+            ScannerKind::Record(s) => s.subscribe_buckets_from_committed(&buckets),
+            ScannerKind::Batch(s) => s.subscribe_buckets_from_committed(&buckets),
+            ScannerKind::MultiRecord(s) => s.subscribe_from_committed(&buckets),
+            ScannerKind::MultiBatch(s) => s.subscribe_from_committed(&buckets),
+        };
+        to_ffi_result(result)
+    }
+
+    pub(super) fn subscribe_table_bucket(
+        &self,
+        value: ffi::FfiConsumerOffset,
+        offset: i64,
+    ) -> ffi::FfiResult {
+        let bucket = bucket(&value);
+        let result = match &self.scanner {
+            ScannerKind::MultiRecord(s) => RUNTIME.block_on(s.subscribe(&bucket, offset)),
+            ScannerKind::MultiBatch(s) => RUNTIME.block_on(s.subscribe(&bucket, offset)),
+            _ => {
+                return client_err(
+                    "Table-qualified subscribe requires a multi-table scanner".into(),
+                );
+            }
+        };
+        to_ffi_result(result)
+    }
+
+    pub(super) fn register_table(&mut self, db: &str, name: &str, id: &mut i64) -> ffi::FfiResult {
+        let path = fcore::metadata::TablePath::new(db, name);
+        let info = match &mut self.scanner {
+            ScannerKind::MultiRecord(s) => RUNTIME.block_on(s.register_table(&path)),
+            ScannerKind::MultiBatch(s) => RUNTIME.block_on(s.register_table(&path)),
+            _ => return client_err("RegisterTable requires a multi-table scanner".into()),
+        };
+        match info {
+            Ok(info) => {
+                *id = info.table_id;
+                ok_result()
+            }
+            Err(e) => err_from_core_error(&e),
+        }
     }
 
     pub(super) fn begin_commit(
@@ -163,6 +201,65 @@ impl LogScanner {
 // The closure exclusively owns this callback; the C++ trampoline contains exceptions.
 unsafe impl Send for ffi::CommitCallback {}
 
+impl ffi::FfiConsumerGroupOptions {
+    pub(super) fn core_options(&self) -> fcore::error::Result<fcore::client::ConsumerGroupOptions> {
+        Ok(fcore::client::ConsumerGroupOptions {
+            group_id: self.group_id.clone(),
+            timeout: Duration::from_millis(self.timeout_ms),
+            auto_commit_enabled: self.auto_commit_enabled,
+            auto_commit_interval: Duration::from_millis(self.auto_commit_ms),
+            offset_reset: self.offset_reset.parse()?,
+        })
+    }
+}
+
+impl Connection {
+    pub(super) fn create_multi_table_scanner(
+        &self,
+        tables: Vec<ffi::FfiTablePath>,
+        group: ffi::FfiConsumerGroupOptions,
+        batch: bool,
+    ) -> ffi::FfiPtrResult {
+        let result: fcore::error::Result<LogScanner> = RUNTIME.block_on(async {
+            let paths: Vec<_> = tables
+                .into_iter()
+                .map(|path| fcore::metadata::TablePath::new(path.database_name, path.table_name))
+                .collect();
+            let options = group.core_options()?;
+            let scan = self.inner.new_multi_table_scan(&paths, options).await?;
+            let scanner = if batch {
+                ScannerKind::MultiBatch(scan.create_record_batch_log_scanner()?)
+            } else {
+                ScannerKind::MultiRecord(scan.create_log_scanner()?)
+            };
+            Ok(LogScanner {
+                scanner,
+                projected_columns: Vec::new(),
+            })
+        });
+        match result {
+            Ok(scanner) => ok_ptr(Box::into_raw(Box::new(scanner)) as usize),
+            Err(error) => err_ptr_from_core(&error),
+        }
+    }
+}
+
+impl LogScanner {
+    pub(super) fn unsubscribe_table_bucket(&self, value: ffi::FfiConsumerOffset) -> ffi::FfiResult {
+        let bucket = bucket(&value);
+        let result = RUNTIME.block_on(async {
+            match &self.scanner {
+                ScannerKind::MultiRecord(scanner) => scanner.unsubscribe(&bucket).await,
+                ScannerKind::MultiBatch(scanner) => scanner.unsubscribe(&bucket).await,
+                _ => Err(fcore::error::Error::IllegalArgument {
+                    message: "Table-qualified unsubscribe requires a multi-table scanner".into(),
+                }),
+            }
+        });
+        to_ffi_result(result)
+    }
+}
+
 fn commit_offsets(
     values: Vec<ffi::FfiConsumerOffset>,
 ) -> fcore::error::Result<HashMap<TableBucket, OffsetAndMetadata>> {
@@ -185,6 +282,110 @@ fn commit_offsets(
         }
     }
     Ok(result)
+}
+
+impl Admin {
+    pub(super) fn list_consumer_offsets(&self, group_id: &str) -> ffi::FfiConsumerOffsetsResult {
+        match RUNTIME.block_on(self.inner.list_consumer_offsets(group_id)) {
+            Ok(offsets) => ffi::FfiConsumerOffsetsResult::success(
+                offsets
+                    .into_iter()
+                    .map(|(bucket, value)| entry(bucket, Some(value), ok_result(), false))
+                    .collect(),
+            ),
+            Err(error) => {
+                ffi::FfiConsumerOffsetsResult::failure(OffsetCommitError::Rejected(error))
+            }
+        }
+    }
+    pub(super) fn alter_consumer_offsets(
+        &self,
+        group_id: &str,
+        values: Vec<ffi::FfiConsumerOffset>,
+    ) -> ffi::FfiConsumerOffsetsResult {
+        let result = RUNTIME.block_on(async {
+            self.inner
+                .alter_consumer_offsets(
+                    group_id,
+                    commit_offsets(values).map_err(OffsetCommitError::Rejected)?,
+                )
+                .await
+        });
+        commit_response(result)
+    }
+    pub(super) fn delete_consumer_offsets(
+        &self,
+        group_id: &str,
+        values: Vec<ffi::FfiConsumerOffset>,
+    ) -> ffi::FfiConsumerOffsetsResult {
+        let buckets: Vec<_> = values.iter().map(bucket).collect();
+        match RUNTIME.block_on(self.inner.delete_consumer_offsets(group_id, &buckets)) {
+            Ok(results) => ffi::FfiConsumerOffsetsResult::success(
+                results
+                    .into_iter()
+                    .map(|(bucket, result)| {
+                        let (result, unknown) = deletion_status(result);
+                        entry(bucket, None, result, unknown)
+                    })
+                    .collect(),
+            ),
+            Err(error) => ffi::FfiConsumerOffsetsResult::failure(error),
+        }
+    }
+    pub(super) fn list_consumer_groups(&self) -> ffi::FfiConsumerGroupsResult {
+        match RUNTIME.block_on(self.inner.list_consumer_groups()) {
+            Ok(groups) => ffi::FfiConsumerGroupsResult {
+                result: ok_result(),
+                groups: groups
+                    .into_iter()
+                    .map(|group_id| ffi::FfiConsumerGroupResult {
+                        group_id,
+                        result: ok_result(),
+                        unknown: false,
+                    })
+                    .collect(),
+            },
+            Err(error) => ffi::FfiConsumerGroupsResult {
+                result: err_from_core_error(&error),
+                groups: Vec::new(),
+            },
+        }
+    }
+    pub(super) fn delete_consumer_groups(
+        &self,
+        groups: Vec<String>,
+    ) -> ffi::FfiConsumerGroupsResult {
+        match RUNTIME.block_on(self.inner.delete_consumer_groups(&groups)) {
+            Ok(groups) => ffi::FfiConsumerGroupsResult {
+                result: ok_result(),
+                groups: groups
+                    .into_iter()
+                    .map(|(group_id, result)| {
+                        let (result, unknown) = deletion_status(result);
+                        ffi::FfiConsumerGroupResult {
+                            group_id,
+                            result,
+                            unknown,
+                        }
+                    })
+                    .collect(),
+            },
+            Err(error) => ffi::FfiConsumerGroupsResult {
+                result: err_from_core_error(&error),
+                groups: Vec::new(),
+            },
+        }
+    }
+}
+
+fn deletion_status(result: std::result::Result<(), OffsetCommitError>) -> (ffi::FfiResult, bool) {
+    match result {
+        Ok(()) => (ok_result(), false),
+        Err(error) => {
+            let value = ffi::FfiConsumerOffsetsResult::failure(error);
+            (value.result, value.unknown)
+        }
+    }
 }
 
 fn commit_response(

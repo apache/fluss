@@ -1472,6 +1472,11 @@ Result TableScan::CreateLogScanner(const ConsumerGroupOptions& group, LogScanner
     return DoCreateScanner(out, false, &group);
 }
 
+Result TableScan::CreateLogScanner(const ConsumerGroupOptions& group,
+                                   const ConsumerOffsetOptions& options, LogScanner& out) {
+    return DoCreateScanner(out, false, &group, options);
+}
+
 Result TableScan::CreateRecordBatchLogScanner(RecordBatchLogScanner& out) {
     return DoCreateBatchScanner(out, nullptr);
 }
@@ -1481,10 +1486,17 @@ Result TableScan::CreateRecordBatchLogScanner(const ConsumerGroupOptions& group,
     return DoCreateBatchScanner(out, &group);
 }
 
+Result TableScan::CreateRecordBatchLogScanner(const ConsumerGroupOptions& group,
+                                              const ConsumerOffsetOptions& options,
+                                              RecordBatchLogScanner& out) {
+    return DoCreateBatchScanner(out, &group, options);
+}
+
 Result TableScan::DoCreateBatchScanner(RecordBatchLogScanner& out,
-                                       const ConsumerGroupOptions* group) {
+                                       const ConsumerGroupOptions* group,
+                                       const ConsumerOffsetOptions& options) {
     LogScanner scanner;
-    auto result = DoCreateScanner(scanner, true, group);
+    auto result = DoCreateScanner(scanner, true, group, options);
     if (result.Ok()) {
         out = RecordBatchLogScanner(scanner.scanner_);
         scanner.scanner_ = nullptr;
@@ -1497,7 +1509,8 @@ Result TableScan::CreateRecordBatchLogScanner(LogScanner& out) {
 }
 
 Result TableScan::DoCreateScanner(LogScanner& out, bool is_record_batch,
-                                  const ConsumerGroupOptions* group) {
+                                  const ConsumerGroupOptions* group,
+                                  const ConsumerOffsetOptions& options) {
     if (table_ == nullptr) {
         return utils::make_client_error("Table not available");
     }
@@ -1547,9 +1560,9 @@ Result TableScan::DoCreateScanner(LogScanner& out, bool is_record_batch,
             append_node(predicate_->root_);
         }
 
-        auto ffi_result = table_->create_scanner(
-            std::move(rust_indices), std::move(rust_predicate), is_record_batch,
-            utils::to_ffi_group_options(group));
+        auto ffi_result =
+            table_->create_scanner(std::move(rust_indices), std::move(rust_predicate),
+                                   is_record_batch, utils::to_ffi_group_options(group, options));
         auto result = utils::from_ffi_result(ffi_result.result);
         if (result.Ok()) {
             out.scanner_ = utils::ptr_from_ffi<ffi::LogScanner>(ffi_result);
@@ -2420,24 +2433,8 @@ OffsetCommitResult commit_sync(ffi::LogScanner* scanner, bool current,
     DeliverCommitCallbacks deliver;
     return commit_result(scanner->commit_sync(current, commit_values(offsets)));
 }
-}  // namespace
-
-Result LogScanner::SubscribeFromCommitted(const std::vector<TableBucket>& buckets) {
-    if (!Available()) return utils::make_client_error("LogScanner not available");
-    return utils::from_ffi_result(scanner_->subscribe_from_committed(offset_buckets(buckets)));
-}
-Result LogScanner::Close() {
-    if (!scanner_) return {};
-    DeliverCommitCallbacks deliver;
-    return utils::from_ffi_result(ffi::close_log_scanner(
-        rust::Box<ffi::LogScanner>::from_raw(std::exchange(scanner_, nullptr))));
-}
-Result Admin::GetConsumerOffsets(const std::string& group_id,
-                                 const std::vector<TableBucket>& buckets,
-                                 std::vector<CommittedOffset>& out) {
-    out.clear();
-    if (!Available()) return utils::make_client_error("Admin not available");
-    auto response = admin_->get_consumer_offsets(group_id, offset_buckets(buckets));
+Result read_committed_offsets(const ffi::FfiConsumerOffsetsResult& response,
+                              std::vector<CommittedOffset>& out) {
     auto result = utils::from_ffi_result(response.result);
     if (!result.Ok()) return result;
     for (const auto& value : response.offsets) {
@@ -2452,6 +2449,84 @@ Result Admin::GetConsumerOffsets(const std::string& group_id,
     }
     return result;
 }
+}  // namespace
+
+Result LogScanner::Subscribe(const TableBucket& bucket, int64_t start_offset) {
+    if (!Available()) return utils::make_client_error("LogScanner not available");
+    return utils::from_ffi_result(
+        scanner_->subscribe_table_bucket(offset_entry(bucket), start_offset));
+}
+Result LogScanner::SubscribeFromCommitted(const std::vector<TableBucket>& buckets) {
+    if (!Available()) return utils::make_client_error("LogScanner not available");
+    return utils::from_ffi_result(scanner_->subscribe_from_committed(offset_buckets(buckets)));
+}
+Result LogScanner::RegisterTable(const TablePath& path, int64_t& table_id) {
+    if (!Available()) return utils::make_client_error("LogScanner not available");
+    return utils::from_ffi_result(
+        scanner_->register_table(path.database_name, path.table_name, table_id));
+}
+Result LogScanner::Close() {
+    if (!scanner_) return {};
+    DeliverCommitCallbacks deliver;
+    return utils::from_ffi_result(ffi::close_log_scanner(
+        rust::Box<ffi::LogScanner>::from_raw(std::exchange(scanner_, nullptr))));
+}
+Result Admin::GetConsumerOffsets(const std::string& group_id,
+                                 const std::vector<TableBucket>& buckets,
+                                 std::vector<CommittedOffset>& out) {
+    out.clear();
+    if (!Available()) return utils::make_client_error("Admin not available");
+    auto response = admin_->get_consumer_offsets(group_id, offset_buckets(buckets));
+    return read_committed_offsets(response, out);
+}
+
+Result Admin::ListConsumerOffsets(const std::string& group_id, std::vector<CommittedOffset>& out) {
+    out.clear();
+    if (!Available()) return utils::make_client_error("Admin not available");
+    auto response = admin_->list_consumer_offsets(group_id);
+    return read_committed_offsets(response, out);
+}
+OffsetCommitResult Admin::AlterConsumerOffsets(const std::string& group_id,
+                                               const std::vector<ConsumerOffset>& offsets) {
+    if (!Available()) return {utils::make_client_error("Admin not available"), false, {}};
+    return commit_result(admin_->alter_consumer_offsets(group_id, commit_values(offsets)));
+}
+OffsetCommitResult Admin::DeleteConsumerOffsets(const std::string& group_id,
+                                                const std::vector<TableBucket>& buckets) {
+    if (!Available()) return {utils::make_client_error("Admin not available"), false, {}};
+    return commit_result(admin_->delete_consumer_offsets(group_id, offset_buckets(buckets)));
+}
+Result Admin::ListConsumerGroups(std::vector<std::string>& out) {
+    out.clear();
+    if (!Available()) return utils::make_client_error("Admin not available");
+    auto response = admin_->list_consumer_groups();
+    auto result = utils::from_ffi_result(response.result);
+    if (result.Ok())
+        for (const auto& group : response.groups) out.push_back(std::string(group.group_id));
+    return result;
+}
+Result Admin::DeleteConsumerGroups(const std::vector<std::string>& groups,
+                                   std::vector<ConsumerGroupDeleteResult>& out) {
+    out.clear();
+    if (!Available()) return utils::make_client_error("Admin not available");
+    rust::Vec<rust::String> values;
+    for (const auto& group : groups) values.push_back(rust::String(group));
+    auto response = admin_->delete_consumer_groups(std::move(values));
+    auto result = utils::from_ffi_result(response.result);
+    if (result.Ok())
+        for (const auto& group : response.groups) {
+            out.push_back(
+                {std::string(group.group_id), utils::from_ffi_result(group.result), group.unknown});
+        }
+    return result;
+}
+Result LogScanner::Unsubscribe(const TableBucket& bucket) {
+    if (!Available()) return utils::make_client_error("LogScanner not available");
+    return utils::from_ffi_result(scanner_->unsubscribe_table_bucket(offset_entry(bucket)));
+}
+Result RecordBatchLogScanner::Unsubscribe(const TableBucket& bucket) {
+    return scanner_.Unsubscribe(bucket);
+}
 
 Result LogScanner::CommitAsync(OffsetCommitCallback callback) {
     return start_commit(scanner_, true, {}, std::move(callback));
@@ -2465,8 +2540,14 @@ OffsetCommitResult LogScanner::CommitSync(const std::vector<ConsumerOffset>& off
     return commit_sync(scanner_, false, offsets);
 }
 
+Result RecordBatchLogScanner::Subscribe(const TableBucket& bucket, int64_t start_offset) {
+    return scanner_.Subscribe(bucket, start_offset);
+}
 Result RecordBatchLogScanner::SubscribeFromCommitted(const std::vector<TableBucket>& buckets) {
     return scanner_.SubscribeFromCommitted(buckets);
+}
+Result RecordBatchLogScanner::RegisterTable(const TablePath& path, int64_t& id) {
+    return scanner_.RegisterTable(path, id);
 }
 Result RecordBatchLogScanner::Close() { return scanner_.Close(); }
 Result RecordBatchLogScanner::CommitAsync(OffsetCommitCallback callback) {

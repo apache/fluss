@@ -246,6 +246,52 @@ Performs prefix (bucket-key) lookups, returning all rows whose primary key start
 | `Poll(int64_t timeout_ms, ScanRecords& out) -> Result`                                               | Poll individual records                   |
 | `PollRecordBatch(int64_t timeout_ms, ArrowRecordBatches& out) -> Result`                             | Poll Arrow RecordBatches                  |
 
+### Reading and committing across tables
+
+Use one consumer group to save a **next offset per bucket**. Assign buckets to readers yourself.
+The existing single-table call `table.NewScan().CreateLogScanner(group, scanner)` uses manual commits.
+To enable automatic commits, pass `ConsumerOffsetOptions` to the single-table or multi-table factory:
+
+```cpp
+fluss::ConsumerGroupOptions group{"billing"};
+fluss::ConsumerOffsetOptions options;
+options.auto_commit_enabled = true;
+options.auto_commit_interval_ms = 1000;  // Default interval when enabled: 5000 ms.
+fluss::LogScanner scanner;
+Check(connection.CreateMultiTableLogScanner({orders_path, payments_path}, group, options, scanner));
+Check(scanner.SubscribeFromCommitted({orders_bucket, payments_bucket}));
+
+while (running()) {
+    fluss::ScanRecords records;
+    Check(scanner.Poll(1000, records));
+    ProcessAll(records);  // Finish this batch before calling Poll again.
+}
+Check(scanner.CommitSync());  // Check OffsetCommitResult::Ok(), including bucket errors.
+Check(scanner.Close());
+```
+
+Here `orders_bucket` and `payments_bucket` are `TableBucket` values containing the table ID,
+bucket ID, and partition ID for a partitioned table. Each nonempty poll returns records from one
+table. Use `CreateMultiTableRecordBatchLogScanner` for Arrow batches, or `RegisterTable` to add
+another table before subscribing its buckets.
+
+When the interval expires, the next `Poll` enqueues the current positions without waiting for the
+server. It does not commit while the application is processing. If workers process records in
+parallel, keep automatic commits disabled and explicitly commit processed offsets. `Close` drains
+pending commits and submits a periodic commit only if due. Use `CommitSync` to confirm the final positions.
+
+For buckets with no saved position, `options.offset_reset` accepts `"earliest"` (default),
+`"latest"`, or `"none"` to return an error. A lookup or authorization failure does not trigger this fallback.
+
+| Admin method | Use |
+| --- | --- |
+| `ListConsumerGroups` / `ListConsumerOffsets` | List visible groups or all visible saved positions for one group. |
+| `GetConsumerOffsets` | Query selected buckets. A missing position has no value. |
+| `AlterConsumerOffsets` / `DeleteConsumerOffsets` | Reset or remove selected positions. Check `OffsetCommitResult::Ok()` and inspect failed buckets. |
+| `DeleteConsumerGroups` | Delete groups and their offsets. Check the request result and each returned group result. |
+
+Stop writers to the group's offsets before resetting or deleting positions. A later commit can recreate them.
+
 ## `BatchScanner`
 
 One-shot bounded scan of a single bucket. Obtained from `TableScan::CreateBucketBatchScanner()`. The scan runs on the first call below, yields its single batch once, then is spent.
