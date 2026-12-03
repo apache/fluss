@@ -87,6 +87,25 @@ public class TestingMetadataUpdater extends MetadataUpdater {
         }
     }
 
+    @Override
+    public void refreshPhysicalTableMetadata(TablePath tablePath, Long partitionId) {
+        if (!cluster.getTableId(tablePath).isPresent()) {
+            throw new org.apache.fluss.exception.TableNotExistException(
+                    "Table missing: " + tablePath);
+        }
+        if (partitionId != null) {
+            cluster.getPartitionNameOrElseThrow(partitionId);
+        }
+    }
+
+    @Override
+    public void checkTableIdentity(TablePath tablePath, long expectedTableId) {
+        if (!cluster.getTableId(tablePath).filter(id -> id == expectedTableId).isPresent()) {
+            throw new org.apache.fluss.exception.TableNotExistException(
+                    "Table instance missing: " + expectedTableId);
+        }
+    }
+
     public void updateTableInfos(Map<TablePath, TableInfo> tableInfos) {
         initializeCluster(
                 cluster.getCoordinatorServer(), cluster.getAliveTabletServerList(), tableInfos);

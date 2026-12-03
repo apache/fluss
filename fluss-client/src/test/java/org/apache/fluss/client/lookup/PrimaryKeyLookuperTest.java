@@ -25,17 +25,22 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.InvalidBucketRoutingException;
 import org.apache.fluss.exception.PartitionNotExistException;
+import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.SchemaGetter;
+import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.metadata.TableOrPartition;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.ProjectedRow;
+import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.rpc.messages.LookupRequest;
 import org.apache.fluss.rpc.messages.LookupResponse;
 import org.apache.fluss.rpc.messages.PbLookupReqForBucket;
@@ -78,6 +83,169 @@ class PrimaryKeyLookuperTest {
             PhysicalTablePath.of(TABLE_PATH, PARTITION_B);
     private static final PhysicalTablePath HISTORICAL_PARTITION_PATH =
             PhysicalTablePath.of(TABLE_PATH, HISTORICAL_PARTITION_VALUE);
+
+    @Test
+    void testPhysicalLookupUsesPartitionBucketCount() throws Exception {
+        TableInfo table = createTableInfo();
+        ControllableLookupGateway gateway = new ControllableLookupGateway();
+        TestingMetadataUpdater updater =
+                TestingMetadataUpdater.builder(Collections.singletonMap(TABLE_PATH, table))
+                        .withTabletServerGateway(NODE1.id(), gateway)
+                        .build();
+        Cluster initial = createCluster();
+        updater.updateCluster(
+                new Cluster(
+                        initial.getAliveTabletServers(),
+                        initial.getCoordinatorServer(),
+                        initial.getBucketLocationsByPath(),
+                        initial.getTableIdByPath(),
+                        initial.getPartitionIdByPath(),
+                        Collections.singletonMap(
+                                TableOrPartition.ofPartition(ACTIVE_PARTITION_ID), 2),
+                        Collections.emptyMap()));
+        LookupClient client = new LookupClient(new Configuration(), updater);
+        try {
+            TestingSchemaGetter schemas = new TestingSchemaGetter(1, table.getSchema());
+            PhysicalBucketLookuper lookup =
+                    (PhysicalBucketLookuper)
+                            new TableLookup(table, schemas, updater, client, () -> schemas)
+                                    .createLookuper(
+                                            new TableBucket(TABLE_ID, ACTIVE_PARTITION_ID, 0));
+            GenericRow key = null;
+            for (int id = 0; id < 100; id++) {
+                GenericRow candidate = GenericRow.of(id, BinaryString.fromString(PARTITION_A));
+                if (lookup.bucketingFunction.bucketing(
+                                lookup.bucketKeyEncoder.encodeKey(candidate), 2)
+                        == 0) {
+                    key = candidate;
+                    break;
+                }
+            }
+            assertThat(key).isNotNull();
+            CompletableFuture<LookupResult> result = lookup.lookup(key);
+            PendingLookup pending = gateway.pollLookup();
+            assertThat(pending.request.getBucketsReqAt(0).getRoutingBucketCount()).isEqualTo(2);
+            pending.respondEmpty();
+            assertThat(result.get(5, TimeUnit.SECONDS).getRowList()).isEmpty();
+        } finally {
+            client.close(Duration.ofSeconds(5));
+        }
+    }
+
+    @Test
+    void testAsynchronousSchemaDecodeFailureCompletesFuture() throws Exception {
+        TableInfo table = createTableInfo();
+        CompletableFuture<SchemaInfo> pendingSchema = new CompletableFuture<>();
+        SchemaGetter schemas =
+                new TestingSchemaGetter(1, table.getSchema()) {
+                    @Override
+                    public CompletableFuture<SchemaInfo> getSchemaInfoAsync(int schemaId) {
+                        assertThat(schemaId).isEqualTo(2);
+                        return pendingSchema;
+                    }
+                };
+        PrimaryKeyLookuper lookup =
+                new PrimaryKeyLookuper(table, schemas, null, null, false, false) {
+                    @Override
+                    protected LookupResult processSchemaRequestedRows(
+                            java.util.Collection<SchemaInfo> schemaInfos,
+                            List<MemorySegment> values) {
+                        throw new IllegalArgumentException("invalid evolved value");
+                    }
+                };
+        byte[] value = new byte[2];
+        KvValueLayout.PLAIN.writeSchemaId(value, (short) 2);
+        CompletableFuture<LookupResult> result =
+                lookup.decodeLookupResponse(Collections.singletonList(value));
+        assertThat(result).isNotDone();
+        pendingSchema.complete(new SchemaInfo(table.getSchema(), 2));
+        assertThatThrownBy(() -> result.get(5, TimeUnit.SECONDS))
+                .hasRootCauseInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void testPhysicalLookupRejectsWrongTargetsAndDoesNotFallback() throws Exception {
+        TableInfo tableInfo = createTableInfo();
+        ControllableLookupGateway gateway = new ControllableLookupGateway();
+        TestingMetadataUpdater updater =
+                TestingMetadataUpdater.builder(Collections.singletonMap(TABLE_PATH, tableInfo))
+                        .withTabletServerGateway(NODE1.id(), gateway)
+                        .build();
+        updater.updateCluster(createCluster());
+        LookupClient client = new LookupClient(new Configuration(), updater);
+        try {
+            TestingSchemaGetter schemas =
+                    new TestingSchemaGetter(tableInfo.getSchemaId(), tableInfo.getSchema());
+            TableLookup lookup =
+                    new TableLookup(tableInfo, schemas, updater, client, () -> schemas);
+            Lookuper physical =
+                    lookup.createLookuper(new TableBucket(TABLE_ID, ACTIVE_PARTITION_ID, 0));
+            assertThatThrownBy(
+                            () ->
+                                    physical.lookup(
+                                            GenericRow.of(1, BinaryString.fromString(PARTITION_B))))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(
+                            () ->
+                                    lookup.createLookuper(
+                                            new TableBucket(TABLE_ID, HISTORICAL_PARTITION_ID, 0)))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(
+                            () ->
+                                    lookup.enableInsertIfNotExists()
+                                            .createLookuper(
+                                                    new TableBucket(
+                                                            TABLE_ID, ACTIVE_PARTITION_ID, 0)))
+                    .isInstanceOf(IllegalArgumentException.class);
+            CompletableFuture<LookupResult> result =
+                    physical.lookup(GenericRow.of(1, BinaryString.fromString(PARTITION_A)));
+            PendingLookup pending = gateway.pollLookup();
+            assertThat(pending).isNotNull();
+            assertThat(pending.request.getTableId()).isEqualTo(TABLE_ID);
+            assertThat(pending.request.getBucketsReqAt(0).getPartitionId())
+                    .isEqualTo(ACTIVE_PARTITION_ID);
+            assertThat(pending.request.getBucketsReqAt(0).hasOriginalPartitionName()).isFalse();
+            pending.respondWithError(new PartitionNotExistException("physical target deleted"));
+            assertThatThrownBy(() -> result.get(5, TimeUnit.SECONDS))
+                    .hasRootCauseInstanceOf(PartitionNotExistException.class);
+            assertThat(gateway.pendingLookups).isEmpty();
+        } finally {
+            client.close(Duration.ofSeconds(5));
+        }
+    }
+
+    @Test
+    void testPhysicalLookupDecodeFailureCompletesFuture() throws Exception {
+        TableInfo tableInfo = createTableInfo();
+        ControllableLookupGateway gateway = new ControllableLookupGateway();
+        TestingMetadataUpdater updater =
+                TestingMetadataUpdater.builder(Collections.singletonMap(TABLE_PATH, tableInfo))
+                        .withTabletServerGateway(NODE1.id(), gateway)
+                        .build();
+        updater.updateCluster(createCluster());
+        LookupClient client = new LookupClient(new Configuration(), updater);
+        try {
+            Lookuper physical =
+                    new PhysicalBucketLookuper(
+                            tableInfo,
+                            new TestingSchemaGetter(tableInfo.getSchemaId(), tableInfo.getSchema()),
+                            updater,
+                            client,
+                            new TableBucket(TABLE_ID, ACTIVE_PARTITION_ID, 0),
+                            PARTITION_A,
+                            1);
+            CompletableFuture<LookupResult> result =
+                    physical.lookup(GenericRow.of(1, BinaryString.fromString(PARTITION_A)));
+            PendingLookup pending = gateway.pollLookup();
+            LookupResponse response = new LookupResponse();
+            addResponseBucket(pending.request, response).addValue().setValues(new byte[] {1});
+            pending.responseFuture.complete(response);
+            assertThatThrownBy(() -> result.get(5, TimeUnit.SECONDS))
+                    .hasRootCauseInstanceOf(IndexOutOfBoundsException.class);
+        } finally {
+            client.close(Duration.ofSeconds(5));
+        }
+    }
 
     @Test
     void testFallbackUsesOriginalPartitionWhenLookupRowIsReused() throws Exception {
@@ -159,7 +327,11 @@ class PrimaryKeyLookuperTest {
                                     new TestingSchemaGetter(
                                             tableInfo.getSchemaId(), tableInfo.getSchema()),
                                     metadataUpdater,
-                                    lookupClient)
+                                    lookupClient,
+                                    () -> {
+                                        throw new AssertionError(
+                                                "Ordinary lookup must not verify physical schemas.");
+                                    })
                             .disableHistoricalPartitionFallback()
                             .createLookuper();
             GenericRow lookupKey = GenericRow.of(1, BinaryString.fromString(PARTITION_A));
