@@ -67,6 +67,9 @@ use crate::client::consumer_offsets::ConsumerGroup;
 use crate::client::{ConsumerGroupOptions, OffsetAndMetadata};
 
 mod consumer_group;
+mod latest_resets;
+mod multi_table;
+pub use multi_table::{MultiTableLogScanner, MultiTableRecordBatchLogScanner, MultiTableScan};
 
 pub(super) const DEFAULT_POLL_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -102,7 +105,7 @@ impl<'a> TableScan<'a> {
 
     /// Enables persisted offsets for a manually assigned consumer group.
     /// Existing subscriptions still use their explicit starting offsets; use
-    /// `subscribe_from_committed` to restore them. No background commits are made.
+    /// `subscribe_from_committed` to restore them. By default, poll triggers an asynchronous commit when the five-second interval is due.
     pub fn with_consumer_group(mut self, options: ConsumerGroupOptions) -> Result<Self> {
         options.validate()?;
         self.consumer_group = Some(options);
@@ -441,9 +444,12 @@ impl<'a> TableScan<'a> {
             self.filter,
             admin,
         )?;
+        inner.auto_commit = self
+            .consumer_group
+            .as_ref()
+            .and_then(consumer_group::AutoCommit::from_options);
         inner.consumer_group = self.consumer_group.map(|options| {
             Arc::new(ConsumerGroup::new(
-                self.table_info.table_id,
                 options,
                 self.conn.get_connections(),
                 self.metadata.clone(),
@@ -499,9 +505,12 @@ impl<'a> TableScan<'a> {
             self.filter,
             admin,
         )?;
+        inner.auto_commit = self
+            .consumer_group
+            .as_ref()
+            .and_then(consumer_group::AutoCommit::from_options);
         inner.consumer_group = self.consumer_group.map(|options| {
             Arc::new(ConsumerGroup::new(
-                self.table_info.table_id,
                 options,
                 self.conn.get_connections(),
                 self.metadata.clone(),
@@ -548,10 +557,12 @@ impl PolledBatches {
 /// Private shared implementation for both scanner types
 struct LogScannerInner {
     consumer_group: Option<Arc<ConsumerGroup>>,
+    auto_commit: Option<consumer_group::AutoCommit>,
     pending_offset_restore: Mutex<consumer_group::PendingOffsetRestore>,
+    latest_resets: Mutex<latest_resets::LatestResets>,
     table_path: TablePath,
     table_id: TableId,
-    table_info: TableInfo,
+    table_info: Arc<TableInfo>,
     metadata: Arc<Metadata>,
     log_scanner_status: Arc<LogScannerStatus>,
     log_fetcher: LogFetcher,
@@ -748,10 +759,12 @@ impl LogScannerInner {
         );
         Ok(Self {
             consumer_group: None,
+            auto_commit: None,
             pending_offset_restore: Default::default(),
+            latest_resets: Default::default(),
             table_path: table_info.table_path.clone(),
             table_id: table_info.table_id,
-            table_info: table_info.clone(),
+            table_info: Arc::new(table_info.clone()),
             is_partitioned_table: table_info.is_partitioned(),
             metadata: metadata.clone(),
             log_scanner_status: log_scanner_status.clone(),
@@ -803,9 +816,11 @@ impl LogScannerInner {
         if !self.restore_committed_offsets(deadline).await? {
             return Ok(ScanRecords::empty());
         }
+        self.maybe_auto_commit();
 
         loop {
             // Try to collect fetches
+            self.drive_latest_resets()?;
             let fetch_result = self.poll_for_fetches().await?;
 
             if !fetch_result.is_empty() {
@@ -826,11 +841,7 @@ impl LogScannerInner {
 
             // Wait for buffer to become non-empty with remaining time
             let remaining = deadline - now;
-            let has_data = self
-                .log_fetcher
-                .log_fetch_buffer
-                .await_not_empty(remaining)
-                .await?;
+            let has_data = self.wait_for_data_or_reset(remaining).await?;
 
             if !has_data {
                 // Timeout while waiting
@@ -1120,6 +1131,15 @@ impl LogScannerInner {
         self.log_fetcher
             .log_fetch_buffer
             .discard_buckets(|b| bucket_offsets.contains_key(b));
+        {
+            let mut resets = self.latest_resets.lock();
+            for (bucket, offset) in &bucket_offsets {
+                resets.forget(bucket);
+                if *offset == crate::client::LATEST_OFFSET {
+                    resets.queue(bucket.clone());
+                }
+            }
+        }
         if let Some(group) = &self.consumer_group {
             let mut delivered = group.delivered.lock();
             let mut pending = self.pending_offset_restore.lock();
@@ -1136,11 +1156,17 @@ impl LogScannerInner {
             .assign_at(bucket_offsets, *assignment_version);
     }
 
+    fn has_subscriptions(&self) -> bool {
+        self.log_scanner_status.prepare_to_poll()
+            || !self.pending_offset_restore.lock().buckets.is_empty()
+    }
+
     fn unassign_bucket(&self, bucket: &TableBucket) {
         let _assignment = self.log_scanner_status.assignment_version.write();
         self.log_fetcher
             .log_fetch_buffer
             .discard_buckets(|b| b == bucket);
+        self.latest_resets.lock().forget(bucket);
         self.log_scanner_status
             .unassign_scan_buckets(from_ref(bucket));
         if let Some(group) = &self.consumer_group {
@@ -1211,8 +1237,10 @@ impl LogScannerInner {
         if !self.restore_committed_offsets(deadline).await? {
             return Ok(PolledBatches::default());
         }
+        self.maybe_auto_commit();
 
         loop {
+            self.drive_latest_resets()?;
             let batches = self.poll_for_batches().await?;
 
             if !batches.is_empty() {
@@ -1229,11 +1257,7 @@ impl LogScannerInner {
             }
 
             let remaining = deadline - now;
-            let has_data = self
-                .log_fetcher
-                .log_fetch_buffer
-                .await_not_empty(remaining)
-                .await?;
+            let has_data = self.wait_for_data_or_reset(remaining).await?;
 
             if !has_data {
                 return Ok(PolledBatches::default());
@@ -2858,8 +2882,8 @@ impl LogScannerStatus {
     {
         let map = self.bucket_status_map.read();
         let mut result = Vec::new();
-        map.for_each(|bucket, _| {
-            if is_available(bucket) {
+        map.for_each(|bucket, status| {
+            if status.offset() != crate::client::LATEST_OFFSET && is_available(bucket) {
                 result.push(bucket.clone());
             }
         });
@@ -4803,19 +4827,6 @@ mod tests {
         assert!(matches!(result.err(), Some(Error::IllegalArgument { .. })));
     }
 
-    #[tokio::test]
-    async fn late_filtered_response_does_not_advance_a_new_assignment() -> Result<()> {
-        let (inner, _, _) = scanner_fixture(false)?;
-        let bucket = TableBucket::new(1, 0);
-        inner.assign_buckets_at_offsets(HashMap::from([(bucket.clone(), 8)]));
-        let old = test_response_context(&inner.log_fetcher, &inner.metadata);
-        inner.assign_buckets_at_offsets(HashMap::from([(bucket.clone(), 2)]));
-        LogFetcher::handle_fetch_response(filtered_response(Some(11), Some(11)), old).await;
-        assert!(inner.log_fetcher.log_fetch_buffer.is_empty());
-        assert_eq!(inner.log_scanner_status.get_bucket_offset(&bucket), Some(2));
-        Ok(())
-    }
-
     /// Without this the bucket offset never advances and the scanner re-requests
     /// the same range forever whenever a filter prunes a whole fetch.
     #[tokio::test]
@@ -4825,7 +4836,6 @@ mod tests {
             // Without bootstrap servers an unnecessary metadata fetch fails deterministically.
             let (mut inner, _, _) = scanner_fixture(false)?;
             let group = Arc::new(ConsumerGroup::new(
-                1,
                 ConsumerGroupOptions::new("filtered"),
                 inner.log_fetcher.conns.clone(),
                 inner.metadata.clone(),
@@ -4856,6 +4866,57 @@ mod tests {
             inner.unsubscribe(0).await?;
             assert!(!group.delivered.lock().contains_key(&bucket));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn late_filtered_response_does_not_advance_a_new_assignment() -> Result<()> {
+        let (inner, _, _) = scanner_fixture(false)?;
+        let bucket = TableBucket::new(1, 0);
+        inner.assign_buckets_at_offsets(HashMap::from([(bucket.clone(), 8)]));
+        let old = test_response_context(&inner.log_fetcher, &inner.metadata);
+        inner.assign_buckets_at_offsets(HashMap::from([(bucket.clone(), 2)]));
+        LogFetcher::handle_fetch_response(filtered_response(Some(11), Some(11)), old).await;
+        assert!(inner.log_fetcher.log_fetch_buffer.is_empty());
+        assert_eq!(inner.log_scanner_status.get_bucket_offset(&bucket), Some(2));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ready_record_does_not_wait_for_auto_commit_ack() -> Result<()> {
+        use futures::FutureExt;
+        let (mut inner, _, data) = scanner_fixture(true)?;
+        let scanner = Arc::get_mut(&mut inner).unwrap();
+        let group = Arc::new(ConsumerGroup::new(
+            ConsumerGroupOptions::new("busy"),
+            scanner.log_fetcher.conns.clone(),
+            scanner.metadata.clone(),
+        ));
+        let bucket = TableBucket::new(1, 0);
+        group
+            .delivered
+            .lock()
+            .insert(bucket.clone(), OffsetAndMetadata::new(0));
+        scanner.consumer_group = Some(group);
+        scanner.auto_commit = consumer_group::AutoCommit::from_options(&ConsumerGroupOptions {
+            auto_commit_interval: Duration::from_nanos(1),
+            ..ConsumerGroupOptions::new("test")
+        });
+        scanner
+            .log_scanner_status
+            .assign_scan_bucket(bucket.clone(), 0);
+        scanner.log_fetcher.log_fetch_buffer.add(memory_fetch(
+            &scanner.log_fetcher,
+            bucket,
+            data,
+            0,
+        ));
+        // On this single-thread runtime no spawned commit task can run until poll yields.
+        let rows = inner
+            .poll_records(Duration::ZERO)
+            .now_or_never()
+            .expect("poll waited for a commit")?;
+        assert!(rows.count() > 0);
         Ok(())
     }
 

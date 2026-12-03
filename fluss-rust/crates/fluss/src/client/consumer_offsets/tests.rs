@@ -40,20 +40,20 @@ fn response_validation_keeps_missing_offsets_and_partial_failures_distinct() {
         }],
     };
     assert_eq!(
-        decode_fetch(response.clone(), &expected).unwrap()[&bucket],
+        decode_fetch(response.clone(), Some(&expected)).unwrap()[&bucket],
         None
     );
     response.tables[0].buckets[0].offset = Some(0);
     response.tables[0].buckets[0].metadata = Some(String::new());
     assert_eq!(
-        decode_fetch(response.clone(), &expected).unwrap()[&bucket],
+        decode_fetch(response.clone(), Some(&expected)).unwrap()[&bucket],
         Some(OffsetAndMetadata {
             offset: 0,
             metadata: Some(String::new())
         })
     );
     response.tables[0].buckets.clear();
-    assert!(decode_fetch(response, &expected).is_err());
+    assert!(decode_fetch(response, Some(&expected)).is_err());
 
     let values = HashMap::from([
         (bucket.clone(), OffsetAndMetadata::new(2)),
@@ -189,10 +189,9 @@ impl CommitPeer {
         });
         let cluster = crate::test_utils::build_cluster_with_tables(&[], port.into());
         let group = Arc::new(ConsumerGroup::new(
-            1,
             ConsumerGroupOptions {
-                group_id: "test".into(),
                 timeout: Duration::from_secs(2),
+                ..ConsumerGroupOptions::new("test")
             },
             Arc::new(RpcClient::new()),
             Arc::new(Metadata::new_for_test(Arc::new(cluster))),
@@ -502,48 +501,19 @@ async fn dropping_handle_preserves_queue_order_and_capacity() {
 }
 
 #[tokio::test]
-async fn handshake_timeout_discards_stale_owner_for_fetch_and_commit() {
-    let peer = CommitPeer::start([]).await;
-    // TCP connects, but the old owner never answers ApiVersions.
-    let old = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let stale = ServerNode::new(
-        2,
-        "127.0.0.1".into(),
-        old.local_addr().unwrap().port().into(),
-        ServerType::TabletServer,
-    );
-    *peer.group.client.owner.lock() = Some(stale.clone());
+async fn admin_reset_does_not_retry_a_lost_ack() {
+    let peer = CommitPeer::start([Reply::Disconnect]).await;
+    let offsets = HashMap::from([(TableBucket::new(1, 0), OffsetAndMetadata::new(10))]);
     assert!(matches!(
-        peer.commit(10).await,
-        Err(OffsetCommitError::Rejected(_))
+        peer.group.client.alter_offsets(offsets).await,
+        Err(OffsetCommitError::Unknown(_))
     ));
-    peer.commit(8).await.unwrap();
-    *peer.group.client.owner.lock() = Some(stale);
-    assert!(
-        peer.group
-            .fetch_committed_offsets(&[TableBucket::new(1, 0)])
-            .await
-            .is_err()
-    );
-    peer.commit(9).await.unwrap();
-    assert_eq!(*peer.received.lock(), [8, 9]);
-}
-
-#[tokio::test]
-async fn enqueue_without_runtime_returns_an_error() {
-    let peer = CommitPeer::start([]).await;
-    let group = peer.group.clone();
-    let result = std::thread::spawn(move || group.enqueue(HashMap::new()))
-        .join()
-        .unwrap();
-    assert!(matches!(result, Err(Error::IllegalArgument { .. })));
-    peer.commit(10).await.unwrap();
+    assert_eq!(*peer.received.lock(), [10]);
 }
 
 #[tokio::test]
 async fn empty_commit_completes_without_a_server() {
     let group = Arc::new(ConsumerGroup::new(
-        1,
         ConsumerGroupOptions::new("group"),
         Arc::new(RpcClient::new()),
         Arc::new(Metadata::new_for_test(Default::default())),
@@ -564,6 +534,88 @@ async fn empty_admin_selections_complete_without_a_server() {
             .unwrap()
             .is_empty()
     );
+    assert!(
+        admin
+            .alter_consumer_offsets("group", HashMap::new())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        admin
+            .delete_consumer_offsets("group", &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn draining_commits_uses_one_deadline_even_when_a_reply_is_missing() {
+    use futures::FutureExt;
+    let peer = CommitPeer::start([Reply::Withhold]).await;
+    let handle = peer.enqueue(5).unwrap();
+    let drain = peer.group.await_pending_commits();
+    tokio::pin!(drain);
+    assert!(drain.as_mut().now_or_never().is_none());
+    let _ = drain.await;
+    assert!(matches!(handle.await, Err(OffsetCommitError::Unknown(_))));
+}
+
+#[tokio::test]
+async fn handshake_timeout_discards_stale_owner_for_fetch_and_commit() {
+    let peer = CommitPeer::start([]).await;
+    // TCP connects, but the old owner never answers ApiVersions.
+    let old = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stale = ServerNode::new(
+        2,
+        "127.0.0.1".into(),
+        old.local_addr().unwrap().port().into(),
+        ServerType::TabletServer,
+    );
+    *peer.group.client.owner.lock() = Some(stale.clone());
+    assert!(matches!(
+        peer.commit(10).await,
+        Err(OffsetCommitError::Rejected(_))
+    ));
+    peer.commit(8).await.unwrap();
+    *peer.group.client.owner.lock() = Some(stale);
+    assert!(
+        peer.group
+            .restore_positions(&[TableBucket::new(1, 0)])
+            .await
+            .is_err()
+    );
+    peer.commit(9).await.unwrap();
+    assert_eq!(*peer.received.lock(), [8, 9]);
+}
+
+#[tokio::test]
+async fn enqueue_without_runtime_returns_an_error() {
+    let peer = CommitPeer::start([]).await;
+    let group = peer.group.clone();
+    let result = std::thread::spawn(move || group.enqueue(HashMap::new()))
+        .join()
+        .unwrap();
+    assert!(matches!(result, Err(Error::IllegalArgument { .. })));
+    peer.commit(10).await.unwrap();
+}
+
+#[test]
+fn delete_item_redirect_after_append_is_unknown() {
+    for error in [
+        FlussError::NotConsumerGroupOwner,
+        FlussError::ConsumerGroupOwnerNotAvailable,
+    ] {
+        assert!(matches!(
+            deletion_result(Some(error.code()), None),
+            Err(OffsetCommitError::Unknown(_))
+        ));
+    }
+    assert!(matches!(
+        deletion_result(Some(FlussError::NotEnoughReplicasException.code()), None),
+        Err(OffsetCommitError::Rejected(_))
+    ));
 }
 
 #[tokio::test]

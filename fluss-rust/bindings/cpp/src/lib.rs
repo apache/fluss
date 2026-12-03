@@ -2120,8 +2120,10 @@ impl Table {
             let scan = fluss_table.new_scan();
             let scan = if group.enabled {
                 match scan.with_consumer_group(fcore::client::ConsumerGroupOptions {
-                    group_id: group.group_id,
+                    // C++ scanners commit only when the caller asks.
+                    auto_commit_enabled: false,
                     timeout: Duration::from_millis(group.timeout_ms),
+                    ..fcore::client::ConsumerGroupOptions::new(group.group_id)
                 }) {
                     Ok(scan) => scan,
                     Err(error) => return err_ptr_from_core(&error),
