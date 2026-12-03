@@ -60,5 +60,17 @@ as an `arrow.parquet.variant` struct with binary `metadata` and `value` children
 SQL `NULL` is represented by the struct validity bitmap, while JSON `null`
 remains an encoded value in a valid struct.
 
-Arrow storage does not yet support shredding or sub-field projection. Native
-Flink, Spark, and lake format mappings are not supported yet.
+The internal Arrow storage layer also supports explicit shredding layouts for
+top-level Variant object fields. Matching primitive values are stored in typed
+children; other values remain in binary fallbacks or the residual object.
+Objects and strings whose original encoding cannot be reconstructed byte-for-byte
+remain in binary storage, preserving Variant equality and hashing. Readers
+reconstruct the complete Variant, preserving missing fields, SQL NULL, JSON null,
+and empty objects. Each shredded batch carries its own physical Arrow schema, so
+consecutive batches can use different layouts or remain unshredded.
+
+Shredding is not automatically enabled for table writes. Automatic layout selection
+and sub-field projection are separate work. Readers must support the embedded
+physical schema before any shredded batches are written; support for unshredded
+Variant alone is insufficient. Native Flink, Spark, and lake format mappings are
+not supported yet.
