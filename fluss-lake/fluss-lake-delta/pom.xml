@@ -286,6 +286,23 @@
                                     <include>*:*</include>
                                 </includes>
                             </artifactSet>
+                            <!-- Flink jobs (tiering and union read) load this jar and may bring other
+                            versions of Jackson and Parquet, so relocate both like the Iceberg plugin does.
+                            shaded.parquet holds the libraries that Parquet bundles itself. -->
+                            <relocations>
+                                <relocation>
+                                    <pattern>com.fasterxml.jackson</pattern>
+                                    <shadedPattern>org.apache.fluss.lake.delta.shaded.com.fasterxml.jackson</shadedPattern>
+                                </relocation>
+                                <relocation>
+                                    <pattern>org.apache.parquet</pattern>
+                                    <shadedPattern>org.apache.fluss.lake.delta.shaded.org.apache.parquet</shadedPattern>
+                                </relocation>
+                                <relocation>
+                                    <pattern>shaded.parquet</pattern>
+                                    <shadedPattern>org.apache.fluss.lake.delta.shaded.org.apache.parquet.shaded</shadedPattern>
+                                </relocation>
+                            </relocations>
                             <filters>
                                 <filter>
                                     <artifact>org.apache.hadoop:hadoop-client-runtime</artifact>
@@ -297,6 +314,9 @@
                                     <artifact>*</artifact>
                                     <excludes>
                                         <exclude>LICENSE*</exclude>
+                                        <!-- This jar is not multi-release, so the JVM never loads these
+                                        entries. Some are Java 21 class files the shade plugin cannot relocate. -->
+                                        <exclude>META-INF/versions/**</exclude>
                                     </excludes>
                                 </filter>
                             </filters>
