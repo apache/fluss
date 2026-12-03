@@ -95,12 +95,22 @@ class LookupClientTest {
                                             .put(logical)
                                             .array();
                     byte[] bucketKey = composite ? logical : new byte[] {leading};
-                    int bucket = BucketingFunction.of(null).bucketing(bucketKey, 3);
+                    TableBucket bucket =
+                            new TableBucket(1L, BucketingFunction.of(null).bucketing(bucketKey, 3));
                     GenericRow query =
                             single ? GenericRow.of(leading) : GenericRow.of(leading, (byte) 21);
                     lookuper.lookup(query).get();
-                    assertThat(client.lastBucket).isEqualTo(new TableBucket(1L, bucket));
+                    assertThat(client.lastBucket).isEqualTo(bucket);
                     assertThat(client.lastKey).containsExactly(physical);
+
+                    if (!prefix) {
+                        PhysicalBucketLookuper.create(
+                                        info, schemaGetter, metadataUpdater, client, bucket)
+                                .lookup(query)
+                                .get();
+                        assertThat(client.lastBucket).isEqualTo(bucket);
+                        assertThat(client.lastKey).containsExactly(physical);
+                    }
                 }
             } finally {
                 client.close(Duration.ofSeconds(5));

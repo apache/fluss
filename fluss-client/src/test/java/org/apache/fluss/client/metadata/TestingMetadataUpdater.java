@@ -22,6 +22,7 @@ import org.apache.fluss.cluster.Cluster;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
@@ -94,6 +95,16 @@ public class TestingMetadataUpdater extends MetadataUpdater {
                         tabletServer.id(),
                         new TestTabletServerGateway(false, Collections.emptySet()));
             }
+        }
+    }
+
+    @Override
+    public void refreshPhysicalTableMetadata(TablePath tablePath, Long partitionId) {
+        if (!cluster.getTableId(tablePath).isPresent()) {
+            throw new TableNotExistException("Table missing: " + tablePath);
+        }
+        if (partitionId != null) {
+            cluster.getPartitionNameOrElseThrow(partitionId);
         }
     }
 

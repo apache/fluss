@@ -41,7 +41,8 @@ public enum ApiKeys {
     LIST_TABLES(1008, 0, 0, PUBLIC),
     LIST_PARTITION_INFOS(1009, 0, 0, PUBLIC),
     TABLE_EXISTS(1010, 0, 0, PUBLIC),
-    GET_TABLE_SCHEMA(1011, 0, 0, PUBLIC),
+    // Version 1: Supports schema queries bound to an expected physical table ID.
+    GET_TABLE_SCHEMA(1011, 0, 1, PUBLIC),
     GET_METADATA(1012, 0, 0, PUBLIC),
     // Version 1: table deletions carry the actual table ID and an explicit deletion flag.
     UPDATE_METADATA(1013, 0, 1, PRIVATE),
@@ -158,6 +159,9 @@ public enum ApiKeys {
 
     /** First CREATE_TABLE version supporting sequence groups. */
     public static final short CREATE_TABLE_SEQUENCE_GROUPS_MIN_VERSION = 2;
+
+    /** First GET_TABLE_SCHEMA version supporting an expected physical table ID. */
+    public static final short GET_TABLE_SCHEMA_EXPECTED_TABLE_ID_MIN_VERSION = 1;
 
     /** First FETCH_LOG version supporting explicit read_mode. */
     public static final short FETCH_LOG_READ_MODE_VERSION = 2;

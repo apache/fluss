@@ -31,6 +31,7 @@ import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
@@ -50,15 +51,15 @@ import static org.apache.fluss.utils.Preconditions.checkArgument;
 @NotThreadSafe
 class PrimaryKeyLookuper extends AbstractLookuper implements Lookuper {
 
-    private final KeyEncoder primaryKeyEncoder;
+    protected final KeyEncoder primaryKeyEncoder;
 
     /**
      * Extract bucket key from lookup key row, use {@link #primaryKeyEncoder} if is default bucket
      * key (bucket key = physical primary key).
      */
-    private final KeyEncoder bucketKeyEncoder;
+    protected final KeyEncoder bucketKeyEncoder;
 
-    private final BucketingFunction bucketingFunction;
+    protected final BucketingFunction bucketingFunction;
     private final int numBuckets;
     private final boolean insertIfNotExists;
     private final boolean historicalPartitionFallbackEnabled;
@@ -76,7 +77,7 @@ class PrimaryKeyLookuper extends AbstractLookuper implements Lookuper {
     private final Set<String> confirmedHistoricalPartitions;
 
     /** a getter to extract partition from lookup key row, null when it's not a partitioned. */
-    private @Nullable final PartitionGetter partitionGetter;
+    protected @Nullable final PartitionGetter partitionGetter;
 
     public PrimaryKeyLookuper(
             TableInfo tableInfo,
@@ -134,7 +135,7 @@ class PrimaryKeyLookuper extends AbstractLookuper implements Lookuper {
             } catch (PartitionNotExistException e) {
                 return mayFallbackToHistoricalLookup(bkBytes, pkBytes, originalPartitionName);
             } catch (InvalidBucketRoutingException e) {
-                return completedExceptionally(e);
+                return FutureUtils.completedExceptionally(e);
             }
         }
 
@@ -180,7 +181,7 @@ class PrimaryKeyLookuper extends AbstractLookuper implements Lookuper {
     private CompletableFuture<LookupResult> historicalLookup(
             byte[] bucketKeyBytes, byte[] keyBytes, String originalPartitionName) {
         if (insertIfNotExists) {
-            return completedExceptionally(
+            return FutureUtils.completedExceptionally(
                     new UnsupportedOperationException(
                             "Lookup with insertIfNotExists is not supported for historical partition lookup."));
         }
@@ -202,7 +203,7 @@ class PrimaryKeyLookuper extends AbstractLookuper implements Lookuper {
                     originalPartitionName,
                     routing.getBucketCount());
         } catch (Throwable t) {
-            return completedExceptionally(t);
+            return FutureUtils.completedExceptionally(t);
         }
     }
 
@@ -240,28 +241,24 @@ class PrimaryKeyLookuper extends AbstractLookuper implements Lookuper {
                                 mayFallbackToHistoricalLookup(
                                                 bucketKeyBytes, keyBytes, originalPartitionName)
                                         .whenComplete(
-                                                (historicalResult, historicalError) -> {
-                                                    if (historicalError != null) {
-                                                        lookupFuture.completeExceptionally(
-                                                                historicalError);
-                                                    } else {
-                                                        lookupFuture.complete(historicalResult);
-                                                    }
-                                                });
+                                                (historicalResult, historicalError) ->
+                                                        FutureUtils.doForward(
+                                                                historicalResult,
+                                                                historicalError,
+                                                                lookupFuture));
                             } else {
-                                handleLookupResponse(
-                                        result == null
-                                                ? Collections.emptyList()
-                                                : Collections.singletonList(result),
-                                        lookupFuture);
+                                decodeLookupResponse(
+                                                result == null
+                                                        ? Collections.emptyList()
+                                                        : Collections.singletonList(result))
+                                        .whenComplete(
+                                                (decoded, decodeError) ->
+                                                        FutureUtils.doForward(
+                                                                decoded,
+                                                                decodeError,
+                                                                lookupFuture));
                             }
                         });
         return lookupFuture;
-    }
-
-    private static CompletableFuture<LookupResult> completedExceptionally(Throwable throwable) {
-        CompletableFuture<LookupResult> future = new CompletableFuture<>();
-        future.completeExceptionally(throwable);
-        return future;
     }
 }

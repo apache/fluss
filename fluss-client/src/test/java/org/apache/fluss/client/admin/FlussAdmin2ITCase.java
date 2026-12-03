@@ -22,18 +22,20 @@ package org.apache.fluss.client.admin;
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.FlussConnection;
+import org.apache.fluss.client.lookup.Lookuper;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.writer.AppendWriter;
+import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.client.utils.ClientRpcMessageUtils;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.rebalance.ServerTag;
 import org.apache.fluss.config.AutoPartitionTimeUnit;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
-import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.InvalidAlterTableException;
 import org.apache.fluss.exception.InvalidPartitionException;
 import org.apache.fluss.exception.InvalidTableException;
+import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.PartitionAlreadyExistsException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.TableNotExistException;
@@ -50,6 +52,7 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.predicate.Predicate;
 import org.apache.fluss.predicate.PredicateBuilder;
 import org.apache.fluss.row.BinaryString;
+import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.rpc.messages.ListPartitionInfosRequest;
 import org.apache.fluss.rpc.messages.ListPartitionInfosResponse;
 import org.apache.fluss.rpc.messages.PbTablePath;
@@ -60,6 +63,7 @@ import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.utils.ExceptionUtils;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -76,8 +80,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletionException;
-import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 
 import static org.apache.fluss.metadata.DataLakeFormat.PAIMON;
 import static org.apache.fluss.record.TestData.DATA1_PARTITIONED_TABLE_DESCRIPTOR;
@@ -122,6 +125,47 @@ class FlussAdmin2ITCase extends ClientToServerITCaseBase {
                     .cause()
                     .isInstanceOf(InvalidAlterTableException.class)
                     .hasMessageContaining(key);
+        }
+    }
+
+    @Test
+    void testPhysicalBucketLookupUsesVerifiedSchema() throws Exception {
+        TablePath path = tableNames.tablePath("test_db", "physical_lookup");
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column("value", DataTypes.STRING())
+                                        .primaryKey("id")
+                                        .build())
+                        .distributedBy(1)
+                        .build();
+        long tableId = createTable(path, descriptor, true);
+        FLUSS_CLUSTER_EXTENSION.waitUntilTableReady(tableId);
+        try (Table table = conn.getTable(path)) {
+            UpsertWriter writer = table.newUpsert().createWriter();
+            writer.upsert(row(1, "one"));
+            writer.flush();
+            TableBucket bucket = new TableBucket(tableId, 0);
+            assertThatThrownBy(
+                            () ->
+                                    table.newLookup()
+                                            .enableInsertIfNotExists()
+                                            .createLookuper(bucket))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> table.newLookup().lookupBy("value").createLookuper(bucket))
+                    .isInstanceOf(IllegalArgumentException.class);
+            Lookuper lookup = table.newLookup().createLookuper(bucket);
+            List<InternalRow> rows = lookup.lookup(row(1)).get(10, TimeUnit.SECONDS).getRowList();
+            assertThat(rows).hasSize(1);
+            assertThat(rows.get(0).getInt(0)).isEqualTo(1);
+            assertThat(rows.get(0).getString(1).toString()).isEqualTo("one");
+            assertThat(lookup.lookup(row(2)).get(10, TimeUnit.SECONDS).getRowList()).isEmpty();
+            admin.dropTable(path, false).get();
+            createTable(path, descriptor, true);
+            assertThatThrownBy(() -> admin.getTableSchema(path, tableId, 1).get())
+                    .hasRootCauseInstanceOf(TableNotExistException.class);
         }
     }
 
@@ -789,20 +833,11 @@ class FlussAdmin2ITCase extends ClientToServerITCaseBase {
                                             .all()
                                             .get())
                     .satisfies(
-                            throwable -> {
-                                Throwable cause = throwable;
-                                while ((cause instanceof ExecutionException
-                                                || cause instanceof CompletionException)
-                                        && cause.getCause() != null) {
-                                    cause = cause.getCause();
-                                }
-
-                                if (!(cause instanceof PartitionNotExistException)) {
-                                    assertThat(cause)
-                                            .isInstanceOf(FlussRuntimeException.class)
-                                            .hasMessageContaining("Leader not found after retry");
-                                }
-                            });
+                            throwable ->
+                                    assertThat(ExceptionUtils.stripFutureException(throwable))
+                                            .isInstanceOfAny(
+                                                    PartitionNotExistException.class,
+                                                    LeaderNotAvailableException.class));
         }
     }
 
