@@ -144,42 +144,45 @@ for (size_t i = 0; i < batches.Size(); ++i) {
 }
 ```
 
-## Resuming a consumer group
+## Committing and resuming consumer offsets
 
-Assign each bucket to one reader in the group. Here `orders` is an open, non-partitioned
-table, and this reader owns bucket 0. Configure the group before creating the scanner:
+Assign each bucket to one reader in the group. In this example, the reader owns bucket 0
+of the non-partitioned table `orders`. Its first poll starts at the group's committed
+offset, or at the earliest available offset if the group has never committed for this bucket.
 
 ```cpp
 fluss::ConsumerGroupOptions group{"orders-worker"};
-
 fluss::LogScanner scanner;
 Check(orders.NewScan().CreateLogScanner(group, scanner));
 const fluss::TableBucket orders_0{orders.GetTableInfo().table_id, 0, std::nullopt};
-```
-
-Choose **one** starting position for the bucket:
-
-| Start at | Single-table call |
-| --- | --- |
-| Explicit offset 42 | `scanner.Subscribe(0, 42)` |
-| The group's saved next offset | `scanner.SubscribeFromCommitted({orders_0})` |
-
-Both calls return a `fluss::Result`. The examples use an application helper, `Check`, to stop
-on a failed result. To resume, call:
-
-```cpp
 Check(scanner.SubscribeFromCommitted({orders_0}));
+
+fluss::ScanRecords records;
+Check(scanner.Poll(5000, records));
+ProcessAll(records);
+
+auto committed = scanner.CommitSync();
+if (!committed.Ok()) {
+    ReportCommitFailure(committed);
+    return;
+}
 ```
 
-The first poll looks up the saved offset. A bucket without a commit starts at earliest.
+Here `Check` stops on a failed SDK call, and `ProcessAll` returns only after the application
+has successfully processed every record. Repeat the poll, process, and commit steps to keep
+consuming. After a successful commit, a new scanner using the same group and bucket resumes
+at the next offset.
 
+To choose a start position explicitly, replace `SubscribeFromCommitted` with
+`scanner.Subscribe(0, 42)` to read bucket 0 starting at offset 42.
 For a partitioned table, supply the partition ID as the third field of `TableBucket` instead
 of `std::nullopt`. To start at an explicit offset on a single partitioned table, use
 `scanner.SubscribePartitionBuckets(partition_id, bucket_id, start_offset)`.
 
-After processing a **whole** poll result, call `scanner.CommitSync()` to save the next position
-for each bucket. For a **partial** result, pass the next offset after the last record processed
-in order. For example, if bucket 0 returned offsets 40–49 and only 40 and 41 are finished:
+### Committing a partially processed batch
+
+If bucket 0 returned offsets 40–49 and only 40 and 41 have been processed, commit 42
+explicitly instead of calling the no-argument `CommitSync()`:
 
 ```cpp
 const fluss::OffsetAndMetadata next{42, std::nullopt};  // Resume at 42; no commit metadata.

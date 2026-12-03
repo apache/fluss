@@ -1098,7 +1098,7 @@ inline const char* ChangeTypeShortString(ChangeType ct) {
 
 ## Consumer offset management
 
-After `table.NewScan().CreateLogScanner(options, scanner)`, choose a starting position. On a non-partitioned single table, `scanner.Subscribe(0, 42)` starts bucket 0 at offset 42. To restore the group’s saved position, use `scanner.SubscribeFromCommitted({orders_0})`, where `orders_0` is a `TableBucket{table_id, bucket_id, partition_id}`. See [Resuming a consumer group](./example/log-tables.md#resuming-a-consumer-group) for explicit commits after processing.
+After `table.NewScan().CreateLogScanner(options, scanner)`, choose a starting position. On a non-partitioned single table, `scanner.Subscribe(0, 42)` starts bucket 0 at offset 42. To restore the group’s saved position, use `scanner.SubscribeFromCommitted({orders_0})`, where `orders_0` is a `TableBucket{table_id, bucket_id, partition_id}`. See [Committing and resuming consumer offsets](./example/log-tables.md#committing-and-resuming-consumer-offsets) for explicit commits after processing.
 
 Buckets include table ID and optional partition ID. Explicit commits accept `std::vector<ConsumerOffset>`; offsets identify the **next** record to read. Metadata distinguishes `std::nullopt` from an empty string. `CommitAsync(callback)` returns the enqueue status. Poll, commit and explicit close deliver ready callbacks in submission order on the consumer thread. A successful `CommitSync()` delivers all earlier callbacks on that scanner before returning. Check each callback for its own result. An enqueue error does not invoke the callback. Use `CommitSync()` to wait for the final result.
 
