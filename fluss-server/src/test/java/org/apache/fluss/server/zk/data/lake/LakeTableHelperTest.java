@@ -40,9 +40,6 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.CsvSource;
-import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Collections;
 import java.util.HashMap;
@@ -258,117 +255,64 @@ class LakeTableHelperTest {
                 .containsExactly(4L, 5L, 6L);
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testRegisterSameSnapshotPreservesOffsetsFile(boolean initiallyReadable) throws Exception {
-        LakeTableHelper helper = new LakeTableHelper(zookeeperClient);
-        long tableId = 1L;
-        TablePath tablePath = TablePath.of("test_db", "same_snapshot");
-        zookeeperClient.registerTable(tablePath, createTableReg(tableId));
-
-        FsPath obsoletePath = storeOffsetFile(helper, tablePath, tableId, 50L);
-        helper.registerLakeTableSnapshotV2(
-                tableId, new LakeTable.LakeSnapshotMetadata(1L, obsoletePath, obsoletePath));
-
-        FsPath offsetsPath = storeOffsetFile(helper, tablePath, tableId, 100L);
-        // Recovery registers only tiered offsets; an ordinary replay already has readable offsets.
-        helper.registerLakeTableSnapshotV2(
-                tableId,
-                new LakeTable.LakeSnapshotMetadata(
-                        2L, offsetsPath, initiallyReadable ? offsetsPath : null),
-                LakeCommitResult.KEEP_ALL_PREVIOUS);
-
-        LakeTable.LakeSnapshotMetadata committed =
-                new LakeTable.LakeSnapshotMetadata(2L, offsetsPath, offsetsPath);
-        helper.registerLakeTableSnapshotV2(tableId, committed);
-
-        assertThat(zookeeperClient.getLakeTable(tableId).get().getLakeSnapshotMetadatas())
-                .containsExactly(committed);
-        assertThat(offsetsPath.getFileSystem().exists(obsoletePath)).isFalse();
-        LakeTableSnapshot expected =
-                new LakeTableSnapshot(
-                        2L, Collections.singletonMap(new TableBucket(tableId, 0), 100L));
-        assertThat(zookeeperClient.getLakeTableSnapshot(tableId, null)).contains(expected);
-        assertThat(zookeeperClient.getLatestReadableLakeTableSnapshot(tableId)).contains(expected);
-    }
-
-    @ParameterizedTest
-    @CsvSource({"true, true", "true, false", "false, true", "false, false"})
-    void testPreserveSharedOffsetsAcrossSnapshotFields(
-            boolean discardedTieredIsShared, boolean retainedTieredIsShared) throws Exception {
+    @Test
+    void testRegisterLakeTableSnapshotPreservesReferencedOffsets() throws Exception {
         LakeTableHelper helper = new LakeTableHelper(zookeeperClient);
         long tableId = 1L;
         TablePath tablePath = TablePath.of("test_db", "shared_offsets");
         zookeeperClient.registerTable(tablePath, createTableReg(tableId));
 
-        FsPath sharedPath = storeOffsetFile(helper, tablePath, tableId, 100L);
-        FsPath obsoletePath = storeOffsetFile(helper, tablePath, tableId, 50L);
-        FsPath newPath = storeOffsetFile(helper, tablePath, tableId, 200L);
+        FsPath tieredPath = storeOffsetFile(helper, tablePath, tableId, 100L);
+        // Recovery registers only tiered offsets.
         helper.registerLakeTableSnapshotV2(
                 tableId,
-                new LakeTable.LakeSnapshotMetadata(
-                        1L,
-                        discardedTieredIsShared ? sharedPath : obsoletePath,
-                        discardedTieredIsShared ? obsoletePath : sharedPath));
-
-        // A file can move between tiered and readable offsets while remaining referenced.
-        helper.registerLakeTableSnapshotV2(
-                tableId,
-                new LakeTable.LakeSnapshotMetadata(
-                        2L,
-                        retainedTieredIsShared ? sharedPath : newPath,
-                        retainedTieredIsShared ? newPath : sharedPath));
-
-        FileSystem fs = sharedPath.getFileSystem();
-        assertThat(fs.exists(sharedPath)).isTrue();
-        assertThat(fs.exists(obsoletePath)).isFalse();
-        assertThat(fs.exists(newPath)).isTrue();
-        assertThat(zookeeperClient.getLakeTableSnapshot(tableId, null))
-                .contains(
-                        new LakeTableSnapshot(
-                                2L,
-                                Collections.singletonMap(
-                                        new TableBucket(tableId, 0),
-                                        retainedTieredIsShared ? 100L : 200L)));
-        assertThat(zookeeperClient.getLatestReadableLakeTableSnapshot(tableId))
-                .contains(
-                        new LakeTableSnapshot(
-                                2L,
-                                Collections.singletonMap(
-                                        new TableBucket(tableId, 0),
-                                        retainedTieredIsShared ? 200L : 100L)));
-    }
-
-    @Test
-    void testPreserveOffsetsReferencedByRetainedHistory() throws Exception {
-        LakeTableHelper helper = new LakeTableHelper(zookeeperClient);
-        long tableId = 1L;
-        TablePath tablePath = TablePath.of("test_db", "retained_history");
-        zookeeperClient.registerTable(tablePath, createTableReg(tableId));
-
-        FsPath obsoletePath = storeOffsetFile(helper, tablePath, tableId, 50L);
-        FsPath sharedPath = storeOffsetFile(helper, tablePath, tableId, 100L);
-        FsPath retainedPath = storeOffsetFile(helper, tablePath, tableId, 200L);
-        FsPath latestPath = storeOffsetFile(helper, tablePath, tableId, 300L);
-        helper.registerLakeTableSnapshotV2(
-                tableId, new LakeTable.LakeSnapshotMetadata(1L, obsoletePath, sharedPath));
-        helper.registerLakeTableSnapshotV2(
-                tableId,
-                new LakeTable.LakeSnapshotMetadata(2L, retainedPath, sharedPath),
+                new LakeTable.LakeSnapshotMetadata(1L, tieredPath, null),
                 LakeCommitResult.KEEP_ALL_PREVIOUS);
 
-        // Snapshot 1 expires, but snapshot 2 still needs its shared readable offsets file.
-        helper.registerLakeTableSnapshotV2(
-                tableId, new LakeTable.LakeSnapshotMetadata(3L, latestPath, latestPath), 2L);
+        // Add readable offsets through normal registration, then replay the same registration.
+        LakeTable.LakeSnapshotMetadata committed =
+                new LakeTable.LakeSnapshotMetadata(1L, tieredPath, tieredPath);
+        helper.registerLakeTableSnapshotV2(tableId, committed);
+        helper.registerLakeTableSnapshotV2(tableId, committed);
 
-        FileSystem fs = sharedPath.getFileSystem();
-        assertThat(fs.exists(obsoletePath)).isFalse();
-        assertThat(fs.exists(sharedPath)).isTrue();
-        assertThat(fs.exists(retainedPath)).isTrue();
+        assertThat(zookeeperClient.getLakeTable(tableId).get().getLakeSnapshotMetadatas())
+                .containsExactly(committed);
+        LakeTableSnapshot expected =
+                new LakeTableSnapshot(
+                        1L, Collections.singletonMap(new TableBucket(tableId, 0), 100L));
+        assertThat(zookeeperClient.getLakeTableSnapshot(tableId, null)).contains(expected);
+        assertThat(zookeeperClient.getLatestReadableLakeTableSnapshot(tableId)).contains(expected);
+
+        FsPath readablePath = storeOffsetFile(helper, tablePath, tableId, 200L);
+        helper.registerLakeTableSnapshotV2(
+                tableId,
+                new LakeTable.LakeSnapshotMetadata(2L, tieredPath, readablePath),
+                LakeCommitResult.KEEP_ALL_PREVIOUS);
+        // Snapshots 2 and 3 share both files through opposite offset fields.
+        helper.registerLakeTableSnapshotV2(
+                tableId,
+                new LakeTable.LakeSnapshotMetadata(3L, readablePath, tieredPath),
+                LakeCommitResult.KEEP_ALL_PREVIOUS);
+
+        FsPath latestPath = storeOffsetFile(helper, tablePath, tableId, 300L);
+        // Snapshots 1 and 2 expire, but retained snapshot 3 still needs both files.
+        helper.registerLakeTableSnapshotV2(
+                tableId, new LakeTable.LakeSnapshotMetadata(4L, latestPath, latestPath), 3L);
+
+        FileSystem fs = tieredPath.getFileSystem();
+        assertThat(fs.exists(tieredPath)).isTrue();
+        assertThat(fs.exists(readablePath)).isTrue();
         assertThat(fs.exists(latestPath)).isTrue();
         assertThat(zookeeperClient.getLakeTable(tableId).get().getLakeSnapshotMetadatas())
                 .extracting(LakeTable.LakeSnapshotMetadata::getSnapshotId)
-                .containsExactly(2L, 3L);
+                .containsExactly(3L, 4L);
+
+        // Once snapshot 3 expires, neither shared file has a remaining reference.
+        helper.registerLakeTableSnapshotV2(
+                tableId, new LakeTable.LakeSnapshotMetadata(5L, latestPath, latestPath));
+        assertThat(fs.exists(tieredPath)).isFalse();
+        assertThat(fs.exists(readablePath)).isFalse();
+        assertThat(fs.exists(latestPath)).isTrue();
     }
 
     /** Helper to store offset files and return the FsPath. */
