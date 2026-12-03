@@ -67,6 +67,7 @@ import org.apache.fluss.rpc.messages.RebalanceResponse;
 import org.apache.fluss.rpc.messages.RemoveServerTagByRackResponse;
 import org.apache.fluss.rpc.messages.RemoveServerTagResponse;
 import org.apache.fluss.rpc.protocol.ApiError;
+import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.server.coordinator.bulkload.BulkLoadManager;
 import org.apache.fluss.server.coordinator.event.AbortBulkLoadEvent;
 import org.apache.fluss.server.coordinator.event.AccessContextEvent;
@@ -1649,6 +1650,18 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                     // or recreate a replica that has already been deleted or migrated away.
                     continue;
                 }
+                Errors error = notifyLeaderAndIsrResultForBucket.getError().error();
+                if ((error == Errors.FENCED_LEADER_EPOCH_EXCEPTION
+                                || error == Errors.INVALID_UPDATE_VERSION_EXCEPTION)
+                        && current != null
+                        && current.leader() != LeaderAndIsr.NO_LEADER
+                        && !coordinatorContext.isBulkLoadPublicationPending(tableBucket)) {
+                    // The replica is alive and already holds a newer epoch, e.g. from an ISR
+                    // change applied before this request arrived. Marking it offline would leave
+                    // a sole-ISR bucket without a leader, so resend with a higher epoch instead.
+                    bumpEpochPastTabletServer(serverId, tableBucket, current, error);
+                    continue;
+                }
                 offlineReplicas.add(new TableBucketReplica(tableBucket, serverId));
             } else if (current != null && current.leader() == serverId) {
                 coordinatorContext.clearPendingLeaderActivation(tableBucket);
@@ -1672,6 +1685,34 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                     notifyLeaderAndIsrResponseReceivedEvent.getRequestContext(
                             notifyLeaderAndIsrResultForBucket.getTableBucket()));
         }
+    }
+
+    /**
+     * Persists the current leader and ISR with the rejected epoch raised by one and resends it.
+     * Each rejection raises the epoch again, so this ends once it passes the tablet server's.
+     */
+    private void bumpEpochPastTabletServer(
+            int serverId, TableBucket tableBucket, LeaderAndIsr current, Errors error) {
+        LeaderAndIsr bumped =
+                error == Errors.FENCED_LEADER_EPOCH_EXCEPTION
+                        ? current.newLeaderAndIsr(
+                                current.leader(), current.isr(), current.standbyReplicas())
+                        : current.newLeaderAndIsr(current.isr());
+        LOG.info(
+                "Tablet server {} rejected NotifyLeaderAndIsr for {} with {}, resending {}.",
+                serverId,
+                tableBucket,
+                error,
+                bumped);
+        try {
+            zooKeeperClient.updateLeaderAndIsr(
+                    tableBucket, bumped, coordinatorContext.getCoordinatorZkVersion());
+        } catch (Exception e) {
+            LOG.error("Fail to update LeaderAndIsr for {}.", tableBucket, e);
+            return;
+        }
+        sendCurrentLeaderAndIsrRequest(
+                tableBucket, coordinatorContext.getAssignment(tableBucket), bumped);
     }
 
     private void onReplicaBecomeOffline(Set<TableBucketReplica> offlineReplicas) {
