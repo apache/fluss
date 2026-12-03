@@ -163,19 +163,13 @@ public class ReplicaFetcherITCase {
                                 gateway, follower, orderedBuckets, 2 * batchSize, batchSize))
                 .containsExactlyInAnyOrder(first, second);
 
-        List<TableBucket> servedBuckets =
-                fetchBucketsWithData(gateway, follower, orderedBuckets, batchSize, batchSize);
-        assertThat(servedBuckets).containsExactly(first);
-        TableBucket served = servedBuckets.get(0);
-        BucketFetchStatus servedStatus = bucketStatuses.statusValue(served);
-        bucketStatuses.updateAndMoveToEnd(
-                served,
-                new BucketFetchStatus(
-                        served.getTableId(), servedStatus.tablePath(), DATA1.size(), null));
-        TableBucket waiting = served.equals(first) ? second : first;
         assertThat(fetchBucketsWithData(gateway, follower, orderedBuckets, batchSize, batchSize))
-                .as("bucket served after advancing %s and moving it to the end", served)
-                .containsExactly(waiting);
+                .containsExactly(first);
+        bucketStatuses.updateAndMoveToEnd(
+                first, new BucketFetchStatus(first.getTableId(), firstPath, DATA1.size(), null));
+        assertThat(fetchBucketsWithData(gateway, follower, orderedBuckets, batchSize, batchSize))
+                .as("bucket served after advancing %s and moving it to the end", first)
+                .containsExactly(second);
     }
 
     private Map<Integer, List<TableBucket>> createFetchOrderTable(TablePath path) throws Exception {
@@ -216,16 +210,24 @@ public class ReplicaFetcherITCase {
                                         .getFetchLogRequest())
                         .get();
         try {
+            List<TableBucket> respondedBuckets = new ArrayList<>();
             List<TableBucket> bucketsWithData = new ArrayList<>();
             for (PbFetchLogRespForTable table : response.getTablesRespsList()) {
                 for (PbFetchLogRespForBucket bucket : table.getBucketsRespsList()) {
-                    assertThat(ApiError.fromErrorMessage(bucket).isSuccess()).isTrue();
+                    TableBucket respondedBucket =
+                            new TableBucket(table.getTableId(), bucket.getBucketId());
+                    assertThat(ApiError.fromErrorMessage(bucket).isSuccess())
+                            .as("successful response for %s", respondedBucket)
+                            .isTrue();
+                    respondedBuckets.add(respondedBucket);
                     if (MemoryLogRecords.pointToBytes(bucket.getRecords()).sizeInBytes() > 0) {
-                        bucketsWithData.add(
-                                new TableBucket(table.getTableId(), bucket.getBucketId()));
+                        bucketsWithData.add(respondedBucket);
                     }
                 }
             }
+            assertThat(respondedBuckets)
+                    .as("one response per requested bucket")
+                    .containsExactlyInAnyOrderElementsOf(orderedBuckets.keySet());
             return bucketsWithData;
         } finally {
             response.getParsedByteBuf().release();
