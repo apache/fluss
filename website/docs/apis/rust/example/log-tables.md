@@ -41,7 +41,7 @@ append_writer.append(&row)?;
 append_writer.flush().await?;
 ```
 
-Write operations use a **fire-and-forget** pattern for efficient batching. Each call queues the write and returns a `WriteResultFuture` immediately. Call `flush()` to ensure all queued writes are sent to the server.
+Write operations use a **fire-and-forget** pattern for efficient batching. Each call queues the write and returns a `WriteResultFuture` immediately. Call `flush()` to wait until all queued writes complete. `flush()` doesn't return the error of a failed write, which goes only to that write's `WriteResultFuture`.
 
 For per-record acknowledgment:
 
@@ -153,6 +153,22 @@ let scanner = table.new_scan()
     .project_by_name(&["event_id", "timestamp"])?
     .create_log_scanner()?;
 ```
+
+## Filter Pushdown
+
+```rust
+use fluss::predicate::col;
+
+let scanner = table
+    .new_scan()
+    .filter(col("event_id").gt(100))?
+    .create_log_scanner()?;
+```
+
+The server skips whole record batches whose statistics cannot match; batches
+with any matching record are returned in full, so non-matching records can
+still appear. Requires column statistics via the `table.statistics.columns`
+table property; see [Filter Pushdown](./filter-pushdown.md).
 
 ## Limit Scan
 
