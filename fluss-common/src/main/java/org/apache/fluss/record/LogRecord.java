@@ -36,9 +36,7 @@ import org.apache.fluss.types.DataType;
 public interface LogRecord {
 
     /** Returns DATA for ordinary records, or the persisted namespace of an internal KV record. */
-    default KvNamespace namespace() {
-        return KvNamespace.DATA;
-    }
+    KvNamespace namespace();
 
     /**
      * The offset of this record in the log.

@@ -26,23 +26,27 @@ import org.apache.fluss.types.DataTypes;
 @Internal
 public enum KvNamespace {
     DATA((byte) 0),
+    /**
+     * The exclusive end offset in a source bucket that has been applied to this target bucket. This
+     * is a source-log position, not an offset in the target bucket's WAL.
+     */
     INDEX_PROGRESS((byte) 1);
 
-    private static final Schema PROGRESS_SCHEMA =
+    private static final Schema INDEX_PROGRESS_SCHEMA =
             Schema.newBuilder()
                     .column("source_bucket_id", DataTypes.INT().copy(false))
                     .column("source_offset", DataTypes.BIGINT().copy(false))
                     .primaryKey("source_bucket_id")
                     .build();
-    private static final DataType[] PROGRESS_TYPES =
-            PROGRESS_SCHEMA.getRowType().getChildren().toArray(new DataType[0]);
+    private static final DataType[] INDEX_PROGRESS_TYPES =
+            INDEX_PROGRESS_SCHEMA.getRowType().getChildren().toArray(new DataType[0]);
     private final byte id;
 
     public DataType[] fieldTypes() {
         if (this == DATA) {
             throw new IllegalArgumentException("DATA uses the batch schema");
         }
-        return PROGRESS_TYPES;
+        return INDEX_PROGRESS_TYPES;
     }
 
     KvNamespace(byte id) {
@@ -65,7 +69,7 @@ public enum KvNamespace {
         if (this == DATA) {
             throw new IllegalArgumentException("DATA uses the batch schema");
         }
-        return PROGRESS_SCHEMA;
+        return INDEX_PROGRESS_SCHEMA;
     }
 
     public static KvNamespace fromId(byte id) {

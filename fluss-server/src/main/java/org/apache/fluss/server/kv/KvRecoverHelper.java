@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.kv;
 
+import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.Schema;
@@ -55,7 +56,9 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
+import java.util.EnumMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.apache.fluss.server.TabletManagerBase.getTableInfo;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -81,9 +84,8 @@ public class KvRecoverHelper {
     private RowType currentRowType;
 
     private KeyEncoder keyEncoder;
-    private KeyEncoder progressKeyEncoder;
-    private RowEncoder progressRowEncoder;
-    private InternalRow.FieldGetter[] progressFieldGetters;
+    @Nullable private Map<KvNamespace, KvRowEncoding> systemEncodings;
+    private TableConfig tableConfig;
     private RowEncoder rowEncoder;
     private final KvStateValueEncoder stateValueEncoder;
     @Nullable private final RowTtlTimestampProvider rowTtlTimestampProvider;
@@ -296,17 +298,25 @@ public class KvRecoverHelper {
                     InternalRow logRow = logRecord.getRow();
                     if (logRecord.namespace() != KvNamespace.DATA) {
                         KvNamespace namespace = logRecord.namespace();
-
+                        if (systemEncodings == null) {
+                            systemEncodings = new EnumMap<>(KvNamespace.class);
+                        }
+                        KvRowEncoding encoding =
+                                systemEncodings.computeIfAbsent(
+                                        namespace,
+                                        ns ->
+                                                new KvRowEncoding(
+                                                        ns.schema(), tableConfig, kvFormat));
                         byte[] key =
                                 kvTablet.getKvKeyLayout()
-                                        .encode(namespace, progressKeyEncoder.encodeKey(logRow));
+                                        .encode(namespace, encoding.encodeKey(logRow));
                         byte[] value =
                                 changeType == ChangeType.DELETE
                                         ? null
                                         : stateValueEncoder.encodeValue(
                                                 new BinaryValue(
                                                         namespace.schemaId(),
-                                                        toProgressKvRow(logRow)),
+                                                        encoding.encodeRow(logRow)),
                                                 logRecord.logOffset());
                         resumeRecordConsumer.accept(
                                 new KeyValueAndLogOffset(
@@ -343,14 +353,6 @@ public class KvRecoverHelper {
             }
         }
         return logRecordBatch.nextLogOffset();
-    }
-
-    private BinaryRow toProgressKvRow(InternalRow row) {
-        progressRowEncoder.startNewRow();
-        for (int i = 0; i < progressFieldGetters.length; i++) {
-            progressRowEncoder.encodeField(i, progressFieldGetters[i].getFieldOrNull(row));
-        }
-        return progressRowEncoder.finishRow();
     }
 
     private LogRecordReadContext createLogRecordReadContext() {
@@ -399,18 +401,7 @@ public class KvRecoverHelper {
         currentRowType = schemaGetter.getSchema(schemaId).getRowType();
         DataType[] dataTypes = currentRowType.getChildren().toArray(new DataType[0]);
         currentSchemaId = schemaId;
-        if (kvTablet.getKvKeyLayout() == KvKeyLayout.NAMESPACED) {
-            Schema progressSchema = KvNamespace.INDEX_PROGRESS.schema();
-            progressRowEncoder =
-                    RowEncoder.create(kvFormat, KvNamespace.INDEX_PROGRESS.fieldTypes());
-            progressFieldGetters = InternalRow.createFieldGetters(progressSchema.getRowType());
-            progressKeyEncoder =
-                    KeyEncoder.ofPrimaryKeyEncoder(
-                            progressSchema.getRowType(),
-                            progressSchema.getPrimaryKey().get().getColumnNames(),
-                            tableInfo.getTableConfig(),
-                            true);
-        }
+        tableConfig = tableInfo.getTableConfig();
 
         keyEncoder =
                 KeyEncoder.ofPrimaryKeyEncoder(

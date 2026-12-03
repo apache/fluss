@@ -45,7 +45,6 @@ import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.row.encode.KvValueLayout;
-import org.apache.fluss.row.encode.RowEncoder;
 import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.server.kv.autoinc.AutoIncrementManager;
@@ -62,7 +61,6 @@ import org.apache.fluss.server.kv.wal.IndexWalBuilder;
 import org.apache.fluss.server.kv.wal.WalBuilder;
 import org.apache.fluss.server.log.LogAppendInfo;
 import org.apache.fluss.server.log.LogTablet;
-import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.ByteArrayWrapper;
 import org.apache.fluss.utils.BytesUtils;
@@ -189,33 +187,6 @@ public final class KvWriteProcessor {
         return tableConfig.getKvKeyLayout().encode(namespace, encoder.encodeKey(logicalKey));
     }
 
-    private static final class InternalEncoding {
-        final KeyEncoder keys;
-        final RowEncoder rows;
-        final InternalRow.FieldGetter[] getters;
-
-        InternalEncoding(Schema schema, TableConfig config, KvFormat format) {
-            keys =
-                    KeyEncoder.ofPrimaryKeyEncoder(
-                            schema.getRowType(),
-                            schema.getPrimaryKey().get().getColumnNames(),
-                            config,
-                            true);
-            rows =
-                    RowEncoder.create(
-                            format, schema.getRowType().getChildren().toArray(new DataType[0]));
-            getters = InternalRow.createFieldGetters(schema.getRowType());
-        }
-
-        BinaryRow encode(InternalRow row) {
-            rows.startNewRow();
-            for (int i = 0; i < getters.length; i++) {
-                rows.encodeField(i, getters[i].getFieldOrNull(row));
-            }
-            return rows.finishRow();
-        }
-    }
-
     public LogAppendInfo putInternalAsLeader(
             List<KvMutation> mutations, KvStateAccessor stateAccessor, LongConsumer admission)
             throws Exception {
@@ -225,17 +196,17 @@ public final class KvWriteProcessor {
         int schemaId = schemaGetter.getLatestSchemaInfo().getSchemaId();
         Schema dataSchema = schemaGetter.getSchema(schemaId);
         long startOffset = logTablet.localLogEndOffset();
-        Map<KvNamespace, InternalEncoding> encodings = new EnumMap<>(KvNamespace.class);
+        Map<KvNamespace, KvRowEncoding> encodings = new EnumMap<>(KvNamespace.class);
         List<KvPreWriteBuffer.Key> keys = new ArrayList<>(mutations.size());
         List<byte[]> values = new ArrayList<>(mutations.size());
         long bytes = 0;
         for (int i = 0; i < mutations.size(); i++) {
             KvMutation mutation = mutations.get(i);
-            InternalEncoding encoding =
+            KvRowEncoding encoding =
                     encodings.computeIfAbsent(
                             mutation.namespace,
                             namespace ->
-                                    new InternalEncoding(
+                                    new KvRowEncoding(
                                             namespace == KvNamespace.DATA
                                                     ? dataSchema
                                                     : namespace.schema(),
@@ -244,7 +215,7 @@ public final class KvWriteProcessor {
             byte[] key =
                     tableConfig
                             .getKvKeyLayout()
-                            .encode(mutation.namespace, encoding.keys.encodeKey(mutation.row));
+                            .encode(mutation.namespace, encoding.encodeKey(mutation.row));
             byte[] value =
                     mutation.changeType == ChangeType.DELETE
                             ? null
@@ -254,7 +225,7 @@ public final class KvWriteProcessor {
                                                     (mutation.namespace == KvNamespace.DATA
                                                             ? schemaId
                                                             : mutation.namespace.schemaId()),
-                                            encoding.encode(mutation.row)),
+                                            encoding.encodeRow(mutation.row)),
                                     startOffset + i);
             keys.add(KvPreWriteBuffer.Key.of(key));
             values.add(value);

@@ -19,6 +19,7 @@ package org.apache.fluss.record;
 
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.row.encode.KvNamespace;
 
 /** A generic implementation of {@link LogRecord} which is backed by generic Java objects. */
 @PublicEvolving
@@ -33,6 +34,11 @@ public class GenericRecord implements LogRecord {
         this.timestamp = timestamp;
         this.changeType = changeType;
         this.row = row;
+    }
+
+    @Override
+    public KvNamespace namespace() {
+        return KvNamespace.DATA;
     }
 
     @Override

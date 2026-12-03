@@ -25,7 +25,12 @@ import org.apache.fluss.row.encode.KvNamespace;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
-/** A materialized logical mutation for a server-internal KV batch. */
+/**
+ * A materialized logical mutation for a server-internal KV batch.
+ *
+ * <p>The caller retains ownership of the row reference. {@link KvTablet#putInternalAsLeader}
+ * consumes it synchronously; the caller must not modify or reuse the row during that call.
+ */
 @Internal
 public final class KvMutation {
     final KvNamespace namespace;

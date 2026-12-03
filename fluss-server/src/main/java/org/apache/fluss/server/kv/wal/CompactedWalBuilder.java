@@ -31,8 +31,12 @@ import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.RowType;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.EnumMap;
+import java.util.Map;
 
 /** A {@link WalBuilder} that builds a {@link MemoryLogRecords} with Compacted log format. */
 public class CompactedWalBuilder implements WalBuilder {
@@ -41,14 +45,8 @@ public class CompactedWalBuilder implements WalBuilder {
     private final ManagedPagedOutputView outputView;
     private final MemoryLogRecordsCompactedBuilder recordsBuilder;
 
-    private final CompactedRowEncoder rowEncoder;
-    private final FieldGetter[] fieldGetters;
-    private final int fieldCount;
-    private final DataType[] rowEncoderFieldTypes;
-    private CompactedRowEncoder progressEncoder;
-    private FieldGetter[] progressGetters;
-    private CompactedRowEncoder dataDeleteEncoder;
-    private CompactedRowEncoder progressDeleteEncoder;
+    private final RowEncoding dataEncoding;
+    @Nullable private Map<KvNamespace, RowEncoding> systemEncodings;
 
     public CompactedWalBuilder(int schemaId, RowType rowType, MemorySegmentPool memorySegmentPool)
             throws IOException {
@@ -58,43 +56,18 @@ public class CompactedWalBuilder implements WalBuilder {
         this.recordsBuilder =
                 MemoryLogRecordsCompactedBuilder.builder(
                         schemaId, Integer.MAX_VALUE, outputView, /*appendOnly*/ false);
-        DataType[] fieldTypes = rowType.getChildren().toArray(new DataType[0]);
-        this.rowEncoderFieldTypes = fieldTypes;
-        this.rowEncoder = new CompactedRowEncoder(fieldTypes);
-        this.fieldGetters = InternalRow.createFieldGetters(rowType);
-        this.fieldCount = rowType.getFieldCount();
+        this.dataEncoding = new RowEncoding(rowType);
     }
 
     @Override
     public void append(ChangeType changeType, InternalRow row) throws Exception {
-        final CompactedRow compactedRow;
-        if (row instanceof CompactedRow) {
-            compactedRow = (CompactedRow) row;
-        } else {
-            rowEncoder.startNewRow();
-            for (int i = 0; i < fieldCount; i++) {
-                rowEncoder.encodeField(i, fieldGetters[i].getFieldOrNull(row));
-            }
-            compactedRow = rowEncoder.finishRow();
-        }
-        recordsBuilder.append(changeType, compactedRow);
+        recordsBuilder.append(
+                changeType,
+                row instanceof CompactedRow ? (CompactedRow) row : dataEncoding.encode(row, false));
     }
 
     public CompactedWalBuilder withNamespacedLayout() {
         recordsBuilder.withNamespacedLayout();
-        dataDeleteEncoder =
-                new CompactedRowEncoder(
-                        Arrays.stream(rowEncoderFieldTypes)
-                                .map(type -> type.copy(true))
-                                .toArray(DataType[]::new));
-        progressDeleteEncoder =
-                new CompactedRowEncoder(
-                        Arrays.stream(KvNamespace.INDEX_PROGRESS.fieldTypes())
-                                .map(type -> type.copy(true))
-                                .toArray(DataType[]::new));
-        progressEncoder = new CompactedRowEncoder(KvNamespace.INDEX_PROGRESS.fieldTypes());
-        progressGetters =
-                InternalRow.createFieldGetters(KvNamespace.INDEX_PROGRESS.schema().getRowType());
         return this;
     }
 
@@ -104,22 +77,53 @@ public class CompactedWalBuilder implements WalBuilder {
             append(changeType, row);
             return;
         }
-        CompactedRowEncoder encoder =
-                changeType == ChangeType.DELETE
-                        ? (namespace == KvNamespace.DATA
-                                ? dataDeleteEncoder
-                                : progressDeleteEncoder)
-                        : progressEncoder;
-        encoder.startNewRow();
-        FieldGetter[] getters = namespace == KvNamespace.DATA ? fieldGetters : progressGetters;
-        for (int i = 0; i < getters.length; i++) {
-            encoder.encodeField(
-                    i,
-                    changeType == ChangeType.DELETE && row.isNullAt(i)
-                            ? null
-                            : getters[i].getFieldOrNull(row));
+        RowEncoding encoding;
+        if (namespace == KvNamespace.DATA) {
+            encoding = dataEncoding;
+        } else {
+            if (systemEncodings == null) {
+                systemEncodings = new EnumMap<>(KvNamespace.class);
+            }
+            encoding =
+                    systemEncodings.computeIfAbsent(
+                            namespace, ns -> new RowEncoding(ns.schema().getRowType()));
         }
-        recordsBuilder.append(namespace, changeType, encoder.finishRow());
+        recordsBuilder.append(
+                namespace, changeType, encoding.encode(row, changeType == ChangeType.DELETE));
+    }
+
+    private static final class RowEncoding {
+        private final DataType[] fieldTypes;
+        private final FieldGetter[] getters;
+        private final CompactedRowEncoder rows;
+        private CompactedRowEncoder deleteRows;
+
+        private RowEncoding(RowType rowType) {
+            fieldTypes = rowType.getChildren().toArray(new DataType[0]);
+            getters = InternalRow.createFieldGetters(rowType);
+            rows = new CompactedRowEncoder(fieldTypes);
+        }
+
+        private CompactedRow encode(InternalRow row, boolean keyOnlyDelete) {
+            CompactedRowEncoder encoder = rows;
+            if (keyOnlyDelete) {
+                if (deleteRows == null) {
+                    deleteRows =
+                            new CompactedRowEncoder(
+                                    Arrays.stream(fieldTypes)
+                                            .map(type -> type.copy(true))
+                                            .toArray(DataType[]::new));
+                }
+                encoder = deleteRows;
+            }
+            encoder.startNewRow();
+            for (int i = 0; i < getters.length; i++) {
+                encoder.encodeField(
+                        i,
+                        keyOnlyDelete && row.isNullAt(i) ? null : getters[i].getFieldOrNull(row));
+            }
+            return encoder.finishRow();
+        }
     }
 
     @Override
