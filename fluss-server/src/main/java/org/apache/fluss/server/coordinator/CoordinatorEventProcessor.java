@@ -1656,9 +1656,6 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                         && current != null
                         && current.leader() != LeaderAndIsr.NO_LEADER
                         && !coordinatorContext.isBulkLoadPublicationPending(tableBucket)) {
-                    // The replica is alive and already holds a newer epoch, e.g. from an ISR
-                    // change applied before this request arrived. Marking it offline would leave
-                    // a sole-ISR bucket without a leader, so resend with a higher epoch instead.
                     bumpEpochPastTabletServer(serverId, tableBucket, current, error);
                     continue;
                 }
