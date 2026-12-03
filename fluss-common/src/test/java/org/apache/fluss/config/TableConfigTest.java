@@ -18,6 +18,7 @@
 package org.apache.fluss.config;
 
 import org.apache.fluss.metadata.DeleteBehavior;
+import org.apache.fluss.row.encode.KvKeyLayout;
 
 import org.junit.jupiter.api.Test;
 
@@ -27,6 +28,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** Tests for {@link TableConfig}. */
 class TableConfigTest {
+
+    @Test
+    void testKvKeyLayout() {
+        Configuration config = new Configuration();
+        TableConfig table = new TableConfig(config);
+        assertThat(table.getKvKeyLayout()).isEqualTo(KvKeyLayout.PLAIN);
+        config.setString(ConfigOptions.TABLE_KV_KEY_LAYOUT.key(), "NAMESPACED");
+        assertThat(table.getKvKeyLayout()).isEqualTo(KvKeyLayout.NAMESPACED);
+    }
 
     @Test
     void testMinInSyncReplicas() {

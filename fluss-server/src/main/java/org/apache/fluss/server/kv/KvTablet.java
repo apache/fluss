@@ -28,6 +28,7 @@ import org.apache.fluss.exception.StorageBackpressureException;
 import org.apache.fluss.memory.MemorySegmentPool;
 import org.apache.fluss.metadata.ChangelogImage;
 import org.apache.fluss.metadata.KvFormat;
+import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableBucket;
@@ -35,7 +36,10 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.metrics.Counter;
 import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.record.KvRecordBatch;
+import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.arrow.ArrowWriterPool;
+import org.apache.fluss.row.encode.KvKeyLayout;
+import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.row.encode.ValueEncoder;
@@ -78,6 +82,7 @@ import io.github.fluss_contrib.rocksdb.Cache;
 import io.github.fluss_contrib.rocksdb.RateLimiter;
 import io.github.fluss_contrib.rocksdb.ReadOptions;
 import io.github.fluss_contrib.rocksdb.RocksIterator;
+import io.github.fluss_contrib.rocksdb.Slice;
 import io.github.fluss_contrib.rocksdb.Snapshot;
 import io.github.fluss_contrib.rocksdb.WriteBufferManager;
 import org.slf4j.Logger;
@@ -147,6 +152,7 @@ public final class KvTablet {
     private static final int TARGET_ENTRIES_PER_NATIVE_WRITE = 500;
 
     private final PhysicalTablePath physicalPath;
+    private final KvKeyLayout keyLayout;
     private final TableBucket tableBucket;
     private final boolean historicalPartition;
 
@@ -231,7 +237,9 @@ public final class KvTablet {
             @Nullable RowTtlTimestampProvider rowTtlTimestampProvider,
             Clock clock,
             boolean rowTtlEnabled,
-            boolean skipUnchangedUpsert) {
+            boolean skipUnchangedUpsert,
+            TableConfig tableConfig) {
+        this.keyLayout = tableConfig.getKvKeyLayout();
         this.physicalPath = physicalPath;
         this.tableBucket = tableBucket;
         this.historicalPartition =
@@ -245,7 +253,11 @@ public final class KvTablet {
         this.closeFlushScheduler = closeFlushScheduler;
         this.kvPreWriteBuffer = new KvPreWriteBuffer(serverMetricGroup);
         this.kvStateAccessor =
-                new KvStateAccessor(kvPreWriteBuffer, rocksDBKv, historicalPartition);
+                new KvStateAccessor(
+                        kvPreWriteBuffer,
+                        rocksDBKv,
+                        historicalPartition,
+                        tableConfig.getKvKeyLayout());
         this.kvValueLayout = kvValueLayout;
         this.stateValueEncoder =
                 historicalPartition
@@ -270,7 +282,8 @@ public final class KvTablet {
                         valueDecoder,
                         rowTtlTimestampProvider,
                         clock,
-                        skipUnchangedUpsert);
+                        skipUnchangedUpsert,
+                        tableConfig);
         this.rocksDBStatistics = rocksDBStatistics;
         this.autoIncrementManager = autoIncrementManager;
         this.flushCompleteListener = flushCompleteListener;
@@ -462,6 +475,19 @@ public final class KvTablet {
         boolean historicalPartition =
                 HISTORICAL_PARTITION_VALUE.equals(tablePath.getPartitionName());
         Optional<Duration> rowTtl = tableConfig.getKvTTL();
+        if (tableConfig.getKvKeyLayout() == KvKeyLayout.NAMESPACED) {
+            checkArgument(
+                    tablePath.getPartitionName() == null,
+                    "Namespaced KV storage requires a non-partitioned physical table");
+            checkArgument(
+                    !tableConfig.getDataLakeFormat().isPresent()
+                            && !tableConfig.isDataLakeEnabled(),
+                    "Namespaced KV does not support lake tables");
+            checkArgument(
+                    logTablet.getLogFormat() == LogFormat.COMPACTED,
+                    "Namespaced WAL requires COMPACTED format");
+            checkArgument(!rowTtl.isPresent(), "Namespaced KV does not support TTL");
+        }
         KvValueLayout kvValueLayout =
                 historicalPartition
                         ? KvValueLayout.TAGGED
@@ -540,7 +566,8 @@ public final class KvTablet {
                 rowTtlTimestampProvider,
                 clock,
                 rowTtl.isPresent(),
-                tableConfig.isUpsertSkipUnchanged());
+                tableConfig.isUpsertSkipUnchanged(),
+                tableConfig);
     }
 
     public static KvTablet create(
@@ -645,6 +672,11 @@ public final class KvTablet {
     }
 
     /** Returns the physical value layout used by this tablet. */
+    /** Returns the fixed persisted layout shared by KV keys and WAL records. */
+    public KvKeyLayout getKvKeyLayout() {
+        return keyLayout;
+    }
+
     public KvValueLayout getKvValueLayout() {
         return kvValueLayout;
     }
@@ -872,6 +904,50 @@ public final class KvTablet {
                         kvPreWriteBuffer.markWalBatchEnd(appendInfo.lastOffset() + 1);
                     }
                     return appendInfo;
+                });
+    }
+
+    /** Looks up an internal logical key, retaining the distinction of a pending delete. */
+    public KvStateLookupResult lookupInternal(KvNamespace namespace, InternalRow logicalKey)
+            throws IOException {
+        return inReadLock(
+                kvLock,
+                () -> {
+                    rocksDBKv.checkIfRocksDBClosed();
+                    return kvStateAccessor.lookupLocal(
+                            KvPreWriteBuffer.Key.of(
+                                    kvWriteProcessor.encodeInternalKey(namespace, logicalKey)));
+                });
+    }
+
+    /**
+     * Appends materialized internal mutations in one WAL batch without merge or auto-increment.
+     * DELETE rows need only contain their primary-key fields.
+     */
+    public LogAppendInfo putInternalAsLeader(List<KvMutation> mutations) throws Exception {
+        return inWriteLock(
+                kvLock,
+                () -> {
+                    rocksDBKv.checkIfRocksDBClosed();
+                    LogAppendInfo info =
+                            kvWriteProcessor.putInternalAsLeader(
+                                    mutations,
+                                    kvStateAccessor,
+                                    bytes -> {
+                                        if (rocksDBKv.wouldExceedFlushBudget(
+                                                kvPreWriteBuffer.pendingFlushBytes() + bytes)) {
+                                            requestFlushInternal(
+                                                    Math.max(
+                                                            requestedFlushOffset,
+                                                            logTablet.getHighWatermark()));
+                                            throw new StorageBackpressureException(
+                                                    "Internal KV write rejected: flush budget exceeded");
+                                        }
+                                    });
+                    if (!info.duplicated()) {
+                        kvPreWriteBuffer.markWalBatchEnd(info.lastOffset() + 1);
+                    }
+                    return info;
                 });
     }
 
@@ -1205,6 +1281,11 @@ public final class KvTablet {
     /** put key,value,logOffset into pre-write buffer directly. */
     void putToPreWriteBuffer(
             ChangeType changeType, byte[] key, @Nullable byte[] value, long logOffset) {
+        if (getKvKeyLayout() == KvKeyLayout.NAMESPACED && key[0] != 0) {
+            kvPreWriteBuffer.putSystem(changeType, KvPreWriteBuffer.Key.of(key), value, logOffset);
+            return;
+        }
+
         KvPreWriteBuffer.Key wrapKey = KvPreWriteBuffer.Key.of(key);
         if (changeType == ChangeType.DELETE && value == null) {
             kvStateAccessor.delete(wrapKey, logOffset);
@@ -1230,6 +1311,15 @@ public final class KvTablet {
     }
 
     public List<ByteArraySlice> multiGet(List<byte[]> keys) throws IOException {
+        List<byte[]> physicalKeys;
+        if (keyLayout == KvKeyLayout.NAMESPACED) {
+            physicalKeys = new ArrayList<>(keys.size());
+            for (byte[] key : keys) {
+                physicalKeys.add(keyLayout.encode(KvNamespace.DATA, key));
+            }
+        } else {
+            physicalKeys = keys;
+        }
         List<byte[]> values;
         if (keys.size() < MIN_KEYS_FOR_SNAPSHOT_LOOKUP) {
             values =
@@ -1239,7 +1329,7 @@ public final class KvTablet {
                                 if (isClosed) {
                                     throw new IOException("KV tablet is closing: " + tableBucket);
                                 }
-                                return rocksDBKv.multiGet(keys);
+                                return rocksDBKv.multiGet(physicalKeys);
                             });
         } else {
             try (RocksDBKv.MultiGetLookup lookup =
@@ -1251,7 +1341,7 @@ public final class KvTablet {
                                 }
                                 return rocksDBKv.openMultiGet();
                             })) {
-                values = lookup.read(keys);
+                values = lookup.read(physicalKeys);
             }
         }
         return toValueBodySlices(values);
@@ -1312,7 +1402,8 @@ public final class KvTablet {
                             if (isClosed) {
                                 throw new IOException("KV tablet is closing: " + tableBucket);
                             }
-                            return rocksDBKv.openPrefixLookup(prefixKey);
+                            return rocksDBKv.openPrefixLookup(
+                                    getKvKeyLayout().encode(KvNamespace.DATA, prefixKey));
                         })) {
             return toValueBodySlices(lookup.readAll());
         }
@@ -1323,7 +1414,12 @@ public final class KvTablet {
                 kvLock,
                 () -> {
                     rocksDBKv.checkIfRocksDBClosed();
-                    return toValueBodySlices(rocksDBKv.limitScan(limit));
+                    return toValueBodySlices(
+                            rocksDBKv.limitScan(
+                                    limit,
+                                    getKvKeyLayout() == KvKeyLayout.NAMESPACED
+                                            ? KvNamespace.DATA
+                                            : null));
                 });
     }
 
@@ -1353,6 +1449,7 @@ public final class KvTablet {
                     ResourceGuard.Lease lease = rocksDBKv.getResourceGuard().acquireResource();
                     Snapshot snapshot = null;
                     ReadOptions readOptions = null;
+                    Slice upperBound = null;
                     RocksIterator iterator = null;
                     boolean success = false;
                     try {
@@ -1361,13 +1458,21 @@ public final class KvTablet {
                         // the snapshot.
                         long capturedLogOffset = flushedLogOffset;
                         readOptions = new ReadOptions().setSnapshot(snapshot);
+                        if (keyLayout == KvKeyLayout.NAMESPACED) {
+                            upperBound = new Slice(new byte[] {1});
+                            readOptions.setTotalOrderSeek(true).setIterateUpperBound(upperBound);
+                        }
                         iterator =
                                 rocksDBKv
                                         .getDb()
                                         .newIterator(
                                                 rocksDBKv.getDefaultColumnFamilyHandle(),
                                                 readOptions);
-                        iterator.seekToFirst();
+                        if (getKvKeyLayout() == KvKeyLayout.NAMESPACED) {
+                            iterator.seek(new byte[] {0});
+                        } else {
+                            iterator.seekToFirst();
+                        }
                         if (!iterator.isValid()) {
                             return new OpenScanResult(null, capturedLogOffset);
                         }
@@ -1383,13 +1488,15 @@ public final class KvTablet {
                                         limit,
                                         capturedLogOffset,
                                         initialAccessTimeMs,
-                                        kvValueLayout);
+                                        kvValueLayout,
+                                        upperBound);
                         success = true;
                         return new OpenScanResult(context, capturedLogOffset);
                     } finally {
                         if (!success) {
                             IOUtils.closeQuietly(iterator);
                             IOUtils.closeQuietly(readOptions);
+                            IOUtils.closeQuietly(upperBound);
                             if (snapshot != null) {
                                 try {
                                     rocksDBKv.getDb().releaseSnapshot(snapshot);

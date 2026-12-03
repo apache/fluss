@@ -20,6 +20,8 @@ package org.apache.fluss.record;
 import org.apache.fluss.memory.ManagedPagedOutputView;
 import org.apache.fluss.memory.TestingMemorySegmentPool;
 import org.apache.fluss.row.compacted.CompactedRow;
+import org.apache.fluss.row.encode.KvKeyLayout;
+import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.utils.CloseableIterator;
 
 import org.junit.jupiter.api.Test;
@@ -41,6 +43,41 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link MemoryLogRecordsCompactedBuilder}. */
 class MemoryLogRecordsCompactedBuilderTest {
+
+    @Test
+    void testMixedNamespaces() throws Exception {
+        KvNamespace data = KvNamespace.DATA;
+        KvNamespace progress = KvNamespace.INDEX_PROGRESS;
+        CompactedRow dataRow = compactedRow(DATA1_ROW_TYPE, new Object[] {1, "a"});
+        CompactedRow progressRow =
+                compactedRow(progress.schema().getRowType(), new Object[] {3, 42L});
+        MemoryLogRecordsCompactedBuilder builder = createBuilder(0, 4, 1024).withNamespacedLayout();
+        builder.append(data, ChangeType.DELETE, dataRow);
+        builder.append(progress, ChangeType.UPDATE_AFTER, progressRow);
+        builder.close();
+        LogRecordBatch batch =
+                MemoryLogRecords.pointToBytesView(builder.build()).batches().iterator().next();
+        batch.ensureValid();
+        try (LogRecordReadContext ctx =
+                        LogRecordReadContext.createCompactedRowReadContext(
+                                        DATA1_ROW_TYPE, DEFAULT_SCHEMA_ID, TEST_SCHEMA_GETTER)
+                                .withNamespacedLayout();
+                CloseableIterator<LogRecord> records = batch.records(ctx)) {
+            LogRecord first = records.next();
+            assertThat(first.namespace()).isEqualTo(data);
+            assertThat(first.getChangeType()).isEqualTo(ChangeType.DELETE);
+            assertThat(first.getRow()).isEqualTo(dataRow);
+            LogRecord second = records.next();
+            assertThat(second.namespace()).isEqualTo(progress);
+            assertThat(second.getRow().getInt(0)).isEqualTo(3);
+            assertThat(second.getRow().getLong(1)).isEqualTo(42L);
+            assertThat(records.hasNext()).isFalse();
+        }
+        assertThatThrownBy(() -> KvNamespace.fromId((byte) 2))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(KvKeyLayout.PLAIN.encode(data, new byte[] {1, 2})).containsExactly(1, 2);
+        assertThat(KvKeyLayout.NAMESPACED.encode(data, new byte[] {1, 2})).containsExactly(0, 1, 2);
+    }
 
     @Test
     void testAppendAndBuild() throws Exception {

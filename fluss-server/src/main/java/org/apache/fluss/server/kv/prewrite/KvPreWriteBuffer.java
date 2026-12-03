@@ -154,7 +154,15 @@ public class KvPreWriteBuffer {
         doPut(ChangeType.UPDATE_AFTER, key, Value.of(value), logSequenceNumber);
     }
 
+    public void putSystem(ChangeType changeType, Key key, @Nullable byte[] value, long lsn) {
+        doPut(changeType, key, Value.of(value), lsn, false);
+    }
+
     private void doPut(ChangeType changeType, Key key, Value value, long lsn) {
+        doPut(changeType, key, value, lsn, true);
+    }
+
+    private void doPut(ChangeType changeType, Key key, Value value, long lsn, boolean countRow) {
         if (maxLogSequenceNumber >= lsn) {
             throw new IllegalArgumentException(
                     "The log sequence number must be non-decreasing. "
@@ -172,6 +180,7 @@ public class KvPreWriteBuffer {
                                 v == null
                                         ? KvEntry.of(changeType, key, value, lsn)
                                         : KvEntry.of(changeType, key, value, lsn, v));
+        kvEntry.countRow = countRow;
         // link the previous version forward to the new entry, so each version knows its
         // successor and completeFlush can detach it in constant time
         if (kvEntry.previousEntry != null) {
@@ -328,6 +337,9 @@ public class KvPreWriteBuffer {
 
     /** Contribution of one entry to the table row count: +1 for INSERT, -1 for DELETE. */
     private static int rowCountDelta(KvEntry entry) {
+        if (!entry.countRow) {
+            return 0;
+        }
         if (entry.getChangeType() == ChangeType.INSERT) {
             return 1;
         } else if (entry.getChangeType() == ChangeType.DELETE) {
@@ -381,6 +393,7 @@ public class KvPreWriteBuffer {
         private final Value value;
         private final long logSequenceNumber;
         private boolean endOfWalBatch;
+        private boolean countRow = true;
 
         // the previous mapped value in the buffer before this key-value put; null once the
         // referenced entry has been flushed (see completeFlush)

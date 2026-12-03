@@ -61,6 +61,27 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class TableDescriptorValidationTest {
 
     @Test
+    void testKvKeyLayoutIsInternalAndFixed() {
+        assertThatThrownBy(
+                        () ->
+                                validate(
+                                        pkTableWithProperty(
+                                                ConfigOptions.TABLE_KV_KEY_LAYOUT.key(),
+                                                "NAMESPACED"),
+                                        null))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("reserved for internal");
+        assertThatThrownBy(
+                        () ->
+                                TableDescriptorValidation.validateAlterTableProperties(
+                                        plainTableInfo(),
+                                        Collections.singleton(
+                                                ConfigOptions.TABLE_KV_KEY_LAYOUT.key())))
+                .isInstanceOf(InvalidAlterTableException.class)
+                .hasMessageContaining("fixed at creation");
+    }
+
+    @Test
     void testRejectIndexDeclarations() {
         TableDescriptor descriptor =
                 TableDescriptor.builder()

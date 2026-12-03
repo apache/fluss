@@ -26,6 +26,7 @@ import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.compacted.CompactedRow;
 import org.apache.fluss.row.compacted.CompactedRowDeserializer;
 import org.apache.fluss.row.compacted.CompactedRowWriter;
+import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.utils.MurmurHashUtils;
 
@@ -34,12 +35,14 @@ import java.io.IOException;
 import static org.apache.fluss.record.LogRecordBatchFormat.LENGTH_LENGTH;
 
 /**
- * An immutable log record for {@link CompactedRow} which can be directly persisted. The on-wire
- * schema is identical to IndexedLogRecord but the row payload uses the CompactedRow binary format:
+ * An immutable log record for {@link CompactedRow} which can be directly persisted. PLAIN records
+ * use the IndexedLogRecord header and a CompactedRow payload. NAMESPACED records additionally store
+ * a namespace byte between attributes and the row payload, selected by the table layout:
  *
  * <ul>
  *   <li>Length => int32 (total number of bytes following this length field)
  *   <li>Attributes => int8 (low 4 bits encode {@link ChangeType})
+ *   <li>Namespace => int8 (NAMESPACED layout only, see {@link KvNamespace})
  *   <li>Value => {@link CompactedRow} (bytes in compacted row format)
  * </ul>
  *
@@ -59,6 +62,15 @@ import static org.apache.fluss.record.LogRecordBatchFormat.LENGTH_LENGTH;
 public class CompactedLogRecord implements LogRecord {
 
     private static final int ATTRIBUTES_LENGTH = 1;
+
+    private boolean namespaced;
+
+    @Override
+    public KvNamespace namespace() {
+        return namespaced
+                ? KvNamespace.fromId(segment.get(offset + LENGTH_LENGTH + ATTRIBUTES_LENGTH))
+                : KvNamespace.DATA;
+    }
 
     private final long logOffset;
     private final long timestamp;
@@ -120,12 +132,12 @@ public class CompactedLogRecord implements LogRecord {
 
     @Override
     public InternalRow getRow() {
-        int rowOffset = LENGTH_LENGTH + ATTRIBUTES_LENGTH;
+        int rowOffset = LENGTH_LENGTH + ATTRIBUTES_LENGTH + (namespaced ? 1 : 0);
         return LogRecord.deserializeInternalRow(
                 sizeInBytes - rowOffset,
                 segment,
                 offset + rowOffset,
-                fieldTypes,
+                namespace() == KvNamespace.DATA ? fieldTypes : namespace().fieldTypes(),
                 LogFormat.COMPACTED);
     }
 
@@ -152,6 +164,29 @@ public class CompactedLogRecord implements LogRecord {
         CompactedLogRecord logRecord = new CompactedLogRecord(logOffset, logTimestamp, colTypes);
         logRecord.pointTo(segment, position, sizeInBytes + LENGTH_LENGTH);
         return logRecord;
+    }
+
+    public static CompactedLogRecord readNamespacedFrom(
+            MemorySegment segment,
+            int position,
+            long logOffset,
+            long timestamp,
+            DataType[] fieldTypes) {
+        CompactedLogRecord record = readFrom(segment, position, logOffset, timestamp, fieldTypes);
+        record.namespaced = true;
+        record.namespace();
+        return record;
+    }
+
+    public static int writeTo(
+            OutputView outputView, KvNamespace namespace, ChangeType changeType, CompactedRow row)
+            throws IOException {
+        int size = sizeOf(row) + 1;
+        outputView.writeInt(size - LENGTH_LENGTH);
+        outputView.writeByte(changeType.toByteValue());
+        outputView.writeByte(namespace.id());
+        CompactedRowWriter.serializeCompactedRow(row, outputView);
+        return size;
     }
 
     public static int sizeOf(BinaryRow row) {

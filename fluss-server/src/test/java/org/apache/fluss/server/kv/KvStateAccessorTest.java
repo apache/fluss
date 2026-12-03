@@ -20,6 +20,7 @@ package org.apache.fluss.server.kv;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.record.BinaryValue;
 import org.apache.fluss.record.TestingSchemaGetter;
+import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.row.encode.ValueEncoder;
@@ -50,7 +51,8 @@ class KvStateAccessorTest {
             new KvStateAccessor(
                     new KvPreWriteBuffer(TestingMetricGroups.TABLET_SERVER_METRICS),
                     rocksDBKv,
-                    true);
+                    true,
+                    KvKeyLayout.PLAIN);
     private final ValueDecoder valueDecoder =
             new ValueDecoder(
                     new TestingSchemaGetter(DEFAULT_SCHEMA_ID, DATA1_SCHEMA),

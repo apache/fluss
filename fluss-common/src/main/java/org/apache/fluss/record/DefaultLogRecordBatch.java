@@ -25,6 +25,7 @@ import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.row.ProjectedRow;
 import org.apache.fluss.row.arrow.ArrowReader;
 import org.apache.fluss.row.columnar.ColumnarRow;
+import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.CloseableIterator;
@@ -254,7 +255,8 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
                 return compactedRowRecordIterator(
                         context.getRowType(schemaId),
                         context.getOutputProjectedRow(schemaId),
-                        timestamp);
+                        timestamp,
+                        context.isNamespaced());
             default:
                 throw new IllegalArgumentException("Unsupported log format: " + logFormat);
         }
@@ -350,7 +352,10 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
     }
 
     private CloseableIterator<LogRecord> compactedRowRecordIterator(
-            RowType rowType, @Nullable ProjectedRow outputProjection, long timestamp) {
+            RowType rowType,
+            @Nullable ProjectedRow outputProjection,
+            long timestamp,
+            boolean namespaced) {
         DataType[] fieldTypes = rowType.getChildren().toArray(new DataType[0]);
         return new LogRecordIterator() {
             int position = DefaultLogRecordBatch.this.position + recordsDataOffset();
@@ -359,11 +364,22 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
             @Override
             protected LogRecord readNext(long baseOffset) {
                 CompactedLogRecord logRecord =
-                        CompactedLogRecord.readFrom(
-                                segment, position, baseOffset + rowId, timestamp, fieldTypes);
+                        namespaced
+                                ? CompactedLogRecord.readNamespacedFrom(
+                                        segment,
+                                        position,
+                                        baseOffset + rowId,
+                                        timestamp,
+                                        fieldTypes)
+                                : CompactedLogRecord.readFrom(
+                                        segment,
+                                        position,
+                                        baseOffset + rowId,
+                                        timestamp,
+                                        fieldTypes);
                 rowId++;
                 position += logRecord.getSizeInBytes();
-                if (outputProjection == null) {
+                if (outputProjection == null || logRecord.namespace() != KvNamespace.DATA) {
                     return logRecord;
                 } else {
                     return new GenericRecord(

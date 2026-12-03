@@ -23,16 +23,44 @@ import org.apache.fluss.row.TestInternalRowGenerator;
 import org.apache.fluss.row.compacted.CompactedRow;
 import org.apache.fluss.row.compacted.CompactedRowDeserializer;
 import org.apache.fluss.row.compacted.CompactedRowWriter;
+import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.types.DataType;
 
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.util.Arrays;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link CompactedLogRecord}. */
 class CompactedLogRecordTest extends LogTestBase {
+
+    @Test
+    void testNamespacedRecordBytesAndUnknownNamespace() throws IOException {
+        KvNamespace namespace = KvNamespace.INDEX_PROGRESS;
+        DataType[] types = namespace.fieldTypes();
+        CompactedRowWriter writer = new CompactedRowWriter(2);
+        writer.writeInt(3);
+        writer.writeLong(42L);
+        byte[] rowBytes = writer.toBytes();
+        CompactedRow row = CompactedRow.from(types, rowBytes, new CompactedRowDeserializer(types));
+        CompactedLogRecord.writeTo(outputView, namespace, ChangeType.UPDATE_AFTER, row);
+        byte[] bytes = outputView.getCopyOfBuffer();
+        assertThat(bytes.length).isEqualTo(6 + rowBytes.length);
+        assertThat(MemorySegment.wrap(bytes).getInt(0)).isEqualTo(2 + rowBytes.length);
+        assertThat(bytes[4]).isEqualTo(ChangeType.UPDATE_AFTER.toByteValue());
+        assertThat(bytes[5]).isEqualTo((byte) 1);
+        assertThat(Arrays.copyOfRange(bytes, 6, bytes.length)).containsExactly(rowBytes);
+        bytes[5] = 99;
+        assertThatThrownBy(
+                        () ->
+                                CompactedLogRecord.readNamespacedFrom(
+                                        MemorySegment.wrap(bytes), 0, 0, 0, types))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Unknown KV namespace");
+    }
 
     @Test
     void testBase() throws IOException {

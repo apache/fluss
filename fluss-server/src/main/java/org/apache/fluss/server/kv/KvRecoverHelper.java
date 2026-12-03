@@ -34,6 +34,8 @@ import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.RowPartitionGetter;
 import org.apache.fluss.row.encode.KeyEncoder;
+import org.apache.fluss.row.encode.KvKeyLayout;
+import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.row.encode.RowEncoder;
 import org.apache.fluss.row.indexed.IndexedRow;
 import org.apache.fluss.server.kv.autoinc.AutoIncIDRange;
@@ -79,6 +81,9 @@ public class KvRecoverHelper {
     private RowType currentRowType;
 
     private KeyEncoder keyEncoder;
+    private KeyEncoder progressKeyEncoder;
+    private RowEncoder progressRowEncoder;
+    private InternalRow.FieldGetter[] progressFieldGetters;
     private RowEncoder rowEncoder;
     private final KvStateValueEncoder stateValueEncoder;
     @Nullable private final RowTtlTimestampProvider rowTtlTimestampProvider;
@@ -283,11 +288,34 @@ public class KvRecoverHelper {
             while (logRecordIter.hasNext()) {
                 LogRecord logRecord = logRecordIter.next();
                 ChangeType changeType = logRecord.getChangeType();
-                rowCountUpdater.applyChange(changeType);
+                if (logRecord.namespace() == KvNamespace.DATA) {
+                    rowCountUpdater.applyChange(changeType);
+                }
 
                 if (changeType != ChangeType.UPDATE_BEFORE) {
                     InternalRow logRow = logRecord.getRow();
-                    byte[] key = keyEncoder.encodeKey(logRow);
+                    if (logRecord.namespace() != KvNamespace.DATA) {
+                        KvNamespace namespace = logRecord.namespace();
+
+                        byte[] key =
+                                kvTablet.getKvKeyLayout()
+                                        .encode(namespace, progressKeyEncoder.encodeKey(logRow));
+                        byte[] value =
+                                changeType == ChangeType.DELETE
+                                        ? null
+                                        : stateValueEncoder.encodeValue(
+                                                new BinaryValue(
+                                                        namespace.schemaId(),
+                                                        toProgressKvRow(logRow)),
+                                                logRecord.logOffset());
+                        resumeRecordConsumer.accept(
+                                new KeyValueAndLogOffset(
+                                        changeType, key, value, logRecord.logOffset()));
+                        continue;
+                    }
+                    byte[] key =
+                            kvTablet.getKvKeyLayout()
+                                    .encode(KvNamespace.DATA, keyEncoder.encodeKey(logRow));
                     if (historicalPartition) {
                         key =
                                 HistoricalKvKeyEncoder.encode(
@@ -317,13 +345,26 @@ public class KvRecoverHelper {
         return logRecordBatch.nextLogOffset();
     }
 
+    private BinaryRow toProgressKvRow(InternalRow row) {
+        progressRowEncoder.startNewRow();
+        for (int i = 0; i < progressFieldGetters.length; i++) {
+            progressRowEncoder.encodeField(i, progressFieldGetters[i].getFieldOrNull(row));
+        }
+        return progressRowEncoder.finishRow();
+    }
+
     private LogRecordReadContext createLogRecordReadContext() {
         if (logFormat == LogFormat.ARROW) {
             return LogRecordReadContext.createArrowReadContext(
                     currentRowType, currentSchemaId, schemaGetter);
         } else if (logFormat == LogFormat.COMPACTED) {
-            return LogRecordReadContext.createCompactedRowReadContext(
-                    currentRowType, currentSchemaId, schemaGetter);
+            LogRecordReadContext context =
+                    LogRecordReadContext.createCompactedRowReadContext(
+                            currentRowType, currentSchemaId, schemaGetter);
+            if (kvTablet.getKvKeyLayout() == KvKeyLayout.NAMESPACED) {
+                context.withNamespacedLayout();
+            }
+            return context;
         } else {
             throw new UnsupportedOperationException("Unsupported log format: " + logFormat);
         }
@@ -358,6 +399,18 @@ public class KvRecoverHelper {
         currentRowType = schemaGetter.getSchema(schemaId).getRowType();
         DataType[] dataTypes = currentRowType.getChildren().toArray(new DataType[0]);
         currentSchemaId = schemaId;
+        if (kvTablet.getKvKeyLayout() == KvKeyLayout.NAMESPACED) {
+            Schema progressSchema = KvNamespace.INDEX_PROGRESS.schema();
+            progressRowEncoder =
+                    RowEncoder.create(kvFormat, KvNamespace.INDEX_PROGRESS.fieldTypes());
+            progressFieldGetters = InternalRow.createFieldGetters(progressSchema.getRowType());
+            progressKeyEncoder =
+                    KeyEncoder.ofPrimaryKeyEncoder(
+                            progressSchema.getRowType(),
+                            progressSchema.getPrimaryKey().get().getColumnNames(),
+                            tableInfo.getTableConfig(),
+                            true);
+        }
 
         keyEncoder =
                 KeyEncoder.ofPrimaryKeyEncoder(
