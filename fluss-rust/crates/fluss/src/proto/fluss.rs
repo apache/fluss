@@ -48,6 +48,9 @@ pub struct GetTableSchemaRequest {
     pub table_path: PbTablePath,
     #[prost(int32, optional, tag = "2")]
     pub schema_id: ::core::option::Option<i32>,
+    /// Requires GET_TABLE_SCHEMA v1; the schema must belong to this table instance.
+    #[prost(int64, optional, tag = "3")]
+    pub expected_table_id: ::core::option::Option<i64>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetTableSchemaResponse {
@@ -55,6 +58,8 @@ pub struct GetTableSchemaResponse {
     pub schema_id: i32,
     #[prost(bytes = "vec", required, tag = "2")]
     pub schema_json: ::prost::alloc::vec::Vec<u8>,
+    #[prost(int64, optional, tag = "3")]
+    pub table_id: ::core::option::Option<i64>,
 }
 /// create database request and response
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

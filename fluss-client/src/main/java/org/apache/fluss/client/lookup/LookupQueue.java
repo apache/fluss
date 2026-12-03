@@ -147,6 +147,10 @@ class LookupQueue {
                 if (lookup == null) {
                     break;
                 }
+                if (lookup.future().isDone()) {
+                    reEnqueuedToCheck--;
+                    continue;
+                }
                 long retryDelayMs = lookup.nextRetryTimeMs() - clock.milliseconds();
                 if (retryDelayMs <= 0) {
                     lookupOperations.add(lookup);

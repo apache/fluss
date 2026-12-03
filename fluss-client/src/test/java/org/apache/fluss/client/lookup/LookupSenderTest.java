@@ -22,6 +22,7 @@ import org.apache.fluss.cluster.BucketLocation;
 import org.apache.fluss.cluster.Cluster;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.AuthorizationException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.HistoricalPartitionThrottledException;
 import org.apache.fluss.exception.InvalidBucketRoutingException;
@@ -170,6 +171,46 @@ public class LookupSenderTest {
                         (short) -1,
                         1000);
         senderThread = null;
+    }
+
+    @Test
+    void testCancelledLeaderlessLookupDoesNotRefreshAgain() throws Exception {
+        ManualClock clock = new ManualClock(1000);
+        restartLookupSenderWithoutThread(new ExponentialBackoff(100, 2, 10000, 0), clock);
+        metadataUpdater.failLeaderLookups(TABLE_BUCKET, Integer.MAX_VALUE, null);
+        LookupQuery query = new LookupQuery(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("cancel"));
+        lookupSender.sendLookups(Collections.singletonList(query));
+        int attempts = metadataUpdater.failedLeaderLookups();
+        query.future().cancel(false);
+
+        // Leave the waiting queue untouched until the bucket is due for a retry.
+        lookupSender.runOnce(false);
+        assertThat(lookupSender.getLookupsWaitingForLeader(TABLE_BUCKET)).containsExactly(query);
+
+        clock.advanceTime(100, TimeUnit.MILLISECONDS);
+        lookupSender.runOnce(false);
+        assertThat(metadataUpdater.failedLeaderLookups()).isEqualTo(attempts);
+        assertThat(lookupSender.getLookupsWaitingForLeader(TABLE_BUCKET)).isEmpty();
+        assertThat(lookupSender.getNextLeaderLookupTimeMs(TABLE_BUCKET)).isNull();
+    }
+
+    @Test
+    void testCancellingSentKeyPreservesBatchResponsePositions() throws Exception {
+        restartLookupSenderWithoutThread(new ExponentialBackoff(0, 2, 0, 0), new ManualClock());
+        CompletableFuture<LookupResponse> response = new CompletableFuture<>();
+        gateway.setLookupHandler(request -> response);
+        LookupQuery first = new LookupQuery(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("first"));
+        LookupQuery second = new LookupQuery(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("second"));
+        lookupSender.sendLookups(Arrays.asList(first, second));
+        first.future().cancel(false);
+        LookupResponse success = new LookupResponse();
+        PbLookupRespForBucket bucket =
+                success.addBucketsResp().setBucketId(TABLE_BUCKET.getBucket());
+        bucket.addValue().setValues(bytes("first-value"));
+        bucket.addValue().setValues(bytes("second-value"));
+        response.complete(success);
+        assertThat(first.future()).isCancelled();
+        assertThat(second.future().get(5, TimeUnit.SECONDS)).isEqualTo(bytes("second-value"));
     }
 
     @Test
@@ -879,6 +920,20 @@ public class LookupSenderTest {
                 .isInstanceOf(ExecutionException.class)
                 .hasRootCauseInstanceOf(TableNotExistException.class)
                 .hasMessageContaining("does not exist");
+    }
+
+    @Test
+    void testMetadataAuthorizationFailureCompletesLookupWithoutBackoff() throws Exception {
+        restartLookupSenderWithoutThread(
+                new ExponentialBackoff(100, 2, 10_000, 0), new ManualClock());
+        AuthorizationException denied = new AuthorizationException("Access denied");
+        metadataUpdater.failLeaderLookups(
+                TABLE_BUCKET, 1, new FlussRuntimeException("Failed to update metadata", denied));
+        LookupQuery query = new LookupQuery(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("key"));
+        lookupSender.sendLookups(Collections.singletonList(query));
+
+        assertThat(query.future()).hasFailedWithThrowableThat().isSameAs(denied);
+        assertThat(lookupSender.getNextLeaderLookupTimeMs(TABLE_BUCKET)).isNull();
     }
 
     @Test

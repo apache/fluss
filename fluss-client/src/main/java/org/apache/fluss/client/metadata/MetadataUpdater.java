@@ -49,6 +49,7 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.net.InetSocketAddress;
+import java.time.Duration;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
@@ -94,6 +95,11 @@ public class MetadataUpdater {
 
     public Cluster getCluster() {
         return cluster;
+    }
+
+    /** Returns the configured timeout for synchronous metadata preparation. */
+    public Duration getRequestTimeout() {
+        return conf.get(ConfigOptions.CLIENT_REQUEST_TIMEOUT);
     }
 
     public @Nullable ServerNode getCoordinatorServer() {
@@ -290,6 +296,17 @@ public class MetadataUpdater {
                 .orElse(OptionalInt.empty());
     }
 
+    /**
+     * Refreshes a physical target, propagating failures instead of falling back to stale metadata.
+     */
+    public void refreshPhysicalTableMetadata(TablePath tablePath, @Nullable Long partitionId) {
+        updateMetadata(
+                Collections.singleton(tablePath),
+                null,
+                partitionId == null ? null : Collections.singleton(partitionId),
+                true);
+    }
+
     /** Update the table or partition metadata info. */
     public void updatePhysicalTableMetadata(Set<PhysicalTablePath> physicalTablePaths) {
         Set<TablePath> updateTablePaths = new HashSet<>();
@@ -331,6 +348,14 @@ public class MetadataUpdater {
             @Nullable Collection<PhysicalTablePath> tablePartitionNames,
             @Nullable Collection<Long> tablePartitionIds)
             throws PartitionNotExistException, TableNotExistException {
+        updateMetadata(tablePaths, tablePartitionNames, tablePartitionIds, false);
+    }
+
+    private void updateMetadata(
+            @Nullable Set<TablePath> tablePaths,
+            @Nullable Collection<PhysicalTablePath> tablePartitionNames,
+            @Nullable Collection<Long> tablePartitionIds,
+            boolean propagateRetriableErrors) {
         ServerNode serverNode =
                 getOneAvailableTabletServerNode(cluster, unavailableTabletServerIds);
         try {
@@ -339,6 +364,23 @@ public class MetadataUpdater {
                     LOG.info(
                             "No available tablet server to update metadata, try to re-initialize cluster using bootstrap server.");
                     cluster = initializeCluster(conf, rpcClient);
+                    if (propagateRetriableErrors) {
+                        // Bootstrap discovers servers, not the requested physical target.
+                        ServerNode discovered =
+                                getOneAvailableTabletServerNode(cluster, Collections.emptySet());
+                        if (discovered == null) {
+                            throw new NetworkException(
+                                    "No tablet server available after bootstrap.");
+                        }
+                        cluster =
+                                sendMetadataRequestAndRebuildCluster(
+                                        cluster,
+                                        rpcClient,
+                                        tablePaths,
+                                        tablePartitionNames,
+                                        tablePartitionIds,
+                                        discovered);
+                    }
                 } else {
                     cluster =
                             sendMetadataRequestAndRebuildCluster(
@@ -369,6 +411,12 @@ public class MetadataUpdater {
                             unavailableTabletServerIds);
                 }
                 LOG.warn("Failed to update metadata, but the exception is re-triable.", t);
+                if (propagateRetriableErrors) {
+                    if (t instanceof RuntimeException) {
+                        throw (RuntimeException) t;
+                    }
+                    throw new FlussRuntimeException("Failed to update metadata", t);
+                }
             } else if (t instanceof PartitionNotExistException) {
                 LOG.debug("Failed to update metadata because the partition does not exist", t);
                 throw (PartitionNotExistException) t;
@@ -376,6 +424,9 @@ public class MetadataUpdater {
                 LOG.debug("Failed to update metadata because the table does not exist", t);
                 throw (TableNotExistException) t;
             } else {
+                if (t instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
                 throw new FlussRuntimeException("Failed to update metadata", t);
             }
         }

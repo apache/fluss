@@ -22,6 +22,7 @@ import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.cluster.Cluster;
 import org.apache.fluss.exception.ApiException;
+import org.apache.fluss.exception.AuthorizationException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.HistoricalPartitionThrottledException;
 import org.apache.fluss.exception.InvalidBucketRoutingException;
@@ -212,6 +213,9 @@ class LookupSender implements Runnable {
         // Resolve the leader once per bucket, as leaderFor() may block on metadata requests.
         Map<TableBucket, List<AbstractLookupQuery<?>>> lookupsByBucket = new LinkedHashMap<>();
         for (AbstractLookupQuery<?> lookup : lookups) {
+            if (lookup.future().isDone()) {
+                continue;
+            }
             lookupsByBucket
                     .computeIfAbsent(lookup.tableBucket(), k -> new ArrayList<>())
                     .add(lookup);
@@ -254,24 +258,19 @@ class LookupSender implements Runnable {
                 leader = metadataUpdater.getCluster().leaderFor(tb);
             }
             if (leader == null) {
-                Exception droppedError =
-                        droppedTableOrPartitionError(
+                Exception terminalError =
+                        terminalLeaderLookupError(
                                 bucketLookups.get(0).tablePath(),
                                 tb,
                                 leaderLookupError,
                                 refreshedTablesOfMissingPartitions);
-                if (droppedError != null) {
-                    failedMetadataRefreshes.put(tableOrPartition, droppedError);
-                    // Metadata refresh confirmed that the queued lookups carry a deleted partition
-                    // id, or the id of a dropped or re-created table. Complete them instead of
-                    // repeatedly enqueueing the stale TableBucket; a primary key lookuper can then
-                    // reroute a partition lookup by partition name.
-                    failLookups(bucketLookups, droppedError);
-                    // Completing a lookup runs its callbacks on this thread, e.g. that reroute.
-                    // So the bucket's waiting lookups, however many, go back to the queue and fail
-                    // in later batches like these, instead of all at once here.
-                    LeaderlessBucket droppedBucket = leaderlessBuckets.get(tb);
-                    if (droppedBucket != null && reEnqueueWaitingLookups(droppedBucket)) {
+                if (terminalError != null) {
+                    failedMetadataRefreshes.put(tableOrPartition, terminalError);
+                    failLookups(bucketLookups, terminalError);
+                    // Callbacks can reroute a dropped partition by name on this thread. Process
+                    // waiting lookups in later batches to bound the work done in this pass.
+                    LeaderlessBucket failedBucket = leaderlessBuckets.get(tb);
+                    if (failedBucket != null && reEnqueueWaitingLookups(failedBucket)) {
                         leaderlessBuckets.remove(tb);
                     }
                 } else if (closing) {
@@ -320,11 +319,19 @@ class LookupSender implements Runnable {
             Map.Entry<TableBucket, LeaderlessBucket> entry = iterator.next();
             LeaderlessBucket leaderlessBucket = entry.getValue();
             boolean leaderCached = cluster.leaderFor(entry.getKey()) != null;
-            if (leaderCached || nowMs >= leaderlessBucket.nextLeaderLookupTimeMs) {
-                if (!reEnqueueWaitingLookups(leaderlessBucket)) {
-                    // The queue got closed. The sender closes next and sends what's left.
-                    return;
-                }
+            if (!leaderCached && nowMs < leaderlessBucket.nextLeaderLookupTimeMs) {
+                continue;
+            }
+            // An empty deque can still have released lookups waiting in the retry queue.
+            if (!leaderlessBucket.waitingLookups.isEmpty()
+                    && leaderlessBucket.waitingLookups.stream()
+                            .allMatch(lookup -> lookup.future().isDone())) {
+                iterator.remove();
+                continue;
+            }
+            if (!reEnqueueWaitingLookups(leaderlessBucket)) {
+                // The queue got closed. The sender closes next and sends what's left.
+                return;
             }
             if (leaderCached) {
                 iterator.remove();
@@ -347,6 +354,10 @@ class LookupSender implements Runnable {
     private boolean reEnqueueWaitingLookups(LeaderlessBucket leaderlessBucket) {
         AbstractLookupQuery<?> lookup;
         while ((lookup = leaderlessBucket.waitingLookups.peek()) != null) {
+            if (lookup.future().isDone()) {
+                leaderlessBucket.waitingLookups.poll();
+                continue;
+            }
             if (!lookupQueue.tryReEnqueue(lookup)) {
                 return false;
             }
@@ -715,12 +726,11 @@ class LookupSender implements Runnable {
     }
 
     /**
-     * Returns why the bucket's table or partition is gone after a metadata refresh failed to find
-     * its leader, or null if the leader may still show up, e.g. during a leader election. A table
-     * of a missing partition is refreshed once per pass to tell a dropped partition from a dropped
-     * or re-created table.
+     * Returns a terminal metadata error, or null if the leader may still show up, e.g. during a
+     * leader election. Refresh a missing partition's table once per pass to distinguish a dropped
+     * partition from a dropped or re-created table.
      */
-    private @Nullable Exception droppedTableOrPartitionError(
+    private @Nullable Exception terminalLeaderLookupError(
             TablePath tablePath,
             TableBucket tableBucket,
             Exception leaderLookupError,
@@ -739,6 +749,11 @@ class LookupSender implements Runnable {
             } catch (Exception e) {
                 tableLookupError = e;
             }
+        }
+        Optional<AuthorizationException> denied =
+                ExceptionUtils.findThrowable(tableLookupError, AuthorizationException.class);
+        if (denied.isPresent()) {
+            return denied.get();
         }
         if (ExceptionUtils.findThrowable(tableLookupError, TableNotExistException.class)
                 .isPresent()) {
@@ -824,6 +839,9 @@ class LookupSender implements Runnable {
         long maxRetryDelayMs = 0;
         int minAttemptsLeft = Integer.MAX_VALUE;
         for (AbstractLookupQuery<?> lookup : lookups) {
+            if (lookup.future().isDone()) {
+                continue;
+            }
             if (canRetry(lookup, exception)) {
                 maxRetryDelayMs = Math.max(maxRetryDelayMs, prepareRetry(lookup, exception));
                 minAttemptsLeft = Math.min(minAttemptsLeft, maxRetries - lookup.retries());

@@ -19,6 +19,7 @@
 package org.apache.fluss.client.admin;
 
 import org.apache.fluss.client.metadata.MetadataUpdater;
+import org.apache.fluss.client.metadata.PhysicalTableSchemaGetter;
 import org.apache.fluss.client.utils.TestingRpcClient;
 import org.apache.fluss.cluster.Cluster;
 import org.apache.fluss.cluster.ServerNode;
@@ -43,6 +44,7 @@ import org.apache.fluss.rpc.messages.DeleteConsumerGroupsResponse;
 import org.apache.fluss.rpc.messages.DeleteConsumerOffsetsResponse;
 import org.apache.fluss.rpc.messages.DescribeClusterResponse;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerResponse;
+import org.apache.fluss.rpc.messages.GetTableSchemaResponse;
 import org.apache.fluss.rpc.messages.ListConsumerGroupsResponse;
 import org.apache.fluss.rpc.messages.ListPartitionInfosRequest;
 import org.apache.fluss.rpc.messages.ListPartitionInfosResponse;
@@ -57,6 +59,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -259,6 +262,58 @@ class FlussAdminTest {
                     .rootCause()
                     .isSameAs(error);
             assertThat(requests).hasValue(1);
+        }
+    }
+
+    @Test
+    void testVerifiedPhysicalSchemasAreCachedAndFailedVerificationCanBeRetried() {
+        TablePath path = TablePath.of("db", "physical");
+        Schema schema = Schema.newBuilder().column("id", DataTypes.INT()).build();
+        Schema evolvedSchema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("value", DataTypes.STRING())
+                        .build();
+        TableInfo table =
+                TableInfo.of(
+                        path,
+                        42L,
+                        1,
+                        TableDescriptor.builder().schema(schema).distributedBy(1).build(),
+                        null,
+                        0L,
+                        0L);
+        GetTableSchemaResponse response =
+                new GetTableSchemaResponse()
+                        .setTableId(43L)
+                        .setSchemaId(1)
+                        .setSchemaJson(schema.toJsonBytes());
+        AtomicInteger requests = new AtomicInteger();
+        TestingRpcClient client =
+                new TestingRpcClient(
+                        (node, api) -> {
+                            assertThat(api).isEqualTo(ApiKeys.GET_TABLE_SCHEMA);
+                            requests.incrementAndGet();
+                            return CompletableFuture.completedFuture(response);
+                        });
+        try (FlussAdmin admin = createAdmin(client, TABLET_SERVER)) {
+            assertThatThrownBy(
+                            () ->
+                                    PhysicalTableSchemaGetter.create(
+                                            table, admin, Duration.ofSeconds(5)))
+                    .hasMessageContaining("does not match");
+            response.setTableId(42L);
+            PhysicalTableSchemaGetter getter =
+                    PhysicalTableSchemaGetter.create(table, admin, Duration.ofSeconds(5));
+            assertThat(getter.getSchema(1)).isEqualTo(schema);
+            assertThat(requests).hasValue(2);
+
+            response.setTableId(43L).setSchemaId(2).setSchemaJson(evolvedSchema.toJsonBytes());
+            assertThatThrownBy(() -> getter.getSchema(2)).hasMessageContaining("does not match");
+            response.setTableId(42L);
+            assertThat(getter.getSchema(2)).isEqualTo(evolvedSchema);
+            assertThat(getter.getSchema(2)).isEqualTo(evolvedSchema);
+            assertThat(requests).hasValue(4);
         }
     }
 

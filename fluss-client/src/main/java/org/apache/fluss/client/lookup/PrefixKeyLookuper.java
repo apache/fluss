@@ -32,6 +32,7 @@ import org.apache.fluss.row.encode.CompactedKeyEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
@@ -282,7 +283,13 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
                                                         + tableInfo.getTablePath(),
                                                 error));
                             } else {
-                                handleLookupResponse(result, lookupFuture);
+                                decodeLookupResponse(result)
+                                        .whenComplete(
+                                                (decoded, decodeError) ->
+                                                        FutureUtils.doForward(
+                                                                decoded,
+                                                                decodeError,
+                                                                lookupFuture));
                             }
                         });
         return lookupFuture;

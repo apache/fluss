@@ -39,7 +39,8 @@ public enum ApiKeys {
     LIST_TABLES(1008, 0, 0, PUBLIC),
     LIST_PARTITION_INFOS(1009, 0, 0, PUBLIC),
     TABLE_EXISTS(1010, 0, 0, PUBLIC),
-    GET_TABLE_SCHEMA(1011, 0, 0, PUBLIC),
+    // Version 1: Supports schema queries bound to an expected physical table ID.
+    GET_TABLE_SCHEMA(1011, 0, 1, PUBLIC),
     GET_METADATA(1012, 0, 0, PUBLIC),
     // Version 1: table deletions carry the actual table ID and an explicit deletion flag.
     UPDATE_METADATA(1013, 0, 1, PRIVATE),

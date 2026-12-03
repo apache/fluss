@@ -22,8 +22,10 @@ package org.apache.fluss.client.admin;
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.FlussConnection;
+import org.apache.fluss.client.lookup.Lookuper;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.writer.AppendWriter;
+import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.client.utils.ClientRpcMessageUtils;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.rebalance.ServerTag;
@@ -45,6 +47,7 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.predicate.Predicate;
 import org.apache.fluss.predicate.PredicateBuilder;
 import org.apache.fluss.row.BinaryString;
+import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.rpc.messages.ListPartitionInfosRequest;
 import org.apache.fluss.rpc.messages.ListPartitionInfosResponse;
 import org.apache.fluss.rpc.messages.PbTablePath;
@@ -53,11 +56,13 @@ import org.apache.fluss.server.tablet.TabletServer;
 import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
+
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.annotation.Nullable;
+
 import java.time.Duration;
 import java.time.LocalDate;
 import java.util.ArrayList;
@@ -69,6 +74,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 
 import static org.apache.fluss.metadata.DataLakeFormat.PAIMON;
 import static org.apache.fluss.record.TestData.DATA1_PARTITIONED_TABLE_DESCRIPTOR;
@@ -91,6 +97,47 @@ import static org.assertj.core.api.Assertions.tuple;
 class FlussAdmin2ITCase extends ClientToServerITCaseBase {
 
     private final TestTableNames tableNames = new TestTableNames();
+
+    @Test
+    void testPhysicalBucketLookupUsesVerifiedSchema() throws Exception {
+        TablePath path = tableNames.tablePath("test_db", "physical_lookup");
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column("value", DataTypes.STRING())
+                                        .primaryKey("id")
+                                        .build())
+                        .distributedBy(1)
+                        .build();
+        long tableId = createTable(path, descriptor, true);
+        FLUSS_CLUSTER_EXTENSION.waitUntilTableReady(tableId);
+        try (Table table = conn.getTable(path)) {
+            UpsertWriter writer = table.newUpsert().createWriter();
+            writer.upsert(row(1, "one"));
+            writer.flush();
+            TableBucket bucket = new TableBucket(tableId, 0);
+            assertThatThrownBy(
+                            () ->
+                                    table.newLookup()
+                                            .enableInsertIfNotExists()
+                                            .createLookuper(bucket))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> table.newLookup().lookupBy("value").createLookuper(bucket))
+                    .isInstanceOf(IllegalArgumentException.class);
+            Lookuper lookup = table.newLookup().createLookuper(bucket);
+            List<InternalRow> rows = lookup.lookup(row(1)).get(10, TimeUnit.SECONDS).getRowList();
+            assertThat(rows).hasSize(1);
+            assertThat(rows.get(0).getInt(0)).isEqualTo(1);
+            assertThat(rows.get(0).getString(1).toString()).isEqualTo("one");
+            assertThat(lookup.lookup(row(2)).get(10, TimeUnit.SECONDS).getRowList()).isEmpty();
+            admin.dropTable(path, false).get();
+            createTable(path, descriptor, true);
+            assertThatThrownBy(() -> admin.getTableSchema(path, tableId, 1).get())
+                    .hasRootCauseInstanceOf(TableNotExistException.class);
+        }
+    }
 
     @Test
     void testListPartitionInfos() throws Exception {
@@ -197,10 +244,10 @@ class FlussAdmin2ITCase extends ClientToServerITCaseBase {
                 .contains(HISTORICAL_PARTITION_VALUE);
         legacyResponse.setSystemPartitionsIncluded(false);
         assertThat(
-                flussAdmin
-                        .handleListPartitionInfosResponse(
-                                partitionedTablePath, true, legacyResponse)
-                        .get())
+                        flussAdmin
+                                .handleListPartitionInfosResponse(
+                                        partitionedTablePath, true, legacyResponse)
+                                .get())
                 .extracting(PartitionInfo::getPartitionName)
                 .contains(HISTORICAL_PARTITION_VALUE);
 
@@ -217,12 +264,12 @@ class FlussAdmin2ITCase extends ClientToServerITCaseBase {
         assertThat(responseWithoutSystemPartitions.isSystemPartitionsIncluded()).isTrue();
         TableInfo noSystemTableInfo = admin.getTableInfo(noSystemPartitionTablePath).get();
         assertThat(
-                admin.listPartitionInfosByPredicate(
-                                noSystemTableInfo,
-                                new PredicateBuilder(partitionRowType(noSystemTableInfo))
-                                        .equal(0, BinaryString.fromString("missing")),
-                                true)
-                        .get())
+                        admin.listPartitionInfosByPredicate(
+                                        noSystemTableInfo,
+                                        new PredicateBuilder(partitionRowType(noSystemTableInfo))
+                                                .equal(0, BinaryString.fromString("missing")),
+                                        true)
+                                .get())
                 .isEmpty();
 
         ListPartitionInfosResponse legacyResponseWithoutSystemPartitions =
@@ -231,12 +278,12 @@ class FlussAdmin2ITCase extends ClientToServerITCaseBase {
                         .listPartitionInfos(requestFor(noSystemPartitionTablePath, false))
                         .get();
         assertThat(
-                flussAdmin
-                        .handleListPartitionInfosResponse(
-                                noSystemPartitionTablePath,
-                                true,
-                                legacyResponseWithoutSystemPartitions)
-                        .get())
+                        flussAdmin
+                                .handleListPartitionInfosResponse(
+                                        noSystemPartitionTablePath,
+                                        true,
+                                        legacyResponseWithoutSystemPartitions)
+                                .get())
                 .extracting(PartitionInfo::getPartitionName)
                 .doesNotContain(HISTORICAL_PARTITION_VALUE);
     }
@@ -274,23 +321,23 @@ class FlussAdmin2ITCase extends ClientToServerITCaseBase {
                                         range, partitionRowType(tableInfo)));
         FlussAdmin flussAdmin = (FlussAdmin) admin;
         assertThat(
-                flussAdmin
-                        .getAdminReadOnlyGateway()
-                        .listPartitionInfos(request)
-                        .get()
-                        .getPartitionsInfosList())
+                        flussAdmin
+                                .getAdminReadOnlyGateway()
+                                .listPartitionInfos(request)
+                                .get()
+                                .getPartitionsInfosList())
                 .hasSize(2);
         assertThat(admin.listPartitionInfosByPredicate(tableInfo, range, false).get())
                 .extracting(PartitionInfo::getPartitionName)
                 .containsExactlyInAnyOrder("10", "20");
         assertThat(
-                admin.listPartitionInfosByPredicate(tablePath, builder.equal(0, 999), false)
-                        .get())
+                        admin.listPartitionInfosByPredicate(tablePath, builder.equal(0, 999), false)
+                                .get())
                 .isEmpty();
         assertThat(
-                admin.listPartitionInfosByPredicate(
-                                tableInfo, builder.in(0, Arrays.asList(1, 100)), false)
-                        .get())
+                        admin.listPartitionInfosByPredicate(
+                                        tableInfo, builder.in(0, Arrays.asList(1, 100)), false)
+                                .get())
                 .extracting(PartitionInfo::getPartitionName)
                 .containsExactlyInAnyOrder("1", "100");
 
@@ -298,11 +345,11 @@ class FlussAdmin2ITCase extends ClientToServerITCaseBase {
         request.setPartitionPredicate(
                 PredicateMessageUtils.toPbPredicate(nonPartitionPredicate, tableInfo.getRowType()));
         assertThatThrownBy(
-                () ->
-                        flussAdmin
-                                .getAdminReadOnlyGateway()
-                                .listPartitionInfos(request)
-                                .get())
+                        () ->
+                                flussAdmin
+                                        .getAdminReadOnlyGateway()
+                                        .listPartitionInfos(request)
+                                        .get())
                 .cause()
                 .isInstanceOf(InvalidPartitionException.class);
     }
@@ -336,11 +383,11 @@ class FlussAdmin2ITCase extends ClientToServerITCaseBase {
 
         FlussAdmin flussAdmin = (FlussAdmin) admin;
         assertThatThrownBy(
-                () ->
-                        flussAdmin
-                                .getAdminReadOnlyGateway()
-                                .listPartitionInfos(request)
-                                .get())
+                        () ->
+                                flussAdmin
+                                        .getAdminReadOnlyGateway()
+                                        .listPartitionInfos(request)
+                                        .get())
                 .cause()
                 .isInstanceOf(InvalidPartitionException.class);
     }
@@ -361,11 +408,11 @@ class FlussAdmin2ITCase extends ClientToServerITCaseBase {
                         .build();
         createTable(tablePath, descriptor, false);
         for (String[] values :
-                new String[][]{
-                        {"us", "2026-01-01"},
-                        {"eu", "2026-01-31"},
-                        {"us", "2026-02-01"},
-                        {"ap", "2026-01-15"}
+                new String[][] {
+                    {"us", "2026-01-01"},
+                    {"eu", "2026-01-31"},
+                    {"us", "2026-02-01"},
+                    {"ap", "2026-01-15"}
                 }) {
             Map<String, String> spec = new HashMap<>();
             spec.put("region", values[0]);
@@ -393,12 +440,12 @@ class FlussAdmin2ITCase extends ClientToServerITCaseBase {
                                 PredicateMessageUtils.toPbPredicate(predicate, partitionType));
         FlussAdmin flussAdmin = (FlussAdmin) admin;
         assertThat(
-                ClientRpcMessageUtils.toPartitionInfos(
-                        flussAdmin
-                                .getAdminReadOnlyGateway()
-                                .listPartitionInfos(request)
-                                .get(),
-                        -1))
+                        ClientRpcMessageUtils.toPartitionInfos(
+                                flussAdmin
+                                        .getAdminReadOnlyGateway()
+                                        .listPartitionInfos(request)
+                                        .get(),
+                                -1))
                 .extracting(PartitionInfo::getPartitionName)
                 .containsExactlyInAnyOrder("us$2026-01-01", "eu$2026-01-31");
         assertThat(admin.listPartitionInfosByPredicate(tableInfo, predicate, false).get())
@@ -410,9 +457,9 @@ class FlussAdmin2ITCase extends ClientToServerITCaseBase {
         malformedSpec.put("dt", "bad_date");
         admin.createPartition(tablePath, new PartitionSpec(malformedSpec), false).get();
         assertThatThrownBy(
-                () ->
-                        admin.listPartitionInfosByPredicate(tableInfo, predicate, false)
-                                .get())
+                        () ->
+                                admin.listPartitionInfosByPredicate(tableInfo, predicate, false)
+                                        .get())
                 .cause()
                 .hasMessageContaining("partition 'us$bad_date'")
                 .hasMessageContaining("DATE");
@@ -573,19 +620,19 @@ class FlussAdmin2ITCase extends ClientToServerITCaseBase {
         List<Integer> buckets = Collections.singletonList(0);
 
         for (OffsetSpec offsetSpec :
-                new OffsetSpec[]{new OffsetSpec.EarliestSpec(), new OffsetSpec.LatestSpec()}) {
+                new OffsetSpec[] {new OffsetSpec.EarliestSpec(), new OffsetSpec.LatestSpec()}) {
             assertThat(admin.listOffsets(tablePath, tableId, null, buckets, offsetSpec).all().get())
                     .isEqualTo(admin.listOffsets(tablePath, buckets, offsetSpec).all().get());
         }
 
         assertThatThrownBy(
-                () ->
-                        admin.listOffsets(
-                                tablePath,
-                                tableId,
-                                123L,
-                                buckets,
-                                new OffsetSpec.LatestSpec()))
+                        () ->
+                                admin.listOffsets(
+                                        tablePath,
+                                        tableId,
+                                        123L,
+                                        buckets,
+                                        new OffsetSpec.LatestSpec()))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
@@ -654,9 +701,9 @@ class FlussAdmin2ITCase extends ClientToServerITCaseBase {
                 Duration.ofMinutes(1),
                 () ->
                         assertThat(
-                                FLUSS_CLUSTER_EXTENSION
-                                        .getZooKeeperClient()
-                                        .getPartitionAssignment(originalPartitionId))
+                                        FLUSS_CLUSTER_EXTENSION
+                                                .getZooKeeperClient()
+                                                .getPartitionAssignment(originalPartitionId))
                                 .isEmpty());
 
         try (Connection connection = ConnectionFactory.createConnection(clientConf)) {
@@ -683,28 +730,28 @@ class FlussAdmin2ITCase extends ClientToServerITCaseBase {
             assertThat(recreatedLatestOffset - recreatedStartOffset).isEqualTo(5);
 
             assertThat(
-                    refreshedAdmin
-                            .listOffsets(tablePath, partitionName, buckets, offsetSpec)
-                            .all()
-                            .get())
+                            refreshedAdmin
+                                    .listOffsets(tablePath, partitionName, buckets, offsetSpec)
+                                    .all()
+                                    .get())
                     .containsEntry(0, recreatedLatestOffset);
 
             assertThatThrownBy(
-                    () ->
-                            refreshedAdmin
-                                    .listOffsets(
-                                            tablePath,
-                                            tableId,
-                                            originalPartitionId,
-                                            buckets,
-                                            offsetSpec)
-                                    .all()
-                                    .get())
+                            () ->
+                                    refreshedAdmin
+                                            .listOffsets(
+                                                    tablePath,
+                                                    tableId,
+                                                    originalPartitionId,
+                                                    buckets,
+                                                    offsetSpec)
+                                            .all()
+                                            .get())
                     .satisfies(
                             throwable -> {
                                 Throwable cause = throwable;
                                 while ((cause instanceof ExecutionException
-                                        || cause instanceof CompletionException)
+                                                || cause instanceof CompletionException)
                                         && cause.getCause() != null) {
                                     cause = cause.getCause();
                                 }
@@ -745,17 +792,17 @@ class FlussAdmin2ITCase extends ClientToServerITCaseBase {
             Admin refreshedAdmin = connection.getAdmin();
 
             assertThatThrownBy(
-                    () ->
-                            refreshedAdmin.listOffsets(
-                                    tablePath, originalTableId, null, buckets, offsetSpec))
+                            () ->
+                                    refreshedAdmin.listOffsets(
+                                            tablePath, originalTableId, null, buckets, offsetSpec))
                     .isInstanceOf(TableNotExistException.class);
 
             assertThat(
-                    refreshedAdmin
-                            .listOffsets(
-                                    tablePath, recreatedTableId, null, buckets, offsetSpec)
-                            .all()
-                            .get())
+                            refreshedAdmin
+                                    .listOffsets(
+                                            tablePath, recreatedTableId, null, buckets, offsetSpec)
+                                    .all()
+                                    .get())
                     .containsKey(0);
         }
     }
