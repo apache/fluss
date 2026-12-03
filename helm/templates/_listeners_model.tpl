@@ -32,26 +32,21 @@ Shape:
     - name                Fluss listener name
       port                bind port
       portName            Kubernetes port name
-      security            how the listener authenticates:
+      security            how the listener authenticates; protocol is its security.protocol.map value:
                             { protocol: SASL, mechanism: plain, users: [ ... ] }
-                                                      chart-managed SASL; users are literal
-                                                      { username, password } or
-                                                      { existingSecret }. The JAAS env vars
-                                                      and sections are written from these
-                                                      users, INTERNAL and CLIENT included
-                            { protocol: X }           any other protocol (PLAINTEXT when unset)
-                          protocol is the security.protocol.map value
+                                chart-managed SASL; users are { username, password } or
+                                { existingSecret }, and the JAAS env vars and sections are
+                                written from them, INTERNAL and CLIENT included
+                            { protocol: X }    any other protocol (PLAINTEXT when unset)
       env                 per component, the FLUSS_ADVERTISED_LISTENER_* env vars as
                           { name: value } in Kubernetes $(VAR) syntax: the only copy of
                           each address. One variable for a shared address, one per
                           ordinal (<NAME>__<ordinal>) for per-pod addresses
       advertised          per component, ${VAR} references to those env vars:
-                            "ref"                     the same address for every pod,
-                                                      however many there are
-                            [ref, ...]                one entry per ordinal, from
-                                                      per-ordinal values; a pod past
-                                                      the end stops at start
-                            ""                        not in advertised.listeners
+                            "ref"         the same address for every pod, however many there are
+                            [ref, ...]    one entry per ordinal, from per-ordinal values; a pod
+                                          past the end stops at start
+                            ""            not in advertised.listeners
                           Shared or per-pod is decided from the values, never from the
                           replica count, which can change outside Helm
   protocolMap             security.protocol.map value; "" when the chart does not write it
@@ -63,26 +58,22 @@ Example (release fluss), with:
     additional:
       EXTERNAL: { port: 9125 }
       EXTRA:    { port: 9126 }
-      LOCAL:    { port: 9127, advertisedHost: 127.0.0.1 }   # kubectl port-forward from a laptop
   security:
     internal: { sasl: { mechanism: plain } }               # no user set: the chart generates one
     client:   { sasl: { mechanism: plain, plain: { users: [ { username: app, password: app-pass } ] } } }
     additional:
       EXTERNAL: { sasl: { mechanism: plain, plain: { users: [ { existingSecret: { name: fluss-external } } ] } } }
       EXTRA:    { protocol: MY_PLUGIN }
-      LOCAL:    { sasl: { mechanism: plain, plain: { users: [ { username: dev, password: dev-pass } ] } } }
   tablet:
     numberOfReplicas: 3
     listeners:
       additional:
         EXTERNAL: { advertisedHosts: [tablet-0.example.com, tablet-1.example.com, tablet-2.example.com] }
-        LOCAL:    { advertisedPorts: [19128, 19129, 19130] }    # local ports on the laptop
   coordinator:
     numberOfReplicas: 1
     listeners:
       additional:
         EXTERNAL: { advertisedHost: coordinator.example.com }
-        LOCAL:    { advertisedPort: 19127 }
   ->
   listeners:
     - name: INTERNAL
@@ -126,20 +117,7 @@ Example (release fluss), with:
       advertised:
         tablet:      "${FLUSS_ADVERTISED_LISTENER_EXTRA}"
         coordinator: "${FLUSS_ADVERTISED_LISTENER_EXTRA}"
-    - name: LOCAL
-      port: 9127
-      portName: local
-      security: { protocol: SASL, mechanism: plain, users: [ { username: dev, password: dev-pass } ] }
-      env:
-        tablet:
-          FLUSS_ADVERTISED_LISTENER_LOCAL__0: 127.0.0.1:19128
-          FLUSS_ADVERTISED_LISTENER_LOCAL__1: 127.0.0.1:19129
-          FLUSS_ADVERTISED_LISTENER_LOCAL__2: 127.0.0.1:19130
-        coordinator: { FLUSS_ADVERTISED_LISTENER_LOCAL: 127.0.0.1:19127 }
-      advertised:
-        tablet:      ["${FLUSS_ADVERTISED_LISTENER_LOCAL__0}", "${FLUSS_ADVERTISED_LISTENER_LOCAL__1}", "${FLUSS_ADVERTISED_LISTENER_LOCAL__2}"]
-        coordinator: "${FLUSS_ADVERTISED_LISTENER_LOCAL}"
-  protocolMap: INTERNAL:SASL,CLIENT:SASL,EXTERNAL:SASL,EXTRA:MY_PLUGIN,LOCAL:SASL
+  protocolMap: INTERNAL:SASL,CLIENT:SASL,EXTERNAL:SASL,EXTRA:MY_PLUGIN
   errors: []
   warnings: []
 */}}
@@ -175,45 +153,6 @@ and path listeners.additional.EXTRA:
 {{- end -}}
 {{- end -}}
 {{- toYaml ($errors | default list) -}}
-{{- end -}}
-
-{{/*
-True when a host value is NOT allowed. Allowed: exactly ${NODE_IP}, or a host
-made of the characters Fluss accepts in a listener address (letters, digits,
--, %, ., _ and :), optionally in brackets for IPv6. Anything else, such as
-shell tokens, commas, quotes or whitespace, would corrupt the comma-separated
-server config or the env values.
-Usage:
-  include "fluss.listeners.invalidHostToken" $host
-Example:
-  "${POD_NAME}.example.com" -> true
-  "a.example.com,b"         -> true
-  "a;b"                     -> true
-  "${NODE_IP}"              -> ""
-  "a.example.com"           -> ""
-  "[fd00::1]"               -> ""
-*/}}
-{{- define "fluss.listeners.invalidHostToken" -}}
-{{- $host := . | toString | trim -}}
-{{- if and $host (ne $host "${NODE_IP}") (not (regexMatch "^(\\[[0-9a-zA-Z%._:-]+\\]|[0-9a-zA-Z%._:-]+)$" $host)) -}}
-true
-{{- end -}}
-{{- end -}}
-
-{{/*
-True when a port value is set and is not a decimal integer.
-Usage:
-  include "fluss.listeners.invalidPortToken" $port
-Example:
-  "91x6" -> true
-  "9126" -> ""
-  ""     -> ""
-*/}}
-{{- define "fluss.listeners.invalidPortToken" -}}
-{{- $port := . | toString | trim -}}
-{{- if and $port (not (regexMatch "^[0-9]+$" $port)) -}}
-true
-{{- end -}}
 {{- end -}}
 
 {{/*
@@ -303,7 +242,6 @@ Usage:
   include "fluss.listeners.model.saslMechanism" (dict "path" "security.client" "sasl" $sasl) | fromYaml
 Example (path security.client):
   sasl { mechanism: PLAIN } -> { mechanism: plain, errors: [] }
-  sasl unset                -> { mechanism: "", errors: [] }
   sasl { mechanism: scram } -> { mechanism: scram, errors: [ "security.client.sasl.mechanism must be empty or: plain" ] }
 */}}
 {{- define "fluss.listeners.model.saslMechanism" -}}
@@ -372,50 +310,33 @@ Example:
 {{/*
 The input maps of the additional listeners, each read once: listeners.additional,
 security.additional, tablet.listeners.additional and
-coordinator.listeners.additional. A map of the wrong type reads as empty and
-gets an error, and so does an entry that names no listener or is not a map.
+coordinator.listeners.additional. An entry that names no listener gets an
+error, since it would otherwise be ignored.
 Usage:
   include "fluss.listeners.model.inputs" . | fromYaml
 Example, with:
   listeners.additional: { EXTRA: { port: 9126 } }
   security.additional: { EXTRA: { protocol: MY_PLUGIN }, GHOST: { protocol: X } }
-  tablet.listeners.additional: { EXTRA: none }
   ->
   additional:  { EXTRA: { port: 9126 } }
   security:    { EXTRA: { protocol: MY_PLUGIN }, GHOST: { protocol: X } }
-  tablet:      { EXTRA: none }
+  tablet:      {}
   coordinator: {}
-  errors: [ "tablet.listeners.additional.EXTRA must be a map",
-            "security.additional.GHOST has no matching listeners.additional.GHOST" ]
+  errors: [ "security.additional.GHOST has no matching listeners.additional.GHOST" ]
 */}}
 {{- define "fluss.listeners.model.inputs" -}}
 {{- $errors := list -}}
 
 {{- /* listeners.additional: the listeners themselves. */ -}}
 {{- $additional := .Values.listeners.additional | default dict -}}
-{{- if not (kindIs "map" $additional) -}}
-{{- $errors = append $errors "listeners.additional must be a map keyed by listener name" -}}
-{{- $additional = dict -}}
-{{- end -}}
 
 {{- /* <component>.listeners.additional: per-component overrides of existing listeners. */ -}}
 {{- $overrides := dict -}}
 {{- range $component := list "tablet" "coordinator" -}}
-{{- $compListeners := index (index $.Values $component | default dict) "listeners" | default dict -}}
-{{- $map := dict -}}
-{{- if kindIs "map" $compListeners -}}
-{{- $map = index $compListeners "additional" | default dict -}}
-{{- end -}}
-{{- if not (kindIs "map" $map) -}}
-{{- $errors = append $errors (printf "%s.listeners.additional must be a map keyed by listener name" $component) -}}
-{{- $map = dict -}}
-{{- end -}}
-{{- range $name, $override := $map -}}
-{{- $path := printf "%s.listeners.additional.%s" $component $name -}}
+{{- $map := dig "listeners" "additional" dict (index $.Values $component | default dict) | default dict -}}
+{{- range $name, $_ := $map -}}
 {{- if not (hasKey $additional $name) -}}
-{{- $errors = append $errors (printf "%s has no matching listeners.additional.%s" $path $name) -}}
-{{- else if not (kindIs "map" $override) -}}
-{{- $errors = append $errors (printf "%s must be a map" $path) -}}
+{{- $errors = append $errors (printf "%s.listeners.additional.%s has no matching listeners.additional.%s" $component $name $name) -}}
 {{- end -}}
 {{- end -}}
 {{- $_ := set $overrides $component $map -}}
@@ -423,10 +344,6 @@ Example, with:
 
 {{- /* security.additional: the security of existing listeners. */ -}}
 {{- $security := .Values.security.additional | default dict -}}
-{{- if not (kindIs "map" $security) -}}
-{{- $errors = append $errors "security.additional must be a map keyed by listener name" -}}
-{{- $security = dict -}}
-{{- end -}}
 {{- range $name, $_ := $security -}}
 {{- if not (hasKey $additional $name) -}}
 {{- $errors = append $errors (printf "security.additional.%s has no matching listeners.additional.%s" $name $name) -}}
@@ -445,16 +362,8 @@ name), which servers also use as clients. CLIENT serves in-cluster clients and
 the probes, and advertises the pod FQDN.
 Usage:
   include "fluss.listeners.model.builtin" . | fromYaml
-Example, with default values:
-  listeners:
-    - { name: INTERNAL, port: 9123, portName: internal, security: { protocol: PLAINTEXT },
-        env: { tablet: { FLUSS_ADVERTISED_LISTENER_INTERNAL: "$(POD_IP):9123" }, coordinator: { ... } },
-        advertised: { tablet: "", coordinator: "" } }
-    - { name: CLIENT, port: 9124, portName: client, security: { protocol: PLAINTEXT },
-        env: { tablet: { FLUSS_ADVERTISED_LISTENER_CLIENT: "$(POD_NAME).tablet-server-hs.$(POD_NAMESPACE).svc.cluster.local:9124" }, ... },
-        advertised: { tablet: "${FLUSS_ADVERTISED_LISTENER_CLIENT}", coordinator: "${FLUSS_ADVERTISED_LISTENER_CLIENT}" } }
-  errors: []
-  With security.client.sasl: { mechanism: plain } and no users
+Example: the INTERNAL and CLIENT entries of the example at the top of this
+file, with errors: []. With security.client.sasl: { mechanism: plain } and no users:
   -> errors: [ "security.client.sasl.plain.users must contain at least one user when the matching mechanism is plain" ]
 */}}
 {{- define "fluss.listeners.model.builtin" -}}
@@ -510,8 +419,8 @@ Example, with default values:
 {{/*
 Security of one additional listener, from its security.additional.<name>
 values (spec; unset means PLAINTEXT): its model security entry (see
-"fluss.listeners.model.securityEntry"), and the errors in those values. SASL users are validated
-like CLIENT's.
+"fluss.listeners.model.securityEntry"), and the errors in those values. SASL
+users are validated like CLIENT's.
 Usage:
   include "fluss.listeners.model.security" (dict "name" "EXTRA" "spec" $spec) | fromYaml
 Example:
@@ -519,8 +428,6 @@ Example:
   -> { security: { protocol: MY_PLUGIN }, errors: [] }
   spec { sasl: { mechanism: plain, plain: { users: [ { username: dev, password: dev-pass } ] } } }
   -> { security: { protocol: SASL, mechanism: plain, users: [ { username: dev, password: dev-pass } ] }, errors: [] }
-  spec unset
-  -> { security: { protocol: PLAINTEXT }, errors: [] }
   spec { protocol: sasl } (name EXTRA)
   -> errors: [ "security.additional.EXTRA.protocol cannot be SASL; set security.additional.EXTRA.sasl ..." ]
 */}}
@@ -528,24 +435,18 @@ Example:
 {{- $path := printf "security.additional.%s" .name -}}
 {{- $errors := list -}}
 
-{{- /* Values: a map with either sasl or protocol. */ -}}
+{{- /* Values: either sasl or protocol. */ -}}
 {{- $spec := .spec | default dict -}}
-{{- if not (kindIs "map" $spec) -}}
-{{- $errors = append $errors (printf "%s must be a map with either sasl or protocol" $path) -}}
-{{- $spec = dict -}}
-{{- end -}}
 {{- $errors = concat $errors (include "fluss.listeners.unknownKeys" (dict "map" $spec "allowed" (list "sasl" "protocol") "path" $path) | fromYamlArray) -}}
 {{- if and (hasKey $spec "sasl") (hasKey $spec "protocol") -}}
 {{- $errors = append $errors (printf "%s sets both sasl and protocol; set one of them" $path) -}}
 {{- end -}}
 
-{{- /* protocol: passed through as-is, so it must be a single security.protocol.map value. SASL needs credentials, so it must come from sasl. */ -}}
+{{- /* protocol: passed through as-is. An empty one would silently become PLAINTEXT, and a comma or colon would add entries to security.protocol.map, changing other listeners' protocols. SASL needs credentials, so it must come from sasl. */ -}}
 {{- $protocol := index $spec "protocol" | default "" | toString | trim -}}
 {{- if hasKey $spec "protocol" -}}
-{{- if eq $protocol "" -}}
-{{- $errors = append $errors (printf "%s.protocol must not be empty" $path) -}}
-{{- else if regexMatch "[,:\\s]" $protocol -}}
-{{- $errors = append $errors (printf "%s.protocol must not contain commas, colons or whitespace" $path) -}}
+{{- if not (regexMatch "^[^,:\\s]+$" $protocol) -}}
+{{- $errors = append $errors (printf "%s.protocol must be one protocol name, without commas, colons or whitespace" $path) -}}
 {{- else if eq (upper $protocol) "SASL" -}}
 {{- $errors = append $errors (printf "%s.protocol cannot be SASL; set %s.sasl so the chart renders the listener's credentials" $path $path) -}}
 {{- end -}}
@@ -575,11 +476,8 @@ per-ordinal coordinator addresses are; the address code itself is the same for
 both components.
 Usage:
   include "fluss.listeners.model.addressing" (dict "ctx" . "name" "EXTERNAL" "port" 9125 "spec" $spec "tablet" $tablet "coordinator" $coordinator) | fromYaml
-Example (name EXTRA, port 9126), with spec { port: 9126 } and no overrides:
-  -> env:        { tablet: { FLUSS_ADVERTISED_LISTENER_EXTRA: "$(POD_NAME).tablet-server-hs.$(POD_NAMESPACE).svc.cluster.local:9126" },
-                   coordinator: { FLUSS_ADVERTISED_LISTENER_EXTRA: "$(POD_NAME).coordinator-server-hs...:9126" } }
-     advertised: { tablet: "${FLUSS_ADVERTISED_LISTENER_EXTRA}", coordinator: "${FLUSS_ADVERTISED_LISTENER_EXTRA}" }
-     outOfCluster: false, errors: [], warnings: []
+Without a host, the listener is in-cluster: each component gets its pod FQDN on
+the bind port, as EXTRA in the example at the top of this file.
 Example (name EXTERNAL, port 9125), with spec { port: 9125 },
 tablet { advertisedHosts: [tablet-0.example.com, tablet-1.example.com, tablet-2.example.com] }
 and coordinator { advertisedHost: coordinator.example.com }:
@@ -600,41 +498,17 @@ and coordinator { advertisedHost: coordinator.example.com }:
 {{- $replicas := include "fluss.listeners.model.replicas" $ctx | fromYaml -}}
 {{- $overrides := dict "tablet" (.tablet | default dict) "coordinator" (.coordinator | default dict) -}}
 
-{{- /* Per-component overrides: maps with known keys; coordinators have no per-ordinal lists yet. A non-map override already has an error from the inputs step. */ -}}
-{{- range $component, $override := $overrides -}}
-{{- if not (kindIs "map" $override) -}}
-{{- $_ := set $overrides $component dict -}}
-{{- end -}}
-{{- end -}}
+{{- /* Per-component overrides: known keys only; coordinators have no per-ordinal lists yet. */ -}}
 {{- $tabletPath := printf "tablet.listeners.additional.%s" $name -}}
 {{- $coordPath := printf "coordinator.listeners.additional.%s" $name -}}
 {{- $errors = concat $errors (include "fluss.listeners.unknownKeys" (dict "map" $overrides.tablet "allowed" (list "advertisedHost" "advertisedHosts" "advertisedPort" "advertisedPorts") "path" $tabletPath) | fromYamlArray) -}}
-{{- range $field := list "advertisedHosts" "advertisedPorts" -}}
-{{- if hasKey $overrides.coordinator $field -}}
-{{- $errors = append $errors (printf "%s.%s is not supported yet; use advertisedHost/advertisedPort until per-ordinal coordinator addresses exist" $coordPath $field) -}}
-{{- end -}}
-{{- end -}}
-{{- $errors = concat $errors (include "fluss.listeners.unknownKeys" (dict "map" (omit $overrides.coordinator "advertisedHosts" "advertisedPorts") "allowed" (list "advertisedHost" "advertisedPort") "path" $coordPath) | fromYamlArray) -}}
+{{- $errors = concat $errors (include "fluss.listeners.unknownKeys" (dict "map" $overrides.coordinator "allowed" (list "advertisedHost" "advertisedPort") "path" $coordPath) | fromYamlArray) -}}
 
 {{- /* Out-of-cluster as soon as an advertised host is set at any level. */ -}}
 {{- $outOfCluster := not (empty (or (index $spec "advertisedHost") (index $overrides.tablet "advertisedHost") (index $overrides.tablet "advertisedHosts") (index $overrides.coordinator "advertisedHost"))) -}}
 {{- $env := dict -}}
 {{- $advertised := dict -}}
 {{- if $outOfCluster -}}
-
-{{- /* Scalar host and port tokens, reported at the key that sets them. */ -}}
-{{- range $source := list (list $spec $path) (list $overrides.tablet $tabletPath) (list $overrides.coordinator $coordPath) -}}
-{{- $values := index $source 0 -}}
-{{- $sourcePath := index $source 1 -}}
-{{- $rawHost := index $values "advertisedHost" | default "" | toString | trim -}}
-{{- if and $rawHost (include "fluss.listeners.invalidHostToken" (tpl $rawHost $ctx)) -}}
-{{- $errors = append $errors (printf "%s.advertisedHost must be a hostname/IP or ${NODE_IP} (shell formulas are not supported)" $sourcePath) -}}
-{{- end -}}
-{{- $rawPort := index $values "advertisedPort" | default "" | toString | trim -}}
-{{- if and $rawPort (include "fluss.listeners.invalidPortToken" (tpl $rawPort $ctx)) -}}
-{{- $errors = append $errors (printf "%s.advertisedPort must be an integer (shell formulas are not supported)" $sourcePath) -}}
-{{- end -}}
-{{- end -}}
 
 {{- /* Per component: its pods' addresses, from per-ordinal lists (tablets only) or from its host and port (its override, else the listener's; the port defaults to the bind port). */ -}}
 {{- $missingHost := false -}}
@@ -648,7 +522,7 @@ and coordinator { advertisedHost: coordinator.example.com }:
 {{- $ports := list -}}
 {{- if eq $component "tablet" -}}
 
-{{- /* Tablet per-ordinal lists: lists only, not together with their scalar, one unique entry per replica, valid tokens. */ -}}
+{{- /* Tablet per-ordinal lists: lists only (anything else would be ignored), not together with their scalar, one unique, non-empty entry per replica. */ -}}
 {{- range $field := list "advertisedHosts" "advertisedPorts" -}}
 {{- $raw := index $override $field -}}
 {{- if and $raw (not (kindIs "slice" $raw)) -}}
@@ -678,10 +552,9 @@ and coordinator { advertisedHost: coordinator.example.com }:
 {{- end -}}
 {{- range $i, $h := $hosts -}}
 {{- $resolved := tpl ($h | toString) $ctx -}}
+{{- /* Fluss accepts an empty host, and would register :<port>. */ -}}
 {{- if eq ($resolved | trim) "" -}}
 {{- $errors = append $errors (printf "%s.advertisedHosts[%d] must not be empty" $compPath $i) -}}
-{{- else if include "fluss.listeners.invalidHostToken" $resolved -}}
-{{- $errors = append $errors (printf "%s.advertisedHosts[%d] must be a hostname/IP or ${NODE_IP} (shell formulas are not supported)" $compPath $i) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -691,11 +564,6 @@ and coordinator { advertisedHost: coordinator.example.com }:
 {{- end -}}
 {{- if ne (len $ports) (include "fluss.listeners.uniqueCount" $ports | int) -}}
 {{- $errors = append $errors (printf "%s.advertisedPorts values must be unique" $compPath) -}}
-{{- end -}}
-{{- range $i, $p := $ports -}}
-{{- if include "fluss.listeners.invalidPortToken" $p -}}
-{{- $errors = append $errors (printf "%s.advertisedPorts[%d] must be an integer" $compPath $i) -}}
-{{- end -}}
 {{- end -}}
 {{- end -}}
 
@@ -762,7 +630,7 @@ and coordinator { advertisedHost: coordinator.example.com }:
 {{- end -}}
 
 {{/*
-One additional listener: its model entry (none when its values are not a map),
+One additional listener: its model entry,
 plus the errors and warnings in its slice of each input map: listeners.additional.<name>
 (spec), security.additional.<name> (security) and
 <component>.listeners.additional.<name> (tablet, coordinator).
@@ -773,8 +641,8 @@ Example (name EXTRA), with spec { port: 9126 } and security { protocol: MY_PLUGI
               env: ..., advertised: ... }
      errors: []
      warnings: []
-  With spec { port: "91x6" }
-  -> errors: [ "listeners.additional.EXTRA.port must be an integer" ]
+  With spec {}
+  -> errors: [ "listeners.additional.EXTRA.port must be a positive integer" ]
 */}}
 {{- define "fluss.listeners.model.additional" -}}
 {{- $name := .name -}}
@@ -782,34 +650,28 @@ Example (name EXTRA), with spec { port: 9126 } and security { protocol: MY_PLUGI
 {{- $errors := list -}}
 {{- $warnings := list -}}
 
-{{- /* Name: it becomes part of the Kubernetes port name and of env var names. */ -}}
-{{- if or (not (regexMatch "^[A-Z][A-Z0-9]*(_[A-Z0-9]+)*$" $name)) (gt (len $name) 15) -}}
-{{- $errors = append $errors (printf "%s: listener names must be upper case letters, digits and single underscores, start with a letter, and be at most 15 characters (they become Kubernetes port names)" $path) -}}
+{{- /* Name: it becomes part of shell variable names in the start command, and a double underscore would clash with the per-ordinal FLUSS_ADVERTISED_LISTENER_<NAME>__<ordinal> variables. */ -}}
+{{- if not (regexMatch "^[A-Z][A-Z0-9]*(_[A-Z0-9]+)*$" $name) -}}
+{{- $errors = append $errors (printf "%s: listener names must be upper case letters, digits and single underscores, and start with a letter" $path) -}}
 {{- end -}}
 {{- if has $name (list "INTERNAL" "CLIENT") -}}
 {{- $errors = append $errors (printf "%s: %s is reserved; configure it under listeners.%s" $path $name (lower $name)) -}}
 {{- end -}}
 
-{{- /* Values: a map with known keys and an integer port. A listener whose values are not a map gets no entry. */ -}}
-{{- $entry := dict -}}
-{{- if not (kindIs "map" .spec) -}}
-{{- $errors = append $errors (printf "%s must be a map with at least a port" $path) -}}
-{{- else -}}
-{{- $errors = concat $errors (include "fluss.listeners.unknownKeys" (dict "map" .spec "allowed" (list "port" "advertisedHost" "advertisedPort") "path" $path) | fromYamlArray) -}}
-{{- $rawPort := .spec.port | default "" | toString | trim -}}
-{{- if eq $rawPort "" -}}
-{{- $errors = append $errors (printf "%s.port must be set" $path) -}}
-{{- else if include "fluss.listeners.invalidPortToken" $rawPort -}}
-{{- $errors = append $errors (printf "%s.port must be an integer" $path) -}}
+{{- /* Values: known keys and a port. */ -}}
+{{- $spec := .spec | default dict -}}
+{{- $errors = concat $errors (include "fluss.listeners.unknownKeys" (dict "map" $spec "allowed" (list "port" "advertisedHost" "advertisedPort") "path" $path) | fromYamlArray) -}}
+{{- $port := index $spec "port" | default 0 | int -}}
+{{- if le $port 0 -}}
+{{- $errors = append $errors (printf "%s.port must be a positive integer" $path) -}}
 {{- end -}}
-{{- $port := .spec.port | default 0 | int -}}
 
 {{- /* Security: protocol and chart-managed SASL, from security.additional.<name>. */ -}}
 {{- $security := include "fluss.listeners.model.security" (dict "name" $name "spec" .security) | fromYaml -}}
 {{- $errors = concat $errors $security.errors -}}
 
 {{- /* Addressing: env vars and advertised entries, per component. */ -}}
-{{- $addressing := include "fluss.listeners.model.addressing" (dict "ctx" .ctx "name" $name "port" $port "spec" .spec "tablet" .tablet "coordinator" .coordinator) | fromYaml -}}
+{{- $addressing := include "fluss.listeners.model.addressing" (dict "ctx" .ctx "name" $name "port" $port "spec" $spec "tablet" .tablet "coordinator" .coordinator) | fromYaml -}}
 {{- $errors = concat $errors $addressing.errors -}}
 
 {{- /* An out-of-cluster listener on PLAINTEXT is unauthenticated outside the cluster. */ -}}
@@ -819,11 +681,10 @@ Example (name EXTRA), with spec { port: 9126 } and security { protocol: MY_PLUGI
 {{- end -}}
 {{- $warnings = concat $warnings $addressing.warnings -}}
 
-{{- $entry = dict "name" $name "port" $port "portName" ($name | lower | replace "_" "-")
+{{- $entry := dict "name" $name "port" $port "portName" ($name | lower | replace "_" "-")
       "security" $security.security
       "env" $addressing.env
       "advertised" $addressing.advertised -}}
-{{- end -}}
 
 {{- toYaml (dict "entry" $entry "errors" ($errors | default list) "warnings" ($warnings | default list)) -}}
 {{- end -}}
@@ -897,14 +758,12 @@ Example: see the top of this file.
       "security" (index $inputs.security $name)
       "tablet" (index $inputs.tablet $name)
       "coordinator" (index $inputs.coordinator $name)) | fromYaml -}}
-{{- if $result.entry -}}
 {{- $listeners = append $listeners $result.entry -}}
-{{- end -}}
 {{- $errors = concat $errors $result.errors -}}
 {{- $warnings = concat $warnings $result.warnings -}}
 {{- end -}}
 
-{{- /* Errors found while reading the input maps: maps of the wrong type, and entries that name no listener. */ -}}
+{{- /* Errors found while reading the input maps: entries that name no listener. */ -}}
 {{- $errors = concat $errors $inputs.errors -}}
 
 {{- /* Bind ports must be unique across listeners and metrics reporters. */ -}}

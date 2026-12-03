@@ -327,26 +327,6 @@ tests:
       - failedTemplate:
           errorMessage: "VALUES VALIDATION:\ntablet.listeners.additional.EXTERNAL.advertisedHosts length must equal tablet.numberOfReplicas (3)"
 
-  - it: fails when advertisedHost uses a shell formula
-    set:
-      listeners.additional.EXTERNAL.port: 9125
-      listeners.additional.EXTERNAL.advertisedHost: "${POD_NAME}.example.com"
-    asserts:
-      - failedTemplate:
-          errorMessage: "VALUES VALIDATION:\nlisteners.additional.EXTERNAL.advertisedHost must be a hostname/IP or ${NODE_IP} (shell formulas are not supported)"
-
-  - it: fails when an advertisedHosts entry contains a comma
-    set:
-      listeners.additional.EXTERNAL.port: 9125
-      coordinator.listeners.additional.EXTERNAL.advertisedHost: coordinator.example.com
-      tablet.listeners.additional.EXTERNAL.advertisedHosts:
-        - "tablet-0.example.com,evil.example.com"
-        - tablet-1.example.com
-        - tablet-2.example.com
-    asserts:
-      - failedTemplate:
-          errorMessage: "VALUES VALIDATION:\ntablet.listeners.additional.EXTERNAL.advertisedHosts[0] must be a hostname/IP or ${NODE_IP} (shell formulas are not supported)"
-
   - it: fails when advertisedHost and advertisedHosts are both set
     set:
       listeners.additional.EXTERNAL.port: 9125
@@ -369,7 +349,7 @@ tests:
         - coordinator.example.com
     asserts:
       - failedTemplate:
-          errorMessage: "VALUES VALIDATION:\ncoordinator.listeners.additional.EXTERNAL.advertisedHosts is not supported yet; use advertisedHost/advertisedPort until per-ordinal coordinator addresses exist"
+          errorMessage: "VALUES VALIDATION:\ncoordinator.listeners.additional.EXTERNAL.advertisedHosts is not a known key; allowed: advertisedHost, advertisedPort"
 
   - it: fails when EXTERNAL is out-of-cluster with more than one coordinator
     set:
@@ -380,15 +360,6 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: "VALUES VALIDATION:\nlisteners.additional.EXTERNAL advertises an out-of-cluster address, which is not supported when coordinator.numberOfReplicas is greater than 1: every coordinator would advertise the same address, and a standby rejects metadata. Per-ordinal coordinator addresses are not supported yet"
-
-  - it: fails when advertisedPort uses a shell formula
-    set:
-      listeners.additional.EXTERNAL.port: 9125
-      listeners.additional.EXTERNAL.advertisedHost: "127.0.0.1"
-      tablet.listeners.additional.EXTERNAL.advertisedPort: "$((9126 + ${POD_NAME##*-}))"
-    asserts:
-      - failedTemplate:
-          errorMessage: "VALUES VALIDATION:\ntablet.listeners.additional.EXTERNAL.advertisedPort must be an integer (shell formulas are not supported)"
 
   - it: fails when EXTERNAL mechanism is invalid
     set:

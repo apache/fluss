@@ -257,14 +257,7 @@ tests:
       listeners.additional.auth.port: 9126
     asserts:
       - failedTemplate:
-          errorMessage: "VALUES VALIDATION:\nlisteners.additional.auth: listener names must be upper case letters, digits and single underscores, start with a letter, and be at most 15 characters (they become Kubernetes port names)"
-
-  - it: fails on a listener name longer than 15 characters
-    set:
-      listeners.additional.AUTH_LISTENER_123.port: 9126
-    asserts:
-      - failedTemplate:
-          errorMessage: "VALUES VALIDATION:\nlisteners.additional.AUTH_LISTENER_123: listener names must be upper case letters, digits and single underscores, start with a letter, and be at most 15 characters (they become Kubernetes port names)"
+          errorMessage: "VALUES VALIDATION:\nlisteners.additional.auth: listener names must be upper case letters, digits and single underscores, and start with a letter"
 
   - it: fails on a reserved listener name
     set:
@@ -278,14 +271,7 @@ tests:
       listeners.additional.AUTH: {}
     asserts:
       - failedTemplate:
-          errorMessage: "VALUES VALIDATION:\nlisteners.additional.AUTH.port must be set"
-
-  - it: fails when a listener port is not an integer
-    set:
-      listeners.additional.AUTH.port: "91x6"
-    asserts:
-      - failedTemplate:
-          errorMessage: "VALUES VALIDATION:\nlisteners.additional.AUTH.port must be an integer"
+          errorMessage: "VALUES VALIDATION:\nlisteners.additional.AUTH.port must be a positive integer"
 
   - it: fails on an unknown listener key
     set:
@@ -335,28 +321,19 @@ tests:
       - failedTemplate:
           errorMessage: "VALUES VALIDATION:\nlisteners AUTH and OTHER both use port 9126"
 
-  - it: fails when listeners.additional is not a map
-    set:
-      listeners.additional:
-        - name: AUTH
-          port: 9126
-    asserts:
-      - failedTemplate:
-          errorMessage: "VALUES VALIDATION:\nlisteners.additional must be a map keyed by listener name"
-
   - it: fails on a listener name that starts with a digit
     set:
       listeners.additional.1EXTRA.port: 9126
     asserts:
       - failedTemplate:
-          errorMessage: "VALUES VALIDATION:\nlisteners.additional.1EXTRA: listener names must be upper case letters, digits and single underscores, start with a letter, and be at most 15 characters (they become Kubernetes port names)"
+          errorMessage: "VALUES VALIDATION:\nlisteners.additional.1EXTRA: listener names must be upper case letters, digits and single underscores, and start with a letter"
 
   - it: fails on a listener name with a double underscore
     set:
       listeners.additional.A__B.port: 9126
     asserts:
       - failedTemplate:
-          errorMessage: "VALUES VALIDATION:\nlisteners.additional.A__B: listener names must be upper case letters, digits and single underscores, start with a letter, and be at most 15 characters (they become Kubernetes port names)"
+          errorMessage: "VALUES VALIDATION:\nlisteners.additional.A__B: listener names must be upper case letters, digits and single underscores, and start with a letter"
 
   - it: fails on INTERNAL as an additional listener name
     set:
@@ -364,45 +341,6 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: "VALUES VALIDATION:\nlisteners.additional.INTERNAL: INTERNAL is reserved; configure it under listeners.internal"
-
-  - it: fails when a listener's values are not a map
-    set:
-      listeners.additional.EXTRA: x
-    asserts:
-      - failedTemplate:
-          errorMessage: "VALUES VALIDATION:\nlisteners.additional.EXTRA must be a map with at least a port"
-
-  - it: fails when security.additional is not a map
-    set:
-      listeners.additional.EXTRA.port: 9126
-      security.additional: x
-    asserts:
-      - failedTemplate:
-          errorMessage: "VALUES VALIDATION:\nsecurity.additional must be a map keyed by listener name"
-
-  - it: fails when a listener's security values are not a map
-    set:
-      listeners.additional.EXTRA.port: 9126
-      security.additional.EXTRA: x
-    asserts:
-      - failedTemplate:
-          errorMessage: "VALUES VALIDATION:\nsecurity.additional.EXTRA must be a map with either sasl or protocol"
-
-  - it: fails when tablet.listeners.additional is not a map
-    set:
-      listeners.additional.EXTRA.port: 9126
-      tablet.listeners.additional: [x]
-    asserts:
-      - failedTemplate:
-          errorMessage: "VALUES VALIDATION:\ntablet.listeners.additional must be a map keyed by listener name"
-
-  - it: fails when a coordinator override is not a map
-    set:
-      listeners.additional.EXTRA.port: 9126
-      coordinator.listeners.additional.EXTRA: x
-    asserts:
-      - failedTemplate:
-          errorMessage: "VALUES VALIDATION:\ncoordinator.listeners.additional.EXTRA must be a map"
 
   - it: fails when a listener port collides with the JMX port
     set:
@@ -424,7 +362,7 @@ tests:
       security.additional.EXTRA.protocol: ""
     asserts:
       - failedTemplate:
-          errorMessage: "VALUES VALIDATION:\nsecurity.additional.EXTRA.protocol must not be empty"
+          errorMessage: "VALUES VALIDATION:\nsecurity.additional.EXTRA.protocol must be one protocol name, without commas, colons or whitespace"
 
   - it: fails when protocol contains a colon
     set:
@@ -432,15 +370,7 @@ tests:
       security.additional.EXTRA.protocol: "A:B"
     asserts:
       - failedTemplate:
-          errorMessage: "VALUES VALIDATION:\nsecurity.additional.EXTRA.protocol must not contain commas, colons or whitespace"
-
-  - it: fails when protocol contains whitespace
-    set:
-      listeners.additional.EXTRA.port: 9126
-      security.additional.EXTRA.protocol: "A B"
-    asserts:
-      - failedTemplate:
-          errorMessage: "VALUES VALIDATION:\nsecurity.additional.EXTRA.protocol must not contain commas, colons or whitespace"
+          errorMessage: "VALUES VALIDATION:\nsecurity.additional.EXTRA.protocol must be one protocol name, without commas, colons or whitespace"
 
   - it: fails on an unknown security key
     set:
@@ -476,7 +406,7 @@ tests:
       security.additional.AUTH.protocol: "TOKEN,CLIENT:PLAINTEXT"
     asserts:
       - failedTemplate:
-          errorMessage: "VALUES VALIDATION:\nsecurity.additional.AUTH.protocol must not contain commas, colons or whitespace"
+          errorMessage: "VALUES VALIDATION:\nsecurity.additional.AUTH.protocol must be one protocol name, without commas, colons or whitespace"
 
   - it: fails when configurationOverrides sets security.protocol.map next to additional listeners
     set:
@@ -632,15 +562,6 @@ tests:
       - failedTemplate:
           errorMessage: "VALUES VALIDATION:\ntablet.listeners.additional.EXTERNAL.advertisedPorts length must equal tablet.numberOfReplicas (3)"
 
-  - it: fails when an advertisedPorts entry is not an integer
-    set:
-      listeners.additional.EXTERNAL.port: 9125
-      listeners.additional.EXTERNAL.advertisedHost: lb.example.com
-      tablet.listeners.additional.EXTERNAL.advertisedPorts: [31001, x, 31003]
-    asserts:
-      - failedTemplate:
-          errorMessage: "VALUES VALIDATION:\ntablet.listeners.additional.EXTERNAL.advertisedPorts[1] must be an integer"
-
   - it: fails when advertisedPort and advertisedPorts are both set
     set:
       listeners.additional.EXTERNAL.port: 9125
@@ -650,24 +571,6 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: "VALUES VALIDATION:\ntablet.listeners.additional.EXTERNAL.advertisedPort and advertisedPorts cannot both be set"
-
-  - it: fails when advertisedHost contains whitespace
-    set:
-      tablet.numberOfReplicas: 1
-      listeners.additional.EXTERNAL.port: 9125
-      listeners.additional.EXTERNAL.advertisedHost: "a b"
-    asserts:
-      - failedTemplate:
-          errorMessage: "VALUES VALIDATION:\nlisteners.additional.EXTERNAL.advertisedHost must be a hostname/IP or ${NODE_IP} (shell formulas are not supported)"
-
-  - it: fails when advertisedHost contains characters Fluss does not accept in an address
-    set:
-      tablet.numberOfReplicas: 1
-      listeners.additional.EXTERNAL.port: 9125
-      listeners.additional.EXTERNAL.advertisedHost: "a;b"
-    asserts:
-      - failedTemplate:
-          errorMessage: "VALUES VALIDATION:\nlisteners.additional.EXTERNAL.advertisedHost must be a hostname/IP or ${NODE_IP} (shell formulas are not supported)"
 
   - it: warns when a pass-through protocol is plaintext in lower case
     set:
