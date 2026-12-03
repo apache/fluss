@@ -249,6 +249,7 @@ macro_rules! group_methods {
                 + 'static,
             ) -> Result<()> {
                 self.inner.check_no_active_reader()?;
+                self.inner.validate_group_buckets(offsets.keys())?;
                 let group = self.inner.group()?;
                 group.invoke_callbacks();
                 group.enqueue_callback(offsets, callback)
@@ -288,6 +289,9 @@ macro_rules! group_methods {
                     .check_no_active_reader()
                     .map_err(OffsetCommitError::Rejected)?;
                 self.inner
+                    .validate_group_buckets(offsets.keys())
+                    .map_err(OffsetCommitError::Rejected)?;
+                self.inner
                     .group()
                     .map_err(OffsetCommitError::Rejected)?
                     .commit_sync(offsets)
@@ -314,6 +318,25 @@ mod poll_tests {
         );
         Arc::get_mut(&mut scanner).unwrap().consumer_group = Some(Arc::new(group));
         Ok(scanner)
+    }
+
+    #[tokio::test]
+    async fn single_table_rejects_foreign_commit() -> Result<()> {
+        let scanner = LogScanner {
+            inner: group_scanner()?,
+        };
+        let offsets = HashMap::from([(
+            TableBucket::new(scanner.inner.table_id + 1, 0),
+            OffsetAndMetadata::new(42),
+        )]);
+        let err = scanner
+            .commit_offsets_async(offsets.clone(), |_| panic!("rejected before enqueue"))
+            .unwrap_err();
+        assert!(err.to_string().contains("does not belong"));
+        assert!(
+            matches!(scanner.commit_offsets_sync(offsets).await, Err(OffsetCommitError::Rejected(e)) if e.to_string().contains("does not belong"))
+        );
+        Ok(())
     }
 
     #[tokio::test]

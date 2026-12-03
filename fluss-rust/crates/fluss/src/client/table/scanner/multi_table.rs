@@ -221,7 +221,7 @@ impl MultiTableLogScanner {
 }
 
 macro_rules! multi_methods {
-    ($type:ty, $result:ty, $poll:ident, $empty:expr, $output:expr) => {
+    ($type:ty, $result:ty, $collect:ident, $empty:expr, $output:expr) => {
         impl $type {
             /// Each nonempty poll returns buckets from one ready table. Process the previous result before polling again
             /// when auto-commit is enabled. Polling with no subscribed buckets returns an error.
@@ -243,13 +243,19 @@ macro_rules! multi_methods {
                     auto.before_poll(&self.inner.group);
                 }
                 loop {
+                    self.inner.group.invoke_callbacks();
                     for _ in 0..scanners.len() {
                         let index =
                             self.inner.next.fetch_add(1, Ordering::Relaxed) % scanners.len();
-                        let result = scanners[index].$poll(Duration::ZERO).await?;
+                        let scanner = &scanners[index];
+                        let _poll_guard = PollGuard::new(scanner);
+                        scanner.drive_latest_resets()?;
+                        let result = scanner.log_fetcher.$collect().await?;
                         if !result.is_empty() {
+                            scanner.finish_poll(result.consumed_up_to_offsets());
                             return Ok(($output)(result));
                         }
+                        scanner.log_fetcher.pipeline_fetches()?;
                     }
                     let now = tokio::time::Instant::now();
                     if now >= deadline {
@@ -377,14 +383,14 @@ macro_rules! multi_methods {
 multi_methods!(
     MultiTableLogScanner,
     ScanRecords,
-    poll_records,
+    collect_fetches,
     ScanRecords::empty(),
     std::convert::identity
 );
 multi_methods!(
     MultiTableRecordBatchLogScanner,
     Vec<ScanBatch>,
-    poll_batches,
+    collect_batches,
     Vec::new(),
     |p: PolledBatches| p.batches
 );
@@ -393,6 +399,50 @@ multi_methods!(
 mod tests {
     use super::*;
     use crate::test_utils::{build_cluster_with_tables, build_table_info};
+
+    #[tokio::test]
+    async fn zero_poll_delivers_ready_table_during_leader_refresh() -> Result<()> {
+        use super::super::tests::{memory_fetch, scanner_fixture};
+        use futures::FutureExt;
+
+        let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_, ready, bytes) = scanner_fixture(true)?;
+        let cluster = build_cluster_with_tables(
+            &[(&ready.table_path, ready.table_id, 1)],
+            peer.local_addr().unwrap().port().into(),
+        );
+        let conn =
+            FlussConnection::new_for_test(Arc::new(Metadata::new_for_test(Arc::new(cluster))));
+        let missing = build_table_info(TablePath::new("db", "missing"), 2, 1);
+        let multi = MultiTableScan {
+            connection: &conn,
+            tables: vec![missing, ready],
+            group: ConsumerGroupOptions::new("poll"),
+        }
+        .create_log_scanner()?;
+        let bucket = TableBucket::new(1, 0);
+        for scanner in multi.inner.scanners.read().iter() {
+            scanner.assign_buckets_at_offsets(HashMap::from([(
+                TableBucket::new(scanner.table_id, 0),
+                0,
+            )]));
+            if scanner.table_id == bucket.table_id() {
+                scanner.log_fetcher.log_fetch_buffer.add(memory_fetch(
+                    &scanner.log_fetcher,
+                    bucket.clone(),
+                    bytes.clone(),
+                    0,
+                ));
+            }
+        }
+        let records = multi
+            .poll(Duration::ZERO)
+            .now_or_never()
+            .expect("ready table must not wait for another table's metadata")?;
+        assert_eq!(records.records(&bucket).len(), 1);
+        assert_eq!(multi.inner.group.delivered.lock()[&bucket].offset, 1);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn close_releases_scanners_during_committed_offset_lookup() -> Result<()> {

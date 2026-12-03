@@ -250,7 +250,8 @@ Performs prefix (bucket-key) lookups, returning all rows whose primary key start
 
 Use one consumer group to save a **next offset per bucket**. Assign buckets to readers yourself.
 The existing single-table call `table.NewScan().CreateLogScanner(group, scanner)` uses manual commits.
-To enable automatic commits, pass `ConsumerOffsetOptions` to the single-table or multi-table factory:
+A single-table scanner rejects explicit commits for buckets of another table. Use a multi-table scanner
+to commit positions across tables. To enable automatic commits, pass `ConsumerOffsetOptions` to the single-table or multi-table factory:
 
 ```cpp
 fluss::ConsumerGroupOptions group{"billing"};
