@@ -512,7 +512,6 @@ public class ReplicaStateMachine {
         } catch (Exception e) {
             LOG.error("Fail to batch update bucket LeaderAndIsr.", e);
         }
-        // never send a LeaderAndIsr that was not persisted
         return Collections.emptyMap();
     }
 
