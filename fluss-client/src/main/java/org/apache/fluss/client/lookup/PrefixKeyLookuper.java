@@ -277,7 +277,16 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
                                                         + tableInfo.getTablePath(),
                                                 error));
                             } else {
-                                handleLookupResponse(result, lookupFuture);
+                                decodeLookupResponse(result)
+                                        .whenComplete(
+                                                (decoded, decodeError) -> {
+                                                    if (decodeError == null) {
+                                                        lookupFuture.complete(decoded);
+                                                    } else {
+                                                        lookupFuture.completeExceptionally(
+                                                                decodeError);
+                                                    }
+                                                });
                             }
                         });
         return lookupFuture;

@@ -22,8 +22,10 @@ package org.apache.fluss.client.admin;
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.FlussConnection;
+import org.apache.fluss.client.lookup.Lookuper;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.writer.AppendWriter;
+import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.rebalance.ServerTag;
 import org.apache.fluss.config.AutoPartitionTimeUnit;
@@ -40,6 +42,7 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.rpc.messages.ListPartitionInfosRequest;
 import org.apache.fluss.rpc.messages.ListPartitionInfosResponse;
 import org.apache.fluss.rpc.messages.PbTablePath;
@@ -61,6 +64,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 
 import static org.apache.fluss.metadata.DataLakeFormat.PAIMON;
 import static org.apache.fluss.record.TestData.DATA1_PARTITIONED_TABLE_DESCRIPTOR;
@@ -82,6 +86,38 @@ import static org.assertj.core.api.Assertions.tuple;
 class FlussAdmin2ITCase extends ClientToServerITCaseBase {
 
     private final TestTableNames tableNames = new TestTableNames();
+
+    @Test
+    void testPhysicalBucketLookupUsesVerifiedSchema() throws Exception {
+        TablePath path = tableNames.tablePath("test_db", "physical_lookup");
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column("value", DataTypes.STRING())
+                                        .primaryKey("id")
+                                        .build())
+                        .distributedBy(1)
+                        .build();
+        long tableId = createTable(path, descriptor, true);
+        FLUSS_CLUSTER_EXTENSION.waitUntilTableReady(tableId);
+        try (Table table = conn.getTable(path)) {
+            UpsertWriter writer = table.newUpsert().createWriter();
+            writer.upsert(row(1, "one"));
+            writer.flush();
+            Lookuper lookup = table.newLookup().createLookuper(new TableBucket(tableId, 0));
+            List<InternalRow> rows = lookup.lookup(row(1)).get(10, TimeUnit.SECONDS).getRowList();
+            assertThat(rows).hasSize(1);
+            assertThat(rows.get(0).getInt(0)).isEqualTo(1);
+            assertThat(rows.get(0).getString(1).toString()).isEqualTo("one");
+            assertThat(lookup.lookup(row(2)).get(10, TimeUnit.SECONDS).getRowList()).isEmpty();
+            admin.dropTable(path, false).get();
+            createTable(path, descriptor, true);
+            assertThatThrownBy(() -> admin.getTableSchema(path, tableId, 1).get())
+                    .hasRootCauseInstanceOf(TableNotExistException.class);
+        }
+    }
 
     @Test
     void testListPartitionInfos() throws Exception {

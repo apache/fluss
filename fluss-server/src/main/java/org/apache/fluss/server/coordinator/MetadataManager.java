@@ -1255,6 +1255,26 @@ public class MetadataManager {
         }
     }
 
+    /** Reads a schema only while the table registration belongs to the expected table instance. */
+    public SchemaInfo getSchemaById(TablePath tablePath, long tableId, int schemaId) {
+        checkTableIdentity(tablePath, tableId);
+        SchemaInfo schemaInfo = getSchemaById(tablePath, schemaId);
+        // Schemas live below the table znode. Ordered reads on this ZooKeeper session cannot
+        // observe a recreated table's schema between two registrations of the original table.
+        checkTableIdentity(tablePath, tableId);
+        return schemaInfo;
+    }
+
+    private void checkTableIdentity(TablePath tablePath, long tableId) {
+        long actualTableId = getTableRegistration(tablePath).tableId;
+        if (actualTableId != tableId) {
+            throw new TableNotExistException(
+                    String.format(
+                            "Table '%s' with ID %s no longer exists (current ID: %s).",
+                            tablePath, tableId, actualTableId));
+        }
+    }
+
     public boolean tableExists(TablePath tablePath) {
         // check the path of the table exists
         return uncheck(

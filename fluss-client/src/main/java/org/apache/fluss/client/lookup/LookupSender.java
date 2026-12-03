@@ -22,6 +22,7 @@ import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.cluster.Cluster;
 import org.apache.fluss.exception.ApiException;
+import org.apache.fluss.exception.AuthorizationException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.HistoricalPartitionThrottledException;
 import org.apache.fluss.exception.InvalidBucketRoutingException;
@@ -29,6 +30,7 @@ import org.apache.fluss.exception.InvalidMetadataException;
 import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.RetriableException;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePartition;
@@ -60,6 +62,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.Semaphore;
 import java.util.stream.Collectors;
@@ -207,6 +210,9 @@ class LookupSender implements Runnable {
         // Resolve the leader once per bucket, as leaderFor() may block on metadata requests.
         Map<TableBucket, List<AbstractLookupQuery<?>>> lookupsByBucket = new LinkedHashMap<>();
         for (AbstractLookupQuery<?> lookup : lookups) {
+            if (lookup.future().isDone()) {
+                continue;
+            }
             lookupsByBucket
                     .computeIfAbsent(lookup.tableBucket(), k -> new ArrayList<>())
                     .add(lookup);
@@ -216,6 +222,8 @@ class LookupSender implements Runnable {
         // only check the refreshed metadata instead of sending the same requests again, e.g. when
         // a restarting TabletServer leads several buckets of the same table.
         Map<Tuple2<Long, Long>, Exception> failedMetadataRefreshes = new HashMap<>();
+        // A null value records a successful identity check. Do not probe once per key or bucket.
+        Map<Long, Exception> tableIdentityChecks = new HashMap<>();
         for (Map.Entry<TableBucket, List<AbstractLookupQuery<?>>> entry :
                 lookupsByBucket.entrySet()) {
             TableBucket tb = entry.getKey();
@@ -247,18 +255,31 @@ class LookupSender implements Runnable {
                 leader = metadataUpdater.getCluster().leaderFor(tb);
             }
             if (leader == null) {
-                if (leaderLookupError instanceof PartitionNotExistException) {
-                    // Metadata refresh confirmed that the queued lookups carry a deleted partition
-                    // id. Complete them instead of repeatedly enqueueing the stale TableBucket; a
-                    // primary key lookuper can then reroute by partition name.
-                    failLookups(bucketLookups, leaderLookupError);
-                    // Completing a lookup runs its callbacks on this thread, e.g. that reroute.
-                    // So the bucket's waiting lookups, however many, go back to the queue and fail
-                    // in later batches like these, instead of all at once here.
-                    LeaderlessBucket droppedBucket = leaderlessBuckets.get(tb);
-                    if (droppedBucket != null && reEnqueueWaitingLookups(droppedBucket)) {
-                        leaderlessBuckets.remove(tb);
+                if (!closing
+                        && !(leaderLookupError instanceof PartitionNotExistException)
+                        && !(leaderLookupError instanceof TableNotExistException)
+                        && !(leaderLookupError instanceof AuthorizationException)) {
+                    if (!tableIdentityChecks.containsKey(tb.getTableId())) {
+                        Exception identityError = null;
+                        try {
+                            metadataUpdater.checkTableIdentity(
+                                    bucketLookups.get(0).tablePath(), tb.getTableId());
+                        } catch (Exception e) {
+                            identityError = e;
+                        }
+                        tableIdentityChecks.put(tb.getTableId(), identityError);
                     }
+                    Exception identityError = tableIdentityChecks.get(tb.getTableId());
+                    if (identityError != null) {
+                        leaderLookupError = identityError;
+                    }
+                }
+                if (leaderLookupError instanceof PartitionNotExistException
+                        || leaderLookupError instanceof TableNotExistException
+                        || leaderLookupError instanceof AuthorizationException) {
+                    // Detach waiting state before running callbacks, which may enqueue lookups.
+                    failWaitingForTarget(tb, leaderLookupError);
+                    failLookups(bucketLookups, leaderLookupError);
                 } else if (closing) {
                     LOG.warn(
                             "Failed to find the leader for table bucket {} of table {} while "
@@ -304,6 +325,12 @@ class LookupSender implements Runnable {
         while (iterator.hasNext()) {
             Map.Entry<TableBucket, LeaderlessBucket> entry = iterator.next();
             LeaderlessBucket leaderlessBucket = entry.getValue();
+            boolean hadWaiting = !leaderlessBucket.waitingLookups.isEmpty();
+            leaderlessBucket.waitingLookups.removeIf(lookup -> lookup.future().isDone());
+            if (hadWaiting && leaderlessBucket.waitingLookups.isEmpty()) {
+                iterator.remove();
+                continue;
+            }
             boolean leaderCached = cluster.leaderFor(entry.getKey()) != null;
             if (leaderCached || nowMs >= leaderlessBucket.nextLeaderLookupTimeMs) {
                 if (!reEnqueueWaitingLookups(leaderlessBucket)) {
@@ -323,6 +350,23 @@ class LookupSender implements Runnable {
         }
     }
 
+    private void failWaitingForTarget(TableBucket target, Exception error) {
+        List<AbstractLookupQuery<?>> waiting = new ArrayList<>();
+        Iterator<Map.Entry<TableBucket, LeaderlessBucket>> iterator =
+                leaderlessBuckets.entrySet().iterator();
+        while (iterator.hasNext()) {
+            Map.Entry<TableBucket, LeaderlessBucket> entry = iterator.next();
+            TableBucket bucket = entry.getKey();
+            if (bucket.getTableId() == target.getTableId()
+                    && (error instanceof TableNotExistException
+                            || Objects.equals(bucket.getPartitionId(), target.getPartitionId()))) {
+                waiting.addAll(entry.getValue().waitingLookups);
+                iterator.remove();
+            }
+        }
+        failLookups(waiting, error);
+    }
+
     /**
      * Moves the bucket's waiting lookups back to the queue.
      *
@@ -332,6 +376,10 @@ class LookupSender implements Runnable {
     private boolean reEnqueueWaitingLookups(LeaderlessBucket leaderlessBucket) {
         AbstractLookupQuery<?> lookup;
         while ((lookup = leaderlessBucket.waitingLookups.peek()) != null) {
+            if (lookup.future().isDone()) {
+                leaderlessBucket.waitingLookups.poll();
+                continue;
+            }
             if (!lookupQueue.tryReEnqueue(lookup)) {
                 return false;
             }
@@ -761,6 +809,9 @@ class LookupSender implements Runnable {
         long maxRetryDelayMs = 0;
         int minAttemptsLeft = Integer.MAX_VALUE;
         for (AbstractLookupQuery<?> lookup : lookups) {
+            if (lookup.future().isDone()) {
+                continue;
+            }
             if (canRetry(lookup, exception)) {
                 maxRetryDelayMs = Math.max(maxRetryDelayMs, prepareRetry(lookup, exception));
                 minAttemptsLeft = Math.min(minAttemptsLeft, maxRetries - lookup.retries());

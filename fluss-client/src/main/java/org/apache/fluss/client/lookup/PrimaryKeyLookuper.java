@@ -48,15 +48,15 @@ import static org.apache.fluss.utils.Preconditions.checkArgument;
 @NotThreadSafe
 class PrimaryKeyLookuper extends AbstractLookuper implements Lookuper {
 
-    private final KeyEncoder primaryKeyEncoder;
+    protected final KeyEncoder primaryKeyEncoder;
 
     /**
      * Extract bucket key from lookup key row, use {@link #primaryKeyEncoder} if is default bucket
      * key (bucket key = physical primary key).
      */
-    private final KeyEncoder bucketKeyEncoder;
+    protected final KeyEncoder bucketKeyEncoder;
 
-    private final BucketingFunction bucketingFunction;
+    protected final BucketingFunction bucketingFunction;
     private final int numBuckets;
     private final boolean insertIfNotExists;
     private final boolean historicalPartitionFallbackEnabled;
@@ -74,7 +74,7 @@ class PrimaryKeyLookuper extends AbstractLookuper implements Lookuper {
     private final Set<String> confirmedHistoricalPartitions;
 
     /** a getter to extract partition from lookup key row, null when it's not a partitioned. */
-    private @Nullable final PartitionGetter partitionGetter;
+    protected @Nullable final PartitionGetter partitionGetter;
 
     public PrimaryKeyLookuper(
             TableInfo tableInfo,
@@ -257,11 +257,19 @@ class PrimaryKeyLookuper extends AbstractLookuper implements Lookuper {
                                                     }
                                                 });
                             } else {
-                                handleLookupResponse(
-                                        result == null
-                                                ? Collections.emptyList()
-                                                : Collections.singletonList(result),
-                                        lookupFuture);
+                                decodeLookupResponse(
+                                                result == null
+                                                        ? Collections.emptyList()
+                                                        : Collections.singletonList(result))
+                                        .whenComplete(
+                                                (decoded, decodeError) -> {
+                                                    if (decodeError == null) {
+                                                        lookupFuture.complete(decoded);
+                                                    } else {
+                                                        lookupFuture.completeExceptionally(
+                                                                decodeError);
+                                                    }
+                                                });
                             }
                         });
         return lookupFuture;

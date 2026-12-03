@@ -89,8 +89,11 @@ abstract class AbstractLookuper implements Lookuper {
         return new PartitionRoutingInfo(partitionId, bucketCount);
     }
 
-    protected void handleLookupResponse(
-            List<byte[]> result, CompletableFuture<LookupResult> lookupFuture) {
+    protected CompletableFuture<LookupResult> decodeLookupResponse(List<byte[]> result) {
+        return CompletableFuture.completedFuture(result).thenCompose(this::decodeRows);
+    }
+
+    private CompletableFuture<LookupResult> decodeRows(List<byte[]> result) {
         List<MemorySegment> valueList = new ArrayList<>(result.size());
         Set<Short> schemaIdsToRequest = new HashSet<>();
         boolean allTargetSchema = true;
@@ -110,14 +113,12 @@ abstract class AbstractLookuper implements Lookuper {
         }
         // all schema ids are the target schema id, fast path
         if (allTargetSchema) {
-            lookupFuture.complete(processAllTargetSchemaRows(valueList));
-            return;
+            return CompletableFuture.completedFuture(processAllTargetSchemaRows(valueList));
         }
 
         // all schema ids and decoders are cached in local
         if (schemaIdsToRequest.isEmpty()) {
-            lookupFuture.complete(processSchemaMismatchedRows(valueList));
-            return;
+            return CompletableFuture.completedFuture(processSchemaMismatchedRows(valueList));
         }
 
         // need to fetch schema infos for schema ids
@@ -129,18 +130,7 @@ abstract class AbstractLookuper implements Lookuper {
         }
         FutureUtils.ConjunctFuture<Collection<SchemaInfo>> allFutures =
                 FutureUtils.combineAll(schemaFutures);
-        // normal async path
-        allFutures.whenComplete(
-                (schemas, error) -> {
-                    if (error != null) {
-                        lookupFuture.completeExceptionally(
-                                new RuntimeException(
-                                        "Failed to get schema infos for lookup", error));
-                    } else {
-                        LookupResult lookupResult = processSchemaRequestedRows(schemas, valueList);
-                        lookupFuture.complete(lookupResult);
-                    }
-                });
+        return allFutures.thenApply(schemas -> processSchemaRequestedRows(schemas, valueList));
     }
 
     protected LookupResult processAllTargetSchemaRows(List<MemorySegment> valueList) {

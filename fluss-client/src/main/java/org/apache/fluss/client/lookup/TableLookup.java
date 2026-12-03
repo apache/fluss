@@ -18,15 +18,24 @@
 package org.apache.fluss.client.lookup;
 
 import org.apache.fluss.client.metadata.MetadataUpdater;
+import org.apache.fluss.cluster.Cluster;
+import org.apache.fluss.exception.TableNotExistException;
+import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
+import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 
 import javax.annotation.Nullable;
 
 import java.util.HashSet;
 import java.util.List;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
+
+import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
+import static org.apache.fluss.utils.Preconditions.checkArgument;
+import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /** API for configuring and creating {@link Lookuper}. */
 public class TableLookup implements Lookup {
@@ -35,6 +44,7 @@ public class TableLookup implements Lookup {
     private final SchemaGetter schemaGetter;
     private final MetadataUpdater metadataUpdater;
     private final LookupClient lookupClient;
+    private final Supplier<SchemaGetter> physicalSchemaGetter;
 
     @Nullable private final List<String> lookupColumnNames;
 
@@ -45,8 +55,17 @@ public class TableLookup implements Lookup {
             TableInfo tableInfo,
             SchemaGetter schemaGetter,
             MetadataUpdater metadataUpdater,
-            LookupClient lookupClient) {
-        this(tableInfo, schemaGetter, metadataUpdater, lookupClient, null, false, true);
+            LookupClient lookupClient,
+            Supplier<SchemaGetter> physicalSchemaGetter) {
+        this(
+                tableInfo,
+                schemaGetter,
+                metadataUpdater,
+                lookupClient,
+                physicalSchemaGetter,
+                null,
+                false,
+                true);
     }
 
     private TableLookup(
@@ -54,6 +73,7 @@ public class TableLookup implements Lookup {
             SchemaGetter schemaGetter,
             MetadataUpdater metadataUpdater,
             LookupClient lookupClient,
+            Supplier<SchemaGetter> physicalSchemaGetter,
             @Nullable List<String> lookupColumnNames,
             boolean insertIfNotExists,
             boolean historicalPartitionFallbackEnabled) {
@@ -61,6 +81,7 @@ public class TableLookup implements Lookup {
         this.schemaGetter = schemaGetter;
         this.metadataUpdater = metadataUpdater;
         this.lookupClient = lookupClient;
+        this.physicalSchemaGetter = physicalSchemaGetter;
         this.lookupColumnNames = lookupColumnNames;
         this.insertIfNotExists = insertIfNotExists;
         this.historicalPartitionFallbackEnabled = historicalPartitionFallbackEnabled;
@@ -73,6 +94,7 @@ public class TableLookup implements Lookup {
                 schemaGetter,
                 metadataUpdater,
                 lookupClient,
+                physicalSchemaGetter,
                 lookupColumnNames,
                 true,
                 historicalPartitionFallbackEnabled);
@@ -85,6 +107,7 @@ public class TableLookup implements Lookup {
                 schemaGetter,
                 metadataUpdater,
                 lookupClient,
+                physicalSchemaGetter,
                 lookupColumnNames,
                 insertIfNotExists,
                 false);
@@ -97,6 +120,7 @@ public class TableLookup implements Lookup {
                 schemaGetter,
                 metadataUpdater,
                 lookupClient,
+                physicalSchemaGetter,
                 lookupColumnNames,
                 insertIfNotExists,
                 historicalPartitionFallbackEnabled);
@@ -164,6 +188,61 @@ public class TableLookup implements Lookup {
         return lookupColumnNames != null
                 && lookupColumnNames.size() == primaryKeys.size()
                 && new HashSet<>(lookupColumnNames).containsAll(primaryKeys);
+    }
+
+    @Override
+    public Lookuper createLookuper(TableBucket tableBucket) {
+        checkNotNull(tableBucket, "tableBucket must not be null");
+        checkArgument(tableInfo.hasPrimaryKey(), "Physical lookup requires a primary key table.");
+        checkArgument(lookupColumnNames == null, "Physical lookup does not support prefix keys.");
+        checkArgument(!insertIfNotExists, "Physical lookup does not support insert-if-not-exists.");
+        checkArgument(
+                tableBucket.getTableId() == tableInfo.getTableId(),
+                "The bucket table ID must match the captured table ID.");
+        checkArgument(
+                tableInfo.isPartitioned() == (tableBucket.getPartitionId() != null),
+                "A partition ID is required only for partitioned tables.");
+        SchemaGetter verifiedSchemas = physicalSchemaGetter.get();
+        metadataUpdater.refreshPhysicalTableMetadata(
+                tableInfo.getTablePath(), tableBucket.getPartitionId());
+        Cluster cluster = metadataUpdater.getCluster();
+        if (!cluster.getTableId(tableInfo.getTablePath())
+                .filter(id -> id == tableInfo.getTableId())
+                .isPresent()) {
+            throw new TableNotExistException(
+                    "Physical table metadata does not match the captured table ID.");
+        }
+        String partitionName = null;
+        if (tableBucket.getPartitionId() != null) {
+            partitionName = cluster.getPartitionNameOrElseThrow(tableBucket.getPartitionId());
+            checkArgument(
+                    !HISTORICAL_PARTITION_VALUE.equals(partitionName),
+                    "System partitions are not supported.");
+            checkArgument(
+                    cluster.getPartitionId(
+                                    PhysicalTablePath.of(tableInfo.getTablePath(), partitionName))
+                            .filter(id -> id.equals(tableBucket.getPartitionId()))
+                            .isPresent(),
+                    "The physical partition must belong to the captured table.");
+        }
+        int bucketCount = cluster.getBucketCountOrFallback(tableInfo, tableBucket.getPartitionId());
+        checkArgument(
+                tableBucket.getBucket() >= 0 && tableBucket.getBucket() < bucketCount,
+                "Bucket ID must be in [0, %s).",
+                bucketCount);
+        return new PhysicalBucketLookuper(
+                tableInfo,
+                verifiedSchemas,
+                metadataUpdater,
+                lookupClient,
+                tableBucket,
+                partitionName,
+                bucketCount);
+    }
+
+    @Override
+    public <T> TypedLookuper<T> createTypedLookuper(Class<T> pojoClass, TableBucket tableBucket) {
+        return new TypedLookuperImpl<>(createLookuper(tableBucket), tableInfo, null, pojoClass);
     }
 
     @Override

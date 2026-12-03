@@ -167,6 +167,59 @@ public class LookupSenderTest {
     }
 
     @Test
+    void testDeletedTableTerminatesLeaderlessLookups() throws Exception {
+        ManualClock clock = new ManualClock(1000);
+        restartLookupSenderWithoutThread(new ExponentialBackoff(100, 2, 10000, 0), clock);
+        metadataUpdater.failLeaderLookups(TABLE_BUCKET, Integer.MAX_VALUE, null);
+        LookupQuery waiting = new LookupQuery(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("waiting"));
+        lookupSender.sendLookups(Collections.singletonList(waiting));
+        metadataUpdater.identityFailure = new TableNotExistException("table recreated");
+        clock.advanceTime(100, TimeUnit.MILLISECONDS);
+        LookupQuery next = new LookupQuery(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("next"));
+        lookupSender.sendLookups(Collections.singletonList(next));
+        for (LookupQuery query : Arrays.asList(waiting, next)) {
+            assertThatThrownBy(() -> query.future().get(5, TimeUnit.SECONDS))
+                    .hasRootCauseInstanceOf(TableNotExistException.class);
+        }
+        assertThat(lookupSender.getLookupsWaitingForLeader(TABLE_BUCKET)).isEmpty();
+    }
+
+    @Test
+    void testCancelledLeaderlessLookupDoesNotRefreshAgain() throws Exception {
+        ManualClock clock = new ManualClock(1000);
+        restartLookupSenderWithoutThread(new ExponentialBackoff(100, 2, 10000, 0), clock);
+        metadataUpdater.failLeaderLookups(TABLE_BUCKET, Integer.MAX_VALUE, null);
+        LookupQuery query = new LookupQuery(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("cancel"));
+        lookupSender.sendLookups(Collections.singletonList(query));
+        int attempts = metadataUpdater.failedLeaderLookups();
+        query.future().cancel(false);
+        clock.advanceTime(100, TimeUnit.MILLISECONDS);
+        lookupSender.runOnce(false);
+        assertThat(metadataUpdater.failedLeaderLookups()).isEqualTo(attempts);
+        assertThat(lookupSender.getLookupsWaitingForLeader(TABLE_BUCKET)).isEmpty();
+        assertThat(lookupSender.getNextLeaderLookupTimeMs(TABLE_BUCKET)).isNull();
+    }
+
+    @Test
+    void testCancellingSentKeyPreservesBatchResponsePositions() throws Exception {
+        restartLookupSenderWithoutThread(new ExponentialBackoff(0, 2, 0, 0), new ManualClock());
+        CompletableFuture<LookupResponse> response = new CompletableFuture<>();
+        gateway.setLookupHandler(request -> response);
+        LookupQuery first = new LookupQuery(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("first"));
+        LookupQuery second = new LookupQuery(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("second"));
+        lookupSender.sendLookups(Arrays.asList(first, second));
+        first.future().cancel(false);
+        LookupResponse success = new LookupResponse();
+        PbLookupRespForBucket bucket =
+                success.addBucketsResp().setBucketId(TABLE_BUCKET.getBucket());
+        bucket.addValue().setValues(bytes("first-value"));
+        bucket.addValue().setValues(bytes("second-value"));
+        response.complete(success);
+        assertThat(first.future()).isCancelled();
+        assertThat(second.future().get(5, TimeUnit.SECONDS)).isEqualTo(bytes("second-value"));
+    }
+
+    @Test
     void testHistoricalLookupsBatchDifferentPartitionsForSameBucket() throws Exception {
         List<LookupRequest> receivedRequests = Collections.synchronizedList(new ArrayList<>());
         gateway.setLookupHandler(
@@ -814,12 +867,6 @@ public class LookupSenderTest {
         assertThat(metadataUpdater.failedLeaderLookups()).isEqualTo(2);
         assertThat(lookupSender.getNextLeaderLookupTimeMs(TABLE_BUCKET)).isNull();
         assertFailedWithPartitionNotExist(Arrays.asList(query1, query2));
-        // The waiting lookup goes back to the queue and fails in the next batch.
-        assertThat(waitingQuery.future()).isNotDone();
-        assertThat(lookupQueue.getReEnqueuedLookupQueue()).containsExactly(waitingQuery);
-
-        lookupSender.runOnce(false);
-        assertThat(metadataUpdater.failedLeaderLookups()).isEqualTo(3);
         assertFailedWithPartitionNotExist(Collections.singletonList(waitingQuery));
         assertThat(lookupQueue.hasUnDrained()).isFalse();
     }
@@ -872,15 +919,6 @@ public class LookupSenderTest {
         try {
             runOnceOn(senderExecutor);
             assertFailedWithPartitionNotExist(Collections.singletonList(lateQuery));
-            // The waiting lookups fail in later batches instead of all at once.
-            for (LookupQuery waitingQuery : waitingQueries) {
-                assertThat(waitingQuery.future()).isNotDone();
-            }
-            assertThat(lookupQueue.getReEnqueuedLookupQueue())
-                    .containsExactlyElementsOf(waitingQueries);
-
-            // Their replacements don't fit in the queue, but the sender doesn't wait for space.
-            runOnceOn(senderExecutor);
             assertFailedWithPartitionNotExist(waitingQueries);
 
             runOnceOn(senderExecutor);
@@ -898,23 +936,9 @@ public class LookupSenderTest {
     }
 
     @Test
-    void testDroppedPartitionKeepsWaitingLookupsWhenQueueClosesConcurrently() throws Exception {
-        teardown();
+    void testDroppedPartitionCompletesWaitingLookupsWhenCallbackClosesQueue() throws Exception {
         ManualClock clock = new ManualClock(1_000);
-        AtomicBoolean closeOnReEnqueue = new AtomicBoolean();
-        LookupQueue queue =
-                new LookupQueue(lookupQueueConf(), clock) {
-                    @Override
-                    boolean tryReEnqueue(AbstractLookupQuery<?> lookup) {
-                        boolean reEnqueued = super.tryReEnqueue(lookup);
-                        // The client is closed while the waiting lookups go back to the queue.
-                        if (closeOnReEnqueue.get()) {
-                            close();
-                        }
-                        return reEnqueued;
-                    }
-                };
-        createLookupSender(queue, new ExponentialBackoff(100, 2, 10_000, 0));
+        restartLookupSenderWithoutThread(new ExponentialBackoff(100, 2, 10_000, 0), clock);
         gateway.setLookupHandler(this::createPartitionNameEchoResponse);
         metadataUpdater.failLeaderLookups(TABLE_BUCKET, Integer.MAX_VALUE, null);
         List<LookupQuery> waitingQueries =
@@ -923,26 +947,22 @@ public class LookupSenderTest {
                         new LookupQuery(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("waiting2")));
         lookupSender.sendLookups(new ArrayList<>(waitingQueries));
 
-        // After the backoff, a new lookup finds that the partition was dropped, and the queue
-        // closes after the first waiting lookup is moved back to it.
+        // A completion callback closes the queue while the detached waiting requests fail.
+        waitingQueries.get(0).future().whenComplete((result, error) -> lookupQueue.close());
         clock.advanceTime(100, TimeUnit.MILLISECONDS);
         metadataUpdater.failLeaderLookups(
                 TABLE_BUCKET,
                 Integer.MAX_VALUE,
                 new PartitionNotExistException("partition dropped"));
-        closeOnReEnqueue.set(true);
-        // The healthy lookup is grouped first, so that it is pending when the queue closes.
         LookupQuery healthyQuery =
                 new LookupQuery(DATA1_TABLE_PATH_PK, OTHER_TABLE_BUCKET, bytes("healthy"));
         LookupQuery query = new LookupQuery(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("key"));
         lookupSender.sendLookups(Arrays.asList(healthyQuery, query));
         assertFailedWithPartitionNotExist(Collections.singletonList(query));
-        // The pass goes on, and the lookup that didn't make it back to the queue stays with the
-        // bucket.
         assertThat(healthyQuery.future().get(5, TimeUnit.SECONDS))
                 .isEqualTo(responseValue("", "healthy"));
-        assertThat(lookupSender.getLookupsWaitingForLeader(TABLE_BUCKET))
-                .containsExactly(waitingQueries.get(1));
+        assertThat(lookupSender.getLookupsWaitingForLeader(TABLE_BUCKET)).isEmpty();
+        assertFailedWithPartitionNotExist(waitingQueries);
 
         // Both waiting lookups still complete when the sender closes.
         lookupSender.initiateClose();
@@ -1532,6 +1552,16 @@ public class LookupSenderTest {
      * {@link #leaderFor} fail for it, as when the bucket has no leader or the refresh fails.
      */
     private static class TestingLeaderlessMetadataUpdater extends TestingMetadataUpdater {
+
+        private RuntimeException identityFailure;
+
+        @Override
+        public void checkTableIdentity(TablePath tablePath, long tableId) {
+            if (identityFailure != null) {
+                throw identityFailure;
+            }
+            super.checkTableIdentity(tablePath, tableId);
+        }
 
         private final Cluster clusterWithLeaders;
         /** Buckets without a leader -> metadata refreshes left to fail for them. */

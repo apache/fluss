@@ -23,6 +23,7 @@ import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.server.zk.NOPErrorHandler;
@@ -101,6 +102,37 @@ class MetadataManagerTest {
     @AfterEach
     void afterEach() {
         ZOO_KEEPER_EXTENSION.getCustomExtension().cleanupRoot();
+    }
+
+    @Test
+    void testSchemaReadIsBoundToTableInstance() {
+        SchemaInfo schema = metadataManager.getSchemaById(TABLE_PATH, tableId, 1);
+        assertThat(schema.getSchema()).isEqualTo(TABLE_DESCRIPTOR.getSchema());
+        metadataManager.dropTable(TABLE_PATH, false);
+        long replacementId = createTable();
+        assertThat(replacementId).isNotEqualTo(tableId);
+        assertThatThrownBy(() -> metadataManager.getSchemaById(TABLE_PATH, tableId, 1))
+                .isInstanceOf(TableNotExistException.class);
+        assertThat(metadataManager.getSchemaById(TABLE_PATH, replacementId, 1)).isEqualTo(schema);
+    }
+
+    @Test
+    void testSchemaReadDetectsRecreationBetweenRegistrationChecks() {
+        MetadataManager racingManager =
+                new MetadataManager(
+                        zookeeperClient,
+                        new Configuration(),
+                        new LakeCatalogDynamicLoader(new Configuration(), null, true)) {
+                    @Override
+                    public SchemaInfo getSchemaById(TablePath tablePath, int schemaId) {
+                        SchemaInfo schema = super.getSchemaById(tablePath, schemaId);
+                        metadataManager.dropTable(TABLE_PATH, false);
+                        MetadataManagerTest.this.createTable();
+                        return schema;
+                    }
+                };
+        assertThatThrownBy(() -> racingManager.getSchemaById(TABLE_PATH, tableId, 1))
+                .isInstanceOf(TableNotExistException.class);
     }
 
     @Test
