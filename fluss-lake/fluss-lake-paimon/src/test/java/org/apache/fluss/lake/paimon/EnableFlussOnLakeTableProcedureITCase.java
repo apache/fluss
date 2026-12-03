@@ -29,6 +29,7 @@ import org.apache.fluss.client.table.writer.BulkLoadBucketWriter;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.flink.action.ActionLoader;
 import org.apache.fluss.flink.action.FlussActionEntrypoint;
 import org.apache.fluss.flink.action.bulkload.LoadLakeDataToFlussAction;
@@ -47,6 +48,7 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
+import org.apache.fluss.utils.ExceptionUtils;
 import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.IOUtils;
 
@@ -100,6 +102,7 @@ import static org.apache.flink.configuration.CoreOptions.DEFAULT_PARALLELISM;
 import static org.apache.fluss.config.ConfigOptions.TABLE_DATALAKE_ENABLED;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.InternalRowAssert.assertThatRow;
+import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -882,13 +885,21 @@ class EnableFlussOnLakeTableProcedureITCase extends FlinkPaimonTieringTestBase {
         if (!primaryKey) {
             writeSingleRow(source);
         }
-        try (CloseableIterator<Row> rows =
-                tableEnvironment.executeSql(procedureSql(path, null)).collect()) {
-            assertThat(rows.next().getField(0).toString())
-                    .startsWith("Successfully enabled Fluss on paimon table");
-            assertThat(rows).isExhausted();
-        }
-        assertThat(admin.getTableInfo(path).get().getTableConfig().isDataLakeEnabled()).isTrue();
+        // Snapshot registration may run before the coordinator observes the newly created table.
+        retry(
+                Duration.ofMinutes(1),
+                () -> {
+                    try {
+                        assertEnableFlussProcedureSucceeds(path, null);
+                    } catch (Exception e) {
+                        if (ExceptionUtils.findThrowable(e, TableNotExistException.class)
+                                .isPresent()) {
+                            throw new AssertionError(
+                                    "Waiting for the coordinator to observe table " + path, e);
+                        }
+                        throw e;
+                    }
+                });
         if (primaryKey) {
             assertThatThrownBy(() -> admin.getLatestLakeSnapshot(path).get())
                     .cause()
