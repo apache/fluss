@@ -2662,3 +2662,45 @@ TEST_F(LogTableTest, ScalarTypeMetadataPreservedInTableInfo) {
 
     ASSERT_OK(adm.DropTable(table_path, false));
 }
+
+TEST_F(LogTableTest, RestoreExplicitOffset) {
+    const auto suffix = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const fluss::TablePath path{"fluss", "restore_" + suffix};
+    const auto schema = fluss::Schema::NewBuilder().AddColumn("id", DataType::Int()).Build();
+    fluss_test::CreateTable(admin(), path, fluss::TableDescriptor::NewBuilder()
+        .SetSchema(schema).SetBucketCount(1).SetProperty("table.replication.factor", "1").Build());
+    fluss::Table table;
+    ASSERT_OK(connection().GetTable(path, table));
+    fluss::AppendWriter writer;
+    ASSERT_OK(table.NewAppend().CreateWriter(writer));
+    arrow::Int32Builder values;
+    ASSERT_TRUE(values.AppendValues({10, 20}).ok());
+    ASSERT_OK(writer.AppendArrowBatch(arrow::RecordBatch::Make(
+        arrow::schema({arrow::field("id", arrow::int32())}), 2, {values.Finish().ValueOrDie()})));
+    ASSERT_OK(writer.Flush());
+
+    const fluss::TableBucket bucket{table.GetTableInfo().table_id, 0};
+    const fluss::ConsumerGroupOptions group{"cpp-" + suffix};
+    fluss::RecordBatchLogScanner batch;
+    ASSERT_OK(table.NewScan().CreateRecordBatchLogScanner(group, batch));
+    ASSERT_TRUE(batch.CommitSync({{bucket, {1, std::string("checkpoint")}}}).Ok());
+    ASSERT_OK(batch.Close());
+
+    fluss::LogScanner scanner;
+    ASSERT_OK(table.NewScan().CreateLogScanner(group, scanner));
+    ASSERT_OK(scanner.SubscribeFromCommitted({bucket}));
+    fluss::ScanRecords records;
+    ASSERT_OK(scanner.Poll(10000, records));
+    ASSERT_EQ(records.Count(), 1);
+    EXPECT_EQ(records.Records(bucket)[0].row.GetInt32(0), 20);
+    bool acknowledged = false;
+    ASSERT_OK(scanner.CommitAsync([&](const auto& r) { acknowledged = r.Ok(); }));
+    ASSERT_OK(scanner.Close());
+    EXPECT_TRUE(acknowledged);
+    std::vector<fluss::CommittedOffset> saved;
+    ASSERT_OK(admin().GetConsumerOffsets(group.group_id, {bucket}, saved));
+    ASSERT_EQ(saved.size(), 1);
+    ASSERT_TRUE(saved[0].value);
+    EXPECT_EQ(saved[0].value->offset, 2);
+    ASSERT_OK(admin().DropTable(path, false));
+}
