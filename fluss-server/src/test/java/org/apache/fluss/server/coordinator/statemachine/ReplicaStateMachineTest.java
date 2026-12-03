@@ -24,6 +24,9 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableBucketReplica;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.rpc.RpcClient;
+import org.apache.fluss.rpc.gateway.TabletServerGateway;
+import org.apache.fluss.rpc.messages.NotifyLeaderAndIsrRequest;
+import org.apache.fluss.rpc.messages.NotifyLeaderAndIsrResponse;
 import org.apache.fluss.rpc.metrics.TestingClientMetricGroup;
 import org.apache.fluss.server.coordinator.CoordinatorChannelManager;
 import org.apache.fluss.server.coordinator.CoordinatorContext;
@@ -34,6 +37,7 @@ import org.apache.fluss.server.coordinator.event.DeleteReplicaResponseReceivedEv
 import org.apache.fluss.server.entity.DeleteReplicaResultForBucket;
 import org.apache.fluss.server.metadata.ServerInfo;
 import org.apache.fluss.server.metrics.group.TestingMetricGroups;
+import org.apache.fluss.server.tablet.TestTabletServerGateway;
 import org.apache.fluss.server.zk.NOPErrorHandler;
 import org.apache.fluss.server.zk.ZkEpoch;
 import org.apache.fluss.server.zk.ZooKeeperClient;
@@ -54,6 +58,8 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.apache.fluss.record.TestData.DATA1_TABLE_DESCRIPTOR;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH;
@@ -62,6 +68,7 @@ import static org.apache.fluss.server.coordinator.statemachine.ReplicaState.NewR
 import static org.apache.fluss.server.coordinator.statemachine.ReplicaState.OfflineReplica;
 import static org.apache.fluss.server.coordinator.statemachine.ReplicaState.OnlineReplica;
 import static org.apache.fluss.server.coordinator.statemachine.ReplicaState.ReplicaDeletionStarted;
+import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getNotifyLeaderAndIsrRequestData;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Test for {@link ReplicaStateMachine} . */
@@ -303,6 +310,65 @@ class ReplicaStateMachineTest {
                                 Collections.emptyList(),
                                 0,
                                 3));
+    }
+
+    @Test
+    void testFencedIsrRemovalIsNotSentToTabletServers() throws Exception {
+        CoordinatorContext coordinatorContext = new CoordinatorContext(zkEpoch);
+        coordinatorContext.setLiveTabletServers(createServers(new int[] {0, 1, 2}));
+        List<LeaderAndIsr> sentLeaderAndIsrs = new CopyOnWriteArrayList<>();
+        Map<Integer, TabletServerGateway> gateways = new HashMap<>();
+        for (int i = 0; i < 3; i++) {
+            gateways.put(
+                    i,
+                    new TestTabletServerGateway(false, Collections.emptySet()) {
+                        @Override
+                        public CompletableFuture<NotifyLeaderAndIsrResponse> notifyLeaderAndIsr(
+                                NotifyLeaderAndIsrRequest request) {
+                            getNotifyLeaderAndIsrRequestData(request)
+                                    .forEach(data -> sentLeaderAndIsrs.add(data.getLeaderAndIsr()));
+                            return super.notifyLeaderAndIsr(request);
+                        }
+                    });
+        }
+        ReplicaStateMachine replicaStateMachine =
+                createReplicaStateMachine(
+                        coordinatorContext,
+                        new TestCoordinatorChannelManager(gateways),
+                        new HashMap<>());
+
+        long tableId = 2;
+        coordinatorContext.putTableInfo(
+                TableInfo.of(
+                        DATA1_TABLE_PATH,
+                        tableId,
+                        0,
+                        DATA1_TABLE_DESCRIPTOR,
+                        DEFAULT_REMOTE_DATA_DIR,
+                        System.currentTimeMillis(),
+                        System.currentTimeMillis()));
+        coordinatorContext.putTablePath(tableId, DATA1_TABLE_PATH);
+        TableBucket tableBucket = new TableBucket(tableId, 0);
+        for (int i = 0; i < 3; i++) {
+            coordinatorContext.putReplicaState(
+                    new TableBucketReplica(tableBucket, i), OnlineReplica);
+        }
+        LeaderAndIsr leaderAndIsr =
+                new LeaderAndIsr(0, 0, Arrays.asList(0, 1, 2), Collections.emptyList(), 0, 0);
+        zookeeperClient.registerLeaderAndIsr(
+                tableBucket, leaderAndIsr, ZkVersion.MATCH_ANY_VERSION.getVersion());
+        coordinatorContext.updateBucketReplicaAssignment(tableBucket, Arrays.asList(0, 1, 2));
+        coordinatorContext.putBucketLeaderAndIsr(tableBucket, leaderAndIsr);
+
+        // a new coordinator takes over and fences this one; later tests use the new epoch
+        zkEpoch = zookeeperClient.fenceBecomeCoordinatorLeader("2");
+
+        replicaStateMachine.handleStateChanges(
+                Collections.singleton(new TableBucketReplica(tableBucket, 1)), OfflineReplica);
+
+        assertThat(zookeeperClient.getLeaderAndIsr(tableBucket)).contains(leaderAndIsr);
+        assertThat(coordinatorContext.getBucketLeaderAndIsr(tableBucket)).contains(leaderAndIsr);
+        assertThat(sentLeaderAndIsrs).isEmpty();
     }
 
     private void toReplicaDeletionStartedState(
