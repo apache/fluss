@@ -118,6 +118,10 @@ public class LakeTableHelper {
             throw e;
         }
 
+        if (snapshotsToDiscard.isEmpty()) {
+            return;
+        }
+
         // Discarded snapshots may share files with any retained snapshot, across both offset types.
         Set<FsPath> retainedOffsetFilePaths = new HashSet<>();
         for (LakeTable.LakeSnapshotMetadata metadata : keptSnapshots) {
