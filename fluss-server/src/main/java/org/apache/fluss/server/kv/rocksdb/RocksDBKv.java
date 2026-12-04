@@ -19,6 +19,7 @@ package org.apache.fluss.server.kv.rocksdb;
 
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.LookupLimitExceededException;
 import org.apache.fluss.metrics.Counter;
 import org.apache.fluss.metrics.Histogram;
 import org.apache.fluss.rocksdb.RocksDBOperationUtils;
@@ -346,8 +347,13 @@ public class RocksDBKv implements AutoCloseable {
             this.lease = lease;
         }
 
-        /** Seeks and collects values from the view fixed when this lookup was opened. */
-        public List<byte[]> readAll() throws IOException {
+        /**
+         * Seeks and collects values from the view fixed when this lookup was opened.
+         *
+         * @param maxCandidates maximum values per prefix, or 0 for an unbounded lookup
+         * @throws LookupLimitExceededException if another candidate exists beyond the limit
+         */
+        public List<byte[]> readAll(int maxCandidates) throws IOException {
             if (closed) {
                 throw new IOException("Prefix lookup is closed.");
             }
@@ -355,6 +361,12 @@ public class RocksDBKv implements AutoCloseable {
             try {
                 iterator.seek(prefixKey);
                 while (iterator.isValid()) {
+                    if (maxCandidates > 0 && values.size() == maxCandidates) {
+                        throw new LookupLimitExceededException(
+                                "The lookup candidate limit of "
+                                        + maxCandidates
+                                        + " was exceeded.");
+                    }
                     values.add(iterator.value());
                     iterator.next();
                 }

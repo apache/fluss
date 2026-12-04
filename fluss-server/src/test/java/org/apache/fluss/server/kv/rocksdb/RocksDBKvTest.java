@@ -19,6 +19,7 @@ package org.apache.fluss.server.kv.rocksdb;
 
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.LookupLimitExceededException;
 import org.apache.fluss.metrics.SimpleCounter;
 import org.apache.fluss.metrics.util.TestHistogram;
 import org.apache.fluss.row.BinaryString;
@@ -49,6 +50,35 @@ import static org.mockito.Mockito.spy;
 
 /** Test for {@link org.apache.fluss.server.kv.rocksdb.RocksDBKv}. */
 class RocksDBKvTest {
+
+    @Test
+    void testBoundedPrefixLookup(@TempDir Path tempDir) throws Exception {
+        try (RocksDBKv kv = buildRocksDBKv(tempDir.toFile())) {
+            kv.put(new byte[] {1, 0}, new byte[] {10});
+            kv.put(new byte[] {1, 1}, new byte[] {11});
+            kv.put(new byte[] {2, 0}, new byte[] {20});
+            try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(new byte[] {3})) {
+                assertThat(lookup.readAll(1)).isEmpty();
+            }
+            try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(new byte[] {1})) {
+                assertThat(lookup.readAll(2)).containsExactly(new byte[] {10}, new byte[] {11});
+            }
+            assertThatThrownBy(
+                            () -> {
+                                try (RocksDBKv.PrefixLookup lookup =
+                                        kv.openPrefixLookup(new byte[] {1})) {
+                                    lookup.readAll(1);
+                                }
+                            })
+                    .isInstanceOf(LookupLimitExceededException.class);
+            assertThat(kv.getResourceGuard().getLeaseCount()).isZero();
+            kv.put(new byte[] {1, 2}, new byte[] {12});
+            try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(new byte[] {1})) {
+                assertThat(lookup.readAll(0))
+                        .containsExactly(new byte[] {10}, new byte[] {11}, new byte[] {12});
+            }
+        }
+    }
 
     @Test
     void testRocksDbKv(@TempDir Path tempDir) throws Exception {
@@ -139,7 +169,7 @@ class RocksDBKvTest {
                                                                 prefix))
                                 .toArray(byte[][]::new);
                 try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(prefix)) {
-                    assertThat(lookup.readAll())
+                    assertThat(lookup.readAll(0))
                             .as("prefix %s (flushed=%s)", Arrays.toString(prefix), flush)
                             .containsExactly(expected);
                 }
@@ -170,17 +200,17 @@ class RocksDBKvTest {
                 kv.delete(key2);
                 kv.put(key4, new byte[] {4});
                 try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(prefix)) {
-                    assertThat(lookup.readAll())
+                    assertThat(lookup.readAll(0))
                             .containsExactly(new byte[] {5}, new byte[] {3}, new byte[] {4});
                 }
                 kv.db.flush(options);
                 try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(prefix)) {
-                    assertThat(lookup.readAll())
+                    assertThat(lookup.readAll(0))
                             .containsExactly(new byte[] {5}, new byte[] {3}, new byte[] {4});
                 }
                 kv.db.compactRange();
                 try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(prefix)) {
-                    assertThat(lookup.readAll())
+                    assertThat(lookup.readAll(0))
                             .containsExactly(new byte[] {5}, new byte[] {3}, new byte[] {4});
                 }
             }
@@ -212,14 +242,14 @@ class RocksDBKvTest {
                 }
                 kv.db.compactRange();
                 // Seek has not run yet: the view must date from opening, not the first seek.
-                assertThat(lookup.readAll()).containsExactly(new byte[] {10}, new byte[] {11});
+                assertThat(lookup.readAll(0)).containsExactly(new byte[] {10}, new byte[] {11});
             }
             assertThat(kv.getResourceGuard().getLeaseCount()).isZero();
             try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(new byte[] {1})) {
-                assertThat(lookup.readAll()).containsExactly(new byte[] {12}, new byte[] {13});
+                assertThat(lookup.readAll(0)).containsExactly(new byte[] {12}, new byte[] {13});
             }
             try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(new byte[] {3})) {
-                assertThat(lookup.readAll()).isEmpty();
+                assertThat(lookup.readAll(0)).isEmpty();
             }
             assertThat(kv.getResourceGuard().getLeaseCount()).isZero();
         }

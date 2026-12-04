@@ -31,15 +31,25 @@ import java.util.concurrent.CompletableFuture;
 @Internal
 public class PrefixLookupQuery extends AbstractLookupQuery<List<byte[]>> {
     private final CompletableFuture<List<byte[]>> future;
+    private final int maxCandidates;
 
     PrefixLookupQuery(
-            TablePath tablePath, TableBucket tableBucket, byte[] prefixKey, int bucketCount) {
+            TablePath tablePath,
+            TableBucket tableBucket,
+            byte[] prefixKey,
+            int bucketCount,
+            int maxCandidates) {
         super(tablePath, tableBucket, prefixKey, null, bucketCount);
         this.future = new CompletableFuture<>();
+        this.maxCandidates = maxCandidates;
     }
 
     PrefixLookupQuery(TablePath tablePath, TableBucket tableBucket, byte[] prefixKey) {
-        this(tablePath, tableBucket, prefixKey, 0);
+        this(tablePath, tableBucket, prefixKey, 0, 0);
+    }
+
+    public int maxCandidates() {
+        return maxCandidates;
     }
 
     @Override

@@ -464,7 +464,8 @@ public final class ConsumerGroupManager {
             ValueDecoder decoder = getValueDecoder(offsetsReplica.getSchemaGetter());
             if (requestedBuckets == null) {
                 populateAllOffsets(
-                        offsetsReplica.prefixLookup(offsetSchema.encodeOffsetCommitPrefix(groupId)),
+                        offsetsReplica.prefixLookup(
+                                offsetSchema.encodeOffsetCommitPrefix(groupId), 0),
                         decoder,
                         offsets);
             } else {
@@ -545,7 +546,7 @@ public final class ConsumerGroupManager {
             if (replica == null) {
                 continue;
             }
-            List<ByteArraySlice> groupMetadataList = replica.prefixLookup(GROUP_METADATA_PREFIX);
+            List<ByteArraySlice> groupMetadataList = replica.prefixLookup(GROUP_METADATA_PREFIX, 0);
             ValueDecoder valueDecoder = getValueDecoder(replica.getSchemaGetter());
             for (ByteArraySlice groupMetadata : groupMetadataList) {
                 InternalRow row = valueDecoder.decodeValue(groupMetadata.toByteArray()).row;
@@ -576,7 +577,7 @@ public final class ConsumerGroupManager {
                         encodeOffsetRowKeys(
                                 groupId,
                                 replica.prefixLookup(
-                                        offsetSchema.encodeOffsetCommitPrefix(groupId)),
+                                        offsetSchema.encodeOffsetCommitPrefix(groupId), 0),
                                 valueDecoder);
                 List<byte[]> keys = new ArrayList<>(offsetKeys.size() + 1);
                 keys.add(metadataKey);

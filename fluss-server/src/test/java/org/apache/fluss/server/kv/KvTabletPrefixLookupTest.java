@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.kv;
 
+import org.apache.fluss.exception.LookupLimitExceededException;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.kv.rocksdb.RocksDBKv;
@@ -76,13 +77,28 @@ class KvTabletPrefixLookupTest extends ReplicaTestBase {
     }
 
     @Test
+    void testBoundedPrefixLookupReleasesLeaseAfterOverflow() throws Exception {
+        createTablet();
+        kvTablet.putAsLeader(
+                genKvRecordBatch(new Object[] {1, "one"}, new Object[] {2, "two"}), null);
+        flushAndWait(kvTablet, Long.MAX_VALUE);
+        assertThat(kvTablet.prefixLookup(new byte[0], 2)).hasSize(2);
+        assertThatThrownBy(() -> kvTablet.prefixLookup(new byte[0], 1))
+                .isInstanceOf(LookupLimitExceededException.class);
+        assertThat(kvTablet.getRocksDBKv().getResourceGuard().getLeaseCount()).isZero();
+        kvTablet.putAsLeader(genKvRecordBatch(new Object[] {3, "three"}), null);
+        flushAndWait(kvTablet, Long.MAX_VALUE);
+        assertThat(kvTablet.prefixLookup(new byte[0], 0)).hasSize(3);
+    }
+
+    @Test
     void testPrefixLookupAllowsWriteAndFlushBeforeSeek() throws Exception {
         createTablet();
         byte[] key = getKeyValuePairs(genKvRecords(new Object[] {1, "old"})).get(0).f0;
         kvTablet.putAsLeader(genKvRecordBatch(new Object[] {1, "old"}), null);
         flushAndWait(kvTablet, Long.MAX_VALUE);
         BlockingReadWriteLock lock = pauseAfterReadUnlock();
-        Future<List<ByteArraySlice>> scan = executor.submit(() -> kvTablet.prefixLookup(key));
+        Future<List<ByteArraySlice>> scan = executor.submit(() -> kvTablet.prefixLookup(key, 0));
         try {
             assertThat(lock.readUnlocked.await(10, TimeUnit.SECONDS)).isTrue();
             assertThat(kvTablet.getRocksDBKv().getResourceGuard().getLeaseCount()).isEqualTo(1);
@@ -123,7 +139,7 @@ class KvTabletPrefixLookupTest extends ReplicaTestBase {
                 file.writeByte(firstByte ^ 0xff);
             }
         }
-        assertThatThrownBy(() -> kvTablet.prefixLookup(key))
+        assertThatThrownBy(() -> kvTablet.prefixLookup(key, 0))
                 .isInstanceOf(IOException.class)
                 .hasMessage("Failed to iterate prefix lookup.")
                 .hasCauseInstanceOf(RocksDBException.class)
@@ -172,10 +188,10 @@ class KvTabletPrefixLookupTest extends ReplicaTestBase {
                     "The second closer must wait for physical close.");
             assertThat(secondClose).isNotDone();
             assertThat(kvTablet.getKvTabletDir()).exists();
-            assertThatThrownBy(() -> kvTablet.prefixLookup(new byte[] {1}))
+            assertThatThrownBy(() -> kvTablet.prefixLookup(new byte[] {1}, 0))
                     .isInstanceOf(IOException.class)
                     .hasMessageContaining("closing");
-            assertThat(read.readAll()).isEmpty();
+            assertThat(read.readAll(0)).isEmpty();
         } finally {
             read.close();
             firstClose.get(10, TimeUnit.SECONDS);
