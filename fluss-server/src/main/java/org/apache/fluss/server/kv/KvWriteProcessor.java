@@ -220,8 +220,7 @@ public final class KvWriteProcessor {
                 stateAccessor.truncateTo(logEndOffsetOfPrevBatch, TruncateReason.ERROR);
                 throw t;
             } finally {
-                // deallocate the memory and arrow writer used by the wal builder
-                walBuilder.deallocate();
+                walBuilder.releaseEncoderResources();
             }
         }
     }

@@ -30,5 +30,8 @@ public interface WalBuilder {
 
     void setWriterState(long writerId, int batchSequence);
 
+    /** Releases encoder resources. The allocation scope still owns the pages. */
+    default void releaseEncoderResources() {}
+
     void deallocate();
 }

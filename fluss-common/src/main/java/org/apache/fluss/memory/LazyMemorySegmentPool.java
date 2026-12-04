@@ -237,14 +237,19 @@ public class LazyMemorySegmentPool implements MemorySegmentPool, Closeable {
         inLock(
                 lock,
                 () -> {
-                    final int newPageUsage = pageUsage - memory.size();
+                    final int returnedPages = memory.size();
+                    final int newPageUsage = pageUsage - returnedPages;
                     if (newPageUsage < 0) {
                         throw new RuntimeException("Return too more memories.");
                     }
                     pageUsage = newPageUsage;
-                    cachePages.addAll(memory);
+                    if (returnedPages == 1) {
+                        cachePages.add(memory.get(0));
+                    } else {
+                        cachePages.addAll(memory);
+                    }
                     allocationChanged.signalAll();
-                    for (int i = 0; i < memory.size() && !waiters.isEmpty(); i++) {
+                    for (int i = 0; i < returnedPages && !waiters.isEmpty(); i++) {
                         waiters.peekFirst().signal();
                     }
                 });
@@ -339,27 +344,25 @@ public class LazyMemorySegmentPool implements MemorySegmentPool, Closeable {
         }
 
         @Override
+        public MemorySegment nextSegment() throws IOException {
+            lock.lock();
+            try {
+                prepareAllocation(1);
+                MemorySegment segment = cachePages.remove(cachePages.size() - 1);
+                pageUsage++;
+                pages.add(segment);
+                return segment;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        @Override
         public List<MemorySegment> allocatePages(int required) throws IOException {
             checkArgument(required > 0, "Requested pages must be positive.");
             lock.lock();
             try {
-                checkAllocationOpen();
-                if (required > maxPages - pages.size()) {
-                    aborted = true;
-                    throw new RecordTooLargeException(
-                            "Memory allocation exceeds the memory pool capacity of "
-                                    + totalSize()
-                                    + " bytes: held pages="
-                                    + pages.size()
-                                    + ", requested pages="
-                                    + required
-                                    + ", page size="
-                                    + pageSize);
-                }
-                if (required > maxPages - pageUsage) {
-                    awaitPages(required);
-                }
-                lazilyAllocatePages(required);
+                prepareAllocation(required);
                 List<MemorySegment> allocated = drain(required);
                 if (required == 1) {
                     pages.add(allocated.get(0));
@@ -370,6 +373,26 @@ public class LazyMemorySegmentPool implements MemorySegmentPool, Closeable {
             } finally {
                 lock.unlock();
             }
+        }
+
+        private void prepareAllocation(int required) {
+            checkAllocationOpen();
+            if (required > maxPages - pages.size()) {
+                aborted = true;
+                throw new RecordTooLargeException(
+                        "Memory allocation exceeds the memory pool capacity of "
+                                + totalSize()
+                                + " bytes: held pages="
+                                + pages.size()
+                                + ", requested pages="
+                                + required
+                                + ", page size="
+                                + pageSize);
+            }
+            if (required > maxPages - pageUsage) {
+                awaitPages(required);
+            }
+            lazilyAllocatePages(required);
         }
 
         private void awaitPages(int required) {

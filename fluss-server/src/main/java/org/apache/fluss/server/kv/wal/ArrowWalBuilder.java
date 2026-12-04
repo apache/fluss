@@ -75,8 +75,13 @@ public class ArrowWalBuilder implements WalBuilder {
     }
 
     @Override
-    public void deallocate() {
+    public void releaseEncoderResources() {
         recordsBuilder.recycleArrowWriter();
+    }
+
+    @Override
+    public void deallocate() {
+        releaseEncoderResources();
         memorySegmentPool.returnAll(outputView.allocatedPooledSegments());
     }
 }
