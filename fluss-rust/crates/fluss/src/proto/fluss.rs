@@ -1206,6 +1206,10 @@ pub struct ListRebalanceProgressResponse {
     pub rebalance_status: ::core::option::Option<i32>,
     #[prost(message, repeated, tag = "3")]
     pub table_progress: ::prost::alloc::vec::Vec<PbRebalanceProgressForTable>,
+    #[prost(int64, optional, tag = "4")]
+    pub started_at_ms: ::core::option::Option<i64>,
+    #[prost(int64, optional, tag = "5")]
+    pub completed_at_ms: ::core::option::Option<i64>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CancelRebalanceRequest {
