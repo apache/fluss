@@ -52,6 +52,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiFunction;
 
 /** A wrapper for the operation of {@link io.github.fluss_contrib.rocksdb.RocksDB}. */
 public class RocksDBKv implements AutoCloseable {
@@ -349,14 +350,24 @@ public class RocksDBKv implements AutoCloseable {
 
         /** Seeks and collects values from the view fixed when this lookup was opened. */
         public List<byte[]> readAll() throws IOException {
+            return readAll((key, value) -> value, false);
+        }
+
+        /** Converts each record while its key and value refer to the same iterator position. */
+        public <T> List<T> readAll(BiFunction<byte[], byte[], T> converter) throws IOException {
+            return readAll(converter, true);
+        }
+
+        private <T> List<T> readAll(BiFunction<byte[], byte[], T> converter, boolean readKeys)
+                throws IOException {
             if (closed) {
                 throw new IOException("Prefix lookup is closed.");
             }
-            List<byte[]> values = new ArrayList<>();
+            List<T> values = new ArrayList<>();
             try {
                 iterator.seek(prefixKey);
                 while (iterator.isValid()) {
-                    values.add(iterator.value());
+                    values.add(converter.apply(readKeys ? iterator.key() : null, iterator.value()));
                     iterator.next();
                 }
             } catch (RuntimeException e) {
@@ -385,7 +396,23 @@ public class RocksDBKv implements AutoCloseable {
     }
 
     public List<byte[]> limitScan(Integer limit, @Nullable KvNamespace namespace) {
-        List<byte[]> pkList = new ArrayList<>();
+        return limitScan(limit, namespace, (key, value) -> value, false);
+    }
+
+    /** Converts keys and values from the same iterator record without owning their schema. */
+    public <T> List<T> limitScan(
+            Integer limit,
+            @Nullable KvNamespace namespace,
+            BiFunction<byte[], byte[], T> converter) {
+        return limitScan(limit, namespace, converter, true);
+    }
+
+    private <T> List<T> limitScan(
+            Integer limit,
+            @Nullable KvNamespace namespace,
+            BiFunction<byte[], byte[], T> converter,
+            boolean readKeys) {
+        List<T> pkList = new ArrayList<>();
         Slice upperBound =
                 namespace == null ? null : new Slice(new byte[] {(byte) (namespace.id() + 1)});
         ReadOptions readOptions = new ReadOptions();
@@ -402,7 +429,7 @@ public class RocksDBKv implements AutoCloseable {
                 iterator.seek(new byte[] {namespace.id()});
             }
             while (iterator.isValid() && count < limit) {
-                pkList.add(iterator.value());
+                pkList.add(converter.apply(readKeys ? iterator.key() : null, iterator.value()));
                 iterator.next();
                 count++;
             }

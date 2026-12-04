@@ -41,6 +41,7 @@ import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.encode.KvKeyLayout;
+import org.apache.fluss.row.encode.KvValueEncoding;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypeRoot;
@@ -105,9 +106,11 @@ public class TableDescriptorValidation {
         boolean hasPrimaryKey = schema.getPrimaryKey().isPresent();
         Configuration tableConf = Configuration.fromMap(tableDescriptor.getProperties());
 
-        if (tableConf.get(ConfigOptions.TABLE_KV_KEY_LAYOUT) != KvKeyLayout.PLAIN) {
+        if (tableConf.get(ConfigOptions.TABLE_KV_KEY_LAYOUT) != KvKeyLayout.PLAIN
+                || tableConf.get(ConfigOptions.TABLE_KV_VALUE_ENCODING)
+                        != KvValueEncoding.FULL_ROW) {
             throw new InvalidTableException(
-                    "Namespaced KV layout is reserved for internal tables.");
+                    "KV key layout and value encoding are reserved for internal tables.");
         }
 
         // check properties should only contain table.* options,

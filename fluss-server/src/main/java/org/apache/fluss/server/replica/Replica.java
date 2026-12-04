@@ -965,7 +965,7 @@ public final class Replica {
                                 logTablet,
                                 tableConfig.getKvFormat(),
                                 schemaGetter,
-                                tableConfig,
+                                tableInfo,
                                 arrowCompressionInfo,
                                 this::onKvFlushComplete);
 

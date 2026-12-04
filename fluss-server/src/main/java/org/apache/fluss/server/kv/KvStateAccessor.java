@@ -105,7 +105,10 @@ public final class KvStateAccessor {
      */
     @Nullable
     public BinaryValue lookup(
-            Key key, ValueDecoder valueDecoder, @Nullable Supplier<BinaryValue> fallbackLookup)
+            Key key,
+            byte[] logicalKey,
+            ValueDecoder valueDecoder,
+            @Nullable Supplier<BinaryValue> fallbackLookup)
             throws IOException {
         KvStateLookupResult localResult = lookupPreWriteBuffer(key);
         if (localResult.status() == KvStateLookupResult.Status.NOT_FOUND) {
@@ -114,7 +117,9 @@ public final class KvStateAccessor {
             }
             localResult = lookupRocksDB(key);
         }
-        return localResult.isPresent() ? valueDecoder.decodeValue(localResult.value()) : null;
+        return localResult.isPresent()
+                ? valueDecoder.decodeValue(logicalKey, localResult.value())
+                : null;
     }
 
     public void putSystem(ChangeType changeType, Key key, @Nullable byte[] value, long logOffset) {

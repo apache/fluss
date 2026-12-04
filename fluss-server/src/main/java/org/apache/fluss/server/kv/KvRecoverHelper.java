@@ -313,11 +313,7 @@ public class KvRecoverHelper {
                         byte[] value =
                                 changeType == ChangeType.DELETE
                                         ? null
-                                        : stateValueEncoder.encodeValue(
-                                                new BinaryValue(
-                                                        namespace.schemaId(),
-                                                        encoding.encodeRow(logRow)),
-                                                logRecord.logOffset());
+                                        : encoding.encodeValue(logRow, namespace.schemaId());
                         resumeRecordConsumer.accept(
                                 new KeyValueAndLogOffset(
                                         changeType, key, value, logRecord.logOffset()));

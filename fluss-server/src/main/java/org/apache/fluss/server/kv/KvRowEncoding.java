@@ -20,17 +20,25 @@ package org.apache.fluss.server.kv;
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.Schema;
-import org.apache.fluss.row.BinaryRow;
+import org.apache.fluss.record.BinaryValue;
+import org.apache.fluss.row.BinaryRow.BinaryRowFormat;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.KeyEncoder;
-import org.apache.fluss.row.encode.RowEncoder;
+import org.apache.fluss.row.encode.KvValueEncoding;
+import org.apache.fluss.row.encode.KvValueLayout;
+import org.apache.fluss.row.encode.KvValueProjection;
+import org.apache.fluss.row.encode.ValueEncoder;
+import org.apache.fluss.row.serializer.RowSerializer;
 import org.apache.fluss.types.DataType;
+
+import javax.annotation.Nullable;
 
 /** Mutable schema-bound KV encoding state, owned by one writer batch or recovery helper. */
 final class KvRowEncoding {
     private final KeyEncoder keys;
-    private final RowEncoder rows;
-    private final InternalRow.FieldGetter[] getters;
+    @Nullable private final RowSerializer rowSerializer;
+    private final ValueEncoder values;
+    private final boolean keyExcluded;
 
     KvRowEncoding(Schema schema, TableConfig config, KvFormat format) {
         keys =
@@ -39,21 +47,34 @@ final class KvRowEncoding {
                         schema.getPrimaryKey().get().getColumnNames(),
                         config,
                         true);
-        rows =
-                RowEncoder.create(
-                        format, schema.getRowType().getChildren().toArray(new DataType[0]));
-        getters = InternalRow.createFieldGetters(schema.getRowType());
+        keyExcluded = config.getKvValueEncoding() == KvValueEncoding.KEY_EXCLUDED;
+        rowSerializer =
+                keyExcluded
+                        ? null
+                        : new RowSerializer(
+                                schema.getRowType().getChildren().toArray(new DataType[0]),
+                                format == KvFormat.COMPACTED
+                                        ? BinaryRowFormat.COMPACTED
+                                        : BinaryRowFormat.INDEXED);
+        KvValueLayout layout = KvValueLayout.fromTableConfig(config);
+        values =
+                keyExcluded
+                        ? ValueEncoder.forProjection(
+                                layout,
+                                new KvValueProjection(
+                                        schema.getRowType(),
+                                        schema.getPrimaryKey().get().getColumnNames()),
+                                null)
+                        : ValueEncoder.forLayout(layout);
+    }
+
+    byte[] encodeValue(InternalRow row, short schemaId) {
+        return keyExcluded
+                ? values.encodeProjectedRow(schemaId, row)
+                : values.encodeValue(new BinaryValue(schemaId, rowSerializer.toBinaryRow(row)));
     }
 
     byte[] encodeKey(InternalRow row) {
         return keys.encodeKey(row);
-    }
-
-    BinaryRow encodeRow(InternalRow row) {
-        rows.startNewRow();
-        for (int i = 0; i < getters.length; i++) {
-            rows.encodeField(i, getters[i].getFieldOrNull(row));
-        }
-        return rows.finishRow();
     }
 }

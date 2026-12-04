@@ -22,28 +22,47 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.exception.StorageBackpressureException;
+import org.apache.fluss.memory.MemorySegment;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.record.ChangeType;
+import org.apache.fluss.record.KvRecord;
 import org.apache.fluss.record.KvRecordTestUtils;
+import org.apache.fluss.record.LogRecord;
+import org.apache.fluss.record.LogRecordBatch;
+import org.apache.fluss.record.LogRecordReadContext;
+import org.apache.fluss.record.TestingSchemaGetter;
+import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.encode.KeyEncoder;
+import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvNamespace;
+import org.apache.fluss.row.encode.KvValueEncoding;
+import org.apache.fluss.row.encode.KvValueLayout;
+import org.apache.fluss.row.encode.ValueEncoder;
 import org.apache.fluss.server.TabletManagerBase;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.kv.scan.ScannerContext;
+import org.apache.fluss.server.log.FetchIsolation;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.replica.ReplicaTestBase;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
+import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.utils.CloseableIterator;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.nio.channels.ClosedChannelException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import static org.apache.fluss.record.TestData.DATA1_PHYSICAL_TABLE_PATH_PK;
@@ -55,7 +74,7 @@ import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Tests mixed namespace writes, DATA read isolation, and write admission and rollback. */
+/** Tests value encoding, mixed namespace isolation, write admission and rollback. */
 class NamespacedKvTabletTest extends ReplicaTestBase {
     private final RowType baseRowType = DATA1_SCHEMA_PK.getRowType();
     private final KvRecordTestUtils.KvRecordBatchFactory kvRecordBatchFactory =
@@ -66,14 +85,24 @@ class NamespacedKvTabletTest extends ReplicaTestBase {
     private LogTablet logTablet;
 
     private void initNamespacedKvTablet() throws Exception {
+        initNamespacedKvTablet(KvValueEncoding.FULL_ROW);
+    }
+
+    private TableInfo initNamespacedKvTablet(KvValueEncoding valueEncoding) throws Exception {
         Map<String, String> properties = new HashMap<>();
         properties.put(ConfigOptions.TABLE_KV_KEY_LAYOUT.key(), "NAMESPACED");
+        properties.put(ConfigOptions.TABLE_KV_VALUE_ENCODING.key(), valueEncoding.name());
+        return initCompactedTablet(DATA1_SCHEMA_PK, properties);
+    }
+
+    private TableInfo initCompactedTablet(Schema schema, Map<String, String> properties)
+            throws Exception {
         properties.put(ConfigOptions.TABLE_LOG_FORMAT.key(), "COMPACTED");
         registerTableInZkClient(
                 DATA1_TABLE_PATH_PK,
-                DATA1_SCHEMA_PK,
+                schema,
                 DATA1_TABLE_ID_PK,
-                Collections.singletonList("a"),
+                schema.getPrimaryKeyColumnNames(),
                 properties);
         TableInfo info = TabletManagerBase.getTableInfo(zkClient, DATA1_TABLE_PATH_PK);
         TableBucket bucket = new TableBucket(DATA1_TABLE_ID_PK, 1);
@@ -94,6 +123,7 @@ class NamespacedKvTabletTest extends ReplicaTestBase {
                         0L));
         kvTablet = replica.getKvTablet();
         logTablet = replica.getLogTablet();
+        return info;
     }
 
     @Test
@@ -155,9 +185,10 @@ class NamespacedKvTabletTest extends ReplicaTestBase {
                 .isEqualTo(KvStateLookupResult.Status.NOT_FOUND);
     }
 
-    @Test
-    void testNamespacedMixedBatchAndDataReads() throws Exception {
-        initNamespacedKvTablet();
+    @ParameterizedTest
+    @EnumSource(KvValueEncoding.class)
+    void testNamespacedMixedBatchAndDataReads(KvValueEncoding valueEncoding) throws Exception {
+        TableInfo info = initNamespacedKvTablet(valueEncoding);
         KvNamespace data = KvNamespace.DATA;
         KvNamespace progress = KvNamespace.INDEX_PROGRESS;
         kvTablet.putInternalAsLeader(
@@ -191,7 +222,10 @@ class NamespacedKvTabletTest extends ReplicaTestBase {
                                         progress.schema().getRowType(), new Object[] {1, 20L}))));
         flushAndWait(kvTablet, logTablet.localLogEndOffset());
         assertThat(kvTablet.getRowCount()).isEqualTo(1);
-        assertThat(kvTablet.limitScan(10)).hasSize(1);
+        assertThat(kvTablet.limitScan(10).get(0).toByteArray())
+                .isEqualTo(
+                        ValueEncoder.encodeValue(
+                                (short) 1, compactedRow(baseRowType, new Object[] {2, "new"})));
         assertThat(kvTablet.prefixLookup(new byte[0])).hasSize(1);
         try (ScannerContext scan = kvTablet.openScan("namespaced-data", -1L, 0L).getContext()) {
             assertThat(scan).isNotNull();
@@ -214,14 +248,112 @@ class NamespacedKvTabletTest extends ReplicaTestBase {
         flushAndWait(kvTablet, logTablet.localLogEndOffset());
         assertThat(kvTablet.getRowCount()).isEqualTo(1);
         assertThat(kvTablet.getRocksDBKv().limitScan(10)).hasSize(1);
-        byte[] userKey = new byte[] {1, 2};
+        byte[] userKey = key(info, new Object[] {3, "ordinary"});
         kvTablet.putAsLeader(
                 kvRecordBatchFactory.ofRecords(
                         kvRecordFactory.ofRecord(userKey, new Object[] {3, "ordinary"})),
                 null);
+        assertThat(
+                        kvTablet.multiGetFromBufferOrKv(Collections.singletonList(userKey))
+                                .get(0)
+                                .toByteArray())
+                .isEqualTo(
+                        ValueEncoder.encodeValue(
+                                (short) 1,
+                                compactedRow(baseRowType, new Object[] {3, "ordinary"})));
         flushAndWait(kvTablet, logTablet.localLogEndOffset());
         assertThat(kvTablet.multiGet(Collections.singletonList(userKey)).get(0)).isNotNull();
         assertThat(kvTablet.getRocksDBKv().get(userKey)).isNull();
-        assertThat(kvTablet.getRocksDBKv().get(new byte[] {0, 1, 2})).isNotNull();
+        assertThat(
+                        kvTablet.getRocksDBKv()
+                                .get(KvKeyLayout.NAMESPACED.encode(KvNamespace.DATA, userKey)))
+                .isNotNull();
+    }
+
+    @Test
+    void testPlainKeyExcludedPreviousValueAndWal() throws Exception {
+        Map<String, String> properties = new HashMap<>();
+        properties.put(ConfigOptions.TABLE_KV_VALUE_ENCODING.key(), "KEY_EXCLUDED");
+        properties.put(ConfigOptions.TABLE_UPSERT_SKIP_UNCHANGED.key(), "true");
+        TableInfo info = initCompactedTablet(DATA1_SCHEMA_PK, properties);
+        Object[] before = {1, "variable-length-before"};
+        Object[] after = {1, null};
+        byte[] key = key(info, before);
+        kvTablet.putAsLeader(
+                kvRecordBatchFactory.ofRecords(kvRecordFactory.ofRecord(key, before)), null);
+        flushAndWait(kvTablet, logTablet.localLogEndOffset());
+        KvRecord update = kvRecordFactory.ofRecord(key, after);
+        kvTablet.putAsLeader(kvRecordBatchFactory.ofRecords(update), null);
+        kvTablet.putAsLeader(kvRecordBatchFactory.ofRecords(update), null);
+        List<ChangeType> changes = new ArrayList<>();
+        List<BinaryRow> rows = new ArrayList<>();
+        try (LogRecordReadContext context =
+                LogRecordReadContext.createCompactedRowReadContext(
+                        baseRowType, 1, new TestingSchemaGetter(1, DATA1_SCHEMA_PK))) {
+            for (LogRecordBatch batch :
+                    logTablet
+                            .read(0, Integer.MAX_VALUE, FetchIsolation.LOG_END, false, null, null)
+                            .getRecords()
+                            .batches()) {
+                try (CloseableIterator<LogRecord> records = batch.records(context)) {
+                    while (records.hasNext()) {
+                        LogRecord record = records.next();
+                        changes.add(record.getChangeType());
+                        rows.add(((BinaryRow) record.getRow()).copy());
+                    }
+                }
+            }
+        }
+        assertThat(changes)
+                .containsExactly(
+                        ChangeType.INSERT, ChangeType.UPDATE_BEFORE, ChangeType.UPDATE_AFTER);
+        assertThat(rows)
+                .containsExactly(
+                        compactedRow(baseRowType, before),
+                        compactedRow(baseRowType, before),
+                        compactedRow(baseRowType, after));
+    }
+
+    @Test
+    void testPlainKeyExcludedAllKeyTtlRowExistsAndDeletes() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .fromRowType(baseRowType)
+                        .column("event_time", DataTypes.BIGINT())
+                        .primaryKey("a", "b", "event_time")
+                        .build();
+        Map<String, String> properties = new HashMap<>();
+        properties.put(ConfigOptions.TABLE_KV_VALUE_ENCODING.key(), "KEY_EXCLUDED");
+        properties.put(ConfigOptions.TABLE_KV_TTL.key(), "1 h");
+        properties.put(ConfigOptions.TABLE_KV_TTL_TIME_COLUMN.key(), "event_time");
+        properties.put(ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION.key(), "2");
+        TableInfo info = initCompactedTablet(schema, properties);
+        Object[] row = {7, "tagged", System.currentTimeMillis()};
+        byte[] key = key(info, row);
+        KvRecordTestUtils.KvRecordFactory records =
+                KvRecordTestUtils.KvRecordFactory.of(schema.getRowType());
+        kvTablet.putAsLeader(kvRecordBatchFactory.ofRecords(records.ofRecord(key, row)), null);
+        flushAndWait(kvTablet, logTablet.localLogEndOffset());
+        byte[] stored = kvTablet.getRocksDBKv().get(key);
+        assertThat(stored).hasSize(KvValueLayout.TAGGED.rowPayloadOffset());
+        assertThat(KvValueLayout.TAGGED.readValueTag(MemorySegment.wrap(stored)))
+                .isEqualTo((long) row[2]);
+        assertThat(kvTablet.multiGet(Collections.singletonList(key)).get(0).toByteArray())
+                .isEqualTo(
+                        ValueEncoder.encodeValue(
+                                (short) 1, compactedRow(schema.getRowType(), row)));
+        kvTablet.putAsLeader(kvRecordBatchFactory.ofRecords(records.ofRecord(key, null)), null);
+        assertThat(kvTablet.multiGetFromBufferOrKv(Collections.singletonList(key)).get(0)).isNull();
+        flushAndWait(kvTablet, logTablet.localLogEndOffset());
+        assertThat(kvTablet.multiGet(Collections.singletonList(key)).get(0)).isNull();
+    }
+
+    private byte[] key(TableInfo info, Object[] row) {
+        return KeyEncoder.ofPrimaryKeyEncoder(
+                        info.getRowType(),
+                        info.getPhysicalPrimaryKeys(),
+                        info.getTableConfig(),
+                        info.isDefaultBucketKey())
+                .encodeKey(compactedRow(info.getRowType(), row));
     }
 }

@@ -20,7 +20,6 @@ package org.apache.fluss.server.kv;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
-import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.LogFormat;
@@ -29,6 +28,7 @@ import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.metrics.Gauge;
 import org.apache.fluss.metrics.MetricNames;
@@ -1086,7 +1086,14 @@ final class KvManagerTest {
                 logTablet,
                 KvFormat.COMPACTED,
                 schemaGetter,
-                new TableConfig(new Configuration()),
+                TableInfo.of(
+                        tablePath,
+                        tableBucket.getTableId(),
+                        1,
+                        TestData.DATA1_TABLE_DESCRIPTOR_PK,
+                        "file:///tmp/remote",
+                        1L,
+                        1L),
                 DEFAULT_COMPRESSION,
                 null);
     }

@@ -219,14 +219,12 @@ public final class KvWriteProcessor {
             byte[] value =
                     mutation.changeType == ChangeType.DELETE
                             ? null
-                            : stateValueEncoder.encodeValue(
-                                    new BinaryValue(
-                                            (short)
-                                                    (mutation.namespace == KvNamespace.DATA
-                                                            ? schemaId
-                                                            : mutation.namespace.schemaId()),
-                                            encoding.encodeRow(mutation.row)),
-                                    startOffset + i);
+                            : encoding.encodeValue(
+                                    mutation.row,
+                                    (short)
+                                            (mutation.namespace == KvNamespace.DATA
+                                                    ? schemaId
+                                                    : mutation.namespace.schemaId()));
             keys.add(KvPreWriteBuffer.Key.of(key));
             values.add(value);
             bytes += key.length + (value == null ? 0L : value.length);
@@ -623,6 +621,7 @@ public final class KvWriteProcessor {
             throws Exception {
         return stateAccessor.lookup(
                 localStateKey,
+                primaryKey,
                 valueDecoder,
                 historicalValueLookup == null
                         ? null

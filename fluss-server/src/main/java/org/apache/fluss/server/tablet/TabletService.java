@@ -135,6 +135,7 @@ import org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetAndMetadata;
 import org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetTableConfig;
 import org.apache.fluss.server.utils.ServerRpcMessageUtils;
 import org.apache.fluss.server.zk.ZooKeeperClient;
+import org.apache.fluss.utils.ByteArraySlice;
 
 import javax.annotation.Nullable;
 
@@ -1134,11 +1135,16 @@ public final class TabletService extends RpcServiceBase
             boolean appendedAny = false;
             while (context.isValid()
                     && (!appendedAny || builder.sizeInBytes() < effectiveBatchSize)) {
-                byte[] value = context.currentValue();
-                builder.append(
-                        value,
-                        context.getKvValueLayout().valueBodyOffset(),
-                        context.getKvValueLayout().valueBodyLength(value.length));
+                if (context.requiresKeyReconstruction()) {
+                    ByteArraySlice value = context.currentValueBody();
+                    builder.append(value.array(), value.offset(), value.length());
+                } else {
+                    byte[] value = context.currentValue();
+                    builder.append(
+                            value,
+                            context.getKvValueLayout().valueBodyOffset(),
+                            context.getKvValueLayout().valueBodyLength(value.length));
+                }
                 context.advance();
                 appendedAny = true;
             }

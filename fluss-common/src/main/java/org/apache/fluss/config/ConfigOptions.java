@@ -29,6 +29,7 @@ import org.apache.fluss.metadata.LakeLookupMode;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.MergeEngineType;
 import org.apache.fluss.row.encode.KvKeyLayout;
+import org.apache.fluss.row.encode.KvValueEncoding;
 import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
 import org.apache.fluss.utils.ArrayUtils;
 
@@ -2171,6 +2172,12 @@ public class ConfigOptions {
                     .enumType(KvKeyLayout.class)
                     .defaultValue(KvKeyLayout.PLAIN)
                     .withDescription("Fixed internal layout for KV keys and WAL records.");
+
+    public static final ConfigOption<KvValueEncoding> TABLE_KV_VALUE_ENCODING =
+            key("table.kv.value-encoding")
+                    .enumType(KvValueEncoding.class)
+                    .defaultValue(KvValueEncoding.FULL_ROW)
+                    .withDescription("Fixed internal selection of fields persisted in KV values.");
 
     public static final ConfigOption<KvFormat> TABLE_KV_FORMAT =
             key("table.kv.format")

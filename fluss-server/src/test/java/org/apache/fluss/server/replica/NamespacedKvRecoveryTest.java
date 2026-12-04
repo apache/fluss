@@ -28,6 +28,7 @@ import org.apache.fluss.remote.RemoteLogSegment;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvNamespace;
+import org.apache.fluss.row.encode.KvValueEncoding;
 import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.server.TabletManagerBase;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
@@ -44,6 +45,8 @@ import org.apache.fluss.types.RowType;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.time.Duration;
@@ -128,10 +131,32 @@ class NamespacedKvRecoveryTest extends ReplicaTestBase {
         verifyNamespacedRecovery(snapshotDir, true, false, true);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"wal", "snapshot", "remote", "uncommitted"})
+    void testKeyExcludedRecovery(String source, @TempDir File snapshotDir) throws Exception {
+        verifyNamespacedRecovery(
+                snapshotDir,
+                !source.equals("wal"),
+                source.equals("remote"),
+                source.equals("uncommitted"),
+                KvValueEncoding.KEY_EXCLUDED);
+    }
+
     private void verifyNamespacedRecovery(
             File snapshotDir, boolean snapshot, boolean remote, boolean pending) throws Exception {
+        verifyNamespacedRecovery(snapshotDir, snapshot, remote, pending, KvValueEncoding.FULL_ROW);
+    }
+
+    private void verifyNamespacedRecovery(
+            File snapshotDir,
+            boolean snapshot,
+            boolean remote,
+            boolean pending,
+            KvValueEncoding encoding)
+            throws Exception {
         Map<String, String> properties = new HashMap<>();
         properties.put(ConfigOptions.TABLE_KV_KEY_LAYOUT.key(), "NAMESPACED");
+        properties.put(ConfigOptions.TABLE_KV_VALUE_ENCODING.key(), encoding.name());
         properties.put(ConfigOptions.TABLE_LOG_FORMAT.key(), "COMPACTED");
         properties.put(ConfigOptions.TABLE_TIERED_LOG_LOCAL_SEGMENTS.key(), "1");
         registerTableInZkClient(
@@ -246,19 +271,16 @@ class NamespacedKvRecoveryTest extends ReplicaTestBase {
                                 DataTestUtils.compactedRow(
                                         progress.schema().getRowType(), new Object[] {1, 0L}))
                         .value();
-        BinaryValue value =
-                new ValueDecoder(
-                                new TestingSchemaGetter(0, progress.schema()),
-                                info.getTableConfig().getKvFormat(),
-                                tablet.getKvValueLayout())
-                        .decodeValue(stored);
-        assertThat(value.row.getLong(1)).isEqualTo(pending ? 30L : 20L);
+        byte offset = (byte) (pending ? 30 : 20);
+        assertThat(stored)
+                .isEqualTo(
+                        encoding == KvValueEncoding.KEY_EXCLUDED
+                                ? new byte[] {0, 0, 0, offset}
+                                : new byte[] {0, 0, 0, 1, offset});
         BinaryValue currentData =
-                new ValueDecoder(
-                                new TestingSchemaGetter(info.getSchemaId(), DATA1_SCHEMA_PK),
-                                info.getTableConfig().getKvFormat(),
-                                tablet.getKvValueLayout())
+                new ValueDecoder(info, new TestingSchemaGetter(info.getSchemaId(), DATA1_SCHEMA_PK))
                         .decodeValue(
+                                keys.encodeKey(GenericRow.of(pending ? 3 : 2, null)),
                                 tablet.lookupInternal(data, GenericRow.of(pending ? 3 : 2, null))
                                         .value());
         assertThat(currentData.row.getString(1).toString()).isEqualTo(pending ? "pending" : "new");

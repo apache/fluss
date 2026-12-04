@@ -18,17 +18,17 @@
 package org.apache.fluss.server.log;
 
 import org.apache.fluss.config.ConfigOptions;
-import org.apache.fluss.config.Configuration;
-import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.LogTestBase;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.record.TestingSchemaGetter;
+import org.apache.fluss.server.TabletManagerBase;
 import org.apache.fluss.server.kv.KvManager;
 import org.apache.fluss.server.kv.KvTablet;
 import org.apache.fluss.server.metrics.group.TestingMetricGroups;
@@ -276,8 +276,7 @@ final class DroppedTableRecoveryTest extends LogTestBase {
         log2.flush(false);
 
         // Create KV tablets
-        TableConfig tableConfig =
-                new TableConfig(Configuration.fromMap(DATA1_TABLE_DESCRIPTOR.getProperties()));
+        TableInfo tableInfo = TabletManagerBase.getTableInfo(zkClient, tablePath);
         KvTablet kvTablet1 =
                 kvManager.getOrCreateKv(
                         PhysicalTablePath.of(tablePath),
@@ -285,7 +284,7 @@ final class DroppedTableRecoveryTest extends LogTestBase {
                         log1,
                         KvFormat.COMPACTED,
                         new TestingSchemaGetter(new SchemaInfo(DATA1_SCHEMA_PK, 0)),
-                        tableConfig,
+                        tableInfo,
                         DEFAULT_COMPRESSION,
                         null);
         KvTablet kvTablet2 =
@@ -295,7 +294,7 @@ final class DroppedTableRecoveryTest extends LogTestBase {
                         log2,
                         KvFormat.COMPACTED,
                         new TestingSchemaGetter(new SchemaInfo(DATA1_SCHEMA_PK, 0)),
-                        tableConfig,
+                        tableInfo,
                         DEFAULT_COMPRESSION,
                         null);
 
@@ -368,8 +367,7 @@ final class DroppedTableRecoveryTest extends LogTestBase {
         log.flush(false);
 
         // Create KV tablet
-        TableConfig tableConfig =
-                new TableConfig(Configuration.fromMap(DATA1_TABLE_DESCRIPTOR.getProperties()));
+        TableInfo tableInfo = TabletManagerBase.getTableInfo(zkClient, tablePath);
         KvTablet kvTablet =
                 kvManager.getOrCreateKv(
                         partitionedTablePath,
@@ -377,7 +375,7 @@ final class DroppedTableRecoveryTest extends LogTestBase {
                         log,
                         KvFormat.COMPACTED,
                         new TestingSchemaGetter(new SchemaInfo(DATA1_SCHEMA, 0)),
-                        tableConfig,
+                        tableInfo,
                         DEFAULT_COMPRESSION,
                         null);
 

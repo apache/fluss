@@ -606,6 +606,23 @@ class TableDescriptorValidationTest {
     }
 
     @Test
+    void testInternalValueEncodingCannotBeSelectedOrAltered() {
+        String key = ConfigOptions.TABLE_KV_VALUE_ENCODING.key();
+        TableDescriptor descriptor =
+                TestData.DATA1_TABLE_DESCRIPTOR_PK.withProperties(
+                        Collections.singletonMap(key, "KEY_EXCLUDED"));
+        assertThatThrownBy(() -> validate(descriptor, null))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("reserved for internal tables");
+        assertThatThrownBy(
+                        () ->
+                                TableDescriptorValidation.validateAlterTableProperties(
+                                        plainTableInfo(), Collections.singleton(key)))
+                .isInstanceOf(InvalidAlterTableException.class)
+                .hasMessageContaining(key);
+    }
+
+    @Test
     void testAlterValueLayoutVersionFails() {
         TableInfo currentTable = plainTableInfo();
 
