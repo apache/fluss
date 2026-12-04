@@ -949,6 +949,9 @@ public class MetadataManager {
                                 reg.getPartitionId(),
                                 reg.getRemoteDataDir(),
                                 oldBucketCount);
+                if (reg.isFrozen()) {
+                    updatedReg = updatedReg.withFrozen();
+                }
                 backfills.put(
                         partitionName,
                         new ZooKeeperClient.VersionedData<>(
@@ -1411,6 +1414,28 @@ public class MetadataManager {
         }
     }
 
+    boolean dropFrozenPartition(
+            TablePath tablePath,
+            String partitionName,
+            long expectedTableId,
+            long expectedPartitionId,
+            int expectedCoordinatorZkVersion) {
+        try {
+            return zookeeperClient.deleteFrozenPartitionIfMatches(
+                    tablePath,
+                    partitionName,
+                    expectedTableId,
+                    expectedPartitionId,
+                    expectedCoordinatorZkVersion);
+        } catch (Exception e) {
+            throw new FlussRuntimeException(
+                    String.format(
+                            "Fail to delete frozen partition '%s' from zookeeper for table %s.",
+                            partitionName, tablePath),
+                    e);
+        }
+    }
+
     Optional<PartitionRegistration> getOptionalPartitionRegistration(
             TablePath tablePath, String partitionName) {
         try {
@@ -1420,6 +1445,30 @@ public class MetadataManager {
                     String.format(
                             "Fail to get partition '%s' of table %s from zookeeper.",
                             tablePath, partitionName),
+                    e);
+        }
+    }
+
+    Optional<PartitionRegistration> markPartitionFrozen(
+            TablePath tablePath,
+            String partitionName,
+            long expectedTableId,
+            long expectedPartitionId,
+            int expectedTableVersion,
+            int expectedCoordinatorZkVersion) {
+        try {
+            return zookeeperClient.markPartitionFrozen(
+                    tablePath,
+                    partitionName,
+                    expectedTableId,
+                    expectedPartitionId,
+                    expectedTableVersion,
+                    expectedCoordinatorZkVersion);
+        } catch (Exception e) {
+            throw new FlussRuntimeException(
+                    String.format(
+                            "Fail to mark partition '%s' of table %s as frozen.",
+                            partitionName, tablePath),
                     e);
         }
     }

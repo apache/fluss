@@ -22,6 +22,7 @@ import org.apache.fluss.exception.BulkLoadStateException;
 import org.apache.fluss.exception.BulkLoadTargetWithdrawnException;
 import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.exception.NotCoordinatorLeaderException;
+import org.apache.fluss.exception.PartitionFrozenException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.SchemaNotExistException;
 import org.apache.fluss.exception.TableNotExistException;
@@ -695,6 +696,9 @@ public final class BulkLoadManager {
         }
 
         PartitionRegistration registration = partition.data();
+        if (registration.isFrozen()) {
+            throw new PartitionFrozenException("The partition is frozen for retention deletion.");
+        }
         int bucketCount =
                 registration.getBucketCountOrDefault(table.bucketCount, table.bucketCountEpoch);
         if (bucketCount != target.bucketCount

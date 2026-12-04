@@ -73,6 +73,7 @@ import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.apache.fluss.utils.PartitionUtils.generateAutoPartition;
 import static org.apache.fluss.utils.PartitionUtils.generateAutoPartitionTime;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
+import static org.apache.fluss.utils.Preconditions.checkState;
 import static org.apache.fluss.utils.concurrent.LockUtils.inLock;
 
 /**
@@ -96,6 +97,7 @@ public class AutoPartitionManager implements AutoCloseable {
     private final RemoteDirDynamicLoader remoteDirDynamicLoader;
     private final ReplicaCapacityController replicaCapacityController;
     private final Clock clock;
+    private volatile @Nullable LakeAwarePartitionDropManager lakeAwarePartitionDropManager;
 
     private final long periodicInterval;
     private final AtomicBoolean isClosed = new AtomicBoolean(false);
@@ -480,6 +482,7 @@ public class AutoPartitionManager implements AutoCloseable {
             }
 
             dropPartitions(
+                    tableInfo,
                     tablePath,
                     tableInfo.getPartitionKeys(),
                     now,
@@ -606,6 +609,7 @@ public class AutoPartitionManager implements AutoCloseable {
     }
 
     private void dropPartitions(
+            TableInfo tableInfo,
             TablePath tablePath,
             List<String> partitionKeys,
             Instant currentInstant,
@@ -650,11 +654,12 @@ public class AutoPartitionManager implements AutoCloseable {
             if (HISTORICAL_PARTITION_VALUE.equals(entry.getKey())) {
                 continue;
             }
-            dropPartitions(tablePath, partitionKeys, iterator, entry);
+            dropPartitions(tableInfo, tablePath, partitionKeys, iterator, entry);
         }
     }
 
     private void dropPartitions(
+            TableInfo tableInfo,
             TablePath tablePath,
             List<String> partitionKeys,
             Iterator<Map.Entry<String, Set<String>>> iterator,
@@ -666,10 +671,18 @@ public class AutoPartitionManager implements AutoCloseable {
             dropIterator = entry.getValue().iterator();
         }
 
+        if (lakeAwarePartitionDropManager != null) {
+            dropIterator.forEachRemaining(
+                    name -> lakeAwarePartitionDropManager.tryDrop(tableInfo, name));
+            return;
+        }
         boolean deletionFailed = false;
         while (dropIterator.hasNext()) {
             String partitionName = dropIterator.next();
             try {
+                checkState(
+                        !tableInfo.getTableConfig().isDataLakeEnabled(),
+                        "Lake-aware partition drop manager is required for lake tables.");
                 metadataManager.dropPartition(
                         tablePath,
                         ResolvedPartitionSpec.fromPartitionName(partitionKeys, partitionName),
@@ -728,6 +741,28 @@ public class AutoPartitionManager implements AutoCloseable {
                                                     : new HashSet<>(partitionSet)));
                     return snapshot;
                 });
+    }
+
+    void setLakeAwarePartitionDropManager(LakeAwarePartitionDropManager manager) {
+        this.lakeAwarePartitionDropManager = manager;
+    }
+
+    boolean isExpired(TableInfo table, String partitionName) {
+        AutoPartitionStrategy strategy = table.getTableConfig().getAutoPartitionStrategy();
+        if (!table.isAutoPartitioned()
+                || strategy.numToRetain() < 0
+                || HISTORICAL_PARTITION_VALUE.equals(partitionName)) {
+            return false;
+        }
+        String earliest =
+                generateAutoPartitionTime(
+                        ZonedDateTime.ofInstant(
+                                Instant.ofEpochMilli(clock.milliseconds()),
+                                strategy.timeZone().toZoneId()),
+                        -strategy.numToRetain(),
+                        strategy.timeUnit(),
+                        strategy);
+        return extractAutoPartitionValue(table, partitionName).compareTo(earliest) < 0;
     }
 
     @Override

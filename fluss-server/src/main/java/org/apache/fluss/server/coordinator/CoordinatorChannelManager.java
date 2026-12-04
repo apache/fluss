@@ -21,6 +21,7 @@ import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.TabletServerNotAvailableException;
 import org.apache.fluss.metrics.MetricNames;
 import org.apache.fluss.metrics.groups.MetricGroup;
 import org.apache.fluss.rpc.RpcClient;
@@ -215,6 +216,24 @@ public class CoordinatorChannelManager {
             int receiveServerId,
             NotifyLeaderAndIsrRequest notifyLeaderAndIsrRequest,
             BiConsumer<NotifyLeaderAndIsrResponse, ? super Throwable> responseConsumer) {
+        if (notifyLeaderAndIsrRequest.getNotifyBucketsLeaderReqsList().stream()
+                .anyMatch(bucket -> bucket.hasFrozen() && bucket.isFrozen())) {
+            boolean enqueued =
+                    enqueueRequest(
+                            receiveServerId,
+                            ApiKeys.NOTIFY_LEADER_AND_ISR,
+                            notifyLeaderAndIsrRequest.getCoordinatorEpoch(),
+                            gateway -> gateway.notifyLeaderAndIsr(notifyLeaderAndIsrRequest),
+                            responseConsumer);
+            if (!enqueued) {
+                responseConsumer.accept(
+                        null,
+                        new TabletServerNotAvailableException(
+                                "No control channel for frozen partition check on server "
+                                        + receiveServerId));
+            }
+            return;
+        }
         sendRequest(
                 receiveServerId,
                 notifyLeaderAndIsrRequest,

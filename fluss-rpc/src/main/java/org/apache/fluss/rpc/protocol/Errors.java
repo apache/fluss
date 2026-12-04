@@ -81,6 +81,7 @@ import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.exception.OperationNotAttemptedException;
 import org.apache.fluss.exception.OutOfOrderSequenceException;
 import org.apache.fluss.exception.PartitionAlreadyExistsException;
+import org.apache.fluss.exception.PartitionFrozenException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.RebalanceFailureException;
 import org.apache.fluss.exception.RecordTooLargeException;
@@ -343,7 +344,9 @@ public enum Errors {
     BULK_LOAD_TARGET_WITHDRAWN(
             86, "BulkLoad target has been withdrawn.", BulkLoadTargetWithdrawnException::new),
     BULK_LOAD_INCOMPLETE(
-            87, "BulkLoad transaction is incomplete.", BulkLoadIncompleteException::new);
+            87, "BulkLoad transaction is incomplete.", BulkLoadIncompleteException::new),
+    PARTITION_FROZEN(
+            88, "The partition is frozen for retention deletion.", PartitionFrozenException::new);
 
     private static final Logger LOG = LoggerFactory.getLogger(Errors.class);
 

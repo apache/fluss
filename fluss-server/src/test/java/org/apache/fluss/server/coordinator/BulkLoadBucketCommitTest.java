@@ -29,6 +29,7 @@ import org.apache.fluss.exception.InvalidBulkLoadSnapshotException;
 import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.exception.NotCoordinatorLeaderException;
+import org.apache.fluss.exception.PartitionFrozenException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.KvSnapshotFileMetadata;
@@ -80,6 +81,7 @@ import org.apache.fluss.server.coordinator.event.CoordinatorEvent;
 import org.apache.fluss.server.coordinator.event.CoordinatorEventManager;
 import org.apache.fluss.server.coordinator.event.DeadTabletServerEvent;
 import org.apache.fluss.server.coordinator.lease.KvSnapshotLeaseManager;
+import org.apache.fluss.server.coordinator.remote.RemoteDirDynamicLoader;
 import org.apache.fluss.server.coordinator.statemachine.BucketState;
 import org.apache.fluss.server.coordinator.statemachine.ReplicaState;
 import org.apache.fluss.server.entity.AdjustIsrResultForBucket;
@@ -201,6 +203,7 @@ class BulkLoadBucketCommitTest {
     private CoordinatorEventProcessor publicationProcessor;
     private KvSnapshotLeaseManager publicationLeases;
     private TestCoordinatorChannelManager publicationChannel;
+    private AutoPartitionManager publicationAutoPartitionManager;
     private final FlussScheduler publicationScheduler = new FlussScheduler(1);
 
     private FlussClusterExtension cluster;
@@ -381,6 +384,7 @@ class BulkLoadBucketCommitTest {
             publicationScheduler.shutdown();
             publicationLeases.close();
             publicationChannel.close();
+            publicationAutoPartitionManager.close();
         }
         if (cluster != null) {
             cluster.close();
@@ -1290,6 +1294,54 @@ class BulkLoadBucketCommitTest {
         assertThat(client.getTableBucketSnapshot(bucket, snapshotId)).isEmpty();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testFrozenPartitionRejectsPreparedImportPublication(boolean afterValidation)
+            throws Exception {
+        start(partitionedDescriptor(), "p1");
+        allocate();
+        uploadSnapshot(snapshotId, offset);
+        CompletableFuture<CoordinatorEvent> publication = new CompletableFuture<>();
+        CompletableFuture<Void> preparedCommit =
+                afterValidation
+                        ? manager.commitBucketSnapshot(
+                                LOAD_ID, bucket, snapshots, publication::complete)
+                        : null;
+        CoordinatorEvent preparedEvent =
+                afterValidation ? publication.get(30, TimeUnit.SECONDS) : null;
+        assertThat(
+                        client.markPartitionFrozen(
+                                TABLE,
+                                "p1",
+                                bucket.getTableId(),
+                                bucket.getPartitionId(),
+                                client.getTableWithVersion(TABLE).get().zkVersion(),
+                                client.getCurrentEpoch().getCoordinatorEpochZkVersion()))
+                .isPresent();
+        assertThatThrownBy(
+                        () ->
+                                coordinator
+                                        .allocateBulkLoadBucketSnapshot(allocateRequest)
+                                        .get(30, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(PartitionFrozenException.class);
+        if (afterValidation) {
+            cluster.getCoordinatorServer()
+                    .getCoordinatorEventProcessor()
+                    .getCoordinatorEventManager()
+                    .put(preparedEvent);
+            assertThatThrownBy(() -> preparedCommit.get(30, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(KeeperException.BadVersionException.class);
+        } else {
+            assertThatThrownBy(
+                            () ->
+                                    coordinator
+                                            .commitBulkLoadBucketSnapshot(commitRequest)
+                                            .get(30, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(PartitionFrozenException.class);
+        }
+        assertThat(client.getTableBucketSnapshot(bucket, snapshotId)).isEmpty();
+    }
+
     // Run the real publication handler with no online replicas when testing durable state
     // independently of notification delivery (or injecting a fault in the publishing ZK session).
     private CoordinatorEventManager startPublicationProcessor(
@@ -1312,19 +1364,26 @@ class BulkLoadBucketCommitTest {
                         TestingMetricGroups.COORDINATOR_METRICS);
         publicationChannel = new TestCoordinatorChannelManager();
         publicationScheduler.startup();
+        MetadataManager metadata =
+                new MetadataManager(
+                        publisher, conf, new LakeCatalogDynamicLoader(conf, null, true));
+        ReplicaCapacityController capacity = new ReplicaCapacityController(conf, cache);
+        publicationAutoPartitionManager =
+                new AutoPartitionManager(
+                        cache, metadata, new RemoteDirDynamicLoader(conf), conf, capacity);
         publicationProcessor =
                 new CoordinatorEventProcessor(
                         publisher,
                         cache,
                         publicationChannel,
                         context,
-                        new ReplicaCapacityController(conf, cache),
-                        null,
+                        capacity,
+                        publicationAutoPartitionManager,
                         null,
                         TestingMetricGroups.COORDINATOR_METRICS,
                         conf,
                         io,
-                        null,
+                        metadata,
                         publicationLeases,
                         publicationScheduler,
                         SystemClock.getInstance());

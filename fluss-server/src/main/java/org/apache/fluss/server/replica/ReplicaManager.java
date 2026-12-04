@@ -128,6 +128,7 @@ import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
 import org.apache.fluss.server.zk.data.TableRegistration;
+import org.apache.fluss.server.zk.data.lake.LakeTable;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocator;
 import org.apache.fluss.utils.ByteArraySlice;
@@ -160,6 +161,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -254,6 +256,11 @@ public class ReplicaManager implements ServerReconfigurable {
     private final ScannerManager scannerManager;
 
     private final HistoricalPartitionManager historicalPartitionManager;
+    // Guarded by replicaStateChangeLock. One remote read per table, with per-instance application.
+    private final Map<Long, CompletableFuture<CachedFrozenLakeProgress>> frozenLakeRefreshes =
+            new HashMap<>();
+    private final Map<Long, CachedFrozenLakeProgress> frozenLakeProgress = new HashMap<>();
+    private final Map<Long, Long> lakeNotificationVersions = new HashMap<>();
 
     public ReplicaManager(
             Configuration conf,
@@ -393,7 +400,6 @@ public class ReplicaManager implements ServerReconfigurable {
 
     public void startup() {
         historicalPartitionManager.startup(scheduler);
-
         // start up ISR expiration thread.
         // A follower can log behind leader for up tp configOptions#LOG_REPLICA_MAX_LAG_TIME x 1.5
         // before it is removed from ISR.
@@ -1453,6 +1459,10 @@ public class ReplicaManager implements ServerReconfigurable {
 
     private void applyLakeTableOffset(TableBucket tb, LakeBucketOffset lakeBucketOffset) {
         Replica replica = getReplicaOrException(tb);
+        if (frozenLakeRefreshes.containsKey(tb.getTableId())
+                || frozenLakeProgress.containsKey(tb.getTableId())) {
+            lakeNotificationVersions.merge(tb.getTableId(), 1L, Long::sum);
+        }
         LogTablet logTablet = replica.getLogTablet();
         logTablet.updateLakeTableSnapshotId(lakeBucketOffset.getSnapshotId());
         lakeBucketOffset.getLogStartOffset().ifPresent(logTablet::updateLakeLogStartOffset);
@@ -1490,6 +1500,7 @@ public class ReplicaManager implements ServerReconfigurable {
                         .map(NotifyLeaderAndIsrData::getTableBucket)
                         .collect(Collectors.toSet()));
 
+        Map<PhysicalTablePath, Boolean> frozenPartitions = new HashMap<>();
         for (NotifyLeaderAndIsrData data : replicasToBeLeader) {
             TableBucket tb = data.getTableBucket();
             try {
@@ -1497,10 +1508,24 @@ public class ReplicaManager implements ServerReconfigurable {
                 // register replica to remote log manager first.
                 remoteLogManager.registerReplica(replica);
 
-                // Load the latest lake progress before leader activation. Historical KV recovery
-                // requires its lake log end offset, while failures remain best effort for normal
-                // replicas.
-                if (replica.isDataLakeEnabled()) {
+                // check the partition frozen status
+                PhysicalTablePath tablePath = data.getPhysicalTablePath();
+                Boolean isFrozen = frozenPartitions.get(tablePath);
+                if (data.isFrozen()) {
+                    isFrozen = true;
+                }
+                if (isFrozen == null) {
+                    isFrozen =
+                            !replica.isHistoricalPartition()
+                                    && tb.getPartitionId() != null
+                                    && isPartitionFrozen(tablePath);
+                    frozenPartitions.put(tablePath, isFrozen);
+                }
+
+                // Frozen leaders must recover lake progress even if no new commits arrive.
+                // Historical KV recovery also requires its lake log end offset.
+                if (replica.isDataLakeEnabled()
+                        && replica.requiresLeaderActivation(data.getLeaderEpoch())) {
                     updateWithLakeTableSnapshot(replica);
                 }
                 // An import always advances the leader epoch. Observe that publication before
@@ -1518,11 +1543,15 @@ public class ReplicaManager implements ServerReconfigurable {
                                     + " is not yet visible for "
                                     + tb);
                 }
-                replica.makeLeader(data);
+                replica.makeLeader(data, isFrozen);
 
                 // start the remote log tiering tasks for leaders
                 remoteLogManager.startLogTiering(replica);
-                result.put(tb, new NotifyLeaderAndIsrResultForBucket(tb));
+                boolean safeToDrop = replica.isSafeToDrop();
+                result.put(tb, new NotifyLeaderAndIsrResultForBucket(tb, safeToDrop));
+                if (isFrozen && !safeToDrop) {
+                    refreshFrozenLakeProgress(replica, data.getLeaderEpoch());
+                }
             } catch (Exception e) {
                 LOG.error("Error make replica {} to leader", tb, e);
                 result.put(
@@ -1531,7 +1560,131 @@ public class ReplicaManager implements ServerReconfigurable {
         }
     }
 
-    // NOTE: This method can be removed when fetchFromLake is deprecated
+    private void refreshFrozenLakeProgress(Replica replica, int leaderEpoch) {
+        long tableId = replica.getTableBucket().getTableId();
+        CompletableFuture<CachedFrozenLakeProgress> refresh = frozenLakeRefreshes.get(tableId);
+        if (refresh == null) {
+            long notificationVersion = lakeNotificationVersions.getOrDefault(tableId, 0L);
+            CachedFrozenLakeProgress previous = frozenLakeProgress.get(tableId);
+            refresh = new CompletableFuture<>();
+            frozenLakeRefreshes.put(tableId, refresh);
+            CompletableFuture<CachedFrozenLakeProgress> captured = refresh;
+            CompletableFuture<CachedFrozenLakeProgress> loaded;
+            try {
+                loaded =
+                        CompletableFuture.supplyAsync(
+                                () -> {
+                                    try {
+                                        LakeTable descriptor =
+                                                zkClient.getLakeTable(tableId).orElse(null);
+                                        if (descriptor == null) {
+                                            return null;
+                                        }
+                                        if (previous != null
+                                                && descriptor.equals(previous.descriptor)) {
+                                            return previous;
+                                        }
+                                        LakeTableSnapshot snapshot =
+                                                descriptor.getOrReadLatestTableSnapshot();
+                                        return snapshot == null
+                                                ? null
+                                                : new CachedFrozenLakeProgress(
+                                                        descriptor, snapshot);
+                                    } catch (Exception e) {
+                                        throw new CompletionException(e);
+                                    }
+                                },
+                                ioExecutor);
+            } catch (RuntimeException e) {
+                loaded = FutureUtils.completedExceptionally(e);
+            }
+            loaded.whenComplete(
+                    (progress, failure) ->
+                            inLock(
+                                    replicaStateChangeLock,
+                                    () -> {
+                                        frozenLakeRefreshes.remove(tableId, captured);
+                                        if (failure != null) {
+                                            LOG.warn(
+                                                    "Failed to refresh lake progress for frozen table {}; will retry.",
+                                                    tableId,
+                                                    failure);
+                                        } else if (progress != null
+                                                && notificationVersion
+                                                        == lakeNotificationVersions.getOrDefault(
+                                                                tableId, 0L)) {
+                                            frozenLakeProgress.put(tableId, progress);
+                                        }
+                                        captured.complete(
+                                                failure == null
+                                                                && notificationVersion
+                                                                        == lakeNotificationVersions
+                                                                                .getOrDefault(
+                                                                                        tableId, 0L)
+                                                        ? progress
+                                                        : null);
+                                    }));
+        }
+        refresh.thenAccept(
+                progress ->
+                        inLock(
+                                replicaStateChangeLock,
+                                () -> {
+                                    if (progress == null
+                                            || progress != frozenLakeProgress.get(tableId)
+                                            || getReplica(replica.getTableBucket())
+                                                    instanceof NoneReplica) {
+                                        return;
+                                    }
+                                    // Reject callbacks for a stopped/recreated replica even if its
+                                    // epoch was reused.
+                                    if (!(getReplica(replica.getTableBucket())
+                                                    instanceof OnlineReplica)
+                                            || getReplicaOrException(replica.getTableBucket())
+                                                    != replica
+                                            || (progress.applied.get(replica.getTableBucket())
+                                                            == replica
+                                                    && Integer.valueOf(leaderEpoch)
+                                                            .equals(
+                                                                    progress.appliedEpochs.get(
+                                                                            replica
+                                                                                    .getTableBucket())))) {
+                                        return;
+                                    }
+                                    Optional<Long> offset =
+                                            progress.snapshot.getLogEndOffset(
+                                                    replica.getTableBucket());
+                                    if (offset.isPresent()
+                                            && replica.applyFrozenLakeProgress(
+                                                    leaderEpoch,
+                                                    progress.snapshot.getSnapshotId(),
+                                                    offset.get())) {
+                                        progress.applied.put(replica.getTableBucket(), replica);
+                                        progress.appliedEpochs.put(
+                                                replica.getTableBucket(), leaderEpoch);
+                                    }
+                                }));
+    }
+
+    private static final class CachedFrozenLakeProgress {
+        private final LakeTable descriptor;
+        private final LakeTableSnapshot snapshot;
+        private final Map<TableBucket, Replica> applied = new HashMap<>();
+        private final Map<TableBucket, Integer> appliedEpochs = new HashMap<>();
+
+        private CachedFrozenLakeProgress(LakeTable descriptor, LakeTableSnapshot snapshot) {
+            this.descriptor = descriptor;
+            this.snapshot = snapshot;
+        }
+    }
+
+    private boolean isPartitionFrozen(PhysicalTablePath tablePath) throws Exception {
+        return zkClient.getPartition(tablePath.getTablePath(), tablePath.getPartitionName())
+                .map(PartitionRegistration::isFrozen)
+                .orElse(false);
+    }
+
+    // Restore the committed progress needed by historical recovery and frozen bucket lake tiering.
     private void updateWithLakeTableSnapshot(Replica replica) throws Exception {
         TableBucket tb = replica.getTableBucket();
         try {
@@ -1554,9 +1707,8 @@ public class ReplicaManager implements ServerReconfigurable {
             }
         } catch (Exception e) {
             if (replica.isHistoricalPartition()) {
-                // Historical recovery uses the lake offset as its durable base and replays the
-                // retained WAL from that offset. Reject leader activation if the latest lake
-                // progress cannot be loaded, instead of rebuilding local KV from stale state.
+                // Frozen buckets may never receive another lake update; retry recovery rather
+                // than waiting indefinitely. Historical recovery also requires a durable base.
                 throw e;
             }
             // Lake commit cleanup can race with this best-effort refresh and remove the
@@ -2410,6 +2562,17 @@ public class ReplicaManager implements ServerReconfigurable {
         if (replica instanceof OnlineReplica) {
             Replica replicaToDelete = ((OnlineReplica) replica).getReplica();
             if (deleteLocal) {
+                CachedFrozenLakeProgress progress = frozenLakeProgress.get(tb.getTableId());
+                if (progress != null) {
+                    progress.applied.remove(tb);
+                    progress.appliedEpochs.remove(tb);
+                    if (progress.applied.isEmpty()) {
+                        frozenLakeProgress.remove(tb.getTableId(), progress);
+                        if (!frozenLakeRefreshes.containsKey(tb.getTableId())) {
+                            lakeNotificationVersions.remove(tb.getTableId());
+                        }
+                    }
+                }
                 if (allReplicas.remove(tb) != null) {
                     serverMetricGroup.removeTableBucketMetricGroup(
                             replicaToDelete.getPhysicalTablePath().getTablePath(), tb);

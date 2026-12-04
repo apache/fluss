@@ -28,11 +28,24 @@ import org.apache.fluss.rpc.protocol.ApiError;
  */
 public class NotifyLeaderAndIsrResultForBucket extends ResultForBucket {
 
+    private final boolean safeToDrop;
+
     public NotifyLeaderAndIsrResultForBucket(TableBucket tableBucket) {
+        this(tableBucket, false);
+    }
+
+    public NotifyLeaderAndIsrResultForBucket(TableBucket tableBucket, boolean safeToDrop) {
         super(tableBucket);
+        this.safeToDrop = safeToDrop;
+    }
+
+    /** Whether the current frozen leader confirmed committed lake coverage. */
+    public boolean isSafeToDrop() {
+        return safeToDrop;
     }
 
     public NotifyLeaderAndIsrResultForBucket(TableBucket tableBucket, ApiError error) {
         super(tableBucket, error);
+        this.safeToDrop = false;
     }
 }
