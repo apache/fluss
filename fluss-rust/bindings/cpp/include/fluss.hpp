@@ -1304,7 +1304,7 @@ struct ConsumerOffsetOptions {
     /// Must be positive when enabled; ignored when disabled.
     uint64_t auto_commit_interval_ms{5000};
     /// Start for buckets without a commit: earliest, latest or none (poll error).
-    std::string offset_reset{"earliest"};
+    std::string auto_offset_reset{"earliest"};
 };
 
 struct ConsumerOffset {
@@ -1815,9 +1815,12 @@ class Connection {
     bool Available() const;
 
     Result GetAdmin(Admin& out);
+    /// Creates a handle with a positive deadline for consumer offset and group operations.
+    Result GetAdmin(uint64_t request_timeout_ms, Admin& out);
     Result GetTable(const TablePath& table_path, Table& out);
 
    private:
+    Result GetAdminImpl(uint64_t request_timeout_ms, Admin& out);
     void Destroy() noexcept;
     ffi::Connection* conn_{nullptr};
 };
@@ -1845,14 +1848,15 @@ class Admin {
     Result GetTableInfo(const TablePath& table_path, TableInfo& out);
 
     /// Queries all visible saved offsets; unauthorized source tables are omitted.
-    Result ListConsumerOffsets(const std::string& group_id, std::vector<CommittedOffset>& out);
+    Result ListConsumerGroupOffsets(const std::string& group_id, std::vector<CommittedOffset>& out);
     /// Stop consumers before altering/deleting offsets; unknown outcomes must not be retried
     /// blindly.
-    OffsetCommitResult AlterConsumerOffsets(const std::string& group_id,
-                                            const std::vector<ConsumerOffset>& offsets);
-    OffsetCommitResult DeleteConsumerOffsets(const std::string& group_id,
-                                             const std::vector<TableBucket>& buckets);
+    OffsetCommitResult AlterConsumerGroupOffsets(const std::string& group_id,
+                                                 const std::vector<ConsumerOffset>& offsets);
+    OffsetCommitResult DeleteConsumerGroupOffsets(const std::string& group_id,
+                                                  const std::vector<TableBucket>& buckets);
     Result ListConsumerGroups(std::vector<std::string>& out);
+    /// Returns an error if any group fails; out retains the individual group results.
     Result DeleteConsumerGroups(const std::vector<std::string>& groups,
                                 std::vector<ConsumerGroupDeleteResult>& out);
     /// Queries saved next offsets across tables without moving a scanner. Missing commits
@@ -2406,7 +2410,7 @@ class LogScanner {
     /// Commits current next positions. Process all returned records first.
     OffsetCommitResult CommitSync();
     /// Resolves this group's positions on poll. Buckets without a commit use the group's
-    /// offset_reset policy.
+    /// auto_offset_reset policy.
     Result SubscribeFromCommitted(const std::vector<TableBucket>& buckets);
     /// Submits an automatic commit if due and waits for pending commits up to the group timeout.
     /// Use CommitSync() before Close() to confirm the final positions.
@@ -2486,7 +2490,7 @@ class RecordBatchLogScanner {
     /// outcome.
     OffsetCommitResult CommitSync();
     /// Resolves this group's positions on poll. Buckets without a commit use the group's
-    /// offset_reset policy.
+    /// auto_offset_reset policy.
     Result SubscribeFromCommitted(const std::vector<TableBucket>& buckets);
     /// Submits an automatic commit if due and waits for pending commits up to the group timeout.
     /// Use CommitSync() before Close() to confirm the final positions.

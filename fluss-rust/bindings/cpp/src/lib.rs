@@ -123,7 +123,7 @@ mod ffi {
         timeout_ms: u64,
         auto_commit_enabled: bool,
         auto_commit_ms: u64,
-        offset_reset: String,
+        auto_offset_reset: String,
     }
     struct FfiConsumerOffset {
         table_id: i64,
@@ -496,7 +496,7 @@ mod ffi {
         // Connection
         fn new_connection(config: &FfiConfig) -> FfiPtrResult;
         unsafe fn delete_connection(conn: *mut Connection);
-        fn get_admin(self: &Connection) -> FfiPtrResult;
+        fn get_admin(self: &Connection, request_timeout_ms: u64) -> FfiPtrResult;
         fn get_table(self: &Connection, table_path: &FfiTablePath) -> FfiPtrResult;
 
         // Admin
@@ -917,13 +917,13 @@ mod ffi {
             self: &LogScanner,
             buckets: Vec<FfiConsumerOffset>,
         ) -> FfiResult;
-        fn list_consumer_offsets(self: &Admin, group_id: &str) -> FfiConsumerOffsetsResult;
-        fn alter_consumer_offsets(
+        fn list_consumer_group_offsets(self: &Admin, group_id: &str) -> FfiConsumerOffsetsResult;
+        fn alter_consumer_group_offsets(
             self: &Admin,
             group_id: &str,
             offsets: Vec<FfiConsumerOffset>,
         ) -> FfiConsumerOffsetsResult;
-        fn delete_consumer_offsets(
+        fn delete_consumer_group_offsets(
             self: &Admin,
             group_id: &str,
             buckets: Vec<FfiConsumerOffset>,
@@ -1379,8 +1379,15 @@ unsafe fn delete_connection(conn: *mut Connection) {
 }
 
 impl Connection {
-    fn get_admin(&self) -> ffi::FfiPtrResult {
-        let admin_result = self.inner.get_admin();
+    fn get_admin(&self, request_timeout_ms: u64) -> ffi::FfiPtrResult {
+        let admin_result = if request_timeout_ms == 0 {
+            self.inner.get_admin()
+        } else {
+            self.inner
+                .get_admin_with_request_timeout(std::time::Duration::from_millis(
+                    request_timeout_ms,
+                ))
+        };
 
         match admin_result {
             Ok(admin) => {

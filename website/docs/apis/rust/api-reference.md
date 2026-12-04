@@ -216,7 +216,7 @@ scanner.commit_sync().await?;
 
 | Method | Contract |
 | --- | --- |
-| `subscribe_from_committed(bucket_id)` / `subscribe_partition_from_committed(partition_id, bucket_id)` / `subscribe_buckets_from_committed(buckets)` | On poll, resume each bucket at this group’s saved offset, or use `ConsumerGroupOptions::offset_reset` when it has none: `ConsumerOffsetReset::Earliest` (default), `Latest`, or `None` to fail the poll. Lookup errors propagate. |
+| `subscribe_from_committed(bucket_id)` / `subscribe_partition_from_committed(partition_id, bucket_id)` / `subscribe_buckets_from_committed(buckets)` | On poll, resume each bucket at this group’s saved offset, or use `ConsumerGroupOptions::auto_offset_reset` when it has none: `ConsumerOffsetReset::Earliest` (default), `Latest`, or `None` to fail the poll. Lookup errors propagate. |
 | `admin.get_consumer_offsets(group_id, buckets).await` | Query saved positions across tables independently of a scanner. Missing commits are `None`, distinct from zero; any bucket error fails the query. |
 | `commit_sync().await` | Commit the explicit start position even before the first poll. After polling, commit the next position, including ranges skipped by the filter. Prefetch is excluded. Process all returned records first. |
 | `commit_offsets_sync(offsets).await` | Commit explicit next offsets for this scanner's table, with optional metadata. Use for partially processed poll results. |
@@ -260,7 +260,7 @@ returning. Check each callback: confirming offset 150 does not imply an earlier 
 succeeded. To hand off a bucket, stop submitting on the old scanner, check the final commit
 and callback results, then close it before starting the replacement.
 
-The commit timeout (30 seconds by default) starts at submission and includes queueing, discovery
+Set the scanner's offset request timeout with `ConsumerGroupOptions::new(group).with_request_timeout(duration)` (default 30 seconds). It also bounds each latest-offset lookup and metadata refresh; a later poll can retry a failed lookup. The commit deadline starts at submission and includes queueing, discovery
 and retries. Application callbacks run inline; keep them short. If no attempt started writing,
 the expired commit is rejected and cannot be sent later. Close waits for pending results, delivers callbacks, and reports a drain timeout.
 Check the callbacks even if close succeeds: draining a failed commit does not make it succeed.
@@ -289,12 +289,14 @@ that dispatch work to another thread should use explicit commits after that work
 | Admin method | Contract |
 | --- | --- |
 | `list_consumer_groups()` | Fans out to all current TabletServers, deduplicates visible groups, and fails if a server cannot be queried. This is not a transactional snapshot during owner movement. |
-| `list_consumer_offsets(group)` | Returns all saved offsets visible to the caller; unauthorized source tables are omitted. Requires group DESCRIBE. |
-| `alter_consumer_offsets(group, offsets)` | Sets or rewinds explicit next offsets across tables, with metadata and per-bucket results. Requires group READ and source table READ. |
-| `delete_consumer_offsets(group, buckets)` | Deletes selected entries, including entries for dropped tables; missing entries succeed. Requires group WRITE. Returns per-bucket results. |
+| `list_consumer_group_offsets(group)` | Returns all saved offsets visible to the caller; unauthorized source tables are omitted. Requires group DESCRIBE. |
+| `alter_consumer_group_offsets(group, offsets)` | Sets or rewinds explicit next offsets across tables, with metadata and per-bucket results. Requires group READ and source table READ. |
+| `delete_consumer_group_offsets(group, buckets)` | Deletes selected entries, including entries for dropped tables; missing entries succeed. Requires group WRITE. Returns per-bucket results. |
 | `delete_consumer_groups(groups)` | Validates all IDs first, then deletes each distinct group and its offsets once. Missing groups succeed. Requires group DROP; returns a result for every group. |
 
-For Admin mutations, check each returned bucket or group result even when the request succeeds.
+Use `connection.get_admin_with_request_timeout(duration)?` to set the deadline for this handle's consumer group operations, including discovery and retries. The default Admin uses 30 seconds. This does not change scanner timeouts or unrelated Admin calls.
+
+For alter, `.await?` succeeds only when every bucket succeeds. On partial failure, `OffsetCommitError::BucketFailures` contains all bucket outcomes. For either delete operation, check `.await?.is_ok()` for aggregate success, or inspect `outcomes` by bucket or group.
 
 Stop consumers before resetting or deleting their offsets: these operations do not fence concurrent
 writers, and later commits can recreate deleted groups. Mutation failures distinguish rejection

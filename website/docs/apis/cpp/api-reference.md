@@ -265,15 +265,17 @@ server. It does not commit while the application is processing. If workers proce
 parallel, keep automatic commits disabled and explicitly commit processed offsets. `Close` drains
 pending commits and submits a periodic commit only if due. Use `CommitSync` to confirm the final positions.
 
-For buckets with no saved position, `options.offset_reset` accepts `"earliest"` (default),
+The group's `timeout_ms` bounds commits, committed-position recovery, and each latest lookup (default 30000). For Admin offset operations, use `connection.GetAdmin(request_timeout_ms, admin)` to set a separate deadline for that handle.
+
+For buckets with no saved position, `options.auto_offset_reset` accepts `"earliest"` (default),
 `"latest"`, or `"none"` to return an error. A lookup or authorization failure does not trigger this fallback.
 
 | Admin method | Use |
 | --- | --- |
-| `ListConsumerGroups` / `ListConsumerOffsets` | List visible groups or all visible saved positions for one group. |
+| `ListConsumerGroups` / `ListConsumerGroupOffsets` | List visible groups or all visible saved positions for one group. |
 | `GetConsumerOffsets` | Query selected buckets. A missing position has no value. |
-| `AlterConsumerOffsets` / `DeleteConsumerOffsets` | Reset or remove selected positions. Check `OffsetCommitResult::Ok()` and inspect failed buckets. |
-| `DeleteConsumerGroups` | Delete groups and their offsets. Check the request result and each returned group result. |
+| `AlterConsumerGroupOffsets` / `DeleteConsumerGroupOffsets` | Reset or remove selected positions. Check `OffsetCommitResult::Ok()` and inspect failed buckets. |
+| `DeleteConsumerGroups` | Delete groups and their offsets. The return status fails if any group fails; inspect the output for each group. |
 
 Stop writers to the group's offsets before resetting or deleting positions. A later commit can recreate them.
 

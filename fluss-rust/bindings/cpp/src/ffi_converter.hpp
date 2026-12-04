@@ -36,7 +36,7 @@ inline ffi::FfiConsumerGroupOptions to_ffi_group_options(const ConsumerGroupOpti
             group->timeout_ms,
             options.auto_commit_enabled,
             options.auto_commit_interval_ms,
-            rust::String(options.offset_reset)};
+            rust::String(options.auto_offset_reset)};
 }
 
 /// Flattened view of an `ARRAY<ARRAY<...<scalar>>>` element type, used by the

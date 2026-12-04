@@ -170,7 +170,7 @@ impl ffi::FfiConsumerGroupOptions {
             timeout: Duration::from_millis(self.timeout_ms),
             auto_commit_enabled: self.auto_commit_enabled,
             auto_commit_interval: Duration::from_millis(self.auto_commit_ms),
-            offset_reset: self.offset_reset.parse()?,
+            auto_offset_reset: self.auto_offset_reset.parse()?,
         })
     }
 }
@@ -200,8 +200,11 @@ fn commit_offsets(
 }
 
 impl Admin {
-    pub(super) fn list_consumer_offsets(&self, group_id: &str) -> ffi::FfiConsumerOffsetsResult {
-        match RUNTIME.block_on(self.inner.list_consumer_offsets(group_id)) {
+    pub(super) fn list_consumer_group_offsets(
+        &self,
+        group_id: &str,
+    ) -> ffi::FfiConsumerOffsetsResult {
+        match RUNTIME.block_on(self.inner.list_consumer_group_offsets(group_id)) {
             Ok(offsets) => ffi::FfiConsumerOffsetsResult::success(
                 offsets
                     .into_iter()
@@ -213,14 +216,14 @@ impl Admin {
             }
         }
     }
-    pub(super) fn alter_consumer_offsets(
+    pub(super) fn alter_consumer_group_offsets(
         &self,
         group_id: &str,
         values: Vec<ffi::FfiConsumerOffset>,
     ) -> ffi::FfiConsumerOffsetsResult {
         let result = RUNTIME.block_on(async {
             self.inner
-                .alter_consumer_offsets(
+                .alter_consumer_group_offsets(
                     group_id,
                     commit_offsets(values).map_err(OffsetCommitError::Rejected)?,
                 )
@@ -228,15 +231,16 @@ impl Admin {
         });
         commit_response(result)
     }
-    pub(super) fn delete_consumer_offsets(
+    pub(super) fn delete_consumer_group_offsets(
         &self,
         group_id: &str,
         values: Vec<ffi::FfiConsumerOffset>,
     ) -> ffi::FfiConsumerOffsetsResult {
         let buckets: Vec<_> = values.iter().map(bucket).collect();
-        match RUNTIME.block_on(self.inner.delete_consumer_offsets(group_id, &buckets)) {
+        match RUNTIME.block_on(self.inner.delete_consumer_group_offsets(group_id, &buckets)) {
             Ok(results) => ffi::FfiConsumerOffsetsResult::success(
                 results
+                    .outcomes
                     .into_iter()
                     .map(|(bucket, result)| {
                         let (result, unknown) = deletion_status(result);
@@ -274,6 +278,7 @@ impl Admin {
             Ok(groups) => ffi::FfiConsumerGroupsResult {
                 result: ok_result(),
                 groups: groups
+                    .outcomes
                     .into_iter()
                     .map(|(group_id, result)| {
                         let (result, unknown) = deletion_status(result);

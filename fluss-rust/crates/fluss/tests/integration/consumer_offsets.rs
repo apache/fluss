@@ -399,7 +399,9 @@ async fn arrow_commits_track_delivered_batches_and_explicit_seek_positions() {
 #[tokio::test]
 async fn admin_manages_offsets_across_tables() {
     let connection = connection().await;
-    let admin = connection.get_admin().unwrap();
+    let admin = connection
+        .get_admin_with_request_timeout(Duration::from_secs(10))
+        .unwrap();
     let (first, a) = log_table(&connection).await;
     let (second, b) = log_table(&connection).await;
     let group = format!("admin-{}", a.table_id());
@@ -407,7 +409,7 @@ async fn admin_manages_offsets_across_tables() {
     // Admin rewinds and updates metadata across tables in one commit request.
     success(
         admin
-            .alter_consumer_offsets(
+            .alter_consumer_group_offsets(
                 &group,
                 HashMap::from([
                     (
@@ -430,15 +432,16 @@ async fn admin_manages_offsets_across_tables() {
             .unwrap(),
     );
     assert!(admin.list_consumer_groups().await.unwrap().contains(&group));
-    let saved = admin.list_consumer_offsets(&group).await.unwrap();
+    let saved = admin.list_consumer_group_offsets(&group).await.unwrap();
     assert_eq!(saved[&a].offset, 1);
     assert_eq!(saved[&a].metadata.as_deref(), Some(""));
     assert_eq!(saved[&b].offset, 3);
     let deleted = admin
-        .delete_consumer_offsets(&group, std::slice::from_ref(&a))
+        .delete_consumer_group_offsets(&group, std::slice::from_ref(&a))
         .await
         .unwrap();
-    assert!(deleted[&a].is_ok());
+    assert!(deleted.is_ok());
+    assert!(deleted.outcomes[&a].is_ok());
     assert_eq!(
         admin.get_consumer_offsets(&group, &buckets).await.unwrap()[&a],
         None
@@ -449,17 +452,25 @@ async fn admin_manages_offsets_across_tables() {
             .await
             .is_err()
     );
-    assert_eq!(admin.list_consumer_offsets(&group).await.unwrap().len(), 1);
+    assert_eq!(
+        admin
+            .list_consumer_group_offsets(&group)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
     for _ in 0..2 {
         let deleted = admin
             .delete_consumer_groups(&[group.clone(), group.clone()])
             .await
             .unwrap();
-        assert!(deleted[&group].is_ok());
+        assert!(deleted.is_ok());
+        assert!(deleted.outcomes[&group].is_ok());
     }
     assert!(
         admin
-            .list_consumer_offsets(&group)
+            .list_consumer_group_offsets(&group)
             .await
             .unwrap()
             .is_empty()
@@ -482,7 +493,7 @@ async fn reset_policy_only_applies_to_missing_commits() {
         let scanner = table
             .new_scan()
             .with_consumer_group(ConsumerGroupOptions {
-                offset_reset: policy,
+                auto_offset_reset: policy,
                 auto_commit_enabled: false,
                 ..ConsumerGroupOptions::new(&group)
             })
@@ -519,7 +530,7 @@ async fn reset_policy_only_applies_to_missing_commits() {
             .unwrap();
             success(scanner.commit_sync().await.unwrap());
             assert_eq!(
-                admin.list_consumer_offsets(&group).await.unwrap()[&a].offset,
+                admin.list_consumer_group_offsets(&group).await.unwrap()[&a].offset,
                 8
             );
         }

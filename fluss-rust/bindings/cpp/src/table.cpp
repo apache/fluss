@@ -2470,21 +2470,22 @@ Result Admin::GetConsumerOffsets(const std::string& group_id,
     return read_committed_offsets(response, out);
 }
 
-Result Admin::ListConsumerOffsets(const std::string& group_id, std::vector<CommittedOffset>& out) {
+Result Admin::ListConsumerGroupOffsets(const std::string& group_id,
+                                       std::vector<CommittedOffset>& out) {
     out.clear();
     if (!Available()) return utils::make_client_error("Admin not available");
-    auto response = admin_->list_consumer_offsets(group_id);
+    auto response = admin_->list_consumer_group_offsets(group_id);
     return read_committed_offsets(response, out);
 }
-OffsetCommitResult Admin::AlterConsumerOffsets(const std::string& group_id,
-                                               const std::vector<ConsumerOffset>& offsets) {
+OffsetCommitResult Admin::AlterConsumerGroupOffsets(const std::string& group_id,
+                                                    const std::vector<ConsumerOffset>& offsets) {
     if (!Available()) return {utils::make_client_error("Admin not available"), false, {}};
-    return commit_result(admin_->alter_consumer_offsets(group_id, commit_values(offsets)));
+    return commit_result(admin_->alter_consumer_group_offsets(group_id, commit_values(offsets)));
 }
-OffsetCommitResult Admin::DeleteConsumerOffsets(const std::string& group_id,
-                                                const std::vector<TableBucket>& buckets) {
+OffsetCommitResult Admin::DeleteConsumerGroupOffsets(const std::string& group_id,
+                                                     const std::vector<TableBucket>& buckets) {
     if (!Available()) return {utils::make_client_error("Admin not available"), false, {}};
-    return commit_result(admin_->delete_consumer_offsets(group_id, offset_buckets(buckets)));
+    return commit_result(admin_->delete_consumer_group_offsets(group_id, offset_buckets(buckets)));
 }
 Result Admin::ListConsumerGroups(std::vector<std::string>& out) {
     out.clear();
@@ -2505,8 +2506,9 @@ Result Admin::DeleteConsumerGroups(const std::vector<std::string>& groups,
     auto result = utils::from_ffi_result(response.result);
     if (result.Ok())
         for (const auto& group : response.groups) {
-            out.push_back(
-                {std::string(group.group_id), utils::from_ffi_result(group.result), group.unknown});
+            auto item_result = utils::from_ffi_result(group.result);
+            if (result.Ok() && !item_result.Ok()) result = item_result;
+            out.push_back({std::string(group.group_id), std::move(item_result), group.unknown});
         }
     return result;
 }

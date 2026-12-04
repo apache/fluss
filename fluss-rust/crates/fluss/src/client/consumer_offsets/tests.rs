@@ -86,16 +86,20 @@ fn response_validation_keeps_missing_offsets_and_partial_failures_distinct() {
     ));
 }
 
-enum Reply {
+pub(crate) enum Reply {
+    AckAfter {
+        received: tokio::sync::oneshot::Sender<()>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    },
     BucketErrors(Vec<(i32, FlussError)>),
     Reject(i32),
     Disconnect,
     Withhold,
 }
 
-struct CommitPeer {
-    group: Arc<ConsumerGroup>,
-    received: Arc<Mutex<Vec<i64>>>,
+pub(crate) struct CommitPeer {
+    pub(crate) group: Arc<ConsumerGroup>,
+    pub(crate) received: Arc<Mutex<Vec<i64>>>,
     worker: tokio::task::JoinHandle<()>,
 }
 
@@ -107,7 +111,7 @@ impl Drop for CommitPeer {
 
 impl CommitPeer {
     // Each action applies to the next commit; remaining requests are acknowledged.
-    async fn start(script: impl IntoIterator<Item = Reply>) -> Self {
+    pub(crate) async fn start(script: impl IntoIterator<Item = Reply>) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let script = Arc::new(Mutex::new(VecDeque::from_iter(script)));
@@ -153,10 +157,22 @@ impl CommitPeer {
                                         .unwrap();
                                 let table = &request.tables[0];
                                 log.lock().extend(table.buckets.iter().map(|b| b.offset));
-                                match script.lock().pop_front().unwrap_or_else(|| Reply::BucketErrors(Vec::new())) {
+                                let reply = script.lock().pop_front();
+                                let errors = match reply
+                                    .unwrap_or_else(|| Reply::BucketErrors(Vec::new()))
+                                {
+                                    Reply::AckAfter { received, release } => {
+                                        received.send(()).unwrap();
+                                        release.await.unwrap();
+                                        Ok(Vec::new())
+                                    }
+                                    Reply::BucketErrors(errors) => Ok(errors),
                                     Reply::Disconnect => break,
                                     Reply::Withhold => continue,
-                                    Reply::Reject(code) => {
+                                    Reply::Reject(code) => Err(code),
+                                };
+                                match errors {
+                                    Err(code) => {
                                         error = true;
                                         proto::ErrorResponse {
                                             error_code: code,
@@ -164,14 +180,23 @@ impl CommitPeer {
                                         }
                                         .encode_to_vec()
                                     }
-                                    Reply::BucketErrors(errors) => proto::CommitConsumerOffsetsResponse {
+                                    Ok(errors) => proto::CommitConsumerOffsetsResponse {
                                         tables: vec![proto::PbCommitConsumerOffsetsResponseTable {
                                             table_id: table.table_id,
-                                            buckets: table.buckets.iter().map(|b| proto::PbCommitConsumerOffsetsResponseBucket {
-                                                bucket_id: b.bucket_id,
-                                                error_code: errors.iter().find(|(id, _)| *id == b.bucket_id).map(|(_, e)| e.code()),
-                                                ..Default::default()
-                                            }).collect(),
+                                            buckets: table
+                                                .buckets
+                                                .iter()
+                                                .map(|b| {
+                                                    proto::PbCommitConsumerOffsetsResponseBucket {
+                                                        bucket_id: b.bucket_id,
+                                                        error_code: errors
+                                                            .iter()
+                                                            .find(|(id, _)| *id == b.bucket_id)
+                                                            .map(|(_, e)| e.code()),
+                                                        ..Default::default()
+                                                    }
+                                                })
+                                                .collect(),
                                         }],
                                     }
                                     .encode_to_vec(),
@@ -439,6 +464,54 @@ async fn timeout_before_sending_leaves_no_late_write() {
 }
 
 #[tokio::test]
+async fn expired_admin_write_is_not_dispatched_when_the_write_lock_becomes_ready() {
+    let peer = CommitPeer::start([]).await;
+    let connection = peer.connection().await;
+    tokio::time::pause();
+    let mut mutation = Box::pin(peer.group.client.alter_offsets(HashMap::from([(
+        TableBucket::new(1, 0),
+        OffsetAndMetadata::new(10),
+    )])));
+    connection
+        .with_write_lock_for_test(async {
+            assert!(mutation.as_mut().now_or_never().is_none());
+            tokio::time::advance(peer.group.request_timeout() + Duration::from_millis(1)).await;
+        })
+        .await;
+    assert!(matches!(
+        mutation.await,
+        Err(OffsetCommitError::Rejected(_))
+    ));
+    tokio::time::resume();
+    peer.commit(9).await.unwrap();
+    assert_eq!(*peer.received.lock(), [9]);
+}
+
+#[tokio::test]
+async fn admin_alter_reports_partial_failure_with_all_bucket_outcomes() {
+    let peer = CommitPeer::start([Reply::BucketErrors(vec![(
+        1,
+        FlussError::ConsumerOffsetMetadataTooLarge,
+    )])])
+    .await;
+    let a = TableBucket::new(1, 0);
+    let b = TableBucket::new(1, 1);
+    let result = peer
+        .group
+        .client
+        .alter_offsets(HashMap::from([
+            (a.clone(), OffsetAndMetadata::new(10)),
+            (b.clone(), OffsetAndMetadata::new(20)),
+        ]))
+        .await;
+    let Err(OffsetCommitError::BucketFailures(outcomes)) = result else {
+        panic!("expected partial failure");
+    };
+    assert!(matches!(outcomes[&a], OffsetCommitOutcome::Committed));
+    assert!(matches!(outcomes[&b], OffsetCommitOutcome::Rejected(_)));
+}
+
+#[tokio::test]
 async fn timeout_after_sending_guards_a_rewind() {
     let peer = CommitPeer::start([Reply::Withhold]).await;
     assert!(matches!(
@@ -536,17 +609,17 @@ async fn empty_admin_selections_complete_without_a_server() {
     );
     assert!(
         admin
-            .alter_consumer_offsets("group", HashMap::new())
+            .alter_consumer_group_offsets("group", HashMap::new())
             .await
             .unwrap()
             .is_empty()
     );
     assert!(
         admin
-            .delete_consumer_offsets("group", &[])
+            .delete_consumer_group_offsets("group", &[])
             .await
             .unwrap()
-            .is_empty()
+            .is_ok()
     );
 }
 
