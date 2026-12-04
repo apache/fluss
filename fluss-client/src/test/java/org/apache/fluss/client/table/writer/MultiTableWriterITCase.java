@@ -38,6 +38,7 @@ import org.apache.fluss.config.AutoPartitionTimeUnit;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableChange;
@@ -49,6 +50,8 @@ import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.lang.reflect.Proxy;
 import java.time.Duration;
@@ -122,13 +125,18 @@ class MultiTableWriterITCase extends ClientToServerITCaseBase {
         assertThat(actual).containsExactlyInAnyOrderElementsOf(expected);
     }
 
-    @Test
-    void testWriteLogTableToExplicitBuckets() throws Exception {
-        TablePath tp = TablePath.of("test_db", "mt_w_explicit_bucket");
+    @ParameterizedTest
+    @EnumSource(LogFormat.class)
+    void testWriteLogTableToExplicitBuckets(LogFormat format) throws Exception {
+        TablePath tp = tableNames.tablePath("test_db", "mt_w_explicit_bucket");
         long tableId =
                 createTable(
                         tp,
-                        TableDescriptor.builder().schema(LOG_SCHEMA).distributedBy(2).build(),
+                        TableDescriptor.builder()
+                                .schema(LOG_SCHEMA)
+                                .distributedBy(2)
+                                .logFormat(format)
+                                .build(),
                         false);
         waitAllReplicasReady(tableId, 2);
         int sid = currentSchemaId(tp);
@@ -153,8 +161,8 @@ class MultiTableWriterITCase extends ClientToServerITCaseBase {
 
     @Test
     void testCopyLogTableToMatchingBuckets() throws Exception {
-        TablePath source = TablePath.of("test_db", "mt_w_bucket_copy_source");
-        TablePath target = TablePath.of("test_db", "mt_w_bucket_copy_target");
+        TablePath source = tableNames.tablePath("test_db", "mt_w_bucket_copy_source");
+        TablePath target = tableNames.tablePath("test_db", "mt_w_bucket_copy_target");
         TableDescriptor descriptor =
                 TableDescriptor.builder().schema(LOG_SCHEMA).distributedBy(3).build();
         waitAllReplicasReady(createTable(source, descriptor, false), 3);
@@ -284,7 +292,7 @@ class MultiTableWriterITCase extends ClientToServerITCaseBase {
 
     @Test
     void testExplicitBucketMustMatchBucketKeyRouting() throws Exception {
-        TablePath tp = TablePath.of("test_db", "mt_w_log_bucket_mismatch");
+        TablePath tp = tableNames.tablePath("test_db", "mt_w_log_bucket_mismatch");
         long tableId =
                 createTable(
                         tp,
@@ -320,7 +328,7 @@ class MultiTableWriterITCase extends ClientToServerITCaseBase {
 
     @Test
     void testSynchronousSendFailureCompletesWriteFutureExceptionally() throws Exception {
-        TablePath tp = TablePath.of("test_db", "mt_w_send_timeout");
+        TablePath tp = tableNames.tablePath("test_db", "mt_w_send_timeout");
         long tableId =
                 createTable(
                         tp,

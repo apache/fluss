@@ -239,6 +239,15 @@ public class MetadataUpdater {
 
     /** Update the table or partition metadata info. */
     public void updatePhysicalTableMetadata(Set<PhysicalTablePath> physicalTablePaths) {
+        refreshPhysicalTableMetadata(physicalTablePaths);
+    }
+
+    /**
+     * Returns the snapshot produced by the target metadata request, or null after a retriable
+     * failure or a bootstrap-only refresh.
+     */
+    @Nullable
+    public Cluster refreshPhysicalTableMetadata(Set<PhysicalTablePath> physicalTablePaths) {
         Set<TablePath> updateTablePaths = new HashSet<>();
         Set<PhysicalTablePath> updatePartitionPath = new HashSet<>();
         for (PhysicalTablePath physicalTablePath : physicalTablePaths) {
@@ -248,7 +257,7 @@ public class MetadataUpdater {
                 updatePartitionPath.add(physicalTablePath);
             }
         }
-        updateMetadata(updateTablePaths, updatePartitionPath, null);
+        return updateMetadataWithResult(updateTablePaths, updatePartitionPath, null);
     }
 
     /** Resolves an index by its owning table generation and name. */
@@ -270,18 +279,6 @@ public class MetadataUpdater {
                                                 + " ("
                                                 + mainTableId
                                                 + ")"));
-    }
-
-    /**
-     * Refreshes one physical table and returns the snapshot produced by its metadata request.
-     * Returns null on a retriable failure or when only the bootstrap server list was refreshed.
-     */
-    @Nullable
-    public Cluster updatePhysicalTableMetadata(PhysicalTablePath physicalTablePath) {
-        return physicalTablePath.getPartitionName() == null
-                ? updateMetadataWithResult(
-                        Collections.singleton(physicalTablePath.getTablePath()), null, null)
-                : updateMetadataWithResult(null, Collections.singleton(physicalTablePath), null);
     }
 
     @VisibleForTesting

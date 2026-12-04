@@ -26,6 +26,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.BucketRescaleException;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.memory.LazyMemorySegmentPool;
 import org.apache.fluss.memory.MemorySegment;
@@ -60,10 +61,12 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -311,27 +314,53 @@ public final class RecordAccumulator {
     /** Assigns and appends a record using the layout owned by its write context. */
     public RecordAppendResult append(WriteRecord record, WriteCallback callback, Cluster cluster)
             throws Exception {
+        return append(record, callback, cluster, null);
+    }
+
+    RecordAppendResult append(
+            WriteRecord record,
+            WriteCallback callback,
+            Cluster cluster,
+            @Nullable Callable<Cluster> refreshIfBucketRejected)
+            throws Exception {
         PhysicalTablePath path = record.getPhysicalTablePath();
         TableInfo tableInfo = record.getTableInfo();
         BucketAndWriteBatches context =
                 writeBatches.computeIfAbsent(
                         path, k -> createBucketAndWriteBatches(tableInfo, path, cluster));
         checkAndCacheHistoricalPartitionEnabled(tableInfo);
-        if (record.getBucketId() != null && context.bucketCount == null) {
-            Long partitionId = cluster.getPartitionId(context.targetPath).orElse(null);
-            Integer bucketCount =
-                    partitionId == null
-                            ? null
-                            : cluster.getBucketCount(TableOrPartition.ofPartition(partitionId))
-                                    .orElse(null);
-            if (bucketCount != null) {
-                // Automatic writes may have created a tentative context before the explicit write
-                // resolved metadata. Publish the actual layout before validating its bucket.
-                applyNewBucketCount(context, partitionId, bucketCount);
+        if (context.isPartitionedTable
+                && (record.getBucketId() != null || !context.hasTentativeLayout())) {
+            PhysicalTablePath target = context.targetPath;
+            Long partitionId = cluster.getPartitionId(target).orElse(null);
+            if (partitionId != null) {
+                if (context.hasTentativeLayout()) {
+                    // Resolving tentative batches can invoke a callback on this thread before
+                    // tryAppend has copied the current row into a batch.
+                    record = record.copyRow();
+                }
+                maybeUpdatePartitionLayout(context, target, partitionId, cluster);
             }
         }
+        try {
+            return appendToBatches(record, callback, cluster, context);
+        } catch (InvalidTargetBucketException e) {
+            if (refreshIfBucketRejected == null) {
+                throw e;
+            }
+            // Bucket validation precedes batch registration. Retry once with the resolved layout.
+            return append(record, callback, refreshIfBucketRejected.call());
+        }
+    }
+
+    private RecordAppendResult appendToBatches(
+            WriteRecord record,
+            WriteCallback callback,
+            Cluster cluster,
+            BucketAndWriteBatches context)
+            throws Exception {
         RecordAppendResult appendResult;
-        if (context.bucketCount == null) {
+        if (context.hasTentativeLayout()) {
             synchronized (context) {
                 appendResult = tryAppend(record, callback, cluster, context);
             }
@@ -344,17 +373,12 @@ public final class RecordAccumulator {
         }
 
         // Resolving routing may need to free batches to satisfy this allocation.
-        List<MemorySegment> memorySegments = allocateMemorySegments(record, path);
+        List<MemorySegment> memorySegments =
+                allocateMemorySegments(record, record.getPhysicalTablePath());
         try {
             RecordAppendResult result =
                     appendWithAllocatedMemory(
-                            record,
-                            callback,
-                            cluster,
-                            context,
-                            newBatchAssignment.bucketId,
-                            newBatchAssignment.bucketCount,
-                            memorySegments);
+                            record, callback, cluster, context, newBatchAssignment, memorySegments);
             if (result.newBatchCreated) {
                 memorySegments = Collections.emptyList();
             }
@@ -523,28 +547,28 @@ public final class RecordAccumulator {
         // registered as incomplete first and rejects the switch, or batch creation observes the
         // historical target.
         synchronized (existing) {
-            if (existing.targetPath.equals(targetPath)) {
-                existing.partitionId = targetPartitionId;
-                return;
-            }
-            if (!existing.isHistoricalWriteTarget() && resolvedTarget.isHistoricalWriteTarget()) {
-                if (hasIncompleteBatchFor(originalPath)) {
-                    throw new FlussRuntimeException(
-                            String.format(
-                                    "Cannot route writes for %s to %s while this writer has "
-                                            + "incomplete writes to %s.",
-                                    originalPath, targetPath, existing.targetPath));
+            if (!existing.targetPath.equals(targetPath)) {
+                if (!existing.isHistoricalWriteTarget()
+                        && resolvedTarget.isHistoricalWriteTarget()) {
+                    if (hasIncompleteBatchFor(originalPath)) {
+                        throw new FlussRuntimeException(
+                                String.format(
+                                        "Cannot route writes for %s to %s while this writer has "
+                                                + "incomplete writes to %s.",
+                                        originalPath, targetPath, existing.targetPath));
+                    }
+                    existing.switchToHistoricalTarget(targetPath, targetPartitionId, bucketCount);
+                    return;
                 }
-                existing.switchToHistoricalTarget(targetPath, targetPartitionId);
-                existing.bucketCount = bucketCount;
-                return;
+                throw new FlussRuntimeException(
+                        String.format(
+                                "Cannot route writes for %s to %s because this writer already routed "
+                                        + "the partition to %s.",
+                                originalPath, targetPath, existing.targetPath));
             }
-
-            throw new FlussRuntimeException(
-                    String.format(
-                            "Cannot route writes for %s to %s because this writer already routed "
-                                    + "the partition to %s.",
-                            originalPath, targetPath, existing.targetPath));
+        }
+        if (!Objects.equals(existing.layout.partitionId, targetPartitionId)) {
+            applyPartitionLayout(existing, targetPath, targetPartitionId, bucketCount);
         }
     }
 
@@ -602,38 +626,43 @@ public final class RecordAccumulator {
                         writeBatches.get(originalPath),
                         "Write target for %s must exist.",
                         originalPath);
-        long originalPartitionId;
+        Long originalPartitionId;
         synchronized (writeTarget) {
+            BucketLayout original = writeTarget.layout;
             if (writeTarget.isHistoricalWriteTarget()) {
-                writeTarget.partitionId = historicalPartitionId;
+                applyPartitionLayout(
+                        writeTarget, historicalPath, historicalPartitionId, original.bucketCount);
                 return;
             }
-            // New appends observe the historical route and are marked as historical. Existing
-            // queued batches are converted below before the Sender can drain again.
-            originalPartitionId =
-                    writeTarget.switchToHistoricalTarget(historicalPath, historicalPartitionId);
+            originalPartitionId = original.partitionId;
+            writeTarget.switchToHistoricalTarget(
+                    historicalPath, historicalPartitionId, original.bucketCount);
         }
         // The caller has confirmed that no request to the original target remains in flight.
-        // Convert every queued bucket under its deque lock so append and drain cannot observe a
-        // batch between detaching its original idempotence state and marking it as historical.
-        for (Map.Entry<Integer, Deque<WriteBatch>> entry : writeTarget.batches.entrySet()) {
-            Deque<WriteBatch> deque = entry.getValue();
+        List<WriteBatch> staleBatches = new ArrayList<>();
+        for (Deque<WriteBatch> deque : writeTarget.batches.values()) {
             synchronized (deque) {
-                for (WriteBatch batch : deque) {
-                    if (idempotenceManager.idempotenceEnabled() && batch.hasBatchSequence()) {
-                        idempotenceManager.removeInFlightBatch(
-                                new ReadyWriteBatch(
-                                        new TableBucket(
-                                                batch.tableId(),
-                                                originalPartitionId,
-                                                entry.getKey()),
-                                        batch));
+                for (Iterator<WriteBatch> iterator = deque.iterator(); iterator.hasNext(); ) {
+                    WriteBatch batch = iterator.next();
+                    if (batch.isHistoricalPartition()) {
+                        continue;
+                    }
+                    if (batch.partitionId() != null
+                            && !Objects.equals(batch.partitionId(), originalPartitionId)) {
+                        // Only the most recent incarnation is eligible for the historical handoff.
+                        iterator.remove();
+                        staleBatches.add(batch);
+                        continue;
+                    }
+                    if (batch.hasBatchSequence()) {
+                        removeInFlightBatch(batch);
                         batch.resetWriterState(NO_WRITER_ID, NO_BATCH_SEQUENCE);
                     }
-                    batch.rerouteToHistoricalPartition();
+                    batch.rerouteToHistoricalPartition(historicalPartitionId);
                 }
             }
         }
+        abortRecreatedPartitionBatches(originalPath, staleBatches);
     }
 
     /** Aborts incomplete batches whose current RPC target is {@code targetPath}. */
@@ -759,9 +788,7 @@ public final class RecordAccumulator {
         }
 
         // for the partitioned tables, we need to check whether the partition is ready
-        if (bucketAndWriteBatches.bucketCount == null
-                || (bucketAndWriteBatches.isPartitionedTable
-                        && bucketAndWriteBatches.partitionId == null)) {
+        if (bucketAndWriteBatches.hasTentativeLayout()) {
             return null;
         }
 
@@ -828,18 +855,15 @@ public final class RecordAccumulator {
             unknownLeaderTables.add(targetPath);
             return nextReadyCheckDelayMs;
         }
-        if (bucketAndWriteBatches.bucketCount == null) {
-            Integer actualBucketCount =
-                    cluster.getBucketCount(TableOrPartition.of(tableId, partitionId)).orElse(null);
-            if (actualBucketCount == null) {
+        if (partitionId != null) {
+            maybeUpdatePartitionLayout(bucketAndWriteBatches, targetPath, partitionId, cluster);
+            if (bucketAndWriteBatches.hasTentativeLayout()) {
                 unknownLeaderTables.add(targetPath);
                 return nextReadyCheckDelayMs;
             }
-            // Resolve both values from this snapshot. Do not cache a partition ID while its count
-            // is missing: a later snapshot may already refer to a recreated partition.
-            applyNewBucketCount(bucketAndWriteBatches, partitionId, actualBucketCount);
         }
 
+        List<WriteBatch> staleBatches = Collections.emptyList();
         Map<Integer, Deque<WriteBatch>> batches = bucketAndWriteBatches.batches;
         // Collect the queue sizes for available buckets to be used in adaptive bucket allocate.
         boolean exhausted = writerBufferPool.queued() > 0;
@@ -858,7 +882,24 @@ public final class RecordAccumulator {
                 // Deque are often empty in this path, esp with large bucket counts,
                 // so we exit early if we can.
                 WriteBatch batch = deque.peekFirst();
+                Long currentId = bucketAndWriteBatches.layout.partitionId;
+                while (batch != null
+                        && batch.tableId() == tableId
+                        && batch.partitionId() != null
+                        && currentId != null
+                        && batch.partitionId() < currentId) {
+                    if (staleBatches.isEmpty()) {
+                        staleBatches = new ArrayList<>();
+                    }
+                    staleBatches.add(deque.removeFirst());
+                    batch = deque.peekFirst();
+                }
                 if (batch == null) {
+                    continue;
+                }
+                if (batch.tableId() == tableId
+                        && !Objects.equals(batch.partitionId(), partitionId)) {
+                    unknownLeaderTables.add(targetPath);
                     continue;
                 }
 
@@ -901,42 +942,96 @@ public final class RecordAccumulator {
                             nextReadyCheckDelayMs);
         }
 
+        abortRecreatedPartitionBatches(targetPath, staleBatches);
         return nextReadyCheckDelayMs;
     }
 
-    private void applyNewBucketCount(
-            BucketAndWriteBatches context, @Nullable Long partitionId, int newBucketCount) {
-        List<WriteBatch> aborted = new ArrayList<>();
+    private void abortRecreatedPartitionBatches(PhysicalTablePath path, List<WriteBatch> batches) {
+        if (batches.isEmpty()) {
+            return;
+        }
+        PartitionNotExistException error =
+                new PartitionNotExistException(
+                        "Partition "
+                                + path
+                                + " was re-created. Queued writes to the old partition cannot be sent.");
+        // Callbacks can re-enter the writer, so complete them after releasing all deque locks.
+        for (WriteBatch batch : batches) {
+            if (batch.hasBatchSequence()) {
+                removeInFlightBatch(batch);
+            }
+            abortBatch(error, batch);
+        }
+    }
+
+    private void removeInFlightBatch(WriteBatch batch) {
+        TableBucket bucket =
+                new TableBucket(batch.tableId(), batch.partitionId(), batch.bucketId());
+        idempotenceManager.removeInFlightBatch(new ReadyWriteBatch(bucket, batch));
+    }
+
+    private void maybeUpdatePartitionLayout(
+            BucketAndWriteBatches context,
+            PhysicalTablePath path,
+            long partitionId,
+            Cluster cluster) {
+        Long currentId = context.layout.partitionId;
+        if (currentId == null || partitionId > currentId) {
+            Integer count =
+                    cluster.getBucketCount(TableOrPartition.ofPartition(partitionId)).orElse(null);
+            if (count != null) {
+                applyPartitionLayout(context, path, partitionId, count);
+            }
+        }
+    }
+
+    private void applyPartitionLayout(
+            BucketAndWriteBatches context,
+            PhysicalTablePath path,
+            long partitionId,
+            int newBucketCount) {
+        List<WriteBatch> aborted;
+        int previousCount;
         synchronized (context) {
-            if (context.bucketCount == null) {
-                boolean failBatches =
-                        context.tempBucketCount != newBucketCount
-                                && (isHashAssigner(context.bucketAssigner)
-                                        || hasOutOfRangeBatches(context, newBucketCount));
-                for (Deque<WriteBatch> deque : context.batches.values()) {
-                    synchronized (deque) {
-                        if (failBatches) {
-                            WriteBatch batch;
-                            while ((batch = deque.pollFirst()) != null) {
-                                if (batch.trySetAborted()) {
-                                    // This also releases an Arrow batch's writer without building
-                                    // it.
-                                    batch.abortRecordAppends();
-                                    aborted.add(batch);
-                                }
+            if (!context.targetPath.equals(path)) {
+                return;
+            }
+            BucketLayout previous = context.layout;
+            previousCount = previous.bucketCount;
+            if (previous.partitionId != null) {
+                // Partition IDs increase on recreation. A delayed snapshot must not restore an old
+                // layout.
+                if (partitionId > previous.partitionId) {
+                    context.layout = new BucketLayout(partitionId, newBucketCount);
+                }
+                return;
+            }
+            aborted = new ArrayList<>();
+            boolean failBatches =
+                    previousCount != newBucketCount
+                            && (isHashAssigner(context.bucketAssigner)
+                                    || hasOutOfRangeBatches(context, newBucketCount));
+            for (Deque<WriteBatch> deque : context.batches.values()) {
+                synchronized (deque) {
+                    if (failBatches) {
+                        WriteBatch batch;
+                        while ((batch = deque.pollFirst()) != null) {
+                            if (batch.trySetAborted()) {
+                                // This also releases an Arrow batch's writer without building
+                                // it.
+                                batch.abortRecordAppends();
+                                aborted.add(batch);
                             }
-                        } else {
-                            for (WriteBatch batch : deque) {
-                                batch.setBucketCount(newBucketCount);
-                            }
+                        }
+                    } else {
+                        for (WriteBatch batch : deque) {
+                            batch.setBucketLayout(partitionId, newBucketCount);
                         }
                     }
                 }
-                context.partitionId = partitionId;
-                // Publish last so the Sender can drain only after every queued batch agrees
-                // with the resolved layout.
-                context.bucketCount = newBucketCount;
             }
+            // Publish after all tentative batches agree with the resolved layout.
+            context.layout = new BucketLayout(partitionId, newBucketCount);
         }
 
         if (!aborted.isEmpty()) {
@@ -948,7 +1043,7 @@ public final class RecordAccumulator {
                                             + "temporary count were not sent. Retry the "
                                             + "failed records with the same writer to "
                                             + "use the updated bucket count.",
-                                    context.targetPath, context.tempBucketCount, newBucketCount));
+                                    context.targetPath, previousCount, newBucketCount));
             // Callbacks may retry using the resolved count. Invoke them outside the context and
             // deque locks, after detaching every incompatible batch across all bucket queues.
             for (WriteBatch batch : aborted) {
@@ -1019,12 +1114,13 @@ public final class RecordAccumulator {
             Cluster cluster,
             BucketAndWriteBatches context)
             throws Exception {
-        int bucketCount = context.routingBucketCount();
+        BucketLayout layout = context.layout;
+        int bucketCount = layout.bucketCount;
         int bucketId = assignBucket(record, cluster, context, bucketCount);
         Deque<WriteBatch> deque =
                 context.batches.computeIfAbsent(bucketId, k -> new ArrayDeque<>());
         synchronized (deque) {
-            RecordAppendResult result = tryAppend(record, callback, bucketCount, deque);
+            RecordAppendResult result = tryAppend(record, callback, layout, deque);
             if (result != null) {
                 return result;
             }
@@ -1035,7 +1131,7 @@ public final class RecordAccumulator {
                     context.bucketAssigner.assignBucket(
                             record.getBucketKey(), cluster, bucketCount);
         }
-        return new RecordAppendResult(new BucketAssignment(bucketId, bucketCount));
+        return new RecordAppendResult(new BucketAssignment(bucketId, layout));
     }
 
     private int assignBucket(
@@ -1044,22 +1140,22 @@ public final class RecordAccumulator {
         if (bucketId == null) {
             return context.bucketAssigner.assignBucket(record.getBucketKey(), cluster, bucketCount);
         }
-        checkArgument(
-                bucketId >= 0 && bucketId < bucketCount,
-                "Bucket id %s is out of range for %s with %s buckets.",
-                bucketId,
-                context.targetPath,
-                bucketCount);
+        if (bucketId < 0 || bucketId >= bucketCount) {
+            throw new InvalidTargetBucketException(
+                    String.format(
+                            "Bucket id %s is out of range for %s with %s buckets.",
+                            bucketId, context.targetPath, bucketCount));
+        }
         if (record.getBucketKey() != null) {
             int assignedBucket =
                     context.bucketAssigner.assignBucket(
                             record.getBucketKey(), cluster, bucketCount);
-            checkArgument(
-                    bucketId == assignedBucket,
-                    "Bucket id %s does not match bucket %s determined by the bucket key for %s.",
-                    bucketId,
-                    assignedBucket,
-                    context.targetPath);
+            if (bucketId != assignedBucket) {
+                throw new InvalidTargetBucketException(
+                        String.format(
+                                "Bucket id %s does not match bucket %s determined by the bucket key for %s.",
+                                bucketId, assignedBucket, context.targetPath));
+            }
         }
         return bucketId;
     }
@@ -1069,20 +1165,18 @@ public final class RecordAccumulator {
             WriteCallback callback,
             Cluster cluster,
             BucketAndWriteBatches context,
-            int bucketId,
-            int bucketCount,
+            BucketAssignment assignment,
             List<MemorySegment> segments)
             throws Exception {
         // Tentative routing resolution and historical target switches must wait for registration.
         // Resolved normal buckets append independently using only their deque locks.
-        if (context.bucketCount == null
+        if (context.hasTentativeLayout()
                 || isHistoricalPartitionEnabled(record.getPhysicalTablePath().getTablePath())) {
             synchronized (context) {
-                return appendNewBatch(
-                        record, callback, cluster, context, bucketId, bucketCount, segments);
+                return appendNewBatch(record, callback, cluster, context, assignment, segments);
             }
         }
-        return appendNewBatch(record, callback, cluster, context, bucketId, bucketCount, segments);
+        return appendNewBatch(record, callback, cluster, context, assignment, segments);
     }
 
     private RecordAppendResult appendNewBatch(
@@ -1090,20 +1184,19 @@ public final class RecordAccumulator {
             WriteCallback callback,
             Cluster cluster,
             BucketAndWriteBatches context,
-            int bucketId,
-            int bucketCount,
+            BucketAssignment assignment,
             List<MemorySegment> segments)
             throws Exception {
-        // Memory allocation runs without locks, so the count may have been resolved meanwhile.
-        int currentBucketCount = context.routingBucketCount();
-        if (bucketCount != currentBucketCount) {
-            bucketCount = currentBucketCount;
-            bucketId = assignBucket(writeRecord, cluster, context, bucketCount);
-        }
+        // Both the partition ID and its count may change while allocating memory.
+        BucketLayout layout = context.layout;
+        int bucketId =
+                assignment.layout == layout
+                        ? assignment.bucketId
+                        : assignBucket(writeRecord, cluster, context, layout.bucketCount);
         Deque<WriteBatch> deque =
                 context.batches.computeIfAbsent(bucketId, k -> new ArrayDeque<>());
         synchronized (deque) {
-            RecordAppendResult appendResult = tryAppend(writeRecord, callback, bucketCount, deque);
+            RecordAppendResult appendResult = tryAppend(writeRecord, callback, layout, deque);
             if (appendResult != null) {
                 // Somebody else found us a batch while we were allocating memory.
                 return appendResult;
@@ -1119,7 +1212,7 @@ public final class RecordAccumulator {
                     createWriteBatch(
                             writeRecord,
                             bucketId,
-                            bucketCount,
+                            layout.bucketCount,
                             tableInfo,
                             writeFormat,
                             physicalTablePath,
@@ -1127,6 +1220,7 @@ public final class RecordAccumulator {
                             schemaId,
                             isHistoricalPartition);
 
+            batch.setBucketLayout(layout.partitionId, layout.bucketCount);
             if (!batch.tryAppend(writeRecord, callback)) {
                 batch.abortRecordAppends();
                 throw new FlussRuntimeException(
@@ -1243,7 +1337,7 @@ public final class RecordAccumulator {
     private RecordAppendResult tryAppend(
             WriteRecord writeRecord,
             WriteCallback callback,
-            int bucketCount,
+            BucketLayout layout,
             Deque<WriteBatch> deque)
             throws Exception {
         if (closed) {
@@ -1252,7 +1346,9 @@ public final class RecordAccumulator {
         WriteBatch last = deque.peekLast();
         if (last != null) {
             boolean success =
-                    last.getBucketCount() == bucketCount && last.tryAppend(writeRecord, callback);
+                    last.getBucketCount() == layout.bucketCount
+                            && Objects.equals(last.partitionId(), layout.partitionId)
+                            && last.tryAppend(writeRecord, callback);
             if (!success) {
                 // The last batch is either full/closed or belongs to a different table, write
                 // format, schema, or bucket layout. Close it so the incoming record rolls over to
@@ -1316,6 +1412,9 @@ public final class RecordAccumulator {
                         first = deque.peekFirst();
                     }
                     batch = null;
+                } else if (!Objects.equals(first.partitionId(), tableBucket.getPartitionId())) {
+                    // ready() and drain() may see a different generation from a concurrent append.
+                    continue;
                 } else {
                     // TODO retry back off check.
 
@@ -1654,13 +1753,33 @@ public final class RecordAccumulator {
         }
     }
 
+    /** The requested bucket does not match the layout used to validate this append. */
+    private static final class InvalidTargetBucketException extends IllegalArgumentException {
+        private static final long serialVersionUID = 1L;
+
+        private InvalidTargetBucketException(String message) {
+            super(message);
+        }
+    }
+
     /** Routing retained only when an append needs to allocate memory for a new batch. */
     private static final class BucketAssignment {
         private final int bucketId;
+        private final BucketLayout layout;
+
+        private BucketAssignment(int bucketId, BucketLayout layout) {
+            this.bucketId = bucketId;
+            this.layout = layout;
+        }
+    }
+
+    /** Keeps the routing count and the physical partition it belongs to in one snapshot. */
+    private static final class BucketLayout {
+        @Nullable private final Long partitionId;
         private final int bucketCount;
 
-        private BucketAssignment(int bucketId, int bucketCount) {
-            this.bucketId = bucketId;
+        private BucketLayout(@Nullable Long partitionId, int bucketCount) {
+            this.partitionId = partitionId;
             this.bucketCount = bucketCount;
         }
     }
@@ -1726,22 +1845,13 @@ public final class RecordAccumulator {
     private static class BucketAndWriteBatches {
         public final boolean isPartitionedTable;
 
-        /**
-         * The temporary bucket count used for routing before the authoritative bucket count is
-         * known.
-         */
-        private final int tempBucketCount;
-
         /** The bucket assigner to assign record to bucket id for the given path. */
         private final BucketAssigner bucketAssigner;
 
         /** The physical partition used for metadata lookup, leader discovery, and write RPCs. */
         private volatile PhysicalTablePath targetPath;
 
-        /** Null until every queued batch agrees with the authoritative layout. */
-        private volatile @Nullable Integer bucketCount;
-
-        public volatile @Nullable Long partitionId;
+        private volatile BucketLayout layout;
         // Write batches for each bucket in queue.
         public final Map<Integer, Deque<WriteBatch>> batches = new CopyOnWriteMap<>();
 
@@ -1752,39 +1862,28 @@ public final class RecordAccumulator {
                 BucketAssigner bucketAssigner,
                 boolean isPartitionedTable,
                 PhysicalTablePath targetPath) {
-            this.partitionId = partitionId;
-            this.bucketCount = bucketCount;
-            this.tempBucketCount = tempBucketCount;
+            this.layout =
+                    bucketCount == null
+                            ? new BucketLayout(null, tempBucketCount)
+                            : new BucketLayout(partitionId, bucketCount);
             this.bucketAssigner = bucketAssigner;
             this.isPartitionedTable = isPartitionedTable;
             this.targetPath = targetPath;
         }
 
-        private int routingBucketCount() {
-            Integer current = bucketCount;
-            return current == null ? tempBucketCount : current;
+        private boolean hasTentativeLayout() {
+            return isPartitionedTable && layout.partitionId == null;
         }
 
         public boolean isHistoricalWriteTarget() {
             return HISTORICAL_PARTITION_VALUE.equals(targetPath.getPartitionName());
         }
 
-        /**
-         * Atomically switches the target path and partition ID to the historical partition.
-         *
-         * <p>This method must be called while the current target is still the original partition.
-         * The returned original partition ID is used to detach queued batches from their original
-         * idempotence state before rerouting them.
-         */
-        private synchronized long switchToHistoricalTarget(
-                PhysicalTablePath historicalPath, long historicalPartitionId) {
-            long originalPartitionId =
-                    checkNotNull(
-                            partitionId,
-                            "Original partition ID must be resolved before rerouting.");
+        @GuardedBy("this")
+        private void switchToHistoricalTarget(
+                PhysicalTablePath historicalPath, long historicalPartitionId, int bucketCount) {
             targetPath = historicalPath;
-            partitionId = historicalPartitionId;
-            return originalPartitionId;
+            layout = new BucketLayout(historicalPartitionId, bucketCount);
         }
     }
 }

@@ -105,6 +105,10 @@ public final class MultiTableWriteRecord {
      * Build an append record for a log table with a target bucket. If the table has bucket keys,
      * the bucket must match its bucket-key routing.
      *
+     * <p>For a partitioned table, the writer refreshes the partition layout before rejecting a
+     * bucket that is out of range or inconsistent with the bucket key. If a partition is dropped
+     * and re-created, queued writes bound to its old partition ID can fail.
+     *
      * @param tablePath target log table
      * @param row the row payload
      * @param schemaId the schema id the row was encoded against

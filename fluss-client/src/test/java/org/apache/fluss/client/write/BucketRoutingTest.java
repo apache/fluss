@@ -30,6 +30,7 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.exception.BucketRescaleException;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
@@ -46,7 +47,9 @@ import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.record.TestingSchemaGetter;
+import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.row.encode.IndexedRowEncoder;
 import org.apache.fluss.rpc.gateway.AdminReadOnlyGateway;
 import org.apache.fluss.rpc.messages.MetadataRequest;
 import org.apache.fluss.rpc.messages.MetadataResponse;
@@ -674,6 +677,133 @@ class BucketRoutingTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = {2, 4})
+    void testRecreatedPartitionKeepsQueuedAndRetriedBatchesSeparate(int newCount) throws Exception {
+        TableInfo table = tableInfo(4, false, false);
+        Cluster old = cluster(4, true);
+        Cluster recreated = cluster(newCount, true, PARTITION_ID + 1);
+        IdempotenceManager idempotence = new IdempotenceManager(true, 5, null, null);
+        idempotence.setWriterId(1L);
+        RecordAccumulator accumulator =
+                new RecordAccumulator(
+                        configuration(ConfigOptions.NoKeyAssigner.STICKY, 64 * 1024),
+                        idempotence,
+                        TestingWriterMetricGroup.newInstance(),
+                        SystemClock.getInstance());
+        CompletableFuture<Exception> retried = new CompletableFuture<>();
+        CompletableFuture<Exception> queued = new CompletableFuture<>();
+        CompletableFuture<Exception> fresh = new CompletableFuture<>();
+        try {
+            WriteFormat format = WriteFormat.COMPACTED_LOG;
+            accumulator.append(
+                    record(table, format, 0, 1).withBucket(3),
+                    (bucket, offset, error) -> retried.complete(error),
+                    old);
+            ReadyWriteBatch inFlight =
+                    accumulator
+                            .drain(old, Collections.singleton(1), Integer.MAX_VALUE)
+                            .get(1)
+                            .get(0);
+            accumulator.append(
+                    record(table, format, 0, 2).withBucket(3),
+                    (bucket, offset, error) -> queued.complete(error),
+                    old);
+            accumulator.append(
+                    record(table, format, 0, 3).withBucket(newCount - 1),
+                    (bucket, offset, error) -> fresh.complete(error),
+                    recreated);
+
+            accumulator.ready(recreated);
+            assertThat(queued.get(10, TimeUnit.SECONDS))
+                    .isInstanceOf(PartitionNotExistException.class);
+            assertThat(retried).isNotDone();
+            assertThat(accumulator.drain(old, Collections.singleton(1), Integer.MAX_VALUE))
+                    .isEmpty();
+
+            assertThat(accumulator.reEnqueue(inFlight)).isTrue();
+            accumulator.ready(recreated);
+            assertThat(retried.get(10, TimeUnit.SECONDS))
+                    .isInstanceOf(PartitionNotExistException.class);
+            assertThat(idempotence.hasInflightBatches(inFlight.tableBucket())).isFalse();
+            List<ReadyWriteBatch> batches =
+                    accumulator
+                            .drain(recreated, Collections.singleton(1), Integer.MAX_VALUE)
+                            .get(1);
+            assertThat(batches).hasSize(1);
+            ReadyWriteBatch result = batches.get(0);
+            assertThat(result.tableBucket())
+                    .isEqualTo(new TableBucket(table.getTableId(), PARTITION_ID + 1, newCount - 1));
+            assertThat(readRows(result.writeBatch(), table, format))
+                    .extracting(row -> row.getInt(1))
+                    .containsExactly(3);
+            idempotence.handleCompletedBatch(result);
+            result.writeBatch().complete();
+            accumulator.deallocate(result.writeBatch());
+            assertThat(fresh.get(10, TimeUnit.SECONDS)).isNull();
+        } finally {
+            accumulator.close();
+            accumulator.abortAllBatches(new RuntimeException("test cleanup"));
+            accumulator.destroyResources();
+        }
+    }
+
+    @Test
+    void testHistoricalRerouteSkipsRetriesFromRecreatedPartition() throws Exception {
+        TableInfo table = tableInfo(1, false, false, true);
+        Cluster original = cluster(1, true);
+        Cluster recreated = cluster(1, true, PARTITION_ID + 1);
+        PhysicalTablePath historicalPath =
+                PhysicalTablePath.of(PATH.getTablePath(), HISTORICAL_PARTITION_VALUE);
+        long historicalId = PARTITION_ID - 1;
+        Cluster historical = cluster(1, true, historicalId, historicalPath);
+        IdempotenceManager idempotence = new IdempotenceManager(true, 5, null, null);
+        idempotence.setWriterId(1L);
+        RecordAccumulator accumulator =
+                new RecordAccumulator(
+                        configuration(ConfigOptions.NoKeyAssigner.STICKY, 64 * 1024),
+                        idempotence,
+                        TestingWriterMetricGroup.newInstance(),
+                        SystemClock.getInstance());
+        CompletableFuture<Exception> retried = new CompletableFuture<>();
+        try {
+            WriteFormat format = WriteFormat.COMPACTED_LOG;
+            accumulator.append(
+                    record(table, format, 0, 1),
+                    (bucket, offset, error) -> retried.complete(error),
+                    original);
+            ReadyWriteBatch oldBatch =
+                    accumulator
+                            .drain(original, Collections.singleton(1), Integer.MAX_VALUE)
+                            .get(1)
+                            .get(0);
+            assertThat(accumulator.reEnqueue(oldBatch)).isTrue();
+            accumulator.append(
+                    record(table, format, 0, 2), (bucket, offset, error) -> {}, recreated);
+
+            // The recreated partition disappears before the sender checks either queue entry.
+            accumulator.rerouteQueuedWritesToHistorical(PATH, historicalPath, historicalId);
+            assertThat(retried).isDone();
+            assertThat(retried.get()).isInstanceOf(PartitionNotExistException.class);
+            assertThat(idempotence.hasInflightBatches(oldBatch.tableBucket())).isFalse();
+            ReadyWriteBatch rerouted =
+                    accumulator
+                            .drain(historical, Collections.singleton(1), Integer.MAX_VALUE)
+                            .get(1)
+                            .get(0);
+            assertThat(rerouted.tableBucket())
+                    .isEqualTo(new TableBucket(table.getTableId(), historicalId, 0));
+            assertThat(readRows(rerouted.writeBatch(), table, format))
+                    .extracting(row -> row.getInt(1))
+                    .containsExactly(2);
+            assertThat(accumulator.hasUnDrained()).isFalse();
+        } finally {
+            accumulator.close();
+            accumulator.abortAllBatches(new RuntimeException("test cleanup"));
+            accumulator.destroyResources();
+        }
+    }
+
     @Test
     void testExplicitBucketRejectsInvalidRouting() throws Exception {
         TableInfo noKeyTable = tableInfo(2, false, false);
@@ -765,10 +895,10 @@ class BucketRoutingTest {
     @ValueSource(booleans = {false, true})
     void testExplicitBucketResolvesExistingTentativeContext(boolean keyed) throws Exception {
         TableInfo table = tableInfo(2, keyed, false);
-        WriteFormat format = WriteFormat.COMPACTED_LOG;
+        WriteFormat format = WriteFormat.INDEXED_LOG;
         RecordAccumulator accumulator = accumulator(ConfigOptions.NoKeyAssigner.STICKY);
         CompletableFuture<Exception> firstCompletion = new CompletableFuture<>();
-        try {
+        try (IndexedRowEncoder encoder = new IndexedRowEncoder(table.getRowType())) {
             accumulator.append(
                     record(table, format, 0, 1),
                     (bucket, offset, error) -> firstCompletion.complete(error),
@@ -784,9 +914,28 @@ class BucketRoutingTest {
                     key++;
                 }
                 assertThat(key).isLessThan(256);
+                // A failure callback may encode another row with the same writer.
+                firstCompletion.thenRun(
+                        () -> {
+                            encoder.startNewRow();
+                            encoder.encodeField(0, 0);
+                            encoder.encodeField(1, 3);
+                            encoder.encodeField(
+                                    2, BinaryString.fromString(PATH.getPartitionName()));
+                            encoder.finishRow();
+                        });
             }
+            encoder.startNewRow();
+            encoder.encodeField(0, key);
+            encoder.encodeField(1, 2);
+            encoder.encodeField(2, BinaryString.fromString(PATH.getPartitionName()));
             accumulator.append(
-                    record(table, format, key, 2).withBucket(3),
+                    WriteRecord.forIndexedAppend(
+                                    table,
+                                    PATH,
+                                    encoder.finishRow(),
+                                    keyed ? new byte[] {(byte) key} : null)
+                            .withBucket(3),
                     (bucket, offset, error) -> {},
                     cluster(4, true));
 
@@ -794,6 +943,10 @@ class BucketRoutingTest {
             assertThat(explicit).hasSize(1);
             assertThat(explicit.getFirst().getBucketCount()).isEqualTo(4);
             assertThat(explicit.getFirst().bucketId()).isEqualTo(3);
+            explicit.getFirst().close();
+            assertThat(readRows(explicit.getFirst(), table, format))
+                    .extracting(row -> row.getInt(1))
+                    .containsExactly(2);
             if (keyed) {
                 assertThat(firstCompletion.get(10, TimeUnit.SECONDS))
                         .isInstanceOf(BucketRescaleException.class);
