@@ -26,6 +26,7 @@ import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.HistoricalPartitionThrottledException;
 import org.apache.fluss.exception.InvalidBucketRoutingException;
 import org.apache.fluss.exception.InvalidTableException;
+import org.apache.fluss.exception.LookupLimitExceededException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.TableNotExistException;
@@ -1319,7 +1320,7 @@ public class LookupSenderTest {
 
         // T1: create prefix query with bucketCount=4
         PrefixLookupQuery query =
-                new PrefixLookupQuery(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("prefix"), 4);
+                new PrefixLookupQuery(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("prefix"), 4, 0);
         assertThat(query.bucketCount()).isEqualTo(4);
 
         lookupSender.sendLookups(1, LookupType.PREFIX_LOOKUP, Collections.singletonList(query));
@@ -1329,6 +1330,60 @@ public class LookupSenderTest {
         PrefixLookupRequest request = receivedRequests.get(0);
         assertThat(request.getBucketsReqAt(0).hasRoutingBucketCount()).isTrue();
         assertThat(request.getBucketsReqAt(0).getRoutingBucketCount()).isEqualTo(4);
+    }
+
+    @Test
+    void testPrefixLookupsBatchByCandidateLimit() throws Exception {
+        restartLookupSenderWithoutThread(new ExponentialBackoff(10, 2, 100, 0), new ManualClock());
+        List<PrefixLookupRequest> requests = new ArrayList<>();
+        gateway.setPrefixLookupHandler(
+                request -> {
+                    requests.add(new PrefixLookupRequest().copyFrom(request));
+                    return createSuccessPrefixLookupResponse(request);
+                });
+        List<AbstractLookupQuery<?>> queries =
+                Arrays.asList(
+                        new PrefixLookupQuery(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("a"), 4, 2),
+                        new PrefixLookupQuery(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("b"), 4, 2),
+                        new PrefixLookupQuery(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("c"), 4, 3),
+                        new PrefixLookupQuery(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("d"), 4, 0));
+        lookupSender.sendLookups(1, LookupType.PREFIX_LOOKUP, queries);
+        assertThat(requests).hasSize(3);
+        Map<Integer, PrefixLookupRequest> byLimit =
+                requests.stream()
+                        .collect(
+                                Collectors.toMap(
+                                        r -> r.hasMaxCandidates() ? r.getMaxCandidates() : 0,
+                                        r -> r));
+        assertThat(byLimit.get(2).getBucketsReqAt(0).getKeysCount()).isEqualTo(2);
+        assertThat(byLimit.get(3).getBucketsReqAt(0).getKeysCount()).isEqualTo(1);
+        assertThat(byLimit.get(0).hasMaxCandidates()).isFalse();
+        for (AbstractLookupQuery<?> query : queries) {
+            assertThat(query.future()).isCompleted();
+        }
+    }
+
+    @Test
+    void testPrefixLookupOverflowFailsBucketWithoutRetry() throws Exception {
+        restartLookupSenderWithoutThread(new ExponentialBackoff(10, 2, 100, 0), new ManualClock());
+        AtomicInteger requests = new AtomicInteger();
+        gateway.setPrefixLookupHandler(
+                request -> {
+                    requests.incrementAndGet();
+                    return createFailedPrefixLookupResponse(
+                            request, new LookupLimitExceededException("candidate limit"));
+                });
+        PrefixLookupQuery first =
+                new PrefixLookupQuery(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("a"), 4, 2);
+        PrefixLookupQuery sibling =
+                new PrefixLookupQuery(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("b"), 4, 2);
+        lookupSender.sendLookups(1, LookupType.PREFIX_LOOKUP, Arrays.asList(first, sibling));
+        for (PrefixLookupQuery query : Arrays.asList(first, sibling)) {
+            assertThatThrownBy(() -> query.future().get())
+                    .hasCauseInstanceOf(LookupLimitExceededException.class);
+            assertThat(query.retries()).isZero();
+        }
+        assertThat(requests).hasValue(1);
     }
 
     // Helper methods

@@ -1442,6 +1442,7 @@ class ReplicaManagerTest extends ReplicaTestBase {
         makeLogTableAsLeader(tb3, false);
         replicaManager.prefixLookups(
                 Collections.singletonMap(tb3, Collections.singletonList(prefixKey2Bytes)),
+                0,
                 PREFIX_LOOKUP_KV_VERSION,
                 (prefixLookupResultForBuckets) -> {
                     PrefixLookupResultForBucket lookupResultForBucket =
@@ -1539,6 +1540,7 @@ class ReplicaManagerTest extends ReplicaTestBase {
                 new CompletableFuture<>();
         replicaManager.prefixLookups(
                 Collections.singletonMap(tableBucket, Collections.singletonList(keyBytes)),
+                0,
                 PREFIX_LOOKUP_KV_VERSION,
                 prefixFuture::complete);
         PrefixLookupResultForBucket prefixResult = prefixFuture.get().get(tableBucket);
@@ -2652,7 +2654,8 @@ class ReplicaManagerTest extends ReplicaTestBase {
 
         CompletableFuture<Map<TableBucket, PrefixLookupResultForBucket>> future =
                 new CompletableFuture<>();
-        replicaManager.prefixLookups(entriesPerBucket, PREFIX_LOOKUP_KV_VERSION, future::complete);
+        replicaManager.prefixLookups(
+                entriesPerBucket, 0, PREFIX_LOOKUP_KV_VERSION, future::complete);
         Map<TableBucket, PrefixLookupResultForBucket> prefixResult = future.get();
         assertThat(prefixResult.size()).isEqualTo(1);
         PrefixLookupResultForBucket resultForBucket = prefixResult.get(tb);
@@ -2774,6 +2777,7 @@ class ReplicaManagerTest extends ReplicaTestBase {
                 new CompletableFuture<>();
         replicaManager.prefixLookups(
                 Collections.singletonMap(tb, Collections.singletonList(prefixKeyBytes)),
+                0,
                 oldClientVersion,
                 prefixFuture::complete);
         PrefixLookupResultForBucket prefixResult = prefixFuture.get().get(tb);

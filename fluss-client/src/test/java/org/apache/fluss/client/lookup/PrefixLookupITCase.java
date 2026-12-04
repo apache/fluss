@@ -20,20 +20,30 @@ package org.apache.fluss.client.lookup;
 import org.apache.fluss.bucketing.BucketingFunction;
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
+import org.apache.fluss.client.FlussConnection;
 import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.InvalidRequestException;
+import org.apache.fluss.exception.LookupLimitExceededException;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.row.encode.CompactedKeyEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
+import org.apache.fluss.rpc.gateway.TabletServerGateway;
+import org.apache.fluss.rpc.messages.PbPrefixLookupReqForBucket;
+import org.apache.fluss.rpc.messages.PbPrefixLookupRespForBucket;
+import org.apache.fluss.rpc.messages.PrefixLookupRequest;
+import org.apache.fluss.rpc.messages.PrefixLookupResponse;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
@@ -95,6 +105,79 @@ class PrefixLookupITCase {
         }
         if (conn != null) {
             conn.close();
+        }
+    }
+
+    @Test
+    void testBoundedLookupThroughClientAndRpc() throws Exception {
+        try (Table table = createTable("bounded", null, 2, false, "a")) {
+            List<Object[]> values =
+                    Arrays.asList(
+                            new Object[] {1L, "a", 1L, 1L, "one"},
+                            new Object[] {1L, "a", 2L, 1L, "two"});
+            write(table, values);
+            TableInfo info = table.getTableInfo();
+            byte[] prefix =
+                    new CompactedKeyEncoder(info.getRowType(), new int[] {0}).encodeKey(row(1L));
+            int bucket = BucketingFunction.of(null).bucketing(prefix, NUM_BUCKETS);
+            TableBucket tableBucket = new TableBucket(info.getTableId(), bucket);
+            LookupClient client = ((FlussConnection) conn).getOrCreateLookupClient();
+            assertThat(
+                            client.prefixLookup(
+                                            info.getTablePath(),
+                                            tableBucket,
+                                            prefix,
+                                            NUM_BUCKETS,
+                                            2)
+                                    .get())
+                    .hasSize(2);
+            assertThatThrownBy(
+                            () ->
+                                    client.prefixLookup(
+                                                    info.getTablePath(),
+                                                    tableBucket,
+                                                    prefix,
+                                                    NUM_BUCKETS,
+                                                    1)
+                                            .get())
+                    .hasCauseInstanceOf(LookupLimitExceededException.class);
+            assertThat(
+                            client.prefixLookup(
+                                            info.getTablePath(),
+                                            tableBucket,
+                                            prefix,
+                                            NUM_BUCKETS,
+                                            0)
+                                    .get())
+                    .hasSize(2);
+            int leader = FLUSS_CLUSTER_EXTENSION.waitAndGetLeader(tableBucket);
+            TabletServerGateway gateway =
+                    FLUSS_CLUSTER_EXTENSION.newTabletServerClientForNode(leader);
+            PrefixLookupRequest batch =
+                    new PrefixLookupRequest().setTableId(info.getTableId()).setMaxCandidates(2);
+            PbPrefixLookupReqForBucket bucketRequest = batch.addBucketsReq().setBucketId(bucket);
+            bucketRequest.addKey(prefix);
+            bucketRequest.addKey(prefix);
+            PrefixLookupResponse batchResponse = gateway.prefixLookup(batch).get();
+            assertThat(batchResponse.getBucketsRespsCount()).isEqualTo(1);
+            PbPrefixLookupRespForBucket bucketResponse = batchResponse.getBucketsRespAt(0);
+            assertThat(bucketResponse.hasErrorCode()).isFalse();
+            assertThat(bucketResponse.getValueListsCount()).isEqualTo(2);
+            assertThat(bucketResponse.getValueListAt(0).getValuesCount()).isEqualTo(2);
+            assertThat(bucketResponse.getValueListAt(1).getValuesCount()).isEqualTo(2);
+            for (int i = 0; i < 2; i++) {
+                assertThat(bucketResponse.getValueListAt(1).getValueAt(i))
+                        .containsExactly(bucketResponse.getValueListAt(0).getValueAt(i));
+            }
+            for (int invalid : new int[] {0, -1}) {
+                PrefixLookupRequest request =
+                        new PrefixLookupRequest()
+                                .setTableId(info.getTableId())
+                                .setMaxCandidates(invalid);
+                request.addBucketsReq().setBucketId(bucket).addKey(prefix);
+                assertThatThrownBy(() -> gateway.prefixLookup(request).get())
+                        .hasCauseInstanceOf(InvalidRequestException.class);
+            }
         }
     }
 

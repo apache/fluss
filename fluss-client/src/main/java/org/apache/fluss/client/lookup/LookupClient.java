@@ -146,10 +146,16 @@ public class LookupClient {
         return lookup.future();
     }
 
+    /** Looks up a prefix with a per-prefix candidate limit, or 0 for an unbounded lookup. */
     public CompletableFuture<List<byte[]>> prefixLookup(
-            TablePath tablePath, TableBucket tableBucket, byte[] keyBytes, int bucketCount) {
+            TablePath tablePath,
+            TableBucket tableBucket,
+            byte[] keyBytes,
+            int bucketCount,
+            int maxCandidates) {
+        checkArgument(maxCandidates >= 0, "maxCandidates must be nonnegative.");
         PrefixLookupQuery prefixLookup =
-                new PrefixLookupQuery(tablePath, tableBucket, keyBytes, bucketCount);
+                new PrefixLookupQuery(tablePath, tableBucket, keyBytes, bucketCount, maxCandidates);
         lookupQueue.appendLookup(prefixLookup);
         return prefixLookup.future();
     }

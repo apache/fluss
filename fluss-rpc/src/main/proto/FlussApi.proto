@@ -333,6 +333,8 @@ message LookupResponse {
 message PrefixLookupRequest {
   required int64 table_id = 1;
   repeated PbPrefixLookupReqForBucket buckets_req = 2;
+  // Per-prefix positive candidate limit; absent means unbounded (v2).
+  optional int32 max_candidates = 3;
 }
 
 message PrefixLookupResponse {

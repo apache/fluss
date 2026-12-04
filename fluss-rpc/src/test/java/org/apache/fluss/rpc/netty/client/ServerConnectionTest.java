@@ -47,6 +47,8 @@ import org.apache.fluss.rpc.messages.PbApiVersion;
 import org.apache.fluss.rpc.messages.PbLookupReqForBucket;
 import org.apache.fluss.rpc.messages.PbTableMetadata;
 import org.apache.fluss.rpc.messages.PbTablePath;
+import org.apache.fluss.rpc.messages.PrefixLookupRequest;
+import org.apache.fluss.rpc.messages.PrefixLookupResponse;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
 import org.apache.fluss.rpc.messages.ProduceLogResponse;
 import org.apache.fluss.rpc.messages.PutKvRequest;
@@ -90,6 +92,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.fluss.metrics.MetricNames.CLIENT_BYTES_IN_RATE_AVG;
 import static org.apache.fluss.metrics.MetricNames.CLIENT_BYTES_IN_RATE_TOTAL;
@@ -447,6 +450,65 @@ public class ServerConnectionTest {
                 .cause()
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("cannot create engine");
+    }
+
+    @ParameterizedTest
+    @ValueSource(shorts = {0, 1})
+    void testBoundedPrefixLookupRejectedBeforeSendingToOldServer(short supportedVersion)
+            throws Exception {
+        AtomicInteger received = new AtomicInteger();
+        nettyServer.close();
+        buildNettyServer(
+                new TestingTabletGatewayService() {
+                    @Override
+                    public CompletableFuture<ApiVersionsResponse> apiVersions(
+                            ApiVersionsRequest request) {
+                        return super.apiVersions(request)
+                                .thenApply(
+                                        response -> {
+                                            for (PbApiVersion api : response.getApiVersionsList()) {
+                                                if (api.getApiKey() == ApiKeys.PREFIX_LOOKUP.id) {
+                                                    api.setMaxVersion(supportedVersion);
+                                                }
+                                            }
+                                            return response;
+                                        });
+                    }
+
+                    @Override
+                    public CompletableFuture<PrefixLookupResponse> prefixLookup(
+                            PrefixLookupRequest request) {
+                        received.incrementAndGet();
+                        return CompletableFuture.completedFuture(new PrefixLookupResponse());
+                    }
+                });
+        ServerConnection connection =
+                new ServerConnection(
+                        bootstrap,
+                        serverNode,
+                        TestingClientMetricGroup.newInstance(),
+                        clientAuthenticator,
+                        null,
+                        null,
+                        null,
+                        (con, ignore) -> {});
+        try {
+            connection.send(ApiKeys.PREFIX_LOOKUP, new PrefixLookupRequest().setTableId(1)).get();
+            assertThat(received).hasValue(1);
+            assertThatThrownBy(
+                            () ->
+                                    connection
+                                            .send(
+                                                    ApiKeys.PREFIX_LOOKUP,
+                                                    new PrefixLookupRequest()
+                                                            .setTableId(1)
+                                                            .setMaxCandidates(2))
+                                            .get())
+                    .hasCauseInstanceOf(UnsupportedVersionException.class);
+            assertThat(received).hasValue(1);
+        } finally {
+            connection.close().get();
+        }
     }
 
     @Test

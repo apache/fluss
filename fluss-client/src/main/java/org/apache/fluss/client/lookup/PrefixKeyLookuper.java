@@ -267,7 +267,7 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
         CompletableFuture<LookupResult> lookupFuture = new CompletableFuture<>();
         TableBucket tableBucket = new TableBucket(tableInfo.getTableId(), partitionId, bucketId);
         lookupClient
-                .prefixLookup(tableInfo.getTablePath(), tableBucket, prefixKeyBytes, bucketCount)
+                .prefixLookup(tableInfo.getTablePath(), tableBucket, prefixKeyBytes, bucketCount, 0)
                 .whenComplete(
                         (result, error) -> {
                             if (error != null) {

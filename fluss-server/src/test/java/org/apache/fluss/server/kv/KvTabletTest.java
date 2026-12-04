@@ -403,7 +403,7 @@ class KvTabletTest {
 
         flushAndWait(kvTablet, Long.MAX_VALUE);
         ByteArraySlice lookupValue = kvTablet.multiGet(Collections.singletonList(key)).get(0);
-        ByteArraySlice prefixLookupValue = kvTablet.prefixLookup(key).get(0);
+        ByteArraySlice prefixLookupValue = kvTablet.prefixLookup(key, 0).get(0);
         ByteArraySlice limitScanValue = kvTablet.limitScan(1).get(0);
         byte[] expectedValue =
                 ValueEncoder.encodeValue(
