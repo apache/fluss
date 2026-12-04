@@ -59,6 +59,12 @@ public class TableConfig {
         return config.get(ConfigOptions.TABLE_REPLICATION_FACTOR);
     }
 
+    /** Gets the managed RocksDB budget override, or empty to inherit the server default. */
+    public Optional<MemorySize> getRocksDBManagedMemoryMaxBudgetPerTablet() {
+        return config.getOptional(
+                ConfigOptions.TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET);
+    }
+
     /** Gets the minimum ISR override, or empty to inherit the current server configuration. */
     public Optional<Integer> getMinInSyncReplicas() {
         return config.getOptional(ConfigOptions.TABLE_MIN_IN_SYNC_REPLICAS);

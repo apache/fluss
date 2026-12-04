@@ -1184,7 +1184,7 @@ These metrics use Sum aggregation to show the total value across all buckets of 
 
 #### Server-level RocksDB Metrics
 
-These metrics provide a server-wide view of RocksDB resource usage. The total memory metric sums usage across tables, while the shared block cache metrics report the single cache owned by the server.
+These metrics provide a server-wide view of RocksDB resource usage. In [managed mode](../configuration.md#managed-rocksdb-memory), capacity metrics describe targets and thresholds, while usage metrics describe charges and reservations.
 
 <table class="table table-bordered">
   <thead>
@@ -1201,32 +1201,32 @@ These metrics provide a server-wide view of RocksDB resource usage. The total me
       <th rowspan="6"><strong>tabletserver</strong></th>
       <td style={{textAlign: 'center', verticalAlign: 'middle' }} rowspan="6">-</td>
       <td>rocksdbMemoryUsageTotal</td>
-      <td>Total memory usage across all RocksDB instances in this server (in bytes). This includes memtables, table readers, and block cache. When <code>kv.rocksdb.shared-block-cache.size</code> is greater than 0, the shared block cache usage is counted once to avoid double-counting across tablets.</td>
+      <td>Estimated RocksDB memory usage on this TabletServer (in bytes). In managed mode, this is the sum of per-DB memtable estimates plus <code>max(0, rocksdbSharedBlockCacheUsage - rocksdbSharedWriteBufferUsage)</code> so memtables are not counted twice; the shared cache charge already includes managed table reader reservations. In legacy mode, the estimate includes memtables, table readers, and block caches, with any shared block cache counted once.</td>
       <td>Gauge</td>
     </tr>
     <tr>
       <td>rocksdbSharedBlockCacheUsage</td>
-      <td>Memory usage of the shared RocksDB block cache in this server (in bytes). Reports 0 when the shared block cache is disabled.</td>
+      <td>Memory usage of the shared RocksDB block cache (in bytes). In managed mode, this includes cached blocks as well as write buffer, table reader, file metadata, and supported filter construction reservations. Reports 0 when the shared cache is disabled or managed mode has no opening or open KV tablets.</td>
       <td>Gauge</td>
     </tr>
     <tr>
       <td>rocksdbSharedBlockCacheCapacity</td>
-      <td>Configured soft capacity of the shared RocksDB block cache in this server (in bytes). Reports 0 when the shared block cache is disabled. This is not a hard limit on process memory.</td>
+      <td>Soft capacity of the shared RocksDB block cache (in bytes). In managed mode, this is the current capacity target granted by opening and open KV tablets (capped at the effective server maximum). Reports 0 when the shared cache is disabled or managed mode has no opening or open KV tablets.</td>
       <td>Gauge</td>
     </tr>
     <tr>
       <td>rocksdbSharedBlockCachePinnedUsage</td>
-      <td>Pinned memory usage of the shared RocksDB block cache in this server (in bytes). Reports 0 when the shared block cache is disabled.</td>
+      <td>Pinned charge in the shared block cache (in bytes). In managed mode, this can include pinned top-level index and filter blocks, pinned metadata partitions of eligible L0 SSTs, and held reservation entries. Reports 0 when the shared cache is disabled or managed mode has no opening or open KV tablets.</td>
       <td>Gauge</td>
     </tr>
     <tr>
       <td>rocksdbSharedWriteBufferUsage</td>
-      <td>Approximate memory charged to the shared RocksDB write buffer manager in this server (in bytes). This is a logical accounting value, not process RSS or a hard memory bound. It is not added to <code>rocksdbMemoryUsageTotal</code>, whose memtable component already reports the same memory.</td>
+      <td>Approximate memory charged to the shared RocksDB write buffer manager (in bytes). This is a logical accounting value, not process RSS or a hard memory bound. In managed mode, this is the write buffer reservation charged inside <code>rocksdbSharedBlockCacheUsage</code>. Reports 0 when the shared write buffer manager is disabled or managed mode has no opening or open KV tablets. <code>rocksdbMemoryUsageTotal</code> already includes per-DB memtable estimates in both modes, so adding this metric to that total would count memtable memory twice.</td>
       <td>Gauge</td>
     </tr>
     <tr>
       <td>rocksdbSharedWriteBufferCapacity</td>
-      <td>Configured soft capacity of the shared RocksDB write buffer manager in this server (in bytes). Reports 0 when the shared write buffer manager is disabled.</td>
+      <td>Flush threshold of the shared RocksDB write buffer manager (in bytes). In managed mode, it is derived from <code>rocksdbSharedBlockCacheCapacity</code> and <code>kv.rocksdb.managed-memory.write-buffer.flush-threshold-ratio</code>. Reports 0 when the manager is disabled or managed mode has no opening or open KV tablets.</td>
       <td>Gauge</td>
     </tr>
   </tbody>
@@ -1259,17 +1259,17 @@ These metrics provide a server-wide view of RocksDB resource usage. The total me
     </tr>
     <tr>
       <td>rocksdbTableReadersMemoryUsageTotal</td>
-      <td>Total table readers (indexes and filters) memory usage across all buckets of this table (in bytes).</td>
+      <td>Estimated table reader memory across all buckets of this table (in bytes). In managed mode, this remains a diagnostic metric; table reader memory is already charged to <code>rocksdbSharedBlockCacheUsage</code> and is not added again to <code>rocksdbMemoryUsageTotal</code>.</td>
       <td>Gauge</td>
     </tr>
     <tr>
       <td>rocksdbBlockCacheMemoryUsageTotal</td>
-      <td>Total block cache memory usage across all buckets of this table (in bytes). When <code>kv.rocksdb.shared-block-cache.size</code> is greater than 0, this metric reports 0 because shared cache usage is not attributable to an individual table; it is reported at the server level via <code>rocksdbSharedBlockCacheUsage</code>.</td>
+      <td>Total block cache memory usage across all buckets of this table (in bytes). Reports 0 with a shared cache, including in managed mode. See <code>rocksdbSharedBlockCacheUsage</code> for shared cache usage at server scope.</td>
       <td>Gauge</td>
     </tr>
     <tr>
       <td>rocksdbBlockCachePinnedUsageTotal</td>
-      <td>Total pinned memory in block cache across all buckets of this table (in bytes). When <code>kv.rocksdb.shared-block-cache.size</code> is greater than 0, this metric reports 0 because shared pinned usage is not attributable to an individual table; it is reported at the server level via <code>rocksdbSharedBlockCachePinnedUsage</code>.</td>
+      <td>Total pinned memory in block cache across all buckets of this table (in bytes). Reports 0 with a shared cache, including in managed mode. See <code>rocksdbSharedBlockCachePinnedUsage</code> for shared pinned usage at server scope.</td>
       <td>Gauge</td>
     </tr>
   </tbody>

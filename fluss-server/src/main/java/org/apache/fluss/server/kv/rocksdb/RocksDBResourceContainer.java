@@ -29,6 +29,8 @@ import org.apache.fluss.utils.IOUtils;
 import io.github.fluss_contrib.rocksdb.BlockBasedTableConfig;
 import io.github.fluss_contrib.rocksdb.BloomFilter;
 import io.github.fluss_contrib.rocksdb.Cache;
+import io.github.fluss_contrib.rocksdb.CacheEntryRole;
+import io.github.fluss_contrib.rocksdb.CacheUsageDecision;
 import io.github.fluss_contrib.rocksdb.ChecksumType;
 import io.github.fluss_contrib.rocksdb.ColumnFamilyOptions;
 import io.github.fluss_contrib.rocksdb.CompactionStyle;
@@ -100,6 +102,8 @@ public class RocksDBResourceContainer implements AutoCloseable {
 
     /** The block cache for RocksDB, shared across column families. */
     @Nullable private Cache blockCache;
+
+    @Nullable private RocksDBMemoryManager.Lease managedMemoryLease;
 
     /** The handles to be closed when the container is closed. */
     private final ArrayList<AutoCloseable> handlesToClose;
@@ -178,20 +182,65 @@ public class RocksDBResourceContainer implements AutoCloseable {
         this.handlesToClose = new ArrayList<>();
     }
 
+    /**
+     * Creates a container using the shared cache and write buffer manager from the lease. The
+     * container takes ownership of the lease on success and releases it after all native options.
+     * If creation fails, the caller retains the lease.
+     */
+    public static RocksDBResourceContainer forManagedMemory(
+            ReadableConfig configuration,
+            @Nullable File instanceBasePath,
+            boolean enableStatistics,
+            RateLimiter sharedRateLimiter,
+            RocksDBMemoryManager.Lease lease) {
+        RocksDBResourceContainer container =
+                new RocksDBResourceContainer(
+                        configuration,
+                        instanceBasePath,
+                        enableStatistics,
+                        sharedRateLimiter,
+                        lease.getCache(),
+                        lease.getWriteBufferManager());
+        container.managedMemoryLease = lease;
+        return container;
+    }
+
     /** Validates metadata options before allocating RocksDB resources. */
     public static void validateConfiguration(ReadableConfig configuration) {
-        if (configuration.get(ConfigOptions.KV_PARTITIONED_INDEX_FILTERS)) {
+        boolean managedMemoryEnabled =
+                configuration.get(ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE).getBytes() > 0;
+        if (managedMemoryEnabled) {
+            checkArgument(
+                    configuration
+                                    .get(
+                                            ConfigOptions
+                                                    .KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET)
+                                    .getBytes()
+                            > 0,
+                    "%s must be positive.",
+                    ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET.key());
+            double ratio =
+                    configuration.get(
+                            ConfigOptions
+                                    .KV_ROCKSDB_MANAGED_MEMORY_WRITE_BUFFER_FLUSH_THRESHOLD_RATIO);
+            checkArgument(
+                    Double.isFinite(ratio) && ratio > 0 && ratio <= 1,
+                    "%s must be finite and in (0, 1].",
+                    ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_WRITE_BUFFER_FLUSH_THRESHOLD_RATIO
+                            .key());
+        }
+        if (usePartitionedIndexFilters(configuration, managedMemoryEnabled)) {
             checkArgument(
                     configuration.get(ConfigOptions.KV_METADATA_BLOCK_SIZE).getBytes() > 0,
                     "%s must be positive when partitioning is enabled.",
                     ConfigOptions.KV_METADATA_BLOCK_SIZE.key());
-            if (configuration.get(ConfigOptions.KV_USE_BLOOM_FILTER)) {
-                checkArgument(
-                        !configuration.get(ConfigOptions.KV_BLOOM_FILTER_BLOCK_BASED_MODE),
-                        "%s must be false to use partitioned Bloom filters.",
-                        ConfigOptions.KV_BLOOM_FILTER_BLOCK_BASED_MODE.key());
-            }
         }
+    }
+
+    /** Returns whether RocksDB pins metadata for eligible L0 SST files. */
+    public static boolean isL0MetadataPinningEnabled(ReadableConfig configuration) {
+        return configuration.get(ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE).getBytes() > 0
+                || configuration.get(ConfigOptions.KV_PIN_L0_FILTER_AND_INDEX_BLOCKS_IN_CACHE);
     }
 
     /** Gets the RocksDB {@link DBOptions} to be used for RocksDB instances. */
@@ -285,6 +334,8 @@ public class RocksDBResourceContainer implements AutoCloseable {
     public void close() throws Exception {
         handlesToClose.forEach(IOUtils::closeQuietly);
         handlesToClose.clear();
+        IOUtils.closeQuietly(managedMemoryLease);
+        managedMemoryLease = null;
     }
 
     /** Create a {@link DBOptions} for RocksDB, including some common settings. */
@@ -419,7 +470,18 @@ public class RocksDBResourceContainer implements AutoCloseable {
             blockBasedTableConfig.setBlockCache(blockCache);
         }
 
-        boolean partitioning = configuration.get(ConfigOptions.KV_PARTITIONED_INDEX_FILTERS);
+        if (managedMemoryLease != null) {
+            blockBasedTableConfig
+                    .setCacheUsageCharged(
+                            CacheEntryRole.BLOCK_BASED_TABLE_READER, CacheUsageDecision.ENABLED)
+                    .setCacheUsageCharged(CacheEntryRole.FILE_METADATA, CacheUsageDecision.ENABLED)
+                    .setCacheUsageCharged(
+                            CacheEntryRole.FILTER_CONSTRUCTION, CacheUsageDecision.ENABLED);
+        }
+
+        boolean managedMemoryEnabled =
+                configuration.get(ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE).getBytes() > 0;
+        boolean partitioning = usePartitionedIndexFilters(configuration, managedMemoryEnabled);
         blockBasedTableConfig.setIndexType(
                 partitioning ? IndexType.kTwoLevelIndexSearch : IndexType.kBinarySearch);
         blockBasedTableConfig.setPartitionFilters(
@@ -427,25 +489,31 @@ public class RocksDBResourceContainer implements AutoCloseable {
 
         // Configure index and filter blocks caching
         blockBasedTableConfig.setCacheIndexAndFilterBlocks(
-                internalGetOption(ConfigOptions.KV_CACHE_INDEX_AND_FILTER_BLOCKS));
+                managedMemoryEnabled
+                        || internalGetOption(ConfigOptions.KV_CACHE_INDEX_AND_FILTER_BLOCKS));
         blockBasedTableConfig.setCacheIndexAndFilterBlocksWithHighPriority(
                 internalGetOption(
                         ConfigOptions.KV_CACHE_INDEX_AND_FILTER_BLOCKS_WITH_HIGH_PRIORITY));
         blockBasedTableConfig.setPinL0FilterAndIndexBlocksInCache(
-                internalGetOption(ConfigOptions.KV_PIN_L0_FILTER_AND_INDEX_BLOCKS_IN_CACHE));
+                isL0MetadataPinningEnabled(configuration));
         blockBasedTableConfig.setPinTopLevelIndexAndFilter(
-                internalGetOption(ConfigOptions.KV_PIN_TOP_LEVEL_INDEX_AND_FILTER));
+                managedMemoryEnabled
+                        || internalGetOption(ConfigOptions.KV_PIN_TOP_LEVEL_INDEX_AND_FILTER));
 
         if (internalGetOption(ConfigOptions.KV_USE_BLOOM_FILTER)) {
             final double bitsPerKey = internalGetOption(ConfigOptions.KV_BLOOM_FILTER_BITS_PER_KEY);
-            final boolean blockBasedMode =
-                    internalGetOption(ConfigOptions.KV_BLOOM_FILTER_BLOCK_BASED_MODE);
-            BloomFilter bloomFilter = new BloomFilter(bitsPerKey, blockBasedMode);
+            BloomFilter bloomFilter = new BloomFilter(bitsPerKey);
             handlesToClose.add(bloomFilter);
             blockBasedTableConfig.setFilterPolicy(bloomFilter);
         }
 
         return currentOptions.setTableFormatConfig(blockBasedTableConfig);
+    }
+
+    private static boolean usePartitionedIndexFilters(
+            ReadableConfig configuration, boolean managedMemoryEnabled) {
+        return managedMemoryEnabled
+                || configuration.get(ConfigOptions.KV_PARTITIONED_INDEX_FILTERS);
     }
 
     /**
