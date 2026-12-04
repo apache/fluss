@@ -23,6 +23,7 @@ import org.apache.fluss.memory.OutputView;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.row.indexed.IndexedRow;
 import org.apache.fluss.row.indexed.IndexedRowWriter;
 import org.apache.fluss.types.DataType;
@@ -81,6 +82,11 @@ public class IndexedLogRecord implements LogRecord {
 
     public int getSizeInBytes() {
         return sizeInBytes;
+    }
+
+    @Override
+    public KvNamespace namespace() {
+        return KvNamespace.DATA;
     }
 
     @Override

@@ -21,6 +21,7 @@ import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.row.encode.KvNamespace;
 
 import java.util.Objects;
 
@@ -73,6 +74,11 @@ public class ScanRecord implements LogRecord {
         this.changeType = changeType;
         this.row = row;
         this.sizeInBytes = sizeInBytes;
+    }
+
+    @Override
+    public KvNamespace namespace() {
+        return KvNamespace.DATA;
     }
 
     /** The position of this record in the corresponding fluss table bucket. */

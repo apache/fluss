@@ -20,6 +20,7 @@ package org.apache.fluss.server.kv;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.record.BinaryValue;
 import org.apache.fluss.record.TestingSchemaGetter;
+import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.row.encode.ValueEncoder;
@@ -50,7 +51,8 @@ class KvStateAccessorTest {
             new KvStateAccessor(
                     new KvPreWriteBuffer(TestingMetricGroups.TABLET_SERVER_METRICS),
                     rocksDBKv,
-                    true);
+                    true,
+                    KvKeyLayout.PLAIN);
     private final ValueDecoder valueDecoder =
             new ValueDecoder(
                     new TestingSchemaGetter(DEFAULT_SCHEMA_ID, DATA1_SCHEMA),
@@ -62,8 +64,9 @@ class KvStateAccessorTest {
     void testReusesSavedValueWithoutRocksDBLookup() throws Exception {
         BinaryValue savedValue = binaryValue("saved");
 
-        assertThat(stateAccessor.lookup(key, valueDecoder, () -> savedValue)).isSameAs(savedValue);
-        assertThat(stateAccessor.lookup(key, valueDecoder, () -> null)).isNull();
+        assertThat(stateAccessor.lookup(key, key.get(), valueDecoder, () -> savedValue))
+                .isSameAs(savedValue);
+        assertThat(stateAccessor.lookup(key, key.get(), valueDecoder, () -> null)).isNull();
         verifyNoInteractions(rocksDBKv);
     }
 
@@ -79,13 +82,15 @@ class KvStateAccessorTest {
                 key,
                 ValueEncoder.forLayout(KvValueLayout.TAGGED).encodeValue(updatedValue, 0L),
                 0L);
-        assertThat(stateAccessor.lookup(key, valueDecoder, savedLookup)).isEqualTo(updatedValue);
-        assertThat(stateAccessor.lookup(key, valueDecoder, null)).isEqualTo(updatedValue);
+        assertThat(stateAccessor.lookup(key, key.get(), valueDecoder, savedLookup))
+                .isEqualTo(updatedValue);
+        assertThat(stateAccessor.lookup(key, key.get(), valueDecoder, null))
+                .isEqualTo(updatedValue);
 
         // A delete must mask the saved value so a later record cannot resurrect it.
         stateAccessor.delete(key, 1L);
-        assertThat(stateAccessor.lookup(key, valueDecoder, savedLookup)).isNull();
-        assertThat(stateAccessor.lookup(key, valueDecoder, null)).isNull();
+        assertThat(stateAccessor.lookup(key, key.get(), valueDecoder, savedLookup)).isNull();
+        assertThat(stateAccessor.lookup(key, key.get(), valueDecoder, null)).isNull();
         verifyNoInteractions(rocksDBKv);
     }
 
@@ -99,7 +104,7 @@ class KvStateAccessorTest {
         // The local probe must schedule lake lookup only for a true miss, not a tombstone.
         assertThat(stateAccessor.lookupLocal(key)).isEqualTo(KvStateLookupResult.notFound());
         assertThat(stateAccessor.lookupLocal(key)).isEqualTo(KvStateLookupResult.deleted());
-        assertThat(stateAccessor.lookup(key, valueDecoder, null)).isEqualTo(value);
+        assertThat(stateAccessor.lookup(key, key.get(), valueDecoder, null)).isEqualTo(value);
     }
 
     private static BinaryValue binaryValue(String value) {

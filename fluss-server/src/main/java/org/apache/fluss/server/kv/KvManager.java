@@ -547,10 +547,11 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
             LogTablet logTablet,
             KvFormat kvFormat,
             SchemaGetter schemaGetter,
-            TableConfig tableConfig,
+            TableInfo tableInfo,
             ArrowCompressionInfo arrowCompressionInfo,
             @Nullable Runnable flushCompleteListener)
             throws Exception {
+        TableConfig tableConfig = tableInfo.getTableConfig();
         return inKvLock(
                 tableBucket,
                 () -> {
@@ -591,7 +592,7 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
                                     flushCompleteListener,
                                     autoIncrementManager,
                                     clock,
-                                    tableConfig);
+                                    tableInfo);
                     currentKvs.put(tableBucket, tablet);
 
                     LOG.info(
@@ -765,7 +766,7 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
                         flushCompleteListener,
                         autoIncrementManager,
                         clock,
-                        tableConfig);
+                        tableInfo);
         currentKvs.put(tableBucket, kvTablet);
 
         return kvTablet;

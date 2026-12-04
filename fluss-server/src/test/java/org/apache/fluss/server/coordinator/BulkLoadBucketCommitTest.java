@@ -212,7 +212,7 @@ class BulkLoadBucketCommitTest {
     private long offset;
     private int expectedLeaderEpoch;
 
-    private void prepareBucket() throws Exception {
+    private TableInfo prepareTable(TableDescriptor descriptor) throws Exception {
         ZooKeeperExtension zk = ZK.getCustomExtension();
         client = zk.getZooKeeperClient(NOPErrorHandler.INSTANCE);
         zk.cleanupRoot();
@@ -221,14 +221,13 @@ class BulkLoadBucketCommitTest {
                 new MetadataManager(client, conf, new LakeCatalogDynamicLoader(conf, null, true));
         metadata.createDatabase(TABLE.getDatabaseName(), DatabaseDescriptor.EMPTY, false);
         long tableId =
-                metadata.createTable(
-                        TABLE,
-                        remote.toUri().toString(),
-                        DATA1_TABLE_DESCRIPTOR_PK.withBucketCount(1),
-                        null,
-                        false);
+                metadata.createTable(TABLE, remote.toUri().toString(), descriptor, null, false);
         bucket = new TableBucket(tableId, 0);
-        TableInfo table = metadata.getTable(TABLE);
+        return metadata.getTable(TABLE);
+    }
+
+    private void prepareBucket() throws Exception {
+        TableInfo table = prepareTable(DATA1_TABLE_DESCRIPTOR_PK.withBucketCount(1));
         remoteDataDir = table.getRemoteDataDir();
         physical = PhysicalTablePath.of(TABLE);
         seedRunningTarget(table);
@@ -246,6 +245,27 @@ class BulkLoadBucketCommitTest {
                         client,
                         TestingMetricGroups.COORDINATOR_METRICS,
                         snapshot -> false);
+    }
+
+    @Test
+    void testBeginRejectsKeyExcludedBeforeCreatingTransaction() throws Exception {
+        TableInfo table =
+                prepareTable(
+                        DATA1_TABLE_DESCRIPTOR_PK.withProperties(
+                                Collections.singletonMap(
+                                        ConfigOptions.TABLE_KV_VALUE_ENCODING.key(),
+                                        "KEY_EXCLUDED")));
+        int epoch =
+                client.fenceBecomeCoordinatorLeader("reject-key-excluded")
+                        .getCoordinatorEpochZkVersion();
+        manager = new BulkLoadManager(client, epoch, ForkJoinPool.commonPool());
+        assertThatThrownBy(
+                        () ->
+                                manager.begin(
+                                        table, LOAD_ID, Collections.emptyList(), 1, name -> null))
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining("KEY_EXCLUDED");
+        assertThat(client.getBulkLoadTransaction(table.getTableId(), LOAD_ID)).isEmpty();
     }
 
     private void prepareAllocatedBucket() throws Exception {

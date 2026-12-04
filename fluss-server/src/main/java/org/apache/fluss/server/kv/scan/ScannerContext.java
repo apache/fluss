@@ -19,20 +19,28 @@ package org.apache.fluss.server.kv.scan;
 
 import org.apache.fluss.exception.KvStorageException;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.record.BinaryValue;
+import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvValueLayout;
+import org.apache.fluss.row.encode.ValueDecoder;
+import org.apache.fluss.row.encode.ValueEncoder;
 import org.apache.fluss.server.kv.rocksdb.RocksDBKv;
 import org.apache.fluss.server.utils.ResourceGuard;
+import org.apache.fluss.utils.ByteArraySlice;
 import org.apache.fluss.utils.IOUtils;
 
 import io.github.fluss_contrib.rocksdb.ReadOptions;
 import io.github.fluss_contrib.rocksdb.RocksDBException;
 import io.github.fluss_contrib.rocksdb.RocksIterator;
+import io.github.fluss_contrib.rocksdb.Slice;
 import io.github.fluss_contrib.rocksdb.Snapshot;
 
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
 import java.io.Closeable;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -50,8 +58,11 @@ public class ScannerContext implements Closeable {
     private final byte[] scannerIdBytes;
     private final TableBucket tableBucket;
     private final KvValueLayout kvValueLayout;
+    @Nullable private final ValueDecoder valueDecoder;
+    private final KvKeyLayout keyLayout;
     private final RocksDBKv rocksDBKv;
     private final RocksIterator iterator;
+    @Nullable private final Slice upperBound;
     private final ReadOptions readOptions;
     private final Snapshot snapshot;
     private final ResourceGuard.Lease resourceLease;
@@ -83,7 +94,13 @@ public class ScannerContext implements Closeable {
             long limit,
             long logOffset,
             long initialAccessTimeMs,
-            KvValueLayout kvValueLayout) {
+            KvValueLayout kvValueLayout,
+            @Nullable Slice upperBound,
+            @Nullable ValueDecoder valueDecoder,
+            KvKeyLayout keyLayout) {
+        this.valueDecoder = valueDecoder;
+        this.keyLayout = keyLayout;
+        this.upperBound = upperBound;
         this.scannerId = scannerId;
         this.scannerIdBytes = scannerId.getBytes(StandardCharsets.UTF_8);
         this.tableBucket = tableBucket;
@@ -127,6 +144,24 @@ public class ScannerContext implements Closeable {
 
     public byte[] currentValue() {
         return iterator.value();
+    }
+
+    public boolean requiresKeyReconstruction() {
+        return valueDecoder != null;
+    }
+
+    /** Returns the existing complete-row RPC body; full-row values stay zero-copy. */
+    public ByteArraySlice currentValueBody() {
+        byte[] value = iterator.value();
+        if (valueDecoder == null) {
+            return kvValueLayout.toValueBodySlice(value);
+        }
+        byte[] key = iterator.key();
+        if (keyLayout == KvKeyLayout.NAMESPACED) {
+            key = Arrays.copyOfRange(key, 1, key.length);
+        }
+        BinaryValue fullValue = valueDecoder.decodeValue(key, value);
+        return ByteArraySlice.wrap(ValueEncoder.encodeValue(fullValue.schemaId, fullValue.row));
     }
 
     /** Advances the cursor; must be called only when {@link #isValid()} is {@code true}. */
@@ -213,6 +248,7 @@ public class ScannerContext implements Closeable {
             inUse.set(false);
             IOUtils.closeQuietly(iterator);
             IOUtils.closeQuietly(readOptions);
+            IOUtils.closeQuietly(upperBound);
             IOUtils.closeQuietly(() -> rocksDBKv.getDb().releaseSnapshot(snapshot));
             IOUtils.closeQuietly(snapshot);
             IOUtils.closeQuietly(resourceLease);

@@ -19,6 +19,9 @@ package org.apache.fluss.server.kv;
 
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.record.BinaryValue;
+import org.apache.fluss.record.ChangeType;
+import org.apache.fluss.row.encode.KvKeyLayout;
+import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.server.kv.historical.HistoricalKvKeyEncoder;
 import org.apache.fluss.server.kv.historical.HistoricalKvTombstone;
@@ -42,9 +45,14 @@ public final class KvStateAccessor {
     private final KvPreWriteBuffer preWriteBuffer;
     private final RocksDBKv rocksDBKv;
     private final boolean historicalPartition;
+    private final KvKeyLayout keyLayout;
 
     KvStateAccessor(
-            KvPreWriteBuffer preWriteBuffer, RocksDBKv rocksDBKv, boolean historicalPartition) {
+            KvPreWriteBuffer preWriteBuffer,
+            RocksDBKv rocksDBKv,
+            boolean historicalPartition,
+            KvKeyLayout keyLayout) {
+        this.keyLayout = keyLayout;
         this.preWriteBuffer = preWriteBuffer;
         this.rocksDBKv = rocksDBKv;
         this.historicalPartition = historicalPartition;
@@ -53,17 +61,17 @@ public final class KvStateAccessor {
     /**
      * Encodes the logical primary key into the physical key used by this state.
      *
-     * <p>Normal KV state keeps the primary key unchanged. Historical KV state also encodes the
-     * original partition context because multiple original partitions share one historical KV
-     * tablet. {@code originalPartitionName} is null for normal state and must be present for
-     * historical state.
+     * <p>Normal PLAIN KV state keeps the primary key unchanged. Namespaced state prefixes the DATA
+     * namespace. Historical KV state encodes the original partition context because multiple
+     * original partitions share one historical KV tablet. {@code originalPartitionName} is null for
+     * normal state and must be present for historical state.
      */
     public Key encodeKey(byte[] primaryKey, @Nullable String originalPartitionName) {
         if (!historicalPartition) {
             checkArgument(
                     originalPartitionName == null,
                     "A normal KV state key must not carry an original partition name");
-            return Key.of(primaryKey);
+            return Key.of(keyLayout.encode(KvNamespace.DATA, primaryKey));
         }
 
         String partitionName =
@@ -97,7 +105,10 @@ public final class KvStateAccessor {
      */
     @Nullable
     public BinaryValue lookup(
-            Key key, ValueDecoder valueDecoder, @Nullable Supplier<BinaryValue> fallbackLookup)
+            Key key,
+            byte[] logicalKey,
+            ValueDecoder valueDecoder,
+            @Nullable Supplier<BinaryValue> fallbackLookup)
             throws IOException {
         KvStateLookupResult localResult = lookupPreWriteBuffer(key);
         if (localResult.status() == KvStateLookupResult.Status.NOT_FOUND) {
@@ -106,7 +117,13 @@ public final class KvStateAccessor {
             }
             localResult = lookupRocksDB(key);
         }
-        return localResult.isPresent() ? valueDecoder.decodeValue(localResult.value()) : null;
+        return localResult.isPresent()
+                ? valueDecoder.decodeValue(logicalKey, localResult.value())
+                : null;
+    }
+
+    public void putSystem(ChangeType changeType, Key key, @Nullable byte[] value, long logOffset) {
+        preWriteBuffer.putSystem(changeType, key, value, logOffset);
     }
 
     /** Adds an insert mutation to the prewrite buffer. */

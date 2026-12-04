@@ -19,6 +19,7 @@ package org.apache.fluss.row.encode;
 
 import org.apache.fluss.record.BinaryValue;
 import org.apache.fluss.row.BinaryRow;
+import org.apache.fluss.row.InternalRow;
 
 import javax.annotation.Nullable;
 
@@ -33,6 +34,8 @@ public final class ValueEncoder {
     private static final ValueEncoder PLAIN_ENCODER = new ValueEncoder(KvValueLayout.PLAIN, null);
 
     private final KvValueLayout kvValueLayout;
+    @Nullable private final KvValueProjection projection;
+    @Nullable private final RowEncoder payloadEncoder;
 
     /**
      * Generates tags for {@link #encodeValue(BinaryValue)}. {@code null} for plain values or when
@@ -42,8 +45,18 @@ public final class ValueEncoder {
 
     private ValueEncoder(
             KvValueLayout kvValueLayout, @Nullable ToLongFunction<BinaryRow> valueTagProvider) {
+        this(kvValueLayout, valueTagProvider, null);
+    }
+
+    private ValueEncoder(
+            KvValueLayout kvValueLayout,
+            @Nullable ToLongFunction<BinaryRow> valueTagProvider,
+            @Nullable KvValueProjection projection) {
         this.kvValueLayout = kvValueLayout;
         this.valueTagProvider = valueTagProvider;
+        this.projection = projection;
+        this.payloadEncoder =
+                projection == null ? null : new CompactedRowEncoder(projection.valueTypes());
     }
 
     /**
@@ -67,6 +80,22 @@ public final class ValueEncoder {
                     "A value tag provider is not supported for this KV value layout.");
         }
         return new ValueEncoder(kvValueLayout, valueTagProvider);
+    }
+
+    /**
+     * Creates a schema-bound KEY_EXCLUDED encoder. Mutable encoding state belongs to its writer;
+     * callers must not share it between concurrent writes. Tags are computed on the full row.
+     */
+    public static ValueEncoder forProjection(
+            KvValueLayout layout,
+            KvValueProjection projection,
+            @Nullable ToLongFunction<BinaryRow> valueTagProvider) {
+        checkNotNull(layout, "layout must not be null.");
+        checkNotNull(projection, "projection must not be null.");
+        if (!layout.hasValueTag() && valueTagProvider != null) {
+            throw new IllegalArgumentException("A value tag provider requires a tagged layout.");
+        }
+        return new ValueEncoder(layout, valueTagProvider, projection);
     }
 
     /** Returns whether this encoder writes an internal value tag before the row bytes. */
@@ -102,11 +131,32 @@ public final class ValueEncoder {
         return values;
     }
 
+    /** Encodes a logical row directly with this schema-bound projection and no value tag. */
+    public byte[] encodeProjectedRow(short schemaId, InternalRow row) {
+        checkState(!kvValueLayout.hasValueTag(), "An explicit value tag is required.");
+        return encodeProjectedBody(schemaId, row);
+    }
+
+    private byte[] encodeProjectedBody(short schemaId, InternalRow row) {
+        checkState(projection != null, "This KV value encoder does not have a projection.");
+        projection.project(row, payloadEncoder);
+        return encodeBinaryRow(schemaId, payloadEncoder.finishRow());
+    }
+
     private byte[] encodeValueBody(BinaryValue value) {
+        BinaryRow row = value.row;
+        if (projection != null) {
+            projection.project(row, payloadEncoder);
+            row = payloadEncoder.finishRow();
+        }
+        return encodeBinaryRow(value.schemaId, row);
+    }
+
+    private byte[] encodeBinaryRow(short schemaId, BinaryRow row) {
         int rowPayloadOffset = kvValueLayout.rowPayloadOffset();
-        byte[] values = new byte[rowPayloadOffset + value.row.getSizeInBytes()];
-        kvValueLayout.writeSchemaId(values, value.schemaId);
-        value.row.copyTo(values, rowPayloadOffset);
+        byte[] values = new byte[rowPayloadOffset + row.getSizeInBytes()];
+        kvValueLayout.writeSchemaId(values, schemaId);
+        row.copyTo(values, rowPayloadOffset);
         return values;
     }
 

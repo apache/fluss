@@ -23,6 +23,7 @@ import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.compacted.CompactedRow;
 import org.apache.fluss.row.compacted.CompactedRowDeserializer;
+import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.row.indexed.IndexedRow;
 import org.apache.fluss.types.DataType;
 
@@ -33,6 +34,9 @@ import org.apache.fluss.types.DataType;
  */
 @PublicEvolving
 public interface LogRecord {
+
+    /** Returns DATA for ordinary records, or the persisted namespace of an internal KV record. */
+    KvNamespace namespace();
 
     /**
      * The offset of this record in the log.

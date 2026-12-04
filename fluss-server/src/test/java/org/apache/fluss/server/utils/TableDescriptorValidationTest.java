@@ -61,6 +61,27 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class TableDescriptorValidationTest {
 
     @Test
+    void testKvKeyLayoutIsInternalAndFixed() {
+        assertThatThrownBy(
+                        () ->
+                                validate(
+                                        pkTableWithProperty(
+                                                ConfigOptions.TABLE_KV_KEY_LAYOUT.key(),
+                                                "NAMESPACED"),
+                                        null))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("reserved for internal");
+        assertThatThrownBy(
+                        () ->
+                                TableDescriptorValidation.validateAlterTableProperties(
+                                        plainTableInfo(),
+                                        Collections.singleton(
+                                                ConfigOptions.TABLE_KV_KEY_LAYOUT.key())))
+                .isInstanceOf(InvalidAlterTableException.class)
+                .hasMessageContaining("fixed at creation");
+    }
+
+    @Test
     void testRejectIndexDeclarations() {
         TableDescriptor descriptor =
                 TableDescriptor.builder()
@@ -582,6 +603,23 @@ class TableDescriptorValidationTest {
                                         Collections.singleton(ConfigOptions.TABLE_KV_TTL.key())))
                 .isInstanceOf(InvalidAlterTableException.class)
                 .hasMessageContaining(ConfigOptions.TABLE_KV_TTL.key());
+    }
+
+    @Test
+    void testInternalValueEncodingCannotBeSelectedOrAltered() {
+        String key = ConfigOptions.TABLE_KV_VALUE_ENCODING.key();
+        TableDescriptor descriptor =
+                TestData.DATA1_TABLE_DESCRIPTOR_PK.withProperties(
+                        Collections.singletonMap(key, "KEY_EXCLUDED"));
+        assertThatThrownBy(() -> validate(descriptor, null))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("reserved for internal tables");
+        assertThatThrownBy(
+                        () ->
+                                TableDescriptorValidation.validateAlterTableProperties(
+                                        plainTableInfo(), Collections.singleton(key)))
+                .isInstanceOf(InvalidAlterTableException.class)
+                .hasMessageContaining(key);
     }
 
     @Test
