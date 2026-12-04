@@ -67,6 +67,7 @@ use crate::client::consumer_offsets::ConsumerGroup;
 use crate::client::{ConsumerGroupOptions, OffsetAndMetadata};
 
 mod consumer_group;
+mod offset_fetcher;
 
 pub(super) const DEFAULT_POLL_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -102,7 +103,7 @@ impl<'a> TableScan<'a> {
 
     /// Enables persisted offsets for a manually assigned consumer group.
     /// Existing subscriptions still use their explicit starting offsets; use
-    /// `subscribe_from_committed` to restore them. No background commits are made.
+    /// `subscribe_from_committed` to restore them. By default, poll triggers an asynchronous commit when the five-second interval is due.
     pub fn with_consumer_group(mut self, options: ConsumerGroupOptions) -> Result<Self> {
         options.validate()?;
         self.consumer_group = Some(options);
@@ -441,9 +442,12 @@ impl<'a> TableScan<'a> {
             self.filter,
             admin,
         )?;
+        inner.auto_commit = self
+            .consumer_group
+            .as_ref()
+            .and_then(consumer_group::AutoCommit::from_options);
         inner.consumer_group = self.consumer_group.map(|options| {
             Arc::new(ConsumerGroup::new(
-                self.table_info.table_id,
                 options,
                 self.conn.get_connections(),
                 self.metadata.clone(),
@@ -499,9 +503,12 @@ impl<'a> TableScan<'a> {
             self.filter,
             admin,
         )?;
+        inner.auto_commit = self
+            .consumer_group
+            .as_ref()
+            .and_then(consumer_group::AutoCommit::from_options);
         inner.consumer_group = self.consumer_group.map(|options| {
             Arc::new(ConsumerGroup::new(
-                self.table_info.table_id,
                 options,
                 self.conn.get_connections(),
                 self.metadata.clone(),
@@ -548,7 +555,9 @@ impl PolledBatches {
 /// Private shared implementation for both scanner types
 struct LogScannerInner {
     consumer_group: Option<Arc<ConsumerGroup>>,
+    auto_commit: Option<consumer_group::AutoCommit>,
     pending_offset_restore: Mutex<consumer_group::PendingOffsetRestore>,
+    offset_fetcher: Mutex<offset_fetcher::OffsetFetcher>,
     table_path: TablePath,
     table_id: TableId,
     table_info: TableInfo,
@@ -748,7 +757,9 @@ impl LogScannerInner {
         );
         Ok(Self {
             consumer_group: None,
+            auto_commit: None,
             pending_offset_restore: Default::default(),
+            offset_fetcher: Default::default(),
             table_path: table_info.table_path.clone(),
             table_id: table_info.table_id,
             table_info: table_info.clone(),
@@ -803,9 +814,11 @@ impl LogScannerInner {
         if !self.restore_committed_offsets(deadline).await? {
             return Ok(ScanRecords::empty());
         }
+        self.maybe_auto_commit();
 
         loop {
             // Try to collect fetches
+            self.reset_positions_if_needed()?;
             let fetch_result = self.poll_for_fetches().await?;
 
             if !fetch_result.is_empty() {
@@ -826,11 +839,7 @@ impl LogScannerInner {
 
             // Wait for buffer to become non-empty with remaining time
             let remaining = deadline - now;
-            let has_data = self
-                .log_fetcher
-                .log_fetch_buffer
-                .await_not_empty(remaining)
-                .await?;
+            let has_data = self.wait_for_data_or_reset(remaining).await?;
 
             if !has_data {
                 // Timeout while waiting
@@ -1120,6 +1129,15 @@ impl LogScannerInner {
         self.log_fetcher
             .log_fetch_buffer
             .discard_buckets(|b| bucket_offsets.contains_key(b));
+        {
+            let mut resets = self.offset_fetcher.lock();
+            for (bucket, offset) in &bucket_offsets {
+                resets.forget(bucket);
+                if *offset == crate::client::LATEST_OFFSET {
+                    resets.queue(bucket.clone());
+                }
+            }
+        }
         if let Some(group) = &self.consumer_group {
             let mut delivered = group.delivered.lock();
             let mut pending = self.pending_offset_restore.lock();
@@ -1141,6 +1159,7 @@ impl LogScannerInner {
         self.log_fetcher
             .log_fetch_buffer
             .discard_buckets(|b| b == bucket);
+        self.offset_fetcher.lock().forget(bucket);
         self.log_scanner_status
             .unassign_scan_buckets(from_ref(bucket));
         if let Some(group) = &self.consumer_group {
@@ -1211,8 +1230,10 @@ impl LogScannerInner {
         if !self.restore_committed_offsets(deadline).await? {
             return Ok(PolledBatches::default());
         }
+        self.maybe_auto_commit();
 
         loop {
+            self.reset_positions_if_needed()?;
             let batches = self.poll_for_batches().await?;
 
             if !batches.is_empty() {
@@ -1229,11 +1250,7 @@ impl LogScannerInner {
             }
 
             let remaining = deadline - now;
-            let has_data = self
-                .log_fetcher
-                .log_fetch_buffer
-                .await_not_empty(remaining)
-                .await?;
+            let has_data = self.wait_for_data_or_reset(remaining).await?;
 
             if !has_data {
                 return Ok(PolledBatches::default());
@@ -2858,8 +2875,8 @@ impl LogScannerStatus {
     {
         let map = self.bucket_status_map.read();
         let mut result = Vec::new();
-        map.for_each(|bucket, _| {
-            if is_available(bucket) {
+        map.for_each(|bucket, status| {
+            if status.offset() != crate::client::LATEST_OFFSET && is_available(bucket) {
                 result.push(bucket.clone());
             }
         });
@@ -4825,7 +4842,6 @@ mod tests {
             // Without bootstrap servers an unnecessary metadata fetch fails deterministically.
             let (mut inner, _, _) = scanner_fixture(false)?;
             let group = Arc::new(ConsumerGroup::new(
-                1,
                 ConsumerGroupOptions::new("filtered"),
                 inner.log_fetcher.conns.clone(),
                 inner.metadata.clone(),
@@ -4855,6 +4871,95 @@ mod tests {
             assert_eq!(group.delivered.lock()[&bucket].offset, 11);
             inner.unsubscribe(0).await?;
             assert!(!group.delivered.lock().contains_key(&bucket));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn periodic_poll_enqueues_only_when_due_without_waiting_for_ack() -> Result<()> {
+        use crate::client::consumer_offsets::tests::{CommitPeer, Reply};
+        let (ack, wait) = tokio::sync::oneshot::channel();
+        let (received, arrived) = tokio::sync::oneshot::channel();
+        let peer = CommitPeer::start([Reply::AckAfter {
+            received,
+            release: wait,
+        }])
+        .await;
+        let (mut inner, _, data) = scanner_fixture(true)?;
+        let scanner = Arc::get_mut(&mut inner).unwrap();
+        let bucket = TableBucket::new(1, 0);
+        let group = peer.group.clone();
+        scanner.consumer_group = Some(group.clone());
+        tokio::time::pause();
+        scanner.auto_commit = consumer_group::AutoCommit::from_options(&ConsumerGroupOptions {
+            auto_commit_interval: Duration::from_millis(50),
+            ..ConsumerGroupOptions::new("test")
+        });
+        scanner.assign_buckets_at_offsets(HashMap::from([(bucket.clone(), 0)]));
+        tokio::time::advance(Duration::from_millis(49)).await;
+        inner.poll_records(Duration::ZERO).await?;
+        assert!(group.await_pending_commits().now_or_never().is_some());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(
+            group.await_pending_commits().now_or_never().is_some(),
+            "elapsed time alone committed"
+        );
+        inner
+            .log_fetcher
+            .log_fetch_buffer
+            .add(memory_fetch(&inner.log_fetcher, bucket, data, 0));
+        let rows = inner
+            .poll_records(Duration::ZERO)
+            .now_or_never()
+            .expect("poll waited for ACK")?;
+        assert!(rows.count() > 0);
+        assert!(
+            group.await_pending_commits().now_or_never().is_none(),
+            "no admitted commit"
+        );
+        // Resume real time for the TCP round trip; the clock boundary above is deterministic.
+        tokio::time::resume();
+        arrived.await.unwrap();
+        ack.send(()).unwrap();
+        group.await_pending_commits().await?;
+        assert_eq!(*peer.received.lock(), [0]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn close_commits_only_when_enabled_and_due() -> Result<()> {
+        use crate::client::consumer_offsets::tests::CommitPeer;
+        for (enabled, elapsed, expected) in
+            [(false, 50, false), (true, 49, false), (true, 50, true)]
+        {
+            let peer = CommitPeer::start([]).await;
+            let (mut inner, _, _) = scanner_fixture(true)?;
+            let scanner = Arc::get_mut(&mut inner).unwrap();
+            scanner.consumer_group = Some(peer.group.clone());
+            tokio::time::pause();
+            scanner.auto_commit = consumer_group::AutoCommit::from_options(&ConsumerGroupOptions {
+                auto_commit_enabled: enabled,
+                auto_commit_interval: Duration::from_millis(50),
+                ..ConsumerGroupOptions::new("test")
+            });
+            scanner.assign_buckets_at_offsets(HashMap::from([(TableBucket::new(1, 0), 7)]));
+            tokio::time::advance(Duration::from_millis(elapsed)).await;
+            if !enabled {
+                inner.poll_records(Duration::ZERO).await?;
+            }
+            let mut closing = Box::pin(LogScanner { inner }.close());
+            let immediate = closing.as_mut().now_or_never();
+            assert_eq!(immediate.is_none(), expected);
+            tokio::time::resume();
+            if let Some(result) = immediate {
+                result?;
+            } else {
+                closing.await?;
+            }
+            assert_eq!(
+                *peer.received.lock(),
+                if expected { vec![7] } else { vec![] }
+            );
         }
         Ok(())
     }

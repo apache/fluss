@@ -36,6 +36,6 @@ pub use write::*;
 
 mod consumer_offsets;
 pub use consumer_offsets::{
-    ConsumerGroupOptions, OffsetAndMetadata, OffsetCommitError, OffsetCommitOutcome,
-    OffsetCommitResult,
+    ConsumerGroupOptions, ConsumerOffsetReset, DeleteConsumerResult, OffsetAndMetadata,
+    OffsetCommitError, OffsetCommitOutcome, OffsetCommitResult,
 };

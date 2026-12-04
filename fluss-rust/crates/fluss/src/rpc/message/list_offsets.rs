@@ -39,7 +39,7 @@ pub const LIST_OFFSET_FROM_TIMESTAMP: i32 = 2;
 pub const CLIENT_FOLLOWER_SERVER_ID: i32 = -1;
 
 /// Offset specification for list offsets request
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum OffsetSpec {
     /// Earliest offset spec
     Earliest,
@@ -110,29 +110,32 @@ impl ListOffsetsResponse {
     pub fn offsets(&self) -> FlussResult<HashMap<i32, i64>> {
         self.buckets_resp
             .iter()
-            .map(|resp| {
-                if let Some(error_code) = resp.error_code
-                    && error_code != FlussError::None.code()
-                {
-                    let api_error = ErrorResponse {
-                        error_code,
-                        error_message: resp.error_message.clone(),
-                    }
-                    .into();
-                    return Err(Error::FlussAPIError { api_error });
-                }
-                // if no error msg, offset must exists
-                resp.offset
-                    .map(|offset| (resp.bucket_id, offset))
-                    .ok_or_else(|| Error::UnexpectedError {
-                        message: format!(
-                            "Missing offset for bucket {} without error code.",
-                            resp.bucket_id
-                        ),
-                        source: None,
-                    })
-            })
+            .map(|bucket| Ok((bucket.bucket_id, bucket.offset_result()?)))
             .collect()
+    }
+}
+
+impl proto::PbListOffsetsRespForBucket {
+    pub(crate) fn offset_result(&self) -> FlussResult<i64> {
+        if let Some(error_code) = self
+            .error_code
+            .filter(|code| *code != FlussError::None.code())
+        {
+            return Err(Error::FlussAPIError {
+                api_error: ErrorResponse {
+                    error_code,
+                    error_message: self.error_message.clone(),
+                }
+                .into(),
+            });
+        }
+        self.offset.ok_or_else(|| Error::UnexpectedError {
+            message: format!(
+                "Missing offset for bucket {} without error code.",
+                self.bucket_id
+            ),
+            source: None,
+        })
     }
 }
 

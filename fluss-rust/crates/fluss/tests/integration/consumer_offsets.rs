@@ -157,7 +157,11 @@ async fn explicit_and_polled_offsets_restore_without_committing_prefetch() {
     let buckets = std::slice::from_ref(&bucket);
     let scanner = table
         .new_scan()
-        .with_consumer_group(ConsumerGroupOptions::new(&group))
+        .with_consumer_group(ConsumerGroupOptions {
+            auto_commit_enabled: false,
+            auto_commit_interval: Duration::from_nanos(1),
+            ..ConsumerGroupOptions::new(&group)
+        })
         .unwrap()
         .create_log_scanner()
         .unwrap();
@@ -173,6 +177,8 @@ async fn explicit_and_polled_offsets_restore_without_committing_prefetch() {
             .collect::<Vec<_>>(),
         vec![(0, 0), (1, 1)]
     );
+    scanner.poll(Duration::ZERO).await.unwrap();
+    scanner.commit_offsets_sync(HashMap::new()).await.unwrap();
     assert_eq!(
         admin.get_consumer_offsets(&group, buckets).await.unwrap()[&bucket],
         None
@@ -323,7 +329,11 @@ async fn arrow_commits_track_delivered_batches_and_explicit_seek_positions() {
     let buckets = std::slice::from_ref(&bucket);
     let scanner = table
         .new_scan()
-        .with_consumer_group(ConsumerGroupOptions::new(&group))
+        .with_consumer_group(ConsumerGroupOptions {
+            auto_commit_enabled: false,
+            auto_commit_interval: Duration::ZERO,
+            ..ConsumerGroupOptions::new(&group)
+        })
         .unwrap()
         .create_record_batch_log_scanner()
         .unwrap();
@@ -350,14 +360,183 @@ async fn arrow_commits_track_delivered_batches_and_explicit_seek_positions() {
         admin.get_consumer_offsets(&group, buckets).await.unwrap()[&bucket],
         Some(OffsetAndMetadata::new(8))
     );
+    scanner
+        .subscribe(0, fluss::client::LATEST_OFFSET)
+        .await
+        .unwrap();
+    let writer = table.new_append().unwrap().create_writer().unwrap();
+    let mut row = GenericRow::new(1);
+    row.set_field(0, 8);
+    writer.append(&row).unwrap();
+    writer.flush().await.unwrap();
+    // The append between subscribe and the first poll belongs before the resolved end.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            assert!(
+                scanner
+                    .poll(Duration::from_millis(20))
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            if scanner.get_subscribed_buckets() == [(bucket.clone(), 9)] {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
     scanner.subscribe(0, 0).await.unwrap();
-    success(scanner.commit_sync().await.unwrap());
+    scanner.close().await.unwrap();
     assert_eq!(
         admin.get_consumer_offsets(&group, buckets).await.unwrap()[&bucket],
-        Some(OffsetAndMetadata::new(0))
+        Some(OffsetAndMetadata::new(8))
     );
     admin.drop_table(&path, false).await.unwrap();
     connection.close(Duration::from_secs(10)).await.unwrap();
+}
+
+#[tokio::test]
+async fn admin_manages_offsets_across_tables() {
+    let connection = connection().await;
+    let admin = connection
+        .get_admin_with_request_timeout(Duration::from_secs(10))
+        .unwrap();
+    let (first, a) = log_table(&connection).await;
+    let (second, b) = log_table(&connection).await;
+    let group = format!("admin-{}", a.table_id());
+    let buckets = [a.clone(), b.clone()];
+    // Admin rewinds and updates metadata across tables in one commit request.
+    success(
+        admin
+            .alter_consumer_group_offsets(
+                &group,
+                HashMap::from([
+                    (
+                        a.clone(),
+                        OffsetAndMetadata {
+                            offset: 1,
+                            metadata: Some(String::new()),
+                        },
+                    ),
+                    (
+                        b.clone(),
+                        OffsetAndMetadata {
+                            offset: 3,
+                            metadata: None,
+                        },
+                    ),
+                ]),
+            )
+            .await
+            .unwrap(),
+    );
+    assert!(admin.list_consumer_groups().await.unwrap().contains(&group));
+    let saved = admin.list_consumer_group_offsets(&group).await.unwrap();
+    assert_eq!(saved[&a].offset, 1);
+    assert_eq!(saved[&a].metadata.as_deref(), Some(""));
+    assert_eq!(saved[&b].offset, 3);
+    let deleted = admin
+        .delete_consumer_group_offsets(&group, std::slice::from_ref(&a))
+        .await
+        .unwrap();
+    assert!(deleted.is_ok());
+    assert!(deleted.outcomes[&a].is_ok());
+    assert_eq!(
+        admin.get_consumer_offsets(&group, &buckets).await.unwrap()[&a],
+        None
+    );
+    assert!(
+        admin
+            .delete_consumer_groups(&[group.clone(), "__internal".into()])
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        admin
+            .list_consumer_group_offsets(&group)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    for _ in 0..2 {
+        let deleted = admin
+            .delete_consumer_groups(&[group.clone(), group.clone()])
+            .await
+            .unwrap();
+        assert!(deleted.is_ok());
+        assert!(deleted.outcomes[&group].is_ok());
+    }
+    assert!(
+        admin
+            .list_consumer_group_offsets(&group)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!admin.list_consumer_groups().await.unwrap().contains(&group));
+    admin.drop_table(&first, false).await.unwrap();
+    admin.drop_table(&second, false).await.unwrap();
+    connection.close(Duration::from_secs(10)).await.unwrap();
+}
+
+#[tokio::test]
+async fn reset_policy_only_applies_to_missing_commits() {
+    use fluss::client::ConsumerOffsetReset;
+    let conn = connection().await;
+    let admin = conn.get_admin().unwrap();
+    let (first, a) = log_table(&conn).await;
+    let table = conn.get_table(&first).await.unwrap();
+    let group = format!("reset-{}", a.table_id());
+    for policy in [ConsumerOffsetReset::None, ConsumerOffsetReset::Latest] {
+        let scanner = table
+            .new_scan()
+            .with_consumer_group(ConsumerGroupOptions {
+                auto_offset_reset: policy,
+                auto_commit_enabled: false,
+                ..ConsumerGroupOptions::new(&group)
+            })
+            .unwrap()
+            .create_record_batch_log_scanner()
+            .unwrap();
+        scanner.subscribe_from_committed(0).unwrap();
+        if policy == ConsumerOffsetReset::None {
+            assert!(
+                scanner
+                    .poll(Duration::from_secs(5))
+                    .await
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains(&format!("{a:?}"))
+            );
+        } else {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    assert!(
+                        scanner
+                            .poll(Duration::from_millis(50))
+                            .await
+                            .unwrap()
+                            .is_empty()
+                    );
+                    if scanner.get_subscribed_buckets() == [(a.clone(), 8)] {
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            success(scanner.commit_sync().await.unwrap());
+            assert_eq!(
+                admin.list_consumer_group_offsets(&group).await.unwrap()[&a].offset,
+                8
+            );
+        }
+        scanner.close().await.unwrap();
+    }
+    admin.drop_table(&first, false).await.unwrap();
 }
 
 #[tokio::test]
@@ -395,13 +574,12 @@ async fn original_scanner_commits_after_offsets_owner_stops() {
     let (path, bucket) = log_table(&conn).await;
     let t = conn.get_table(&path).await.unwrap();
     let group = format!("failover-{}", uuid::Uuid::new_v4());
-    let scanner = {
-        t.new_scan()
-            .with_consumer_group(ConsumerGroupOptions::new(&group))
-            .unwrap()
-            .create_log_scanner()
-            .unwrap()
-    };
+    let scanner = t
+        .new_scan()
+        .with_consumer_group(ConsumerGroupOptions::new(&group))
+        .unwrap()
+        .create_log_scanner()
+        .unwrap();
     scanner.subscribe(0, 3).await.unwrap();
     scanner.commit_sync().await.unwrap();
 
