@@ -679,6 +679,9 @@ public class ReplicaManager implements ServerReconfigurable {
         if (tableInfosById.isEmpty()) {
             return;
         }
+        tableInfosById.forEach(
+                (tableId, tableInfo) ->
+                        kvManager.updateTableMemory(tableId, tableInfo.getTableConfig()));
 
         for (Map.Entry<TableBucket, HostedReplica> entry : allReplicas.entrySet()) {
             HostedReplica hostedReplica = entry.getValue();

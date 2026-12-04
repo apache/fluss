@@ -145,6 +145,7 @@ public class TableDescriptorValidation {
         checkHistoricalPartition(tableDescriptor, tableConf);
         checkKvTTL(tableConf, schema, hasPrimaryKey);
         checkKvFormatVersion(tableConf);
+        checkRocksDBMemory(tableConf, hasPrimaryKey);
         checkKvValueLayout(tableConf, hasPrimaryKey);
         checkPartition(tableConf, tableDescriptor.getPartitionKeys(), schema.getRowType());
         checkSystemColumns(schema.getRowType());
@@ -306,6 +307,16 @@ public class TableDescriptorValidation {
                                     .collect(Collectors.joining(", "))));
         }
 
+        if (tableKeysToChange.contains(
+                        ConfigOptions.TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET.key())
+                && !currentTable.hasPrimaryKey()) {
+            throw new InvalidAlterTableException(
+                    String.format(
+                            "'%s' can only be altered on primary key tables.",
+                            ConfigOptions.TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET
+                                    .key()));
+        }
+
         // Standby replica is only applicable to primary key tables
         if (tableKeysToChange.contains(ConfigOptions.TABLE_KV_STANDBY_REPLICA_ENABLED.key())
                 && !currentTable.hasPrimaryKey()) {
@@ -346,6 +357,22 @@ public class TableDescriptorValidation {
                                         .collect(Collectors.joining(", "))));
             }
         }
+    }
+
+    private static void checkRocksDBMemory(Configuration tableConf, boolean hasPrimaryKey) {
+        tableConf
+                .getOptional(ConfigOptions.TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET)
+                .ifPresent(
+                        value -> {
+                            if (!hasPrimaryKey || value.getBytes() <= 0) {
+                                throw new InvalidConfigException(
+                                        String.format(
+                                                "'%s' must be positive and is only supported for primary key tables.",
+                                                ConfigOptions
+                                                        .TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET
+                                                        .key()));
+                            }
+                        });
     }
 
     private static void checkSystemColumns(RowType schema) {

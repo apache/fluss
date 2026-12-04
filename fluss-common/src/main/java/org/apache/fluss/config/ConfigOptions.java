@@ -2783,28 +2783,52 @@ public class ConfigOptions {
                                     + "The RateLimiter is always enabled. The default value is Long.MAX_VALUE (effectively unlimited). "
                                     + "Set to a lower value (e.g., 100MB) to limit the rate.");
 
+    public static final ConfigOption<MemorySize> KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE =
+            key("kv.rocksdb.managed-memory.max-size")
+                    .memoryType()
+                    .defaultValue(MemorySize.ZERO)
+                    .withDescription(
+                            "Maximum capacity target of the TabletServer's managed RocksDB memory pool. Zero uses legacy memory settings.");
+
+    public static final ConfigOption<MemorySize> KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET =
+            key("kv.rocksdb.managed-memory.max-budget-per-tablet")
+                    .memoryType()
+                    .defaultValue(MemorySize.ofMebiBytes(192))
+                    .withDescription(
+                            "Maximum amount an opening or open KV tablet can add to the managed memory pool's capacity target.");
+
+    public static final ConfigOption<Double>
+            KV_ROCKSDB_MANAGED_MEMORY_WRITE_BUFFER_FLUSH_THRESHOLD_RATIO =
+                    key("kv.rocksdb.managed-memory.write-buffer.flush-threshold-ratio")
+                            .doubleType()
+                            .defaultValue(0.4)
+                            .withDescription(
+                                    "Shared write buffer flush threshold as a finite fraction in (0, 1] of the current managed pool capacity.");
+
+    public static final ConfigOption<MemorySize>
+            TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET =
+                    key("table.kv.rocksdb.managed-memory.max-budget-per-tablet")
+                            .memoryType()
+                            .noDefaultValue()
+                            .withDescription(
+                                    "Overrides the managed memory budget per KV tablet for primary key tables. Reset inherits the server value.");
+
     public static final ConfigOption<MemorySize> KV_SHARED_BLOCK_CACHE_SIZE =
             key("kv.rocksdb.shared-block-cache.size")
                     .memoryType()
                     .defaultValue(MemorySize.ZERO)
                     .withDescription(
-                            "The soft capacity of the shared block cache for all RocksDB instances "
-                                    + "in the TabletServer. All KV tablets share a single block cache "
-                                    + "to improve memory utilization. Hot tablets can use more cache "
-                                    + "while cold tablets use less. Set to 0 to disable the shared "
-                                    + "block cache, in which case each tablet creates its own cache. "
-                                    + "This is not a hard limit on process memory. The default is 0.");
+                            "Soft capacity of the legacy shared RocksDB block cache in a TabletServer. "
+                                    + "Zero disables the legacy shared cache. Managed RocksDB memory ignores this setting.");
 
     public static final ConfigOption<MemorySize> KV_SHARED_WRITE_BUFFER_SIZE =
             key("kv.rocksdb.shared-write-buffer.size")
                     .memoryType()
                     .defaultValue(MemorySize.ZERO)
                     .withDescription(
-                            "The shared soft memory limit for RocksDB memtables across all KV tablets "
-                                    + "in the TabletServer. Reaching the limit makes RocksDB flush memtables "
-                                    + "more aggressively, but it is not a hard limit on process memory. "
-                                    + "Set to 0 to disable the shared write buffer manager. "
-                                    + "The default is 0. Changes require a TabletServer restart.");
+                            "Legacy shared RocksDB memtable flush threshold across KV tablets in a TabletServer. "
+                                    + "Zero disables the legacy shared write buffer manager. Managed RocksDB memory ignores this setting. "
+                                    + "Changes require a TabletServer restart.");
 
     // --------------------------------------------------------------------------
     // Provided configurable ColumnFamilyOptions within Fluss
@@ -2827,14 +2851,11 @@ public class ConfigOptions {
     public static final ConfigOption<Boolean> KV_USE_DYNAMIC_LEVEL_SIZE =
             key("kv.rocksdb.compaction.level.use-dynamic-size")
                     .booleanType()
-                    .defaultValue(false)
+                    .defaultValue(true)
                     .withDescription(
-                            "If true, RocksDB will pick target size of each level dynamically. From an empty DB, "
-                                    + "RocksDB would make last level the base level, which means merging L0 data into the last level, "
-                                    + "until it exceeds max_bytes_for_level_base. And then repeat this process for second last level and so on. "
-                                    + "The default value is `false`. "
-                                    + "For more information, please refer to %s https://github.com/facebook/rocksdb/wiki/Leveled-Compaction#level_compaction_dynamic_level_bytes-is-true"
-                                    + "RocksDB's doc.");
+                            "Computes LEVEL compaction targets dynamically, following the RocksDB default. "
+                                    + "Set to false to keep fixed level targets. "
+                                    + "Takes effect when opening a RocksDB instance.");
 
     public static final ConfigOption<List<KvCompressionType>> KV_COMPRESSION_PER_LEVEL =
             key("kv.rocksdb.compression.per.level")
@@ -2928,10 +2949,8 @@ public class ConfigOptions {
                     .memoryType()
                     .defaultValue(MemorySize.parse("8mb"))
                     .withDescription(
-                            "The amount of the cache for data blocks in RocksDB. "
-                                    + "The default block-cache size is `8MB`. "
-                                    + "This setting is ignored when "
-                                    + "kv.rocksdb.shared-block-cache.size is greater than 0.");
+                            "Capacity of each private RocksDB block cache. "
+                                    + "A shared cache takes precedence when enabled through legacy or managed memory settings.");
 
     public static final ConfigOption<Boolean> KV_USE_BLOOM_FILTER =
             key("kv.rocksdb.use-bloom-filter")
@@ -2961,33 +2980,37 @@ public class ConfigOptions {
                             "Bits per key that bloom filter will use, this only take effect when bloom filter is used. "
                                     + "The default value is 10.0.");
 
+    /**
+     * @deprecated RocksDB no longer supports building block-based Bloom filters.
+     */
+    @Deprecated
     public static final ConfigOption<Boolean> KV_BLOOM_FILTER_BLOCK_BASED_MODE =
             key("kv.rocksdb.bloom-filter.block-based-mode")
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "Legacy option ignored by the bundled RocksDB library. Fluss requires `false` "
-                                    + "when partitioned indexes and whole-key Bloom filtering are both enabled.");
+                            "Deprecated. RocksDB no longer supports building block-based Bloom filters. "
+                                    + "Fluss ignores this option.");
 
+    @ConfigOverrideDefault("false (legacy), true (managed)")
     public static final ConfigOption<Boolean> KV_CACHE_INDEX_AND_FILTER_BLOCKS =
             key("kv.rocksdb.block.cache-index-and-filter-blocks")
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "If true, index and filter blocks will be stored in block cache, "
-                                    + "together with all other data blocks. This helps to limit memory usage "
-                                    + "so that the total memory used by RocksDB is bounded by block cache size. "
-                                    + "The default value is `false`.");
+                            "Stores index and filter blocks in the block cache alongside data blocks. "
+                                    + "Defaults to false in legacy mode. "
+                                    + "Managed RocksDB memory always caches these blocks regardless of this option.");
 
+    @ConfigOverrideDefault("false (legacy), true (managed)")
     public static final ConfigOption<Boolean> KV_PARTITIONED_INDEX_FILTERS =
             key("kv.rocksdb.block.partitioned-index-filters")
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
                             "Enables partitioned indexes and partitions any whole-key or prefix Bloom filters "
-                                    + "enabled for the table. Requires a positive "
-                                    + "`kv.rocksdb.block.metadata-blocksize`; when `kv.rocksdb.use-bloom-filter` "
-                                    + "is true, `kv.rocksdb.bloom-filter.block-based-mode` must be `false`. "
+                                    + "enabled for the table. Managed RocksDB memory always enables partitioning. "
+                                    + "Requires a positive `kv.rocksdb.block.metadata-blocksize`. "
                                     + "Only newly generated SSTs "
                                     + "use this format; existing SSTs remain readable when this option is enabled or disabled. "
                                     + "Partitions use the block cache even when metadata caching is disabled. "
@@ -2996,31 +3019,28 @@ public class ConfigOptions {
     public static final ConfigOption<Boolean> KV_CACHE_INDEX_AND_FILTER_BLOCKS_WITH_HIGH_PRIORITY =
             key("kv.rocksdb.block.cache-index-and-filter-blocks-with-high-priority")
                     .booleanType()
-                    .defaultValue(false)
+                    .defaultValue(true)
                     .withDescription(
-                            "If true and cache_index_and_filter_blocks is enabled, "
-                                    + "index and filter blocks will be stored with high priority in block cache, "
-                                    + "making them less likely to be evicted than data blocks. "
-                                    + "The default value is `false`.");
+                            "Gives cached index and filter blocks a higher initial eviction countdown. "
+                                    + "Takes effect when opening a RocksDB instance.");
 
+    @ConfigOverrideDefault("false (legacy), true (managed)")
     public static final ConfigOption<Boolean> KV_PIN_L0_FILTER_AND_INDEX_BLOCKS_IN_CACHE =
             key("kv.rocksdb.block.pin-l0-filter-and-index-blocks-in-cache")
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "If true and cache_index_and_filter_blocks is enabled, "
-                                    + "L0 index and filter blocks will be pinned in block cache and will not be evicted. "
-                                    + "This helps avoid performance degradation due to cache misses on L0 index/filter blocks. "
-                                    + "The default value is `false`.");
+                            "Pins index and filter blocks for eligible L0 SSTs in the block cache, including lower-level partitions. "
+                                    + "Defaults to false in legacy mode. "
+                                    + "Managed RocksDB memory always pins these blocks regardless of this option.");
 
     public static final ConfigOption<Boolean> KV_PIN_TOP_LEVEL_INDEX_AND_FILTER =
             key("kv.rocksdb.block.pin-top-level-index-and-filter")
                     .booleanType()
-                    .defaultValue(false)
+                    .defaultValue(true)
                     .withDescription(
-                            "If true, the top-level index of partitioned index/filter blocks will be pinned "
-                                    + "in block cache and will not be evicted. "
-                                    + "The default value is `false`.");
+                            "Pins the top-level blocks of partitioned indexes and filters in the block cache. "
+                                    + "Managed RocksDB memory always pins these blocks regardless of this option.");
 
     // ------------------------------------------------------------------------
     //  ConfigOptions for Kv recovering

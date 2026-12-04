@@ -54,6 +54,7 @@ import java.util.Map;
 import java.util.stream.Stream;
 
 import static org.apache.fluss.config.ConfigOptions.KV_FORMAT_VERSION_2;
+import static org.apache.fluss.server.utils.TableDescriptorValidation.validateAlterTableProperties;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -75,6 +76,24 @@ class TableDescriptorValidationTest {
         assertThatThrownBy(() -> validate(descriptor, null))
                 .isInstanceOf(InvalidTableException.class)
                 .hasMessage("Creating tables with indexes is not supported yet.");
+    }
+
+    @Test
+    void testManagedMemoryContributionRequiresPositivePrimaryKeyTableValue() {
+        String key = ConfigOptions.TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET.key();
+        assertThatThrownBy(() -> validate(pkTableWithProperty(key, "0b"), null))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining(key);
+        assertThatThrownBy(() -> validate(logTableWithProperty(key, "8mb"), null))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining(key);
+        TableDescriptor log =
+                logTableWithProperty(ConfigOptions.TABLE_REPLICATION_FACTOR.key(), "3");
+        TableInfo logTable =
+                TableInfo.of(TablePath.of("db", "log"), 1L, 1, log, "file://remote", 1L, 1L);
+        assertThatThrownBy(() -> validateAlterTableProperties(logTable, Collections.singleton(key)))
+                .isInstanceOf(InvalidAlterTableException.class)
+                .hasMessageContaining(key);
     }
 
     @ParameterizedTest
