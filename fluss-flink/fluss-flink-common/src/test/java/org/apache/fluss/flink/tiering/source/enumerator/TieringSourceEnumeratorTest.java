@@ -507,15 +507,14 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
     @Test
     void testTableIsReportedWithEpochOfCoordinatorThatAssignedIt() throws Throwable {
         TablePath tablePath = tableNames.tablePath(DEFAULT_DB, "tiering-test-coordinator-epoch");
-        long tableId = createTable(tablePath, DEFAULT_LOG_TABLE_DESCRIPTOR);
+        createTable(tablePath, DEFAULT_LOG_TABLE_DESCRIPTOR);
         int coordinatorEpoch =
                 coordinatorGateway
                         .lakeTieringHeartbeat(new LakeTieringHeartbeatRequest())
                         .get()
                         .getCoordinatorEpoch();
 
-        // a gateway that can act like the coordinator leader has switched: once the epoch is
-        // bumped, the heartbeat responses carry a newer coordinator epoch
+        // once bumped, heartbeat responses look like they come from a new coordinator leader
         AtomicInteger epochBump = new AtomicInteger(0);
         Map<Long, Integer> coordinatorEpochOfFinishedTables = new ConcurrentHashMap<>();
         CoordinatorGateway gateway =
@@ -551,29 +550,58 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
         try (FlussMockSplitEnumeratorContext<FlinkTieringSplit> context =
                 new FlussMockSplitEnumeratorContext<>(1)) {
             TieringSourceEnumerator enumerator = createTieringSourceEnumerator(flussConf, context);
-            // the tiering service registers to the coordinator of the current epoch
             enumerator.start(gateway, admin, new TieringSplitGenerator(admin));
-
-            // the coordinator leader switches, then the table is assigned by the new coordinator
-            epochBump.set(1);
-            registerReaderAndHandleSplitRequests(context, enumerator, 1, 0);
             appendRow(tablePath, DEFAULT_LOG_TABLE_DESCRIPTOR, 0, 1);
+            registerReaderAndHandleSplitRequests(context, enumerator, 1, 0);
+
+            // assigned by the old coordinator, so still reported with the old epoch
             waitUntilTieringTableSplitAssignmentReady(context, 1, 200L);
-
-            enumerator.handleSourceEvent(0, new FinishedTieringEvent(tableId));
-            for (int i = 0;
-                    i < 100 && !coordinatorEpochOfFinishedTables.containsKey(tableId);
-                    i++) {
-                context.runPeriodicCallable(0);
-                Thread.sleep(100);
-            }
-
-            // the table must be reported with the epoch of the coordinator that assigned it,
-            // otherwise the new coordinator rejects the report and only reschedules the table
-            // after the tiering timeout
+            long oldCoordinatorTableId = lastAssignedTableId(context);
+            epochBump.set(1);
+            finishTableAndWaitUntilReported(
+                    context, enumerator, oldCoordinatorTableId, coordinatorEpochOfFinishedTables);
             assertThat(coordinatorEpochOfFinishedTables)
-                    .containsEntry(tableId, coordinatorEpoch + 1);
+                    .containsEntry(oldCoordinatorTableId, coordinatorEpoch);
+
+            // assigned by the new coordinator, so reported with the new epoch
+            coordinatorEpochOfFinishedTables.clear();
+            appendRow(tablePath, DEFAULT_LOG_TABLE_DESCRIPTOR, 0, 1);
+            enumerator.handleSplitRequest(0, "localhost-0");
+            waitUntilTieringTableSplitAssignmentReady(context, 2, 200L);
+            long newCoordinatorTableId = lastAssignedTableId(context);
+            finishTableAndWaitUntilReported(
+                    context, enumerator, newCoordinatorTableId, coordinatorEpochOfFinishedTables);
+            assertThat(coordinatorEpochOfFinishedTables)
+                    .containsEntry(newCoordinatorTableId, coordinatorEpoch + 1);
         }
+    }
+
+    // the shared cluster may assign a table of another test, so use the one actually assigned
+    private static long lastAssignedTableId(
+            FlussMockSplitEnumeratorContext<FlinkTieringSplit> context) {
+        List<SplitsAssignment<FlinkTieringSplit>> assignments =
+                context.getSplitsAssignmentSequence();
+        return assignments.get(assignments.size() - 1).assignment().values().stream()
+                .flatMap(List::stream)
+                .findFirst()
+                .get()
+                .unwrap()
+                .getTableBucket()
+                .getTableId();
+    }
+
+    private static void finishTableAndWaitUntilReported(
+            FlussMockSplitEnumeratorContext<FlinkTieringSplit> context,
+            TieringSourceEnumerator enumerator,
+            long tableId,
+            Map<Long, Integer> coordinatorEpochOfFinishedTables) {
+        enumerator.handleSourceEvent(0, new FinishedTieringEvent(tableId));
+        retry(
+                Duration.ofMinutes(1),
+                () -> {
+                    context.runPeriodicCallable(0);
+                    assertThat(coordinatorEpochOfFinishedTables).containsKey(tableId);
+                });
     }
 
     @Test

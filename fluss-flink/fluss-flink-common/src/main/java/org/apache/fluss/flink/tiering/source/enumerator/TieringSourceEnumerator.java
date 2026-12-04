@@ -124,10 +124,7 @@ public class TieringSourceEnumerator
     private final Set<Integer> readersAwaitingSplit;
 
     private final Map<Long, Long> tieringTableEpochs;
-    // table id -> the epoch of the coordinator that assigned the table to this tiering service.
-    // The coordinator fences the heartbeat of a table by this epoch, so each table is reported
-    // with the epoch it was assigned with, which is not the epoch of the coordinator this tiering
-    // service registered to after a coordinator leader switch.
+    // table id -> epoch of the coordinator that assigned it; the coordinator fences reports by it
     private final Map<Long, Integer> tableCoordinatorEpochs;
     private final Map<Long, Long> failedTableEpochs;
     private final Map<Long, TieringFinishInfo> finishedTables;
@@ -500,7 +497,6 @@ public class TieringSourceEnumerator
                                         tieringTable.getTablePath().getDatabaseName(),
                                         tieringTable.getTablePath().getTableName()));
                 tieringTableEpochs.put(lakeTieringInfo.f0, lakeTieringInfo.f1);
-                // the coordinator may have changed since this tiering service registered
                 tableCoordinatorEpochs.put(
                         lakeTieringInfo.f0, heartbeatResponse.getCoordinatorEpoch());
                 LOG.info("Tiering table {} has been requested.", lakeTieringInfo);
@@ -516,7 +512,7 @@ public class TieringSourceEnumerator
         // in next round
         currentFinishedTables.forEach(finishedTables::remove);
         currentFailedTableEpochs.forEach(failedTableEpochs::remove);
-        // a reported table may have been assigned again by this heartbeat, keep its epoch then
+        // keep the epoch of a reported table that this heartbeat assigned again
         Stream.concat(
                         currentFinishedTables.keySet().stream(),
                         currentFailedTableEpochs.keySet().stream())
