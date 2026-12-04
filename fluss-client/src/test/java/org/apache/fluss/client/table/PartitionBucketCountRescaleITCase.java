@@ -17,6 +17,7 @@
 
 package org.apache.fluss.client.table;
 
+import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.ClientToServerITCaseBase;
 import org.apache.fluss.client.lookup.Lookuper;
@@ -25,12 +26,14 @@ import org.apache.fluss.client.table.scanner.batch.BatchScanner;
 import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.scanner.log.ScanRecords;
 import org.apache.fluss.client.table.writer.AppendWriter;
+import org.apache.fluss.client.table.writer.MultiTableWriter;
 import org.apache.fluss.client.table.writer.UpsertResult;
 import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.exception.BucketRescaleException;
 import org.apache.fluss.exception.InvalidAlterTableException;
 import org.apache.fluss.metadata.PartitionInfo;
+import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
@@ -65,6 +68,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
+import static org.apache.fluss.client.table.writer.MultiTableWriteRecord.forAppend;
 import static org.apache.fluss.client.utils.ClientRpcMessageUtils.makeMetadataRequest;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.InternalRowAssert.assertThatRow;
@@ -389,6 +393,94 @@ class PartitionBucketCountRescaleITCase extends ClientToServerITCaseBase {
         Map<Long, List<InternalRow>> actualByPartitionId =
                 scanAllBucketsPerPartition(table, Collections.singletonList(autoPartition));
         assertRowsPerPartition(schema.getRowType(), actualByPartitionId, expectedByPartitionId);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testExplicitBucketAfterPartitionRecreation(boolean keyed) throws Exception {
+        TablePath path = tableNames.tablePath("test_db_1", "bucket_recreated");
+        createPartitionedTable(path, logSchema(), keyed ? new String[] {"a"} : new String[0]);
+        PartitionSpec spec = newPartitionSpec("c", "p1");
+        admin.createPartition(path, spec, false).get();
+        long oldId = admin.listPartitionInfos(path).get().get(0).getPartitionId();
+        try (Table table = conn.getTable(path);
+                MultiTableWriter writer =
+                        conn.getMultiTable().newMultiTableWrite().createWriter()) {
+            int schemaId = table.getTableInfo().getSchemaId();
+            // Key 0 routes to bucket 1 with two buckets and to bucket 0 with one.
+            writer.write(forAppend(path, row(0, "before", "p1"), schemaId, 1)).get();
+            int newCount = keyed ? 1 : NEW_BUCKET_NUM;
+            alterBucketNum(path, newCount);
+            admin.dropPartition(path, spec, false).get();
+            admin.createPartition(path, spec, false).get();
+            List<PartitionInfo> partitions = admin.listPartitionInfos(path).get();
+            long newId = partitions.get(0).getPartitionId();
+            assertThat(newId).isNotEqualTo(oldId);
+            assertThat(partitions.get(0).getBucketCount()).isEqualTo(newCount);
+            TableBucket target =
+                    new TableBucket(table.getTableInfo().getTableId(), newId, newCount - 1);
+            FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(target);
+
+            writer.write(forAppend(path, row(0, "after", "p1"), schemaId, target.getBucket()))
+                    .get();
+            assertThat(pollRecordCountPerBucket(table, partitions, 1)).containsEntry(target, 1);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1, NEW_BUCKET_NUM})
+    void testExplicitBucketUsesDynamicPartitionLayoutAfterAlter(int newCount) throws Exception {
+        TablePath path = tableNames.tablePath("test_db_1", "explicit_bucket_dynamic_rescale");
+        createPartitionedTable(path, logSchema());
+        admin.createPartition(path, newPartitionSpec("c", "old"), false).get();
+        clientConf.set(ConfigOptions.CLIENT_WRITER_DYNAMIC_CREATE_PARTITION_ENABLED, true);
+        try (Connection writerConnection = ConnectionFactory.createConnection(clientConf);
+                Table table = conn.getTable(path);
+                MultiTableWriter writer =
+                        writerConnection.getMultiTable().newMultiTableWrite().createWriter()) {
+            TableInfo info = table.getTableInfo();
+            int schemaId = info.getSchemaId();
+            // Warm the writer's table state before another client changes the default.
+            writer.write(forAppend(path, row(1, "old", "old"), schemaId, 1)).get();
+            alterBucketNum(path, newCount);
+
+            int newBucket = newCount - 1;
+            writer.write(forAppend(path, row(2, "new", "auto"), schemaId, newBucket)).get();
+            assertThatThrownBy(
+                            () ->
+                                    writer.write(
+                                                    forAppend(
+                                                            path,
+                                                            row(3, "invalid", "auto"),
+                                                            schemaId,
+                                                            newCount))
+                                            .get())
+                    .rootCause()
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("out of range");
+            assertThatThrownBy(
+                            () ->
+                                    writer.write(
+                                                    forAppend(
+                                                            path,
+                                                            row(4, "invalid", "old"),
+                                                            schemaId,
+                                                            OLD_BUCKET_NUM))
+                                            .get())
+                    .rootCause()
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("out of range");
+
+            List<PartitionInfo> partitions = admin.listPartitionInfos(path).get();
+            Map<String, Long> ids = partitionIdByName(partitions);
+            assertThat(bucketCountByName(partitions))
+                    .containsEntry("old", OLD_BUCKET_NUM)
+                    .containsEntry("auto", newCount);
+            assertThat(pollRecordCountPerBucket(table, partitions, 2))
+                    .containsEntry(new TableBucket(info.getTableId(), ids.get("old"), 1), 1)
+                    .containsEntry(
+                            new TableBucket(info.getTableId(), ids.get("auto"), newBucket), 1);
+        }
     }
 
     @ParameterizedTest
