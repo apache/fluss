@@ -738,6 +738,36 @@ An example result after `ALTER TABLE my_db.orders SET ('bucket.num' = '8')` on a
 +I[1003, 2024-03, 8]
 ```
 
+## Lake Table Procedures
+
+### enable_fluss_on_lake_table
+
+Create a datalake-enabled Fluss table from an existing Paimon table.
+See [Enable Fluss on an Existing Paimon Table](../streaming-lakehouse/datalake-formats/paimon.md#enable-fluss-on-an-existing-paimon-table) for details.
+
+**Syntax:**
+
+```sql
+CALL [catalog_name.]sys.enable_fluss_on_lake_table(
+  'database.table' [, 'key1=value1,key2=value2']
+);
+```
+
+**Parameters:**
+
+- `table` (required): `database.table`, or `table` in the Fluss catalog's default database.
+- `options` (optional): Comma-separated Fluss table options in `key=value` form.
+
+**Returns:** A success message, or `JobID=<id>` if a Flink job is needed and `table.dml-sync` is `false`.
+
+**Example:**
+
+```sql title="Flink SQL"
+CALL fluss_catalog.sys.enable_fluss_on_lake_table(
+  'analytics.events', 'table.datalake.freshness=30s'
+);
+```
+
 ## kv snapshot lease
 
 Fluss provides procedures to manage KV snapshot leases, allowing you to drop leased kv snapshots.
