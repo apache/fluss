@@ -22,6 +22,7 @@ import org.apache.fluss.client.FlussConnection;
 import org.apache.fluss.client.lookup.Lookup;
 import org.apache.fluss.client.lookup.TableLookup;
 import org.apache.fluss.client.metadata.ClientSchemaGetter;
+import org.apache.fluss.client.metadata.PhysicalTableSchemaGetter;
 import org.apache.fluss.client.table.scanner.Scan;
 import org.apache.fluss.client.table.scanner.TableScan;
 import org.apache.fluss.client.table.writer.Append;
@@ -30,6 +31,7 @@ import org.apache.fluss.client.table.writer.TableAppend;
 import org.apache.fluss.client.table.writer.TableBulkLoad;
 import org.apache.fluss.client.table.writer.TableUpsert;
 import org.apache.fluss.client.table.writer.Upsert;
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
@@ -49,6 +51,7 @@ public class FlussTable implements Table {
     private final TableInfo tableInfo;
     private final boolean hasPrimaryKey;
     private final SchemaGetter schemaGetter;
+    private volatile PhysicalTableSchemaGetter physicalSchemaGetter;
 
     public FlussTable(FlussConnection conn, TablePath tablePath, TableInfo tableInfo) {
         this.conn = conn;
@@ -72,7 +75,30 @@ public class FlussTable implements Table {
     @Override
     public Lookup newLookup() {
         return new TableLookup(
-                tableInfo, schemaGetter, conn.getMetadataUpdater(), conn.getOrCreateLookupClient());
+                tableInfo,
+                schemaGetter,
+                conn.getMetadataUpdater(),
+                conn.getOrCreateLookupClient(),
+                this::getPhysicalSchemaGetter);
+    }
+
+    private SchemaGetter getPhysicalSchemaGetter() {
+        PhysicalTableSchemaGetter getter = physicalSchemaGetter;
+        if (getter == null) {
+            // Do not hold the publication lock while waiting for metadata RPCs.
+            PhysicalTableSchemaGetter verified =
+                    PhysicalTableSchemaGetter.create(
+                            tableInfo,
+                            conn.getAdmin(),
+                            conn.getConfiguration().get(ConfigOptions.CLIENT_REQUEST_TIMEOUT));
+            synchronized (this) {
+                if (physicalSchemaGetter == null) {
+                    physicalSchemaGetter = verified;
+                }
+                getter = physicalSchemaGetter;
+            }
+        }
+        return getter;
     }
 
     @Override
@@ -106,5 +132,8 @@ public class FlussTable implements Table {
     public void close() throws Exception {
         // do nothing
         schemaGetter.release();
+        if (physicalSchemaGetter != null) {
+            physicalSchemaGetter.release();
+        }
     }
 }

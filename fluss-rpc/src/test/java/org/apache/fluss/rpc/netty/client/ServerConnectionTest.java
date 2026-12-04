@@ -117,6 +117,33 @@ import static org.mockito.Mockito.when;
 public class ServerConnectionTest {
 
     @Test
+    void testPhysicalSchemaRequiresVersionOne() throws Exception {
+        ServerConnection connection =
+                new ServerConnection(
+                        bootstrap,
+                        serverNode,
+                        TestingClientMetricGroup.newInstance(),
+                        clientAuthenticator,
+                        null,
+                        null,
+                        null,
+                        (con, ignored) -> {});
+        try {
+            GetTableSchemaRequest request = new GetTableSchemaRequest().setSchemaId(1);
+            connection.validateVersionCompatibility(ApiKeys.GET_TABLE_SCHEMA, (short) 0, request);
+            request.setExpectedTableId(42);
+            assertThatThrownBy(
+                            () ->
+                                    connection.validateVersionCompatibility(
+                                            ApiKeys.GET_TABLE_SCHEMA, (short) 0, request))
+                    .isInstanceOf(UnsupportedVersionException.class);
+            connection.validateVersionCompatibility(ApiKeys.GET_TABLE_SCHEMA, (short) 1, request);
+        } finally {
+            connection.close().get();
+        }
+    }
+
+    @Test
     void testRecoveryAwareSnapshotSupportsLegacyProtocol() throws Exception {
         ServerConnection connection =
                 new ServerConnection(

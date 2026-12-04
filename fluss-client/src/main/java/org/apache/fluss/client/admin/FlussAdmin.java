@@ -41,6 +41,7 @@ import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.NotCoordinatorLeaderException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.RetriableException;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.BucketInfo;
 import org.apache.fluss.metadata.DatabaseChange;
 import org.apache.fluss.metadata.DatabaseDescriptor;
@@ -147,6 +148,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.apache.fluss.client.utils.ClientRpcMessageUtils.makeAlterDatabaseRequest;
 import static org.apache.fluss.client.utils.ClientRpcMessageUtils.makeAlterTableRequest;
@@ -287,6 +289,30 @@ public class FlussAdmin implements Admin {
                         r ->
                                 new SchemaInfo(
                                         Schema.fromJsonBytes(r.getSchemaJson()), r.getSchemaId()));
+    }
+
+    @Override
+    public CompletableFuture<SchemaInfo> getTableSchema(
+            TablePath tablePath, long tableId, int schemaId) {
+        checkNotNull(tablePath, "tablePath must not be null");
+        GetTableSchemaRequest request = new GetTableSchemaRequest();
+        request.setExpectedTableId(tableId).setSchemaId(schemaId);
+        request.setTablePath()
+                .setDatabaseName(tablePath.getDatabaseName())
+                .setTableName(tablePath.getTableName());
+        return readOnlyGateway
+                .getTableSchema(request)
+                .thenApply(
+                        response -> {
+                            if (!response.hasTableId()
+                                    || response.getTableId() != tableId
+                                    || response.getSchemaId() != schemaId) {
+                                throw new FlussRuntimeException(
+                                        "Schema response does not match the requested table and schema IDs.");
+                            }
+                            return new SchemaInfo(
+                                    Schema.fromJsonBytes(response.getSchemaJson()), schemaId);
+                        });
     }
 
     @Override
@@ -772,6 +798,65 @@ public class FlussAdmin implements Admin {
     }
 
     @Override
+    public ListOffsetsResult listOffsets(
+            TablePath tablePath,
+            long tableId,
+            @Nullable Long partitionId,
+            Collection<Integer> buckets,
+            OffsetSpec offsetSpec) {
+        checkNotNull(tablePath, "tablePath must not be null");
+        checkNotNull(buckets, "buckets must not be null");
+        checkNotNull(offsetSpec, "offsetSpec must not be null");
+
+        TableInfo tableInfo;
+        try {
+            tableInfo =
+                    getTableInfo(tablePath)
+                            .get(
+                                    metadataUpdater.getRequestTimeout().toMillis(),
+                                    TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new FlussRuntimeException("Interrupted while preparing physical offsets.", e);
+        } catch (Exception e) {
+            Throwable cause = org.apache.fluss.utils.ExceptionUtils.stripFutureException(e);
+            if (cause instanceof RuntimeException) {
+                throw (RuntimeException) cause;
+            }
+            throw new FlussRuntimeException("Failed to prepare physical offsets.", cause);
+        }
+        if (tableInfo.getTableId() != tableId) {
+            throw new TableNotExistException(
+                    String.format(
+                            "Table '%s' with ID %s no longer exists. "
+                                    + "The current table ID is %s.",
+                            tablePath, tableId, tableInfo.getTableId()));
+        }
+        checkArgument(
+                tableInfo.isPartitioned() == (partitionId != null),
+                "A partition ID must be specified for a partitioned table "
+                        + "and must be null for a non-partitioned table.");
+        metadataUpdater.refreshPhysicalTableMetadata(tablePath, partitionId);
+        Cluster cluster = metadataUpdater.getCluster();
+        if (partitionId != null) {
+            String partitionName = cluster.getPartitionNameOrElseThrow(partitionId);
+            checkArgument(
+                    cluster.getPartitionId(PhysicalTablePath.of(tablePath, partitionName))
+                            .filter(partitionId::equals)
+                            .isPresent(),
+                    "Partition must belong to the specified table.");
+        }
+        int count = cluster.getBucketCountOrFallback(tableInfo, partitionId);
+        for (Integer bucket : buckets) {
+            checkArgument(
+                    bucket != null && bucket >= 0 && bucket < count,
+                    "Bucket ID must be in [0, %s).",
+                    count);
+        }
+        return listOffsetsInternal(tablePath, tableId, partitionId, buckets, offsetSpec);
+    }
+
+    @Override
     public AlterConsumerGroupOffsetsResult alterConsumerGroupOffsets(
             String groupId, Map<TableBucket, OffsetMetadata> newOffsets) {
         checkNotNull(groupId, "groupId must not be null");
@@ -1047,14 +1132,19 @@ public class FlussAdmin implements Admin {
             metadataUpdater.updatePhysicalTableMetadata(Collections.singleton(physicalTablePath));
             partitionId = metadataUpdater.getPartitionIdOrElseThrow(physicalTablePath);
         }
+        return listOffsetsInternal(
+                tableInfo.getTablePath(), tableInfo.getTableId(), partitionId, buckets, offsetSpec);
+    }
+
+    private ListOffsetsResult listOffsetsInternal(
+            TablePath tablePath,
+            long tableId,
+            @Nullable Long partitionId,
+            Collection<Integer> buckets,
+            OffsetSpec offsetSpec) {
         Map<Integer, ListOffsetsRequest> requestMap =
                 prepareListOffsetsRequests(
-                        metadataUpdater,
-                        tableInfo.getTableId(),
-                        partitionId,
-                        buckets,
-                        offsetSpec,
-                        tableInfo.getTablePath());
+                        metadataUpdater, tableId, partitionId, buckets, offsetSpec, tablePath);
 
         Map<Integer, CompletableFuture<Long>> resultMap = new ConcurrentHashMap<>();
         for (int bucket : buckets) {
