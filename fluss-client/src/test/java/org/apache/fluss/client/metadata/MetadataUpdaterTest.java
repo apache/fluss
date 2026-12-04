@@ -82,7 +82,8 @@ public class MetadataUpdaterTest {
                 .thenReturn(CompletableFuture.completedFuture(partitionMetadata(4)));
         MetadataUpdater updater = new MetadataUpdater(rpcClient, new Configuration(), cached);
 
-        Cluster refreshed = updater.updatePhysicalTableMetadata(PARTITION_PATH);
+        Cluster refreshed =
+                updater.refreshPhysicalTableMetadata(Collections.singleton(PARTITION_PATH));
 
         assertThat(refreshed).isNotNull().isSameAs(updater.getCluster()).isNotSameAs(cached);
         assertThat(refreshed.getBucketCount(TableOrPartition.ofPartition(2L))).hasValue(4);
@@ -120,7 +121,8 @@ public class MetadataUpdaterTest {
                 ConfigOptions.BOOTSTRAP_SERVERS, Collections.singletonList("localhost:8080"));
         MetadataUpdater updater = new MetadataUpdater(rpcClient, configuration, Cluster.empty());
 
-        assertThat(updater.updatePhysicalTableMetadata(PARTITION_PATH)).isNull();
+        assertThat(updater.refreshPhysicalTableMetadata(Collections.singleton(PARTITION_PATH)))
+                .isNull();
         assertThat(updater.getCluster().getAliveTabletServerList()).containsExactly(TS_NODE);
         assertThat(updater.getCluster().getPartitionId(PARTITION_PATH)).isEmpty();
     }
@@ -135,7 +137,8 @@ public class MetadataUpdaterTest {
                 .thenReturn(failed);
         MetadataUpdater updater = new MetadataUpdater(rpcClient, new Configuration(), cached);
 
-        assertThat(updater.updatePhysicalTableMetadata(PARTITION_PATH)).isNull();
+        assertThat(updater.refreshPhysicalTableMetadata(Collections.singleton(PARTITION_PATH)))
+                .isNull();
         assertThat(updater.getCluster()).isSameAs(cached);
     }
 

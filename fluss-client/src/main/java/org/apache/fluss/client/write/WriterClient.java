@@ -47,6 +47,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZonedDateTime;
 import java.util.Collections;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -212,17 +213,11 @@ public class WriterClient {
                 }
             }
 
-            Cluster cluster =
-                    record.getBucketId() == null
-                            ? metadataUpdater.getCluster()
-                            : waitForBucketMetadata(
-                                    record,
-                                    targetPath,
-                                    metadataUpdater,
-                                    awaitingPartitionCreation,
-                                    conf.get(ConfigOptions.CLIENT_REQUEST_TIMEOUT),
-                                    this::throwIfWriterClosed);
-            RecordAppendResult result = accumulator.append(record, callback, cluster);
+            RecordAppendResult result =
+                    tableInfo.isPartitioned() && record.getBucketId() != null
+                            ? appendToExplicitPartitionBucket(
+                                    record, callback, targetPath, awaitingPartitionCreation)
+                            : accumulator.append(record, callback, metadataUpdater.getCluster());
 
             if (result.batchIsFull || result.newBatchCreated) {
                 LOG.trace(
@@ -246,51 +241,64 @@ public class WriterClient {
         }
     }
 
+    private RecordAppendResult appendToExplicitPartitionBucket(
+            WriteRecord record,
+            WriteCallback callback,
+            PhysicalTablePath targetPath,
+            boolean awaitingPartitionCreation)
+            throws Exception {
+        Cluster cluster = metadataUpdater.getCluster();
+        Integer bucketCount = getPartitionBucketCount(targetPath, cluster);
+        Callable<Cluster> refresh =
+                () ->
+                        waitForBucketMetadata(
+                                bucketCount,
+                                targetPath,
+                                metadataUpdater,
+                                awaitingPartitionCreation,
+                                conf.get(ConfigOptions.CLIENT_REQUEST_TIMEOUT),
+                                this::throwIfWriterClosed);
+        if (bucketCount != null && record.getBucketId() < bucketCount) {
+            // Re-creation can change key routing even when the requested bucket is in range.
+            return accumulator.append(record, callback, cluster, refresh);
+        }
+        return accumulator.append(record, callback, refresh.call());
+    }
+
     /**
-     * Resolves the target layout before validating an explicit bucket. A cached valid bucket takes
-     * the fast path; otherwise refresh metadata before accepting or rejecting the bucket. Unknown
-     * partitions may still be undergoing dynamic creation.
+     * Refreshes a missing partition layout or one that rejected the requested bucket. Concurrent
+     * writers can reuse a new count obtained while waiting for the metadata lock.
      *
      * <p>The timeout prevents starting further requests after the budget expires. Waiting for the
      * shared metadata lock and an in-progress RPC can exceed it; the RPC has its own timeout.
      */
     static Cluster waitForBucketMetadata(
-            WriteRecord record,
+            @Nullable Integer rejectedBucketCount,
             PhysicalTablePath targetPath,
             MetadataUpdater metadataUpdater,
             boolean awaitingPartitionCreation,
             Duration timeout,
             Runnable checkWriterState)
             throws InterruptedException, TimeoutException {
-        Cluster cluster = metadataUpdater.getCluster();
-        Integer bucketCount = getBucketCount(record.getTableInfo(), targetPath, cluster);
-        if (bucketCount != null && record.getBucketId() < bucketCount) {
-            return cluster;
-        }
-
         long startNanos = System.nanoTime();
         long timeoutMs = timeout.toMillis();
         while (true) {
             checkWriterState.run();
             try {
-                cluster = metadataUpdater.getCluster();
-                bucketCount = getBucketCount(record.getTableInfo(), targetPath, cluster);
-                if (bucketCount != null && record.getBucketId() < bucketCount) {
-                    return cluster;
-                }
                 synchronized (metadataUpdater) {
                     // A preceding caller may have resolved this layout while we waited for the
                     // same lock used by MetadataUpdater's blocking refresh.
                     checkWriterState.run();
-                    cluster = metadataUpdater.getCluster();
-                    bucketCount = getBucketCount(record.getTableInfo(), targetPath, cluster);
-                    if (bucketCount != null && record.getBucketId() < bucketCount) {
+                    Cluster cluster = metadataUpdater.getCluster();
+                    Integer bucketCount = getPartitionBucketCount(targetPath, cluster);
+                    if (bucketCount != null && !bucketCount.equals(rejectedBucketCount)) {
                         return cluster;
                     }
                     remainingMetadataWaitMs(targetPath, timeoutMs, startNanos);
-                    cluster = metadataUpdater.updatePhysicalTableMetadata(targetPath);
-                    if (cluster != null
-                            && getBucketCount(record.getTableInfo(), targetPath, cluster) != null) {
+                    cluster =
+                            metadataUpdater.refreshPhysicalTableMetadata(
+                                    Collections.singleton(targetPath));
+                    if (cluster != null && getPartitionBucketCount(targetPath, cluster) != null) {
                         return cluster;
                     }
                 }
@@ -326,14 +334,11 @@ public class WriterClient {
     }
 
     @Nullable
-    private static Integer getBucketCount(
-            TableInfo tableInfo, PhysicalTablePath targetPath, Cluster cluster) {
+    private static Integer getPartitionBucketCount(PhysicalTablePath targetPath, Cluster cluster) {
         Long partitionId = cluster.getPartitionId(targetPath).orElse(null);
-        if (tableInfo.isPartitioned() && partitionId == null) {
-            return null;
-        }
-        return cluster.getBucketCount(TableOrPartition.of(tableInfo.getTableId(), partitionId))
-                .orElse(null);
+        return partitionId == null
+                ? null
+                : cluster.getBucketCount(TableOrPartition.ofPartition(partitionId)).orElse(null);
     }
 
     /**
