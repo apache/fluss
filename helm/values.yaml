@@ -105,14 +105,16 @@ tablet:
   initContainers: []
   extraEnv: []
   envFrom: []
-  # Optional EXTERNAL advertised host/port overrides for tablets only.
-  # advertisedHosts / advertisedPorts are per-ordinal; length must equal numberOfReplicas.
+  # Tablet overrides of the advertised address of listeners.additional entries,
+  # keyed by listener name. advertisedHosts / advertisedPorts are per ordinal;
+  # their length must equal numberOfReplicas.
   listeners:
-    external:
-      advertisedHost: ""
-      advertisedHosts: []
-      advertisedPort: ""
-      advertisedPorts: []
+    additional: {}
+    # EXTERNAL:
+    #   advertisedHost: ""
+    #   advertisedHosts: []
+    #   advertisedPort: ""
+    #   advertisedPorts: []
   annotations: {}
   service:
     annotations: {}
@@ -189,13 +191,15 @@ coordinator:
   initContainers: []
   extraEnv: []
   envFrom: []
-  # Optional EXTERNAL advertised host/port overrides for the coordinator.
-  # EXTERNAL with numberOfReplicas > 1 fails the render: per-ordinal
-  # coordinator addresses are not supported yet.
+  # Coordinator overrides of the advertised address of listeners.additional
+  # entries, keyed by listener name. A listener with an out-of-cluster address
+  # fails the render when numberOfReplicas > 1: per-ordinal coordinator
+  # addresses are not supported yet.
   listeners:
-    external:
-      advertisedHost: ""
-      advertisedPort: ""
+    additional: {}
+    # EXTERNAL:
+    #   advertisedHost: ""
+    #   advertisedPort: ""
   annotations: {}
   service:
     annotations: {}
@@ -219,13 +223,25 @@ listeners:
     port: 9123
   client:
     port: 9124
-  external:
-    # Opt-in second client listener so in-cluster CLIENT advertised addresses
-    # stay on cluster DNS while external clients bootstrap on EXTERNAL.
-    enabled: false
-    port: 9125
-    advertisedHost: ""
-    advertisedPort: ""
+  # Optional extra listeners, keyed by Fluss listener name (upper case letters,
+  # digits and underscores, at most 15 characters; INTERNAL and CLIENT are
+  # reserved). Each one is bound on every coordinator and tablet pod, gets a
+  # container and Service port, and an entry in security.protocol.map (see
+  # security.additional). Without an advertised host, a listener advertises the
+  # pod's in-cluster DNS name. Its address is published to the pod as
+  # FLUSS_ADVERTISED_LISTENER_<NAME> (FLUSS_ADVERTISED_LISTENER_<NAME>__<ordinal>,
+  # one per pod, with per-ordinal advertisedHosts/Ports). With an advertisedHost (here or in
+  # tablet/coordinator.listeners.additional), it advertises that out-of-cluster
+  # address instead.
+  additional: {}
+  # EXTERNAL:
+  #   port: 9125
+  #   # hostname/IP, or ${NODE_IP} for the node the pod runs on
+  #   advertisedHost: ""
+  #   # defaults to port
+  #   advertisedPort: ""
+  # EXTRA:
+  #   port: 9126
 
 # Secrets referenced from configurationOverrides via config provider markers:
 # mounts are read with ${directory:<basePath>/<name>:<key>}, env entries with
@@ -258,20 +274,25 @@ security:
         #     usernameKey: username
         #     passwordKey: password
 
-  external:
-    sasl:
-      # "" (PLAINTEXT + warning when listeners.external.enabled) | plain
-      mechanism: ""
-      plain:
-        users: []
-        # To share credentials with CLIENT, point both listeners' users at the
-        # same existingSecret.
-        # - username: external-user
-        #   password: external-pass
-        # - existingSecret:
-        #     name: fluss-external-sasl
-        #     usernameKey: username
-        #     passwordKey: password
+  # Security of listeners.additional entries, keyed by listener name. Set
+  # either sasl (same shape as security.client.sasl) for chart-managed SASL, or
+  # protocol to pass a protocol through to security.protocol.map as-is, for
+  # example one supplied by an authentication plugin. A listener without an
+  # entry uses PLAINTEXT.
+  additional: {}
+  # EXTERNAL:
+  #   sasl:
+  #     mechanism: plain
+  #     plain:
+  #       # To share credentials with CLIENT, point both listeners' users at
+  #       # the same existingSecret.
+  #       users:
+  #         - existingSecret:
+  #             name: fluss-external-sasl
+  #             usernameKey: username
+  #             passwordKey: password
+  # EXTRA:
+  #   protocol: MY_PLUGIN_PROTOCOL
 
   internal:
     sasl:
