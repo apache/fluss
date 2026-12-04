@@ -47,6 +47,7 @@ public class FlussConfigUtils {
         CLIENT_OPTIONS = extractConfigOptions("client.");
         ALTERABLE_TABLE_OPTIONS =
                 Arrays.asList(
+                        ConfigOptions.TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET.key(),
                         ConfigOptions.TABLE_KAFKA_ENABLED.key(),
                         ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_TYPE.key(),
                         ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_LAYOUT.key(),

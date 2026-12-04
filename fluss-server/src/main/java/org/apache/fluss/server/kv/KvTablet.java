@@ -21,6 +21,7 @@ import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.compression.ArrowCompressionInfo;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.KvStorageException;
@@ -56,6 +57,7 @@ import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer;
 import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer.PreparedFlush;
 import org.apache.fluss.server.kv.rocksdb.RocksDBKv;
 import org.apache.fluss.server.kv.rocksdb.RocksDBKvBuilder;
+import org.apache.fluss.server.kv.rocksdb.RocksDBMemoryManager;
 import org.apache.fluss.server.kv.rocksdb.RocksDBPrefixBloomUtils;
 import org.apache.fluss.server.kv.rocksdb.RocksDBResourceContainer;
 import org.apache.fluss.server.kv.rocksdb.RocksDBStatistics;
@@ -375,6 +377,7 @@ public final class KvTablet {
                 new KvFlushScheduler(serverConf),
                 true,
                 null,
+                null,
                 autoIncrementManager,
                 SystemClock.getInstance(),
                 new TableConfig(new Configuration()),
@@ -400,6 +403,7 @@ public final class KvTablet {
             @Nullable Cache sharedBlockCache,
             @Nullable WriteBufferManager sharedWriteBufferManager,
             RocksDBStatisticsRegistry statisticsRegistry,
+            @Nullable RocksDBMemoryManager managedMemory,
             KvFlushScheduler kvFlushScheduler,
             @Nullable Runnable flushCompleteListener,
             AutoIncrementManager autoIncrementManager,
@@ -442,6 +446,7 @@ public final class KvTablet {
                         : null,
                 kvFlushScheduler,
                 false,
+                managedMemory,
                 flushCompleteListener,
                 autoIncrementManager,
                 clock,
@@ -494,6 +499,7 @@ public final class KvTablet {
                 null,
                 kvFlushScheduler,
                 false,
+                null,
                 flushCompleteListener,
                 autoIncrementManager,
                 clock,
@@ -523,6 +529,7 @@ public final class KvTablet {
             @Nullable KeyExcludedValueCodec projectedValueCodec,
             KvFlushScheduler kvFlushScheduler,
             boolean closeFlushScheduler,
+            @Nullable RocksDBMemoryManager managedMemory,
             @Nullable Runnable flushCompleteListener,
             AutoIncrementManager autoIncrementManager,
             Clock clock,
@@ -597,6 +604,13 @@ public final class KvTablet {
                         sharedWriteBufferManager,
                         statisticsRegistry,
                         tableBucket.getTableId(),
+                        managedMemory,
+                        managedMemory == null
+                                ? 0L
+                                : tableConfig
+                                        .getRocksDBManagedMemoryMaxBudgetPerTablet()
+                                        .map(MemorySize::getBytes)
+                                        .orElse(0L),
                         compactionFilterFactorySupplier,
                         prefixLayout);
 
@@ -604,44 +618,51 @@ public final class KvTablet {
         // Pass ResourceGuard to ensure thread-safe access during concurrent close operations
         // Pass ColumnFamilyHandle for column family specific properties like num-files-at-level0
         // Pass Cache for accurate block cache memory tracking
-        RocksDBStatistics rocksDBStatistics =
-                new RocksDBStatistics(
-                        kv.getDb(),
-                        kv.getStatistics(),
-                        kv.getResourceGuard(),
-                        kv.getDefaultColumnFamilyHandle(),
-                        sharedBlockCache == null ? kv.getBlockCache() : null);
+        try {
+            RocksDBStatistics rocksDBStatistics =
+                    new RocksDBStatistics(
+                            kv.getDb(),
+                            kv.getStatistics(),
+                            kv.getResourceGuard(),
+                            kv.getDefaultColumnFamilyHandle(),
+                            sharedBlockCache == null && managedMemory == null
+                                    ? kv.getBlockCache()
+                                    : null);
 
-        return new KvTablet(
-                tablePath,
-                tableBucket,
-                logTablet,
-                kvTabletDir,
-                serverMetricGroup,
-                kv,
-                serverConf.get(ConfigOptions.KV_WRITE_BATCH_SIZE).getBytes(),
-                arrowBufferAllocator,
-                memorySegmentPool,
-                kvFormat,
-                rowMerger,
-                arrowCompressionInfo,
-                schemaGetter,
-                changelogImage,
-                tableConfig.getKvKeyLayout(),
-                kvValueLayout,
-                historicalCleanupOffset,
-                rocksDBStatistics,
-                kvFlushScheduler,
-                closeFlushScheduler,
-                flushCompleteListener,
-                autoIncrementManager,
-                rowTtlTimestampProvider,
-                valueTagProvider,
-                clock,
-                rowTtl.isPresent(),
-                tableConfig.isUpsertSkipUnchanged(),
-                projectedValueCodec,
-                valueTagSpec == null ? null : valueTagSpec.getVisibilityFilter());
+            return new KvTablet(
+                    tablePath,
+                    tableBucket,
+                    logTablet,
+                    kvTabletDir,
+                    serverMetricGroup,
+                    kv,
+                    serverConf.get(ConfigOptions.KV_WRITE_BATCH_SIZE).getBytes(),
+                    arrowBufferAllocator,
+                    memorySegmentPool,
+                    kvFormat,
+                    rowMerger,
+                    arrowCompressionInfo,
+                    schemaGetter,
+                    changelogImage,
+                    tableConfig.getKvKeyLayout(),
+                    kvValueLayout,
+                    historicalCleanupOffset,
+                    rocksDBStatistics,
+                    kvFlushScheduler,
+                    closeFlushScheduler,
+                    flushCompleteListener,
+                    autoIncrementManager,
+                    rowTtlTimestampProvider,
+                    valueTagProvider,
+                    clock,
+                    rowTtl.isPresent(),
+                    tableConfig.isUpsertSkipUnchanged(),
+                    projectedValueCodec,
+                    valueTagSpec == null ? null : valueTagSpec.getVisibilityFilter());
+        } catch (RuntimeException | Error e) {
+            IOUtils.closeQuietly(kv);
+            throw e;
+        }
     }
 
     @VisibleForTesting
@@ -686,6 +707,7 @@ public final class KvTablet {
                 new KvFlushScheduler(serverConf),
                 true,
                 null,
+                null,
                 autoIncrementManager,
                 clock,
                 tableConfig,
@@ -701,21 +723,37 @@ public final class KvTablet {
             @Nullable WriteBufferManager sharedWriteBufferManager,
             @Nullable RocksDBStatisticsRegistry statisticsRegistry,
             long tableId,
+            @Nullable RocksDBMemoryManager managedMemory,
+            long budgetOverride,
             @Nullable Supplier<AbstractCompactionFilterFactory<?>> compactionFilterFactorySupplier,
             @Nullable PrefixLayout prefixLayout)
             throws IOException {
         @Nullable RocksDBResourceContainer rocksDBResourceContainer = null;
         boolean resourcesOwnedByBuilder = false;
+        RocksDBMemoryManager.Lease memoryLease = null;
         try {
-            rocksDBResourceContainer =
-                    new RocksDBResourceContainer(
-                            configuration,
-                            kvDir,
-                            true,
-                            sharedRateLimiter,
-                            sharedBlockCache,
-                            sharedWriteBufferManager,
-                            prefixLayout);
+            if (managedMemory == null) {
+                rocksDBResourceContainer =
+                        new RocksDBResourceContainer(
+                                configuration,
+                                kvDir,
+                                true,
+                                sharedRateLimiter,
+                                sharedBlockCache,
+                                sharedWriteBufferManager,
+                                prefixLayout);
+            } else {
+                memoryLease = managedMemory.acquire(tableId, budgetOverride);
+                rocksDBResourceContainer =
+                        RocksDBResourceContainer.forManagedMemory(
+                                configuration,
+                                kvDir,
+                                true,
+                                sharedRateLimiter,
+                                memoryLease,
+                                prefixLayout);
+                memoryLease = null;
+            }
             if (statisticsRegistry != null) {
                 rocksDBResourceContainer.useSharedStatistics(statisticsRegistry.acquire(tableId));
             }
@@ -736,6 +774,7 @@ public final class KvTablet {
         } finally {
             if (!resourcesOwnedByBuilder) {
                 IOUtils.closeQuietly(rocksDBResourceContainer);
+                IOUtils.closeQuietly(memoryLease);
             }
         }
     }

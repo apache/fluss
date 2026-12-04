@@ -307,14 +307,15 @@ ALTER TABLE my_table MODIFY WATERMARK FOR ts AS ts - INTERVAL '20' SECOND;
 ```
 
 ### SET properties
-The SET statement allows users to configure one or more connector options including the [Storage Options](engine-flink/options.md#storage-options) for a specified table. If a particular option is already configured on the table, it will be overridden with the new value.
+The SET statement allows users to configure one or more connector options including the [Storage Options](./options.md#storage-options) for a specified table. If a particular option is already configured on the table, it will be overridden with the new value.
 
-When using SET to modify [Storage Options](engine-flink/options.md#storage-options), the Fluss cluster will dynamically apply the changes to the table. This can be useful for modifying table behavior without needing to recreate the table.
+When using SET to modify [Storage Options](./options.md#storage-options), the Fluss cluster will dynamically apply the changes to the table. This can be useful for modifying table behavior without needing to recreate the table.
 
 **Supported Options to modify**
-- All [Read Options](engine-flink/options.md#read-options), [Write Options](engine-flink/options.md#write-options), [Lookup Options](engine-flink/options.md#lookup-options) and [Other Options](engine-flink/options.md#other-options) except `bootstrap.servers`.
+- All [Read Options](./options.md#read-options), [Write Options](./options.md#write-options), [Lookup Options](./options.md#lookup-options) and [Other Options](./options.md#other-options) except `bootstrap.servers`.
 - `bucket.num`: Set the target number of buckets. For partitioned tables, the new value applies to newly created partitions; existing partitions retain their original bucket count. Not supported on non-partitioned tables, tables using the aggregation merge engine, or tables with the historical partition enabled, and among lake-enabled tables only Paimon is supported. See [Rescaling Bucket Count for Future Partitions](../table-design/data-distribution/bucketing.md#rescaling-bucket-count-for-future-partitions) for the full semantics, examples, and operational guidance.
-- The following [Storage Options](engine-flink/options.md#storage-options):
+- The following [Storage Options](./options.md#storage-options):
+  - `table.kv.rocksdb.managed-memory.max-budget-per-tablet`: Set a positive managed RocksDB memory budget per KV tablet for a primary-key table (rejected on log tables). See [Capacity and table overrides](../maintenance/configuration.md#capacity-and-table-overrides).
   - `table.datalake.enabled`: Enable or disable lakehouse storage for the table.
   - `table.datalake.historical-partition.enabled`: Enable or disable
     [historical partition access](../table-design/data-distribution/partitioning.md#historical-partition-access).
@@ -341,17 +342,30 @@ ALTER TABLE my_table SET ('table.datalake.historical-partition.lookup-mode' = 'S
 ALTER TABLE my_table SET ('table.log.tiered.local-segments' = '5');
 ```
 
+To override the managed memory contribution per KV tablet for a primary-key table,
+set its table budget.
+
+```sql title="Flink SQL"
+ALTER TABLE my_pk_table SET ('table.kv.rocksdb.managed-memory.max-budget-per-tablet' = '256mb');
+```
+
 **Limits**
 - If lakehouse storage (`table.datalake.enabled`) is already enabled for a table, options with lakehouse format prefixes (e.g., `paimon.*`) cannot be modified again.
 
 
 ### RESET properties
-Reset one or more connector option including the [Storage Options](engine-flink/options.md#storage-options) to its default value.
+Reset one or more connector options including the [Storage Options](./options.md#storage-options) to their default value.
 
-The following example illustrates reset the `table.datalake.enabled` option to its default value `false` on the table.
+The following example resets `table.datalake.enabled` to its default value (`false`):
 
 ```sql title="Flink SQL"
 ALTER TABLE my_table RESET ('table.datalake.enabled');
+```
+
+Resetting `table.kv.rocksdb.managed-memory.max-budget-per-tablet` removes the table override so its KV tablets inherit each TabletServer's effective `kv.rocksdb.managed-memory.max-budget-per-tablet` setting:
+
+```sql title="Flink SQL"
+ALTER TABLE my_pk_table RESET ('table.kv.rocksdb.managed-memory.max-budget-per-tablet');
 ```
 
 ## Add Partition

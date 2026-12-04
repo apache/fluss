@@ -51,6 +51,9 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 import static org.apache.fluss.config.ConfigOptions.COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS;
 import static org.apache.fluss.config.ConfigOptions.DATALAKE_FORMAT;
 import static org.apache.fluss.config.ConfigOptions.KV_LEADER_REPLICA_MEMORY_RESERVED;
+import static org.apache.fluss.config.ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET;
+import static org.apache.fluss.config.ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE;
+import static org.apache.fluss.config.ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_WRITE_BUFFER_FLUSH_THRESHOLD_RATIO;
 import static org.apache.fluss.config.ConfigOptions.KV_SHARED_RATE_LIMITER_BYTES_PER_SEC;
 import static org.apache.fluss.config.ConfigOptions.KV_SNAPSHOT_INTERVAL;
 import static org.apache.fluss.config.ConfigOptions.LOG_REPLICA_MIN_IN_SYNC_REPLICAS_NUMBER;
@@ -87,6 +90,9 @@ class DynamicServerConfig {
                             LOG_RETENTION_ROLL_ACTIVE_SEGMENT_ENABLED.key(),
                             LOG_REPLICA_MIN_IN_SYNC_REPLICAS_NUMBER.key(),
                             KV_LEADER_REPLICA_MEMORY_RESERVED.key(),
+                            KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE.key(),
+                            KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET.key(),
+                            KV_ROCKSDB_MANAGED_MEMORY_WRITE_BUFFER_FLUSH_THRESHOLD_RATIO.key(),
                             KV_SHARED_RATE_LIMITER_BYTES_PER_SEC.key(),
                             KV_SNAPSHOT_INTERVAL.key(),
                             SERVER_DATA_DISK_WRITE_RECOVER_RATIO.key(),
