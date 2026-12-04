@@ -246,6 +246,25 @@ Performs prefix (bucket-key) lookups, returning all rows whose primary key start
 | `Poll(int64_t timeout_ms, ScanRecords& out) -> Result`                                               | Poll individual records                   |
 | `PollRecordBatch(int64_t timeout_ms, ArrowRecordBatches& out) -> Result`                             | Poll Arrow RecordBatches                  |
 
+### Scanning several tables
+
+Create one scanner for multiple tables. Assign buckets with their table IDs; a
+nonempty poll returns records from one table using that table's schema.
+
+```cpp
+fluss::LogScanner scanner;
+Check(connection.CreateMultiTableLogScanner({orders_path}, scanner));
+int64_t payments_id;
+Check(scanner.RegisterTable(payments_path, payments_id));
+Check(scanner.Subscribe({payments_id, 0, std::nullopt}, 0));
+fluss::ScanRecords records;
+Check(scanner.Poll(1000, records));
+```
+
+Use `CreateMultiTableRecordBatchLogScanner` for Arrow batches. To resume a group,
+pass `ConsumerGroupOptions` before the output scanner, use `SubscribeFromCommitted`,
+and call `CommitSync` after processing.
+
 ## `BatchScanner`
 
 One-shot bounded scan of a single bucket. Obtained from `TableScan::CreateBucketBatchScanner()`. The scan runs on the first call below, yields its single batch once, then is spent.

@@ -2422,9 +2422,19 @@ OffsetCommitResult commit_sync(ffi::LogScanner* scanner, bool current,
 }
 }  // namespace
 
+Result LogScanner::Subscribe(const TableBucket& bucket, int64_t start_offset) {
+    if (!Available()) return utils::make_client_error("LogScanner not available");
+    return utils::from_ffi_result(
+        scanner_->subscribe_table_bucket(offset_entry(bucket), start_offset));
+}
 Result LogScanner::SubscribeFromCommitted(const std::vector<TableBucket>& buckets) {
     if (!Available()) return utils::make_client_error("LogScanner not available");
     return utils::from_ffi_result(scanner_->subscribe_from_committed(offset_buckets(buckets)));
+}
+Result LogScanner::RegisterTable(const TablePath& path, int64_t& table_id) {
+    if (!Available()) return utils::make_client_error("LogScanner not available");
+    return utils::from_ffi_result(
+        scanner_->register_table(path.database_name, path.table_name, table_id));
 }
 Result LogScanner::Close() {
     if (!scanner_) return {};
@@ -2452,6 +2462,13 @@ Result Admin::GetConsumerOffsets(const std::string& group_id,
     }
     return result;
 }
+Result LogScanner::Unsubscribe(const TableBucket& bucket) {
+    if (!Available()) return utils::make_client_error("LogScanner not available");
+    return utils::from_ffi_result(scanner_->unsubscribe_table_bucket(offset_entry(bucket)));
+}
+Result RecordBatchLogScanner::Unsubscribe(const TableBucket& bucket) {
+    return scanner_.Unsubscribe(bucket);
+}
 
 Result LogScanner::CommitAsync(OffsetCommitCallback callback) {
     return start_commit(scanner_, true, {}, std::move(callback));
@@ -2465,8 +2482,14 @@ OffsetCommitResult LogScanner::CommitSync(const std::vector<ConsumerOffset>& off
     return commit_sync(scanner_, false, offsets);
 }
 
+Result RecordBatchLogScanner::Subscribe(const TableBucket& bucket, int64_t start_offset) {
+    return scanner_.Subscribe(bucket, start_offset);
+}
 Result RecordBatchLogScanner::SubscribeFromCommitted(const std::vector<TableBucket>& buckets) {
     return scanner_.SubscribeFromCommitted(buckets);
+}
+Result RecordBatchLogScanner::RegisterTable(const TablePath& path, int64_t& id) {
+    return scanner_.RegisterTable(path, id);
 }
 Result RecordBatchLogScanner::Close() { return scanner_.Close(); }
 Result RecordBatchLogScanner::CommitAsync(OffsetCommitCallback callback) {

@@ -198,7 +198,6 @@ const MAX_PENDING_COMMITS: usize = 64;
 
 pub(crate) struct ConsumerGroup {
     slots: Arc<tokio::sync::Semaphore>,
-    table_id: i64,
     client: ConsumerGroupClient,
     // Held through the response, not just dispatch: the server may reorder concurrent commits.
     late_writes: tokio::sync::Mutex<HashMap<TableBucket, OffsetAndMetadata>>,
@@ -209,14 +208,12 @@ pub(crate) struct ConsumerGroup {
 
 impl ConsumerGroup {
     pub(crate) fn new(
-        table_id: i64,
         options: ConsumerGroupOptions,
         connections: Arc<RpcClient>,
         metadata: Arc<Metadata>,
     ) -> Self {
         Self {
             slots: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_COMMITS)),
-            table_id,
             client: ConsumerGroupClient::new(options, connections, metadata),
             late_writes: tokio::sync::Mutex::new(HashMap::new()),
             callbacks: Mutex::default(),
@@ -332,31 +329,6 @@ impl ConsumerGroup {
         Ok(PendingCommit(response))
     }
 
-    fn commit_request(
-        &self,
-        offsets: &HashMap<TableBucket, OffsetAndMetadata>,
-    ) -> Result<proto::CommitConsumerOffsetsRequest> {
-        let mut requested = Vec::with_capacity(offsets.len());
-        for (bucket, value) in offsets {
-            if value.offset < 0 {
-                return Err(invalid("Committed offset must be nonnegative"));
-            }
-            requested.push(proto::PbCommitConsumerOffsetsRequestBucket {
-                partition_id: bucket.partition_id(),
-                bucket_id: bucket.bucket_id(),
-                offset: value.offset,
-                metadata: value.metadata.clone(),
-            });
-        }
-        Ok(proto::CommitConsumerOffsetsRequest {
-            group_id: self.client.options.group_id.clone(),
-            tables: vec![proto::PbCommitConsumerOffsetsRequestTable {
-                table_id: self.table_id,
-                buckets: requested,
-            }],
-        })
-    }
-
     async fn commit(
         &self,
         offsets: HashMap<TableBucket, OffsetAndMetadata>,
@@ -366,6 +338,7 @@ impl ConsumerGroup {
             return Ok(HashMap::new());
         }
         let mut request = self
+            .client
             .commit_request(&offsets)
             .map_err(OffsetCommitError::Rejected)?;
         let mut late = self.late_writes.lock().await;
@@ -441,7 +414,7 @@ impl ConsumerGroup {
                         if attempt.offsets.is_empty() {
                             return Ok(());
                         }
-                        request = self.commit_request(&attempt.offsets)?;
+                        request = self.client.commit_request(&attempt.offsets)?;
                     }
                     Err(RequestFailure::NotSent(error)) => {
                         attempt.started = false;
@@ -667,6 +640,40 @@ impl ConsumerGroupClient {
             self.invalidate_owner();
             timeout_error()
         })?
+    }
+
+    fn commit_request(
+        &self,
+        offsets: &HashMap<TableBucket, OffsetAndMetadata>,
+    ) -> Result<proto::CommitConsumerOffsetsRequest> {
+        let mut requested: HashMap<i64, Vec<proto::PbCommitConsumerOffsetsRequestBucket>> =
+            HashMap::new();
+        for (bucket, value) in offsets {
+            validate_bucket(bucket)?;
+            if value.offset < 0 {
+                return Err(invalid("Committed offset must be nonnegative"));
+            }
+            requested.entry(bucket.table_id()).or_default().push(
+                proto::PbCommitConsumerOffsetsRequestBucket {
+                    partition_id: bucket.partition_id(),
+                    bucket_id: bucket.bucket_id(),
+                    offset: value.offset,
+                    metadata: value.metadata.clone(),
+                },
+            );
+        }
+        Ok(proto::CommitConsumerOffsetsRequest {
+            group_id: self.options.group_id.clone(),
+            tables: requested
+                .into_iter()
+                .map(
+                    |(table_id, buckets)| proto::PbCommitConsumerOffsetsRequestTable {
+                        table_id,
+                        buckets,
+                    },
+                )
+                .collect(),
+        })
     }
 }
 
