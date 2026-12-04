@@ -75,11 +75,18 @@ impl RetryableGateway {
         }
     }
 
-    fn select(&self) -> Result<ServerNode> {
+    fn select(&self, avoided: Option<&ServerNode>) -> Result<ServerNode> {
         let cluster = self.metadata.get_cluster();
         let (server, missing) = match self.target {
             GatewayTarget::TabletServer => (
-                cluster.get_one_available_server(),
+                avoided
+                    .and_then(|failed| {
+                        cluster.get_one_available_server_excluding_address(
+                            failed.host(),
+                            failed.port(),
+                        )
+                    })
+                    .or_else(|| cluster.get_one_available_server()),
                 "No available tablet server for a read-only Admin request",
             ),
             GatewayTarget::Coordinator => (
@@ -130,13 +137,13 @@ impl RetryableGateway {
         // Capture the round before sending: even a late failure from the same batch can
         // reuse discovery already completed by a sibling.
         let round = self.refresh.load_full();
-        let (error, replay) = match self.select() {
-            Ok(server) => match send(server).await {
+        let (failed, error, replay) = match self.select(None) {
+            Ok(server) => match send(server.clone()).await {
                 Ok(response) => return Ok(response),
-                Err(failure) => failure,
+                Err((error, replay)) => (Some(server), error, replay),
             },
             // No destination was selected, so nothing has been sent, even for a mutation.
-            Err(e) => (e, true),
+            Err(e) => (None, e, true),
         };
         if !GatewayTarget::needs_refresh(&error) {
             return Err(error);
@@ -150,7 +157,7 @@ impl RetryableGateway {
             })
             .await;
         // A concurrent update can install a usable endpoint even if this refresh failed.
-        if replay && let Ok(server) = self.select() {
+        if replay && let Ok(server) = self.select(failed.as_ref()) {
             return send(server).await.map_err(|(e, _)| e);
         }
         Err(error)
