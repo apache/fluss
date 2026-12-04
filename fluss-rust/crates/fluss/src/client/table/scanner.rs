@@ -68,8 +68,6 @@ use crate::client::{ConsumerGroupOptions, OffsetAndMetadata};
 
 mod consumer_group;
 mod latest_resets;
-mod multi_table;
-pub use multi_table::{MultiTableLogScanner, MultiTableRecordBatchLogScanner, MultiTableScan};
 
 pub(super) const DEFAULT_POLL_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -549,10 +547,6 @@ pub(super) struct PolledBatches {
 }
 
 impl PolledBatches {
-    fn consumed_up_to_offsets(&self) -> &HashMap<TableBucket, i64> {
-        &self.consumed_up_to_offsets
-    }
-
     fn is_empty(&self) -> bool {
         self.batches.is_empty() && self.consumed_up_to_offsets.is_empty()
     }
@@ -566,7 +560,7 @@ struct LogScannerInner {
     latest_resets: Mutex<latest_resets::LatestResets>,
     table_path: TablePath,
     table_id: TableId,
-    table_info: Arc<TableInfo>,
+    table_info: TableInfo,
     metadata: Arc<Metadata>,
     log_scanner_status: Arc<LogScannerStatus>,
     log_fetcher: LogFetcher,
@@ -768,7 +762,7 @@ impl LogScannerInner {
             latest_resets: Default::default(),
             table_path: table_info.table_path.clone(),
             table_id: table_info.table_id,
-            table_info: Arc::new(table_info.clone()),
+            table_info: table_info.clone(),
             is_partitioned_table: table_info.is_partitioned(),
             metadata: metadata.clone(),
             log_scanner_status: log_scanner_status.clone(),
@@ -830,7 +824,9 @@ impl LogScannerInner {
             if !fetch_result.is_empty() {
                 // We have data, send next round of fetches and return
                 // This enables pipelining while user processes the data
-                self.finish_poll(fetch_result.consumed_up_to_offsets());
+                self.log_fetcher.refresh_metadata_in_background();
+                self.log_fetcher.send_fetches_without_metadata_refresh();
+                self.record_poll_progress(fetch_result.consumed_up_to_offsets());
                 return Ok(fetch_result);
             }
 
@@ -1158,11 +1154,6 @@ impl LogScannerInner {
             .assign_at(bucket_offsets, *assignment_version);
     }
 
-    fn has_subscriptions(&self) -> bool {
-        self.log_scanner_status.prepare_to_poll()
-            || !self.pending_offset_restore.lock().buckets.is_empty()
-    }
-
     fn unassign_bucket(&self, bucket: &TableBucket) {
         let _assignment = self.log_scanner_status.assignment_version.write();
         self.log_fetcher
@@ -1175,14 +1166,6 @@ impl LogScannerInner {
             group.delivered.lock().remove(bucket);
             self.pending_offset_restore.lock().remove_bucket(bucket);
         }
-    }
-
-    fn finish_poll(&self, offsets: &HashMap<TableBucket, i64>) {
-        // Once positions have advanced, return the collected data even if a refresh failed.
-        if let Err(error) = self.log_fetcher.pipeline_fetches() {
-            warn!("Failed to refresh scanner metadata in background: {error}");
-        }
-        self.record_poll_progress(offsets);
     }
 
     fn record_poll_progress(&self, offsets: &HashMap<TableBucket, i64>) {
@@ -1255,7 +1238,9 @@ impl LogScannerInner {
 
             if !batches.is_empty() {
                 // Pipeline known leaders without awaiting metadata after advancing offsets.
-                self.finish_poll(&batches.consumed_up_to_offsets);
+                self.log_fetcher.refresh_metadata_in_background();
+                self.log_fetcher.send_fetches_without_metadata_refresh();
+                self.record_poll_progress(&batches.consumed_up_to_offsets);
                 return Ok(batches);
             }
 
@@ -1581,7 +1566,7 @@ struct LogFetcher {
     security_token_manager: Arc<SecurityTokenManager>,
     log_fetch_buffer: Arc<LogFetchBuffer>,
     nodes_with_pending_fetch_requests: Arc<Mutex<HashSet<i32>>>,
-    metadata_refresh_task: Mutex<Option<JoinHandle<Result<()>>>>,
+    metadata_refresh_task: Mutex<Option<JoinHandle<()>>>,
     /// Per-table scanner metric handles shared with the owning
     /// `LogScannerInner` and `RemoteLogDownloader`.
     metrics: Arc<ScannerMetrics>,
@@ -1860,52 +1845,38 @@ impl LogFetcher {
             )));
         }
 
-        update_result.or_else(|error| Self::handle_metadata_error(error, bounded_table))
+        update_result.or_else(|error| {
+            if bounded_table.is_none() && matches!(error.api_error(), Some(FlussError::PartitionNotExists)) {
+                warn!(
+                    "Received PartitionNotExists while updating scanner metadata; ignoring it: {error}"
+                );
+                Ok(())
+            } else if let Error::RpcError { source, .. } = &error
+                && matches!(source, RpcError::ConnectionError(_) | RpcError::Poisoned(_))
+            {
+                warn!(
+                    "Retrying after encountering error while updating table metadata: {error}"
+                );
+                Ok(())
+            } else {
+                Err(error)
+            }
+        })?;
+        Ok(())
     }
 
-    fn handle_metadata_error(error: Error, bounded_table: Option<TableId>) -> Result<()> {
-        if bounded_table.is_none()
-            && matches!(error.api_error(), Some(FlussError::PartitionNotExists))
-        {
-            warn!(
-                "Received PartitionNotExists while updating scanner metadata; ignoring it: {error}"
-            );
-            Ok(())
-        } else if let Error::RpcError { source, .. } = &error
-            && matches!(source, RpcError::ConnectionError(_) | RpcError::Poisoned(_))
-        {
-            warn!("Retrying after encountering error while updating table metadata: {error}");
-            Ok(())
-        } else {
-            Err(error)
-        }
-    }
-
-    /// Schedule fetches for known leaders while refreshing missing leaders. Report the previous
-    /// refresh on a later sweep so another table's buffered records can be delivered immediately.
-    fn pipeline_fetches(&self) -> Result<()> {
-        use futures::FutureExt;
-        self.send_fetches_without_metadata_refresh();
+    fn refresh_metadata_in_background(&self) {
         let mut task = self.metadata_refresh_task.lock();
-        let previous = if let Some(refresh) = task.as_mut() {
-            let Some(result) = refresh.now_or_never() else {
-                return Ok(());
-            };
-            *task = None;
-            result.map_err(|error| Error::UnexpectedError {
-                message: "Scanner metadata refresh task failed".into(),
-                source: Some(Box::new(error)),
-            })?
-        } else {
-            Ok(())
-        };
+        if task.as_ref().is_some_and(|task| !task.is_finished()) {
+            return;
+        }
         let missing: Vec<_> = self
             .fetchable_buckets()
             .into_iter()
             .filter(|bucket| self.get_table_bucket_leader(bucket).is_none())
             .collect();
         if missing.is_empty() {
-            return Ok(());
+            return;
         }
         let partition_ids = missing
             .iter()
@@ -1916,16 +1887,17 @@ impl LogFetcher {
         // Data delivery must not wait for a missing leader, but busy partitions must
         // not prevent other partitions from discovering their new leaders.
         *task = Some(tokio::spawn(async move {
-            metadata
+            if let Err(error) = metadata
                 .update_tables_metadata(
                     &HashSet::from([&table_path]),
                     &HashSet::new(),
                     partition_ids,
                 )
                 .await
-                .or_else(|error| Self::handle_metadata_error(error, None))
+            {
+                warn!("Failed to refresh scanner metadata in background: {error}");
+            }
         }));
-        previous
     }
 
     /// Send fetch requests asynchronously without waiting for responses
@@ -3486,7 +3458,7 @@ mod tests {
         Ok((inner, info, data))
     }
 
-    pub(super) fn memory_fetch(
+    fn memory_fetch(
         fetcher: &LogFetcher,
         bucket: TableBucket,
         bytes: Vec<u8>,
@@ -4848,6 +4820,19 @@ mod tests {
         assert!(matches!(result.err(), Some(Error::IllegalArgument { .. })));
     }
 
+    #[tokio::test]
+    async fn late_filtered_response_does_not_advance_a_new_assignment() -> Result<()> {
+        let (inner, _, _) = scanner_fixture(false)?;
+        let bucket = TableBucket::new(1, 0);
+        inner.assign_buckets_at_offsets(HashMap::from([(bucket.clone(), 8)]));
+        let old = test_response_context(&inner.log_fetcher, &inner.metadata);
+        inner.assign_buckets_at_offsets(HashMap::from([(bucket.clone(), 2)]));
+        LogFetcher::handle_fetch_response(filtered_response(Some(11), Some(11)), old).await;
+        assert!(inner.log_fetcher.log_fetch_buffer.is_empty());
+        assert_eq!(inner.log_scanner_status.get_bucket_offset(&bucket), Some(2));
+        Ok(())
+    }
+
     /// Without this the bucket offset never advances and the scanner re-requests
     /// the same range forever whenever a filter prunes a whole fetch.
     #[tokio::test]
@@ -4887,19 +4872,6 @@ mod tests {
             inner.unsubscribe(0).await?;
             assert!(!group.delivered.lock().contains_key(&bucket));
         }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn late_filtered_response_does_not_advance_a_new_assignment() -> Result<()> {
-        let (inner, _, _) = scanner_fixture(false)?;
-        let bucket = TableBucket::new(1, 0);
-        inner.assign_buckets_at_offsets(HashMap::from([(bucket.clone(), 8)]));
-        let old = test_response_context(&inner.log_fetcher, &inner.metadata);
-        inner.assign_buckets_at_offsets(HashMap::from([(bucket.clone(), 2)]));
-        LogFetcher::handle_fetch_response(filtered_response(Some(11), Some(11)), old).await;
-        assert!(inner.log_fetcher.log_fetch_buffer.is_empty());
-        assert_eq!(inner.log_scanner_status.get_bucket_offset(&bucket), Some(2));
         Ok(())
     }
 

@@ -164,7 +164,7 @@ impl LogScannerInner {
             .ok_or_else(|| invalid("Configure a consumer group before creating the scanner"))
     }
 
-    pub(super) fn validate_group_buckets<'a>(
+    fn validate_group_buckets<'a>(
         &self,
         buckets: impl IntoIterator<Item = &'a TableBucket>,
     ) -> Result<()> {
@@ -182,7 +182,7 @@ impl LogScannerInner {
         Ok(())
     }
 
-    pub(super) fn delivered_offsets(&self) -> Result<HashMap<TableBucket, OffsetAndMetadata>> {
+    fn delivered_offsets(&self) -> Result<HashMap<TableBucket, OffsetAndMetadata>> {
         self.check_no_active_reader()?;
         Ok(self.group()?.delivered.lock().clone())
     }

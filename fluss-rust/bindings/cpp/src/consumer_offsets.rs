@@ -101,8 +101,6 @@ macro_rules! with_commit_scanner {
         match $kind {
             ScannerKind::Record($s) => $body,
             ScannerKind::Batch($s) => $body,
-            ScannerKind::MultiRecord($s) => $body,
-            ScannerKind::MultiBatch($s) => $body,
         }
     };
 }
@@ -113,47 +111,11 @@ impl LogScanner {
         buckets: Vec<ffi::FfiConsumerOffset>,
     ) -> ffi::FfiResult {
         let buckets: Vec<_> = buckets.iter().map(bucket).collect();
-        let result = match &self.scanner {
-            ScannerKind::Record(s) => s.subscribe_buckets_from_committed(&buckets),
-            ScannerKind::Batch(s) => s.subscribe_buckets_from_committed(&buckets),
-            ScannerKind::MultiRecord(s) => s.subscribe_from_committed(&buckets),
-            ScannerKind::MultiBatch(s) => s.subscribe_from_committed(&buckets),
-        };
-        to_ffi_result(result)
-    }
-
-    pub(super) fn subscribe_table_bucket(
-        &self,
-        value: ffi::FfiConsumerOffset,
-        offset: i64,
-    ) -> ffi::FfiResult {
-        let bucket = bucket(&value);
-        let result = match &self.scanner {
-            ScannerKind::MultiRecord(s) => RUNTIME.block_on(s.subscribe(&bucket, offset)),
-            ScannerKind::MultiBatch(s) => RUNTIME.block_on(s.subscribe(&bucket, offset)),
-            _ => {
-                return client_err(
-                    "Table-qualified subscribe requires a multi-table scanner".into(),
-                );
-            }
-        };
-        to_ffi_result(result)
-    }
-
-    pub(super) fn register_table(&mut self, db: &str, name: &str, id: &mut i64) -> ffi::FfiResult {
-        let path = fcore::metadata::TablePath::new(db, name);
-        let info = match &mut self.scanner {
-            ScannerKind::MultiRecord(s) => RUNTIME.block_on(s.register_table(&path)),
-            ScannerKind::MultiBatch(s) => RUNTIME.block_on(s.register_table(&path)),
-            _ => return client_err("RegisterTable requires a multi-table scanner".into()),
-        };
-        match info {
-            Ok(info) => {
-                *id = info.table_id;
-                ok_result()
-            }
-            Err(e) => err_from_core_error(&e),
-        }
+        to_ffi_result(with_commit_scanner!(
+            &self.scanner,
+            s,
+            s.subscribe_buckets_from_committed(&buckets)
+        ))
     }
 
     pub(super) fn begin_commit(
@@ -210,53 +172,6 @@ impl ffi::FfiConsumerGroupOptions {
             auto_commit_interval: Duration::from_millis(self.auto_commit_ms),
             offset_reset: self.offset_reset.parse()?,
         })
-    }
-}
-
-impl Connection {
-    pub(super) fn create_multi_table_scanner(
-        &self,
-        tables: Vec<ffi::FfiTablePath>,
-        group: ffi::FfiConsumerGroupOptions,
-        batch: bool,
-    ) -> ffi::FfiPtrResult {
-        let result: fcore::error::Result<LogScanner> = RUNTIME.block_on(async {
-            let paths: Vec<_> = tables
-                .into_iter()
-                .map(|path| fcore::metadata::TablePath::new(path.database_name, path.table_name))
-                .collect();
-            let options = group.core_options()?;
-            let scan = self.inner.new_multi_table_scan(&paths, options).await?;
-            let scanner = if batch {
-                ScannerKind::MultiBatch(scan.create_record_batch_log_scanner()?)
-            } else {
-                ScannerKind::MultiRecord(scan.create_log_scanner()?)
-            };
-            Ok(LogScanner {
-                scanner,
-                projected_columns: Vec::new(),
-            })
-        });
-        match result {
-            Ok(scanner) => ok_ptr(Box::into_raw(Box::new(scanner)) as usize),
-            Err(error) => err_ptr_from_core(&error),
-        }
-    }
-}
-
-impl LogScanner {
-    pub(super) fn unsubscribe_table_bucket(&self, value: ffi::FfiConsumerOffset) -> ffi::FfiResult {
-        let bucket = bucket(&value);
-        let result = RUNTIME.block_on(async {
-            match &self.scanner {
-                ScannerKind::MultiRecord(scanner) => scanner.unsubscribe(&bucket).await,
-                ScannerKind::MultiBatch(scanner) => scanner.unsubscribe(&bucket).await,
-                _ => Err(fcore::error::Error::IllegalArgument {
-                    message: "Table-qualified unsubscribe requires a multi-table scanner".into(),
-                }),
-            }
-        });
-        to_ffi_result(result)
     }
 }
 

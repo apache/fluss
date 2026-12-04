@@ -273,7 +273,7 @@ that has fallen behind log retention.
 
 A short poll can return empty while the committed-offset lookup continues. With explicit numeric subscription, `LATEST_OFFSET` resolves each bucket’s end during poll.
 
-### Periodic commits and multiple tables
+### Periodic commits
 
 Group scanners enable automatic commits by default with a five-second interval. Set
 `auto_commit_enabled = false` for manual commits. When enabled, the interval must be positive.
@@ -281,34 +281,8 @@ Once it has elapsed, the next poll enqueues the current positions, including exp
 polling again. There is no timer writing offsets while the application is processing a batch.
 Poll does not wait for a periodic commit. Failures are logged. After an unknown outcome, the same per-bucket rewind rules apply as for explicit commits.
 
-A multi-table scanner accepts an empty initial table list; call `register_table(path)` to obtain its table ID and schema before assigning buckets. Unsubscribing the last bucket releases that table’s scanner. If a table is recreated, unsubscribe its old buckets and register the path again to obtain the new ID.
-
 For shutdown, finish processing the last result, use `commit_sync().await?` to confirm the final positions, then call `scanner.close().await?`. Close submits a periodic commit only if due and waits up to the group timeout for outstanding commits. Drop alone does not commit. Applications
 that dispatch work to another thread should use explicit commits after that work completes.
-
-```rust,ignore
-use std::time::Duration;
-use fluss::client::ConsumerGroupOptions;
-
-let mut options = ConsumerGroupOptions::new("billing");
-options.auto_commit_interval = Duration::from_secs(1);
-let scanner = connection
-    .new_multi_table_scan(&[orders_path, payments_path], options)
-    .await?
-    .create_log_scanner()?;
-scanner.subscribe_from_committed(&buckets)?;
-let records = scanner.poll(Duration::from_secs(1)).await?;
-process_all(&records)?; // Each bucket identifies its source table.
-scanner.commit_sync().await?;
-scanner.close().await?;
-```
-
-`create_record_batch_log_scanner` provides the Arrow equivalent. Each batch retains its source
-bucket and schema. Both scanner types support `subscribe`, `subscribe_from_committed`, `unsubscribe`,
-`commit_sync`, `commit_offsets_sync` and their asynchronous variants. Assignment resolves all
-requested tables before changing subscriptions. Poll rotates across tables; successful commits
-across tables share one ordering queue, but are not an atomic cross-table transaction. Projection
-and filtering remain available through individual table scanners.
 
 ### Managing saved offsets
 

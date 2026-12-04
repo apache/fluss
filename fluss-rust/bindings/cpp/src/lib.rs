@@ -496,12 +496,6 @@ mod ffi {
         // Connection
         fn new_connection(config: &FfiConfig) -> FfiPtrResult;
         unsafe fn delete_connection(conn: *mut Connection);
-        fn create_multi_table_scanner(
-            self: &Connection,
-            tables: Vec<FfiTablePath>,
-            group: FfiConsumerGroupOptions,
-            batch: bool,
-        ) -> FfiPtrResult;
         fn get_admin(self: &Connection) -> FfiPtrResult;
         fn get_table(self: &Connection, table_path: &FfiTablePath) -> FfiPtrResult;
 
@@ -923,11 +917,6 @@ mod ffi {
             self: &LogScanner,
             buckets: Vec<FfiConsumerOffset>,
         ) -> FfiResult;
-        fn subscribe_table_bucket(
-            self: &LogScanner,
-            bucket: FfiConsumerOffset,
-            offset: i64,
-        ) -> FfiResult;
         fn list_consumer_offsets(self: &Admin, group_id: &str) -> FfiConsumerOffsetsResult;
         fn alter_consumer_offsets(
             self: &Admin,
@@ -941,13 +930,11 @@ mod ffi {
         ) -> FfiConsumerOffsetsResult;
         fn list_consumer_groups(self: &Admin) -> FfiConsumerGroupsResult;
         fn delete_consumer_groups(self: &Admin, groups: Vec<String>) -> FfiConsumerGroupsResult;
-        fn unsubscribe_table_bucket(self: &LogScanner, bucket: FfiConsumerOffset) -> FfiResult;
         fn get_consumer_offsets(
             self: &Admin,
             group_id: &str,
             buckets: Vec<FfiConsumerOffset>,
         ) -> FfiConsumerOffsetsResult;
-        fn register_table(self: &mut LogScanner, db: &str, name: &str, id: &mut i64) -> FfiResult;
         fn close_log_scanner(scanner: Box<LogScanner>) -> FfiResult;
         fn begin_commit(
             self: &LogScanner,
@@ -1149,8 +1136,6 @@ pub struct WriteResult {
 enum ScannerKind {
     Record(fcore::client::LogScanner),
     Batch(fcore::client::RecordBatchLogScanner),
-    MultiRecord(fcore::client::MultiTableLogScanner),
-    MultiBatch(fcore::client::MultiTableRecordBatchLogScanner),
 }
 
 pub struct LogScanner {
@@ -2606,8 +2591,6 @@ fn close_log_scanner(scanner: Box<LogScanner>) -> ffi::FfiResult {
         match scanner.scanner {
             ScannerKind::Record(s) => s.close().await,
             ScannerKind::Batch(s) => s.close().await,
-            ScannerKind::MultiRecord(s) => s.close().await,
-            ScannerKind::MultiBatch(s) => s.close().await,
         }
     }))
 }
@@ -2639,7 +2622,6 @@ macro_rules! dispatch_scanner {
             match &$self.scanner {
                 ScannerKind::Record(s) => s.$method($($arg),*).await,
                 ScannerKind::Batch(s) => s.$method($($arg),*).await,
-                _ => Err(fcore::error::Error::IllegalArgument { message: "Use table-qualified bucket methods for multi-table scanners".into() }),
             }
         }) {
             Ok(_) => ok_result(),
@@ -2693,31 +2675,19 @@ impl LogScanner {
     }
 
     fn poll(&self, timeout_ms: i64) -> Box<ScanResultInner> {
+        let ScannerKind::Record(ref inner) = self.scanner else {
+            return Box::new(ScanResultInner::from_error(
+                CLIENT_ERROR_CODE,
+                "Record-based scanner not available".to_string(),
+            ));
+        };
+
         let timeout = Duration::from_millis(timeout_ms.max(0) as u64);
-        let result = RUNTIME.block_on(async {
-            match &self.scanner {
-                ScannerKind::Record(inner) => inner.poll(timeout).await,
-                ScannerKind::MultiRecord(inner) => inner.poll(timeout).await,
-                _ => Err(fcore::error::Error::IllegalArgument {
-                    message: "Record-based scanner not available".into(),
-                }),
-            }
-        });
+        let result = RUNTIME.block_on(async { inner.poll(timeout).await });
 
         match result {
             Ok(records) => {
-                let columns = match (&self.scanner, records.records_by_buckets().keys().next()) {
-                    (ScannerKind::MultiRecord(s), Some(bucket)) => {
-                        let Some(info) = s.registered_table_info(bucket.table_id()) else {
-                            return Box::new(ScanResultInner::from_error(
-                                CLIENT_ERROR_CODE,
-                                "Missing schema for polled table".into(),
-                            ));
-                        };
-                        info.schema.columns().to_vec()
-                    }
-                    _ => self.projected_columns.clone(),
-                };
+                let columns = self.projected_columns.clone();
                 let mut total_count = 0usize;
                 let mut buckets = Vec::new();
                 let mut bucket_infos = Vec::new();
@@ -2752,16 +2722,15 @@ impl LogScanner {
     }
 
     fn poll_record_batch(&self, timeout_ms: i64) -> ffi::FfiArrowRecordBatchesResult {
+        let ScannerKind::Batch(ref inner_batch) = self.scanner else {
+            return ffi::FfiArrowRecordBatchesResult {
+                result: client_err("Batch-based scanner not available".to_string()),
+                arrow_batches: ffi::FfiArrowRecordBatches { batches: vec![] },
+            };
+        };
+
         let timeout = Duration::from_millis(timeout_ms.max(0) as u64);
-        let result = RUNTIME.block_on(async {
-            match &self.scanner {
-                ScannerKind::Batch(inner) => inner.poll(timeout).await,
-                ScannerKind::MultiBatch(inner) => inner.poll(timeout).await,
-                _ => Err(fcore::error::Error::IllegalArgument {
-                    message: "Batch-based scanner not available".into(),
-                }),
-            }
-        });
+        let result = RUNTIME.block_on(async { inner_batch.poll(timeout).await });
 
         match result {
             Ok(batches) => arrow_batches_result(types::core_scan_batches_to_ffi(&batches)),

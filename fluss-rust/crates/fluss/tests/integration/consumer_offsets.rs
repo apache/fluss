@@ -397,76 +397,13 @@ async fn arrow_commits_track_delivered_batches_and_explicit_seek_positions() {
 }
 
 #[tokio::test]
-async fn multi_table_auto_commit_and_admin_management_preserve_positions() {
+async fn admin_manages_offsets_across_tables() {
     let connection = connection().await;
     let admin = connection.get_admin().unwrap();
     let (first, a) = log_table(&connection).await;
     let (second, b) = log_table(&connection).await;
-    let group = format!("multi-{}", a.table_id());
+    let group = format!("admin-{}", a.table_id());
     let buckets = [a.clone(), b.clone()];
-    let mut scanner = connection
-        .new_multi_table_scan(
-            std::slice::from_ref(&first),
-            ConsumerGroupOptions {
-                auto_commit_interval: Duration::from_nanos(1),
-                ..ConsumerGroupOptions::new(&group)
-            },
-        )
-        .await
-        .unwrap()
-        .create_log_scanner()
-        .unwrap();
-    assert_eq!(
-        scanner.register_table(&second).await.unwrap().table_id,
-        b.table_id()
-    );
-    scanner.subscribe_from_committed(&buckets).unwrap();
-    let first_poll = scanner.poll(Duration::from_secs(10)).await.unwrap();
-    assert_eq!(first_poll.count(), 2);
-    let first_bucket = first_poll
-        .records_by_buckets()
-        .keys()
-        .next()
-        .unwrap()
-        .clone();
-    assert!(
-        admin
-            .get_consumer_offsets(&group, &buckets)
-            .await
-            .unwrap()
-            .values()
-            .all(Option::is_none)
-    );
-    // Entering the next poll declares the previous result processed. Newly returned data
-    // must not be included in that automatic commit, even if it was already prefetched.
-    let second_poll = scanner.poll(Duration::from_secs(10)).await.unwrap();
-    assert_eq!(second_poll.count(), 2);
-    let second_bucket = second_poll
-        .records_by_buckets()
-        .keys()
-        .next()
-        .unwrap()
-        .clone();
-    assert_ne!(first_bucket, second_bucket);
-    let saved = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let offsets = admin.get_consumer_offsets(&group, &buckets).await.unwrap();
-            if offsets[&first_bucket].is_some() {
-                break offsets;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(saved[&first_bucket], Some(OffsetAndMetadata::new(2)));
-    assert_eq!(saved[&second_bucket], None);
-    scanner.close().await.unwrap();
-    assert!(admin.list_consumer_groups().await.unwrap().contains(&group));
-    let saved = admin.list_consumer_offsets(&group).await.unwrap();
-    assert_eq!(saved.len(), 2);
-    assert!(saved.values().all(|value| value.offset == 2));
-
     // Admin rewinds and updates metadata across tables in one commit request.
     success(
         admin
@@ -492,27 +429,11 @@ async fn multi_table_auto_commit_and_admin_management_preserve_positions() {
             .await
             .unwrap(),
     );
-    let restored = connection
-        .new_multi_table_scan(
-            &[first.clone(), second.clone()],
-            ConsumerGroupOptions::new(&group),
-        )
-        .await
-        .unwrap()
-        .create_record_batch_log_scanner()
-        .unwrap();
-    restored.subscribe_from_committed(&buckets).unwrap();
-    let mut starts = HashMap::new();
-    for _ in 0..2 {
-        for batch in restored.poll(Duration::from_secs(10)).await.unwrap() {
-            starts
-                .entry(batch.bucket().clone())
-                .or_insert(batch.base_offset());
-        }
-    }
-    assert_eq!(starts[&a], 1);
-    assert_eq!(starts[&b], 3);
-    drop(restored);
+    assert!(admin.list_consumer_groups().await.unwrap().contains(&group));
+    let saved = admin.list_consumer_offsets(&group).await.unwrap();
+    assert_eq!(saved[&a].offset, 1);
+    assert_eq!(saved[&a].metadata.as_deref(), Some(""));
+    assert_eq!(saved[&b].offset, 3);
     let deleted = admin
         .delete_consumer_offsets(&group, std::slice::from_ref(&a))
         .await
@@ -555,154 +476,56 @@ async fn reset_policy_only_applies_to_missing_commits() {
     let conn = connection().await;
     let admin = conn.get_admin().unwrap();
     let (first, a) = log_table(&conn).await;
-    let (second, b) = log_table(&conn).await;
+    let table = conn.get_table(&first).await.unwrap();
     let group = format!("reset-{}", a.table_id());
-    success(
-        admin
-            .alter_consumer_offsets(
-                &group,
-                HashMap::from([(a.clone(), OffsetAndMetadata::new(3))]),
-            )
-            .await
-            .unwrap(),
-    );
     for policy in [ConsumerOffsetReset::None, ConsumerOffsetReset::Latest] {
-        let mut options = ConsumerGroupOptions::new(&group);
-        options.offset_reset = policy;
-        options.auto_commit_enabled = false;
-        let scanner = conn
-            .new_multi_table_scan(&[first.clone(), second.clone()], options)
-            .await
+        let scanner = table
+            .new_scan()
+            .with_consumer_group(ConsumerGroupOptions {
+                offset_reset: policy,
+                auto_commit_enabled: false,
+                ..ConsumerGroupOptions::new(&group)
+            })
             .unwrap()
             .create_record_batch_log_scanner()
             .unwrap();
-        scanner
-            .subscribe_from_committed(&[a.clone(), b.clone()])
-            .unwrap();
-        let polled = scanner.poll(Duration::from_secs(5)).await;
+        scanner.subscribe_from_committed(0).unwrap();
         if policy == ConsumerOffsetReset::None {
             assert!(
-                polled
+                scanner
+                    .poll(Duration::from_secs(5))
+                    .await
                     .err()
                     .unwrap()
                     .to_string()
-                    .contains(&format!("{b:?}"))
+                    .contains(&format!("{a:?}"))
             );
         } else {
-            let first_batch = polled.unwrap();
-            assert_eq!(first_batch[0].bucket(), &a);
-            assert_eq!(first_batch[0].base_offset(), 3);
-            // Resolve B's end even if A was ready before B's lookup completed.
             tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
-                    let batches = scanner.poll(Duration::from_millis(50)).await.unwrap();
-                    assert!(batches.iter().all(|batch| batch.bucket() == &a));
-                    if scanner.commit_sync().await.unwrap().contains_key(&b) {
+                    assert!(
+                        scanner
+                            .poll(Duration::from_millis(50))
+                            .await
+                            .unwrap()
+                            .is_empty()
+                    );
+                    if scanner.get_subscribed_buckets() == [(a.clone(), 8)] {
                         break;
                     }
                 }
             })
             .await
             .unwrap();
+            success(scanner.commit_sync().await.unwrap());
             assert_eq!(
-                admin.list_consumer_offsets(&group).await.unwrap()[&b].offset,
+                admin.list_consumer_offsets(&group).await.unwrap()[&a].offset,
                 8
             );
         }
         scanner.close().await.unwrap();
     }
     admin.drop_table(&first, false).await.unwrap();
-    admin.drop_table(&second, false).await.unwrap();
-}
-
-#[tokio::test]
-async fn multi_table_assignment_failure_and_partial_commits_do_not_hide_progress() {
-    let connection = connection().await;
-    let admin = connection.get_admin().unwrap();
-    let (first, a) = log_table(&connection).await;
-    let (second, b) = log_table(&connection).await;
-    let group = format!("partial-{}", a.table_id());
-    let mut scanner = connection
-        .new_multi_table_scan(
-            &[first.clone(), second.clone()],
-            ConsumerGroupOptions::new(&group),
-        )
-        .await
-        .unwrap()
-        .create_log_scanner()
-        .unwrap();
-    scanner.subscribe(&a, 4).await.unwrap();
-    success(
-        admin
-            .alter_consumer_offsets(
-                &group,
-                HashMap::from([(a.clone(), OffsetAndMetadata::new(1))]),
-            )
-            .await
-            .unwrap(),
-    );
-    assert!(
-        scanner
-            .subscribe_from_committed(&[a.clone(), TableBucket::new(b.table_id(), -1)])
-            .is_err()
-    );
-    let records = scanner.poll(Duration::from_secs(10)).await.unwrap();
-    assert_eq!(records.records(&a)[0].offset(), 4);
-    assert!(records.records(&b).is_empty());
-    let Err(OffsetCommitError::BucketFailures(results)) = scanner
-        .commit_offsets_sync(HashMap::from([
-            (a.clone(), OffsetAndMetadata::new(5)),
-            (
-                b.clone(),
-                OffsetAndMetadata {
-                    offset: 2,
-                    metadata: Some("x".repeat(1_048_576)),
-                },
-            ),
-        ]))
-        .await
-    else {
-        panic!("expected per-bucket failures")
-    };
-    assert!(matches!(results[&a], OffsetCommitOutcome::Committed));
-    assert!(matches!(results[&b], OffsetCommitOutcome::Rejected(_)));
-    let saved = admin
-        .get_consumer_offsets(&group, &[a.clone(), b.clone()])
-        .await
-        .unwrap();
-    assert_eq!(saved[&a], Some(OffsetAndMetadata::new(5)));
-    assert_eq!(saved[&b], None);
-    let descriptor = admin
-        .get_table_info(&first)
-        .await
-        .unwrap()
-        .to_table_descriptor()
-        .unwrap();
-    admin.drop_table(&first, false).await.unwrap();
-    admin
-        .create_table(&first, &descriptor, false)
-        .await
-        .unwrap();
-    let replacement = admin.get_table_info(&first).await.unwrap().table_id;
-    assert_ne!(replacement, a.table_id());
-    assert!(
-        scanner
-            .register_table(&first)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("recreated")
-    );
-    scanner.unsubscribe(&a).await.unwrap();
-    assert!(scanner.commit_sync().await.unwrap().is_empty());
-    assert_eq!(
-        scanner.register_table(&first).await.unwrap().table_id,
-        replacement
-    );
-    admin.delete_consumer_groups(&[group]).await.unwrap();
-    admin.drop_table(&first, false).await.unwrap();
-    admin.drop_table(&second, false).await.unwrap();
-    connection.close(Duration::from_secs(10)).await.unwrap();
 }
 
 #[tokio::test]

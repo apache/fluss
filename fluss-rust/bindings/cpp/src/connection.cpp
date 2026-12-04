@@ -85,32 +85,4 @@ Result Connection::GetTable(const TablePath& table_path, Table& out) {
     return result;
 }
 
-Result Connection::CreateMultiTableLogScanner(const std::vector<TablePath>& tables,
-                                              const ConsumerGroupOptions& group,
-                                              const ConsumerOffsetOptions& options,
-                                              LogScanner& out) {
-    return DoCreateMultiTableScanner(tables, group, options, false, out);
-}
-
-Result Connection::CreateMultiTableRecordBatchLogScanner(const std::vector<TablePath>& tables,
-                                                         const ConsumerGroupOptions& group,
-                                                         const ConsumerOffsetOptions& options,
-                                                         RecordBatchLogScanner& out) {
-    return DoCreateMultiTableScanner(tables, group, options, true, out.scanner_);
-}
-
-Result Connection::DoCreateMultiTableScanner(const std::vector<TablePath>& tables,
-                                             const ConsumerGroupOptions& group,
-                                             const ConsumerOffsetOptions& options, bool batch,
-                                             LogScanner& out) {
-    if (!Available()) return utils::make_client_error("Connection not available");
-    rust::Vec<ffi::FfiTablePath> paths;
-    for (const auto& path : tables) paths.push_back(utils::to_ffi_table_path(path));
-    auto response = conn_->create_multi_table_scanner(
-        std::move(paths), utils::to_ffi_group_options(&group, options), batch);
-    auto result = utils::from_ffi_result(response.result);
-    if (result.Ok()) out = LogScanner(utils::ptr_from_ffi<ffi::LogScanner>(response));
-    return result;
-}
-
 }  // namespace fluss
