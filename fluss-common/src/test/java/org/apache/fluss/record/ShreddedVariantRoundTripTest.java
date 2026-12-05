@@ -40,7 +40,9 @@ import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.types.variant.ShreddedField;
 import org.apache.fluss.types.variant.ShreddingSchema;
+import org.apache.fluss.types.variant.ShreddingSchemaInferrer;
 import org.apache.fluss.types.variant.Variant;
+import org.apache.fluss.types.variant.VariantStatisticsCollector;
 import org.apache.fluss.types.variant.VariantUtil;
 import org.apache.fluss.utils.ArrowUtils;
 import org.apache.fluss.utils.CloseableIterator;
@@ -197,8 +199,7 @@ class ShreddedVariantRoundTripTest {
 
     @ParameterizedTest
     @MethodSource("primitiveValues")
-    void testTypedValues(DataType type, byte[] encoded) throws Exception {
-        Map<String, ShreddingSchema> layout = layout("x", type);
+    void testInferredTypedValues(DataType type, byte[] encoded) throws Exception {
         byte[] metadata = VariantUtil.buildMetadata(Arrays.asList("x", "residual", "nested"));
         Variant object =
                 new Variant(
@@ -213,6 +214,15 @@ class ShreddedVariantRoundTripTest {
                                                 Collections.singletonList(2),
                                                 Collections.singletonList(
                                                         VariantUtil.encodeLong(99))))));
+        VariantStatisticsCollector collector = new VariantStatisticsCollector();
+        for (int i = 0; i < ShreddingSchemaInferrer.DEFAULT_MIN_SAMPLE_SIZE; i++) {
+            collector.collect(object);
+        }
+        ShreddingSchema inferred =
+                new ShreddingSchemaInferrer()
+                        .infer("v", collector.getStatistics(), collector.getTotalRecords());
+        assertThat(inferred.getFields()).containsExactly(new ShreddedField("x", type));
+        Map<String, ShreddingSchema> layout = Collections.singletonMap("v", inferred);
         try (BufferAllocator allocator = new RootAllocator();
                 VectorSchemaRoot root = createVariantRoot(allocator, layout)) {
             writeVariant(root, object);
@@ -246,6 +256,13 @@ class ShreddedVariantRoundTripTest {
                 Arguments.of(DataTypes.SMALLINT(), VariantUtil.encodeShort((short) 32000)),
                 Arguments.of(DataTypes.INT(), VariantUtil.encodeInt(Integer.MIN_VALUE)),
                 Arguments.of(DataTypes.BIGINT(), VariantUtil.encodeLong(Long.MAX_VALUE)),
+                Arguments.of(DataTypes.SMALLINT(), VariantUtil.encodeShort((short) 1)),
+                Arguments.of(DataTypes.INT(), VariantUtil.encodeInt(1)),
+                Arguments.of(DataTypes.BIGINT(), VariantUtil.encodeLong(1)),
+                Arguments.of(DataTypes.TINYINT(), Variant.fromJson("1").value()),
+                Arguments.of(DataTypes.SMALLINT(), Variant.fromJson("200").value()),
+                Arguments.of(DataTypes.INT(), Variant.fromJson("70000").value()),
+                Arguments.of(DataTypes.BIGINT(), Variant.fromJson("9000000000").value()),
                 Arguments.of(DataTypes.FLOAT(), VariantUtil.encodeFloat(-0.0f)),
                 Arguments.of(
                         DataTypes.DOUBLE(), VariantUtil.encodeDouble(Double.POSITIVE_INFINITY)),
