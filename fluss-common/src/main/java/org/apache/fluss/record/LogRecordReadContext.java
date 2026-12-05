@@ -25,6 +25,7 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.InternalRow.FieldGetter;
 import org.apache.fluss.row.ProjectedRow;
+import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.AllocationManager;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocator;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocatorUtil;
@@ -69,6 +70,19 @@ public class LogRecordReadContext
          * schema.
          */
         DYNAMIC
+    }
+
+    private boolean namespaced;
+
+    /** Selects the internal namespaced WAL layout before reading any record. */
+    public LogRecordReadContext withNamespacedLayout() {
+        namespaced = true;
+        return this;
+    }
+
+    @Override
+    public boolean isNamespaced() {
+        return namespaced;
     }
 
     private final long tableId;
@@ -163,7 +177,12 @@ public class LogRecordReadContext
         } else if (logFormat == LogFormat.INDEXED) {
             return createIndexedReadContext(tableInfo.getTableId(), target, schemaGetter);
         } else if (logFormat == LogFormat.COMPACTED) {
-            return createCompactedRowReadContext(tableInfo.getTableId(), target, schemaGetter);
+            LogRecordReadContext context =
+                    createCompactedRowReadContext(tableInfo.getTableId(), target, schemaGetter);
+            if (tableInfo.getTableConfig().getKvKeyLayout() == KvKeyLayout.NAMESPACED) {
+                context.withNamespacedLayout();
+            }
+            return context;
         } else {
             throw new IllegalArgumentException("Unsupported log format: " + logFormat);
         }

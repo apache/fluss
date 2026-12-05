@@ -26,6 +26,7 @@ import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.LakeLookupMode;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.MergeEngineType;
+import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.utils.AutoPartitionStrategy;
 
 import java.time.Duration;
@@ -70,6 +71,10 @@ public class TableConfig {
     }
 
     /** Gets the kv format of the table. */
+    public KvKeyLayout getKvKeyLayout() {
+        return config.get(ConfigOptions.TABLE_KV_KEY_LAYOUT);
+    }
+
     public KvFormat getKvFormat() {
         return config.get(ConfigOptions.TABLE_KV_FORMAT);
     }

@@ -23,6 +23,7 @@ import org.apache.fluss.metrics.Counter;
 import org.apache.fluss.metrics.Histogram;
 import org.apache.fluss.rocksdb.RocksDBOperationUtils;
 import org.apache.fluss.rocksdb.RocksIteratorWrapper;
+import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.server.kv.KvCloseMode;
 import org.apache.fluss.server.utils.ResourceGuard;
 import org.apache.fluss.utils.IOUtils;
@@ -380,21 +381,35 @@ public class RocksDBKv implements AutoCloseable {
     }
 
     public List<byte[]> limitScan(Integer limit) {
+        return limitScan(limit, null);
+    }
+
+    public List<byte[]> limitScan(Integer limit, @Nullable KvNamespace namespace) {
         List<byte[]> pkList = new ArrayList<>();
+        Slice upperBound =
+                namespace == null ? null : new Slice(new byte[] {(byte) (namespace.id() + 1)});
         ReadOptions readOptions = new ReadOptions();
+        if (upperBound != null) {
+            readOptions.setTotalOrderSeek(true).setIterateUpperBound(upperBound);
+        }
         RocksIterator iterator = db.newIterator(defaultColumnFamilyHandle, readOptions);
 
         int count = 0;
         try {
-            iterator.seekToFirst();
+            if (namespace == null) {
+                iterator.seekToFirst();
+            } else {
+                iterator.seek(new byte[] {namespace.id()});
+            }
             while (iterator.isValid() && count < limit) {
                 pkList.add(iterator.value());
                 iterator.next();
                 count++;
             }
         } finally {
-            readOptions.close();
             iterator.close();
+            readOptions.close();
+            IOUtils.closeQuietly(upperBound);
         }
 
         return pkList;

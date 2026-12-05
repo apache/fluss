@@ -184,6 +184,9 @@ public interface LogRecordBatch {
     /** The read context of a {@link LogRecordBatch} to read records. */
     interface ReadContext {
 
+        /** Whether the table layout includes a namespace byte in COMPACTED records. */
+        boolean isNamespaced();
+
         /** Gets the log format of the record batch. */
         LogFormat getLogFormat();
 

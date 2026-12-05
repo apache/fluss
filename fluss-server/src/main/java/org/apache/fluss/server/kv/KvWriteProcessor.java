@@ -19,6 +19,7 @@ package org.apache.fluss.server.kv;
 
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.compression.ArrowCompressionInfo;
+import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.exception.DeletionDisabledException;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.SchemaNotExistException;
@@ -37,8 +38,12 @@ import org.apache.fluss.record.KvRecord;
 import org.apache.fluss.record.KvRecordBatch;
 import org.apache.fluss.record.KvRecordReadContext;
 import org.apache.fluss.row.BinaryRow;
+import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.PaddingRow;
 import org.apache.fluss.row.arrow.ArrowWriterProvider;
+import org.apache.fluss.row.encode.KeyEncoder;
+import org.apache.fluss.row.encode.KvKeyLayout;
+import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.rpc.protocol.MergeMode;
@@ -60,6 +65,7 @@ import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.ByteArrayWrapper;
 import org.apache.fluss.utils.BytesUtils;
 import org.apache.fluss.utils.clock.Clock;
+import org.apache.fluss.utils.function.ThrowingRunnable;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -67,8 +73,15 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
+import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.function.LongConsumer;
+
+import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /**
  * Processes a KV record batch into local state mutations and the corresponding WAL records.
@@ -114,6 +127,8 @@ public final class KvWriteProcessor {
     private final Clock clock;
     private final boolean skipUnchangedUpsert;
 
+    private final TableConfig tableConfig;
+
     /** Creates a KV write processor. */
     public KvWriteProcessor(
             TableBucket tableBucket,
@@ -130,7 +145,9 @@ public final class KvWriteProcessor {
             ValueDecoder valueDecoder,
             @Nullable RowTtlTimestampProvider rowTtlTimestampProvider,
             Clock clock,
-            boolean skipUnchangedUpsert) {
+            boolean skipUnchangedUpsert,
+            TableConfig tableConfig) {
+        this.tableConfig = tableConfig;
         this.tableBucket = tableBucket;
         this.logTablet = logTablet;
         this.arrowWriterProvider = arrowWriterProvider;
@@ -153,6 +170,96 @@ public final class KvWriteProcessor {
         this.skipUnchangedUpsert = skipUnchangedUpsert;
     }
 
+    byte[] encodeInternalKey(KvNamespace namespace, InternalRow logicalKey) {
+        checkArgument(
+                tableConfig.getKvKeyLayout() == KvKeyLayout.NAMESPACED,
+                "Internal namespace lookup requires NAMESPACED layout");
+        Schema schema =
+                namespace == KvNamespace.DATA
+                        ? schemaGetter.getLatestSchemaInfo().getSchema()
+                        : namespace.schema();
+        KeyEncoder encoder =
+                KeyEncoder.ofPrimaryKeyEncoder(
+                        schema.getRowType(),
+                        schema.getPrimaryKey().get().getColumnNames(),
+                        tableConfig,
+                        true);
+        return tableConfig.getKvKeyLayout().encode(namespace, encoder.encodeKey(logicalKey));
+    }
+
+    public LogAppendInfo putInternalAsLeader(
+            List<KvMutation> mutations, KvStateAccessor stateAccessor, LongConsumer admission)
+            throws Exception {
+        checkArgument(
+                tableConfig.getKvKeyLayout() == KvKeyLayout.NAMESPACED,
+                "Internal namespace mutations require NAMESPACED layout");
+        int schemaId = schemaGetter.getLatestSchemaInfo().getSchemaId();
+        Schema dataSchema = schemaGetter.getSchema(schemaId);
+        long startOffset = logTablet.localLogEndOffset();
+        Map<KvNamespace, KvRowEncoding> encodings = new EnumMap<>(KvNamespace.class);
+        List<KvPreWriteBuffer.Key> keys = new ArrayList<>(mutations.size());
+        List<byte[]> values = new ArrayList<>(mutations.size());
+        long bytes = 0;
+        for (int i = 0; i < mutations.size(); i++) {
+            KvMutation mutation = mutations.get(i);
+            KvRowEncoding encoding =
+                    encodings.computeIfAbsent(
+                            mutation.namespace,
+                            namespace ->
+                                    new KvRowEncoding(
+                                            namespace == KvNamespace.DATA
+                                                    ? dataSchema
+                                                    : namespace.schema(),
+                                            tableConfig,
+                                            kvFormat));
+            byte[] key =
+                    tableConfig
+                            .getKvKeyLayout()
+                            .encode(mutation.namespace, encoding.encodeKey(mutation.row));
+            byte[] value =
+                    mutation.changeType == ChangeType.DELETE
+                            ? null
+                            : stateValueEncoder.encodeValue(
+                                    new BinaryValue(
+                                            (short)
+                                                    (mutation.namespace == KvNamespace.DATA
+                                                            ? schemaId
+                                                            : mutation.namespace.schemaId()),
+                                            encoding.encodeRow(mutation.row)),
+                                    startOffset + i);
+            keys.add(KvPreWriteBuffer.Key.of(key));
+            values.add(value);
+            bytes += key.length + (value == null ? 0L : value.length);
+        }
+        admission.accept(bytes);
+        CompactedWalBuilder builder =
+                new CompactedWalBuilder(schemaId, dataSchema.getRowType(), memorySegmentPool)
+                        .withNamespacedLayout();
+        return appendWal(
+                builder,
+                stateAccessor,
+                startOffset,
+                () -> {
+                    long offset = startOffset;
+                    for (KvMutation mutation : mutations) {
+                        int index = (int) (offset - startOffset);
+                        KvPreWriteBuffer.Key key = keys.get(index);
+                        byte[] value = values.get(index);
+                        builder.append(mutation.namespace, mutation.changeType, mutation.row);
+                        if (mutation.namespace != KvNamespace.DATA) {
+                            stateAccessor.putSystem(mutation.changeType, key, value, offset);
+                        } else if (mutation.changeType == ChangeType.UPDATE_AFTER) {
+                            stateAccessor.update(key, value, offset);
+                        } else if (mutation.changeType == ChangeType.DELETE) {
+                            stateAccessor.delete(key, offset);
+                        } else {
+                            stateAccessor.insert(key, value, offset);
+                        }
+                        offset++;
+                    }
+                });
+    }
+
     /** Processes a KV batch against the supplied state and appends its WAL. */
     public LogAppendInfo putAsLeader(
             KvRecordBatch kvRecords,
@@ -173,51 +280,47 @@ public final class KvWriteProcessor {
         // get offset to track the offset corresponded to the kv record
         long logEndOffsetOfPrevBatch = logTablet.localLogEndOffset();
 
+        return appendWal(
+                walBuilder,
+                stateAccessor,
+                logEndOffsetOfPrevBatch,
+                () -> {
+                    if (rowTtlTimestampProvider != null) {
+                        rowTtlTimestampProvider.prepareForBatch(clock.milliseconds());
+                    }
+                    processKvRecords(
+                            kvRecords,
+                            kvRecords.schemaId(),
+                            writeContext.rowMerger,
+                            writeContext.autoIncrementUpdater,
+                            walBuilder,
+                            latestSchemaRow,
+                            logEndOffsetOfPrevBatch,
+                            stateAccessor,
+                            originalPartitionName,
+                            historicalValueLookup);
+                });
+    }
+
+    private LogAppendInfo appendWal(
+            WalBuilder walBuilder,
+            KvStateAccessor stateAccessor,
+            long startOffset,
+            ThrowingRunnable<Exception> apply)
+            throws Exception {
         try {
-            if (rowTtlTimestampProvider != null) {
-                rowTtlTimestampProvider.prepareForBatch(clock.milliseconds());
+            apply.run();
+            // Empty batches must also be appended to keep writer sequences continuous.
+            LogAppendInfo info = logTablet.appendAsLeader(walBuilder.build());
+            if (info.duplicated()) {
+                stateAccessor.truncateTo(startOffset, TruncateReason.DUPLICATED);
             }
-            processKvRecords(
-                    kvRecords,
-                    kvRecords.schemaId(),
-                    writeContext.rowMerger,
-                    writeContext.autoIncrementUpdater,
-                    walBuilder,
-                    latestSchemaRow,
-                    logEndOffsetOfPrevBatch,
-                    stateAccessor,
-                    originalPartitionName,
-                    historicalValueLookup);
-
-            // There will be a situation that these batches of kvRecordBatch have not
-            // generated any CDC logs, for example, when client attempts to delete
-            // some non-existent keys or MergeEngineType set to FIRST_ROW. In this case,
-            // we cannot simply return, as doing so would cause a
-            // OutOfOrderSequenceException problem. Therefore, here we will build an
-            // empty batch with lastLogOffset to 0L as the baseLogOffset is 0L. As doing
-            // that, the logOffsetDelta in logRecordBatch will be set to 0L. So, we will
-            // put a batch into file with recordCount 0 and offset plus 1L, it will
-            // update the batchSequence corresponding to the writerId and also increment
-            // the CDC log offset by 1.
-            LogAppendInfo logAppendInfo = logTablet.appendAsLeader(walBuilder.build());
-
-            // if the batch is duplicated, we should truncate the state pre-write
-            // buffer already written.
-            if (logAppendInfo.duplicated()) {
-                stateAccessor.truncateTo(logEndOffsetOfPrevBatch, TruncateReason.DUPLICATED);
-            }
-            return logAppendInfo;
+            return info;
         } catch (Throwable t) {
-            // While encounter error here, the CDC logs may fail writing to disk,
-            // and the client probably will resend the batch. If we do not remove the
-            // values generated by the erroneous batch from the state pre-write buffer,
-            // the retry-send batch will produce incorrect CDC logs.
-            // TODO for some errors, the cdc logs may already be written to disk, for
-            //  those errors, we should not truncate the state pre-write buffer.
-            stateAccessor.truncateTo(logEndOffsetOfPrevBatch, TruncateReason.ERROR);
+            // TODO: Do not truncate buffered state if the WAL append already succeeded.
+            stateAccessor.truncateTo(startOffset, TruncateReason.ERROR);
             throw t;
         } finally {
-            // deallocate the memory and arrow writer used by the wal builder
             walBuilder.deallocate();
         }
     }
@@ -561,7 +664,11 @@ public final class KvWriteProcessor {
                 }
                 return new IndexWalBuilder(schemaId, memorySegmentPool);
             case COMPACTED:
-                return new CompactedWalBuilder(schemaId, rowType, memorySegmentPool);
+                CompactedWalBuilder builder =
+                        new CompactedWalBuilder(schemaId, rowType, memorySegmentPool);
+                return tableConfig.getKvKeyLayout() == KvKeyLayout.NAMESPACED
+                        ? builder.withNamespacedLayout()
+                        : builder;
             case ARROW:
                 return new ArrowWalBuilder(
                         schemaId,
