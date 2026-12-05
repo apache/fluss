@@ -25,9 +25,9 @@ import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.VarBinaryVector;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.complex.StructVector;
 import org.apache.fluss.types.variant.Variant;
 import org.apache.fluss.types.variant.VariantUtil;
+import org.apache.fluss.utils.ByteArraySlice;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -82,7 +82,7 @@ public final class ShreddedVariantColumnVector implements VariantColumnVector {
             return new Variant(metadata, residual);
         }
         List<Integer> ids = new ArrayList<>();
-        List<byte[]> values = new ArrayList<>();
+        List<ByteArraySlice> values = new ArrayList<>();
         Set<Integer> present = new HashSet<>();
         if (residual != null) {
             checkArgument(
@@ -94,10 +94,8 @@ public final class ShreddedVariantColumnVector implements VariantColumnVector {
                 ids.add(id);
                 present.add(id);
                 values.add(
-                        Arrays.copyOfRange(
-                                residual,
-                                offset,
-                                offset + VariantUtil.valueSize(residual, offset)));
+                        ByteArraySlice.wrap(
+                                residual, offset, VariantUtil.valueSize(residual, offset)));
             }
         }
         List<String> dictionary = null;
@@ -127,9 +125,10 @@ public final class ShreddedVariantColumnVector implements VariantColumnVector {
                     present.add(id), "Field occurs in both typed data and residual: %s", name);
             ids.add(id);
             values.add(
-                    hasTyped
-                            ? ArrowVariantShredding.readTyped(scalars[i], index)
-                            : fallbacks[i].get(index));
+                    ByteArraySlice.wrap(
+                            hasTyped
+                                    ? ArrowVariantShredding.readTyped(scalars[i], index)
+                                    : fallbacks[i].get(index)));
         }
         if (dictionary != null) {
             metadata = VariantUtil.buildMetadata(dictionary);

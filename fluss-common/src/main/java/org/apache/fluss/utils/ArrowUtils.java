@@ -108,7 +108,6 @@ import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.ipc.message.ArrowFi
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.ipc.message.ArrowRecordBatch;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.ipc.message.FBSerializables;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.ipc.message.IpcOption;
-import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.ipc.message.MessageMetadataResult;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.ipc.message.MessageSerializer;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.types.DateUnit;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.types.FloatingPointPrecision;
@@ -143,10 +142,11 @@ import org.apache.fluss.types.TimestampType;
 import org.apache.fluss.types.TinyIntType;
 import org.apache.fluss.types.VariantType;
 
+import javax.annotation.Nullable;
+
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.util.ArrayList;
@@ -215,102 +215,77 @@ public class ArrowUtils {
     }
 
     /**
-     * Deserializes only the selected field nodes and buffers of an {@link ArrowRecordBatch}.
-     * Unselected buffers are never copied. The selected buffers are still compressed; the caller
-     * owns the returned batch and must close it.
+     * Deserializes a batch using metadata already read by the caller. The supplied range starts at
+     * the IPC body. Null index arrays load the whole body; otherwise only selected field nodes and
+     * buffers are copied. The caller owns the returned, still-compressed batch.
      *
      * @param nodeCount the expected total number of field nodes in the source batch
      * @param bufferCount the expected total number of buffers in the source batch
-     * @param nodeIndexes source field node indexes in projected schema order, including child nodes
-     * @param bufferIndexes source buffer indexes corresponding to the selected field nodes
+     * @param nodeIndexes source field node indexes in projected schema order, or null for all
+     * @param bufferIndexes source buffer indexes for the selected nodes, or null for all
      */
-    public static ArrowRecordBatch deserializeProjectedArrowRecordBatch(
+    public static ArrowRecordBatch deserializeArrowRecordBatch(
+            Message metadata,
             MemorySegment segment,
-            int arrowOffset,
-            int arrowLength,
+            int bodyOffset,
+            int bodyLength,
             BufferAllocator allocator,
             int nodeCount,
             int bufferCount,
-            int[] nodeIndexes,
-            int[] bufferIndexes) {
-        ByteBuffer input = segment.wrap(arrowOffset, arrowLength);
-        try (ReadChannel channel = new ReadChannel(new ByteBufferReadableChannel(input))) {
-            // Read only the IPC metadata. MessageSerializer.deserializeRecordBatch would first
-            // allocate and copy the entire body, including all unselected columns.
-            MessageMetadataResult metadata = MessageSerializer.readMessage(channel);
-            checkArgument(metadata != null, "Missing Arrow record batch metadata.");
-            long bodyLength = metadata.getMessageBodyLength();
-            RecordBatch batch =
-                    validateRecordBatchMetadata(
-                            metadata.getMessage(), input.remaining(), nodeCount, bufferCount);
-            int bodyOffset = input.position();
+            @Nullable int[] nodeIndexes,
+            @Nullable int[] bufferIndexes) {
+        RecordBatch batch =
+                validateRecordBatchMetadata(metadata, bodyLength, nodeCount, bufferCount);
+        try {
+            if (nodeIndexes == null) {
+                ArrowBuf body = allocator.buffer(metadata.bodyLength());
+                boolean transferred = false;
+                try {
+                    body.setBytes(0, segment.wrap(bodyOffset, (int) metadata.bodyLength()));
+                    body.writerIndex(metadata.bodyLength());
+                    // MessageSerializer consumes the initial body reference on success.
+                    ArrowRecordBatch result = MessageSerializer.deserializeRecordBatch(batch, body);
+                    transferred = true;
+                    return result;
+                } finally {
+                    if (!transferred) {
+                        body.close();
+                    }
+                }
+            }
             return copySelectedBuffers(
                     (offset, target, targetOffset, length) ->
                             target.setBytes(
                                     targetOffset, segment.wrap(bodyOffset + offset, length)),
-                    bodyLength,
+                    metadata.bodyLength(),
                     batch,
                     allocator,
                     nodeIndexes,
                     bufferIndexes);
         } catch (IOException e) {
-            throw new FlussRuntimeException(
-                    "Failed to deserialize projected Arrow record batch.", e);
+            throw new FlussRuntimeException("Failed to deserialize Arrow record batch.", e);
         }
     }
 
     /**
-     * Deserializes selected field nodes and buffers directly from a file. Only the IPC metadata is
-     * staged on heap; selected buffers are read into Arrow-owned memory. The channel remains open
-     * and its position is unchanged. Index arrays use the same layout as the memory overload.
+     * Deserializes selected field nodes and buffers directly from a file using metadata already
+     * read by the caller. The range starts at the IPC body. Selected buffers are read into
+     * Arrow-owned memory without changing the channel position.
      */
     public static ArrowRecordBatch deserializeProjectedArrowRecordBatch(
+            Message metadata,
             FileChannel channel,
-            long arrowOffset,
-            int arrowLength,
+            long bodyOffset,
+            int bodyLength,
             BufferAllocator allocator,
             int nodeCount,
             int bufferCount,
             int[] nodeIndexes,
             int[] bufferIndexes) {
         checkArgument(nodeIndexes != null && bufferIndexes != null, "A projection is required.");
+        RecordBatch batch =
+                validateRecordBatchMetadata(metadata, bodyLength, nodeCount, bufferCount);
         try {
-            checkArgument(
-                    arrowOffset >= 0
-                            && arrowLength >= Integer.BYTES
-                            && arrowOffset <= channel.size() - arrowLength,
-                    "Invalid Arrow file range [%s, %s).",
-                    arrowOffset,
-                    arrowOffset + arrowLength);
-            ByteBuffer prefix = ByteBuffer.allocate(Integer.BYTES).order(ByteOrder.LITTLE_ENDIAN);
-            FileUtils.readFullyOrFail(channel, prefix, arrowOffset, "Arrow IPC prefix");
-            int metadataLength = prefix.getInt(0);
-            int prefixLength = Integer.BYTES;
-            if (metadataLength == MessageSerializer.IPC_CONTINUATION_TOKEN) {
-                prefixLength += Integer.BYTES;
-                checkArgument(arrowLength >= prefixLength, "Truncated Arrow IPC prefix.");
-                prefix.clear();
-                FileUtils.readFullyOrFail(
-                        channel, prefix, arrowOffset + Integer.BYTES, "Arrow metadata length");
-                metadataLength = prefix.getInt(0);
-            }
-            // Validate before allocating, and never read metadata from the following log batch.
-            checkArgument(
-                    metadataLength > 0 && metadataLength <= arrowLength - prefixLength,
-                    "Invalid Arrow metadata length: %s.",
-                    metadataLength);
-            ByteBuffer metadataBuffer = ByteBuffer.allocate(metadataLength);
-            FileUtils.readFullyOrFail(
-                    channel, metadataBuffer, arrowOffset + prefixLength, "Arrow metadata");
-            metadataBuffer.flip();
-            Message metadata = Message.getRootAsMessage(metadataBuffer);
-            RecordBatch batch =
-                    validateRecordBatchMetadata(
-                            metadata,
-                            arrowLength - prefixLength - metadataLength,
-                            nodeCount,
-                            bufferCount);
-            long bodyOffset = arrowOffset + prefixLength + metadataLength;
             return copySelectedBuffers(
                     (offset, target, targetOffset, length) ->
                             FileUtils.readFullyOrFail(

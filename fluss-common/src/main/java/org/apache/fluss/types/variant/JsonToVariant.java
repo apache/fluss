@@ -21,6 +21,7 @@ import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.core.JsonFactory;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.core.JsonParser;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.core.JsonToken;
+import org.apache.fluss.utils.ByteArraySlice;
 
 import java.io.IOException;
 import java.math.BigDecimal;
@@ -95,15 +96,15 @@ final class JsonToVariant {
         switch (parser.currentToken()) {
             case START_OBJECT:
                 List<Integer> fieldIds = new ArrayList<>();
-                List<byte[]> fields = new ArrayList<>();
+                List<ByteArraySlice> fields = new ArrayList<>();
                 int fieldBytes = 0;
                 while (parser.nextToken() != JsonToken.END_OBJECT) {
                     fieldIds.add(ids.get(parser.currentName()));
                     parser.nextToken();
-                    fields.add(parseValue(parser, metadata, ids));
+                    fields.add(ByteArraySlice.wrap(parseValue(parser, metadata, ids)));
                     fieldBytes =
                             VariantUtil.checkComponentSize(
-                                    (long) fieldBytes + fields.get(fields.size() - 1).length);
+                                    (long) fieldBytes + fields.get(fields.size() - 1).length());
                     VariantUtil.checkComponentSize(3L + 2L * fields.size() + fieldBytes);
                 }
                 return VariantUtil.encodeObject(metadata, fieldIds, fields);

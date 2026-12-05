@@ -140,6 +140,7 @@ public class ArrowLogWriteBatchTest {
                         new PreAllocatedPagedOutputView(memorySegmentList),
                         false,
                         System.currentTimeMillis(),
+                        null,
                         null);
         assertThat(arrowLogWriteBatch.pooledMemorySegments()).isEqualTo(memorySegmentList);
 
@@ -218,6 +219,7 @@ public class ArrowLogWriteBatchTest {
                             new PreAllocatedPagedOutputView(memorySegmentList),
                             false,
                             System.currentTimeMillis(),
+                            null,
                             null);
 
             int recordCount = 0;
@@ -322,6 +324,7 @@ public class ArrowLogWriteBatchTest {
                 new UnmanagedPagedOutputView(128),
                 false,
                 System.currentTimeMillis(),
+                null,
                 null);
     }
 

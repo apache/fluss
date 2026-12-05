@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.utils;
 
+import org.apache.fluss.exception.InvalidColumnProjectionException;
 import org.apache.fluss.exception.InvalidPartitionException;
 import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.fs.FsPath;
@@ -69,6 +70,7 @@ import org.apache.fluss.rpc.messages.PbProduceLogRespForBucket;
 import org.apache.fluss.rpc.messages.PbPutKvReqForBucket;
 import org.apache.fluss.rpc.messages.PbPutKvRespForBucket;
 import org.apache.fluss.rpc.messages.PbTableMetadata;
+import org.apache.fluss.rpc.messages.PbVariantFieldProjection;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
 import org.apache.fluss.rpc.messages.ProduceLogResponse;
 import org.apache.fluss.rpc.messages.PutKvRequest;
@@ -85,6 +87,7 @@ import org.apache.fluss.security.acl.PermissionType;
 import org.apache.fluss.security.acl.Resource;
 import org.apache.fluss.security.acl.ResourceType;
 import org.apache.fluss.server.authorizer.AclDeleteResult;
+import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.entity.ProduceLogDataForBucket;
 import org.apache.fluss.server.entity.PutKvDataForBucket;
 import org.apache.fluss.server.metadata.BucketMetadata;
@@ -516,6 +519,47 @@ class ServerRpcMessageUtilsTest {
         assertThat(ServerRpcMessageUtils.getFetchLogData(request).keySet())
                 .containsExactly(
                         new TableBucket(1L, 1), new TableBucket(2L, 0), new TableBucket(1L, 0));
+    }
+
+    @Test
+    void testFetchLogVariantFieldHints() {
+        FetchLogRequest request = new FetchLogRequest();
+        PbFetchLogReqForTable table = fetchTableRequest(10, 0);
+        table.setProjectionPushdownEnabled(true).setProjectedFields(new int[] {1, 3});
+        table.addVariantFieldProjection()
+                .setColumnIndex(3)
+                .addAllFieldNames(Arrays.asList("x", "a.b", ""));
+        request.addAllTablesReqs(Collections.singletonList(table));
+        FetchReqInfo decoded =
+                ServerRpcMessageUtils.getFetchLogData(request).get(new TableBucket(10, 0));
+        assertThat(decoded.getProjectFields()).containsExactly(1, 3);
+        assertThat(decoded.getVariantFields()).containsEntry(3, Arrays.asList("x", "a.b", ""));
+        request.getTablesReqAt(0).clearVariantFieldProjections();
+        assertThat(decoded.getVariantFields()).containsEntry(3, Arrays.asList("x", "a.b", ""));
+    }
+
+    @Test
+    void testInvalidVariantFieldHints() {
+        for (int invalidCase = 0; invalidCase < 4; invalidCase++) {
+            FetchLogRequest request = new FetchLogRequest();
+            PbFetchLogReqForTable table =
+                    request.addTablesReq()
+                            .setTableId(10)
+                            .setProjectionPushdownEnabled(invalidCase != 0)
+                            .setProjectedFields(new int[] {1});
+            PbVariantFieldProjection hint = table.addVariantFieldProjection();
+            if (invalidCase != 1) {
+                hint.setColumnIndex(1);
+            }
+            if (invalidCase != 2) {
+                hint.addFieldName("x");
+            }
+            if (invalidCase == 3) {
+                table.addVariantFieldProjection().setColumnIndex(1).addFieldName("y");
+            }
+            assertThatThrownBy(() -> ServerRpcMessageUtils.getFetchLogData(request))
+                    .isInstanceOf(InvalidColumnProjectionException.class);
+        }
     }
 
     private static PbFetchLogReqForTable fetchTableRequest(long tableId, int bucketId) {

@@ -27,6 +27,7 @@ import org.apache.fluss.predicate.Predicate;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.List;
 
 /**
@@ -50,9 +51,23 @@ public interface Scan {
     /**
      * Returns a new scan from this that will read the given data columns.
      *
-     * @param projectedColumnNames the selected column names
+     * <p>Java log scans also accept {@code column:field} to select a literal top-level field of a
+     * VARIANT column and {@code column:field::TYPE} for a lenient scalar cast. Missing fields and
+     * failed casts yield SQL NULL. Raw projections preserve JSON null as a Variant value. Literal
+     * table column names take precedence over this syntax. Field names are not nested paths; {@code
+     * ::} is reserved for the cast suffix.
+     *
+     * @param projectedColumnNames the selected column names or Variant field expressions
      */
     Scan project(List<String> projectedColumnNames);
+
+    /**
+     * Returns a scan with the column names or Variant field expressions described by {@link
+     * #project(List)}.
+     */
+    default Scan project(String... projectedColumnNames) {
+        return project(Arrays.asList(projectedColumnNames));
+    }
 
     /**
      * Returns a new scan from this that will read the given limited row number.

@@ -27,12 +27,17 @@ import org.apache.fluss.row.arrow.ArrowReader;
 import org.apache.fluss.row.arrow.ArrowVariantShredding;
 import org.apache.fluss.row.arrow.ArrowWriter;
 import org.apache.fluss.row.arrow.ArrowWriterPool;
+import org.apache.fluss.shaded.arrow.org.apache.arrow.flatbuf.MessageHeader;
+import org.apache.fluss.shaded.arrow.org.apache.arrow.flatbuf.RecordBatch;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocator;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.RootAllocator;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.BigIntVector;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.VarBinaryVector;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.complex.StructVector;
+import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.ipc.ReadChannel;
+import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.ipc.message.MessageMetadataResult;
+import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.ipc.message.MessageSerializer;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.types.pojo.Field;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.fluss.types.DataType;
@@ -45,6 +50,8 @@ import org.apache.fluss.types.variant.Variant;
 import org.apache.fluss.types.variant.VariantStatisticsCollector;
 import org.apache.fluss.types.variant.VariantUtil;
 import org.apache.fluss.utils.ArrowUtils;
+import org.apache.fluss.utils.ByteArraySlice;
+import org.apache.fluss.utils.ByteBufferReadableChannel;
 import org.apache.fluss.utils.CloseableIterator;
 
 import org.junit.jupiter.api.Test;
@@ -53,6 +60,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
@@ -66,6 +74,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.apache.fluss.compression.ArrowCompressionInfo.NO_COMPRESSION;
@@ -208,12 +217,15 @@ class ShreddedVariantRoundTripTest {
                                 metadata,
                                 Arrays.asList(0, 1),
                                 Arrays.asList(
-                                        encoded,
-                                        VariantUtil.encodeObject(
-                                                metadata,
-                                                Collections.singletonList(2),
-                                                Collections.singletonList(
-                                                        VariantUtil.encodeLong(99))))));
+                                        ByteArraySlice.wrap(encoded),
+                                        ByteArraySlice.wrap(
+                                                VariantUtil.encodeObject(
+                                                        metadata,
+                                                        Collections.singletonList(2),
+                                                        Collections.singletonList(
+                                                                ByteArraySlice.wrap(
+                                                                        VariantUtil.encodeLong(
+                                                                                99))))))));
         VariantStatisticsCollector collector = new VariantStatisticsCollector();
         for (int i = 0; i < ShreddingSchemaInferrer.DEFAULT_MIN_SAMPLE_SIZE; i++) {
             collector.collect(object);
@@ -374,9 +386,18 @@ class ShreddedVariantRoundTripTest {
                                                 metadata,
                                                 Collections.singletonList(1),
                                                 Collections.singletonList(
-                                                        VariantUtil.encodeLong(10))),
+                                                        ByteArraySlice.wrap(
+                                                                VariantUtil.encodeLong(10)))),
                                         Variant.ofNull().value())));
-        Variant object = new Variant(metadata, VariantUtil.encodeObject(metadata, ids, values));
+        Variant object =
+                new Variant(
+                        metadata,
+                        VariantUtil.encodeObject(
+                                metadata,
+                                ids,
+                                values.stream()
+                                        .map(ByteArraySlice::wrap)
+                                        .collect(Collectors.toList())));
         List<ShreddedField> selected = new ArrayList<>();
         for (String name : names.subList(0, 7)) {
             selected.add(new ShreddedField(name, DataTypes.BIGINT()));
@@ -470,10 +491,12 @@ class ShreddedVariantRoundTripTest {
                 VariantUtil.encodeObject(
                         metadata,
                         Collections.singletonList(1),
-                        Collections.singletonList(VariantUtil.encodeLong(17)));
+                        Collections.singletonList(ByteArraySlice.wrap(VariantUtil.encodeLong(17))));
         byte[] residual =
                 VariantUtil.encodeObject(
-                        metadata, Collections.singletonList(0), Collections.singletonList(nested));
+                        metadata,
+                        Collections.singletonList(0),
+                        Collections.singletonList(ByteArraySlice.wrap(nested)));
         try (BufferAllocator allocator = new RootAllocator();
                 VectorSchemaRoot root = VectorSchemaRoot.create(reordered, allocator)) {
             root.allocateNew();
@@ -500,8 +523,10 @@ class ShreddedVariantRoundTripTest {
         }
     }
 
-    @Test
-    void testFileProjectionSkipsLargeShreddedBuffers() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testFileProjectionReadsMetadataOnceAndSkipsLargeBuffers(boolean shredded)
+            throws Exception {
         char[] text = new char[600 * 1024];
         Arrays.fill(text, 'a');
         Variant large = singleFieldObject("x", Variant.ofString(new String(text)).value());
@@ -514,17 +539,32 @@ class ShreddedVariantRoundTripTest {
                                 BUFFER_SIZE,
                                 ROW_TYPE,
                                 NO_COMPRESSION,
-                                layout("x", DataTypes.STRING()));
+                                shredded
+                                        ? layout("x", DataTypes.STRING())
+                                        : Collections.emptyMap());
                 BufferAllocator readerAllocator = new RootAllocator(1024);
                 ArrowReadPlan plan =
                         new ArrowReadPlan(ROW_TYPE, null, new int[] {2}, readerAllocator)) {
             writer.writeRow(GenericRow.of(1, large, 42));
             byte[] bytes = serialize(writer);
+            long expectedBytesRead;
+            try (ReadChannel metadataChannel =
+                    new ReadChannel(new ByteBufferReadableChannel(ByteBuffer.wrap(bytes)))) {
+                MessageMetadataResult metadata = MessageSerializer.readMessage(metadataChannel);
+                if (metadata.headerType() == MessageHeader.Schema) {
+                    metadata = MessageSerializer.readMessage(metadataChannel);
+                }
+                RecordBatch batch = (RecordBatch) metadata.getMessage().header(new RecordBatch());
+                expectedBytesRead = metadataChannel.bytesRead();
+                for (int i = batch.buffersLength() - 2; i < batch.buffersLength(); i++) {
+                    expectedBytesRead += batch.buffers(i).length();
+                }
+            }
             Path file = Files.write(tempDir.resolve("large.arrow"), bytes);
             try (TestingFileChannel channel = new TestingFileChannel(FileChannel.open(file))) {
                 channel.setMaxBytesPerRead(31);
                 assertThat(plan.load(channel, 0, bytes.length).read(0).getInt(0)).isEqualTo(42);
-                assertThat(channel.getBytesRead()).isLessThan(4096);
+                assertThat(channel.getBytesRead()).isEqualTo(expectedBytesRead);
                 plan.clear();
                 assertThat(readerAllocator.getAllocatedMemory()).isZero();
             }
@@ -630,7 +670,15 @@ class ShreddedVariantRoundTripTest {
             values.add(VariantUtil.encodeLong(i));
         }
         byte[] metadata = VariantUtil.buildMetadata(names);
-        Variant original = new Variant(metadata, VariantUtil.encodeObject(metadata, ids, values));
+        Variant original =
+                new Variant(
+                        metadata,
+                        VariantUtil.encodeObject(
+                                metadata,
+                                ids,
+                                values.stream()
+                                        .map(ByteArraySlice::wrap)
+                                        .collect(Collectors.toList())));
         try (BufferAllocator allocator = new RootAllocator();
                 VectorSchemaRoot root =
                         createVariantRoot(allocator, layout("field299", DataTypes.BIGINT()))) {
@@ -668,7 +716,9 @@ class ShreddedVariantRoundTripTest {
         return new Variant(
                 metadata,
                 VariantUtil.encodeObject(
-                        metadata, Collections.singletonList(0), Collections.singletonList(value)));
+                        metadata,
+                        Collections.singletonList(0),
+                        Collections.singletonList(ByteArraySlice.wrap(value))));
     }
 
     private static VectorSchemaRoot createVariantRoot(
