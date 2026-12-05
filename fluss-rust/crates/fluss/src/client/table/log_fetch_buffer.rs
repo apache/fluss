@@ -1107,7 +1107,7 @@ mod tests {
     use super::*;
     use crate::client::table::read_context_resolver::ReadContextResolver;
     use crate::client::table::remote_log::{
-        FetchResult as DownloadResult, RemoteLogDownloadRequest, RemoteLogDownloader,
+        FetchError, FetchResult as DownloadResult, RemoteLogDownloadRequest, RemoteLogDownloader,
         RemoteLogFetcher,
     };
     use crate::client::{EARLIEST_OFFSET, WriteRecord};
@@ -1522,7 +1522,8 @@ mod tests {
             fn fetch(
                 &self,
                 _: &RemoteLogDownloadRequest,
-            ) -> Pin<Box<dyn Future<Output = Result<DownloadResult>> + Send>> {
+            ) -> Pin<Box<dyn Future<Output = std::result::Result<DownloadResult, FetchError>> + Send>>
+            {
                 let file_path = self.0.clone();
                 Box::pin(async move {
                     Ok(DownloadResult {

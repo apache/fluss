@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::client::credentials::CredentialsReceiver;
+use crate::client::credentials::RemoteStorageCredentials;
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::io::{FileIO, FileIOBuilder, Storage};
@@ -136,11 +136,22 @@ pub struct FetchResult {
 }
 
 /// Trait for fetching remote log segments (allows dependency injection for testing)
-pub trait RemoteLogFetcher: Send + Sync {
+pub(crate) trait RemoteLogFetcher: Send + Sync {
     fn fetch(
         &self,
         request: &RemoteLogDownloadRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<FetchResult>> + Send>>;
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<FetchResult, FetchError>> + Send>>;
+}
+
+pub(crate) enum FetchError {
+    Credentials(Error),
+    Download(Error),
+}
+
+impl From<Error> for FetchError {
+    fn from(error: Error) -> Self {
+        Self::Download(error)
+    }
 }
 
 /// Represents a remote log segment that needs to be downloaded
@@ -376,7 +387,7 @@ impl Drop for RemoteLogDirectory {
 
 /// Production implementation of RemoteLogFetcher that downloads from actual storage
 struct ProductionFetcher {
-    credentials_rx: CredentialsReceiver,
+    credentials: RemoteStorageCredentials,
     local_log_dir: Arc<RemoteLogDirectory>,
     remote_log_read_concurrency: usize,
 }
@@ -385,8 +396,8 @@ impl RemoteLogFetcher for ProductionFetcher {
     fn fetch(
         &self,
         request: &RemoteLogDownloadRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<FetchResult>> + Send>> {
-        let mut credentials_rx = self.credentials_rx.clone();
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<FetchResult, FetchError>> + Send>> {
+        let mut credentials = self.credentials.clone();
         let local_log_dir = self.local_log_dir.clone();
         let remote_log_read_concurrency = self.remote_log_read_concurrency;
 
@@ -405,42 +416,7 @@ impl RemoteLogFetcher for ProductionFetcher {
                 remote_log_tablet_dir, segment.segment_id, offset_prefix
             );
 
-            // Get credentials from watch channel, waiting if not yet fetched
-            // - None = not yet fetched, wait
-            // - Some(props) = fetched (may be empty if no auth needed)
-            let remote_fs_props = {
-                let maybe_props = credentials_rx.borrow().clone();
-                match maybe_props {
-                    Some(props) => props,
-                    None => {
-                        // Credentials not yet fetched, wait for first update
-                        log::info!("Waiting for credentials to be available...");
-                        // If the sender side has been dropped (e.g. during shutdown),
-                        // this will return an error. Surface that as a proper error
-                        // instead of silently falling back to empty credentials.
-                        if let Err(e) = credentials_rx.changed().await {
-                            let io_err = io::Error::new(
-                                io::ErrorKind::BrokenPipe,
-                                format!(
-                                    "credentials manager shut down before credentials were obtained: {e}"
-                                ),
-                            );
-                            return Err(io_err.into());
-                        }
-                        // After a successful change notification, credentials should be set.
-                        // If they are still missing, treat this as an error instead of
-                        // defaulting to an empty map (which could break auth flows).
-                        credentials_rx
-                            .borrow()
-                            .clone()
-                            .ok_or_else(|| Error::UnexpectedError {
-                                message: "credentials not available after watch notification"
-                                    .to_string(),
-                                source: None,
-                            })?
-                    }
-                }
-            };
+            let remote_fs_props = credentials.get().await.map_err(FetchError::Credentials)?;
 
             // Download file to disk (streaming, no memory spike)
             let file_path = RemoteLogDownloader::download_file(
@@ -453,7 +429,7 @@ impl RemoteLogFetcher for ProductionFetcher {
             .await?;
 
             // Get file size
-            let metadata = tokio::fs::metadata(&file_path).await?;
+            let metadata = tokio::fs::metadata(&file_path).await.map_err(Error::from)?;
             let file_size = metadata.len() as usize;
 
             // Return file path - file stays on disk until PrefetchPermit is dropped
@@ -610,7 +586,14 @@ async fn spawn_download_task(
             drop(permit);
             DownloadResult::Cancelled
         }
-        Err(e) => {
+        Err(FetchError::Credentials(error)) => {
+            metrics.record_remote_fetch_error();
+            DownloadResult::FailedPermanently {
+                error,
+                result_sender: request.result_sender,
+            }
+        }
+        Err(FetchError::Download(e)) => {
             // Download failed - check if we should retry or give up
             // Counted per attempt, so retries each contribute one error.
             metrics.record_remote_fetch_error();
@@ -871,11 +854,11 @@ impl RemoteLogDownloader {
         max_prefetch_segments: usize,
         max_concurrent_downloads: usize,
         remote_log_read_concurrency: usize,
-        credentials_rx: CredentialsReceiver,
+        credentials: RemoteStorageCredentials,
         metrics: Arc<ScannerMetrics>,
     ) -> Result<Self> {
         let fetcher = Arc::new(ProductionFetcher {
-            credentials_rx,
+            credentials,
             local_log_dir: Arc::new(local_log_dir),
             remote_log_read_concurrency,
         });
@@ -1193,8 +1176,12 @@ mod tests {
             ..Default::default()
         };
         let (_credentials_tx, credentials_rx) = tokio::sync::watch::channel(Some(HashMap::new()));
+        let (_error_tx, last_error) = tokio::sync::watch::channel(None);
         let fetcher: Arc<dyn RemoteLogFetcher> = Arc::new(ProductionFetcher {
-            credentials_rx,
+            credentials: RemoteStorageCredentials {
+                properties: credentials_rx,
+                last_error,
+            },
             local_log_dir: Arc::new(RemoteLogDirectory::new(&config)),
             remote_log_read_concurrency: 1,
         });
@@ -1242,6 +1229,47 @@ mod tests {
         assert!(result_sender.send(Err(error)).is_ok());
         assert!(receiver.await.unwrap().is_err());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn remote_log_credential_failure_releases_the_download_permit() {
+        use crate::error::FlussError;
+
+        let (_properties_tx, properties) = tokio::sync::watch::channel(None);
+        let error = Error::FlussAPIError {
+            api_error: FlussError::SecurityTokenException.to_api_error(None),
+        };
+        let (_error_tx, last_error) = tokio::sync::watch::channel(Some(Arc::new(error)));
+        let fetcher = Arc::new(ProductionFetcher {
+            credentials: RemoteStorageCredentials {
+                properties,
+                last_error,
+            },
+            local_log_dir: Arc::new(RemoteLogDirectory::new(&Config::default())),
+            remote_log_read_concurrency: 1,
+        });
+        let (result_sender, _result_receiver) = oneshot::channel();
+        let request = RemoteLogDownloadRequest {
+            segment: create_segment("segment", 0, 0, create_table_bucket(1, 0)),
+            remote_log_tablet_dir: String::new(),
+            result_sender,
+            retry_count: 0,
+            next_retry_at: None,
+        };
+        let permits = Arc::new(Semaphore::new(1));
+        let result = spawn_download_task(
+            request,
+            Arc::clone(&permits).acquire_owned().await.unwrap(),
+            fetcher,
+            Arc::new(Notify::new()),
+            metrics(),
+        )
+        .await;
+        let DownloadResult::FailedPermanently { error, .. } = result else {
+            panic!("credential acquisition failure should complete the download request");
+        };
+        assert_eq!(error.api_error(), Some(FlussError::SecurityTokenException));
+        assert_eq!(permits.available_permits(), 1);
     }
 
     fn create_table_bucket(table_id: TableId, bucket_id: BucketId) -> TableBucket {
@@ -1371,7 +1399,8 @@ mod tests {
         fn fetch(
             &self,
             request: &RemoteLogDownloadRequest,
-        ) -> Pin<Box<dyn Future<Output = Result<FetchResult>> + Send>> {
+        ) -> Pin<Box<dyn Future<Output = std::result::Result<FetchResult, FetchError>> + Send>>
+        {
             let gate = self.completion_gate.clone();
             let in_flight = self.in_flight.clone();
             let max_seen = self.max_seen_in_flight.clone();
@@ -1408,7 +1437,8 @@ mod tests {
                     Err(Error::UnexpectedError {
                         message: format!("Fake fetch failed for {segment_id}"),
                         source: None,
-                    })
+                    }
+                    .into())
                 } else {
                     let fake_data = vec![1, 2, 3, 4];
                     let temp_dir = env::temp_dir();
@@ -1418,7 +1448,9 @@ mod tests {
                         .as_nanos();
                     let file_path =
                         temp_dir.join(format!("fake_segment_{segment_id}_{timestamp}.log"));
-                    tokio::fs::write(&file_path, &fake_data).await?;
+                    tokio::fs::write(&file_path, &fake_data)
+                        .await
+                        .map_err(Error::from)?;
 
                     Ok(FetchResult {
                         file_path,
