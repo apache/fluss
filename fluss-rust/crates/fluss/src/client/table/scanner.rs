@@ -60,7 +60,7 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::MissedTickBehavior;
 
 use crate::client::consumer_offsets::ConsumerGroup;
@@ -1551,6 +1551,10 @@ struct LogFetcher {
     security_token_manager: Arc<SecurityTokenManager>,
     log_fetch_buffer: Arc<LogFetchBuffer>,
     nodes_with_pending_fetch_requests: Arc<Mutex<HashSet<i32>>>,
+    /// Fetches in flight, aborted once the fetcher is dropped. A request has no deadline, so a
+    /// server that keeps the connection open without answering would otherwise keep each task,
+    /// and the connections, buffer and remote log directory it holds, alive.
+    fetch_tasks: Mutex<JoinSet<()>>,
     metadata_refresh_task: Mutex<Option<JoinHandle<()>>>,
     /// Per-table scanner metric handles shared with the owning
     /// `LogScannerInner` and `RemoteLogDownloader`.
@@ -1678,6 +1682,7 @@ impl LogFetcher {
             security_token_manager,
             log_fetch_buffer,
             nodes_with_pending_fetch_requests: Arc::new(Mutex::new(HashSet::new())),
+            fetch_tasks: Mutex::new(JoinSet::new()),
             metadata_refresh_task: Mutex::new(None),
             metrics,
             filter: filter.map(|predicate| (predicate, table_info.get_schema_id())),
@@ -1900,6 +1905,9 @@ impl LogFetcher {
             (*assignment_version, self.prepare_fetch_log_requests())
         };
 
+        let mut fetch_tasks = self.fetch_tasks.lock();
+        // Reap the finished tasks so the set does not grow with every fetch.
+        while fetch_tasks.try_join_next().is_some() {}
         for (leader, fetch_request) in fetch_request {
             debug!("Adding pending request for node id {leader}");
             // Check if we already have a pending request for this node
@@ -1917,14 +1925,7 @@ impl LogFetcher {
             let nodes_with_pending = self.nodes_with_pending_fetch_requests.clone();
             let metadata = self.metadata.clone();
             let metrics = Arc::clone(&self.metrics);
-            // Spawn async task to handle the fetch request
-            // Note: These tasks are not explicitly tracked or cancelled when LogFetcher is dropped.
-            // This is acceptable because:
-            // 1. Tasks will naturally complete (network requests will return or timeout)
-            // 2. Tasks use Arc references, so resources are properly shared
-            // 3. When the program exits, tokio runtime will clean up all tasks
-            // 4. Tasks are short-lived (network I/O operations)
-            tokio::spawn(async move {
+            fetch_tasks.spawn(async move {
                 // make sure it will always remove leader from pending nodes
                 let _guard = scopeguard::guard((), |_| {
                     nodes_with_pending.lock().remove(&leader);
@@ -2996,8 +2997,8 @@ mod tests {
     use crate::rpc::ApiKey;
     use crate::rpc::FlussError;
     use crate::test_utils::{
-        assert_scanner_entries_labeled, build_cluster_arc, build_table_info, test_scanner_metrics,
-        uncompressed_arrow_batch_config, update_crc,
+        assert_scanner_entries_labeled, build_cluster_arc, build_cluster_arc_with_port,
+        build_table_info, test_scanner_metrics, uncompressed_arrow_batch_config, update_crc,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -3757,12 +3758,20 @@ mod tests {
         Ok(())
     }
 
-    async fn read_scanner_rpc(stream: &mut tokio::net::TcpStream, api: ApiKey) -> Vec<u8> {
-        let len = stream.read_u32().await.unwrap() as usize;
+    /// Reads the next request frame and returns its API key, or `None` once the client closes the
+    /// connection.
+    async fn read_any_rpc(stream: &mut tokio::net::TcpStream) -> Option<(ApiKey, Vec<u8>)> {
+        let len = stream.read_u32().await.ok()? as usize;
         assert!((8..=1024 * 1024).contains(&len));
         let mut request = vec![0; len];
-        stream.read_exact(&mut request).await.unwrap();
-        assert_eq!(i16::from_be_bytes([request[0], request[1]]), i16::from(api));
+        stream.read_exact(&mut request).await.ok()?;
+        let api = ApiKey::from(i16::from_be_bytes([request[0], request[1]]));
+        Some((api, request))
+    }
+
+    async fn read_scanner_rpc(stream: &mut tokio::net::TcpStream, api: ApiKey) -> Vec<u8> {
+        let (received, request) = read_any_rpc(stream).await.unwrap();
+        assert_eq!(received, api);
         request
     }
 
@@ -4732,6 +4741,137 @@ mod tests {
 
         let requests = fetcher.prepare_fetch_log_requests();
         assert!(requests.is_empty());
+        Ok(())
+    }
+
+    fn fetcher_for_port(port: u16, rpc_client: Arc<RpcClient>) -> Result<LogFetcher> {
+        let table_path = TablePath::new("db", "tbl");
+        let table_info = build_table_info(table_path.clone(), 1, 1);
+        let cluster = build_cluster_arc_with_port(&table_path, 1, 1, port.into());
+        let metadata = Arc::new(Metadata::new_for_test(cluster));
+        let status = Arc::new(LogScannerStatus::new());
+        status.assign_scan_bucket(TableBucket::new(1, 0), 0);
+        LogFetcher::new(
+            table_info.clone(),
+            rpc_client,
+            metadata.clone(),
+            status,
+            &Config::default(),
+            None,
+            false,
+            None,
+            test_scanner_metrics(&table_path),
+            test_schema_getter(&table_info, &metadata),
+        )
+    }
+
+    enum ServerEvent {
+        Request(ApiKey),
+        Closed,
+    }
+
+    #[tokio::test]
+    async fn dropping_the_fetcher_releases_the_client_of_unanswered_requests() -> Result<()> {
+        // A tablet server that keeps its connections open and answers only the handshake.
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let (event_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let event_tx = event_tx.clone();
+                tokio::spawn(async move {
+                    while let Some((api, request)) = read_any_rpc(&mut stream).await {
+                        let _ = event_tx.send(ServerEvent::Request(api));
+                        if api == ApiKey::ApiVersion {
+                            let versions = ApiVersionsResponse {
+                                api_versions: [
+                                    ApiKey::FetchLog,
+                                    ApiKey::GetFileSystemSecurityToken,
+                                ]
+                                .into_iter()
+                                .map(|api| PbApiVersion {
+                                    api_key: i32::from(i16::from(api)),
+                                    min_version: 0,
+                                    max_version: 0,
+                                })
+                                .collect(),
+                                server_type: Some(ServerType::TabletServer.to_type_id()),
+                            };
+                            reply_scanner_rpc(&mut stream, &request, versions, false).await;
+                        }
+                    }
+                    let _ = event_tx.send(ServerEvent::Closed);
+                });
+            }
+        });
+        let mut next_event = async || {
+            tokio::time::timeout(Duration::from_secs(10), events.recv())
+                .await
+                .ok()
+                .flatten()
+        };
+
+        let rpc_client = Arc::new(RpcClient::new());
+        let client_ref = Arc::downgrade(&rpc_client);
+        let fetcher = fetcher_for_port(port, rpc_client)?;
+        let buffer_ref = Arc::downgrade(&fetcher.log_fetch_buffer);
+        let downloader_ref = Arc::downgrade(&fetcher.remote_log_downloader);
+        fetcher.send_fetches_without_metadata_refresh();
+        // Both the fetch and the token refresh wait for an answer before the fetcher is dropped.
+        let (mut connections, mut unanswered) = (0, Vec::new());
+        while !(unanswered.contains(&ApiKey::FetchLog)
+            && unanswered.contains(&ApiKey::GetFileSystemSecurityToken))
+        {
+            match next_event()
+                .await
+                .expect("the requests must reach the server")
+            {
+                ServerEvent::Request(ApiKey::ApiVersion) => connections += 1,
+                ServerEvent::Request(api) => unanswered.push(api),
+                // The fetch and the token refresh may both connect, and the one that loses the
+                // race to cache its connection closes it.
+                ServerEvent::Closed => connections -= 1,
+            }
+        }
+
+        drop(fetcher);
+        // The connections close only once nothing holds the client any more.
+        while connections > 0 {
+            match next_event()
+                .await
+                .expect("the dropped fetcher must close its connections")
+            {
+                ServerEvent::Closed => connections -= 1,
+                ServerEvent::Request(api) => panic!("unexpected {api:?} after the drop"),
+            }
+        }
+        assert!(client_ref.upgrade().is_none());
+        assert!(buffer_ref.upgrade().is_none());
+        assert!(downloader_ref.upgrade().is_none());
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sending_fetches_reaps_finished_fetch_tasks() -> Result<()> {
+        // Nothing listens on the port, so the fetch fails and its task ends.
+        let port = TcpListener::bind("127.0.0.1:0").await?.local_addr()?.port();
+        let fetcher = fetcher_for_port(port, Arc::new(RpcClient::new()))?;
+        fetcher.send_fetches_without_metadata_refresh();
+        assert_eq!(fetcher.fetch_tasks.lock().len(), 1);
+
+        // The failure drops the cached leader, so later rounds send nothing and only reap.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                fetcher.send_fetches_without_metadata_refresh();
+                if fetcher.fetch_tasks.lock().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the finished fetch task must be reaped");
         Ok(())
     }
 
