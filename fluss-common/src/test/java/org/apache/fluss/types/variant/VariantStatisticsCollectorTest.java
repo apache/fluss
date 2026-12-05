@@ -20,6 +20,7 @@ package org.apache.fluss.types.variant;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypeRoot;
 import org.apache.fluss.types.DataTypes;
+import org.apache.fluss.utils.ByteArraySlice;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -230,6 +231,8 @@ class VariantStatisticsCollectorTest {
         return new Variant(
                 metadata,
                 VariantUtil.encodeObject(
-                        metadata, Collections.singletonList(0), Collections.singletonList(value)));
+                        metadata,
+                        Collections.singletonList(0),
+                        Collections.singletonList(ByteArraySlice.wrap(value))));
     }
 }

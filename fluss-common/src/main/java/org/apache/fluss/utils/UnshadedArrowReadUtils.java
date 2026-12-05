@@ -20,7 +20,7 @@ package org.apache.fluss.utils;
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.compression.UnshadedArrowCompressionFactory;
 import org.apache.fluss.memory.MemorySegment;
-import org.apache.fluss.record.ArrowBatchSchema;
+import org.apache.fluss.record.ArrowIpcMessage;
 import org.apache.fluss.record.UnshadedFlussVectorLoader;
 import org.apache.fluss.row.arrow.ArrowVariantShredding;
 import org.apache.fluss.types.RowType;
@@ -78,22 +78,24 @@ public final class UnshadedArrowReadUtils {
         try {
             if (rowType.getFields().stream()
                     .anyMatch(field -> field.getType() instanceof VariantType)) {
-                ArrowBatchSchema batchSchema =
-                        ArrowBatchSchema.read(segment, arrowOffset, arrowLength);
+                ArrowIpcMessage firstMessage =
+                        ArrowIpcMessage.read(segment, arrowOffset, arrowLength);
                 Schema physicalSchema;
-                if (batchSchema.getSchema() != null) {
-                    ArrowVariantShredding.validateSchema(rowType, batchSchema.getSchema());
+                if (firstMessage.getSchema() != null) {
+                    ArrowVariantShredding.validateSchema(rowType, firstMessage.getSchema());
                     physicalSchema =
                             Schema.deserialize(
-                                    ByteBuffer.wrap(batchSchema.getSchema().toByteArray()));
+                                    ByteBuffer.wrap(firstMessage.getSchema().toByteArray()));
                 } else {
                     physicalSchema = toArrowSchema(rowType);
                 }
                 if (!physicalSchema.equals(schemaRoot.getSchema())) {
                     root = VectorSchemaRoot.create(physicalSchema, allocator);
                 }
-                arrowOffset += batchSchema.getLength();
-                arrowLength -= batchSchema.getLength();
+                if (firstMessage.getSchema() != null) {
+                    arrowOffset += firstMessage.getLength();
+                    arrowLength -= firstMessage.getLength();
+                }
             }
             ByteBuffer arrowBatchBuffer = segment.wrap(arrowOffset, arrowLength);
             try (ReadChannel channel =
