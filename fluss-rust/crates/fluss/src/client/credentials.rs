@@ -25,7 +25,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 /// Default renewal time ratio - refresh at 80% of token lifetime
@@ -147,8 +147,6 @@ pub struct SecurityTokenManager {
     credentials_rx: watch::Receiver<Option<HashMap<String, String>>>,
     /// Handle to the background refresh task
     task_handle: RwLock<Option<JoinHandle<()>>>,
-    /// Sender to signal shutdown
-    shutdown_tx: RwLock<Option<oneshot::Sender<()>>>,
 }
 
 impl SecurityTokenManager {
@@ -162,7 +160,6 @@ impl SecurityTokenManager {
             credentials_tx,
             credentials_rx,
             task_handle: RwLock::new(None),
-            shutdown_tx: RwLock::new(None),
         }
     }
 
@@ -181,9 +178,6 @@ impl SecurityTokenManager {
             return;
         }
 
-        let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        *self.shutdown_tx.write() = Some(shutdown_tx);
-
         let rpc_client = Arc::clone(&self.rpc_client);
         let metadata = Arc::clone(&self.metadata);
         let token_renewal_ratio = self.token_renewal_ratio;
@@ -197,7 +191,6 @@ impl SecurityTokenManager {
                 token_renewal_ratio,
                 renewal_retry_backoff,
                 credentials_tx,
-                shutdown_rx,
             )
             .await;
         });
@@ -208,11 +201,11 @@ impl SecurityTokenManager {
 
     /// Stop the background token refresh task.
     pub fn stop(&self) {
-        if let Some(tx) = self.shutdown_tx.write().take() {
-            let _ = tx.send(());
+        // A token request has no deadline: abort the task rather than let it finish, or a server
+        // that never answers keeps the task, and the client it holds, alive.
+        if let Some(task) = self.task_handle.write().take() {
+            task.abort();
         }
-        // Take and drop the task handle so the task can finish gracefully
-        let _ = self.task_handle.write().take();
         info!("SecurityTokenManager stopped");
     }
 
@@ -223,7 +216,6 @@ impl SecurityTokenManager {
         token_renewal_ratio: f64,
         renewal_retry_backoff: Duration,
         credentials_tx: watch::Sender<Option<HashMap<String, String>>>,
-        mut shutdown_rx: oneshot::Receiver<()>,
     ) {
         info!("Starting token refresh loop");
 
@@ -258,17 +250,7 @@ impl SecurityTokenManager {
             };
 
             debug!("Next token refresh in {next_delay:?}");
-
-            // Wait for either the delay to elapse or shutdown signal
-            tokio::select! {
-                _ = tokio::time::sleep(next_delay) => {
-                    // Continue to next iteration to refresh
-                }
-                _ = &mut shutdown_rx => {
-                     info!("Token refresh loop received shutdown signal");
-                    break;
-                }
-            }
+            tokio::time::sleep(next_delay).await;
         }
     }
 
