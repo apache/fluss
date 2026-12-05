@@ -28,6 +28,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.cluster.AlterConfigOpType;
 import org.apache.fluss.config.cluster.ColumnPositionType;
 import org.apache.fluss.config.cluster.ConfigEntry;
+import org.apache.fluss.exception.InvalidColumnProjectionException;
 import org.apache.fluss.exception.InvalidConfigException;
 import org.apache.fluss.exception.InvalidPartitionException;
 import org.apache.fluss.exception.InvalidRequestException;
@@ -188,6 +189,7 @@ import org.apache.fluss.rpc.messages.PbTableStatsReqForBucket;
 import org.apache.fluss.rpc.messages.PbTableStatsRespForBucket;
 import org.apache.fluss.rpc.messages.PbValue;
 import org.apache.fluss.rpc.messages.PbValueList;
+import org.apache.fluss.rpc.messages.PbVariantFieldProjection;
 import org.apache.fluss.rpc.messages.PrefixLookupRequest;
 import org.apache.fluss.rpc.messages.PrefixLookupResponse;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
@@ -1128,6 +1130,26 @@ public class ServerRpcMessageUtils {
                 projectionFields = null;
             }
 
+            Map<Integer, List<String>> variantFields =
+                    fetchLogReqForTable.getVariantFieldProjectionsCount() == 0
+                            ? Collections.emptyMap()
+                            : new LinkedHashMap<>();
+            for (PbVariantFieldProjection hint :
+                    fetchLogReqForTable.getVariantFieldProjectionsList()) {
+                if (projectionFields == null
+                        || !hint.hasColumnIndex()
+                        || hint.getFieldNamesCount() == 0
+                        || variantFields.containsKey(hint.getColumnIndex())) {
+                    throw new InvalidColumnProjectionException(
+                            "Invalid Variant field projection hint.");
+                }
+                variantFields.put(
+                        hint.getColumnIndex(),
+                        Collections.unmodifiableList(new ArrayList<>(hint.getFieldNamesList())));
+            }
+            if (!variantFields.isEmpty()) {
+                variantFields = Collections.unmodifiableMap(variantFields);
+            }
             List<PbFetchLogReqForBucket> bucketsReqsList = fetchLogReqForTable.getBucketsReqsList();
             for (PbFetchLogReqForBucket fetchLogReqForBucket : bucketsReqsList) {
                 int bucketId = fetchLogReqForBucket.getBucketId();
@@ -1142,7 +1164,8 @@ public class ServerRpcMessageUtils {
                                 tableId,
                                 fetchLogReqForBucket.getFetchOffset(),
                                 fetchLogReqForBucket.getMaxFetchBytes(),
-                                projectionFields));
+                                projectionFields,
+                                variantFields));
             }
         }
 

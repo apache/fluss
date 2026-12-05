@@ -1876,7 +1876,8 @@ public class ReplicaManager implements ServerReconfigurable {
                         replica.getSchemaGetter(),
                         replica.getArrowCompressionInfo(),
                         fetchReqInfo.getProjectFields(),
-                        projectionsCache);
+                        projectionsCache,
+                        fetchReqInfo.getVariantFields());
 
                 // If the client prefers remote reads and the offset is covered, return remote fetch
                 // info.

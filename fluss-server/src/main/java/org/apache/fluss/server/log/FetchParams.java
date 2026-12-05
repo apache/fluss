@@ -27,6 +27,7 @@ import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
 
 import javax.annotation.Nullable;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -141,7 +142,8 @@ public final class FetchParams {
             SchemaGetter schemaGetter,
             ArrowCompressionInfo compressionInfo,
             @Nullable int[] projectedFields,
-            ProjectionPushdownCache projectionCache) {
+            ProjectionPushdownCache projectionCache,
+            Map<Integer, List<String>> variantFields) {
         this.fetchOffset = fetchOffset;
         this.maxFetchBytes = maxFetchBytes;
         if (projectedFields != null) {
@@ -151,7 +153,7 @@ public final class FetchParams {
             }
 
             fileLogProjection.setCurrentProjection(
-                    tableId, schemaGetter, compressionInfo, projectedFields);
+                    tableId, schemaGetter, compressionInfo, projectedFields, variantFields);
         } else {
             projectionEnabled = false;
         }

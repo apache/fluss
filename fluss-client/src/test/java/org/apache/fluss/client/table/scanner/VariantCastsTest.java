@@ -1,0 +1,150 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.fluss.client.table.scanner;
+
+import org.apache.fluss.row.Decimal;
+import org.apache.fluss.row.TimestampLtz;
+import org.apache.fluss.row.TimestampNtz;
+import org.apache.fluss.types.DataType;
+import org.apache.fluss.types.DataTypes;
+import org.apache.fluss.types.variant.Variant;
+import org.apache.fluss.types.variant.VariantUtil;
+
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
+
+import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.util.stream.Stream;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** Tests the lenient scalar cast contract, independently of Arrow storage. */
+class VariantCastsTest {
+    static Stream<Arguments> casts() {
+        return Stream.of(
+                Arguments.of("null", DataTypes.STRING(), null),
+                Arguments.of("{}", DataTypes.STRING(), null),
+                Arguments.of("[]", DataTypes.INT(), null),
+                Arguments.of("true", DataTypes.BIGINT(), 1L),
+                Arguments.of("0", DataTypes.BOOLEAN(), false),
+                Arguments.of("-3", DataTypes.BOOLEAN(), true),
+                Arguments.of("\"true\"", DataTypes.BOOLEAN(), true),
+                Arguments.of("\"invalid\"", DataTypes.BOOLEAN(), null),
+                Arguments.of("128", DataTypes.TINYINT(), null),
+                Arguments.of("127", DataTypes.TINYINT(), (byte) 127),
+                Arguments.of("32768", DataTypes.SMALLINT(), null),
+                Arguments.of("-32768", DataTypes.SMALLINT(), (short) -32768),
+                Arguments.of("2147483648", DataTypes.INT(), null),
+                Arguments.of("\"9223372036854775807\"", DataTypes.BIGINT(), Long.MAX_VALUE),
+                Arguments.of("\"9223372036854775808\"", DataTypes.BIGINT(), null),
+                Arguments.of("-12.75", DataTypes.INT(), -12),
+                Arguments.of("\"12.5\"", DataTypes.INT(), null),
+                Arguments.of("\"1e300\"", DataTypes.FLOAT(), null),
+                Arguments.of("\"1e400\"", DataTypes.DOUBLE(), null),
+                Arguments.of("\"1.25\"", DataTypes.FLOAT(), 1.25f),
+                Arguments.of("1", DataTypes.DOUBLE(), 1d),
+                Arguments.of(
+                        "\"12.34\"",
+                        DataTypes.DECIMAL(4, 2),
+                        Decimal.fromBigDecimal(new BigDecimal("12.34"), 4, 2)),
+                Arguments.of("\"123.45\"", DataTypes.DECIMAL(4, 2), null),
+                Arguments.of("42", DataTypes.STRING(), "42"),
+                Arguments.of("\"汉字\"", DataTypes.BYTES(), "汉字".getBytes(StandardCharsets.UTF_8)),
+                Arguments.of("\"1970-01-02\"", DataTypes.DATE(), 1),
+                Arguments.of("\"invalid\"", DataTypes.DATE(), null),
+                Arguments.of("\"01:02:03.456789\"", DataTypes.TIME(), 3723456),
+                Arguments.of(
+                        "\"1970-01-01 00:00:00.123456\"",
+                        DataTypes.TIMESTAMP(3),
+                        TimestampNtz.fromMillis(123)),
+                Arguments.of(
+                        "\"1970-01-01 00:00:00.123456\"",
+                        DataTypes.TIMESTAMP_LTZ(3),
+                        TimestampLtz.fromEpochMillis(123)));
+    }
+
+    static Stream<Arguments> nativeCasts() {
+        return Stream.of(
+                Arguments.of(Variant.ofFloat(1.25f), DataTypes.DOUBLE(), 1.25d),
+                Arguments.of(Variant.ofDouble(1.25d), DataTypes.FLOAT(), 1.25f),
+                Arguments.of(Variant.ofDouble(Double.POSITIVE_INFINITY), DataTypes.BIGINT(), null),
+                Arguments.of(Variant.ofFloat(Float.NaN), DataTypes.FLOAT(), Float.NaN),
+                Arguments.of(Variant.ofDouble(Double.NaN), DataTypes.BOOLEAN(), null),
+                Arguments.of(Variant.ofDouble(Double.MAX_VALUE), DataTypes.FLOAT(), null),
+                Arguments.of(Variant.ofInt(42), DataTypes.BIGINT(), 42L),
+                Arguments.of(
+                        primitive(VariantUtil.encodeDecimal(new BigDecimal("1234567890.12"))),
+                        DataTypes.STRING(),
+                        "1234567890.12"),
+                Arguments.of(
+                        primitive(
+                                VariantUtil.encodeDecimal(
+                                        new BigDecimal("12345678901234567890.12"))),
+                        DataTypes.BIGINT(),
+                        null),
+                Arguments.of(primitive(VariantUtil.encodeDate(1)), DataTypes.DATE(), 1),
+                Arguments.of(
+                        primitive(VariantUtil.encodeDate(1)), DataTypes.STRING(), "1970-01-02"),
+                Arguments.of(
+                        primitive(VariantUtil.encodeDate(1)),
+                        DataTypes.TIMESTAMP(6),
+                        TimestampNtz.fromMillis(86400000)),
+                Arguments.of(
+                        primitive(VariantUtil.encodeTimestamp(-1)),
+                        DataTypes.TIMESTAMP_LTZ(3),
+                        TimestampLtz.fromEpochMillis(-1)),
+                Arguments.of(
+                        primitive(VariantUtil.encodeTimestampNtz(-1)),
+                        DataTypes.TIMESTAMP(3),
+                        TimestampNtz.fromMillis(-1)),
+                Arguments.of(
+                        primitive(VariantUtil.encodeTimestampNtz(123456)),
+                        DataTypes.STRING(),
+                        "1970-01-01 00:00:00.123456"),
+                Arguments.of(
+                        primitive(VariantUtil.encodeTimestamp(123456)),
+                        DataTypes.STRING(),
+                        "1970-01-01 00:00:00.123456Z"),
+                // Legal long-form short strings must cast without changing their stored encoding.
+                Arguments.of(primitive(new byte[] {64, 1, 0, 0, 0, 97}), DataTypes.STRING(), "a"),
+                Arguments.of(
+                        primitive(new byte[] {60, 2, 0, 0, 0, 97, 98}),
+                        DataTypes.BYTES(),
+                        new byte[] {97, 98}),
+                Arguments.of(
+                        primitive(new byte[] {60, 2, 0, 0, 0, 97, 98}), DataTypes.STRING(), "ab"));
+    }
+
+    private static Variant primitive(byte[] encoded) {
+        return new Variant(Variant.emptyMetadata(), encoded);
+    }
+
+    @ParameterizedTest
+    @MethodSource("nativeCasts")
+    void testNativeCast(Variant value, DataType target, Object expected) {
+        assertThat(VariantCasts.cast(value, target)).isEqualTo(expected);
+    }
+
+    @ParameterizedTest
+    @MethodSource("casts")
+    void testCast(String json, DataType target, Object expected) {
+        assertThat(VariantCasts.cast(Variant.fromJson(json), target)).isEqualTo(expected);
+    }
+}

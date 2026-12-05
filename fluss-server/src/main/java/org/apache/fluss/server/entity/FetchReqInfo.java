@@ -22,6 +22,9 @@ import org.apache.fluss.annotation.Internal;
 import javax.annotation.Nullable;
 
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /** The structure of fetch data. */
@@ -30,19 +33,25 @@ public final class FetchReqInfo {
     private final long tableId;
     private final long fetchOffset;
     @Nullable private final int[] projectFields;
+    private final Map<Integer, List<String>> variantFields;
 
     private int maxBytes;
 
     public FetchReqInfo(long tableId, long fetchOffset, int maxBytes) {
-        this(tableId, fetchOffset, maxBytes, null);
+        this(tableId, fetchOffset, maxBytes, null, Collections.emptyMap());
     }
 
     public FetchReqInfo(
-            long tableId, long fetchOffset, int maxBytes, @Nullable int[] projectFields) {
+            long tableId,
+            long fetchOffset,
+            int maxBytes,
+            @Nullable int[] projectFields,
+            Map<Integer, List<String>> variantFields) {
         this.tableId = tableId;
         this.fetchOffset = fetchOffset;
         this.maxBytes = maxBytes;
         this.projectFields = projectFields;
+        this.variantFields = variantFields;
     }
 
     public long getTableId() {
@@ -66,6 +75,11 @@ public final class FetchReqInfo {
         return projectFields;
     }
 
+    /** Returns optional Variant field hints indexed by table column. */
+    public Map<Integer, List<String>> getVariantFields() {
+        return variantFields;
+    }
+
     @Override
     public String toString() {
         return "FetchData{"
@@ -77,6 +91,8 @@ public final class FetchReqInfo {
                 + maxBytes
                 + ", projectionFields="
                 + Arrays.toString(projectFields)
+                + ", variantFields="
+                + variantFields
                 + '}';
     }
 
@@ -97,11 +113,14 @@ public final class FetchReqInfo {
             return false;
         }
 
-        return fetchOffset == fetchReqInfo.fetchOffset && maxBytes == fetchReqInfo.maxBytes;
+        return fetchOffset == fetchReqInfo.fetchOffset
+                && maxBytes == fetchReqInfo.maxBytes
+                && variantFields.equals(fetchReqInfo.variantFields);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(tableId, fetchOffset, maxBytes, Arrays.hashCode(projectFields));
+        return Objects.hash(
+                tableId, fetchOffset, maxBytes, Arrays.hashCode(projectFields), variantFields);
     }
 }

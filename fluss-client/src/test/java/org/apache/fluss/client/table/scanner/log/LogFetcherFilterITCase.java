@@ -134,7 +134,8 @@ public class LogFetcherFilterITCase extends ClientToServerITCaseBase {
                                 System.currentTimeMillis(),
                                 System.currentTimeMillis()),
                         null,
-                        recordBatchFilter),
+                        recordBatchFilter,
+                        Collections.emptyMap()),
                 TEST_SCHEMA_GETTER);
     }
 
@@ -468,7 +469,8 @@ public class LogFetcherFilterITCase extends ClientToServerITCaseBase {
                                 System.currentTimeMillis(),
                                 System.currentTimeMillis()),
                         null,
-                        recordBatchFilter),
+                        recordBatchFilter,
+                        Collections.emptyMap()),
                 TEST_SCHEMA_GETTER);
         return logFetcher;
     }

@@ -1212,7 +1212,7 @@ class KvTabletTest {
         if (doProjection) {
             logProjection = new FileLogProjection(projectionCache);
             logProjection.setCurrentProjection(
-                    0L, schemaGetter, DEFAULT_COMPRESSION, new int[] {0});
+                    0L, schemaGetter, DEFAULT_COMPRESSION, new int[] {0}, Collections.emptyMap());
         }
 
         RowType readLogRowType = doProjection ? rowType.project(new int[] {0}) : rowType;
@@ -1305,7 +1305,7 @@ class KvTabletTest {
         if (doProjection) {
             logProjection = new FileLogProjection(projectionCache);
             logProjection.setCurrentProjection(
-                    0L, schemaGetter, DEFAULT_COMPRESSION, new int[] {0});
+                    0L, schemaGetter, DEFAULT_COMPRESSION, new int[] {0}, Collections.emptyMap());
         }
 
         // schema evolution case 1 :insert with data with schema 2
@@ -1395,7 +1395,7 @@ class KvTabletTest {
         if (doProjection) {
             logProjection = new FileLogProjection(projectionCache);
             logProjection.setCurrentProjection(
-                    0L, schemaGetter, DEFAULT_COMPRESSION, new int[] {0});
+                    0L, schemaGetter, DEFAULT_COMPRESSION, new int[] {0}, Collections.emptyMap());
         }
         RowType readLogRowType = doProjection ? rowType.project(new int[] {0}) : rowType;
 
@@ -1512,7 +1512,7 @@ class KvTabletTest {
         if (doProjection) {
             logProjection = new FileLogProjection(projectionCache);
             logProjection.setCurrentProjection(
-                    0L, schemaGetter, DEFAULT_COMPRESSION, new int[] {0});
+                    0L, schemaGetter, DEFAULT_COMPRESSION, new int[] {0}, Collections.emptyMap());
         }
 
         // schema evolution case 1 :insert with data with new schema
