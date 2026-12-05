@@ -39,6 +39,7 @@ import org.apache.fluss.record.KvRecordTestUtils;
 import org.apache.fluss.record.TestData;
 import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.encode.ValueEncoder;
+import org.apache.fluss.server.exception.KvBuildingException;
 import org.apache.fluss.server.log.LogManager;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.metrics.group.TabletServerMetricGroup;
@@ -482,40 +483,42 @@ final class KvManagerTest {
         kvManager.shutdown();
         kvManager = null;
         conf.set(ConfigOptions.KV_SHARED_BLOCK_CACHE_SIZE, MemorySize.parse("64mb"));
-        kvManager =
-                KvManager.create(
-                        conf,
-                        zkClient,
-                        logManager,
-                        TestingMetricGroups.TABLET_SERVER_METRICS,
-                        localDiskManager);
+        TabletServerMetricGroup metricGroup =
+                new TabletServerMetricGroup(
+                        NOPMetricRegistry.INSTANCE, "cluster", "rack", "host", 1);
+        kvManager = KvManager.create(conf, zkClient, logManager, metricGroup, localDiskManager);
         kvManager.startup();
 
+        kvManager.reconfigure(
+                new Configuration(conf)
+                        .set(
+                                ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE,
+                                MemorySize.ofMebiBytes(32)));
         initTableBuckets(null);
         KvTablet firstKv = getOrCreateKv(tablePath1, null, tableBucket1);
         KvTablet secondKv = getOrCreateKv(tablePath2, null, tableBucket2);
+        assertThat(cacheCapacity(metricGroup)).isEqualTo(MemorySize.ofMebiBytes(64).getBytes());
+        assertThat(gaugeValue(metricGroup, MetricNames.ROCKSDB_SHARED_WRITE_BUFFER_USAGE)).isZero();
+        assertThat(gaugeValue(metricGroup, MetricNames.ROCKSDB_SHARED_WRITE_BUFFER_CAPACITY))
+                .isZero();
 
         assertThat(firstKv.getRocksDBKv().getBlockCache())
                 .isSameAs(secondKv.getRocksDBKv().getBlockCache());
     }
 
-    @Test
-    void testSharedWriteBufferConfiguredThroughKvManagerCreateAndLoad() throws Exception {
-        assertThat(
-                        gaugeValue(
-                                TestingMetricGroups.TABLET_SERVER_METRICS,
-                                MetricNames.ROCKSDB_SHARED_WRITE_BUFFER_USAGE))
-                .isEqualTo(0L);
-        assertThat(
-                        gaugeValue(
-                                TestingMetricGroups.TABLET_SERVER_METRICS,
-                                MetricNames.ROCKSDB_SHARED_WRITE_BUFFER_CAPACITY))
-                .isEqualTo(0L);
-
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testSharedWriteBufferConfiguredThroughKvManagerCreateAndLoad(boolean managed)
+            throws Exception {
+        tablePath2 = TablePath.of("db1", "shared_load_" + managed);
         kvManager.shutdown();
         kvManager = null;
         MemorySize capacity = MemorySize.ofMebiBytes(64);
-        conf.set(ConfigOptions.KV_SHARED_WRITE_BUFFER_SIZE, capacity);
+        if (managed) {
+            enableManagedMemory();
+        } else {
+            conf.set(ConfigOptions.KV_SHARED_WRITE_BUFFER_SIZE, capacity);
+        }
         TabletServerMetricGroup metricGroup =
                 new TabletServerMetricGroup(
                         NOPMetricRegistry.INSTANCE, "cluster", "rack", "host", 1);
@@ -532,13 +535,19 @@ final class KvManagerTest {
         byte[] secondKey = "second-key".getBytes();
         secondKv.getRocksDBKv().put(secondKey, value);
         long secondUsage = gaugeValue(metricGroup, MetricNames.ROCKSDB_SHARED_WRITE_BUFFER_USAGE);
+        if (managed) {
+            assertThat(firstKv.getRocksDBKv().getBlockCache())
+                    .isSameAs(secondKv.getRocksDBKv().getBlockCache());
+        }
 
         assertThat(firstUsage).isPositive();
         assertThat(secondUsage).isGreaterThan(firstUsage);
         assertThat(gaugeValue(metricGroup, MetricNames.ROCKSDB_SHARED_WRITE_BUFFER_CAPACITY))
-                .isEqualTo(capacity.getBytes());
+                .isEqualTo(managed ? MemorySize.ofMebiBytes(16).getBytes() : capacity.getBytes());
 
         kvManager.dropKv(tableBucket1);
+        assertThat(cacheCapacity(metricGroup))
+                .isEqualTo(managed ? MemorySize.ofMebiBytes(16).getBytes() : 0);
         KvRecord remainingRecord =
                 kvRecordFactory.ofRecord("remaining-key".getBytes(), new Object[] {3, "remaining"});
         put(secondKv, remainingRecord);
@@ -555,15 +564,21 @@ final class KvManagerTest {
                         null,
                         Collections.emptyList(),
                         new TableDescriptor.TableDistribution(1, Collections.emptyList()),
-                        Collections.emptyMap(),
+                        managed
+                                ? Collections.singletonMap(
+                                        ConfigOptions
+                                                .TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET
+                                                .key(),
+                                        "20mb")
+                                : Collections.emptyMap(),
                         Collections.emptyMap(),
                         null,
                         currentTime,
                         currentTime),
                 false);
 
-        metricGroup.close();
         kvManager.shutdown();
+        metricGroup.close();
         kvManager = null;
         TabletServerMetricGroup recoveredMetricGroup =
                 new TabletServerMetricGroup(
@@ -585,7 +600,71 @@ final class KvManagerTest {
                         gaugeValue(
                                 recoveredMetricGroup,
                                 MetricNames.ROCKSDB_SHARED_WRITE_BUFFER_CAPACITY))
-                .isEqualTo(capacity.getBytes());
+                .isEqualTo(managed ? MemorySize.ofMebiBytes(10).getBytes() : capacity.getBytes());
+    }
+
+    @Test
+    void testDefaultManagedBudgetFollowsNativeOpenAndClose() throws Exception {
+        kvManager.shutdown();
+        kvManager = null;
+        conf.set(ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE, MemorySize.ofMebiBytes(512));
+        TabletServerMetricGroup metrics =
+                new TabletServerMetricGroup(
+                        NOPMetricRegistry.INSTANCE, "cluster", "rack", "host", 1);
+        kvManager = KvManager.create(conf, zkClient, logManager, metrics, localDiskManager);
+        initTableBuckets(null);
+
+        File dir =
+                kvManager.createTabletDir(
+                        tempDir,
+                        PhysicalTablePath.of(
+                                tablePath1.getDatabaseName(), tablePath1.getTableName(), null),
+                        tableBucket1);
+        Path blocker = Files.createFile(dir.toPath().resolve("db"));
+        assertThatThrownBy(() -> getOrCreateKv(tablePath1, null, tableBucket1))
+                .isInstanceOf(KvBuildingException.class);
+        assertThat(cacheCapacity(metrics)).isZero();
+        Files.delete(blocker);
+
+        KvTablet tablet = getOrCreateKv(tablePath1, null, tableBucket1);
+        assertThat(getOrCreateKv(tablePath1, null, tableBucket1)).isSameAs(tablet);
+        long contribution = MemorySize.ofMebiBytes(192).getBytes();
+        assertThat(cacheCapacity(metrics)).isEqualTo(contribution);
+        assertThat(gaugeValue(metrics, MetricNames.ROCKSDB_SHARED_WRITE_BUFFER_CAPACITY))
+                .isEqualTo(contribution * 2 / 5);
+
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> drop;
+            try (ResourceGuard.Lease read =
+                    tablet.getRocksDBKv().getResourceGuard().acquireResource()) {
+                drop = executor.submit(() -> kvManager.dropKv(tableBucket1));
+                waitUntil(
+                        () -> tablet.getRocksDBKv().getResourceGuard().isClosed(),
+                        Duration.ofSeconds(10),
+                        "Drop must reach native close while the read still holds the DB.");
+                assertThat(kvManager.getKv(tableBucket1)).isEmpty();
+                assertThat(cacheCapacity(metrics)).isEqualTo(contribution);
+            }
+            drop.get(30, TimeUnit.SECONDS);
+        } finally {
+            executor.shutdownNow();
+        }
+        assertThat(cacheCapacity(metrics)).isZero();
+        getOrCreateKv(tablePath1, null, tableBucket1);
+        assertThat(cacheCapacity(metrics)).isEqualTo(contribution);
+    }
+
+    private void enableManagedMemory() {
+        conf.set(ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE, MemorySize.ofMebiBytes(64));
+        conf.set(
+                ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET,
+                MemorySize.ofMebiBytes(16));
+        conf.set(ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_WRITE_BUFFER_FLUSH_THRESHOLD_RATIO, 0.5);
+    }
+
+    private static long cacheCapacity(TabletServerMetricGroup metrics) {
+        return gaugeValue(metrics, MetricNames.ROCKSDB_SHARED_BLOCK_CACHE_CAPACITY);
     }
 
     @ParameterizedTest

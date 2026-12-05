@@ -30,7 +30,6 @@ import org.apache.fluss.metrics.SimpleCounter;
 import org.apache.fluss.metrics.ThreadSafeSimpleCounter;
 import org.apache.fluss.metrics.groups.AbstractMetricGroup;
 import org.apache.fluss.metrics.registry.MetricRegistry;
-import org.apache.fluss.server.kv.rocksdb.RocksDBStatistics;
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -83,12 +82,17 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
 
     private volatile LongSupplier sharedBlockCachePinnedUsageSupplier = () -> 0L;
 
-    private volatile long sharedBlockCacheCapacity;
+    private volatile LongSupplier sharedBlockCacheCapacity = () -> 0L;
+
+    private volatile LongSupplier sharedCacheMemoryUsageSupplier =
+            () -> sharedBlockCacheUsageSupplier.getAsLong();
 
     /** Supplier for shared write buffer usage, set by KvManager. */
     private volatile LongSupplier sharedWriteBufferUsageSupplier = () -> 0L;
 
-    private volatile long sharedWriteBufferCapacity;
+    private volatile LongSupplier sharedWriteBufferCapacity = () -> 0L;
+
+    private volatile boolean managedRocksDBMemory;
 
     public TabletServerMetricGroup(
             MetricRegistry registry, String clusterId, String rack, String hostname, int serverId) {
@@ -165,25 +169,34 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
         // Total memory usage across all RocksDB instances in this server.
         // When shared block cache is enabled, per-tablet stats exclude block cache,
         // so we add the shared block cache usage once separately.
+        // Managed table readers are already charged to that cache.
         gauge(
                 MetricNames.ROCKSDB_MEMORY_USAGE_TOTAL,
                 () ->
                         metricGroupByTable.values().stream()
                                         .flatMap(TableMetricGroup::allRocksDBStatistics)
-                                        .mapToLong(RocksDBStatistics::getTotalMemoryUsage)
+                                        .mapToLong(
+                                                stats ->
+                                                        managedRocksDBMemory
+                                                                ? stats.getMemTableMemoryUsage()
+                                                                : stats.getTotalMemoryUsage())
                                         .sum()
-                                + sharedBlockCacheUsageSupplier.getAsLong());
+                                + sharedCacheMemoryUsageSupplier.getAsLong());
         gauge(
                 MetricNames.ROCKSDB_SHARED_BLOCK_CACHE_USAGE,
                 () -> sharedBlockCacheUsageSupplier.getAsLong());
-        gauge(MetricNames.ROCKSDB_SHARED_BLOCK_CACHE_CAPACITY, () -> sharedBlockCacheCapacity);
+        gauge(
+                MetricNames.ROCKSDB_SHARED_BLOCK_CACHE_CAPACITY,
+                () -> sharedBlockCacheCapacity.getAsLong());
         gauge(
                 MetricNames.ROCKSDB_SHARED_BLOCK_CACHE_PINNED_USAGE,
                 () -> sharedBlockCachePinnedUsageSupplier.getAsLong());
         gauge(
                 MetricNames.ROCKSDB_SHARED_WRITE_BUFFER_USAGE,
                 () -> sharedWriteBufferUsageSupplier.getAsLong());
-        gauge(MetricNames.ROCKSDB_SHARED_WRITE_BUFFER_CAPACITY, () -> sharedWriteBufferCapacity);
+        gauge(
+                MetricNames.ROCKSDB_SHARED_WRITE_BUFFER_CAPACITY,
+                () -> sharedWriteBufferCapacity.getAsLong());
     }
 
     /**
@@ -201,7 +214,7 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
                 checkNotNull(pinnedUsageSupplier, "pinnedUsageSupplier must not be null");
         this.sharedBlockCacheUsageSupplier = checkedUsageSupplier;
         this.sharedBlockCachePinnedUsageSupplier = checkedPinnedUsageSupplier;
-        this.sharedBlockCacheCapacity = capacity;
+        this.sharedBlockCacheCapacity = () -> capacity;
     }
 
     /**
@@ -216,7 +229,27 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
     public void setSharedWriteBufferMetrics(LongSupplier usageSupplier, long capacity) {
         this.sharedWriteBufferUsageSupplier =
                 checkNotNull(usageSupplier, "usageSupplier must not be null");
-        this.sharedWriteBufferCapacity = capacity;
+        this.sharedWriteBufferCapacity = () -> capacity;
+    }
+
+    /**
+     * Sets live shared metrics. Cache usage includes the write buffer reservation. The cache
+     * contribution to the total memory estimate excludes the reservation.
+     */
+    public void setManagedRocksDBMemoryMetrics(
+            LongSupplier cacheUsage,
+            LongSupplier pinnedUsage,
+            LongSupplier cacheCapacity,
+            LongSupplier writeUsage,
+            LongSupplier writeCapacity,
+            LongSupplier cacheMemoryUsage) {
+        this.managedRocksDBMemory = true;
+        this.sharedBlockCacheUsageSupplier = checkNotNull(cacheUsage);
+        this.sharedBlockCachePinnedUsageSupplier = checkNotNull(pinnedUsage);
+        this.sharedBlockCacheCapacity = checkNotNull(cacheCapacity);
+        this.sharedWriteBufferUsageSupplier = checkNotNull(writeUsage);
+        this.sharedWriteBufferCapacity = checkNotNull(writeCapacity);
+        this.sharedCacheMemoryUsageSupplier = checkNotNull(cacheMemoryUsage);
     }
 
     /**

@@ -24,6 +24,7 @@ Currently, the supported dynamically updatable server configurations include:
   rolled after the effective local cleanup TTL expires and the high watermark reaches the log end
   offset. See [TTL](../../table-design/data-distribution/ttl.md#local-log-ttl).
 - `kv.rocksdb.shared-rate-limiter.bytes-per-sec`: Control RocksDB flush and compaction write rate shared across all RocksDB instances on the TabletServer. The rate limiter is always enabled. Set to a lower value (e.g., 100MB) to limit the rate, or a very high value to effectively disable rate limiting.
+- `kv.rocksdb.managed-memory.max-size`, `kv.rocksdb.managed-memory.max-budget-per-tablet`, and `kv.rocksdb.managed-memory.write-buffer.flush-threshold-ratio`: Tune the shared RocksDB memory pool on TabletServers that started with managed memory enabled. See [Dynamic memory settings](../configuration.md#dynamic-memory-settings).
 - `security.sasl.plain.credentials`: Add, change, or remove the users that can authenticate with SASL/PLAIN, see [Authentication](security/authentication.md#managing-multiple-users).
 - `server.historical-partition.thread-pool.max-size`: Change the maximum number of threads used for historical partition operations.
 - `netty.server.max-queued-historical-requests`: Change the maximum number of in-flight historical partition operations, including lookups and writes, before throttling new operations.
@@ -86,14 +87,43 @@ CALL sys.set_cluster_configs(
 );
 ```
 
-See [Procedures](engine-flink/procedures.md#cluster-configuration-procedures) for detailed documentation on `get_cluster_configs`, `set_cluster_configs`, `append_cluster_configs`, `subtract_cluster_configs`, and `reset_cluster_configs` procedures.
+See [Procedures](../../engine-flink/procedures.md#cluster-configuration-procedures) for detailed documentation on `get_cluster_configs`, `set_cluster_configs`, `append_cluster_configs`, `subtract_cluster_configs`, and `reset_cluster_configs` procedures.
 
 </TabItem>
 </Tabs>
 
+### Tune managed RocksDB memory
+
+Run these Flink SQL procedures from your Fluss catalog (or pass equivalent `AlterConfig`
+entries to `admin.alterClusterConfigs`). The example updates the managed capacity ceiling,
+default per-tablet budget, and write buffer flush threshold ratio together. Dynamic `SET`
+values must be positive for sizes and in `(0, 1]` for the ratio. Each TabletServer that
+started in managed mode applies the values within its startup maximum; TabletServers started
+in legacy mode (`0b`) ignore them.
+
+```sql title="Flink SQL"
+CALL sys.set_cluster_configs(
+  'kv.rocksdb.managed-memory.max-size', '384mb',
+  'kv.rocksdb.managed-memory.max-budget-per-tablet', '128mb',
+  'kv.rocksdb.managed-memory.write-buffer.flush-threshold-ratio', '0.375'
+);
+```
+
+Check the [per-TabletServer capacity and threshold metrics](../configuration.md#verify-a-change)
+after the update. To undo the change, reset the overrides to restore each TabletServer's
+startup values:
+
+```sql title="Flink SQL"
+CALL sys.reset_cluster_configs(
+  'kv.rocksdb.managed-memory.max-size',
+  'kv.rocksdb.managed-memory.max-budget-per-tablet',
+  'kv.rocksdb.managed-memory.write-buffer.flush-threshold-ratio'
+);
+```
+
 ## Updating Table Configs
 
-The connector options on a table including [Storage Options](engine-flink/options.md#storage-options) can be updated dynamically by [ALTER TABLE ... SET](engine-flink/ddl.md#alter-table) statement. See the example below:
+The connector options on a table including [Storage Options](../../engine-flink/options.md#storage-options) can be updated dynamically by [ALTER TABLE ... SET](../../engine-flink/ddl.md#set-properties) statement. See the example below:
 
 ```sql
 -- Enable lakehouse storage for the given table

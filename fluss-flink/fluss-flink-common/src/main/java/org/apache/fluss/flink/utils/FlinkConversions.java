@@ -381,7 +381,11 @@ public class FlinkConversions {
             option = builder.stringType().defaultValue(defaultValue);
         } else if (clazz.equals(MemorySize.class)) {
             // use string type in Flink option instead to make convert back easier
-            option = builder.stringType().defaultValue(flussOption.defaultValue().toString());
+            option =
+                    flussOption.hasDefaultValue()
+                            ? builder.stringType()
+                                    .defaultValue(flussOption.defaultValue().toString())
+                            : builder.stringType().noDefaultValue();
         } else if (clazz.isEnum()) {
             //noinspection unchecked
             option =
