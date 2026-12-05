@@ -136,7 +136,7 @@ public class RebalanceManager implements ServerReconfigurable {
     /** Hardcoded upper bound for the exponential reconciliation backoff: 5 minutes. */
     private static final long MAX_RECONCILE_BACKOFF_MS = 5 * 60 * 1000L;
 
-    private final ZooKeeperClient zkClient;
+    private final RebalanceTaskStore rebalanceTaskStore;
     private final RebalanceExecutor rebalanceExecutor;
     private final EventManager eventManager;
     private final Clock clock;
@@ -223,7 +223,8 @@ public class RebalanceManager implements ServerReconfigurable {
                 ConfigOptions.COORDINATOR_REBALANCE_MAX_TRACKED_TIMED_OUT_TASKS.key(),
                 maxTrackedTimedOutTasks);
         this.rebalanceExecutor = rebalanceExecutor;
-        this.zkClient = zkClient;
+        this.rebalanceTaskStore =
+                new RebalanceTaskStore(zkClient, zkClient.getDefaultRemoteDataDir());
         this.eventManager = eventManager;
         this.clock = clock == null ? SystemClock.getInstance() : clock;
         this.scheduler = scheduler;
@@ -288,20 +289,30 @@ public class RebalanceManager implements ServerReconfigurable {
 
     private void initialize() {
         try {
-            Optional<RebalanceTask> rebalanceTask = zkClient.getRebalanceTask();
-            if (rebalanceTask.isPresent()) {
-                eventManager.put(new RecoverRebalanceEvent(rebalanceTask.get()));
+            Optional<RebalanceTask> task = loadPersistedRebalanceTask();
+            if (task.isPresent()) {
+                eventManager.put(new RecoverRebalanceEvent(task.get()));
             } else {
                 completeEmptyRecovery();
             }
         } catch (Exception e) {
-            // TODO: Retry loading the persisted rebalance task instead of skipping recovery.
-            recoveryPending = false;
+            // Applying a new plan could overwrite a task that still needs recovery.
             LOG.error(
-                    "Failed to get rebalance plan from zookeeper. Skipping recovery and allowing "
-                            + "new rebalance requests; any unfinished task will not be resumed.",
+                    "Failed to load the persisted rebalance task. Rebalance requests stay blocked "
+                            + "until the coordinator recovers the task on restart or failover.",
                     e);
         }
+    }
+
+    Optional<RebalanceTask> loadPersistedRebalanceTask() throws Exception {
+        return rebalanceTaskStore.load();
+    }
+
+    /** Persists a new task or a state update before applying it on the event thread. */
+    public void persistRebalanceTask(RebalanceTask task) throws Exception {
+        checkNotClosed();
+        rebalanceTaskStore.persist(
+                task, rebalanceExecutor.getCoordinatorContext().getCoordinatorZkVersion());
     }
 
     /** Marks startup recovery complete when ZooKeeper contains no persisted rebalance task. */
@@ -504,25 +515,10 @@ public class RebalanceManager implements ServerReconfigurable {
                         true,
                         canceledBuckets);
         try {
-            zkClient.registerRebalanceTask(cancellationTask);
+            persistRebalanceTask(cancellationTask);
         } catch (Exception e) {
-            boolean persisted;
-            try {
-                persisted = isCancellationPersisted(cancellationTask);
-            } catch (Exception verificationFailure) {
-                e.addSuppressed(verificationFailure);
-                throw new RebalanceFailureException(
-                        "Failed to persist rebalance cancellation request.", e);
-            }
-            if (!persisted) {
-                throw new RebalanceFailureException(
-                        "Failed to persist rebalance cancellation request.", e);
-            }
-            LOG.warn(
-                    "Cancellation for rebalance {} was persisted despite the write error. "
-                            + "Continue applying it locally.",
-                    currentRebalanceId,
-                    e);
+            throw new RebalanceFailureException(
+                    "Failed to persist rebalance cancellation request.", e);
         }
 
         cancelRequested = true;
@@ -543,17 +539,6 @@ public class RebalanceManager implements ServerReconfigurable {
                 "Accepted cancellation for rebalance {}. Running and timed-out tasks will be "
                         + "drained before the rebalance becomes canceled.",
                 currentRebalanceId);
-    }
-
-    private boolean isCancellationPersisted(RebalanceTask expected) throws Exception {
-        Optional<RebalanceTask> persisted = zkClient.getRebalanceTask();
-        if (!persisted.isPresent()) {
-            return false;
-        }
-        RebalanceTask persistedTask = persisted.get();
-        return persistedTask.getRebalanceId().equals(expected.getRebalanceId())
-                && persistedTask.isCancelRequested()
-                && persistedTask.getCanceledBuckets().containsAll(expected.getCanceledBuckets());
     }
 
     private Set<TableBucket> findTasksToCancel() {
@@ -822,7 +807,7 @@ public class RebalanceManager implements ServerReconfigurable {
         checkNotClosed();
         RebalanceStatus finalStatus = aggregateFinalStatus();
         try {
-            zkClient.registerRebalanceTask(
+            persistRebalanceTask(
                     new RebalanceTask(
                             currentRebalanceId,
                             finalStatus,
