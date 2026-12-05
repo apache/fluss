@@ -22,6 +22,7 @@ import org.apache.fluss.config.AutoPartitionTimeUnit;
 import org.apache.fluss.config.ConfigOption;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.config.FlussConfigUtils;
 import org.apache.fluss.config.ReadableConfig;
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.exception.InvalidAlterTableException;
@@ -63,6 +64,7 @@ import java.util.stream.Collectors;
 import static org.apache.fluss.config.ConfigOptions.CURRENT_KV_FORMAT_VERSION;
 import static org.apache.fluss.config.FlussConfigUtils.TABLE_OPTIONS;
 import static org.apache.fluss.config.FlussConfigUtils.isAlterableTableOption;
+import static org.apache.fluss.config.FlussConfigUtils.isFieldIgnoreRetractConfig;
 import static org.apache.fluss.config.FlussConfigUtils.isTableStorageConfig;
 import static org.apache.fluss.config.StatisticsConfigUtils.validateStatisticsConfig;
 import static org.apache.fluss.metadata.TableDescriptor.BUCKET_COLUMN_NAME;
@@ -104,12 +106,22 @@ public class TableDescriptorValidation {
         boolean hasPrimaryKey = schema.getPrimaryKey().isPresent();
         Configuration tableConf = Configuration.fromMap(tableDescriptor.getProperties());
 
-        // check properties should only contain table.* options,
-        // and this cluster know it, and value is valid
+        // Accept known table options and field retract options with values supported by this
+        // cluster version. Other properties belong in custom properties.
         for (String key : tableConf.keySet()) {
             ConfigOption<?> option = TABLE_OPTIONS.get(key);
             if (option != null) {
                 validateOptionValue(tableConf, option);
+                continue;
+            }
+
+            if (isFieldIgnoreRetractConfig(key)) {
+                String field = FlussConfigUtils.fieldNameOfIgnoreRetractOption(key);
+                if (!schema.getColumnNames().contains(field)) {
+                    throw new InvalidConfigException(
+                            String.format("'%s' refers to unknown column '%s'.", key, field));
+                }
+                validateOptionValue(tableConf, FlussConfigUtils.fieldIgnoreRetractOption(field));
                 continue;
             }
 
@@ -139,6 +151,7 @@ public class TableDescriptorValidation {
         checkLogFormat(tableConf, hasPrimaryKey);
         checkArrowCompression(tableConf);
         checkMergeEngine(tableConf, hasPrimaryKey, schema);
+        checkAggregationRetractOptions(tableConf);
         checkUpsertSkipUnchanged(tableConf, hasPrimaryKey);
         checkDeleteBehavior(tableConf, hasPrimaryKey);
         checkTieredLog(tableConf);
@@ -665,6 +678,14 @@ public class TableDescriptorValidation {
                 // Validate aggregation function parameters for aggregation merge engine
                 validateAggregationFunctionParameters(schema);
             }
+        }
+    }
+
+    private static void checkAggregationRetractOptions(Configuration tableConf) {
+        if (tableConf.get(ConfigOptions.TABLE_MERGE_ENGINE) != MergeEngineType.AGGREGATION
+                && tableConf.keySet().stream().anyMatch(key -> isFieldIgnoreRetractConfig(key))) {
+            throw new InvalidConfigException(
+                    "Aggregation retract options require the aggregation merge engine.");
         }
     }
 

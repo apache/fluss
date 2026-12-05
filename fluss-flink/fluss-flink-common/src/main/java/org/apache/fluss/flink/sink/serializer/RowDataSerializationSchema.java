@@ -17,6 +17,7 @@
 
 package org.apache.fluss.flink.sink.serializer;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.flink.row.FlinkAsFlussRow;
 import org.apache.fluss.flink.row.OperationType;
 import org.apache.fluss.flink.row.RowWithOp;
@@ -41,6 +42,7 @@ import javax.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.stream.IntStream;
 
 /**
  * Default implementation of RowDataConverter for RowData.
@@ -87,6 +89,8 @@ public class RowDataSerializationSchema implements FlussSerializationSchema<RowD
     /** Whether to ignore DELETE and UPDATE_BEFORE operations. */
     private final boolean ignoreDelete;
 
+    private final boolean retractEnabled;
+
     /**
      * The converter used to transform Flink {@link RowData} to Fluss {@link InternalRow}.
      * Initialized in {@link #open(InitializationContext)}.
@@ -106,6 +110,10 @@ public class RowDataSerializationSchema implements FlussSerializationSchema<RowD
      */
     @Nullable private transient ProjectedRow outputProjection;
 
+    @Nullable private transient int[] inputIndexes;
+    private transient int lastInputArity = -1;
+    @Nullable private transient int[] presentInputColumns;
+
     /**
      * Estimator for calculating the size of RowData instances. Maybe null if there is no need to
      * calculate size.
@@ -113,14 +121,23 @@ public class RowDataSerializationSchema implements FlussSerializationSchema<RowD
     @Nullable private transient RowDataSizeEstimator sizeEstimator;
 
     /**
-     * Constructs a new {@code RowSerializationSchema}.
+     * Constructs a new {@code RowDataSerializationSchema} from a {@link SinkOperationMode}.
      *
-     * @param isAppendOnly whether the schema is append-only (only INSERTs allowed)
-     * @param ignoreDelete whether to ignore DELETE and UPDATE_BEFORE operations
+     * @param mode the sink operation mode encapsulating all boolean flags
      */
+    @Internal
+    public RowDataSerializationSchema(SinkOperationMode mode) {
+        this.isAppendOnly = mode.isAppendOnly();
+        this.ignoreDelete = mode.isIgnoreDelete();
+        this.retractEnabled = mode.retractEnabled();
+    }
+
+    /** Creates a serializer with the existing append/upsert and ignore-delete behavior. */
     public RowDataSerializationSchema(boolean isAppendOnly, boolean ignoreDelete) {
-        this.isAppendOnly = isAppendOnly;
-        this.ignoreDelete = ignoreDelete;
+        this(
+                isAppendOnly
+                        ? SinkOperationMode.appendOnly(ignoreDelete)
+                        : SinkOperationMode.upsert(ignoreDelete));
     }
 
     /**
@@ -132,18 +149,19 @@ public class RowDataSerializationSchema implements FlussSerializationSchema<RowD
     @Override
     public void open(InitializationContext context) throws Exception {
         this.converter = new FlinkAsFlussRow();
+        this.lastInputArity = -1;
         List<String> targetFieldNames = context.getRowSchema().getFieldNames();
         List<String> inputFieldNames = context.getInputRowSchema().getFieldNames();
         this.outputPadding = new PaddingRow(inputFieldNames.size());
         if (targetFieldNames.size() != inputFieldNames.size()) {
-            // there is a schema evolution happens (e.g., ADD COLUMN), need to build index mapping
-            int[] indexMapping = new int[targetFieldNames.size()];
-            for (int i = 0; i < targetFieldNames.size(); i++) {
-                String fieldName = targetFieldNames.get(i);
-                int fieldIndex = inputFieldNames.indexOf(fieldName);
-                indexMapping[i] = fieldIndex;
+            inputIndexes = new int[targetFieldNames.size()];
+            for (int i = 0; i < inputIndexes.length; i++) {
+                inputIndexes[i] = inputFieldNames.indexOf(targetFieldNames.get(i));
             }
-            outputProjection = ProjectedRow.from(indexMapping);
+            outputProjection = ProjectedRow.from(inputIndexes);
+        } else {
+            inputIndexes = null;
+            outputProjection = null;
         }
         if (context.isStatisticEnabled()) {
             this.sizeEstimator = new RowDataSizeEstimator(context.getRowSchema());
@@ -155,8 +173,7 @@ public class RowDataSerializationSchema implements FlussSerializationSchema<RowD
      * InternalRow} and the corresponding {@link OperationType}.
      *
      * @param value the Flink row to serialize
-     * @return the serialized row with operation type, or {@code null} if the operation should be
-     *     ignored
+     * @return the serialized row, with {@link OperationType#IGNORE} for filtered records
      * @throws Exception if serialization fails
      */
     @Override
@@ -166,20 +183,100 @@ public class RowDataSerializationSchema implements FlussSerializationSchema<RowD
                     "Converter not initialized. The open() method must be called before serializing records.");
         }
         InternalRow row = converter.replace(value);
+        OperationType opType = toOperationType(value.getRowKind());
+        Long estimatedSizeInBytes = null;
+        if (sizeEstimator != null) {
+            estimatedSizeInBytes = sizeEstimator.estimateSize(value);
+        }
         // handling schema evolution for changes before job compilation
-        if (row.getFieldCount() < outputPadding.getFieldCount()) {
+        int inputArity = value.getArity();
+        if (inputArity < outputPadding.getFieldCount()) {
             row = outputPadding.replaceRow(row);
         }
         // handling schema evolution for changes after job compilation
         if (outputProjection != null) {
             row = outputProjection.replaceRow(row);
         }
-        OperationType opType = toOperationType(value.getRowKind());
-        Long estimatedSizeInBytes = null;
-        if (sizeEstimator != null) {
-            estimatedSizeInBytes = sizeEstimator.estimateSize(value);
+        return toRowWithOp(row, opType, estimatedSizeInBytes, inputArity);
+    }
+
+    /** Creates an internal SQL serializer that preserves input field presence for retracts. */
+    @Internal
+    public static RowDataSerializationSchema forSqlUpsert(SinkOperationMode mode) {
+        return mode.retractEnabled()
+                ? new SqlUpsertSerializationSchema(mode)
+                : new RowDataSerializationSchema(mode);
+    }
+
+    RowWithOp toRowWithOp(
+            InternalRow row, OperationType opType, @Nullable Long estimatedSize, int inputArity) {
+        return new RowWithOp(row, opType, estimatedSize);
+    }
+
+    /** Returns the columns present in an unbound SQL input after schema alignment. */
+    @Nullable
+    final int[] presentRetractColumns(int arity) {
+        if (lastInputArity != arity) {
+            lastInputArity = arity;
+            if (inputIndexes == null) {
+                presentInputColumns =
+                        arity >= outputPadding.getFieldCount()
+                                ? null
+                                : IntStream.range(0, arity).toArray();
+                return presentInputColumns;
+            }
+            List<Integer> present = new ArrayList<>();
+            for (int i = 0; i < inputIndexes.length; i++) {
+                if (inputIndexes[i] >= 0 && inputIndexes[i] < arity) {
+                    present.add(i);
+                }
+            }
+            presentInputColumns =
+                    present.size() == inputIndexes.length
+                            ? null
+                            : present.stream().mapToInt(Integer::intValue).toArray();
         }
-        return new RowWithOp(row, opType, estimatedSizeInBytes);
+        return presentInputColumns;
+    }
+
+    private static final class SqlUpsertSerializationSchema extends RowDataSerializationSchema {
+        private static final long serialVersionUID = 1L;
+
+        private SqlUpsertSerializationSchema(SinkOperationMode mode) {
+            super(mode);
+        }
+
+        @Override
+        RowWithOp toRowWithOp(
+                InternalRow row,
+                OperationType opType,
+                @Nullable Long estimatedSize,
+                int inputArity) {
+            if (opType == OperationType.RETRACT) {
+                int[] presentInputColumns = presentRetractColumns(inputArity);
+                if (presentInputColumns != null) {
+                    return new SqlRetractRow(row, estimatedSize, presentInputColumns);
+                }
+            }
+            return super.toRowWithOp(row, opType, estimatedSize, inputArity);
+        }
+    }
+
+    /** A SQL retract whose input omits fields from the current table schema. */
+    @Internal
+    public static final class SqlRetractRow extends RowWithOp {
+        private final int[] presentInputColumns;
+
+        private SqlRetractRow(
+                InternalRow row, @Nullable Long estimatedSize, int[] presentInputColumns) {
+            super(row, OperationType.RETRACT, estimatedSize);
+            this.presentInputColumns = presentInputColumns;
+        }
+
+        /** Returns the table column positions represented by the SQL input. */
+        public int[] getPresentInputColumns() {
+            return presentInputColumns;
+        }
     }
 
     /**
@@ -187,7 +284,7 @@ public class RowDataSerializationSchema implements FlussSerializationSchema<RowD
      * configuration.
      *
      * @param rowKind the Flink row kind
-     * @return the corresponding operation type, or {@code null} if the operation should be ignored
+     * @return the corresponding operation type
      * @throws UnsupportedOperationException if the row kind is not supported in the current mode
      */
     private OperationType toOperationType(RowKind rowKind) {
@@ -204,9 +301,9 @@ public class RowDataSerializationSchema implements FlussSerializationSchema<RowD
                 case INSERT:
                 case UPDATE_AFTER:
                     return OperationType.UPSERT;
-                case DELETE:
                 case UPDATE_BEFORE:
-                    return OperationType.DELETE;
+                case DELETE:
+                    return retractEnabled ? OperationType.RETRACT : OperationType.DELETE;
                 default:
                     throw new UnsupportedOperationException("Unsupported row kind: " + rowKind);
             }

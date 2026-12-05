@@ -17,8 +17,10 @@
 
 package org.apache.fluss.flink.sink;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.sink.serializer.RowDataSerializationSchema;
+import org.apache.fluss.flink.sink.serializer.SinkOperationMode;
 import org.apache.fluss.flink.sink.shuffle.DistributionMode;
 import org.apache.fluss.flink.sink.writer.FlinkSinkWriter;
 import org.apache.fluss.flink.utils.PushdownUtils;
@@ -87,9 +89,16 @@ public class FlinkTableSink
     private final @Nullable DataLakeFormat lakeFormat;
     @Nullable private final String producerId;
 
+    /** Whether the table needs aggregation undo recovery, independent of retract opt-in. */
+    private final boolean isAggregationTable;
+
+    private final boolean enableRetract;
+    @Nullable private final PlannedTableSchema plannedRetractSchema;
+
     private boolean appliedUpdates = false;
     @Nullable private GenericRow deleteRow;
 
+    /** Creates a sink with the existing upsert changelog behavior. */
     public FlinkTableSink(
             TablePath tablePath,
             Configuration flussConfig,
@@ -105,6 +114,44 @@ public class FlinkTableSink
             List<String> bucketKeys,
             DistributionMode distributionMode,
             @Nullable String producerId) {
+        this(
+                tablePath,
+                flussConfig,
+                tableRowType,
+                primaryKeyIndexes,
+                partitionKeys,
+                streaming,
+                mergeEngineType,
+                lakeFormat,
+                sinkIgnoreDelete,
+                tableDeleteBehavior,
+                numBucket,
+                bucketKeys,
+                distributionMode,
+                producerId,
+                false,
+                null);
+    }
+
+    /** Creates a sink with field retraction enabled when configured. */
+    @Internal
+    public FlinkTableSink(
+            TablePath tablePath,
+            Configuration flussConfig,
+            RowType tableRowType,
+            int[] primaryKeyIndexes,
+            List<String> partitionKeys,
+            boolean streaming,
+            @Nullable MergeEngineType mergeEngineType,
+            @Nullable DataLakeFormat lakeFormat,
+            boolean sinkIgnoreDelete,
+            DeleteBehavior tableDeleteBehavior,
+            int numBucket,
+            List<String> bucketKeys,
+            DistributionMode distributionMode,
+            @Nullable String producerId,
+            boolean enableRetract,
+            @Nullable PlannedTableSchema plannedRetractSchema) {
         this.tablePath = tablePath;
         this.flussConfig = flussConfig;
         this.tableRowType = tableRowType;
@@ -119,22 +166,32 @@ public class FlinkTableSink
         this.distributionMode = distributionMode;
         this.lakeFormat = lakeFormat;
         this.producerId = producerId;
+        this.isAggregationTable = mergeEngineType == MergeEngineType.AGGREGATION;
+        this.enableRetract = enableRetract;
+        this.plannedRetractSchema = plannedRetractSchema;
+        if (enableRetract && !isAggregationTable) {
+            throw new ValidationException("sink.enable-retract requires an aggregation table.");
+        }
     }
 
     @Override
     public ChangelogMode getChangelogMode(ChangelogMode requestedMode) {
+        if (enableRetract && !sinkIgnoreDelete) {
+            // The planner also probes capabilities. Validate fields only on actual writes.
+            return requestedMode;
+        }
+
         if (primaryKeyIndexes.length > 0 || (streaming && sinkIgnoreDelete)) {
-            // Primary-key tables can accept row-level changes in batch mode. In streaming mode,
-            // ignore-delete sinks can also accept and drop DELETE messages.
+            // Preserve the upsert changelog requested by existing jobs, including ignore-delete.
             ChangelogMode.Builder builder = ChangelogMode.newBuilder();
             for (RowKind kind : requestedMode.getContainedKinds()) {
-                // optimize out the update_before messages
                 if (kind != RowKind.UPDATE_BEFORE) {
                     builder.addContainedKind(kind);
                 }
             }
             return builder.build();
         }
+
         return ChangelogMode.insertOnly();
     }
 
@@ -204,8 +261,7 @@ public class FlinkTableSink
 
     private FlinkSink<RowData> getFlinkSink(int[] targetColumnIndexes) {
         // Enable undo recovery for aggregation tables
-        boolean enableUndoRecovery = mergeEngineType == MergeEngineType.AGGREGATION;
-
+        boolean enableUndoRecovery = isAggregationTable;
         FlinkSink.SinkWriterBuilder<? extends FlinkSinkWriter, RowData> flinkSinkWriterBuilder =
                 (primaryKeyIndexes.length > 0)
                         ? new FlinkSink.UpsertSinkWriterBuilder<>(
@@ -218,9 +274,14 @@ public class FlinkTableSink
                                 partitionKeys,
                                 lakeFormat,
                                 distributionMode,
-                                new RowDataSerializationSchema(false, sinkIgnoreDelete),
+                                RowDataSerializationSchema.forSqlUpsert(
+                                        enableRetract
+                                                ? SinkOperationMode.retract(sinkIgnoreDelete)
+                                                : SinkOperationMode.upsert(sinkIgnoreDelete)),
                                 enableUndoRecovery,
-                                producerId)
+                                producerId,
+                                enableRetract,
+                                plannedRetractSchema)
                         : new FlinkSink.AppendSinkWriterBuilder<>(
                                 tablePath,
                                 flussConfig,
@@ -230,7 +291,8 @@ public class FlinkTableSink
                                 partitionKeys,
                                 lakeFormat,
                                 distributionMode,
-                                new RowDataSerializationSchema(true, sinkIgnoreDelete));
+                                new RowDataSerializationSchema(
+                                        SinkOperationMode.appendOnly(sinkIgnoreDelete)));
 
         return new FlinkSink<>(flinkSinkWriterBuilder, tablePath);
     }
@@ -260,7 +322,9 @@ public class FlinkTableSink
                         numBucket,
                         bucketKeys,
                         distributionMode,
-                        producerId);
+                        producerId,
+                        enableRetract,
+                        plannedRetractSchema);
         sink.appliedUpdates = appliedUpdates;
         sink.deleteRow = deleteRow;
         return sink;

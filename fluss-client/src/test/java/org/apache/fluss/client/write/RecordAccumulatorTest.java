@@ -55,6 +55,7 @@ import org.apache.fluss.rpc.GatewayClientProxy;
 import org.apache.fluss.rpc.RpcClient;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.metrics.TestingClientMetricGroup;
+import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.utils.CloseableIterator;
 import org.apache.fluss.utils.ExponentialBackoff;
 import org.apache.fluss.utils.clock.ManualClock;
@@ -750,6 +751,67 @@ class RecordAccumulatorTest {
                 DATA1_TABLE_INFO.getComment().orElse(null),
                 DATA1_TABLE_INFO.getCreatedTime(),
                 DATA1_TABLE_INFO.getModifiedTime());
+    }
+
+    @Test
+    void testOnlyRetractRecordCreatesBatchWithMutationType() throws Exception {
+        RecordAccumulator accum = createTestRecordAccumulator(64 * 1024, Integer.MAX_VALUE);
+        BucketLocation bucket =
+                new BucketLocation(
+                        DATA1_PHYSICAL_TABLE_PATH_PK,
+                        DATA1_TABLE_ID_PK,
+                        0,
+                        node1.id(),
+                        serverNodes);
+        Cluster pkCluster =
+                new Cluster(
+                        Collections.singletonMap(node1.id(), node1),
+                        cluster.getCoordinatorServer(),
+                        Collections.singletonMap(
+                                DATA1_PHYSICAL_TABLE_PATH_PK, Collections.singletonList(bucket)),
+                        Collections.singletonMap(DATA1_TABLE_PATH_PK, DATA1_TABLE_ID_PK),
+                        Collections.emptyMap(),
+                        Collections.emptyMap(),
+                        Collections.emptyMap());
+
+        BinaryRow row = compactedRow(DATA1_ROW_TYPE, new Object[] {1, "a"});
+        byte[] key =
+                new CompactedKeyEncoder(DATA1_ROW_TYPE, DATA1_SCHEMA_PK.getPrimaryKeyIndexes())
+                        .encodeKey(row);
+        WriteRecord upsert =
+                WriteRecord.forUpsert(
+                        DATA1_TABLE_INFO_PK,
+                        DATA1_PHYSICAL_TABLE_PATH_PK,
+                        row,
+                        key,
+                        key,
+                        WriteFormat.COMPACTED_KV,
+                        null);
+        WriteRecord retract =
+                WriteRecord.forRetract(
+                        DATA1_TABLE_INFO_PK,
+                        DATA1_PHYSICAL_TABLE_PATH_PK,
+                        row,
+                        key,
+                        key,
+                        WriteFormat.COMPACTED_KV,
+                        null,
+                        MergeMode.DEFAULT);
+        for (WriteRecord record : Arrays.asList(upsert, retract, upsert)) {
+            accum.append(record, writeCallback, pkCluster);
+        }
+
+        for (boolean typed : new boolean[] {false, true}) {
+            List<ReadyWriteBatch> batches =
+                    accum.drain(pkCluster, Collections.singleton(node1.id()), Integer.MAX_VALUE)
+                            .get(node1.id());
+            assertThat(batches).hasSize(1);
+            DefaultKvRecordBatch batch =
+                    DefaultKvRecordBatch.pointToBytesView(batches.get(0).writeBatch().build());
+            batch.ensureValid();
+            assertThat(batch.hasMutationType()).isEqualTo(typed);
+            assertThat(batch.getRecordCount()).isEqualTo(typed ? 2 : 1);
+        }
     }
 
     private Cluster updateCluster(List<BucketLocation> bucketLocations) {

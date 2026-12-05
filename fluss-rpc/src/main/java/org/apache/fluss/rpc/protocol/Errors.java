@@ -53,6 +53,7 @@ import org.apache.fluss.exception.InvalidCoordinatorException;
 import org.apache.fluss.exception.InvalidDatabaseException;
 import org.apache.fluss.exception.InvalidPartitionException;
 import org.apache.fluss.exception.InvalidProducerIdException;
+import org.apache.fluss.exception.InvalidRecordException;
 import org.apache.fluss.exception.InvalidReplicationFactorException;
 import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.exception.InvalidRequiredAcksException;
@@ -343,7 +344,8 @@ public enum Errors {
     BULK_LOAD_TARGET_WITHDRAWN(
             86, "BulkLoad target has been withdrawn.", BulkLoadTargetWithdrawnException::new),
     BULK_LOAD_INCOMPLETE(
-            87, "BulkLoad transaction is incomplete.", BulkLoadIncompleteException::new);
+            87, "BulkLoad transaction is incomplete.", BulkLoadIncompleteException::new),
+    INVALID_RECORD_EXCEPTION(88, "The record is invalid.", InvalidRecordException::new);
 
     private static final Logger LOG = LoggerFactory.getLogger(Errors.class);
 

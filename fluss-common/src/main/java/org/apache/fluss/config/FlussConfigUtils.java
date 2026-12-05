@@ -42,6 +42,9 @@ public class FlussConfigUtils {
 
     public static final List<String> ALTERABLE_TABLE_OPTIONS;
 
+    private static final String FIELD_PREFIX = "fields.";
+    private static final String IGNORE_RETRACT_SUFFIX = ".ignore-retract";
+
     static {
         TABLE_OPTIONS = extractConfigOptions("table.");
         CLIENT_OPTIONS = extractConfigOptions("client.");
@@ -69,7 +72,26 @@ public class FlussConfigUtils {
     }
 
     public static boolean isTableStorageConfig(String key) {
-        return key.startsWith(TABLE_PREFIX);
+        return key.startsWith(TABLE_PREFIX) || isFieldIgnoreRetractConfig(key);
+    }
+
+    /** Returns the persisted retract option for a value field. */
+    public static ConfigOption<Boolean> fieldIgnoreRetractOption(String fieldName) {
+        return ConfigBuilder.key(FIELD_PREFIX + fieldName + IGNORE_RETRACT_SUFFIX)
+                .booleanType()
+                .defaultValue(false);
+    }
+
+    /** Whether the key names a field-level aggregation retract option. */
+    public static boolean isFieldIgnoreRetractConfig(String key) {
+        return key.startsWith(FIELD_PREFIX)
+                && key.endsWith(IGNORE_RETRACT_SUFFIX)
+                && key.length() > FIELD_PREFIX.length() + IGNORE_RETRACT_SUFFIX.length();
+    }
+
+    /** Extracts the field name from a key recognized by {@link #isFieldIgnoreRetractConfig}. */
+    public static String fieldNameOfIgnoreRetractOption(String key) {
+        return key.substring(FIELD_PREFIX.length(), key.length() - IGNORE_RETRACT_SUFFIX.length());
     }
 
     public static boolean isAlterableTableOption(String key) {

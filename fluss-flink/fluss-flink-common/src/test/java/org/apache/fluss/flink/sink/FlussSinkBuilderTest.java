@@ -213,6 +213,8 @@ class FlussSinkBuilderTest {
                         DistributionMode.BUCKET,
                         new OrderSerializationSchema(),
                         true,
+                        null,
+                        false,
                         null);
 
         writerBuilder.addPreWriteTopology(input);
@@ -245,6 +247,8 @@ class FlussSinkBuilderTest {
                             mode,
                             new OrderSerializationSchema(),
                             true,
+                            null,
+                            false,
                             null);
 
             assertThatThrownBy(() -> writerBuilder.addPreWriteTopology(input))

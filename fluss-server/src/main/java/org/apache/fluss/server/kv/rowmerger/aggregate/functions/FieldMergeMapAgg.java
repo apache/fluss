@@ -32,7 +32,10 @@ import org.apache.fluss.types.MapType;
 import org.apache.fluss.utils.ByteArrayWrapper;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.Predicate;
 
 /** Merge two maps. */
 public class FieldMergeMapAgg extends FieldAggregator {
@@ -78,6 +81,76 @@ public class FieldMergeMapAgg extends FieldAggregator {
             putToMap(resultMap, accumulatorMap);
             putToMap(resultMap, inputMap);
         }
+        return toInternalMap(resultMap);
+    }
+
+    @Override
+    public boolean supportsRetract() {
+        return true;
+    }
+
+    /**
+     * Removes entries by the supplied keys regardless of their values. Overwritten values are not
+     * restored, and a retract received before its contribution is not remembered.
+     */
+    @Override
+    public Object retract(Object accumulator, Object retractField) {
+        if (accumulator == null || retractField == null) {
+            return accumulator;
+        }
+        InternalMap input = (InternalMap) retractField;
+        if (input.size() == 0) {
+            return accumulator;
+        }
+        Predicate<Object> matches = retractKeyMatcher(input);
+        InternalMap accumulated = (InternalMap) accumulator;
+        InternalArray keys = accumulated.keyArray();
+        Map<Object, Object> result = null;
+        for (int i = 0; i < accumulated.size(); i++) {
+            Object mapKey = readMapKey(keys, i);
+            if (matches.test(mapKey)) {
+                if (result == null) {
+                    result = new HashMap<>();
+                    for (int j = 0; j < i; j++) {
+                        result.put(
+                                readMapKey(keys, j),
+                                valueGetter.getElementOrNull(accumulated.valueArray(), j));
+                    }
+                }
+            } else if (result != null) {
+                result.put(mapKey, valueGetter.getElementOrNull(accumulated.valueArray(), i));
+            }
+        }
+        return result == null ? accumulator : toInternalMap(result);
+    }
+
+    private Predicate<Object> retractKeyMatcher(InternalMap input) {
+        MapType mapType = (MapType) fieldType;
+        if (mapType.getKeyType().isAnyOf(DataTypeRoot.ARRAY, DataTypeRoot.MAP, DataTypeRoot.ROW)) {
+            InternalArray keys = input.keyArray();
+            return key -> {
+                for (int i = 0; i < keys.size(); i++) {
+                    if (FieldValueEquality.elementsEqual(
+                            key, keyGetter.getElementOrNull(keys, i), mapType.getKeyType())) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+        }
+        Set<Object> keys = new HashSet<>();
+        for (int i = 0; i < input.size(); i++) {
+            keys.add(readMapKey(input.keyArray(), i));
+        }
+        return keys::contains;
+    }
+
+    private Object readMapKey(InternalArray keys, int index) {
+        Object key = keyGetter.getElementOrNull(keys, index);
+        return binaryKeys ? new ByteArrayWrapper((byte[]) key) : key;
+    }
+
+    private InternalMap toInternalMap(Map<Object, Object> resultMap) {
         if (binaryKeys) {
             Object[] keys = new Object[resultMap.size()];
             Object[] values = new Object[resultMap.size()];

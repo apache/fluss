@@ -19,6 +19,7 @@ package org.apache.fluss.server.kv.rowmerger;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.TableConfig;
+import org.apache.fluss.exception.InvalidRecordException;
 import org.apache.fluss.metadata.DeleteBehavior;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.MergeEngineType;
@@ -54,6 +55,36 @@ public interface RowMerger {
      */
     @Nullable
     BinaryValue delete(BinaryValue oldRow);
+
+    /**
+     * Apply the field-level retract rules to an input contribution.
+     *
+     * <p>Only supported by merge engines whose aggregation functions have retract implementations
+     * (e.g., aggregation merge engine with SUM). By default, this method throws {@link
+     * UnsupportedOperationException}.
+     *
+     * <p>Retraction does not restore historical values or implicitly delete an all-null aggregate
+     * row. An absent row starts with null field accumulators, so a retract can create a row.
+     *
+     * @param oldValue the current accumulated value, or null if the key has no row
+     * @param retractValue the value to retract
+     * @return the aggregate row after retraction
+     */
+    default BinaryValue retract(@Nullable BinaryValue oldValue, BinaryValue retractValue) {
+        throw new UnsupportedOperationException(
+                String.format("%s does not support retract", this.getClass().getSimpleName()));
+    }
+
+    /**
+     * Validates that the participating fields in the input schema can be retracted.
+     *
+     * @param inputSchemaId schema ID of the retract record
+     * @throws InvalidRecordException if the merge engine or a participating field cannot retract
+     */
+    default void validateRetract(short inputSchemaId) {
+        throw new InvalidRecordException(
+                "RETRACT records are only supported for aggregation merge engine tables.");
+    }
 
     /**
      * The behavior of delete operations on primary key tables.

@@ -44,6 +44,7 @@ import org.apache.fluss.flink.utils.CatalogExceptionUtils;
 import org.apache.fluss.flink.utils.FlinkConversions;
 import org.apache.fluss.metadata.DatabaseChange;
 import org.apache.fluss.metadata.DatabaseDescriptor;
+import org.apache.fluss.metadata.MergeEngineType;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.TableChange;
@@ -67,6 +68,7 @@ import org.apache.flink.table.catalog.CatalogPartition;
 import org.apache.flink.table.catalog.CatalogPartitionSpec;
 import org.apache.flink.table.catalog.CatalogTable;
 import org.apache.flink.table.catalog.CatalogView;
+import org.apache.flink.table.catalog.DefaultCatalogTable;
 import org.apache.flink.table.catalog.FunctionLanguage;
 import org.apache.flink.table.catalog.ObjectPath;
 import org.apache.flink.table.catalog.ResolvedCatalogBaseTable;
@@ -89,6 +91,7 @@ import org.apache.flink.table.catalog.exceptions.TablePartitionedException;
 import org.apache.flink.table.catalog.stats.CatalogColumnStatistics;
 import org.apache.flink.table.catalog.stats.CatalogTableStatistics;
 import org.apache.flink.table.expressions.Expression;
+import org.apache.flink.table.factories.DynamicTableFactory;
 import org.apache.flink.table.factories.Factory;
 import org.apache.flink.table.procedures.Procedure;
 import org.apache.flink.table.types.AbstractDataType;
@@ -105,6 +108,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -265,7 +269,32 @@ public class FlinkCatalog extends AbstractCatalog {
 
     @Override
     public Optional<Factory> getFactory() {
-        return Optional.of(new FlinkTableFactory(lakeFlinkCatalog));
+        return Optional.of(new FlinkTableFactory(lakeFlinkCatalog, this::getSinkTableInfo));
+    }
+
+    private @Nullable TableInfo getSinkTableInfo(
+            DynamicTableFactory.Context context, Configuration clientConfig) {
+        // This Admin can only provide metadata for writers using the Catalog endpoints.
+        if (!new HashSet<>(getFlussConfiguration().get(BOOTSTRAP_SERVERS))
+                .equals(new HashSet<>(clientConfig.get(BOOTSTRAP_SERVERS)))) {
+            return null;
+        }
+        TablePath tablePath = toTablePath(context.getObjectIdentifier().toObjectPath());
+        CatalogTable origin = context.getCatalogTable().getOrigin();
+        if (origin instanceof AggregateCatalogTable) {
+            TableInfo snapshot = ((AggregateCatalogTable) origin).snapshot;
+            if (tablePath.equals(snapshot.getTablePath())) {
+                return snapshot;
+            }
+        }
+        try {
+            return admin.getTableInfo(tablePath).get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new CatalogException("Interrupted while reading Fluss table " + tablePath, e);
+        } catch (ExecutionException e) {
+            throw new CatalogException("Failed to read Fluss table " + tablePath, e.getCause());
+        }
     }
 
     @Override
@@ -551,6 +580,10 @@ public class FlinkCatalog extends AbstractCatalog {
                 CatalogTable table = ((CatalogTable) catalogBaseTable).copy(newOptions);
                 if (supportIndex()) {
                     table = wrapWithIndexes(table, tableInfo);
+                }
+                if (tableInfo.getTableConfig().getMergeEngineType().orElse(null)
+                        == MergeEngineType.AGGREGATION) {
+                    return new AggregateCatalogTable(table, table.getOptions(), tableInfo);
                 }
                 return table;
             } else if (CatalogBaseTable.TableKind.MATERIALIZED_TABLE
@@ -1143,6 +1176,33 @@ public class FlinkCatalog extends AbstractCatalog {
         flussConfigs.putAll(securityConfigs);
         flussConfigs.putAll(fileSystemConfigs);
         return Configuration.fromMap(flussConfigs);
+    }
+
+    /**
+     * Keeps the resolved fields and their Fluss schema identity together across SQL option hints.
+     */
+    private static final class AggregateCatalogTable extends DefaultCatalogTable {
+        private final TableInfo snapshot;
+
+        private AggregateCatalogTable(
+                CatalogTable table, Map<String, String> options, TableInfo snapshot) {
+            super(
+                    table.getUnresolvedSchema(),
+                    table.getComment(),
+                    table.getPartitionKeys(),
+                    options);
+            this.snapshot = snapshot;
+        }
+
+        @Override
+        public CatalogTable copy(Map<String, String> options) {
+            return new AggregateCatalogTable(this, options, snapshot);
+        }
+
+        @Override
+        public CatalogTable copy() {
+            return copy(getOptions());
+        }
     }
 
     private CatalogTable wrapWithIndexes(CatalogTable table, TableInfo tableInfo) {

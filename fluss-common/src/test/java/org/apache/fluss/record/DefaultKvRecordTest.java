@@ -71,6 +71,7 @@ class DefaultKvRecordTest extends KvTestBase {
         assertThat(keyToBytes(kvRecord)).isEqualTo(key);
         // check value
         assertThat(kvRecord.getRow()).isEqualTo(row);
+        assertThat(kvRecord.getMutationType()).isEqualTo(MutationType.UPSERT);
 
         // now, check write record with value is null
         key = new byte[] {2, 3};
@@ -90,6 +91,7 @@ class DefaultKvRecordTest extends KvTestBase {
         assertThat(keyToBytes(kvRecord)).isEqualTo(key);
         // check value
         assertThat(kvRecord.getRow()).isNull();
+        assertThat(kvRecord.getMutationType()).isEqualTo(MutationType.DELETE);
     }
 
     @Test
@@ -103,7 +105,7 @@ class DefaultKvRecordTest extends KvTestBase {
         RowType rowType = TestInternalRowGenerator.createAllRowType();
         DataType[] colTypes = rowType.getChildren().toArray(new DataType[0]);
 
-        // Test read form.
+        // Test read from.
         KvRecord kvRecord =
                 DefaultKvRecord.readFrom(
                         MemorySegment.wrap(outputView.getCopyOfBuffer()),

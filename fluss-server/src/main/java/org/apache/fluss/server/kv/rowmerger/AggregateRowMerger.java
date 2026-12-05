@@ -18,6 +18,7 @@
 package org.apache.fluss.server.kv.rowmerger;
 
 import org.apache.fluss.config.TableConfig;
+import org.apache.fluss.exception.InvalidRecordException;
 import org.apache.fluss.metadata.DeleteBehavior;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.Schema;
@@ -28,6 +29,7 @@ import org.apache.fluss.row.encode.RowEncoder;
 import org.apache.fluss.server.kv.rowmerger.aggregate.AggregateFieldsProcessor;
 import org.apache.fluss.server.kv.rowmerger.aggregate.AggregationContext;
 import org.apache.fluss.server.kv.rowmerger.aggregate.AggregationContextCache;
+import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldAggregator;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
@@ -75,7 +77,7 @@ public class AggregateRowMerger implements RowMerger {
         this.schemaGetter = schemaGetter;
         // Extract configuration from TableConfig to ensure single source of truth
         this.deleteBehavior = tableConfig.getDeleteBehavior().orElse(DeleteBehavior.IGNORE);
-        this.contextCache = new AggregationContextCache(schemaGetter, kvFormat);
+        this.contextCache = new AggregationContextCache(schemaGetter, kvFormat, tableConfig);
         // Initialize cache with same settings as PartialUpdaterCache and AggregationContextCache
         this.partialMergerCache =
                 Caffeine.newBuilder()
@@ -90,22 +92,8 @@ public class AggregateRowMerger implements RowMerger {
         if (oldValue == null || oldValue.row == null) {
             return mergeFirstRow(newValue);
         }
-
-        // Get contexts for schema evolution support
-        AggregationContext oldContext = contextCache.getContext(oldValue.schemaId);
-        AggregationContext newContext = contextCache.getContext(newValue.schemaId);
-        AggregationContext targetContext = contextCache.getContext(targetSchemaId);
-
-        // Use target schema encoder to ensure merged row uses latest schema
-        RowEncoder encoder = targetContext.getRowEncoder();
-        encoder.startNewRow();
-
-        // Aggregate using target schema context to ensure output uses server's latest schema
-        AggregateFieldsProcessor.aggregateAllFieldsWithTargetSchema(
-                oldValue.row, newValue.row, oldContext, newContext, targetContext, encoder);
-        BinaryRow mergedRow = encoder.finishRow();
-
-        return new BinaryValue(targetSchemaId, mergedRow);
+        return applyAllFields(
+                oldValue, newValue, AggregateFieldsProcessor::aggregateAllFieldsWithTargetSchema);
     }
 
     private BinaryValue mergeFirstRow(BinaryValue value) {
@@ -128,8 +116,68 @@ public class AggregateRowMerger implements RowMerger {
     }
 
     @Override
+    public BinaryValue retract(@Nullable BinaryValue oldValue, BinaryValue retractValue) {
+        if (oldValue == null || oldValue.row == null) {
+            return retractFirstRow(contextCache, targetSchemaId, retractValue, null);
+        }
+        // Aggregate nulls and zeros are values, not evidence that the key should be deleted.
+        return applyAllFields(
+                oldValue, retractValue, AggregateFieldsProcessor::retractAllFieldsWithTargetSchema);
+    }
+
+    private static BinaryValue retractFirstRow(
+            AggregationContextCache contextCache,
+            short targetSchemaId,
+            BinaryValue input,
+            @Nullable BitSet targetColumnIds) {
+        AggregationContext target = contextCache.getContext(targetSchemaId);
+        RowEncoder encoder = target.getRowEncoder();
+        encoder.startNewRow();
+        AggregateFieldsProcessor.retractFirstRow(
+                input.row,
+                contextCache.getContext(input.schemaId),
+                target,
+                targetColumnIds,
+                encoder);
+        return new BinaryValue(targetSchemaId, encoder.finishRow());
+    }
+
+    /** Shared implementation for merge() and retract() on all fields. */
+    private BinaryValue applyAllFields(
+            BinaryValue oldValue, BinaryValue inputValue, AllFieldsOperation operation) {
+        AggregationContext oldContext = contextCache.getContext(oldValue.schemaId);
+        AggregationContext inputContext = contextCache.getContext(inputValue.schemaId);
+        AggregationContext targetContext = contextCache.getContext(targetSchemaId);
+
+        RowEncoder encoder = targetContext.getRowEncoder();
+        encoder.startNewRow();
+        operation.apply(
+                oldValue.row, inputValue.row, oldContext, inputContext, targetContext, encoder);
+        return new BinaryValue(targetSchemaId, encoder.finishRow());
+    }
+
+    @FunctionalInterface
+    private interface AllFieldsOperation {
+        void apply(
+                BinaryRow oldRow,
+                BinaryRow inputRow,
+                AggregationContext oldContext,
+                AggregationContext inputContext,
+                AggregationContext targetContext,
+                RowEncoder encoder);
+    }
+
+    @Override
     public DeleteBehavior deleteBehavior() {
         return deleteBehavior;
+    }
+
+    @Override
+    public void validateRetract(short inputSchemaId) {
+        validateRetractFields(
+                contextCache.getContext(targetSchemaId),
+                contextCache.getContext(inputSchemaId),
+                null);
     }
 
     @Override
@@ -173,6 +221,24 @@ public class AggregateRowMerger implements RowMerger {
                             latestSchema,
                             latestSchemaId);
                 });
+    }
+
+    private static void validateRetractFields(
+            AggregationContext context,
+            AggregationContext inputContext,
+            @Nullable BitSet targetColumnIds) {
+        FieldAggregator[] aggregators = context.getAggregators();
+        List<Schema.Column> columns = context.getSchema().getColumns();
+        for (int i = 0; i < aggregators.length; i++) {
+            Schema.Column column = columns.get(i);
+            if (aggregators[i] != null
+                    && (targetColumnIds == null || targetColumnIds.get(column.getColumnId()))
+                    && inputContext.getFieldIndex(column.getColumnId()) != null
+                    && !aggregators[i].supportsRetract()) {
+                throw new InvalidRecordException(
+                        String.format("Column '%s' does not support RETRACT.", column.getName()));
+            }
+        }
     }
 
     /**
@@ -291,28 +357,54 @@ public class AggregateRowMerger implements RowMerger {
             if (oldValue == null || oldValue.row == null) {
                 return mergeFirstRow(newValue);
             }
+            return applyTargetFields(
+                    oldValue,
+                    newValue,
+                    AggregateFieldsProcessor::aggregateTargetFieldsWithTargetSchema);
+        }
 
-            // Get contexts for schema evolution support
+        @Override
+        public BinaryValue retract(@Nullable BinaryValue oldValue, BinaryValue retractValue) {
+            if (oldValue == null || oldValue.row == null) {
+                return retractFirstRow(
+                        contextCache, targetSchemaId, retractValue, targetColumnIdBitSet);
+            }
+            return applyTargetFields(
+                    oldValue,
+                    retractValue,
+                    AggregateFieldsProcessor::retractTargetFieldsWithTargetSchema);
+        }
+
+        /** Shared implementation for merge() and retract() on target fields. */
+        private BinaryValue applyTargetFields(
+                BinaryValue oldValue, BinaryValue inputValue, TargetFieldsOperation operation) {
             AggregationContext oldContext = contextCache.getContext(oldValue.schemaId);
-            AggregationContext newContext = contextCache.getContext(newValue.schemaId);
+            AggregationContext inputContext = contextCache.getContext(inputValue.schemaId);
             AggregationContext targetContext = contextCache.getContext(targetSchemaId);
 
-            // Use target schema encoder to ensure merged row uses latest schema
             RowEncoder encoder = targetContext.getRowEncoder();
             encoder.startNewRow();
-
-            // Aggregate using target schema to ensure output uses server's latest schema
-            AggregateFieldsProcessor.aggregateTargetFieldsWithTargetSchema(
+            operation.apply(
                     oldValue.row,
-                    newValue.row,
+                    inputValue.row,
                     oldContext,
-                    newContext,
+                    inputContext,
                     targetContext,
                     targetColumnIdBitSet,
                     encoder);
-            BinaryRow mergedRow = encoder.finishRow();
+            return new BinaryValue(targetSchemaId, encoder.finishRow());
+        }
 
-            return new BinaryValue(targetSchemaId, mergedRow);
+        @FunctionalInterface
+        private interface TargetFieldsOperation {
+            void apply(
+                    BinaryRow oldRow,
+                    BinaryRow inputRow,
+                    AggregationContext oldContext,
+                    AggregationContext inputContext,
+                    AggregationContext targetContext,
+                    BitSet targetColumnIdBitSet,
+                    RowEncoder encoder);
         }
 
         @Override
@@ -368,6 +460,14 @@ public class AggregateRowMerger implements RowMerger {
         @Override
         public DeleteBehavior deleteBehavior() {
             return deleteBehavior;
+        }
+
+        @Override
+        public void validateRetract(short inputSchemaId) {
+            validateRetractFields(
+                    contextCache.getContext(targetSchemaId),
+                    contextCache.getContext(inputSchemaId),
+                    targetColumnIdBitSet);
         }
 
         @Override
