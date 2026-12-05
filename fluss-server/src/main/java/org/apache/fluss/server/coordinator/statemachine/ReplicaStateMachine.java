@@ -512,7 +512,7 @@ public class ReplicaStateMachine {
         } catch (Exception e) {
             LOG.error("Fail to batch update bucket LeaderAndIsr.", e);
         }
-        return adjustedLeaderAndIsr;
+        return Collections.emptyMap();
     }
 
     @Nullable
