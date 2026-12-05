@@ -474,11 +474,9 @@ impl FlussAdmin {
         for bucket_id in buckets {
             let table_bucket = TableBucket::new_with_partition(table_id, partition_id, *bucket_id);
             let leader = cluster.leader_for(&table_bucket).ok_or_else(|| {
-                // todo: consider retry?
-                Error::UnexpectedError {
-                    message: format!("No leader found for table bucket: {table_bucket}."),
-                    source: None,
-                }
+                Error::leader_not_available(format!(
+                    "No leader found for table bucket: {table_bucket}."
+                ))
             })?;
 
             node_for_bucket_list
@@ -984,13 +982,18 @@ fn fill_bucket_counts(
 
 #[cfg(test)]
 mod tests {
-    use super::{fill_bucket_counts, group_stats_requests_by_leader, parse_table_descriptor};
+    use super::{
+        FlussAdmin, fill_bucket_counts, group_stats_requests_by_leader, parse_table_descriptor,
+    };
+    use crate::client::metadata::Metadata;
     use crate::cluster::{BucketLocation, Cluster, ServerNode, ServerType};
     use crate::error::{Error, FlussError};
     use crate::metadata::{
         BucketStatsRequest, PartitionInfo, PhysicalTablePath, ResolvedPartitionSpec, TableBucket,
         TablePath,
     };
+    use crate::rpc::RpcClient;
+    use crate::rpc::message::OffsetSpec;
     use crate::test_utils::build_table_info;
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -1057,6 +1060,19 @@ mod tests {
     fn a_bucket_without_a_leader_fails_the_table_stats_request() {
         let cluster = cluster([Some(1), None, Some(1), Some(1)]);
         let error = group_stats_requests_by_leader(&cluster, TABLE_ID, all_buckets()).unwrap_err();
+        assert_eq!(
+            error.api_error(),
+            Some(FlussError::LeaderNotAvailableException)
+        );
+    }
+
+    #[test]
+    fn list_offsets_reports_a_missing_bucket_leader() {
+        let metadata = Metadata::new_for_test(Arc::new(cluster([None; 4])));
+        let admin = FlussAdmin::new(Arc::new(RpcClient::new()), Arc::new(metadata));
+        let error = admin
+            .prepare_list_offsets_requests(TABLE_ID, None, &[0], OffsetSpec::Earliest)
+            .unwrap_err();
         assert_eq!(
             error.api_error(),
             Some(FlussError::LeaderNotAvailableException)

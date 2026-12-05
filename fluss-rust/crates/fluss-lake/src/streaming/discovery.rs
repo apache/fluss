@@ -23,6 +23,7 @@ use crate::partition::PartitionScope;
 use crate::pruning::PartitionPruner;
 use crate::{FlussLakeLogPartition, FlussLakeLogRange, FlussLakePartitionIdentity};
 use fluss::client::FlussAdmin;
+use fluss::error::{Error as ClientError, FlussError, RpcError};
 use fluss::metadata::{PartitionInfo, TableInfo};
 use fluss::rpc::message::OffsetSpec;
 use futures::channel::mpsc::UnboundedSender;
@@ -136,7 +137,8 @@ impl Discovery {
             (self, timer, restored),
             |(mut d, mut timer, mut restored)| async move {
                 timer.tick().await;
-                let ranges = d.discover(&mut restored).await?;
+                let round = d.discover(&mut restored).await;
+                let ranges = finish_round(&mut d.seen, round)?;
                 let events = d.admit(ranges).await?;
                 Ok(Some((events, (d, timer, restored))))
             },
@@ -174,17 +176,16 @@ impl Discovery {
     }
 
     async fn discover(
-        &mut self,
+        &self,
         restored: &mut HashSet<TableBucket>,
-    ) -> Result<Vec<FlussLakeLogRange>> {
+    ) -> Result<(HashSet<i64>, Vec<FlussLakeLogRange>)> {
         let listed = self.list().await?;
-        let ids = listed.iter().map(PartitionInfo::get_partition_id).collect();
+        let mut ids: HashSet<_> = listed.iter().map(PartitionInfo::get_partition_id).collect();
         let mut pending = self.select(
             listed
                 .into_iter()
                 .filter(|p| !self.seen.contains(&p.get_partition_id())),
         )?;
-        self.seen = ids;
         let mut retry = HashSet::new();
         pending.retain_mut(|p| {
             if !restored.is_empty() {
@@ -201,21 +202,23 @@ impl Discovery {
         let ranges = if pending.is_empty() {
             Vec::new()
         } else {
-            let d = &*self;
             let captured: Vec<_> = stream::iter(
                 pending
                     .into_iter()
-                    .map(|p| async move { (p.id, d.capture(p).await) }),
+                    .map(|p| async move { (p.id, self.capture(p).await) }),
             )
             .buffered(8)
             .collect()
             .await;
-            // The coordinator can list a partition before its tablet has a leader.
-            // Retry just that partition next tick, without disturbing active cursors.
+            // A partition can be listed before its buckets are ready. Defer just that
+            // partition so a slow tablet does not hold up other new assignments.
             let captured = captured
                 .into_iter()
                 .filter_map(|(id, result)| {
-                    if result.as_ref().is_err_and(awaiting_leader) {
+                    if result
+                        .as_ref()
+                        .is_err_and(|e| bucket_not_ready(e) || discovery_timed_out(e))
+                    {
                         retry.insert(id);
                         None
                     } else {
@@ -237,10 +240,10 @@ impl Discovery {
             .map_err(|e| execution_client_error("recheck discovery table", e))?;
         self.context.validate_table(&live)?;
         for id in &retry {
-            self.seen.remove(id);
+            ids.remove(id);
         }
         restored.retain(|b| b.partition_id().is_some_and(|id| retry.contains(&id)));
-        Ok(ranges)
+        Ok((ids, ranges))
     }
 
     async fn capture(&self, p: NewPartition) -> Result<Vec<FlussLakeLogRange>> {
@@ -334,8 +337,65 @@ impl Discovery {
     }
 }
 
-fn awaiting_leader(error: &FlussLakeError) -> bool {
-    use fluss::error::FlussError::{LeaderNotAvailableException, NotLeaderOrFollower};
+// Only publish the new partition set after both identity rechecks succeeded.
+fn finish_round(
+    seen: &mut HashSet<i64>,
+    round: Result<(HashSet<i64>, Vec<FlussLakeLogRange>)>,
+) -> Result<Vec<FlussLakeLogRange>> {
+    match round {
+        Ok((ids, ranges)) => {
+            *seen = ids;
+            Ok(ranges)
+        }
+        Err(e) if discovery_timed_out(&e) => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+fn discovery_timed_out(error: &FlussLakeError) -> bool {
+    let FlussLakeError::Client { source, .. } = error else {
+        return false;
+    };
+    source.api_error() == Some(FlussError::RequestTimeOut)
+        || matches!(source.as_ref(), ClientError::RpcError { source: RpcError::IO(io), .. }
+            if io.kind() == std::io::ErrorKind::TimedOut)
+}
+
+fn bucket_not_ready(error: &FlussLakeError) -> bool {
+    use FlussError::{
+        LeaderNotAvailableException, NotLeaderOrFollower, UnknownTableOrBucketException,
+    };
     matches!(error, FlussLakeError::Client { source, .. }
-        if matches!(source.api_error(), Some(NotLeaderOrFollower | LeaderNotAvailableException)))
+        if matches!(source.api_error(), Some(NotLeaderOrFollower | LeaderNotAvailableException | UnknownTableOrBucketException)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::planning_client_error;
+
+    #[test]
+    fn unknown_bucket_is_retried_only_while_capturing_a_new_partition() {
+        let error = planning_client_error(
+            "get server-issued earliest offsets",
+            FlussError::UnknownTableOrBucketException
+                .to_api_error(None)
+                .into(),
+        );
+        assert!(bucket_not_ready(&error));
+        assert!(finish_round(&mut HashSet::new(), Err(error)).is_err());
+    }
+
+    #[test]
+    fn timed_out_discovery_keeps_existing_partitions_and_retries_new_ones() {
+        let mut seen = HashSet::from([1]);
+        let timeout = planning_client_error(
+            "recheck partitions",
+            FlussError::RequestTimeOut.to_api_error(None).into(),
+        );
+        assert!(finish_round(&mut seen, Err(timeout)).unwrap().is_empty());
+        assert_eq!(seen, HashSet::from([1]));
+        finish_round(&mut seen, Ok((HashSet::from([1, 2]), Vec::new()))).unwrap();
+        assert_eq!(seen, HashSet::from([1, 2]));
+    }
 }
