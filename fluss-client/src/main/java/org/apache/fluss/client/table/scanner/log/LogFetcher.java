@@ -184,6 +184,7 @@ public class LogFetcher implements Closeable {
                             schemaResolution,
                             spec.getProjection(),
                             spec.getFilter(),
+                            spec.getVariantFields(),
                             schemaGetter,
                             chunkedFactory);
             tableReadContexts.put(tableId, tableReadContext);
@@ -633,6 +634,12 @@ public class LogFetcher implements Closeable {
                         reqForTable
                                 .setProjectionPushdownEnabled(true)
                                 .setProjectedFields(trc.projection.getProjectionInOrder());
+                        for (Map.Entry<Integer, List<String>> hint : trc.variantFields.entrySet()) {
+                            reqForTable
+                                    .addVariantFieldProjection()
+                                    .setColumnIndex(hint.getKey())
+                                    .addAllFieldNames(hint.getValue());
+                        }
                     } else {
                         reqForTable.setProjectionPushdownEnabled(false);
                     }
@@ -754,12 +761,14 @@ public class LogFetcher implements Closeable {
         @Nullable final Projection projection;
         @Nullable final org.apache.fluss.rpc.messages.PbPredicate cachedPbPredicate;
         final int filterSchemaId;
+        final Map<Integer, List<String>> variantFields;
 
         TableReadContext(
                 TableInfo tableInfo,
                 LogRecordReadContext.SchemaResolution schemaResolution,
                 @Nullable Projection projection,
                 @Nullable Predicate recordBatchFilter,
+                Map<Integer, List<String>> variantFields,
                 SchemaGetter schemaGetter,
                 ChunkedAllocationManager.ChunkedFactory chunkedFactory) {
             this.tablePath = tableInfo.getTablePath();
@@ -789,6 +798,7 @@ public class LogFetcher implements Closeable {
                                     recordBatchFilter, tableInfo.getRowType())
                             : null;
             this.filterSchemaId = tableInfo.getSchemaId();
+            this.variantFields = variantFields;
         }
 
         void close() {

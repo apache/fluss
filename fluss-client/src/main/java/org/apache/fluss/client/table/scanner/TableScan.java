@@ -63,8 +63,10 @@ public class TableScan implements Scan {
     /** The record batch filter to apply. No filter if is null. */
     @Nullable private final Predicate recordBatchFilter;
 
+    @Nullable private final VariantFieldProjection variantProjection;
+
     public TableScan(FlussConnection conn, TableInfo tableInfo, SchemaGetter schemaGetter) {
-        this(conn, tableInfo, schemaGetter, null, null, null);
+        this(conn, tableInfo, schemaGetter, null, null, null, null);
     }
 
     private TableScan(
@@ -73,23 +75,37 @@ public class TableScan implements Scan {
             SchemaGetter schemaGetter,
             @Nullable int[] projectedColumns,
             @Nullable Integer limit,
-            @Nullable Predicate recordBatchFilter) {
+            @Nullable Predicate recordBatchFilter,
+            @Nullable VariantFieldProjection variantProjection) {
         this.conn = conn;
         this.tableInfo = tableInfo;
         this.projectedColumns = projectedColumns;
         this.limit = limit;
         this.schemaGetter = schemaGetter;
         this.recordBatchFilter = recordBatchFilter;
+        this.variantProjection = variantProjection;
     }
 
     @Override
     public Scan project(@Nullable int[] projectedColumns) {
         return new TableScan(
-                conn, tableInfo, schemaGetter, projectedColumns, limit, recordBatchFilter);
+                conn, tableInfo, schemaGetter, projectedColumns, limit, recordBatchFilter, null);
     }
 
     @Override
     public Scan project(List<String> projectedColumnNames) {
+        VariantFieldProjection variant =
+                VariantFieldProjection.parse(projectedColumnNames, tableInfo.getRowType());
+        if (variant != null) {
+            return new TableScan(
+                    conn,
+                    tableInfo,
+                    schemaGetter,
+                    variant.getColumns(),
+                    limit,
+                    recordBatchFilter,
+                    variant);
+        }
         int[] columnIndexes = new int[projectedColumnNames.size()];
         RowType rowType = tableInfo.getRowType();
         for (int i = 0; i < projectedColumnNames.size(); i++) {
@@ -105,18 +121,31 @@ public class TableScan implements Scan {
             columnIndexes[i] = index;
         }
         return new TableScan(
-                conn, tableInfo, schemaGetter, columnIndexes, limit, recordBatchFilter);
+                conn, tableInfo, schemaGetter, columnIndexes, limit, recordBatchFilter, null);
     }
 
     @Override
     public Scan limit(int rowNumber) {
         return new TableScan(
-                conn, tableInfo, schemaGetter, projectedColumns, rowNumber, recordBatchFilter);
+                conn,
+                tableInfo,
+                schemaGetter,
+                projectedColumns,
+                rowNumber,
+                recordBatchFilter,
+                variantProjection);
     }
 
     @Override
     public Scan filter(@Nullable Predicate predicate) {
-        return new TableScan(conn, tableInfo, schemaGetter, projectedColumns, limit, predicate);
+        return new TableScan(
+                conn,
+                tableInfo,
+                schemaGetter,
+                projectedColumns,
+                limit,
+                predicate,
+                variantProjection);
     }
 
     @Override
@@ -145,17 +174,20 @@ public class TableScan implements Scan {
                 conn.getOrCreateRemoteFileDownloader(),
                 projectedColumns,
                 schemaGetter,
-                recordBatchFilter);
+                recordBatchFilter,
+                variantProjection);
     }
 
     @Override
     public <T> TypedLogScanner<T> createTypedLogScanner(Class<T> pojoClass) {
+        checkNoVariantProjection();
         LogScanner base = createLogScanner();
         return new TypedLogScannerImpl<>(base, pojoClass, tableInfo, projectedColumns);
     }
 
     @Override
     public BatchScanner createBatchScanner(TableBucket tableBucket) {
+        checkNoVariantProjection();
         if (recordBatchFilter != null) {
             throw new UnsupportedOperationException(
                     String.format(
@@ -187,6 +219,13 @@ public class TableScan implements Scan {
                 limit);
     }
 
+    private void checkNoVariantProjection() {
+        if (variantProjection != null) {
+            throw new UnsupportedOperationException(
+                    "Variant field projection is only supported by row-based Java log scans.");
+        }
+    }
+
     private int kvBatchSizeBytes() {
         return (int)
                 conn.getConfiguration()
@@ -196,6 +235,7 @@ public class TableScan implements Scan {
 
     @Override
     public BatchScanner createBatchScanner(TableBucket tableBucket, long snapshotId) {
+        checkNoVariantProjection();
         if (recordBatchFilter != null) {
             throw new UnsupportedOperationException(
                     String.format(
@@ -237,6 +277,7 @@ public class TableScan implements Scan {
 
     @Override
     public BatchScanner createBatchScanner() throws IOException {
+        checkNoVariantProjection();
         if (recordBatchFilter != null) {
             throw new UnsupportedOperationException(
                     String.format(

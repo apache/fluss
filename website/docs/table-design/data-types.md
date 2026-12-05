@@ -136,5 +136,43 @@ Before enabling shredding, upgrade all servers and readers of the table to suppo
 the embedded physical schema; support for unshredded Variant alone is insufficient.
 Leave shredding disabled until that upgrade is complete. Disabling it affects new
 writes only; existing shredded batches still require capable readers.
-Sub-field projection and native Flink, Spark, and lake
-format mappings are not supported yet.
+Native Flink, Spark, and lake format mappings are not supported yet.
+
+#### Projecting Variant fields in Java log scans
+
+Use `project("payload:action")` to read a top-level field as a Variant, or append
+`::TYPE` for a lenient scalar cast:
+
+```java
+LogScanner scanner = table.newScan()
+    .project("id", "payload:action::STRING", "payload:count::BIGINT", "payload:details")
+    .createLogScanner();
+```
+
+Returned rows follow the requested order, including repeated expressions. Missing
+fields, non-object parents, and SQL NULL parents yield SQL NULL. A raw field
+containing JSON null remains a non-null Variant; casting it yields SQL NULL.
+Objects and arrays can be projected as whole Variant values, but cannot be cast
+to scalars. Cast errors and numeric overflow yield SQL NULL. Numeric-to-integer
+casts truncate toward zero; strings must contain a valid integer. Supported
+cast targets are BOOLEAN, TINYINT, SMALLINT, INT, BIGINT, FLOAT, DOUBLE, DECIMAL,
+STRING, BYTES, DATE, TIME, TIMESTAMP, and TIMESTAMP_LTZ. Timestamp conversions use
+UTC and honor the target precision. Fixed-length CHAR/BINARY casts are not supported.
+
+Literal table column names take precedence over expression syntax. The field
+portion after `:` must be a single non-empty top-level field name. Names containing
+`.`, `[` or `]` are rejected to reserve nested object and array paths for future
+support; `::` is reserved for casts. To read literal JSON keys containing these
+characters or an empty key, project the whole Variant column and use
+`Variant.getFieldByName()`. Batch scanners, POJO scans, and internal Arrow batch
+polling do not support these field expressions.
+
+For Arrow logs, the client negotiates FetchLog v1 field hints. The server uses each
+batch's physical schema to omit unrelated shredded children while retaining the
+metadata dictionary, complete residual value, and requested field fallbacks. A
+whole-column request alongside a field request keeps the entire column. This does
+not prune fields inside the residual binary value. COMPACTED logs and unshredded
+batches use client extraction. A server supporting Variant storage but only
+FetchLog v0 receives ordinary column projection without field hints, and the
+client extracts the same fields locally. This fallback does not make Variant
+storage readable by peers that lack support for its physical format.

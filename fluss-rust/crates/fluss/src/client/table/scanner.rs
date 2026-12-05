@@ -2754,6 +2754,7 @@ impl LogFetcher {
                         // The proto requires both filter fields to be set together.
                         filter_predicate: self.filter.as_ref().map(|(p, _)| p.clone()),
                         filter_schema_id: self.filter.as_ref().map(|&(_, id)| id),
+                        variant_field_projections: Vec::new(),
                     };
 
                     let fetch_log_request = FetchLogRequest {

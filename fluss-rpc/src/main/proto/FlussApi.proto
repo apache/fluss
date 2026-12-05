@@ -1210,6 +1210,14 @@ message PbFetchLogReqForTable {
   // the schema against which the predicate was compiled.
   optional PbPredicate filter_predicate = 5;
   optional int32 filter_schema_id = 6;
+  // FetchLog v1+: optional hints for top-level fields of projected VARIANT columns.
+  // The column index refers to the table schema, not the projected row.
+  repeated PbVariantFieldProjection variant_field_projections = 7;
+}
+
+message PbVariantFieldProjection {
+  optional int32 column_index = 1;
+  repeated string field_names = 2;
 }
 
 message PbFetchLogReqForBucket {
