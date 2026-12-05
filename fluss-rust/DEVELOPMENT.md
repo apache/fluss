@@ -2,6 +2,11 @@
 
 Welcome to the development guide of `fluss-rust`! This project builds `fluss-rust` client and language specific bindings.  
 
+## Updating client user guides
+
+Edit the [main website’s API guides](../website/docs/apis/) for Rust, C++, and Python
+user documentation. Changes under `fluss-rust/website/` do not update the Apache Fluss website.
+
 ## Pre-requisites
 
 - rust

@@ -39,6 +39,26 @@ if (!result.Ok()) {
 }
 ```
 
+## Recovering a consumer group from an expired log position
+
+When a group has no saved offset for a bucket, `SubscribeFromCommitted` defaults to the earliest available record. A saved offset that points to deleted data is different: if the group saved 1 and the log now starts at 4, `Poll()` returns an out-of-range error. The scanner stays open. Polling again or restarting from the same saved offset does not advance that bucket.
+
+1. Log the group ID, `Result::error_code` and `error_message`. On this fetch path, C++ currently returns `ErrorCode::CLIENT_ERROR` (-2); the message includes the requested offset. Other errors also use -2, so do not reset offsets based on that code alone.
+2. For the assigned buckets, use `Admin::GetConsumerOffsets` to read the saved next offsets. Compare each with `Admin::ListOffsets` using `OffsetSpec::Earliest()` and `Latest()`; for partitioned tables use `ListPartitionOffsets` with the partition name. A saved offset below the earliest confirms a retention gap. An offset equal to the end is valid: the reader is caught up.
+3. If every record is required, pause consumption and backfill the missing range before resuming. If the application can skip the expired records, reposition just the affected bucket on the existing single-table scanner:
+
+   ```cpp
+   // bucket is the fluss::TableBucket whose saved offset is below the log start.
+   auto status = bucket.partition_id
+       ? scanner.SubscribePartitionBuckets(*bucket.partition_id, bucket.bucket_id, fluss::EARLIEST_OFFSET)
+       : scanner.Subscribe(bucket.bucket_id, fluss::EARLIEST_OFFSET);
+   if (!status.Ok()) {
+       return status;
+   }
+   ```
+
+   Resume polling and commit the next offset according to the application's normal processing policy. Other buckets keep their positions. Choosing `Latest()` instead also skips records that are still available. Authorization failures require fixing permissions; changing the start offset does not resolve them.
+
 ## Connection State Checking
 
 Use `Available()` to verify that a connection or object is valid before using it:
@@ -93,7 +113,7 @@ if (!result.Ok()) {
 | `ErrorCode::PARTITION_NOT_EXISTS`             | 36   | Partition does not exist            |
 | `ErrorCode::PARTITION_ALREADY_EXISTS`         | 42   | Partition already exists            |
 | `ErrorCode::PARTITION_SPEC_INVALID_EXCEPTION` | 43   | Invalid partition spec              |
-| `ErrorCode::LEADER_NOT_AVAILABLE_EXCEPTION`   | 44   | No leader available for partition   |
+| `ErrorCode::LEADER_NOT_AVAILABLE_EXCEPTION`   | 44   | No leader available for bucket      |
 | `ErrorCode::AUTHENTICATE_EXCEPTION`           | 46   | Authentication failed (bad credentials) |
 
 See `fluss::ErrorCode` in `fluss.hpp` for the full list of named constants.
@@ -141,7 +161,11 @@ if (fluss::ErrorCode::IsRetriable(result.error_code)) {
 | `ErrorCode::STORAGE_EXCEPTION`                          | 26   | Transient storage error                   |
 | `ErrorCode::NOT_ENOUGH_REPLICAS_AFTER_APPEND_EXCEPTION` | 28   | Wrote to server but with low ISR size     |
 | `ErrorCode::NOT_ENOUGH_REPLICAS_EXCEPTION`              | 29   | Low ISR size at write time                |
-| `ErrorCode::LEADER_NOT_AVAILABLE_EXCEPTION`             | 44   | No leader available for partition         |
+| `ErrorCode::LEADER_NOT_AVAILABLE_EXCEPTION`             | 44   | No leader available for bucket            |
+| `ErrorCode::NOT_COORDINATOR_LEADER_EXCEPTION`           | 65   | Coordinator is not the leader             |
+| `ErrorCode::DISK_WRITE_LOCKED`                          | 70   | Data disk reached the write limit         |
+| `ErrorCode::STORAGE_BACKPRESSURE_EXCEPTION`             | 72   | KV storage engine backpressure            |
+| `ErrorCode::HISTORICAL_PARTITION_THROTTLED`             | 73   | Too many historical partition requests    |
 
 Client-side errors (`ErrorCode::CLIENT_ERROR`, code -2) always return `false` from `IsRetriable()`.
 
