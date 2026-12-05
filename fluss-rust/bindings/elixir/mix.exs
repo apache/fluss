@@ -98,7 +98,14 @@ defmodule Fluss.MixProject do
           Fluss.TableDescriptor,
           Fluss.TableInfo
         ],
-        "Log Tables": [Fluss.Table, Fluss.AppendWriter, Fluss.WriteHandle, Fluss.LogScanner]
+        "Log Tables": [
+          Fluss.Table,
+          Fluss.AppendWriter,
+          Fluss.WriteHandle,
+          Fluss.LogScanner,
+          Fluss.ScanRecords,
+          Fluss.TableBucket
+        ]
       ]
     ]
   end
