@@ -19,6 +19,7 @@ package org.apache.fluss.server.log.remote;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
+import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.fs.FSDataOutputStream;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
@@ -30,6 +31,8 @@ import org.apache.fluss.remote.RemoteLogFetchInfo;
 import org.apache.fluss.remote.RemoteLogManifest;
 import org.apache.fluss.remote.RemoteLogSegment;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
+import org.apache.fluss.rpc.messages.CommitRemoteLogManifestRequest;
+import org.apache.fluss.rpc.messages.CommitRemoteLogManifestResponse;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
 import org.apache.fluss.server.coordinator.TestCoordinatorGateway;
@@ -45,6 +48,7 @@ import org.apache.fluss.server.testutils.ServerTestTags;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.RemoteLogManifestHandle;
 import org.apache.fluss.utils.FlussPaths;
+import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
@@ -56,6 +60,8 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -65,6 +71,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -230,6 +239,255 @@ class RemoteLogManagerTest extends RemoteLogTestBase {
     }
 
     @ParameterizedTest
+    @CsvSource({"false,false", "true,false", "false,true"})
+    void testUnconfirmedCommitReusesUploadedFiles(boolean kvTable, boolean unsupported)
+            throws Exception {
+        TableBucket bucket = makeTableBucket(false, kvTable);
+        if (kvTable) {
+            makeKvTableAsLeader(bucket, DATA1_TABLE_PATH_PK, INITIAL_LEADER_EPOCH, false);
+        } else {
+            makeLogTableAsLeader(bucket, false);
+        }
+        LogTablet log = replicaManager.getReplicaOrException(bucket).getLogTablet();
+        addMultiSegmentsToLogTablet(log, 5);
+        AtomicInteger round = new AtomicInteger();
+        AtomicReference<String> manifestPath = new AtomicReference<>();
+        TestCoordinatorGateway gateway =
+                new TestCoordinatorGateway(zkClient) {
+                    @Override
+                    public CompletableFuture<CommitRemoteLogManifestResponse>
+                            commitRemoteLogManifest(CommitRemoteLogManifestRequest request) {
+                        assertThat(request.hasExpectedManifestPath()).isTrue();
+                        manifestPath.compareAndSet(null, request.getRemoteLogManifestPath());
+                        assertThat(request.getRemoteLogManifestPath())
+                                .isEqualTo(manifestPath.get());
+                        if (round.get() == 0) {
+                            return FutureUtils.completedExceptionally(
+                                    new IOException("lost response"));
+                        }
+                        if (round.get() == 1) {
+                            return unsupported
+                                    ? FutureUtils.completedExceptionally(
+                                            new UnsupportedVersionException("v0 peer"))
+                                    : CompletableFuture.completedFuture(
+                                            new CommitRemoteLogManifestResponse()
+                                                    .setCommitSuccess(false));
+                        }
+                        return super.commitRemoteLogManifest(request);
+                    }
+                };
+        RemoteLogTablet remoteLog = buildRemoteLogTablet(log);
+        LogTieringTask task = newTieringTask(bucket, remoteLog, gateway);
+        long localStart = log.localLogStartOffset();
+        task.run();
+        FsPath directory =
+                remoteLogTabletDir(remoteLogDir(conf), log.getPhysicalTablePath(), bucket);
+        List<String> uploaded =
+                Arrays.stream(directory.getFileSystem().listStatus(directory))
+                        .map(file -> file.getPath().getName())
+                        .collect(Collectors.toList());
+        round.set(1);
+        task.run();
+        assertThat(directory.getFileSystem().listStatus(directory))
+                .extracting(file -> file.getPath().getName())
+                .containsExactlyInAnyOrderElementsOf(uploaded);
+        assertThat(zkClient.getRemoteLogManifestHandle(bucket)).isEmpty();
+        assertThat(remoteLog.allRemoteLogSegments()).isEmpty();
+        assertThat(log.localLogStartOffset()).isEqualTo(localStart);
+        round.set(2);
+        task.run();
+        assertThat(remoteLog.allRemoteLogSegments()).hasSize(4);
+        assertThat(directory.getFileSystem().listStatus(directory))
+                .extracting(file -> file.getPath().getName())
+                .containsExactlyInAnyOrderElementsOf(uploaded);
+    }
+
+    @Test
+    void testUnknownCommitAdoptsSuccessorWithoutOrphaningSegments() throws Exception {
+        TableBucket bucket = makeTableBucket(false);
+        makeLogTableAsLeader(bucket, false);
+        LogTablet log = replicaManager.getReplicaOrException(bucket).getLogTablet();
+        addMultiSegmentsToLogTablet(log, 5);
+        AtomicInteger mode = new AtomicInteger();
+        AtomicReference<CommitRemoteLogManifestRequest> delayed = new AtomicReference<>();
+        TestCoordinatorGateway gateway =
+                new TestCoordinatorGateway(zkClient) {
+                    @Override
+                    public CompletableFuture<CommitRemoteLogManifestResponse>
+                            commitRemoteLogManifest(CommitRemoteLogManifestRequest request) {
+                        if (mode.get() == 0) {
+                            delayed.set(request);
+                            return FutureUtils.completedExceptionally(
+                                    new IOException("lost response"));
+                        }
+                        return super.commitRemoteLogManifest(request);
+                    }
+                };
+        RemoteLogTablet remoteLog = buildRemoteLogTablet(log);
+        LogTieringTask task = newTieringTask(bucket, remoteLog, gateway);
+        task.run();
+        new TestCoordinatorGateway(zkClient).commitRemoteLogManifest(delayed.get()).join();
+        FsPath firstPath =
+                zkClient.getRemoteLogManifestHandle(bucket).get().getRemoteLogManifestPath();
+        RemoteLogManifest first = remoteLogStorage.readRemoteLogManifestSnapshot(firstPath);
+        // A successor retains only the last two uploaded segments, as a TTL commit can do.
+        RemoteLogManifest successor =
+                new RemoteLogManifest(
+                        log.getPhysicalTablePath(),
+                        bucket,
+                        first.getRemoteLogSegmentList().subList(2, 4),
+                        first.getHighestCopiedEndOffset());
+        FsPath successorPath =
+                remoteLogStorage.writeRemoteLogManifestSnapshot(remoteLogDir(conf), successor);
+        assertThat(
+                        zkClient.compareAndSetRemoteLogManifestHandle(
+                                bucket,
+                                new RemoteLogManifestHandle(
+                                        successorPath, successor.getRemoteLogEndOffset()),
+                                firstPath.toString()))
+                .isTrue();
+        mode.set(1);
+        task.run();
+        assertThat(remoteLog.allRemoteLogSegments())
+                .containsExactlyElementsOf(successor.getRemoteLogSegmentList());
+        assertThat(listRemoteLogFiles(bucket))
+                .containsExactlyInAnyOrderElementsOf(
+                        successor.getRemoteLogSegmentList().stream()
+                                .map(segment -> segment.remoteLogSegmentId().toString())
+                                .collect(Collectors.toList()));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    void testCleanupRetryAndRetirement(boolean committed, boolean retire) throws Exception {
+        TableBucket bucket = makeTableBucket(false);
+        makeLogTableAsLeader(bucket, false);
+        Replica replica = replicaManager.getReplicaOrException(bucket);
+        addMultiSegmentsToLogTablet(replica.getLogTablet(), 5);
+        if (committed) {
+            remoteLogTaskScheduler.triggerPeriodicScheduledTasks();
+            manualClock.advanceTime(Duration.ofDays(8));
+        } else {
+            remoteLogStorage.writeManifestFail.set(true);
+        }
+        remoteLogStorage.deleteSegmentFail.set(true);
+        remoteLogTaskScheduler.triggerPeriodicScheduledTasks();
+        List<String> uploaded = new ArrayList<>(listRemoteLogFiles(bucket));
+        assertThat(uploaded).hasSize(4);
+        remoteLogTaskScheduler.triggerPeriodicScheduledTasks();
+        assertThat(listRemoteLogFiles(bucket)).containsExactlyInAnyOrderElementsOf(uploaded);
+        remoteLogStorage.writeManifestFail.set(false);
+        remoteLogStorage.deleteSegmentFail.set(false);
+        if (retire) {
+            remoteLogManager.registerReplica(replica);
+            remoteLogTaskScheduler.triggerAll();
+        } else {
+            remoteLogTaskScheduler.triggerPeriodicScheduledTasks();
+        }
+        assertThat(listRemoteLogFiles(bucket)).isEmpty();
+        if (!committed && !retire) {
+            remoteLogTaskScheduler.triggerPeriodicScheduledTasks();
+            assertThat(remoteLogManager.remoteLogTablet(bucket).allRemoteLogSegments()).hasSize(4);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "true,false", "false,true"})
+    void testCancellationDoesNotPublishStaleProgress(boolean afterCommit, boolean unsupported)
+            throws Exception {
+        TableBucket bucket = makeTableBucket(false);
+        makeLogTableAsLeader(bucket, false);
+        LogTablet log = replicaManager.getReplicaOrException(bucket).getLogTablet();
+        addMultiSegmentsToLogTablet(log, 5);
+        AtomicReference<LogTieringTask> taskRef = new AtomicReference<>();
+        TestCoordinatorGateway gateway =
+                new TestCoordinatorGateway(zkClient) {
+                    @Override
+                    public CompletableFuture<CommitRemoteLogManifestResponse>
+                            commitRemoteLogManifest(CommitRemoteLogManifestRequest request) {
+                        CompletableFuture<CommitRemoteLogManifestResponse> result =
+                                unsupported
+                                        ? FutureUtils.completedExceptionally(
+                                                new UnsupportedVersionException("v0 peer"))
+                                        : super.commitRemoteLogManifest(request);
+                        taskRef.get().cancel();
+                        return result;
+                    }
+                };
+        RemoteLogTablet remoteLog = buildRemoteLogTablet(log);
+        LogTieringTask task = newTieringTask(bucket, remoteLog, gateway);
+        taskRef.set(task);
+        if (!afterCommit && !unsupported) {
+            remoteLogStorage.afterWriteManifest = task::cancel;
+        }
+        task.run();
+        assertThat(remoteLog.allRemoteLogSegments()).isEmpty();
+        if (afterCommit) {
+            FsPath path =
+                    zkClient.getRemoteLogManifestHandle(bucket).get().getRemoteLogManifestPath();
+            assertThat(
+                            remoteLogStorage
+                                    .readRemoteLogManifestSnapshot(path)
+                                    .getRemoteLogSegmentList())
+                    .hasSize(4);
+            assertThat(listRemoteLogFiles(bucket)).hasSize(4);
+        } else {
+            assertThat(zkClient.getRemoteLogManifestHandle(bucket)).isEmpty();
+            assertThat(listRemoteLogFiles(bucket)).isEmpty();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testCommittedFilesSurviveLostResponse(boolean legacy) throws Exception {
+        TableBucket bucket = makeTableBucket(false);
+        makeLogTableAsLeader(bucket, false);
+        LogTablet log = replicaManager.getReplicaOrException(bucket).getLogTablet();
+        addMultiSegmentsToLogTablet(log, 5);
+        AtomicBoolean loseResponse = new AtomicBoolean(true);
+        TestCoordinatorGateway gateway =
+                new TestCoordinatorGateway(zkClient) {
+                    @Override
+                    public CompletableFuture<CommitRemoteLogManifestResponse>
+                            commitRemoteLogManifest(CommitRemoteLogManifestRequest request) {
+                        if (legacy && request.hasExpectedManifestPath()) {
+                            return FutureUtils.completedExceptionally(
+                                    new UnsupportedVersionException("v0 peer"));
+                        }
+                        CompletableFuture<CommitRemoteLogManifestResponse> result =
+                                super.commitRemoteLogManifest(request);
+                        if (!loseResponse.get()) {
+                            return result;
+                        }
+                        return legacy
+                                ? CompletableFuture.completedFuture(
+                                        new CommitRemoteLogManifestResponse()
+                                                .setCommitSuccess(false))
+                                : FutureUtils.completedExceptionally(
+                                        new IOException("lost response"));
+                    }
+                };
+        RemoteLogTablet remoteLog = buildRemoteLogTablet(log);
+        LogTieringTask task = newTieringTask(bucket, remoteLog, gateway);
+        task.run();
+        RemoteLogManifest persisted =
+                remoteLogStorage.readRemoteLogManifestSnapshot(
+                        zkClient.getRemoteLogManifestHandle(bucket)
+                                .get()
+                                .getRemoteLogManifestPath());
+        assertThat(persisted.getRemoteLogSegmentList()).hasSize(4);
+        for (RemoteLogSegment segment : persisted.getRemoteLogSegmentList()) {
+            try (InputStream data = remoteLogStorage.fetchLogData(remoteLogDir(conf), segment)) {
+                assertThat(data.read()).isNotEqualTo(-1);
+            }
+        }
+        loseResponse.set(false);
+        task.run();
+        assertThat(remoteLog.allRemoteLogSegments())
+                .containsExactlyElementsOf(persisted.getRemoteLogSegmentList());
+    }
+
+    @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void testCommitCopyLogSegmentsToRemoteFailed1(boolean partitionTable) throws Exception {
         // make commit remote log manifest fail by failed to upload remote log manifest
@@ -263,8 +521,13 @@ class RemoteLogManagerTest extends RemoteLogTestBase {
         List<RemoteLogSegment> remoteLogSegmentList =
                 remoteLogManager.relevantRemoteLogSegments(tb, 0L);
         assertThat(remoteLogSegmentList).isEmpty();
-        // log storage should clean up the temporary data
-        assertThat(listRemoteLogFiles(tb)).isEmpty();
+        // The unchanged predecessor retains the same upload until submission can succeed.
+        List<String> uploaded = new ArrayList<>(listRemoteLogFiles(tb));
+        assertThat(uploaded).hasSize(4);
+        testCoordinatorGateway.commitRemoteLogManifestFail.set(false);
+        remoteLogTaskScheduler.triggerPeriodicScheduledTasks();
+        assertThat(remoteLogManager.relevantRemoteLogSegments(tb, 0L)).hasSize(4);
+        assertThat(listRemoteLogFiles(tb)).containsExactlyInAnyOrderElementsOf(uploaded);
     }
 
     @ParameterizedTest
@@ -1065,5 +1328,19 @@ class RemoteLogManagerTest extends RemoteLogTestBase {
                 .anyMatch(name -> name.contains(segment2.remoteLogSegmentId().toString()));
         assertThat(dir2Files)
                 .noneMatch(name -> name.contains(segment1.remoteLogSegmentId().toString()));
+    }
+
+    private LogTieringTask newTieringTask(
+            TableBucket bucket, RemoteLogTablet remoteLog, TestCoordinatorGateway gateway) {
+        Replica replica = replicaManager.getReplicaOrException(bucket);
+        return new LogTieringTask(
+                replica,
+                remoteLog,
+                remoteLogStorage,
+                remoteLogManager.getRemoteLogIndexCache(replica.getLogTablet().getDataDir()),
+                gateway,
+                zkClient,
+                manualClock,
+                Integer.MAX_VALUE);
     }
 }
