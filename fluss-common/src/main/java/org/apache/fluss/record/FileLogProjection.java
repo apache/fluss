@@ -291,9 +291,11 @@ public class FileLogProjection {
         int batchSize = LOG_OVERHEAD + logHeaderBuffer.getInt(LENGTH_OFFSET);
         int arrowLength = (int) ((long) position + batchSize - arrowHeaderOffset);
         byte[] schemaMessage = new byte[0];
+        ArrowIpcMessage batchMetadata = null;
         if (currentProjection.hasVariant) {
-            ArrowBatchSchema batchSchema =
-                    ArrowBatchSchema.read(channel, arrowHeaderOffset, arrowLength);
+            ArrowIpcMessage batchSchema =
+                    ArrowIpcMessage.read(channel, arrowHeaderOffset, arrowLength);
+            batchMetadata = batchSchema;
             if (batchSchema.schema != null) {
                 RowType rowType = currentProjection.rowType;
                 ArrowVariantShredding.validateSchema(rowType, batchSchema.schema);
@@ -315,33 +317,42 @@ public class FileLogProjection {
                 }
                 arrowHeaderOffset += batchSchema.length;
                 arrowLength -= batchSchema.length;
+                batchMetadata = ArrowIpcMessage.read(channel, arrowHeaderOffset, arrowLength);
             }
         }
 
-        // read arrow header
-        if (arrowLength < ARROW_HEADER_SIZE) {
-            throw new EOFException(
-                    "Failed to read `arrow header` from file channel: truncated record batch.");
+        Message metadata;
+        final long bufferOffset;
+        if (batchMetadata != null) {
+            metadata = batchMetadata.message;
+            bufferOffset = arrowHeaderOffset + batchMetadata.length;
+        } else {
+            // read arrow header
+            if (arrowLength < ARROW_HEADER_SIZE) {
+                throw new EOFException(
+                        "Failed to read `arrow header` from file channel: truncated record batch.");
+            }
+            arrowHeaderBuffer.rewind();
+            readFullyOrFail(channel, arrowHeaderBuffer, arrowHeaderOffset, "arrow header");
+            arrowHeaderBuffer.position(ARROW_IPC_METADATA_SIZE_OFFSET);
+            int arrowMetadataSize = arrowHeaderBuffer.getInt();
+            checkArgument(
+                    arrowMetadataSize > 0 && arrowMetadataSize <= arrowLength - ARROW_HEADER_SIZE,
+                    "Invalid Arrow record batch metadata length: %s",
+                    arrowMetadataSize);
+
+            resizeArrowMetadataBuffer(arrowMetadataSize);
+            arrowMetadataBuffer.rewind();
+            readFullyOrFail(
+                    channel,
+                    arrowMetadataBuffer,
+                    arrowHeaderOffset + ARROW_HEADER_SIZE,
+                    "arrow metadata");
+
+            arrowMetadataBuffer.rewind();
+            metadata = Message.getRootAsMessage(arrowMetadataBuffer);
+            bufferOffset = arrowHeaderOffset + ARROW_HEADER_SIZE + arrowMetadataSize;
         }
-        arrowHeaderBuffer.rewind();
-        readFullyOrFail(channel, arrowHeaderBuffer, arrowHeaderOffset, "arrow header");
-        arrowHeaderBuffer.position(ARROW_IPC_METADATA_SIZE_OFFSET);
-        int arrowMetadataSize = arrowHeaderBuffer.getInt();
-        checkArgument(
-                arrowMetadataSize > 0 && arrowMetadataSize <= arrowLength - ARROW_HEADER_SIZE,
-                "Invalid Arrow record batch metadata length: %s",
-                arrowMetadataSize);
-
-        resizeArrowMetadataBuffer(arrowMetadataSize);
-        arrowMetadataBuffer.rewind();
-        readFullyOrFail(
-                channel,
-                arrowMetadataBuffer,
-                arrowHeaderOffset + ARROW_HEADER_SIZE,
-                "arrow metadata");
-
-        arrowMetadataBuffer.rewind();
-        Message metadata = Message.getRootAsMessage(arrowMetadataBuffer);
         ProjectedArrowBatch projectedArrowBatch =
                 projectArrowBatch(
                         metadata,
@@ -385,7 +396,6 @@ public class FileLogProjection {
             builder.addBytes(schemaMessage);
         }
         builder.addBytes(headerMetadata);
-        final long bufferOffset = arrowHeaderOffset + ARROW_HEADER_SIZE + arrowMetadataSize;
         projectedArrowBatch.buffers.forEach(
                 b -> builder.addBytes(channel, bufferOffset + b.getOffset(), (int) b.getSize()));
 

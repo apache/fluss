@@ -17,6 +17,8 @@
 
 package org.apache.fluss.types.variant;
 
+import org.apache.fluss.utils.ByteArraySlice;
+
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -28,6 +30,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -140,7 +143,9 @@ class VariantUtilTest {
         byte[] metadata = VariantUtil.buildMetadata(Collections.singletonList("a"));
         byte[] object =
                 VariantUtil.encodeObject(
-                        metadata, Collections.singletonList(0), Collections.singletonList(element));
+                        metadata,
+                        Collections.singletonList(0),
+                        Collections.singletonList(ByteArraySlice.wrap(element)));
         assertThat(array).hasSize(2 + 2 * width + dataSize);
         assertThat(object).hasSize(3 + 2 * width + dataSize);
         assertThat(new Variant(metadata, array).getElementAt(0).value()).containsExactly(element);
@@ -158,7 +163,7 @@ class VariantUtilTest {
                 VariantUtil.encodeObject(
                         metadata,
                         Collections.singletonList(id),
-                        Collections.singletonList(VariantUtil.encodeNull()));
+                        Collections.singletonList(ByteArraySlice.wrap(VariantUtil.encodeNull())));
         assertThat(object).hasSize(5 + width);
         assertThat(VariantUtil.objectFieldId(object, 0, 0)).isEqualTo(id);
         assertThat(new Variant(metadata, object).getFieldByName("last").isNull()).isTrue();
@@ -176,7 +181,11 @@ class VariantUtilTest {
         byte[] metadata = VariantUtil.buildMetadata(names);
         List<byte[]> values = Collections.nCopies(count, VariantUtil.encodeNull());
         byte[] array = VariantUtil.encodeArray(values);
-        byte[] object = VariantUtil.encodeObject(metadata, ids, values);
+        byte[] object =
+                VariantUtil.encodeObject(
+                        metadata,
+                        ids,
+                        values.stream().map(ByteArraySlice::wrap).collect(Collectors.toList()));
         int countWidth = count <= 255 ? 1 : 4;
         int offsetWidth = count <= 255 ? 1 : 2;
         assertThat(array).hasSize(1 + countWidth + (count + 1) * offsetWidth + count);
@@ -199,7 +208,7 @@ class VariantUtilTest {
                                 VariantUtil.encodeObject(
                                         metadata,
                                         Collections.singletonList(0),
-                                        Collections.singletonList(element)))
+                                        Collections.singletonList(ByteArraySlice.wrap(element))))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("16 MiB");
     }
@@ -223,7 +232,8 @@ class VariantUtilTest {
                                         Variant.emptyMetadata(),
                                         Collections.nCopies(Integer.MAX_VALUE, 0),
                                         Collections.nCopies(
-                                                Integer.MAX_VALUE, VariantUtil.encodeNull())))
+                                                Integer.MAX_VALUE,
+                                                ByteArraySlice.wrap(VariantUtil.encodeNull()))))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("16 MiB");
     }
@@ -457,6 +467,28 @@ class VariantUtilTest {
     }
 
     @Test
+    void testEncodeObjectFromSlices() {
+        byte[] metadata = VariantUtil.buildMetadata(Arrays.asList("b", "a"));
+        byte[] number = VariantUtil.encodeInt(42);
+        byte[] text = Variant.ofString("text").value();
+        byte[] source = new byte[number.length + text.length + 8];
+        System.arraycopy(number, 0, source, 3, number.length);
+        System.arraycopy(text, 0, source, 3 + number.length, text.length);
+        byte[] encoded =
+                VariantUtil.encodeObject(
+                        metadata,
+                        Arrays.asList(0, 1),
+                        Arrays.asList(
+                                ByteArraySlice.wrap(source, 3, number.length),
+                                ByteArraySlice.wrap(source, 3 + number.length, text.length)));
+        Arrays.fill(source, (byte) 0);
+        Variant result = new Variant(metadata, encoded);
+        assertThat(VariantUtil.objectFieldId(encoded, 0, 0)).isEqualTo(1);
+        assertThat(result.getFieldByName("b").value()).containsExactly(number);
+        assertThat(result.getFieldByName("a").value()).containsExactly(text);
+    }
+
+    @Test
     void testEncodeObjectWithFields() {
         List<Integer> fieldIds = Arrays.asList(0, 1, 2);
         List<byte[]> fieldValues =
@@ -469,7 +501,9 @@ class VariantUtilTest {
                 VariantUtil.encodeObject(
                         VariantUtil.buildMetadata(Arrays.asList("a", "b", "c")),
                         fieldIds,
-                        fieldValues);
+                        fieldValues.stream()
+                                .map(ByteArraySlice::wrap)
+                                .collect(Collectors.toList()));
         assertThat(VariantUtil.basicType(encoded, 0)).isEqualTo(VariantUtil.BASIC_TYPE_OBJECT);
         assertThat(VariantUtil.objectSize(encoded, 0)).isEqualTo(3);
     }
@@ -484,7 +518,9 @@ class VariantUtilTest {
                 VariantUtil.encodeObject(
                         VariantUtil.buildMetadata(Arrays.asList("a", "b", "c")),
                         fieldIds,
-                        fieldValues);
+                        fieldValues.stream()
+                                .map(ByteArraySlice::wrap)
+                                .collect(Collectors.toList()));
 
         // Field 0 should be int 100
         int field0Id = VariantUtil.objectFieldId(encoded, 0, 0);
@@ -532,7 +568,9 @@ class VariantUtilTest {
                 VariantUtil.encodeObject(
                         VariantUtil.buildMetadata(Arrays.asList("a", "b", "c")),
                         fieldIds,
-                        fieldValues);
+                        fieldValues.stream()
+                                .map(ByteArraySlice::wrap)
+                                .collect(Collectors.toList()));
         assertThat(VariantUtil.valueSize(encoded, 0)).isEqualTo(encoded.length);
     }
 

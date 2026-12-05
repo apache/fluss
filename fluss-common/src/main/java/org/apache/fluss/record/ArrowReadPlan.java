@@ -32,7 +32,6 @@ import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.ipc.message.ArrowRe
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.types.pojo.Field;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.fluss.types.RowType;
-import org.apache.fluss.types.VariantType;
 import org.apache.fluss.utils.ArrowUtils;
 
 import javax.annotation.Nullable;
@@ -63,7 +62,6 @@ public final class ArrowReadPlan implements AutoCloseable {
     private final RowType sourceType;
     private final Schema logicalSchema;
     private final int[] selectedSourceFields;
-    private final boolean readPhysicalSchema;
     private VectorSchemaRoot root;
     private Schema currentSchema;
     // null when every source field is loaded and no buffer needs to be skipped
@@ -111,9 +109,6 @@ public final class ArrowReadPlan implements AutoCloseable {
 
         this.sourceType = sourceType;
         this.logicalSchema = ArrowUtils.toArrowSchema(sourceType);
-        this.readPhysicalSchema =
-                sourceType.getFields().stream()
-                        .anyMatch(field -> field.getType() instanceof VariantType);
         updateSchema(logicalSchema);
     }
 
@@ -138,14 +133,18 @@ public final class ArrowReadPlan implements AutoCloseable {
      */
     public ArrowReader load(FileChannel channel, long arrowOffset, int arrowLength) {
         try {
-            if (readPhysicalSchema) {
-                int schemaLength =
-                        prepare(ArrowBatchSchema.read(channel, arrowOffset, arrowLength));
-                arrowOffset += schemaLength;
-                arrowLength -= schemaLength;
+            ArrowIpcMessage metadata = ArrowIpcMessage.read(channel, arrowOffset, arrowLength);
+            prepare(metadata.schema);
+            if (metadata.schema != null) {
+                arrowOffset += metadata.length;
+                arrowLength -= metadata.length;
+                metadata = ArrowIpcMessage.read(channel, arrowOffset, arrowLength);
             }
+            arrowOffset += metadata.length;
+            arrowLength -= metadata.length;
             try (ArrowRecordBatch batch =
                     ArrowUtils.deserializeProjectedArrowRecordBatch(
+                            metadata.message,
                             channel,
                             arrowOffset,
                             arrowLength,
@@ -169,25 +168,26 @@ public final class ArrowReadPlan implements AutoCloseable {
      */
     public ArrowReader load(MemorySegment segment, int arrowOffset, int arrowLength) {
         try {
-            if (readPhysicalSchema) {
-                int schemaLength =
-                        prepare(ArrowBatchSchema.read(segment, arrowOffset, arrowLength));
-                arrowOffset += schemaLength;
-                arrowLength -= schemaLength;
+            ArrowIpcMessage metadata = ArrowIpcMessage.read(segment, arrowOffset, arrowLength);
+            prepare(metadata.schema);
+            if (metadata.schema != null) {
+                arrowOffset += metadata.length;
+                arrowLength -= metadata.length;
+                metadata = ArrowIpcMessage.read(segment, arrowOffset, arrowLength);
             }
+            arrowOffset += metadata.length;
+            arrowLength -= metadata.length;
             try (ArrowRecordBatch batch =
-                    nodeIndexes == null
-                            ? ArrowUtils.deserializeArrowRecordBatch(
-                                    segment, arrowOffset, arrowLength, allocator)
-                            : ArrowUtils.deserializeProjectedArrowRecordBatch(
-                                    segment,
-                                    arrowOffset,
-                                    arrowLength,
-                                    allocator,
-                                    nodeCount,
-                                    bufferCount,
-                                    nodeIndexes,
-                                    bufferIndexes)) {
+                    ArrowUtils.deserializeArrowRecordBatch(
+                            metadata.message,
+                            segment,
+                            arrowOffset,
+                            arrowLength,
+                            allocator,
+                            nodeCount,
+                            bufferCount,
+                            nodeIndexes,
+                            bufferIndexes)) {
                 new FlussVectorLoader(root, ArrowCompressionFactory.INSTANCE).load(batch);
                 return ArrowUtils.createArrowReader(root, loadedRowType);
             }
@@ -262,13 +262,12 @@ public final class ArrowReadPlan implements AutoCloseable {
         currentSchema = physicalSchema;
     }
 
-    private int prepare(ArrowBatchSchema batchSchema) {
-        Schema physicalSchema = batchSchema.schema == null ? logicalSchema : batchSchema.schema;
+    private void prepare(@Nullable Schema schema) {
+        Schema physicalSchema = schema == null ? logicalSchema : schema;
         if (!physicalSchema.equals(currentSchema)) {
             ArrowVariantShredding.validateSchema(sourceType, physicalSchema);
             updateSchema(physicalSchema);
         }
-        return batchSchema.length;
     }
 
     private static int[] toLoadedPositions(

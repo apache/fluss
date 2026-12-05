@@ -268,11 +268,17 @@ class ArrowReadPlanTest {
         }
     }
 
-    @Test
-    void testTruncatedBodyIsRejectedBeforeCopying() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testTruncatedBodyIsRejectedBeforeCopying(boolean projected) throws Exception {
         byte[] bytes = serializedWideBatch(ArrowCompressionType.NONE, false);
         try (BufferAllocator allocator = new RootAllocator();
-                ArrowReadPlan plan = new ArrowReadPlan(ROW_TYPE, null, new int[] {0}, allocator)) {
+                ArrowReadPlan plan =
+                        new ArrowReadPlan(
+                                ROW_TYPE,
+                                null,
+                                projected ? new int[] {0} : new int[] {0, 1, 2},
+                                allocator)) {
             // Keep the complete body in the backing segment. The supplied length must bound reads.
             assertThatThrownBy(() -> plan.load(MemorySegment.wrap(bytes), 0, bytes.length - 1))
                     .isInstanceOf(IllegalArgumentException.class)
@@ -283,19 +289,57 @@ class ArrowReadPlanTest {
         }
     }
 
-    @Test
-    void testFailedCopyCanBeRetried() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testFailedCopyCanBeRetried(boolean projected) throws Exception {
         byte[] bytes = serializedWideBatch(ArrowCompressionType.NONE, false);
         try (BufferAllocator allocator = new RootAllocator(0);
-                ArrowReadPlan plan = new ArrowReadPlan(ROW_TYPE, null, new int[] {0}, allocator)) {
+                ArrowReadPlan plan =
+                        new ArrowReadPlan(
+                                ROW_TYPE,
+                                null,
+                                projected ? new int[] {0} : new int[] {0, 1, 2},
+                                allocator)) {
             assertThatThrownBy(() -> plan.load(MemorySegment.wrap(bytes), 0, bytes.length))
                     .isInstanceOf(OutOfMemoryException.class);
             assertThat(allocator.getAllocatedMemory()).isZero();
-            allocator.setLimit(16 * 1024);
+            allocator.setLimit(projected ? 16 * 1024 : Long.MAX_VALUE);
             ArrowReader reader = plan.load(MemorySegment.wrap(bytes), 0, bytes.length);
             assertThat(reader.read(63).getInt(0)).isEqualTo(63);
             plan.clear();
             assertThat(allocator.getAllocatedMemory()).isZero();
+        }
+    }
+
+    @Test
+    void testFailedFullBatchDecodeReleasesBody() throws Exception {
+        byte[] bytes = serializedWideBatch(ArrowCompressionType.NONE, false);
+        byte[] invalid;
+        try (BufferAllocator allocator = new RootAllocator();
+                ArrowRecordBatch batch =
+                        ArrowUtils.deserializeArrowRecordBatch(
+                                MemorySegment.wrap(bytes), 0, bytes.length, allocator);
+                ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+            WriteChannel channel = new WriteChannel(Channels.newChannel(output));
+            ArrowUtils.serializeArrowRecordBatchMetadata(
+                    channel,
+                    (long) Integer.MAX_VALUE + 1,
+                    batch.getNodes(),
+                    batch.getBuffersLayout(),
+                    batch.getBodyCompression(),
+                    batch.computeBodyLength());
+            MessageSerializer.writeBatchBuffers(channel, batch);
+            invalid = output.toByteArray();
+        }
+        try (BufferAllocator allocator = new RootAllocator();
+                ArrowReadPlan plan =
+                        new ArrowReadPlan(ROW_TYPE, null, new int[] {0, 1, 2}, allocator)) {
+            assertThatThrownBy(() -> plan.load(MemorySegment.wrap(invalid), 0, invalid.length))
+                    .isInstanceOf(FlussRuntimeException.class)
+                    .hasStackTraceContaining("more than INT_MAX records");
+            assertThat(allocator.getAllocatedMemory()).isZero();
+            assertThat(plan.load(MemorySegment.wrap(bytes), 0, bytes.length).getRowCount())
+                    .isEqualTo(64);
         }
     }
 
@@ -380,13 +424,18 @@ class ArrowReadPlanTest {
         }
     }
 
-    @Test
-    void testFailedLoadReleasesSelectedBuffers() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testFailedLoadReleasesSelectedBuffers(boolean projected) throws Exception {
         // The id field fits, but the value field requires a 64 KiB decompression buffer.
         byte[] bytes = serializedBatch(-1);
         try (BufferAllocator allocator = new RootAllocator(32 * 1024);
                 ArrowReadPlan plan =
-                        new ArrowReadPlan(ROW_TYPE, null, new int[] {0, 2}, allocator)) {
+                        new ArrowReadPlan(
+                                ROW_TYPE,
+                                null,
+                                projected ? new int[] {0, 2} : new int[] {0, 1, 2},
+                                allocator)) {
             assertThatThrownBy(() -> plan.load(MemorySegment.wrap(bytes), 0, bytes.length))
                     .isInstanceOf(IllegalArgumentException.class)
                     .hasRootCauseInstanceOf(OutOfMemoryException.class);
