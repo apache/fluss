@@ -25,9 +25,9 @@ import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.VarBinaryVector;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.complex.StructVector;
 import org.apache.fluss.types.variant.Variant;
 import org.apache.fluss.types.variant.VariantUtil;
+import org.apache.fluss.utils.ByteArraySlice;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -87,7 +87,7 @@ public final class ArrowShreddedVariantWriter extends ArrowFieldWriter {
             scalars[i].setNull(rowIndex);
         }
         List<Integer> residualIds = new ArrayList<>();
-        List<byte[]> residualValues = new ArrayList<>();
+        List<ByteArraySlice> residualValues = new ArrayList<>();
         int size = VariantUtil.objectSize(value, 0);
         for (int i = 0; i < size; i++) {
             int fieldId = VariantUtil.objectFieldId(value, 0, i);
@@ -96,8 +96,7 @@ public final class ArrowShreddedVariantWriter extends ArrowFieldWriter {
             if (selected == null) {
                 residualIds.add(fieldId);
                 residualValues.add(
-                        Arrays.copyOfRange(
-                                value, offset, offset + VariantUtil.valueSize(value, offset)));
+                        ByteArraySlice.wrap(value, offset, VariantUtil.valueSize(value, offset)));
             } else if (!ArrowVariantShredding.writeTyped(
                     scalars[selected], rowIndex, value, offset)) {
                 // This includes JSON null: null in both children means a missing field.
