@@ -447,24 +447,27 @@ public class LogRecordReadContext
 
     private final class UnshadedArrowBatchAccessImpl implements UnshadedArrowBatchAccess {
         private final org.apache.arrow.memory.BufferAllocator allocator;
+        private final RowType rowType;
         private org.apache.arrow.vector.VectorSchemaRoot readRoot;
         private org.apache.arrow.vector.VectorSchemaRoot outputRoot;
 
         private UnshadedArrowBatchAccessImpl(int schemaId) {
+            this.rowType = getRowType(schemaId);
             this.allocator =
                     (org.apache.arrow.memory.BufferAllocator) getOrCreateUnshadedBufferAllocator();
             this.readRoot =
                     org.apache.arrow.vector.VectorSchemaRoot.create(
-                            org.apache.fluss.utils.UnshadedArrowReadUtils.toArrowSchema(
-                                    getRowType(schemaId)),
+                            org.apache.fluss.utils.UnshadedArrowReadUtils.toArrowSchema(rowType),
                             allocator);
             this.outputRoot = readRoot;
         }
 
         @Override
         public void loadArrowBatch(MemorySegment segment, int arrowOffset, int arrowLength) {
-            UnshadedArrowReadUtils.loadArrowBatch(
-                    segment, arrowOffset, arrowLength, readRoot, allocator);
+            readRoot =
+                    UnshadedArrowReadUtils.loadArrowBatch(
+                            segment, arrowOffset, arrowLength, readRoot, allocator, rowType);
+            outputRoot = readRoot;
         }
 
         @Override

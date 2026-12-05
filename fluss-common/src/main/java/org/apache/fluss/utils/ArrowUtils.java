@@ -42,6 +42,7 @@ import org.apache.fluss.row.arrow.vectors.ArrowTinyIntColumnVector;
 import org.apache.fluss.row.arrow.vectors.ArrowVarBinaryColumnVector;
 import org.apache.fluss.row.arrow.vectors.ArrowVarCharColumnVector;
 import org.apache.fluss.row.arrow.vectors.ArrowVariantColumnVector;
+import org.apache.fluss.row.arrow.vectors.ShreddedVariantColumnVector;
 import org.apache.fluss.row.arrow.writers.ArrowArrayWriter;
 import org.apache.fluss.row.arrow.writers.ArrowBigIntWriter;
 import org.apache.fluss.row.arrow.writers.ArrowBinaryWriter;
@@ -54,6 +55,7 @@ import org.apache.fluss.row.arrow.writers.ArrowFloatWriter;
 import org.apache.fluss.row.arrow.writers.ArrowIntWriter;
 import org.apache.fluss.row.arrow.writers.ArrowMapWriter;
 import org.apache.fluss.row.arrow.writers.ArrowRowWriter;
+import org.apache.fluss.row.arrow.writers.ArrowShreddedVariantWriter;
 import org.apache.fluss.row.arrow.writers.ArrowSmallIntWriter;
 import org.apache.fluss.row.arrow.writers.ArrowTimeWriter;
 import org.apache.fluss.row.arrow.writers.ArrowTimestampLtzWriter;
@@ -604,7 +606,10 @@ public class ArrowUtils {
             }
             return new ArrowRowWriter(vector, fieldWriters);
         } else if (vector instanceof StructVector && dataType instanceof VariantType) {
-            return new ArrowVariantWriter((StructVector) vector);
+            StructVector variant = (StructVector) vector;
+            return variant.getChild("typed_value") == null
+                    ? new ArrowVariantWriter(variant)
+                    : new ArrowShreddedVariantWriter(variant);
         } else {
             throw new UnsupportedOperationException(
                     String.format("Unsupported type %s.", dataType));
@@ -670,7 +675,10 @@ public class ArrowUtils {
             }
             return new ArrowRowColumnVector(structVector, new VectorizedColumnBatch(columnVectors));
         } else if (vector instanceof StructVector && dataType instanceof VariantType) {
-            return new ArrowVariantColumnVector((StructVector) vector);
+            StructVector variant = (StructVector) vector;
+            return variant.getChild("typed_value") == null
+                    ? new ArrowVariantColumnVector(variant)
+                    : new ShreddedVariantColumnVector(variant);
         } else {
             throw new UnsupportedOperationException(
                     String.format("Unsupported type %s.", dataType));

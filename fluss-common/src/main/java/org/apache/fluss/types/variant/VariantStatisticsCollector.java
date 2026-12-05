@@ -35,8 +35,8 @@ import static org.apache.fluss.utils.Preconditions.checkArgument;
  * <p>Every row, including SQL NULL, JSON null and non-objects, contributes to the sample size.
  * Missing fields contribute no presence. Present JSON null contributes presence but no type
  * evidence. Objects, arrays and unsupported primitives contribute non-null type evidence without
- * being selected for shredding. All integer widths map to BIGINT; FLOAT, DOUBLE and DECIMAL stay
- * distinct, avoiding implicit lossy numeric conversions.
+ * being selected for shredding. Integer encoding widths, FLOAT, DOUBLE and DECIMAL stay distinct so
+ * selected types match values that can be shredded without changing their original encoding.
  *
  * <p>Retains at most {@code maxTrackedFields} names, choosing the lexicographically smallest with
  * {@link String#compareTo(String)} independently of row order. A retained name was tracked from its
@@ -153,8 +153,11 @@ public final class VariantStatisticsCollector {
             case VariantUtil.PRIMITIVE_TYPE_FALSE:
                 return DataTypeRoot.BOOLEAN;
             case VariantUtil.PRIMITIVE_TYPE_INT8:
+                return DataTypeRoot.TINYINT;
             case VariantUtil.PRIMITIVE_TYPE_INT16:
+                return DataTypeRoot.SMALLINT;
             case VariantUtil.PRIMITIVE_TYPE_INT32:
+                return DataTypeRoot.INTEGER;
             case VariantUtil.PRIMITIVE_TYPE_INT64:
                 return DataTypeRoot.BIGINT;
             case VariantUtil.PRIMITIVE_TYPE_FLOAT:

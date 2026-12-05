@@ -41,7 +41,7 @@ import static org.apache.fluss.utils.Preconditions.checkArgument;
  * <p>Eligible fields rank by the number of values of their dominant type, descending, with ties
  * broken by {@link String#compareTo(String)} on literal field names. The selected layout is then
  * ordered by name so changes in ranking alone do not change the layout. Type-count ties use enum
- * names. Integer widths share BIGINT; other numeric types are not coerced. DECIMAL and binary
+ * names. Integer encoding widths and other numeric types are not coerced. DECIMAL and binary
  * values, objects and arrays are not selected in this version but still count against type
  * consistency.
  *
@@ -146,6 +146,12 @@ public final class ShreddingSchemaInferrer {
         switch (root) {
             case BOOLEAN:
                 return DataTypes.BOOLEAN();
+            case TINYINT:
+                return DataTypes.TINYINT();
+            case SMALLINT:
+                return DataTypes.SMALLINT();
+            case INTEGER:
+                return DataTypes.INT();
             case BIGINT:
                 return DataTypes.BIGINT();
             case FLOAT:

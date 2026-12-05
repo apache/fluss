@@ -680,6 +680,38 @@ public final class VariantUtil {
         return result;
     }
 
+    /**
+     * Returns whether reconstructing an object with {@link #encodeObject} preserves its layout.
+     * Child encodings are left unchanged. Objects with wider headers, reordered payloads or gaps
+     * must retain their original binary encoding when byte equality is required.
+     */
+    public static boolean hasCanonicalObjectLayout(byte[] metadata, byte[] value) {
+        int count = objectSize(value, 0);
+        int dataStart = containerDataStart(value, 0, true);
+        int dataSize = 0;
+        int maxId = 0;
+        int previousId = -1;
+        for (int i = 0; i < count; i++) {
+            int id = objectFieldId(value, 0, i);
+            if (previousId >= 0 && compareFieldIds(metadata, previousId, id) >= 0) {
+                return false;
+            }
+            int offset = objectFieldValueOffset(value, 0, i);
+            if (offset != dataStart + dataSize) {
+                return false;
+            }
+            dataSize += valueSize(value, offset);
+            maxId = Math.max(maxId, id);
+            previousId = id;
+        }
+        int header =
+                BASIC_TYPE_OBJECT
+                        | ((unsignedWidth(dataSize) - 1) << 2)
+                        | ((unsignedWidth(maxId) - 1) << 4)
+                        | (count > 255 ? 1 << 6 : 0);
+        return (value[0] & 0xFF) == header && dataStart + dataSize == value.length;
+    }
+
     // --------------------------------------------------------------------------------------------
     // Primitive value encoding
     // --------------------------------------------------------------------------------------------

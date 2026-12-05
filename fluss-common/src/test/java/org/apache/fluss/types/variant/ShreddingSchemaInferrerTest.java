@@ -85,7 +85,7 @@ class ShreddingSchemaInferrerTest {
                                 .getFields())
                 .containsExactly(
                         new ShreddedField("", DataTypes.BOOLEAN()),
-                        new ShreddedField("a.b[0]", DataTypes.BIGINT()));
+                        new ShreddedField("a.b[0]", DataTypes.TINYINT()));
     }
 
     @Test
@@ -136,6 +136,29 @@ class ShreddingSchemaInferrerTest {
                 .hasSize(selected ? 1 : 0);
     }
 
+    @ParameterizedTest
+    @CsvSource({"8,false", "9,true", "10,true"})
+    void testMixedIntegerWidthsCountAgainstConsistency(int matching, boolean selected) {
+        VariantStatisticsCollector collector = new VariantStatisticsCollector();
+        for (int i = 0; i < 10; i++) {
+            collector.collect(Variant.fromJson(i < matching ? "{\"a\":1}" : "{\"a\":200}"));
+        }
+        FieldStatistics field = collector.getStatistics().get("a");
+        assertThat(field.dominantType()).isEqualTo(DataTypeRoot.TINYINT);
+        assertThat(field.dominantTypeCount()).isEqualTo(matching);
+        assertThat(field.typeConsistency()).isEqualTo(matching / 10.0);
+        ShreddingSchema inferred =
+                new ShreddingSchemaInferrer()
+                        .setMinSampleSize(10)
+                        .infer("v", collector.getStatistics(), collector.getTotalRecords());
+        if (selected) {
+            assertThat(inferred.getFields())
+                    .containsExactly(new ShreddedField("a", DataTypes.TINYINT()));
+        } else {
+            assertThat(inferred.getFields()).isEmpty();
+        }
+    }
+
     @Test
     void testMinimumSampleAndEmptySamples() {
         VariantStatisticsCollector collector = new VariantStatisticsCollector();
@@ -148,7 +171,7 @@ class ShreddingSchemaInferrerTest {
         assertThat(inferrer.infer("v", collector.getStatistics(), 999).getFields()).isEmpty();
         collector.collect(row);
         assertThat(inferrer.infer("v", collector.getStatistics(), 1000).getFields())
-                .containsExactly(new ShreddedField("a", DataTypes.BIGINT()));
+                .containsExactly(new ShreddedField("a", DataTypes.TINYINT()));
         assertThat(inferrer.infer("v", Collections.emptyMap(), 1000).getFields()).isEmpty();
         assertThat(
                         inferrer.setMaxShreddedFields(0)
@@ -188,7 +211,7 @@ class ShreddingSchemaInferrerTest {
                                 .setTypeConsistencyThreshold(1)
                                 .infer("v", collector.getStatistics(), 2)
                                 .getFields())
-                .containsExactly(new ShreddedField("a", DataTypes.BIGINT()));
+                .containsExactly(new ShreddedField("a", DataTypes.TINYINT()));
     }
 
     @Test
@@ -201,7 +224,7 @@ class ShreddingSchemaInferrerTest {
                 new ShreddingSchemaInferrer().setMinSampleSize(1).setMaxShreddedFields(2);
         assertThat(inferrer.infer("v", collector.getStatistics(), 3).getFields())
                 .containsExactly(
-                        new ShreddedField("a", DataTypes.BIGINT()),
+                        new ShreddedField("a", DataTypes.TINYINT()),
                         new ShreddedField("z", DataTypes.BOOLEAN()));
     }
 
@@ -230,7 +253,8 @@ class ShreddingSchemaInferrerTest {
         collector.collect(Variant.fromJson("{\"a\":1,\"b\":true}"));
         collector.collect(Variant.fromJson("{\"a\":2}"));
         ShreddingSchema current = inferrer.infer("v", collector.getStatistics(), 2);
-        assertThat(current.getFields()).containsExactly(new ShreddedField("a", DataTypes.BIGINT()));
+        assertThat(current.getFields())
+                .containsExactly(new ShreddedField("a", DataTypes.TINYINT()));
         assertThat(inferrer.update(current, collector.getStatistics(), 2)).isEmpty();
         collector.reset();
         collector.collect(Variant.fromJson("{\"a\":3,\"b\":true}"));

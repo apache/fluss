@@ -55,7 +55,7 @@ class VariantStatisticsCollectorTest {
         assertThat(field.getNullCount()).isEqualTo(1);
         assertThat(field.presenceRatio(7)).isEqualTo(2.0 / 7);
         assertThat(field.typeConsistency()).isEqualTo(1);
-        assertThat(field.dominantType()).isEqualTo(DataTypeRoot.BIGINT);
+        assertThat(field.dominantType()).isEqualTo(DataTypeRoot.TINYINT);
         assertThat(field.dominantTypeCount()).isEqualTo(1);
     }
 
@@ -76,9 +76,9 @@ class VariantStatisticsCollectorTest {
         return Stream.of(
                 Arguments.of(VariantUtil.encodeBoolean(true), DataTypes.BOOLEAN()),
                 Arguments.of(VariantUtil.encodeBoolean(false), DataTypes.BOOLEAN()),
-                Arguments.of(VariantUtil.encodeByte((byte) 1), DataTypes.BIGINT()),
-                Arguments.of(VariantUtil.encodeShort((short) 128), DataTypes.BIGINT()),
-                Arguments.of(VariantUtil.encodeInt(100000), DataTypes.BIGINT()),
+                Arguments.of(VariantUtil.encodeByte((byte) 1), DataTypes.TINYINT()),
+                Arguments.of(VariantUtil.encodeShort((short) 128), DataTypes.SMALLINT()),
+                Arguments.of(VariantUtil.encodeInt(100000), DataTypes.INT()),
                 Arguments.of(VariantUtil.encodeLong(Long.MAX_VALUE), DataTypes.BIGINT()),
                 Arguments.of(VariantUtil.encodeFloat(1.5f), DataTypes.FLOAT()),
                 Arguments.of(VariantUtil.encodeDouble(1.5), DataTypes.DOUBLE()),
@@ -92,12 +92,13 @@ class VariantStatisticsCollectorTest {
     }
 
     @Test
-    void testIntegerWidthsShareOneType() {
+    void testIntegerWidthsRemainDistinct() {
         VariantStatisticsCollector collector = new VariantStatisticsCollector();
         for (String value : Arrays.asList("-128", "128", "65536", "9223372036854775807")) {
             collector.collect(Variant.fromJson("{\"a\":" + value + "}"));
         }
-        assertThat(collector.getStatistics().get("a").typeConsistency()).isEqualTo(1);
+        assertThat(collector.getStatistics().get("a").typeConsistency()).isEqualTo(0.25);
+        assertThat(collector.getStatistics().get("a").dominantTypeCount()).isEqualTo(1);
         assertThat(collector.getStatistics().get("a").dominantType())
                 .isEqualTo(DataTypeRoot.BIGINT);
     }
@@ -164,7 +165,7 @@ class VariantStatisticsCollectorTest {
                                 .getFields())
                 .containsExactly(
                         new ShreddedField("", DataTypes.BOOLEAN()),
-                        new ShreddedField("a.b", DataTypes.BIGINT()));
+                        new ShreddedField("a.b", DataTypes.TINYINT()));
     }
 
     @Test

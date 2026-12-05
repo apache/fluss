@@ -24,12 +24,15 @@ import org.apache.fluss.compression.ArrowCompressionFactory;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.row.ProjectedRow;
 import org.apache.fluss.row.arrow.ArrowReader;
+import org.apache.fluss.row.arrow.ArrowVariantShredding;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocator;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.TypeLayout;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.ipc.message.ArrowRecordBatch;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.types.pojo.Field;
+import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.types.VariantType;
 import org.apache.fluss.utils.ArrowUtils;
 
 import javax.annotation.Nullable;
@@ -48,19 +51,26 @@ import java.util.List;
  *
  * <p>The plan owns a {@link VectorSchemaRoot} that is reused across batches: each {@link
  * #load(MemorySegment, int, int)} replaces the buffers of the previous one, and {@link #clear()}
- * releases them once a batch has been consumed.
+ * releases them once a batch has been consumed. For shredded Variant batches, the embedded IPC
+ * schema determines both the vectors and the selected buffer indexes. Only the current physical
+ * layout is retained; changing a layout does not require a new logical schema ID.
  */
 @Internal
 @NotThreadSafe
 public final class ArrowReadPlan implements AutoCloseable {
     private final BufferAllocator allocator;
     private final RowType loadedRowType;
-    private final VectorSchemaRoot root;
+    private final RowType sourceType;
+    private final Schema logicalSchema;
+    private final int[] selectedSourceFields;
+    private final boolean readPhysicalSchema;
+    private VectorSchemaRoot root;
+    private Schema currentSchema;
     // null when every source field is loaded and no buffer needs to be skipped
-    @Nullable private final int[] nodeIndexes;
-    @Nullable private final int[] bufferIndexes;
-    private final int nodeCount;
-    private final int bufferCount;
+    @Nullable private int[] nodeIndexes;
+    @Nullable private int[] bufferIndexes;
+    private int nodeCount;
+    private int bufferCount;
     // null when loaded rows can be returned as-is
     @Nullable private final int[] outputMapping;
 
@@ -89,7 +99,7 @@ public final class ArrowReadPlan implements AutoCloseable {
                 sourceFields.set(mapping[selectedField]);
             }
         }
-        int[] selectedSourceFields = sourceFields.stream().toArray();
+        this.selectedSourceFields = sourceFields.stream().toArray();
         boolean pruneBuffers = selectedSourceFields.length < sourceFieldCount;
 
         this.allocator = allocator;
@@ -99,30 +109,12 @@ public final class ArrowReadPlan implements AutoCloseable {
                         ? null
                         : toLoadedPositions(mapping, selectedSourceFields, sourceFieldCount);
 
-        List<Field> flattenedFields = new ArrayList<>();
-        BitSet selectedNodes = new BitSet();
-        List<Field> fields = ArrowUtils.toArrowSchema(sourceType).getFields();
-        for (int i = 0; i < fields.size(); i++) {
-            int start = flattenedFields.size();
-            flattenField(fields.get(i), flattenedFields);
-            if (sourceFields.get(i)) {
-                selectedNodes.set(start, flattenedFields.size());
-            }
-        }
-        BitSet selectedBuffers = new BitSet();
-        int bufferIndex = 0;
-        for (int i = 0; i < flattenedFields.size(); i++) {
-            int count = TypeLayout.getTypeBufferCount(flattenedFields.get(i).getType());
-            if (selectedNodes.get(i)) {
-                selectedBuffers.set(bufferIndex, bufferIndex + count);
-            }
-            bufferIndex += count;
-        }
-        this.nodeCount = flattenedFields.size();
-        this.bufferCount = bufferIndex;
-        this.nodeIndexes = pruneBuffers ? selectedNodes.stream().toArray() : null;
-        this.bufferIndexes = pruneBuffers ? selectedBuffers.stream().toArray() : null;
-        this.root = VectorSchemaRoot.create(ArrowUtils.toArrowSchema(loadedRowType), allocator);
+        this.sourceType = sourceType;
+        this.logicalSchema = ArrowUtils.toArrowSchema(sourceType);
+        this.readPhysicalSchema =
+                sourceType.getFields().stream()
+                        .anyMatch(field -> field.getType() instanceof VariantType);
+        updateSchema(logicalSchema);
     }
 
     /** Returns the row type of the loaded vectors: the selected source fields in source order. */
@@ -145,18 +137,26 @@ public final class ArrowReadPlan implements AutoCloseable {
      * @throws IllegalArgumentException if this plan is not projected
      */
     public ArrowReader load(FileChannel channel, long arrowOffset, int arrowLength) {
-        try (ArrowRecordBatch batch =
-                ArrowUtils.deserializeProjectedArrowRecordBatch(
-                        channel,
-                        arrowOffset,
-                        arrowLength,
-                        allocator,
-                        nodeCount,
-                        bufferCount,
-                        nodeIndexes,
-                        bufferIndexes)) {
-            new FlussVectorLoader(root, ArrowCompressionFactory.INSTANCE).load(batch);
-            return ArrowUtils.createArrowReader(root, loadedRowType);
+        try {
+            if (readPhysicalSchema) {
+                int schemaLength =
+                        prepare(ArrowBatchSchema.read(channel, arrowOffset, arrowLength));
+                arrowOffset += schemaLength;
+                arrowLength -= schemaLength;
+            }
+            try (ArrowRecordBatch batch =
+                    ArrowUtils.deserializeProjectedArrowRecordBatch(
+                            channel,
+                            arrowOffset,
+                            arrowLength,
+                            allocator,
+                            nodeCount,
+                            bufferCount,
+                            nodeIndexes,
+                            bufferIndexes)) {
+                new FlussVectorLoader(root, ArrowCompressionFactory.INSTANCE).load(batch);
+                return ArrowUtils.createArrowReader(root, loadedRowType);
+            }
         } catch (RuntimeException | Error e) {
             root.clear();
             throw e;
@@ -168,21 +168,29 @@ public final class ArrowReadPlan implements AutoCloseable {
      * columns. Buffers of a previously loaded batch are replaced.
      */
     public ArrowReader load(MemorySegment segment, int arrowOffset, int arrowLength) {
-        try (ArrowRecordBatch batch =
-                nodeIndexes == null
-                        ? ArrowUtils.deserializeArrowRecordBatch(
-                                segment, arrowOffset, arrowLength, allocator)
-                        : ArrowUtils.deserializeProjectedArrowRecordBatch(
-                                segment,
-                                arrowOffset,
-                                arrowLength,
-                                allocator,
-                                nodeCount,
-                                bufferCount,
-                                nodeIndexes,
-                                bufferIndexes)) {
-            new FlussVectorLoader(root, ArrowCompressionFactory.INSTANCE).load(batch);
-            return ArrowUtils.createArrowReader(root, loadedRowType);
+        try {
+            if (readPhysicalSchema) {
+                int schemaLength =
+                        prepare(ArrowBatchSchema.read(segment, arrowOffset, arrowLength));
+                arrowOffset += schemaLength;
+                arrowLength -= schemaLength;
+            }
+            try (ArrowRecordBatch batch =
+                    nodeIndexes == null
+                            ? ArrowUtils.deserializeArrowRecordBatch(
+                                    segment, arrowOffset, arrowLength, allocator)
+                            : ArrowUtils.deserializeProjectedArrowRecordBatch(
+                                    segment,
+                                    arrowOffset,
+                                    arrowLength,
+                                    allocator,
+                                    nodeCount,
+                                    bufferCount,
+                                    nodeIndexes,
+                                    bufferIndexes)) {
+                new FlussVectorLoader(root, ArrowCompressionFactory.INSTANCE).load(batch);
+                return ArrowUtils.createArrowReader(root, loadedRowType);
+            }
         } catch (RuntimeException | Error e) {
             // The root is shared across batches, so partially loaded buffers must not linger.
             root.clear();
@@ -208,6 +216,59 @@ public final class ArrowReadPlan implements AutoCloseable {
     @Override
     public void close() {
         root.close();
+    }
+
+    private void updateSchema(Schema physicalSchema) {
+        List<Field> fields = physicalSchema.getFields();
+        List<Field> loadedFields = new ArrayList<>();
+        BitSet sourceFields = new BitSet(fields.size());
+        for (int selected : selectedSourceFields) {
+            sourceFields.set(selected);
+            loadedFields.add(fields.get(selected));
+        }
+        Schema loadedSchema = new Schema(loadedFields);
+        // Even when the loaded fields are identical, skipped fields may have a different buffer
+        // count. Rebuild the selection geometry whenever the full physical schema changes.
+        List<Field> flattenedFields = new ArrayList<>();
+        BitSet selectedNodes = new BitSet();
+        for (int i = 0; i < fields.size(); i++) {
+            int start = flattenedFields.size();
+            flattenField(fields.get(i), flattenedFields);
+            if (sourceFields.get(i)) {
+                selectedNodes.set(start, flattenedFields.size());
+            }
+        }
+        BitSet selectedBuffers = new BitSet();
+        int bufferIndex = 0;
+        for (int i = 0; i < flattenedFields.size(); i++) {
+            int count = TypeLayout.getTypeBufferCount(flattenedFields.get(i).getType());
+            if (selectedNodes.get(i)) {
+                selectedBuffers.set(bufferIndex, bufferIndex + count);
+            }
+            bufferIndex += count;
+        }
+        boolean pruneBuffers = selectedSourceFields.length < fields.size();
+        nodeCount = flattenedFields.size();
+        bufferCount = bufferIndex;
+        nodeIndexes = pruneBuffers ? selectedNodes.stream().toArray() : null;
+        bufferIndexes = pruneBuffers ? selectedBuffers.stream().toArray() : null;
+        if (root == null || !root.getSchema().equals(loadedSchema)) {
+            VectorSchemaRoot replacement = VectorSchemaRoot.create(loadedSchema, allocator);
+            if (root != null) {
+                root.close();
+            }
+            root = replacement;
+        }
+        currentSchema = physicalSchema;
+    }
+
+    private int prepare(ArrowBatchSchema batchSchema) {
+        Schema physicalSchema = batchSchema.schema == null ? logicalSchema : batchSchema.schema;
+        if (!physicalSchema.equals(currentSchema)) {
+            ArrowVariantShredding.validateSchema(sourceType, physicalSchema);
+            updateSchema(physicalSchema);
+        }
+        return batchSchema.length;
     }
 
     private static int[] toLoadedPositions(
