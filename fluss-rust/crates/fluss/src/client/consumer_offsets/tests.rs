@@ -189,7 +189,6 @@ impl CommitPeer {
         });
         let cluster = crate::test_utils::build_cluster_with_tables(&[], port.into());
         let group = Arc::new(ConsumerGroup::new(
-            1,
             ConsumerGroupOptions {
                 group_id: "test".into(),
                 timeout: Duration::from_secs(2),
@@ -543,7 +542,6 @@ async fn enqueue_without_runtime_returns_an_error() {
 #[tokio::test]
 async fn empty_commit_completes_without_a_server() {
     let group = Arc::new(ConsumerGroup::new(
-        1,
         ConsumerGroupOptions::new("group"),
         Arc::new(RpcClient::new()),
         Arc::new(Metadata::new_for_test(Default::default())),

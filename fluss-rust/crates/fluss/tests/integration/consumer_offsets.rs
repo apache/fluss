@@ -361,6 +361,85 @@ async fn arrow_commits_track_delivered_batches_and_explicit_seek_positions() {
 }
 
 #[tokio::test]
+async fn multi_table_assignment_failure_and_partial_commits_do_not_hide_progress() {
+    let connection = connection().await;
+    let admin = connection.get_admin().unwrap();
+    let (first, a) = log_table(&connection).await;
+    let (second, b) = log_table(&connection).await;
+    let group = format!("partial-{}", a.table_id());
+    let mut scanner = connection
+        .new_multi_table_scan(&[first.clone(), second.clone()])
+        .await
+        .unwrap()
+        .with_consumer_group(ConsumerGroupOptions::new(&group))
+        .unwrap()
+        .create_log_scanner()
+        .unwrap();
+    scanner.subscribe(&a, 4).await.unwrap();
+    assert!(
+        scanner
+            .subscribe_from_committed(&[a.clone(), TableBucket::new(b.table_id(), -1)])
+            .is_err()
+    );
+    let records = scanner.poll(Duration::from_secs(10)).await.unwrap();
+    assert_eq!(records.records(&a)[0].offset(), 4);
+    assert!(records.records(&b).is_empty());
+    let Err(OffsetCommitError::BucketFailures(results)) = scanner
+        .commit_offsets_sync(HashMap::from([
+            (a.clone(), OffsetAndMetadata::new(5)),
+            (
+                b.clone(),
+                OffsetAndMetadata {
+                    offset: 2,
+                    metadata: Some("x".repeat(1_048_576)),
+                },
+            ),
+        ]))
+        .await
+    else {
+        panic!("expected per-bucket failures")
+    };
+    assert!(matches!(results[&a], OffsetCommitOutcome::Committed));
+    assert!(matches!(results[&b], OffsetCommitOutcome::Rejected(_)));
+    let saved = admin
+        .get_consumer_offsets(&group, &[a.clone(), b.clone()])
+        .await
+        .unwrap();
+    assert_eq!(saved[&a], Some(OffsetAndMetadata::new(5)));
+    assert_eq!(saved[&b], None);
+    let descriptor = admin
+        .get_table_info(&first)
+        .await
+        .unwrap()
+        .to_table_descriptor()
+        .unwrap();
+    admin.drop_table(&first, false).await.unwrap();
+    admin
+        .create_table(&first, &descriptor, false)
+        .await
+        .unwrap();
+    let replacement = admin.get_table_info(&first).await.unwrap().table_id;
+    assert_ne!(replacement, a.table_id());
+    assert!(
+        scanner
+            .register_table(&first)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("recreated")
+    );
+    scanner.unsubscribe(&a).await.unwrap();
+    assert!(scanner.commit_sync().await.unwrap().is_empty());
+    assert_eq!(
+        scanner.register_table(&first).await.unwrap().table_id,
+        replacement
+    );
+    admin.drop_table(&first, false).await.unwrap();
+    admin.drop_table(&second, false).await.unwrap();
+    connection.close(Duration::from_secs(10)).await.unwrap();
+}
+
+#[tokio::test]
 async fn original_scanner_commits_after_offsets_owner_stops() {
     use fluss_test_cluster::FlussTestingClusterBuilder;
 

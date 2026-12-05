@@ -1797,11 +1797,23 @@ class Connection {
 
     bool Available() const;
 
+    /// Scans manually assigned buckets across tables. Each poll retains its source schema.
+    Result CreateMultiTableLogScanner(const std::vector<TablePath>& tables, LogScanner& out);
+    Result CreateMultiTableLogScanner(const std::vector<TablePath>& tables,
+                                      const ConsumerGroupOptions& group, LogScanner& out);
+    Result CreateMultiTableRecordBatchLogScanner(const std::vector<TablePath>& tables,
+                                                 RecordBatchLogScanner& out);
+    Result CreateMultiTableRecordBatchLogScanner(const std::vector<TablePath>& tables,
+                                                 const ConsumerGroupOptions& group,
+                                                 RecordBatchLogScanner& out);
     Result GetAdmin(Admin& out);
     Result GetTable(const TablePath& table_path, Table& out);
 
    private:
     void Destroy() noexcept;
+    Result DoCreateMultiTableScanner(const std::vector<TablePath>& tables,
+                                     const ConsumerGroupOptions* group, bool batch,
+                                     LogScanner& out);
     ffi::Connection* conn_{nullptr};
 };
 
@@ -2358,6 +2370,9 @@ class PrefixLookuper {
 
 class LogScanner {
    public:
+    /// Removes a table-qualified bucket from a multi-table scanner without committing it.
+    Result Unsubscribe(const TableBucket& bucket);
+
     LogScanner() noexcept;
     ~LogScanner() noexcept;
 
@@ -2368,10 +2383,14 @@ class LogScanner {
 
     bool Available() const;
 
+    /// Seeks one table-qualified bucket on a multi-table scanner.
+    Result Subscribe(const TableBucket& bucket, int64_t start_offset);
     /// Commits current next positions. Process all returned records first.
     OffsetCommitResult CommitSync();
     /// Resolves this group's positions on poll. Buckets without a commit start at earliest.
     Result SubscribeFromCommitted(const std::vector<TableBucket>& buckets);
+    /// Registers a table for subscription on a multi-table scanner.
+    Result RegisterTable(const TablePath& path, int64_t& table_id);
     /// Waits for pending commits up to the group timeout.
     /// Use CommitSync() before Close() to confirm the final positions.
     Result Close();
@@ -2397,6 +2416,7 @@ class LogScanner {
    private:
     friend class Table;
     friend class TableScan;
+    friend class Connection;
     friend class RecordBatchLogScanner;
     LogScanner(ffi::LogScanner* scanner) noexcept;
 
@@ -2433,6 +2453,9 @@ class LogScanner {
 /// Use this type for unbounded batch polling, or move it into a bounded reader.
 class RecordBatchLogScanner {
    public:
+    /// Removes a table-qualified bucket from a multi-table scanner without committing it.
+    Result Unsubscribe(const TableBucket& bucket);
+
     RecordBatchLogScanner() noexcept;
     ~RecordBatchLogScanner() noexcept;
 
@@ -2443,6 +2466,8 @@ class RecordBatchLogScanner {
 
     bool Available() const;
 
+    Result Subscribe(const TableBucket& bucket, int64_t start_offset);
+    Result RegisterTable(const TablePath& path, int64_t& table_id);
     /// See LogScanner for offset, callback and close semantics.
     OffsetCommitResult CommitSync();
     Result SubscribeFromCommitted(const std::vector<TableBucket>& buckets);
@@ -2470,6 +2495,7 @@ class RecordBatchLogScanner {
 
    private:
     friend class TableScan;
+    friend class Connection;
     explicit RecordBatchLogScanner(ffi::LogScanner* scanner) noexcept;
 
     /// Transfers this scanner into a reader bounded by per-bucket offset ranges,
