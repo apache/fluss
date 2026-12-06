@@ -1651,14 +1651,14 @@ impl LogFetcher {
             Arc::new(SecurityTokenManager::new(conns.clone(), metadata.clone()));
 
         // Subscribe to credentials updates and pass to remote log downloader
-        let credentials_rx = security_token_manager.subscribe();
+        let credentials = security_token_manager.subscribe_for_download();
 
         let remote_log_downloader = Arc::new(RemoteLogDownloader::new(
             tmp_dir,
             config.scanner_remote_log_prefetch_num,
             config.remote_file_download_thread_num,
             config.scanner_remote_log_read_concurrency,
-            credentials_rx,
+            credentials,
             Arc::clone(&metrics),
         )?);
 
