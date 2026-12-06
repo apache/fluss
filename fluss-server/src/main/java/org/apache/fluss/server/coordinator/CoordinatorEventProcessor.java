@@ -2025,8 +2025,8 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
 
             // 2. execute rebalance plan.
             Map<TableBucket, RebalancePlanForBucket> executePlan = rebalanceTask.getExecutePlan();
+            rebalanceManager.persistRebalanceTask(rebalanceTask);
             assignmentPersistenceByBucket.clear();
-            zooKeeperClient.registerRebalanceTask(rebalanceTask);
             rebalanceManager.registerRebalance(rebalanceTask.getRebalanceId(), executePlan);
         } catch (Exception e) {
             throw new RebalanceFailureException(

@@ -611,7 +611,13 @@ class CoordinatorRebalanceTest extends CoordinatorEventProcessorTestBase {
                 () -> {
                     assertThat(rebalanceStatus(bucket)).isEqualTo(RebalanceStatus.COMPLETED);
                     assertThat(hasInProgressRebalance()).isFalse();
-                    assertThat(zookeeperClient.getRebalanceTask().get().getRebalanceStatus())
+                    assertThat(
+                                    zookeeperClient
+                                            .getRebalanceTaskDataWithVersion()
+                                            .get()
+                                            .data()
+                                            .getRemoteTaskHandle()
+                                            .getStatus())
                             .isEqualTo(RebalanceStatus.COMPLETED);
                 });
         assertThat(zookeeperClient.getTableAssignment(tableId).get().getBucketAssignment(0))
