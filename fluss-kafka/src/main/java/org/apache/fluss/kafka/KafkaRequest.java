@@ -18,6 +18,7 @@
 package org.apache.fluss.kafka;
 
 import org.apache.fluss.kafka.security.KafkaSaslConnection;
+import org.apache.fluss.rpc.netty.server.RequestsMetrics;
 import org.apache.fluss.rpc.netty.server.RpcRequest;
 import org.apache.fluss.rpc.protocol.RequestType;
 import org.apache.fluss.security.acl.FlussPrincipal;
@@ -35,6 +36,8 @@ import org.apache.kafka.common.requests.AbstractRequest;
 import org.apache.kafka.common.requests.AbstractResponse;
 import org.apache.kafka.common.requests.RequestHeader;
 import org.apache.kafka.common.requests.ResponseHeader;
+
+import javax.annotation.Nullable;
 
 import java.nio.ByteBuffer;
 import java.util.Map;
@@ -64,6 +67,8 @@ public class KafkaRequest implements RpcRequest {
     private final AtomicBoolean bufferReleased = new AtomicBoolean();
     private volatile boolean cancelled = false;
     private volatile boolean closeConnectionAfterResponse;
+    // set once by the decoder before the request is queued
+    @Nullable private volatile RequestsMetrics.Metrics metrics;
 
     /** Creates a request that snapshots identity from the supplied connection security state. */
     protected KafkaRequest(
@@ -100,6 +105,16 @@ public class KafkaRequest implements RpcRequest {
         if (bufferReleased.compareAndSet(false, true)) {
             ReferenceCountUtil.safeRelease(buffer);
         }
+    }
+
+    @Nullable
+    @Override
+    public RequestsMetrics.Metrics getMetrics() {
+        return metrics;
+    }
+
+    void setMetrics(@Nullable RequestsMetrics.Metrics metrics) {
+        this.metrics = metrics;
     }
 
     public ApiKeys apiKey() {

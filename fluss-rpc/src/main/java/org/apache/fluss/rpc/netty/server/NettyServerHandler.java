@@ -138,6 +138,7 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
                             authenticator.isCompleted() ? authenticator.createPrincipal() : null,
                             ((InetSocketAddress) ctx.channel().remoteAddress()).getAddress(),
                             future);
+            resolveMetrics(request);
 
             // Reject requests from inactive connections before they enter the request queue. Lazy
             // requests retain the underlying ByteBuf and rely on the request processor to release
@@ -346,8 +347,16 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
                         requestEndTimeMs);
     }
 
+    private void resolveMetrics(FlussRequest request) {
+        try {
+            request.setMetrics(requestsMetrics.getMetrics(request).orElse(null));
+        } catch (Throwable t) {
+            logMetricsFailure("Failed to resolve request metrics.", t);
+        }
+    }
+
     private Optional<RequestsMetrics.Metrics> getMetrics(FlussRequest request) {
-        return Optional.ofNullable(requestsMetrics.getMetrics(request));
+        return Optional.ofNullable(request.getMetrics());
     }
 
     @VisibleForTesting

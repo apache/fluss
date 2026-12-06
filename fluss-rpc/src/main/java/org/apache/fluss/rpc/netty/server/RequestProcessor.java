@@ -38,7 +38,6 @@ final class RequestProcessor implements Runnable {
     private final RequestChannel requestChannel;
     private final CompletableFuture<Void> shutdownComplete = new CompletableFuture<>();
     private final RequestHandler<?>[] requestHandlers;
-    private final RequestsMetrics requestsMetrics;
     private final Clock clock;
 
     private volatile boolean isRunning;
@@ -47,15 +46,8 @@ final class RequestProcessor implements Runnable {
             int processorId,
             RequestChannel requestChannel,
             RpcGatewayService service,
-            RequestHandler<?>[] requestHandlers,
-            RequestsMetrics requestsMetrics) {
-        this(
-                processorId,
-                requestChannel,
-                service,
-                requestHandlers,
-                requestsMetrics,
-                SystemClock.getInstance());
+            RequestHandler<?>[] requestHandlers) {
+        this(processorId, requestChannel, service, requestHandlers, SystemClock.getInstance());
     }
 
     @VisibleForTesting
@@ -64,13 +56,11 @@ final class RequestProcessor implements Runnable {
             RequestChannel requestChannel,
             RpcGatewayService service,
             RequestHandler<?>[] requestHandlers,
-            RequestsMetrics requestsMetrics,
             Clock clock) {
         this.processorId = processorId;
         this.service = service;
         this.requestChannel = requestChannel;
         this.requestHandlers = requestHandlers;
-        this.requestsMetrics = requestsMetrics;
         this.clock = clock;
         this.isRunning = true;
     }
@@ -88,10 +78,7 @@ final class RequestProcessor implements Runnable {
                     completeShutdown();
                 } else {
                     long startNanos = clock.nanoseconds();
-                    RequestsMetrics.Metrics metrics =
-                            request instanceof FlussRequest
-                                    ? requestsMetrics.getMetrics((FlussRequest) request)
-                                    : null;
+                    RequestsMetrics.Metrics metrics = request.getMetrics();
                     LOG.debug(
                             "Request processor {} on server {} processing request {}.",
                             processorId,

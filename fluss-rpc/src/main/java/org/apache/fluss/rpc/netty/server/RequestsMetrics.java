@@ -178,7 +178,8 @@ public class RequestsMetrics {
         return Optional.ofNullable(metricsByRequest.get(requestName));
     }
 
-    Metrics getMetrics(FlussRequest request) {
+    /** Returns the metrics registered for the type of the given Fluss request. */
+    Optional<Metrics> getMetrics(FlussRequest request) {
         boolean isFromFollower = false;
         boolean isHistorical = false;
         ApiMessage requestMessage = request.getMessage();
@@ -193,7 +194,7 @@ public class RequestsMetrics {
         }
         String requestName =
                 toRequestName(ApiKeys.forId(request.getApiKey()), isFromFollower, isHistorical);
-        return metricsByRequest.get(requestName);
+        return getMetrics(requestName);
     }
 
     /** A class wrapping all registered metrics for a given request type. */

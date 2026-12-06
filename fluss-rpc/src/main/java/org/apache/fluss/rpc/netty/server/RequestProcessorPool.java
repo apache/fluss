@@ -68,12 +68,7 @@ final class RequestProcessorPool {
             // same channel processed serializable
             int processorIndex = processorIndexOffset + i;
             processors[i] =
-                    new RequestProcessor(
-                            processorIndex,
-                            requestChannel,
-                            service,
-                            requestHandlers,
-                            requestsMetrics);
+                    new RequestProcessor(processorIndex, requestChannel, service, requestHandlers);
             requestsMetrics.gauge(
                     PROCESSOR_INDEX,
                     String.valueOf(processorIndex),
