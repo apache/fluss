@@ -242,7 +242,8 @@ public class TableBucketStateMachine {
                 (tableBucket, electionResult) ->
                         leaderAndIsrsToUpdate.put(tableBucket, electionResult.leaderAndIsr));
         Set<TableBucket> updatedBuckets =
-                batchUpdateLeaderAndIsrWithFallback(leaderAndIsrsToUpdate);
+                batchUpdateLeaderAndIsrWithFallback(
+                        zooKeeperClient, coordinatorContext, leaderAndIsrsToUpdate);
 
         for (TableBucket tableBucket : updatedBuckets) {
             ElectionResult electionResult = electionResults.get(tableBucket);
@@ -264,7 +265,14 @@ public class TableBucketStateMachine {
         }
     }
 
-    private Set<TableBucket> batchUpdateLeaderAndIsrWithFallback(
+    /**
+     * Writes the LeaderAndIsr of each bucket to ZooKeeper and returns the buckets that were
+     * written. A batch spans several ZooKeeper transactions, so a failed batch may have committed
+     * some buckets; they are retried one by one, stopping once the coordinator is fenced.
+     */
+    static Set<TableBucket> batchUpdateLeaderAndIsrWithFallback(
+            ZooKeeperClient zooKeeperClient,
+            CoordinatorContext coordinatorContext,
             Map<TableBucket, LeaderAndIsr> leaderAndIsrs) {
         Set<TableBucket> updatedBuckets = new HashSet<>();
         if (leaderAndIsrs.isEmpty()) {
@@ -280,12 +288,11 @@ public class TableBucketStateMachine {
             if (ExceptionUtils.findThrowable(e, KeeperException.BadVersionException.class)
                     .isPresent()) {
                 LOG.error(
-                        "Aborted batch LeaderAndIsr update during controlled shutdown because the coordinator was fenced.",
-                        e);
+                        "Aborted batch LeaderAndIsr update because the coordinator was fenced.", e);
                 return updatedBuckets;
             }
             LOG.warn(
-                    "Failed to batch update LeaderAndIsr for {} buckets during controlled shutdown. Falling back to individual updates.",
+                    "Failed to batch update LeaderAndIsr for {} buckets. Falling back to individual updates.",
                     leaderAndIsrs.size(),
                     e);
         }
@@ -301,13 +308,13 @@ public class TableBucketStateMachine {
                 if (ExceptionUtils.findThrowable(e, KeeperException.BadVersionException.class)
                         .isPresent()) {
                     LOG.error(
-                            "Stopped individual LeaderAndIsr updates during controlled shutdown because the coordinator was fenced.",
+                            "Stopped individual LeaderAndIsr updates because the coordinator was fenced.",
                             e);
                     break;
                 }
                 LOG.error(
-                        "Failed to update bucket LeaderAndIsr for table bucket {} during controlled shutdown.",
-                        stringifyBucket(entry.getKey()),
+                        "Failed to update bucket LeaderAndIsr for table bucket {}.",
+                        entry.getKey(),
                         e);
             }
         }
