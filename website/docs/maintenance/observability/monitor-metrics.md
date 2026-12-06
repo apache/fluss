@@ -1141,6 +1141,8 @@ Since Fluss 1.1, the latency P99 and cumulative write stall metrics use the name
 
 These metrics use Sum aggregation to show the total value across all buckets of a table, providing an overall view of table-level I/O and storage operations.
 
+Block cache hits and misses count this table's own lookups, even when <code>kv.rocksdb.shared-block-cache.size</code> makes the cache shared by the whole server. When <code>kv.rocksdb.block.cache-index-and-filter-blocks</code> is false (the default), table readers hold unpartitioned index and filter blocks outside the cache, so the index and filter counters stay near 0; partitions of partitioned indexes and filters are still counted.
+
 <table class="table table-bordered">
   <thead>
     <tr>
@@ -1153,8 +1155,8 @@ These metrics use Sum aggregation to show the total value across all buckets of 
   </thead>
   <tbody>
     <tr>
-      <th rowspan="5"><strong>tabletserver</strong></th>
-      <td rowspan="5">table</td>
+      <th rowspan="11"><strong>tabletserver</strong></th>
+      <td rowspan="11">table</td>
       <td>rocksdbBytesReadTotal</td>
       <td>Total bytes read across all buckets of this table. This includes both user reads and internal reads (e.g., compaction reads).</td>
       <td>Gauge</td>
@@ -1177,6 +1179,36 @@ These metrics use Sum aggregation to show the total value across all buckets of 
     <tr>
       <td>rocksdbCompactionBytesWrittenTotal</td>
       <td>Total compaction bytes written across all buckets of this table. This represents the amount of data written during compaction operations.</td>
+      <td>Gauge</td>
+    </tr>
+    <tr>
+      <td>rocksdbBlockCacheDataHitTotal</td>
+      <td>Total data block lookups of this table served by the block cache.</td>
+      <td>Gauge</td>
+    </tr>
+    <tr>
+      <td>rocksdbBlockCacheDataMissTotal</td>
+      <td>Total data block lookups of this table that missed the block cache.</td>
+      <td>Gauge</td>
+    </tr>
+    <tr>
+      <td>rocksdbBlockCacheIndexHitTotal</td>
+      <td>Total index block lookups of this table served by the block cache.</td>
+      <td>Gauge</td>
+    </tr>
+    <tr>
+      <td>rocksdbBlockCacheIndexMissTotal</td>
+      <td>Total index block lookups of this table that missed the block cache.</td>
+      <td>Gauge</td>
+    </tr>
+    <tr>
+      <td>rocksdbBlockCacheFilterHitTotal</td>
+      <td>Total filter block lookups of this table served by the block cache.</td>
+      <td>Gauge</td>
+    </tr>
+    <tr>
+      <td>rocksdbBlockCacheFilterMissTotal</td>
+      <td>Total filter block lookups of this table that missed the block cache.</td>
       <td>Gauge</td>
     </tr>
   </tbody>

@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.metrics.group;
 
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
@@ -35,11 +36,14 @@ import org.apache.fluss.server.kv.rocksdb.RocksDBStatistics;
 import org.apache.fluss.server.kv.rocksdb.RocksDBStatisticsRegistry;
 import org.apache.fluss.server.utils.ResourceGuard;
 
+import io.github.fluss_contrib.rocksdb.FlushOptions;
 import io.github.fluss_contrib.rocksdb.HistogramType;
 import io.github.fluss_contrib.rocksdb.Statistics;
 import io.github.fluss_contrib.rocksdb.TickerType;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 
 import java.io.File;
@@ -213,10 +217,111 @@ class TableMetricGroupTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testBlockCacheHitsAndMissesByBlockType(
+            boolean cacheIndexAndFilterBlocks, @TempDir File directory) throws Exception {
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.KV_CACHE_INDEX_AND_FILTER_BLOCKS, cacheIndexAndFilterBlocks);
+        TableMetricGroup group = newKvTableMetricGroup();
+        try (RocksDBKv kv = createKv(directory, conf, new RocksDBStatisticsRegistry())) {
+            registerStatistics(group, kv);
+            writeFlushAndReadTwice(kv);
+
+            Statistics statistics = kv.getStatistics();
+            assertThat(gaugeValue(group, MetricNames.ROCKSDB_BLOCK_CACHE_DATA_MISS_TOTAL))
+                    .isPositive()
+                    .isEqualTo(statistics.getTickerCount(TickerType.BLOCK_CACHE_DATA_MISS));
+            assertThat(gaugeValue(group, MetricNames.ROCKSDB_BLOCK_CACHE_DATA_HIT_TOTAL))
+                    .isPositive()
+                    .isEqualTo(statistics.getTickerCount(TickerType.BLOCK_CACHE_DATA_HIT));
+            long indexLookups =
+                    gaugeValue(group, MetricNames.ROCKSDB_BLOCK_CACHE_INDEX_HIT_TOTAL)
+                            + gaugeValue(group, MetricNames.ROCKSDB_BLOCK_CACHE_INDEX_MISS_TOTAL);
+            long filterLookups =
+                    gaugeValue(group, MetricNames.ROCKSDB_BLOCK_CACHE_FILTER_HIT_TOTAL)
+                            + gaugeValue(group, MetricNames.ROCKSDB_BLOCK_CACHE_FILTER_MISS_TOTAL);
+            if (cacheIndexAndFilterBlocks) {
+                assertThat(indexLookups).isPositive();
+                assertThat(filterLookups).isPositive();
+            } else {
+                // Table readers hold unpartitioned index and filter blocks outside the cache.
+                assertThat(indexLookups).isZero();
+                assertThat(filterLookups).isZero();
+            }
+        } finally {
+            group.close();
+        }
+    }
+
+    @Test
+    void testBlockCacheMetricsAreZeroWithoutStatistics(@TempDir File directory) throws Exception {
+        TableMetricGroup group = newKvTableMetricGroup();
+        RocksDBResourceContainer container =
+                new RocksDBResourceContainer(new Configuration(), directory, false);
+        try (RocksDBKv kv =
+                new RocksDBKvBuilder(directory, container, container.getColumnOptions()).build()) {
+            assertThat(kv.getStatistics()).isNull();
+            registerStatistics(group, kv);
+            writeFlushAndReadTwice(kv);
+
+            assertThat(gaugeValue(group, MetricNames.ROCKSDB_BLOCK_CACHE_DATA_HIT_TOTAL)).isZero();
+            assertThat(gaugeValue(group, MetricNames.ROCKSDB_BLOCK_CACHE_DATA_MISS_TOTAL)).isZero();
+            assertThat(gaugeValue(group, MetricNames.ROCKSDB_BLOCK_CACHE_INDEX_HIT_TOTAL)).isZero();
+            assertThat(gaugeValue(group, MetricNames.ROCKSDB_BLOCK_CACHE_INDEX_MISS_TOTAL))
+                    .isZero();
+            assertThat(gaugeValue(group, MetricNames.ROCKSDB_BLOCK_CACHE_FILTER_HIT_TOTAL))
+                    .isZero();
+            assertThat(gaugeValue(group, MetricNames.ROCKSDB_BLOCK_CACHE_FILTER_MISS_TOTAL))
+                    .isZero();
+        } finally {
+            group.close();
+        }
+    }
+
+    private TableMetricGroup newKvTableMetricGroup() {
+        return new TableMetricGroup(
+                NOPMetricRegistry.INSTANCE,
+                TablePath.of("db", "table"),
+                true,
+                TestingMetricGroups.TABLET_SERVER_METRICS);
+    }
+
+    private void registerStatistics(TableMetricGroup group, RocksDBKv kv) {
+        group.addBucketMetricGroup(null, new TableBucket(1, 0))
+                .registerRocksDBStatistics(
+                        new RocksDBStatistics(
+                                kv.getDb(),
+                                kv.getStatistics(),
+                                kv.getResourceGuard(),
+                                kv.getDefaultColumnFamilyHandle(),
+                                kv.getBlockCache()));
+    }
+
+    /** Reads from an SST so the first read misses the block cache and the second hits it. */
+    private void writeFlushAndReadTwice(RocksDBKv kv) throws Exception {
+        for (byte i = 0; i < 10; i++) {
+            kv.put(new byte[] {i}, new byte[] {i});
+        }
+        try (FlushOptions flushOptions = new FlushOptions().setWaitForFlush(true)) {
+            kv.getDb().flush(flushOptions);
+        }
+        for (int round = 0; round < 2; round++) {
+            for (byte i = 0; i < 10; i++) {
+                assertThat(kv.get(new byte[] {i})).containsExactly(i);
+            }
+        }
+    }
+
     private RocksDBKv createKv(File directory, RocksDBStatisticsRegistry registry)
             throws Exception {
-        RocksDBResourceContainer container =
-                new RocksDBResourceContainer(new Configuration(), directory, true);
+        return createKv(directory, new Configuration(), registry);
+    }
+
+    private RocksDBKv createKv(
+            File directory, Configuration conf, RocksDBStatisticsRegistry registry)
+            throws Exception {
+        RocksDBResourceContainer container = new RocksDBResourceContainer(conf, directory, true);
         container.useSharedStatistics(registry.acquire(1));
         return new RocksDBKvBuilder(directory, container, container.getColumnOptions()).build();
     }
