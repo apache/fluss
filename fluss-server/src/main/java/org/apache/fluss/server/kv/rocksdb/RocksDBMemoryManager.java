@@ -20,6 +20,8 @@ package org.apache.fluss.server.kv.rocksdb;
 import io.github.fluss_contrib.rocksdb.Cache;
 import io.github.fluss_contrib.rocksdb.HyperClockCache;
 import io.github.fluss_contrib.rocksdb.WriteBufferManager;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
@@ -30,8 +32,10 @@ import java.util.Map;
 /** Owns one TabletServer's managed RocksDB memory for opening and live DB instances. */
 public final class RocksDBMemoryManager {
 
+    private static final Logger LOG = LoggerFactory.getLogger(RocksDBMemoryManager.class);
+
     private final long startupMaxSize;
-    private long maxSize;
+    private long requestedMaxSize;
     private long defaultBudget;
     private double writeBufferRatio;
     private final Map<Long, TableMemory> tables = new HashMap<>();
@@ -43,7 +47,7 @@ public final class RocksDBMemoryManager {
     /** Creates a manager with validated startup memory settings. */
     public RocksDBMemoryManager(long maxSize, long defaultBudget, double writeBufferRatio) {
         this.startupMaxSize = maxSize;
-        this.maxSize = maxSize;
+        this.requestedMaxSize = maxSize;
         this.defaultBudget = defaultBudget;
         this.writeBufferRatio = writeBufferRatio;
     }
@@ -51,11 +55,16 @@ public final class RocksDBMemoryManager {
     /** Applies validated server settings in one resize, bounded by the startup maximum. */
     public synchronized void reconfigure(
             long maxSize, long defaultBudget, double writeBufferRatio) {
-        long boundedMaxSize = Math.min(startupMaxSize, maxSize);
-        if (this.maxSize != boundedMaxSize
+        if (this.requestedMaxSize != maxSize && maxSize > startupMaxSize) {
+            LOG.warn(
+                    "Requested managed RocksDB memory maximum {} bytes exceeds the startup maximum; effective maximum is {} bytes.",
+                    maxSize,
+                    startupMaxSize);
+        }
+        if (this.requestedMaxSize != maxSize
                 || this.defaultBudget != defaultBudget
                 || this.writeBufferRatio != writeBufferRatio) {
-            this.maxSize = boundedMaxSize;
+            this.requestedMaxSize = maxSize;
             this.defaultBudget = defaultBudget;
             this.writeBufferRatio = writeBufferRatio;
             resize();
@@ -121,6 +130,7 @@ public final class RocksDBMemoryManager {
     }
 
     private void resize() {
+        long maxSize = Math.min(startupMaxSize, requestedMaxSize);
         long target = 0;
         for (TableMemory table : tables.values()) {
             long perTablet = table.budgetOverride == 0 ? defaultBudget : table.budgetOverride;

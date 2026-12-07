@@ -96,10 +96,6 @@ class RocksDBManagedMemoryITCase {
         byte[] payload = new byte[32 * 1024];
         new Random(5318).nextBytes(payload);
         kv.put(key(0), payload);
-        long reservation = value(metrics, MetricNames.ROCKSDB_SHARED_WRITE_BUFFER_USAGE);
-        assertThat(reservation).isPositive();
-        assertThat(value(metrics, MetricNames.ROCKSDB_SHARED_BLOCK_CACHE_USAGE))
-                .isGreaterThanOrEqualTo(reservation);
         for (int i = 1; i < 2 * KEYS_PER_READ; i++) {
             kv.put(key(i), payload);
         }
@@ -112,10 +108,6 @@ class RocksDBManagedMemoryITCase {
         assertThat(Long.parseLong(cacheStats.get("bytes.block-based-table-reader"))).isPositive();
         assertThat(Long.parseLong(cacheStats.get("bytes.file-metadata"))).isPositive();
         assertThat(Long.parseLong(cacheStats.get("bytes.filter-meta-block"))).isPositive();
-        assertThat(replica.getKvTablet().getRocksDBStatistics().getTableReadersMemoryUsage())
-                .isPositive();
-        assertThat(replica.getKvTablet().getRocksDBStatistics().getBlockCacheMemoryUsage())
-                .isZero();
         long initialBound = 8 * MIB + 256 * 1024;
         assertThat(cacheCharge(metrics)).isPositive().isLessThanOrEqualTo(initialBound);
 
@@ -134,10 +126,22 @@ class RocksDBManagedMemoryITCase {
         assertThat(kv.getDb().getLongProperty("rocksdb.cur-size-active-mem-table"))
                 .as("Active memtable after writing with the expanded WBM threshold")
                 .isBetween(5 * MIB, 12 * MIB);
-        assertThat(value(metrics, MetricNames.ROCKSDB_MEMORY_USAGE_TOTAL))
-                .isEqualTo(
-                        replica.getKvTablet().getRocksDBStatistics().getMemTableMemoryUsage()
-                                + cacheCharge(metrics));
+        kv.getDb().pauseBackgroundWork();
+        try {
+            long shared = value(metrics, MetricNames.ROCKSDB_SHARED_BLOCK_CACHE_USAGE);
+            long reserved = value(metrics, MetricNames.ROCKSDB_SHARED_WRITE_BUFFER_USAGE);
+            long memtable = replica.getKvTablet().getRocksDBStatistics().getMemTableMemoryUsage();
+            assertThat(shared - reserved).isPositive();
+            assertThat(reserved).isPositive();
+            assertThat(replica.getKvTablet().getRocksDBStatistics().getTableReadersMemoryUsage())
+                    .isPositive();
+            assertThat(replica.getKvTablet().getRocksDBStatistics().getBlockCacheMemoryUsage())
+                    .isZero();
+            assertThat(value(metrics, MetricNames.ROCKSDB_MEMORY_USAGE_TOTAL))
+                    .isEqualTo(memtable + shared - reserved);
+        } finally {
+            kv.getDb().continueBackgroundWork();
+        }
 
         ConfigOption<MemorySize> maxSize = ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE;
         ConfigOption<MemorySize> defaultBudget =
@@ -145,7 +149,23 @@ class RocksDBManagedMemoryITCase {
         ConfigOption<Double> ratio =
                 ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_WRITE_BUFFER_FLUSH_THRESHOLD_RATIO;
         long flushedBefore = stats.getTickerCount(TickerType.FLUSH_WRITE_BYTES);
-        alterServer(set(defaultBudget, "12mb"), set(ratio, "0.125"));
+        ConfigOption<MemorySize> limiter = ConfigOptions.KV_SHARED_RATE_LIMITER_BYTES_PER_SEC;
+        alterServer(set(defaultBudget, "12mb"), set(ratio, "0.125"), set(limiter, "17mb"));
+        Map<String, String> before =
+                CLUSTER.getCoordinatorServer().getZooKeeperClient().fetchEntityConfig();
+        assertThat(before)
+                .containsEntry(defaultBudget.key(), "12mb")
+                .containsEntry(limiter.key(), "17mb");
+        assertThatThrownBy(
+                        () ->
+                                alterServer(
+                                        set(defaultBudget, "13mb"),
+                                        set(limiter, "18mb"),
+                                        set(ratio, "NaN")))
+                .isInstanceOf(ConfigException.class)
+                .hasMessageContaining(ratio.key());
+        assertThat(CLUSTER.getCoordinatorServer().getZooKeeperClient().fetchEntityConfig())
+                .isEqualTo(before);
         awaitCapacity(metrics, 32, 4 * MIB);
         // Only W changes because the table still overrides the server budget.
         // The next write checks the reduced native threshold.
@@ -166,7 +186,7 @@ class RocksDBManagedMemoryITCase {
         assertThatThrownBy(() -> alterServer(set(maxSize, "0b")))
                 .isInstanceOf(ConfigException.class)
                 .hasMessageContaining(maxSize.key());
-        alterServer(reset(maxSize), reset(defaultBudget), reset(ratio));
+        alterServer(reset(maxSize), reset(defaultBudget), reset(ratio), reset(limiter));
         awaitCapacity(metrics, 9);
         assertThat(CLUSTER.waitAndGetLeaderReplica(bucket).getKvTablet().getRocksDBKv())
                 .isSameAs(kv);

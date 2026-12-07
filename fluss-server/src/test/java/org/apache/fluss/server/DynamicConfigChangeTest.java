@@ -610,6 +610,32 @@ public class DynamicConfigChangeTest {
     }
 
     @Test
+    void testExplicitManagedOverrideAndDisabledReset() throws Exception {
+        String key = ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE.key();
+        Configuration config = new Configuration();
+        config.setString(key, "0b");
+        DynamicConfigManager manager = createManager(config);
+        manager.startup();
+        AlterConfig reset = new AlterConfig(key, null, AlterConfigOpType.DELETE);
+        assertThatThrownBy(
+                        () ->
+                                manager.alterConfigs(
+                                        Arrays.asList(
+                                                new AlterConfig(key, "0b", AlterConfigOpType.SET),
+                                                reset)))
+                .isInstanceOf(ConfigException.class)
+                .hasMessageContaining(key);
+        assertThat(zookeeperClient.fetchEntityConfig()).isEmpty();
+        manager.alterConfigs(
+                Collections.singletonList(new AlterConfig(key, "8mb", AlterConfigOpType.SET)));
+        manager.alterConfigs(Collections.singletonList(reset));
+        assertThat(manager.describeConfigs())
+                .contains(
+                        new ConfigEntry(key, "0b", ConfigEntry.ConfigSource.INITIAL_SERVER_CONFIG));
+        assertThat(zookeeperClient.fetchEntityConfig()).isEmpty();
+    }
+
+    @Test
     void testDynamicSnapshotIntervalChange() throws Exception {
         Configuration configuration = new Configuration();
         configuration.set(ConfigOptions.KV_SNAPSHOT_INTERVAL, Duration.ofMinutes(10));
