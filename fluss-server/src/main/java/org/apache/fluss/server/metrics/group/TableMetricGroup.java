@@ -457,6 +457,24 @@ public class TableMetricGroup extends AbstractMetricGroup {
         gauge(
                 MetricNames.ROCKSDB_COMPACTION_BYTES_WRITTEN_TOTAL,
                 () -> tickerValues(TickerType.COMPACT_WRITE_BYTES).sum());
+        gauge(
+                MetricNames.ROCKSDB_BLOCK_CACHE_DATA_HIT_TOTAL,
+                () -> tickerValues(TickerType.BLOCK_CACHE_DATA_HIT).sum());
+        gauge(
+                MetricNames.ROCKSDB_BLOCK_CACHE_DATA_MISS_TOTAL,
+                () -> tickerValues(TickerType.BLOCK_CACHE_DATA_MISS).sum());
+        gauge(
+                MetricNames.ROCKSDB_BLOCK_CACHE_INDEX_HIT_TOTAL,
+                () -> tickerValues(TickerType.BLOCK_CACHE_INDEX_HIT).sum());
+        gauge(
+                MetricNames.ROCKSDB_BLOCK_CACHE_INDEX_MISS_TOTAL,
+                () -> tickerValues(TickerType.BLOCK_CACHE_INDEX_MISS).sum());
+        gauge(
+                MetricNames.ROCKSDB_BLOCK_CACHE_FILTER_HIT_TOTAL,
+                () -> tickerValues(TickerType.BLOCK_CACHE_FILTER_HIT).sum());
+        gauge(
+                MetricNames.ROCKSDB_BLOCK_CACHE_FILTER_MISS_TOTAL,
+                () -> tickerValues(TickerType.BLOCK_CACHE_FILTER_MISS).sum());
 
         // Fine-grained memory metrics - track memory usage by component type
         gauge(
