@@ -19,6 +19,7 @@ package org.apache.fluss.server.zk.data;
 
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.server.metadata.PartitionTombstone;
 import org.apache.fluss.server.zk.data.ZkData.PartitionZNode;
 import org.apache.fluss.server.zk.data.ZkData.SchemaZNode;
 import org.apache.fluss.server.zk.data.ZkData.TableZNode;
@@ -26,10 +27,42 @@ import org.apache.fluss.utils.types.Tuple2;
 
 import org.junit.jupiter.api.Test;
 
+import java.nio.charset.StandardCharsets;
+
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link org.apache.fluss.server.zk.data.ZkData}. */
 public class ZkDataTest {
+
+    @Test
+    void testPartitionTombstoneSerialization() {
+        PartitionTombstone deleted =
+                PartitionTombstone.EMPTY.withDeletedPartition(1).withDeletedPartition(1L << 40);
+        byte[] json = ZkData.PartitionTombstoneZNode.encode(deleted);
+        assertThat(new String(json, StandardCharsets.UTF_8))
+                .contains("\"deletedPartitionIdsBitmap\"");
+        assertThat(ZkData.PartitionTombstoneZNode.decode(json).isTombstoned(1L << 40)).isTrue();
+        assertThat(ZkData.PartitionTombstoneZNode.decode(json)).isEqualTo(deleted);
+        assertThat(PartitionTombstone.fromBitmapBytes(deleted.toBitmapBytes())).isEqualTo(deleted);
+        assertThat(
+                        ZkData.PartitionTombstoneZNode.decode(
+                                ZkData.PartitionTombstoneZNode.encode(PartitionTombstone.EMPTY)))
+                .isEqualTo(PartitionTombstone.EMPTY);
+        assertThat(PartitionTombstone.EMPTY.isTombstoned(1)).isFalse();
+        assertThat(ZkData.PartitionTombstoneZNode.path(TablePath.of("db", "t"), 42))
+                .isEqualTo("/metadata/databases/db/tables/t/partition_tombstone-42");
+    }
+
+    @Test
+    void testMissingPartitionTombstoneBitmapHasContext() {
+        assertThatThrownBy(
+                        () ->
+                                ZkData.PartitionTombstoneZNode.decode(
+                                        "{}".getBytes(StandardCharsets.UTF_8)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("deletedPartitionIdsBitmap");
+    }
 
     @Test
     void testParseTablePath() {

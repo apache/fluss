@@ -1133,6 +1133,9 @@ message PbTableMetadata {
   // UPDATE_METADATA v1: a deletion applies only to the table instance identified by table_id.
   // Version 0 uses a sentinel table_id or table_path instead.
   optional bool deleted = 11;
+
+  // Internal deleted-partition baseline; serialized empty bitmap differs from absent.
+  optional bytes deleted_partition_ids_bitmap = 12;
 }
 
 message PbPartitionMetadata {

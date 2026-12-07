@@ -292,6 +292,8 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
 
                     ServerTablePropertyCache.Builder tableProperties =
                             tablePropertyCache.toBuilder();
+                    Map<Long, PartitionTombstone> partitionTombstones =
+                            new HashMap<>(currentSnapshot.getPartitionTombstones());
                     Set<TablePath> removedTablePaths = new HashSet<>();
                     for (TableMetadata tableMetadata : clusterMetadata.getTableMetadataList()) {
                         TableInfo tableInfo = tableMetadata.getTableInfo();
@@ -306,6 +308,7 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                                 deletedTableIds.add(removedTableId);
                                 bucketCountEpochByTableId.remove(removedTableId);
                                 tableProperties.remove(removedTableId);
+                                partitionTombstones.remove(removedTableId);
                             }
                         } else if (tableMetadata.isDeleted()) {
                             TablePath deletedPath =
@@ -319,7 +322,17 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                             deletedTableIds.add(tableId);
                             bucketCountEpochByTableId.remove(tableId);
                             tableProperties.remove(tableId);
+                            partitionTombstones.remove(tableId);
                         } else {
+                            if (tableId < tableIdByPath.getOrDefault(tablePath, tableId)) {
+                                continue;
+                            }
+                            if (tableMetadata.getPartitionTombstone() != null) {
+                                partitionTombstones.merge(
+                                        tableId,
+                                        tableMetadata.getPartitionTombstone(),
+                                        PartitionTombstone::union);
+                            }
                             // Ignore an older UpdateMetadata to prevent an older bucket
                             // layout (ALTER bucket.num) from replacing a newer one.
                             long newEpoch = tableInfo.getBucketCountEpoch();
@@ -338,6 +351,7 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                             Long previousId = tableIdByPath.put(tablePath, tableId);
                             if (previousId != null && previousId != tableId) {
                                 tableProperties.remove(previousId);
+                                partitionTombstones.remove(previousId);
                                 bucketMetadataMapForTables.remove(previousId);
                                 bucketCountEpochByTableId.remove(previousId);
                                 removedTablePaths.add(tablePath);
@@ -438,7 +452,8 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                                     bucketMetadataMapForTables,
                                     bucketMetadataMapForPartitions,
                                     partitionBucketCounts,
-                                    bucketCountEpochByTableId);
+                                    bucketCountEpochByTableId,
+                                    partitionTombstones);
                     tablePropertyCache = tableProperties.build();
                     serverMetadataSnapshot = newSnapshot;
                     return deletedTableIds;
@@ -458,6 +473,7 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                             new ServerMetadataSnapshot(
                                     coordinatorServer,
                                     aliveTabletServers,
+                                    Collections.emptyMap(),
                                     Collections.emptyMap(),
                                     Collections.emptyMap(),
                                     Collections.emptyMap(),
@@ -501,7 +517,10 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
 
                     // Get current snapshot
                     ServerMetadataSnapshot currentSnapshot = serverMetadataSnapshot;
-
+                    if (tableId
+                            < currentSnapshot.getTableIdByPath().getOrDefault(tablePath, tableId)) {
+                        return;
+                    }
                     // Ignore an older UpdateMetadata for this table to prevent it from
                     // overwriting newer state when messages arrive out of order.
                     long newEpoch = tableInfo.getBucketCountEpoch();
@@ -524,8 +543,12 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                             tablePropertyCache.toBuilder();
                     Long previousId = tableIdByPath.put(tablePath, tableId);
                     boolean tableIdChanged = previousId != null && previousId != tableId;
+                    Map<Long, PartitionTombstone> partitionTombstones =
+                            currentSnapshot.getPartitionTombstones();
                     if (tableIdChanged) {
                         tableProperties.remove(previousId);
+                        partitionTombstones = new HashMap<>(partitionTombstones);
+                        partitionTombstones.remove(previousId);
                         bucketMetadataMapForTables.remove(previousId);
                     }
                     tableProperties.update(tableId, tableInfo.getProperties());
@@ -576,7 +599,8 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                                     bucketMetadataMapForTables,
                                     bucketMetadataMapForPartitions,
                                     partitionBucketCounts,
-                                    bucketCountEpochByTableId);
+                                    bucketCountEpochByTableId,
+                                    partitionTombstones);
                     tablePropertyCache = tableProperties.build();
                     serverMetadataSnapshot = newSnapshot;
                 });
@@ -676,7 +700,8 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                                     bucketMetadataMapForTables,
                                     bucketMetadataMapForPartitions,
                                     partitionBucketCounts,
-                                    currentSnapshot.getBucketCountEpochByTableId());
+                                    currentSnapshot.getBucketCountEpochByTableId(),
+                                    currentSnapshot.getPartitionTombstones());
                     serverMetadataSnapshot = newSnapshot;
                 });
     }

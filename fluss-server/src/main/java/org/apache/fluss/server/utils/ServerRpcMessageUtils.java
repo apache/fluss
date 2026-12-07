@@ -227,6 +227,7 @@ import org.apache.fluss.server.log.FilterInfo;
 import org.apache.fluss.server.metadata.BucketMetadata;
 import org.apache.fluss.server.metadata.ClusterMetadata;
 import org.apache.fluss.server.metadata.PartitionMetadata;
+import org.apache.fluss.server.metadata.PartitionTombstone;
 import org.apache.fluss.server.metadata.ServerInfo;
 import org.apache.fluss.server.metadata.TableMetadata;
 import org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetAndMetadata;
@@ -569,7 +570,7 @@ public class ServerRpcMessageUtils {
 
         List<PbTableMetadata> pbTableMetadataList = new ArrayList<>();
         tableMetadataList.forEach(
-                tableMetadata -> pbTableMetadataList.add(toPbTableMetadata(tableMetadata)));
+                tableMetadata -> pbTableMetadataList.add(toPbTableMetadata(tableMetadata, false)));
 
         List<PbPartitionMetadata> pbPartitionMetadataList = new ArrayList<>();
         partitionMetadataList.forEach(
@@ -618,7 +619,7 @@ public class ServerRpcMessageUtils {
 
         List<PbTableMetadata> pbTableMetadataList = new ArrayList<>();
         tableMetadataList.forEach(
-                tableMetadata -> pbTableMetadataList.add(toPbTableMetadata(tableMetadata)));
+                tableMetadata -> pbTableMetadataList.add(toPbTableMetadata(tableMetadata, true)));
 
         List<PbPartitionMetadata> pbPartitionMetadataList = new ArrayList<>();
         partitionMetadataList.forEach(
@@ -689,7 +690,8 @@ public class ServerRpcMessageUtils {
                 coordinatorServer, aliveTabletServers, tableMetadataList, partitionMetadataList);
     }
 
-    private static PbTableMetadata toPbTableMetadata(TableMetadata tableMetadata) {
+    private static PbTableMetadata toPbTableMetadata(
+            TableMetadata tableMetadata, boolean internal) {
         TableInfo tableInfo = tableMetadata.getTableInfo();
         PbTableMetadata pbTableMetadata =
                 new PbTableMetadata()
@@ -710,6 +712,10 @@ public class ServerRpcMessageUtils {
                 toPbBucketMetadata(tableMetadata.getBucketMetadataList()));
         if (tableMetadata.isDeleted() && tableInfo.getTableId() != TableMetadata.DELETED_TABLE_ID) {
             pbTableMetadata.setDeleted(true);
+        }
+        if (internal && tableMetadata.getPartitionTombstone() != null) {
+            pbTableMetadata.setDeletedPartitionIdsBitmap(
+                    tableMetadata.getPartitionTombstone().toBitmapBytes());
         }
         return pbTableMetadata;
     }
@@ -794,7 +800,11 @@ public class ServerRpcMessageUtils {
         return new TableMetadata(
                 tableInfo,
                 bucketMetadata,
-                pbTableMetadata.hasDeleted() && pbTableMetadata.isDeleted());
+                pbTableMetadata.hasDeleted() && pbTableMetadata.isDeleted(),
+                pbTableMetadata.hasDeletedPartitionIdsBitmap()
+                        ? PartitionTombstone.fromBitmapBytes(
+                                pbTableMetadata.getDeletedPartitionIdsBitmap())
+                        : null);
     }
 
     private static BucketMetadata toBucketMetadata(PbBucketMetadata pbBucketMetadata) {

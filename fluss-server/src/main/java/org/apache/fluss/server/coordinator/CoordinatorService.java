@@ -1114,7 +1114,8 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
 
         TablePath tablePath = currentTable.getTablePath();
         try {
-            metadataManager.dropPartition(tablePath, historicalPartitionSpec(updatedTable), true);
+            metadataManager.dropPartition(
+                    currentTable, historicalPartitionSpec(updatedTable), true);
         } catch (Exception e) {
             throw historicalPartitionDisableException(tablePath, e);
         }
@@ -1415,7 +1416,7 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         authorizeTable(OperationType.WRITE, tablePath);
 
         DropPartitionResponse response = new DropPartitionResponse();
-        TableRegistration table = metadataManager.getTableRegistration(tablePath);
+        TableInfo table = metadataManager.getTable(tablePath);
         if (!table.isPartitioned()) {
             throw new TableNotPartitionedException(
                     "Only partitioned table support drop partition.");
@@ -1423,9 +1424,9 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
 
         // first, validate the partition spec.
         PartitionSpec partitionSpec = getPartitionSpec(request.getPartitionSpec());
-        validatePartitionSpec(tablePath, table.partitionKeys, partitionSpec, false);
+        validatePartitionSpec(tablePath, table.getPartitionKeys(), partitionSpec, false);
         ResolvedPartitionSpec partitionToDrop =
-                ResolvedPartitionSpec.fromPartitionSpec(table.partitionKeys, partitionSpec);
+                ResolvedPartitionSpec.fromPartitionSpec(table.getPartitionKeys(), partitionSpec);
         if (table.getTableConfig().isHistoricalPartitionEnabled()
                 && HISTORICAL_PARTITION_VALUE.equals(partitionToDrop.getPartitionName())) {
             throw new InvalidPartitionException(
@@ -1433,7 +1434,7 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
                             + "dropped manually.");
         }
 
-        metadataManager.dropPartition(tablePath, partitionToDrop, request.isIgnoreIfNotExists());
+        metadataManager.dropPartition(table, partitionToDrop, request.isIgnoreIfNotExists());
         return CompletableFuture.completedFuture(response);
     }
 
