@@ -184,7 +184,7 @@ public class RocksDBResourceContainer implements AutoCloseable {
             @Nullable Cache sharedBlockCache,
             @Nullable WriteBufferManager sharedWriteBufferManager,
             @Nullable PrefixLayout prefixLayout) {
-        validateConfiguration(configuration, prefixLayout != null);
+        validateConfiguration(configuration);
         this.prefixLayout = prefixLayout;
         this.configuration = configuration;
 
@@ -203,16 +203,12 @@ public class RocksDBResourceContainer implements AutoCloseable {
 
     /** Validates metadata options before allocating RocksDB resources. */
     public static void validateConfiguration(ReadableConfig configuration) {
-        validateConfiguration(configuration, false);
-    }
-
-    private static void validateConfiguration(ReadableConfig configuration, boolean prefixBloom) {
         if (configuration.get(ConfigOptions.KV_PARTITIONED_INDEX_FILTERS)) {
             checkArgument(
                     configuration.get(ConfigOptions.KV_METADATA_BLOCK_SIZE).getBytes() > 0,
                     "%s must be positive when partitioning is enabled.",
                     ConfigOptions.KV_METADATA_BLOCK_SIZE.key());
-            if (prefixBloom || configuration.get(ConfigOptions.KV_USE_BLOOM_FILTER)) {
+            if (configuration.get(ConfigOptions.KV_USE_BLOOM_FILTER)) {
                 checkArgument(
                         !configuration.get(ConfigOptions.KV_BLOOM_FILTER_BLOCK_BASED_MODE),
                         "%s must be false to use partitioned Bloom filters.",
@@ -441,9 +437,11 @@ public class RocksDBResourceContainer implements AutoCloseable {
         }
 
         boolean partitioning = configuration.get(ConfigOptions.KV_PARTITIONED_INDEX_FILTERS);
+        boolean wholeKeyFiltering = internalGetOption(ConfigOptions.KV_USE_BLOOM_FILTER);
+        boolean hasBloomFilter = wholeKeyFiltering || prefixLayout != null;
         blockBasedTableConfig.setIndexType(
                 partitioning ? IndexType.kTwoLevelIndexSearch : IndexType.kBinarySearch);
-        blockBasedTableConfig.setPartitionFilters(partitioning && useBloomFilter());
+        blockBasedTableConfig.setPartitionFilters(partitioning && hasBloomFilter);
 
         // Configure index and filter blocks caching
         blockBasedTableConfig.setCacheIndexAndFilterBlocks(
@@ -456,20 +454,17 @@ public class RocksDBResourceContainer implements AutoCloseable {
         blockBasedTableConfig.setPinTopLevelIndexAndFilter(
                 internalGetOption(ConfigOptions.KV_PIN_TOP_LEVEL_INDEX_AND_FILTER));
 
-        if (useBloomFilter()) {
+        if (hasBloomFilter) {
             final double bitsPerKey = internalGetOption(ConfigOptions.KV_BLOOM_FILTER_BITS_PER_KEY);
             final boolean blockBasedMode =
                     internalGetOption(ConfigOptions.KV_BLOOM_FILTER_BLOCK_BASED_MODE);
             BloomFilter bloomFilter = new BloomFilter(bitsPerKey, blockBasedMode);
             handlesToClose.add(bloomFilter);
+            blockBasedTableConfig.setWholeKeyFiltering(wholeKeyFiltering);
             blockBasedTableConfig.setFilterPolicy(bloomFilter);
         }
 
         return currentOptions.setTableFormatConfig(blockBasedTableConfig);
-    }
-
-    private boolean useBloomFilter() {
-        return prefixLayout != null || internalGetOption(ConfigOptions.KV_USE_BLOOM_FILTER);
     }
 
     /**

@@ -50,16 +50,16 @@ public final class RocksDBPrefixBloomUtils {
         List<String> primaryKeys = table.getPhysicalPrimaryKeys();
         List<String> bucketKeys = table.getBucketKeys();
         if (primaryKeys.isEmpty() || bucketKeys.isEmpty()) {
-            LOG.info(
+            LOG.debug(
                     "Prefix Bloom filters disabled for table {} (id={}): no physical primary key or bucket key.",
                     table.getTablePath(),
                     table.getTableId());
             return null;
         }
-        if (bucketKeys.size() > primaryKeys.size()
+        if (bucketKeys.size() >= primaryKeys.size()
                 || !primaryKeys.subList(0, bucketKeys.size()).equals(bucketKeys)) {
-            LOG.info(
-                    "Prefix Bloom filters disabled for table {} (id={}): bucket keys {} are not a leading prefix of physical primary keys {}.",
+            LOG.debug(
+                    "Prefix Bloom filters disabled for table {} (id={}): bucket keys {} are not a strict prefix of physical primary keys {}.",
                     table.getTablePath(),
                     table.getTableId(),
                     bucketKeys,
@@ -69,12 +69,9 @@ public final class RocksDBPrefixBloomUtils {
         try {
             KeyEncoder encoder =
                     KeyEncoder.ofPrimaryKeyEncoder(
-                            table.getRowType(),
-                            primaryKeys,
-                            table.getTableConfig(),
-                            table.isDefaultBucketKey());
+                            table.getRowType(), primaryKeys, table.getTableConfig(), false);
             if (!(encoder instanceof CompactedKeyEncoder)) {
-                LOG.info(
+                LOG.debug(
                         "Prefix Bloom filters disabled for table {} (id={}): unsupported key encoder {}.",
                         table.getTablePath(),
                         table.getTableId(),
@@ -85,7 +82,7 @@ public final class RocksDBPrefixBloomUtils {
             for (String bucketKey : bucketKeys) {
                 DataType type = table.getRowType().getField(bucketKey).getType();
                 if (!appendFieldLayout(steps, type)) {
-                    LOG.info(
+                    LOG.debug(
                             "Prefix Bloom filters disabled for table {} (id={}): unsupported key type {}.",
                             table.getTablePath(),
                             table.getTableId(),
@@ -95,7 +92,7 @@ public final class RocksDBPrefixBloomUtils {
             }
             return PrefixLayout.of(steps.toArray(new PrefixLayout.Step[0]));
         } catch (IllegalArgumentException | UnsupportedOperationException e) {
-            LOG.info(
+            LOG.debug(
                     "Prefix Bloom filters disabled for table {} (id={}): unsupported key layout: {}",
                     table.getTablePath(),
                     table.getTableId(),

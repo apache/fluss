@@ -122,18 +122,6 @@ class RocksDBPrefixBloomTest {
     }
 
     @Test
-    void testUnsupportedDefaultBucketKeyEncodingIsSkipped() {
-        TableDescriptor table =
-                table().distributedBy(1)
-                        .property(ConfigOptions.TABLE_KV_FORMAT_VERSION.key(), "2")
-                        .property(
-                                ConfigOptions.TABLE_DATALAKE_FORMAT.key(),
-                                DataLakeFormat.PAIMON.name())
-                        .build();
-        assertThat(resolve(table)).isNull();
-    }
-
-    @Test
     void testPartitionFieldsAreExcludedFromPhysicalPrefix() {
         TableDescriptor table =
                 TableDescriptor.builder()
@@ -528,8 +516,11 @@ class RocksDBPrefixBloomTest {
                 new CompactedKeyEncoder(rowType, IntStream.range(0, bucketKeys.size()).toArray());
         Configuration config = new Configuration();
         config.set(ConfigOptions.KV_PARTITIONED_INDEX_FILTERS, partitioned);
+        config.set(ConfigOptions.KV_USE_BLOOM_FILTER, true);
         byte[] oldKey = encoder.encodeKey(compositeRow("old", 1));
-        // An existing SST without a prefix extractor must remain readable after enabling it.
+        byte[] midKey = encoder.encodeKey(compositeRow("mid", 0));
+        byte[] missingKey = encoder.encodeKey(compositeRow("mid", 1));
+        // Write a whole-key-only SST before reopening with prefix-only filtering.
         RocksDBResourceContainer legacyResources =
                 new RocksDBResourceContainer(config, dir.toFile());
         try (RocksDBKv kv =
@@ -541,6 +532,7 @@ class RocksDBPrefixBloomTest {
                 kv.db.flush(flush);
             }
         }
+        config.set(ConfigOptions.KV_USE_BLOOM_FILTER, false);
         for (int reopen = 0; reopen < 2; reopen++) {
             RocksDBResourceContainer resources =
                     new RocksDBResourceContainer(
@@ -566,6 +558,10 @@ class RocksDBPrefixBloomTest {
                     }
                 }
                 assertThat(kv.get(oldKey)).isEqualTo(oldKey);
+                assertThat(kv.get(midKey)).isEqualTo(midKey);
+                assertThat(kv.get(missingKey)).isNull();
+                assertThat(kv.multiGet(Arrays.asList(oldKey, midKey, missingKey)))
+                        .containsExactly(oldKey, midKey, null);
                 try (RocksDBKv.PrefixLookup lookup =
                         kv.openPrefixLookup(prefixEncoder.encodeKey(compositeRow("old", 0)))) {
                     assertThat(lookup.readAll()).containsExactly(oldKey);
@@ -579,10 +575,7 @@ class RocksDBPrefixBloomTest {
                         kv.openPrefixLookup(prefixEncoder.encodeKey(compositeRow("mid", 0)))) {
                     assertThat(lookup.readAll()).containsExactlyInAnyOrder(expected);
                 }
-                long before =
-                        resources
-                                .getStatistics()
-                                .getTickerCount(TickerType.NON_LAST_LEVEL_SEEK_FILTERED);
+                long before = seekFiltered(resources);
                 for (int probe = 100; probe < 120; probe++) {
                     try (RocksDBKv.PrefixLookup lookup =
                             kv.openPrefixLookup(
@@ -591,11 +584,7 @@ class RocksDBPrefixBloomTest {
                         assertThat(lookup.readAll()).isEmpty();
                     }
                 }
-                assertThat(
-                                resources
-                                        .getStatistics()
-                                        .getTickerCount(TickerType.NON_LAST_LEVEL_SEEK_FILTERED))
-                        .isGreaterThan(before);
+                assertThat(seekFiltered(resources)).isGreaterThan(before);
                 kv.db.compactRange();
             }
         }

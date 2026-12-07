@@ -363,7 +363,7 @@ public final class KvTablet {
         PrefixLayout prefixLayout = null;
         if (serverConf.get(ConfigOptions.KV_USE_PREFIX_BLOOM_FILTER)) {
             if (HISTORICAL_PARTITION_VALUE.equals(tablePath.getPartitionName())) {
-                LOG.info(
+                LOG.debug(
                         "Prefix Bloom filters disabled for historical KV tablet {} of {}: unsupported partition-name key envelope.",
                         tableBucket,
                         tablePath);
@@ -371,38 +371,31 @@ public final class KvTablet {
                 prefixLayout = RocksDBPrefixBloomUtils.createPrefixLayout(tableInfo);
             }
         }
-        KvTablet tablet =
-                create(
-                        tablePath,
-                        tableBucket,
-                        logTablet,
-                        kvTabletDir,
-                        serverConf,
-                        serverMetricGroup,
-                        arrowBufferAllocator,
-                        memorySegmentPool,
-                        kvFormat,
-                        rowMerger,
-                        arrowCompressionInfo,
-                        schemaGetter,
-                        changelogImage,
-                        sharedRateLimiter,
-                        sharedBlockCache,
-                        sharedWriteBufferManager,
-                        statisticsRegistry,
-                        kvFlushScheduler,
-                        false,
-                        flushCompleteListener,
-                        autoIncrementManager,
-                        clock,
-                        tableConfig,
-                        prefixLayout);
-        LOG.info(
-                "Opened KV tablet {} of {} with prefix Bloom filters {}.",
-                tableBucket,
+        return create(
                 tablePath,
-                prefixLayout == null ? "disabled" : "enabled");
-        return tablet;
+                tableBucket,
+                logTablet,
+                kvTabletDir,
+                serverConf,
+                serverMetricGroup,
+                arrowBufferAllocator,
+                memorySegmentPool,
+                kvFormat,
+                rowMerger,
+                arrowCompressionInfo,
+                schemaGetter,
+                changelogImage,
+                sharedRateLimiter,
+                sharedBlockCache,
+                sharedWriteBufferManager,
+                statisticsRegistry,
+                kvFlushScheduler,
+                false,
+                flushCompleteListener,
+                autoIncrementManager,
+                clock,
+                tableConfig,
+                prefixLayout);
     }
 
     @VisibleForTesting

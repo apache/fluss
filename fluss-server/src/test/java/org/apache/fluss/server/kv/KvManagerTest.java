@@ -89,6 +89,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -167,14 +168,17 @@ final class KvManagerTest {
                         SystemClock.getInstance(),
                         TestingMetricGroups.TABLET_SERVER_METRICS,
                         localDiskManager);
-        kvManager =
-                KvManager.create(
-                        conf,
-                        zkClient,
-                        logManager,
-                        TestingMetricGroups.TABLET_SERVER_METRICS,
-                        localDiskManager);
+        kvManager = createKvManager();
         kvManager.startup();
+    }
+
+    private KvManager createKvManager() throws IOException {
+        return KvManager.create(
+                conf,
+                zkClient,
+                logManager,
+                TestingMetricGroups.TABLET_SERVER_METRICS,
+                localDiskManager);
     }
 
     @AfterEach
@@ -192,15 +196,31 @@ final class KvManagerTest {
 
     @ParameterizedTest
     @CsvSource({
-        "false,false,false",
-        "true,false,false",
-        "false,true,false",
-        "true,true,false",
-        "false,false,true",
-        "true,false,true"
+        "COMPACTED, false, true, false",
+        "COMPACTED, true, false, false",
+        "HISTORICAL, false, true, false",
+        "HISTORICAL, true, false, false",
+        "PAIMON, false, true, false",
+        "PAIMON, true, false, false",
+        "DEFAULT_BUCKET_KEY, false, true, false",
+        "DEFAULT_BUCKET_KEY, true, false, false",
+        "COMPACTED, true, true, true"
     })
     void testClusterPrefixBloomOnCreateAndRecovery(
-            boolean enabled, boolean historical, boolean paimon) throws Exception {
+            PrefixBloomTable table, boolean enabled, boolean enabledOnRecovery, boolean partitioned)
+            throws Exception {
+        kvManager.shutdown();
+        conf.set(ConfigOptions.KV_USE_BLOOM_FILTER, false);
+        conf.set(ConfigOptions.KV_USE_PREFIX_BLOOM_FILTER, enabled);
+        conf.set(ConfigOptions.KV_PARTITIONED_INDEX_FILTERS, partitioned);
+        conf.set(ConfigOptions.KV_BLOOM_FILTER_BLOCK_BASED_MODE, partitioned);
+        kvManager = createKvManager();
+        kvManager.startup();
+
+        boolean historical = table == PrefixBloomTable.HISTORICAL;
+        boolean paimon = table == PrefixBloomTable.PAIMON;
+        boolean defaultBucketKey = table == PrefixBloomTable.DEFAULT_BUCKET_KEY;
+        boolean supportsPrefixBloom = table == PrefixBloomTable.COMPACTED;
         String partitionName = historical ? HISTORICAL_PARTITION_VALUE : "2026-10-28";
         initTableBuckets(partitionName);
         Schema schema =
@@ -211,26 +231,34 @@ final class KvManagerTest {
                         .column("b", DataTypes.STRING())
                         .primaryKey("dt", "a", "id")
                         .build();
-        conf.set(ConfigOptions.KV_USE_BLOOM_FILTER, false);
         Configuration tableConf = new Configuration();
-        if (enabled) {
-            conf.set(ConfigOptions.KV_USE_PREFIX_BLOOM_FILTER, true);
-        }
         tableConf.set(ConfigOptions.TABLE_KV_FORMAT_VERSION, paimon ? 1 : 2);
         if (paimon) {
             tableConf.set(ConfigOptions.TABLE_DATALAKE_FORMAT, DataLakeFormat.PAIMON);
         }
         TablePath path =
-                TablePath.of("db1", "prefix_bloom_" + enabled + "_" + historical + "_" + paimon);
+                TablePath.of(
+                        "db1",
+                        String.format(
+                                "prefix_bloom_%s_%s_%s_%s",
+                                table.name().toLowerCase(Locale.ROOT),
+                                enabled,
+                                enabledOnRecovery,
+                                partitioned));
         zkClient.registerSchema(path, schema, schemaId);
         long now = System.currentTimeMillis();
+        List<String> physicalPrimaryKeys = Arrays.asList("a", "id");
         zkClient.registerTable(
                 path,
                 new TableRegistration(
                         tableBucket1.getTableId(),
                         null,
                         Collections.singletonList("dt"),
-                        new TableDescriptor.TableDistribution(1, Collections.singletonList("a")),
+                        new TableDescriptor.TableDistribution(
+                                1,
+                                defaultBucketKey
+                                        ? physicalPrimaryKeys
+                                        : Collections.singletonList("a")),
                         tableConf.toMap(),
                         Collections.emptyMap(),
                         null,
@@ -250,44 +278,77 @@ final class KvManagerTest {
                         KvManager.getTableInfo(zkClient, path),
                         getter,
                         null);
-        byte[] key =
+        KeyEncoder keyEncoder =
                 KeyEncoder.ofPrimaryKeyEncoder(
-                                schema.getRowType(),
-                                Arrays.asList("a", "id"),
-                                new TableConfig(tableConf),
-                                false)
-                        .encodeKey(
-                                GenericRow.of(BinaryString.fromString("2026-10-28"), 42, 7, null));
-        if (historical) {
-            key = HistoricalKvKeyEncoder.encode("2026-10-28", key);
+                        schema.getRowType(),
+                        physicalPrimaryKeys,
+                        new TableConfig(tableConf),
+                        defaultBucketKey);
+        BinaryString day = BinaryString.fromString("2026-10-28");
+        RocksDBKv kv = tablet.getRocksDBKv();
+        List<byte[]> keys = new ArrayList<>();
+        for (int id : new int[] {7, 8}) {
+            byte[] key = keyEncoder.encodeKey(GenericRow.of(day, 42, id, null));
+            if (historical) {
+                key = HistoricalKvKeyEncoder.encode("2026-10-28", key);
+            }
+            kv.put(key, key);
+            keys.add(key);
         }
-        tablet.getRocksDBKv().put(key, key);
+        byte[] prefix =
+                supportsPrefixBloom
+                        ? KeyEncoder.ofPrimaryKeyEncoder(
+                                        schema.getRowType(),
+                                        Collections.singletonList("a"),
+                                        new TableConfig(tableConf),
+                                        false)
+                                .encodeKey(GenericRow.of(day, 42, 7, null))
+                        : keys.get(0);
+        List<byte[]> prefixMatches = supportsPrefixBloom ? keys : Collections.singletonList(prefix);
         try (FlushOptions flush = new FlushOptions().setWaitForFlush(true)) {
-            tablet.getRocksDBKv().getDb().flush(flush);
+            kv.getDb().flush(flush);
+        }
+        if (partitioned) {
+            assertThat(kv.getDb().getPropertiesOfAllTables().values())
+                    .singleElement()
+                    .satisfies(
+                            sst -> {
+                                assertThat(sst.getIndexPartitions()).isPositive();
+                                assertThat(sst.getFilterSize()).isPositive();
+                                assertThat(sst.getUserCollectedProperties())
+                                        .containsEntry(
+                                                "rocksdb.block.based.table.whole.key.filtering",
+                                                "0")
+                                        .containsEntry(
+                                                "rocksdb.block.based.table.prefix.filtering", "1");
+                            });
         }
         File tabletDir = tablet.getKvTabletDir();
-        assertPrefixBloomOptions(tabletDir, enabled && !historical && !paimon);
-        assertStoredKeyReadable(tablet.getRocksDBKv(), key);
-        assertThat(conf.get(ConfigOptions.KV_USE_BLOOM_FILTER)).isFalse();
+        assertPrefixBloomOptions(tabletDir, enabled && supportsPrefixBloom);
+        assertStoredKeysReadable(kv, keys, prefix, prefixMatches);
         kvManager.shutdown();
-        conf.set(ConfigOptions.KV_USE_PREFIX_BLOOM_FILTER, !enabled);
-        kvManager =
-                KvManager.create(
-                        conf,
-                        zkClient,
-                        logManager,
-                        TestingMetricGroups.TABLET_SERVER_METRICS,
-                        localDiskManager);
+        conf.set(ConfigOptions.KV_USE_PREFIX_BLOOM_FILTER, enabledOnRecovery);
+        kvManager = createKvManager();
         KvTablet recovered = kvManager.loadKv(tabletDir, getter, null);
-        assertPrefixBloomOptions(tabletDir, !enabled && !historical && !paimon);
-        assertStoredKeyReadable(recovered.getRocksDBKv(), key);
-        assertThat(conf.get(ConfigOptions.KV_USE_BLOOM_FILTER)).isFalse();
+        assertPrefixBloomOptions(tabletDir, enabledOnRecovery && supportsPrefixBloom);
+        assertStoredKeysReadable(recovered.getRocksDBKv(), keys, prefix, prefixMatches);
     }
 
-    private static void assertStoredKeyReadable(RocksDBKv kv, byte[] key) throws IOException {
-        assertThat(kv.get(key)).isEqualTo(key);
-        try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(key)) {
-            assertThat(lookup.readAll()).containsExactly(key);
+    private enum PrefixBloomTable {
+        COMPACTED,
+        HISTORICAL,
+        PAIMON,
+        DEFAULT_BUCKET_KEY
+    }
+
+    private static void assertStoredKeysReadable(
+            RocksDBKv kv, List<byte[]> keys, byte[] prefix, List<byte[]> prefixMatches)
+            throws IOException {
+        for (byte[] key : keys) {
+            assertThat(kv.get(key)).isEqualTo(key);
+        }
+        try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(prefix)) {
+            assertThat(lookup.readAll()).containsExactlyElementsOf(prefixMatches);
         }
     }
 
