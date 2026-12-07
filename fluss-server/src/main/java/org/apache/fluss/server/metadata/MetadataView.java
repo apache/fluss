@@ -63,14 +63,17 @@ public final class MetadataView {
         if (!id.isPresent()) {
             return Optional.empty();
         }
-        Boolean kafkaEnabled = tablePropertyCache.isKafkaEnabled(id.getAsLong());
-        return kafkaEnabled == null
+        ServerTablePropertyCache.KafkaProperties properties =
+                tablePropertyCache.getKafkaProperties(id.getAsLong());
+        return properties == null
                 ? Optional.empty()
                 : Optional.of(
                         new Table(
                                 path,
                                 id.getAsLong(),
-                                kafkaEnabled,
+                                properties.enabled,
+                                properties.partitionedIngest,
+                                properties.ingressPartitions,
                                 snapshot.getBucketMetadataForTable(id.getAsLong()).values()));
     }
 
@@ -84,16 +87,22 @@ public final class MetadataView {
         private final TablePath tablePath;
         private final long tableId;
         private final boolean kafkaEnabled;
+        private final boolean partitionedIngest;
+        private final int ingressPartitions;
         private final Collection<BucketMetadata> buckets;
 
         private Table(
                 TablePath tablePath,
                 long tableId,
                 boolean kafkaEnabled,
+                boolean partitionedIngest,
+                int ingressPartitions,
                 Collection<BucketMetadata> buckets) {
             this.tablePath = tablePath;
             this.tableId = tableId;
             this.kafkaEnabled = kafkaEnabled;
+            this.partitionedIngest = partitionedIngest;
+            this.ingressPartitions = ingressPartitions;
             this.buckets = buckets;
         }
 
@@ -110,6 +119,16 @@ public final class MetadataView {
         /** Returns the cached Kafka enablement flag. */
         public boolean isKafkaEnabled() {
             return kafkaEnabled;
+        }
+
+        /** Returns whether this table exposes logical Kafka ingress partitions. */
+        public boolean isPartitionedIngest() {
+            return partitionedIngest;
+        }
+
+        /** Returns the logical Kafka partition count, or zero for direct writes. */
+        public int getIngressPartitions() {
+            return ingressPartitions;
         }
 
         /** Returns this snapshot's immutable bucket metadata. */

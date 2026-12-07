@@ -29,6 +29,7 @@ import org.apache.fluss.kafka.backend.metadata.KafkaMetadataQuery.TopicReference
 import org.apache.fluss.kafka.backend.produce.KafkaProduceResult;
 import org.apache.fluss.kafka.mapping.KafkaTopicMapper;
 import org.apache.fluss.kafka.security.KafkaSaslConnection;
+import org.apache.fluss.metadata.KafkaTableSchema;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
@@ -149,6 +150,57 @@ public class KafkaMetadataHandlerTest {
     }
 
     @Test
+    public void testPartitionedIngestPublishesFixedIngressPartitionsWithoutPhysicalPartitions() {
+        TestingMetadataGatewayService service = new TestingMetadataGatewayService();
+        service.putTable(
+                "kafka.ingest",
+                125L,
+                TableDescriptor.builder()
+                        .schema(Schema.newBuilder().column("dt", DataTypes.STRING()).build())
+                        .partitionedBy("dt")
+                        .distributedBy(3)
+                        .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
+                        .property(ConfigOptions.TABLE_KAFKA_WRITE_MODE, "partitioned-ingest")
+                        .property(ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS, 7)
+                        .build());
+        MetadataRequest request = topicsRequest((short) 11, "kafka.ingest");
+        MetadataResponseTopic first =
+                handle(service, request, (short) 11).data().topics().find("kafka.ingest");
+        assertThat(first.errorCode()).isEqualTo(Errors.NONE.code());
+        assertThat(first.partitions()).hasSize(7);
+        assertThat(first.partitions())
+                .extracting(MetadataResponsePartition::partitionIndex)
+                .containsExactly(0, 1, 2, 3, 4, 5, 6);
+        for (MetadataResponsePartition partition : first.partitions()) {
+            assertThat(partition.leaderId()).isIn(1, 2);
+            assertThat(partition.replicaNodes()).containsExactly(partition.leaderId());
+            assertThat(partition.isrNodes()).containsExactly(partition.leaderId());
+        }
+
+        service.partitionedTableHasBuckets = true;
+        MetadataResponseTopic withPhysicalBuckets =
+                handle(service, request, (short) 11).data().topics().find("kafka.ingest");
+        assertThat(withPhysicalBuckets.partitions()).isEqualTo(first.partitions());
+        service.liveKafkaBrokers.remove(1);
+        MetadataResponseTopic remaining =
+                handle(service, request, (short) 11).data().topics().find("kafka.ingest");
+        assertThat(remaining.partitions())
+                .hasSize(7)
+                .allSatisfy(partition -> assertThat(partition.leaderId()).isEqualTo(2));
+        service.liveKafkaBrokers.clear();
+        MetadataResponseTopic unavailable =
+                handle(service, request, (short) 11).data().topics().find("kafka.ingest");
+        assertThat(unavailable.partitions())
+                .hasSize(7)
+                .allSatisfy(
+                        partition -> {
+                            assertThat(partition.leaderId()).isEqualTo(-1);
+                            assertThat(partition.errorCode())
+                                    .isEqualTo(Errors.LEADER_NOT_AVAILABLE.code());
+                        });
+    }
+
+    @Test
     public void testBackendTopicIdLookupUsesTheCacheReverseIndex() {
         TestingMetadataGatewayService service = new TestingMetadataGatewayService();
         GatewayKafkaMetadataBackend backend =
@@ -174,6 +226,32 @@ public class KafkaMetadataHandlerTest {
                 .isEqualTo(KafkaClusterMetadata.TopicError.UNKNOWN_TOPIC_ID);
         assertThat(service.gatewayCalls).isOne();
         assertThat(service.requestedTables).containsExactly("kafka.topic");
+    }
+
+    @Test
+    public void testOversizedHistoricalIngressMetadataIsRejectedWithoutExpansion() {
+        TestingMetadataGatewayService service = new TestingMetadataGatewayService();
+        for (int count :
+                new int[] {KafkaTableSchema.MAX_INGRESS_PARTITIONS + 1, Integer.MAX_VALUE}) {
+            service.putTable(
+                    "kafka.oversized",
+                    125L,
+                    TableDescriptor.builder()
+                            .schema(Schema.newBuilder().column("dt", DataTypes.STRING()).build())
+                            .partitionedBy("dt")
+                            .distributedBy(1)
+                            .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
+                            .property(ConfigOptions.TABLE_KAFKA_WRITE_MODE, "partitioned-ingest")
+                            .property(ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS, count)
+                            .build());
+            MetadataResponseTopic topic =
+                    handle(service, topicsRequest((short) 11, "kafka.oversized"), (short) 11)
+                            .data()
+                            .topics()
+                            .find("kafka.oversized");
+            assertThat(topic.errorCode()).isEqualTo(Errors.INVALID_TOPIC_EXCEPTION.code());
+            assertThat(topic.partitions()).isEmpty();
+        }
     }
 
     @Test
@@ -860,6 +938,8 @@ public class KafkaMetadataHandlerTest {
         private int[] topicIsr = new int[] {1, 2};
         private Integer topicBucketEpoch = 7;
         private boolean failMetadata;
+        private boolean partitionedTableHasBuckets;
+        private final Set<Integer> liveKafkaBrokers = new HashSet<>(Arrays.asList(1, 2));
 
         private TestingMetadataGatewayService() {
             putTable("kafka.topic", 123L);
@@ -895,12 +975,16 @@ public class KafkaMetadataHandlerTest {
             tables.forEach(
                     (name, id) -> {
                         List<BucketMetadata> buckets =
-                                bucketMetadata(
-                                        !"kafka.topic".equals(name) || topicLeaderAvailable,
-                                        "kafka.topic".equals(name) ? topicIsr : new int[] {1, 2},
-                                        "kafka.topic".equals(name)
-                                                ? topicBucketEpoch
-                                                : Integer.valueOf(7));
+                                descriptors.get(name).isPartitioned() && !partitionedTableHasBuckets
+                                        ? Collections.emptyList()
+                                        : bucketMetadata(
+                                                !"kafka.topic".equals(name) || topicLeaderAvailable,
+                                                "kafka.topic".equals(name)
+                                                        ? topicIsr
+                                                        : new int[] {1, 2},
+                                                "kafka.topic".equals(name)
+                                                        ? topicBucketEpoch
+                                                        : Integer.valueOf(7));
                         TablePath path =
                                 TablePath.of(
                                         name.substring(0, name.indexOf('.')),
@@ -926,6 +1010,7 @@ public class KafkaMetadataHandlerTest {
                                             Collections.singletonList(
                                                     new Endpoint("broker-2", 9093, "KAFKA")),
                                             ServerType.TABLET_SERVER)));
+            servers.removeIf(server -> !liveKafkaBrokers.contains(server.id()));
             // A real cache with no MetadataManager proves this path needs no schema lookup.
             TabletServerMetadataCache cache = new TabletServerMetadataCache(null);
             cache.updateClusterMetadata(

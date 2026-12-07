@@ -21,6 +21,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.KafkaValueConversionLayout;
 import org.apache.fluss.config.KafkaValueConversionType;
+import org.apache.fluss.exception.InvalidAlterTableException;
 import org.apache.fluss.exception.InvalidConfigException;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.kafka.mapping.KafkaTopicMapper;
@@ -414,6 +415,108 @@ class KafkaTableMappingITCase {
         assertThatThrownBy(() -> set(path, Collections.singletonMap("table.kafka.enabled", "true")))
                 .hasCauseInstanceOf(InvalidTableException.class);
         assertThat(stored(path)).isEqualTo(staged);
+    }
+
+    @Test
+    void testPartitionedRoutingIsFixedAfterFirstEnablement() throws Exception {
+        TablePath path = TablePath.of("ddl", "partitioned_ingest");
+        TableDescriptor descriptor =
+                enabled()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.BIGINT())
+                                        .column("dt", DataTypes.STRING())
+                                        .build())
+                        .partitionedBy("dt")
+                        .property(
+                                ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_TYPE,
+                                KafkaValueConversionType.PARSE_JSON)
+                        .property(ConfigOptions.TABLE_KAFKA_WRITE_MODE, "partitioned-ingest")
+                        .property(ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS, 3)
+                        .property(ConfigOptions.TABLE_KAFKA_ENABLED, false)
+                        .build();
+        createTable(CLUSTER, path, descriptor);
+        set(path, Collections.singletonMap("table.kafka.ingress.partitions", "5"));
+        set(path, Collections.singletonMap("table.kafka.enabled", "true"));
+        assertThat(KafkaTableSchema.resolve(stored(path)).ingressPartitions()).isEqualTo(5);
+        for (boolean enabled : Arrays.asList(true, false)) {
+            set(path, Collections.singletonMap("table.kafka.enabled", String.valueOf(enabled)));
+            GetTableInfoResponse before = info(path);
+            assertThatThrownBy(
+                            () ->
+                                    set(
+                                            path,
+                                            Collections.singletonMap(
+                                                    "table.kafka.ingress.partitions", "6")))
+                    .hasCauseInstanceOf(InvalidAlterTableException.class)
+                    .hasStackTraceContaining("cannot change after Kafka is first enabled");
+            assertThatThrownBy(
+                            () ->
+                                    set(
+                                            path,
+                                            Collections.singletonMap(
+                                                    "table.kafka.write.mode", "direct")))
+                    .hasCauseInstanceOf(InvalidAlterTableException.class);
+            assertThatThrownBy(() -> reset(path, "table.kafka.ingress.partitions"))
+                    .hasCauseInstanceOf(InvalidAlterTableException.class);
+            assertThatThrownBy(() -> reset(path, "table.kafka.write.mode"))
+                    .hasCauseInstanceOf(InvalidAlterTableException.class);
+            assertUnchanged(path, before);
+        }
+        set(path, Collections.singletonMap("table.kafka.enabled", "true"));
+        assertThat(KafkaTableSchema.resolve(stored(path)).ingressPartitions()).isEqualTo(5);
+        assertThat(stored(path).getProperties()).doesNotContainKey("kafka_routing_initialized");
+    }
+
+    @Test
+    void testInitiallyEnabledDirectModeRemainsFixedAfterDisable() throws Exception {
+        TablePath path = TablePath.of("ddl", "direct_mode_fixed");
+        createTable(CLUSTER, path, enabled().build());
+        reset(path, "table.kafka.enabled");
+        TableDescriptor before = stored(path);
+        assertThatThrownBy(
+                        () ->
+                                set(
+                                        path,
+                                        Collections.singletonMap(
+                                                "table.kafka.write.mode", "partitioned-ingest")))
+                .hasCauseInstanceOf(InvalidAlterTableException.class);
+        assertThat(stored(path)).isEqualTo(before);
+    }
+
+    @Test
+    void testPartitionedRoutingValidationOnCreateAndEnable() throws Exception {
+        TablePath path = TablePath.of("ddl", "partitioned_invalid_ingress");
+        TableDescriptor invalid =
+                enabled()
+                        .schema(Schema.newBuilder().column("dt", DataTypes.STRING()).build())
+                        .partitionedBy("dt")
+                        .property(
+                                ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_TYPE,
+                                KafkaValueConversionType.PARSE_JSON)
+                        .property(ConfigOptions.TABLE_KAFKA_WRITE_MODE, "partitioned-ingest")
+                        .property(ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS, 0)
+                        .build();
+        gateway.createDatabase(newCreateDatabaseRequest("ddl", true)).get();
+        assertThatThrownBy(
+                        () ->
+                                gateway.createTable(newCreateTableRequest(path, invalid, false))
+                                        .get())
+                .hasCauseInstanceOf(InvalidTableException.class)
+                .hasStackTraceContaining("positive integer");
+        createTable(
+                CLUSTER,
+                path,
+                TableDescriptor.builder(invalid)
+                        .property(ConfigOptions.TABLE_KAFKA_ENABLED, false)
+                        .build());
+        GetTableInfoResponse before = info(path);
+        assertThatThrownBy(() -> set(path, Collections.singletonMap("table.kafka.enabled", "true")))
+                .hasCauseInstanceOf(InvalidTableException.class);
+        assertUnchanged(path, before);
+        set(path, Collections.singletonMap("table.kafka.ingress.partitions", "2"));
+        set(path, Collections.singletonMap("table.kafka.enabled", "true"));
+        assertThat(KafkaTableSchema.resolve(stored(path)).isPartitionedIngest()).isTrue();
     }
 
     @ParameterizedTest

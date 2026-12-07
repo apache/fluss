@@ -57,6 +57,8 @@ public final class KafkaErrorMapper {
                 return Errors.INVALID_REQUIRED_ACKS;
             case REQUEST_TIME_OUT:
                 return Errors.REQUEST_TIMED_OUT;
+            case NETWORK_EXCEPTION:
+                return Errors.NETWORK_EXCEPTION;
             case NOT_ENOUGH_REPLICAS_EXCEPTION:
                 return Errors.NOT_ENOUGH_REPLICAS;
             case NOT_ENOUGH_REPLICAS_AFTER_APPEND_EXCEPTION:

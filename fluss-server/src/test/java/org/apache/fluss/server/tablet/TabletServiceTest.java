@@ -427,7 +427,8 @@ class TabletServiceTest extends ReplicaTestBase {
                         scannerManager,
                         testCoordinatorGateway,
                         "CLIENT",
-                        ConsumerOffsetTableConfig.from(conf));
+                        ConsumerOffsetTableConfig.from(conf),
+                        null);
         service.setCurrentSession(
                 new Session(
                         (short) 0,

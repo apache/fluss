@@ -48,6 +48,8 @@ public class FlussConfigUtils {
         ALTERABLE_TABLE_OPTIONS =
                 Arrays.asList(
                         ConfigOptions.TABLE_KAFKA_ENABLED.key(),
+                        ConfigOptions.TABLE_KAFKA_WRITE_MODE.key(),
+                        ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS.key(),
                         ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_TYPE.key(),
                         ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_LAYOUT.key(),
                         ConfigOptions.TABLE_KAFKA_CONVERT_KEY_TYPE.key(),

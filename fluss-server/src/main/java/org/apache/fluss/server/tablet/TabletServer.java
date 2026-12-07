@@ -129,6 +129,9 @@ public class TabletServer extends ServerBase {
     private ClientMetricGroup clientMetricGroup;
 
     @GuardedBy("lock")
+    private InternalLogWriteClient internalLogWriteClient;
+
+    @GuardedBy("lock")
     private TabletService tabletService;
 
     @GuardedBy("lock")
@@ -274,6 +277,13 @@ public class TabletServer extends ServerBase {
                     new ClientMetricGroup(metricRegistry, SERVER_NAME + "-" + serverId);
             this.rpcClient = RpcClient.create(conf, clientMetricGroup);
 
+            if (conf.get(ConfigOptions.KAFKA_ENABLED)) {
+                InternalLogWriteConfig forwardingConfig = new InternalLogWriteConfig(conf);
+                this.internalLogWriteClient =
+                        new InternalLogWriteClient(rpcClient, forwardingConfig);
+                internalLogWriteClient.registerMetrics(tabletServerMetricGroup);
+            }
+
             this.coordinatorGateway =
                     GatewayClientProxy.createGatewayProxy(
                             () -> metadataCache.getCoordinatorServer(interListenerName),
@@ -328,7 +338,8 @@ public class TabletServer extends ServerBase {
                             scannerManager,
                             coordinatorGateway,
                             interListenerName,
-                            ConsumerOffsetTableConfig.from(conf));
+                            ConsumerOffsetTableConfig.from(conf),
+                            internalLogWriteClient);
 
             RequestsMetrics requestsMetrics =
                     RequestsMetrics.createTabletServerRequestMetrics(tabletServerMetricGroup);
@@ -447,37 +458,16 @@ public class TabletServer extends ServerBase {
         synchronized (lock) {
             Throwable exception = null;
 
-            try {
-                if (tabletServerMetricGroup != null) {
-                    tabletServerMetricGroup.close();
-                }
-            } catch (Throwable t) {
-                exception = ExceptionUtils.firstOrSuppressed(t, exception);
-            }
-
             final Collection<CompletableFuture<Void>> terminationFutures = new ArrayList<>(1);
-            try {
-                if (metricRegistry != null) {
-                    terminationFutures.add(metricRegistry.closeAsync());
-                }
-            } catch (Throwable t) {
-                exception = ExceptionUtils.firstOrSuppressed(t, exception);
-            }
-
-            CompletableFuture<Void> rpcServerTerminationFuture =
-                    CompletableFuture.completedFuture(null);
-            try {
-                rpcServerTerminationFuture = shutdownRpcServer();
-            } catch (Throwable t) {
-                exception = ExceptionUtils.firstOrSuppressed(t, exception);
-            }
 
             // Stop dispatching new RPC calls and drain the request processors before shutting down
             // the components that can access tablets. RPC calls may leave delayed operations
             // behind; ReplicaManager is shut down below before the tablet managers to stop those
             // operations as well as snapshot and replica-fetcher activity.
+            boolean rpcHandlersDrained = false;
             try {
-                rpcServerTerminationFuture.join();
+                shutdownRpcServer().join();
+                rpcHandlersDrained = true;
             } catch (Throwable t) {
                 exception =
                         ExceptionUtils.firstOrSuppressed(
@@ -500,14 +490,48 @@ public class TabletServer extends ServerBase {
                 exception = ExceptionUtils.firstOrSuppressed(t, exception);
             }
 
+            // Forwarding borrows the shared client. Stop admission before its owner closes the
+            // transport; only native completion can release source Arrow buffers.
+            try {
+                stopLogForwarding();
+            } catch (Throwable t) {
+                exception = ExceptionUtils.firstOrSuppressed(t, exception);
+            }
+
             try {
                 // TODO currently, rpc client don't have timeout logic. After implementing the
                 // timeout logic, we need to move the closure of rpc client to after the closure of
                 // replica manager.
-                if (rpcClient != null) {
-                    rpcClient.close();
-                }
+                shutdownRpcClient();
+            } catch (Throwable t) {
+                exception = ExceptionUtils.firstOrSuppressed(t, exception);
+            }
 
+            try {
+                awaitLogForwarding();
+            } catch (Throwable t) {
+                exception = ExceptionUtils.firstOrSuppressed(t, exception);
+            }
+
+            // Keep gauges through forwarding drain, then unregister them before closing the
+            // storage resources they access (including the shared RocksDB cache).
+            try {
+                if (tabletServerMetricGroup != null) {
+                    tabletServerMetricGroup.close();
+                }
+            } catch (Throwable t) {
+                exception = ExceptionUtils.firstOrSuppressed(t, exception);
+            }
+
+            try {
+                if (metricRegistry != null) {
+                    terminationFutures.add(metricRegistry.closeAsync());
+                }
+            } catch (Throwable t) {
+                exception = ExceptionUtils.firstOrSuppressed(t, exception);
+            }
+
+            try {
                 if (clientMetricGroup != null) {
                     clientMetricGroup.close();
                 }
@@ -529,16 +553,28 @@ public class TabletServer extends ServerBase {
                 exception = ExceptionUtils.firstOrSuppressed(t, exception);
             }
 
-            try {
-                shutdownReplicaManager();
-            } catch (Throwable t) {
-                exception = ExceptionUtils.firstOrSuppressed(t, exception);
-            }
+            // A failed handler close may leave preparation workers using the pools even when
+            // there are no outstanding native forwarding payloads.
+            if (rpcHandlersDrained && areForwardingPayloadsReleased()) {
+                try {
+                    shutdownReplicaManager();
+                } catch (Throwable t) {
+                    exception = ExceptionUtils.firstOrSuppressed(t, exception);
+                }
 
-            try {
-                shutdownTabletManagers();
-            } catch (Throwable t) {
-                exception = ExceptionUtils.firstOrSuppressed(t, exception);
+                try {
+                    shutdownTabletManagers();
+                } catch (Throwable t) {
+                    exception = ExceptionUtils.firstOrSuppressed(t, exception);
+                }
+            } else {
+                IllegalStateException incompleteShutdown =
+                        new IllegalStateException(
+                                rpcHandlersDrained
+                                        ? "Kafka forwarding still owns source data; retaining tablet memory until process termination."
+                                        : "RPC protocol handlers did not drain; retaining tablet memory until process termination.");
+                LOG.warn("{}", incompleteShutdown.getMessage());
+                exception = ExceptionUtils.firstOrSuppressed(incompleteShutdown, exception);
             }
 
             try {
@@ -574,6 +610,32 @@ public class TabletServer extends ServerBase {
                 terminationFutures.add(FutureUtils.completedExceptionally(exception));
             }
             return FutureUtils.completeAll(terminationFutures);
+        }
+    }
+
+    @VisibleForTesting
+    boolean areForwardingPayloadsReleased() {
+        return internalLogWriteClient == null || internalLogWriteClient.arePayloadsReleased();
+    }
+
+    @VisibleForTesting
+    void stopLogForwarding() {
+        if (internalLogWriteClient != null) {
+            internalLogWriteClient.stop();
+        }
+    }
+
+    @VisibleForTesting
+    void shutdownRpcClient() throws Exception {
+        if (rpcClient != null) {
+            rpcClient.close();
+        }
+    }
+
+    @VisibleForTesting
+    void awaitLogForwarding() throws Exception {
+        if (internalLogWriteClient != null) {
+            internalLogWriteClient.close();
         }
     }
 

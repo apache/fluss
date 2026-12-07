@@ -22,12 +22,15 @@ import org.apache.fluss.metadata.TableDescriptor.TableDistribution;
 import org.apache.fluss.record.TestData;
 import org.apache.fluss.shaded.guava32.com.google.common.collect.Maps;
 import org.apache.fluss.utils.json.JsonSerdeTestBase;
+import org.apache.fluss.utils.json.JsonSerdeUtils;
 
 import org.junit.jupiter.api.Test;
 
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link org.apache.fluss.server.zk.data.TableRegistrationJsonSerde}. */
@@ -65,6 +68,39 @@ class TableRegistrationJsonSerdeTest extends JsonSerdeTestBase<TableRegistration
                                                 .build()))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Table distribution is required for table registration.");
+    }
+
+    @Test
+    void testKafkaRoutingRemainsInitializedAfterDisableAndRoundtrip() throws Exception {
+        TableRegistration registration = createObjects()[0];
+        assertThat(registration.kafkaRoutingInitialized).isFalse();
+        registration =
+                registration.newProperties(
+                        Collections.singletonMap("table.kafka.enabled", "true"),
+                        Collections.emptyMap());
+        assertThat(registration.kafkaRoutingInitialized).isTrue();
+        registration = registration.newProperties(Collections.emptyMap(), Collections.emptyMap());
+        TableRegistration restored =
+                JsonSerdeUtils.readValue(
+                        JsonSerdeUtils.writeValueAsBytes(
+                                registration, TableRegistrationJsonSerde.INSTANCE),
+                        TableRegistrationJsonSerde.INSTANCE);
+        assertThat(restored).isEqualTo(registration);
+        assertThat(restored.kafkaRoutingInitialized).isTrue();
+        assertThat(restored.newBucketCount(32).kafkaRoutingInitialized).isTrue();
+        assertThat(restored.newRemoteDataDir("file://another").kafkaRoutingInitialized).isTrue();
+    }
+
+    @Test
+    void testLegacyEnabledTableInitializesKafkaRouting() throws Exception {
+        String legacy =
+                expectedJsons()[0].replace(
+                        "\"properties\":{}", "\"properties\":{\"table.kafka.enabled\":\"true\"}");
+        TableRegistration restored =
+                JsonSerdeUtils.readValue(
+                        legacy.getBytes(StandardCharsets.UTF_8),
+                        TableRegistrationJsonSerde.INSTANCE);
+        assertThat(restored.kafkaRoutingInitialized).isTrue();
     }
 
     @Override

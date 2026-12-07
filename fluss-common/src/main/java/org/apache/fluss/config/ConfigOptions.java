@@ -2536,8 +2536,25 @@ public class ConfigOptions {
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "Whether to expose this table as a Kafka topic. Requires a non-partitioned "
-                                    + "log table using the Arrow log format.");
+                            "Whether to expose this table as a Kafka topic. Requires an Arrow log "
+                                    + "table and a compatible Kafka write mode.");
+
+    public static final ConfigOption<String> TABLE_KAFKA_WRITE_MODE =
+            key("table.kafka.write.mode")
+                    .stringType()
+                    .defaultValue("direct")
+                    .withDescription(
+                            "Kafka write mode: 'direct' writes a non-partitioned log table; "
+                                    + "'partitioned-ingest' routes flat JSON records to existing table partitions. "
+                                    + "The mode cannot change after Kafka is first enabled.");
+
+    public static final ConfigOption<Integer> TABLE_KAFKA_INGRESS_PARTITIONS =
+            key("table.kafka.ingress.partitions")
+                    .intType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Number of logical Kafka partitions for partitioned-ingest, from 1 to 4096. "
+                                    + "Cannot change after Kafka is first enabled. Independent of physical buckets.");
 
     public static final ConfigOption<KafkaValueConversionType> TABLE_KAFKA_CONVERT_VALUE_TYPE =
             key("table.kafka.convert.value.type")

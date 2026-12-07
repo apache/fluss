@@ -30,16 +30,15 @@ import java.util.Map;
 /**
  * Immutable cache of selected table properties, published with the routing snapshot.
  *
- * <p>For now each table retains only the boolean value of {@link
- * ConfigOptions#TABLE_KAFKA_ENABLED}. No property maps, strings, table descriptors or schemas are
- * retained. Reads never access ZK.
+ * <p>Only Kafka enablement and logical routing primitives are retained, never property maps,
+ * descriptors or schemas. Reads never access ZK.
  */
 @ThreadSafe
 final class ServerTablePropertyCache {
-    private final Map<Long, Boolean> kafkaEnabledByTableId;
+    private final Map<Long, KafkaProperties> propertiesByTableId;
 
-    private ServerTablePropertyCache(Map<Long, Boolean> kafkaEnabledByTableId) {
-        this.kafkaEnabledByTableId = Collections.unmodifiableMap(kafkaEnabledByTableId);
+    private ServerTablePropertyCache(Map<Long, KafkaProperties> propertiesByTableId) {
+        this.propertiesByTableId = Collections.unmodifiableMap(propertiesByTableId);
     }
 
     static ServerTablePropertyCache empty() {
@@ -47,39 +46,64 @@ final class ServerTablePropertyCache {
     }
 
     @Nullable
-    Boolean isKafkaEnabled(long tableId) {
-        return kafkaEnabledByTableId.get(tableId);
+    KafkaProperties getKafkaProperties(long tableId) {
+        return propertiesByTableId.get(tableId);
     }
 
     Builder toBuilder() {
         return new Builder(this);
     }
 
-    /** Accumulates updates before publishing the flag together with its routing metadata. */
+    /** Primitive Kafka routing properties published atomically with table routing. */
+    static final class KafkaProperties {
+        final boolean enabled;
+        final boolean partitionedIngest;
+        final int ingressPartitions;
+
+        private KafkaProperties(boolean enabled, boolean partitionedIngest, int ingressPartitions) {
+            this.enabled = enabled;
+            this.partitionedIngest = partitionedIngest;
+            this.ingressPartitions = ingressPartitions;
+        }
+    }
+
+    /** Accumulates updates before publishing properties together with routing metadata. */
     static final class Builder {
-        private final Map<Long, Boolean> kafkaEnabledByTableId;
+        private final Map<Long, KafkaProperties> propertiesByTableId;
 
         private Builder(ServerTablePropertyCache cache) {
-            kafkaEnabledByTableId = new HashMap<>(cache.kafkaEnabledByTableId);
+            propertiesByTableId = new HashMap<>(cache.propertiesByTableId);
         }
 
         void update(long tableId, Configuration properties) {
-            // DDL validates this property. Historical invalid values must not enable Kafka or
+            // DDL validates these properties. Historical invalid values must not enable Kafka or
             // prevent the remaining cluster metadata from being applied.
-            kafkaEnabledByTableId.put(
-                    tableId,
-                    properties
-                            .getRawValue(ConfigOptions.TABLE_KAFKA_ENABLED.key())
-                            .map(value -> Boolean.parseBoolean(value.toString()))
-                            .orElse(ConfigOptions.TABLE_KAFKA_ENABLED.defaultValue()));
+            KafkaProperties kafkaProperties;
+            try {
+                boolean enabled = properties.get(ConfigOptions.TABLE_KAFKA_ENABLED);
+                String mode = properties.get(ConfigOptions.TABLE_KAFKA_WRITE_MODE);
+                boolean partitionedIngest = "partitioned-ingest".equals(mode);
+                int ingressPartitions =
+                        partitionedIngest
+                                ? properties
+                                        .getOptional(ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS)
+                                        .orElse(0)
+                                : 0;
+                boolean valid = partitionedIngest ? ingressPartitions > 0 : "direct".equals(mode);
+                kafkaProperties =
+                        new KafkaProperties(enabled && valid, partitionedIngest, ingressPartitions);
+            } catch (IllegalArgumentException e) {
+                kafkaProperties = new KafkaProperties(false, false, 0);
+            }
+            propertiesByTableId.put(tableId, kafkaProperties);
         }
 
         void remove(long tableId) {
-            kafkaEnabledByTableId.remove(tableId);
+            propertiesByTableId.remove(tableId);
         }
 
         ServerTablePropertyCache build() {
-            return new ServerTablePropertyCache(new HashMap<>(kafkaEnabledByTableId));
+            return new ServerTablePropertyCache(new HashMap<>(propertiesByTableId));
         }
     }
 }

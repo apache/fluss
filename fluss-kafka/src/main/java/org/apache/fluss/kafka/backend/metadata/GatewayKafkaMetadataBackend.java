@@ -25,6 +25,7 @@ import org.apache.fluss.kafka.backend.metadata.KafkaClusterMetadata.Topic;
 import org.apache.fluss.kafka.backend.metadata.KafkaClusterMetadata.TopicError;
 import org.apache.fluss.kafka.backend.metadata.KafkaMetadataQuery.TopicReference;
 import org.apache.fluss.kafka.mapping.KafkaTopicMapper;
+import org.apache.fluss.metadata.KafkaTableSchema;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.rpc.RpcGatewayService;
 import org.apache.fluss.rpc.netty.server.Session;
@@ -159,6 +160,13 @@ public final class GatewayKafkaMetadataBackend implements KafkaMetadataBackend {
             }
             // Native DDL validates the write contract when Kafka compatibility is enabled.
             topicMapper.toTopicName(tablePath);
+            if (table.isPartitionedIngest()
+                    && (table.getIngressPartitions() <= 0
+                            || table.getIngressPartitions()
+                                    > KafkaTableSchema.MAX_INGRESS_PARTITIONS)) {
+                throw new InvalidTopicException(
+                        "Kafka ingress partition count is outside the supported range.");
+            }
         } catch (IllegalArgumentException | InvalidTopicException e) {
             LOG.debug("Table {} has invalid Kafka metadata: {}", topicName, e.getMessage());
             return new Topic(
@@ -168,6 +176,29 @@ public final class GatewayKafkaMetadataBackend implements KafkaMetadataBackend {
                     Collections.emptyList());
         }
         List<Partition> partitions = new ArrayList<>();
+        if (table.isPartitionedIngest()) {
+            for (int partitionId = 0; partitionId < table.getIngressPartitions(); partitionId++) {
+                int leaderId = ingressLeader(table.getTableId(), partitionId, aliveBrokerIds);
+                List<Integer> replicas =
+                        leaderId < 0
+                                ? Collections.emptyList()
+                                : Collections.singletonList(leaderId);
+                partitions.add(
+                        new Partition(
+                                partitionId,
+                                leaderId,
+                                -1,
+                                replicas,
+                                replicas,
+                                Collections.emptyList(),
+                                leaderId >= 0));
+            }
+            return new Topic(
+                    topicName,
+                    topicMapper.toTopicId(table.getTableId()),
+                    TopicError.NONE,
+                    partitions);
+        }
         for (BucketMetadata bucket : table.getBuckets()) {
             boolean leaderAvailable =
                     bucket.getLeaderId().isPresent()
@@ -207,6 +238,28 @@ public final class GatewayKafkaMetadataBackend implements KafkaMetadataBackend {
         Collections.sort(partitions, Comparator.comparingInt(Partition::partitionId));
         return new Topic(
                 topicName, topicMapper.toTopicId(table.getTableId()), TopicError.NONE, partitions);
+    }
+
+    private static int ingressLeader(long tableId, int partitionId, Set<Integer> brokers) {
+        int leader = -1;
+        long highest = 0;
+        for (int broker : brokers) {
+            long score =
+                    mixHash(tableId ^ mixHash(((long) partitionId << 32) ^ (broker & 0xffffffffL)));
+            if (leader < 0
+                    || Long.compareUnsigned(score, highest) > 0
+                    || (score == highest && broker < leader)) {
+                leader = broker;
+                highest = score;
+            }
+        }
+        return leader;
+    }
+
+    private static long mixHash(long value) {
+        value = (value ^ (value >>> 30)) * 0xbf58476d1ce4e5b9L;
+        value = (value ^ (value >>> 27)) * 0x94d049bb133111ebL;
+        return value ^ (value >>> 31);
     }
 
     private static Topic failedTopic(@Nullable String name, Uuid id, Exception failure) {

@@ -601,6 +601,109 @@ class KafkaTableSchemaTest {
                 enabled(valueSchema(), "binary").logFormat(LogFormat.INDEXED).build(), "Arrow");
     }
 
+    @Test
+    void testPartitionedIngestContract() {
+        TableDescriptor table = partitionedIngest().build();
+        KafkaTableSchema resolved = KafkaTableSchema.resolve(table);
+        assertThat(resolved.isPartitionedIngest()).isTrue();
+        assertThat(resolved.ingressPartitions()).isEqualTo(4);
+        KafkaTableSchema direct =
+                KafkaTableSchema.resolve(enabled(valueSchema(), "binary").build());
+        assertThat(direct.isPartitionedIngest()).isFalse();
+        assertThat(direct.ingressPartitions()).isZero();
+
+        assertInvalid(
+                partitionedIngest()
+                        .property(ConfigOptions.TABLE_KAFKA_WRITE_MODE, "unknown")
+                        .build(),
+                "Unknown table.kafka.write.mode");
+        assertInvalid(
+                partitionedIngest()
+                        .property(ConfigOptions.TABLE_KAFKA_WRITE_MODE, "direct")
+                        .build(),
+                "non-partitioned");
+        assertInvalid(
+                enabled(valueSchema(), "binary")
+                        .property(ConfigOptions.TABLE_KAFKA_WRITE_MODE, "partitioned-ingest")
+                        .property(ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS, 4)
+                        .build(),
+                "partitioned Arrow");
+        assertInvalid(
+                enabled(valueSchema(), "binary")
+                        .property(ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS, 4)
+                        .build(),
+                "only supported for partitioned-ingest");
+        assertInvalid(
+                partitionedIngest()
+                        .property(ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_TYPE.key(), "string")
+                        .build(),
+                "parse_json with flat layout");
+        assertInvalid(
+                partitionedIngest()
+                        .property(ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_LAYOUT.key(), "nested")
+                        .build(),
+                "parse_json with flat layout");
+        assertInvalid(
+                partitionedIngest()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("_kafka_rescue", DataTypes.STRING())
+                                        .build())
+                        .partitionedBy("_kafka_rescue")
+                        .build(),
+                "JSON business columns");
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, -1})
+    void testPartitionedIngestRequiresPositiveIngressCount(int count) {
+        assertInvalid(
+                partitionedIngest()
+                        .property(ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS, count)
+                        .build(),
+                "positive");
+        assertInvalid(
+                enabled(Schema.newBuilder().column("dt", DataTypes.STRING()).build(), "parse_json")
+                        .partitionedBy("dt")
+                        .property(ConfigOptions.TABLE_KAFKA_WRITE_MODE, "partitioned-ingest")
+                        .build(),
+                "positive");
+    }
+
+    @Test
+    void testPartitionedIngestBoundsLogicalMetadataSize() {
+        assertThat(
+                        KafkaTableSchema.resolve(
+                                        partitionedIngest()
+                                                .property(
+                                                        ConfigOptions
+                                                                .TABLE_KAFKA_INGRESS_PARTITIONS,
+                                                        KafkaTableSchema.MAX_INGRESS_PARTITIONS)
+                                                .build())
+                                .ingressPartitions())
+                .isEqualTo(KafkaTableSchema.MAX_INGRESS_PARTITIONS);
+        for (int count :
+                new int[] {KafkaTableSchema.MAX_INGRESS_PARTITIONS + 1, Integer.MAX_VALUE}) {
+            assertInvalid(
+                    partitionedIngest()
+                            .property(ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS, count)
+                            .build(),
+                    "must not exceed " + KafkaTableSchema.MAX_INGRESS_PARTITIONS);
+        }
+    }
+
+    private static TableDescriptor.Builder partitionedIngest() {
+        return enabled(
+                        Schema.newBuilder()
+                                .column("id", DataTypes.BIGINT())
+                                .column("dt", DataTypes.STRING())
+                                .build(),
+                        "parse_json")
+                .partitionedBy("dt")
+                .property(ConfigOptions.TABLE_KAFKA_WRITE_MODE, "partitioned-ingest")
+                .property(ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS, 4);
+    }
+
     private static RowType metadataType() {
         return DataTypes.ROW(
                 DataTypes.FIELD("timestamp", DataTypes.TIMESTAMP_LTZ(3)),

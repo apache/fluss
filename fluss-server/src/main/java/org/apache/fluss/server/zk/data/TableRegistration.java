@@ -74,6 +74,9 @@ public class TableRegistration {
      */
     public final long bucketCountEpoch;
 
+    /** Whether Kafka routing has been fixed by the table's first Kafka enablement. */
+    public final boolean kafkaRoutingInitialized;
+
     public TableRegistration(
             long tableId,
             @Nullable String comment,
@@ -94,7 +97,8 @@ public class TableRegistration {
                 remoteDataDir,
                 createdTime,
                 modifiedTime,
-                0L);
+                0L,
+                Boolean.parseBoolean(properties.get(ConfigOptions.TABLE_KAFKA_ENABLED.key())));
     }
 
     public TableRegistration(
@@ -107,7 +111,8 @@ public class TableRegistration {
             @Nullable String remoteDataDir,
             long createdTime,
             long modifiedTime,
-            long bucketCountEpoch) {
+            long bucketCountEpoch,
+            boolean kafkaRoutingInitialized) {
         checkArgument(
                 tableDistribution.getBucketCount().isPresent(),
                 "Bucket count is required for table registration.");
@@ -122,6 +127,7 @@ public class TableRegistration {
         this.createdTime = createdTime;
         this.modifiedTime = modifiedTime;
         this.bucketCountEpoch = bucketCountEpoch;
+        this.kafkaRoutingInitialized = kafkaRoutingInitialized;
     }
 
     public boolean isPartitioned() {
@@ -195,7 +201,10 @@ public class TableRegistration {
                 remoteDataDir,
                 createdTime,
                 currentMillis,
-                bucketCountEpoch);
+                bucketCountEpoch,
+                kafkaRoutingInitialized
+                        || Boolean.parseBoolean(
+                                newProperties.get(ConfigOptions.TABLE_KAFKA_ENABLED.key())));
     }
 
     /**
@@ -216,7 +225,8 @@ public class TableRegistration {
                 remoteDataDir,
                 createdTime,
                 currentMillis,
-                bucketCountEpoch + 1);
+                bucketCountEpoch + 1,
+                kafkaRoutingInitialized);
     }
 
     /**
@@ -238,7 +248,8 @@ public class TableRegistration {
                 remoteDataDir,
                 createdTime,
                 modifiedTime,
-                bucketCountEpoch);
+                bucketCountEpoch,
+                kafkaRoutingInitialized);
     }
 
     @Override
@@ -255,6 +266,7 @@ public class TableRegistration {
                 && createdTime == that.createdTime
                 && modifiedTime == that.modifiedTime
                 && bucketCountEpoch == that.bucketCountEpoch
+                && kafkaRoutingInitialized == that.kafkaRoutingInitialized
                 && Objects.equals(comment, that.comment)
                 && Objects.equals(partitionKeys, that.partitionKeys)
                 && Objects.equals(bucketCount, that.bucketCount)
@@ -277,7 +289,8 @@ public class TableRegistration {
                 remoteDataDir,
                 createdTime,
                 modifiedTime,
-                bucketCountEpoch);
+                bucketCountEpoch,
+                kafkaRoutingInitialized);
     }
 
     @Override
@@ -306,6 +319,8 @@ public class TableRegistration {
                 + modifiedTime
                 + ", bucketCountEpoch="
                 + bucketCountEpoch
+                + ", kafkaRoutingInitialized="
+                + kafkaRoutingInitialized
                 + '}';
     }
 }

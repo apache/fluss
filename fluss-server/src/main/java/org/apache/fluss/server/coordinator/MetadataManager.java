@@ -835,6 +835,22 @@ public class MetadataManager {
                 getUpdatedTableDescriptor(tableDescriptor, tablePropertyChanges);
 
         if (newDescriptor != null) {
+            if (tableReg.kafkaRoutingInitialized) {
+                Configuration previous = Configuration.fromMap(tableDescriptor.getProperties());
+                Configuration updated = Configuration.fromMap(newDescriptor.getProperties());
+                if (!previous.get(ConfigOptions.TABLE_KAFKA_WRITE_MODE)
+                                .equals(updated.get(ConfigOptions.TABLE_KAFKA_WRITE_MODE))
+                        || !previous.getOptional(ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS)
+                                .equals(
+                                        updated.getOptional(
+                                                ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS))) {
+                    throw new InvalidAlterTableException(
+                            "Kafka write mode and ingress partitions cannot change after Kafka "
+                                    + "is first enabled on table "
+                                    + tablePath
+                                    + '.');
+                }
+            }
             // is to enable datalake for the table
             if (isDataLakeEnabled(newDescriptor) && !isDataLakeEnabled(tableDescriptor)) {
                 // The table was created before cluster-level datalake was enabled.
