@@ -20,6 +20,7 @@ package org.apache.fluss.spark
 import org.apache.fluss.client.initializer.{BucketOffsetsRetrieverImpl, OffsetsInitializer}
 import org.apache.fluss.config.{ConfigOptions, Configuration}
 import org.apache.fluss.metadata.{TableBucket, TableBucketSnapshot, TablePath}
+import org.apache.fluss.row.GenericRow
 import org.apache.fluss.spark.read.{FlussMetrics, FlussScan, FlussUpsertInputPartition, FlussUpsertScan}
 
 import org.apache.spark.sql.{DataFrame, Row}
@@ -137,6 +138,32 @@ class SparkPrimaryKeyTableReadTest extends FlussSparkTestBase {
           Row(800L, 23L, "addr3") ::
           Nil
       )
+    }
+  }
+
+  test("full scan excludes a snapshot row updated and then deleted") {
+    val tableName = scopedTableName("orders")
+    withTable(tableName) {
+      val tablePath = createTablePath(tableName)
+      sql(s"""
+             |CREATE TABLE $tableName (id INT, amount INT)
+             |TBLPROPERTIES ('primary.key' = 'id', 'bucket.num' = '1')
+             |""".stripMargin)
+      sql(s"INSERT INTO $tableName VALUES (1, 10), (2, 20)")
+      flussServer.triggerAndWaitSnapshot(tablePath)
+
+      val table = loadFlussTable(tablePath)
+      try {
+        val writer = table.newUpsert().createWriter()
+        writer.upsert(GenericRow.of(Int.box(1), Int.box(11))).get()
+        writer.delete(GenericRow.of(Int.box(1), null)).get()
+        writer.flush()
+      } finally {
+        table.close()
+      }
+
+      val rows = sql(s"SELECT id, amount FROM $tableName").collect().toList
+      assertThat(rows).isEqualTo(List(Row(2, 20)))
     }
   }
 
