@@ -18,8 +18,8 @@
 package org.apache.fluss.kafka.transcode;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.memory.MemoryAllocation;
 import org.apache.fluss.record.MemoryLogRecords;
-import org.apache.fluss.server.kv.wal.ArrowWalBuilder;
 
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -38,12 +38,12 @@ import static org.apache.fluss.utils.Preconditions.checkState;
 public final class EncodedRecords implements AutoCloseable {
 
     private final MemoryLogRecords records;
-    private final ArrowWalBuilder builder;
+    private final MemoryAllocation allocation;
     private final AtomicBoolean deallocated = new AtomicBoolean();
 
-    EncodedRecords(MemoryLogRecords records, ArrowWalBuilder builder) {
+    EncodedRecords(MemoryLogRecords records, MemoryAllocation allocation) {
         this.records = records;
-        this.builder = builder;
+        this.allocation = allocation;
     }
 
     /** Returns the records to append; their storage remains valid until {@link #deallocate()}. */
@@ -55,7 +55,7 @@ public final class EncodedRecords implements AutoCloseable {
     /** Returns pooled memory after the append completes, at most once. */
     public void deallocate() {
         if (deallocated.compareAndSet(false, true)) {
-            builder.deallocate();
+            allocation.close();
         }
     }
 
