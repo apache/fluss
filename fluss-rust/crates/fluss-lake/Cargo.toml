@@ -47,6 +47,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 fluss = { package = "fluss-rs", path = "../fluss" }
 futures = "0.3"
+log = "0.4"
 thiserror = "1.0"
 tokio = { workspace = true }
 

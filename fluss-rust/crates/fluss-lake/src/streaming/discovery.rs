@@ -23,7 +23,7 @@ use crate::partition::PartitionScope;
 use crate::pruning::PartitionPruner;
 use crate::{FlussLakeLogPartition, FlussLakeLogRange, FlussLakePartitionIdentity};
 use fluss::client::FlussAdmin;
-use fluss::metadata::{PartitionInfo, TableInfo};
+use fluss::metadata::{PartitionInfo, TableInfo, TablePath};
 use fluss::rpc::message::OffsetSpec;
 use futures::channel::mpsc::UnboundedSender;
 
@@ -33,6 +33,12 @@ struct NewPartition {
     identity: FlussLakePartitionIdentity,
     count: i32,
     buckets: Vec<i32>,
+}
+
+struct PreparedRound {
+    seen: HashSet<i64>,
+    retry: HashSet<i64>,
+    events: UnionReadStream,
 }
 
 pub(super) struct Discovery {
@@ -136,9 +142,9 @@ impl Discovery {
             (self, timer, restored),
             |(mut d, mut timer, mut restored)| async move {
                 timer.tick().await;
-                let round = d.discover(&mut restored).await;
-                let ranges = finish_round(&mut d.seen, round)?;
-                let events = d.admit(ranges).await?;
+                let round = d.discover(&restored).await;
+                let events =
+                    finish_round(d.context.table_path(), &mut d.seen, &mut restored, round)?;
                 Ok(Some((events, (d, timer, restored))))
             },
         )
@@ -174,10 +180,7 @@ impl Discovery {
             .map_err(|e| execution_client_error("discover partitions", e))
     }
 
-    async fn discover(
-        &self,
-        restored: &mut HashSet<TableBucket>,
-    ) -> Result<(HashSet<i64>, Vec<FlussLakeLogRange>)> {
+    async fn discover(&self, restored: &HashSet<TableBucket>) -> Result<PreparedRound> {
         let listed = self.list().await?;
         let mut ids: HashSet<_> = listed.iter().map(PartitionInfo::get_partition_id).collect();
         let mut pending = self.select(
@@ -225,8 +228,11 @@ impl Discovery {
         for id in &retry {
             ids.remove(id);
         }
-        restored.retain(|b| b.partition_id().is_some_and(|id| retry.contains(&id)));
-        Ok((ids, ranges))
+        Ok(PreparedRound {
+            seen: ids,
+            retry,
+            events: self.admit(ranges).await?,
+        })
     }
 
     async fn capture(&self, p: NewPartition) -> Result<Vec<FlussLakeLogRange>> {
@@ -320,17 +326,23 @@ impl Discovery {
     }
 }
 
-// Only publish the new partition set after both identity rechecks succeeded.
+// A round is safe to retry until its event stream has been handed to the caller.
 fn finish_round(
+    table: &TablePath,
     seen: &mut HashSet<i64>,
-    round: Result<(HashSet<i64>, Vec<FlussLakeLogRange>)>,
-) -> Result<Vec<FlussLakeLogRange>> {
+    restored: &mut HashSet<TableBucket>,
+    round: Result<PreparedRound>,
+) -> Result<UnionReadStream> {
     match round {
-        Ok((ids, ranges)) => {
-            *seen = ids;
-            Ok(ranges)
+        Ok(round) => {
+            *seen = round.seen;
+            restored.retain(|b| b.partition_id().is_some_and(|id| round.retry.contains(&id)));
+            Ok(round.events)
         }
-        Err(e) if retriable_discovery_error(&e) => Ok(Vec::new()),
+        Err(e) if retriable_discovery_error(&e) => {
+            log::warn!("Partition discovery for {table} will retry: {e}");
+            Ok(stream::empty().boxed())
+        }
         Err(e) => Err(e),
     }
 }
@@ -353,6 +365,7 @@ fn discovered_ranges(
         }
         match result {
             Err(e) if retriable_discovery_error(&e) => {
+                log::warn!("Will retry discovery for partition {id}: {e}");
                 retry.insert(id);
             }
             result => ranges.extend(result?),
@@ -367,9 +380,9 @@ mod tests {
     use crate::error::planning_client_error;
     use fluss::error::{FlussError, RpcError};
 
-    fn connection_error() -> FlussLakeError {
-        planning_client_error(
-            "discover partitions",
+    fn connection_error(action: &str) -> FlussLakeError {
+        execution_client_error(
+            action,
             RpcError::ConnectionError("connection refused".into()).into(),
         )
     }
@@ -394,7 +407,7 @@ mod tests {
         let captured = vec![
             (1, Ok(vec![ready.clone()])),
             (2, Err(timeout)),
-            (3, Err(connection_error())),
+            (3, Err(connection_error("list offsets"))),
         ];
         let mut retry = HashSet::new();
         let ranges = discovered_ranges(captured, Ok(HashSet::from([1, 2, 3])), &mut retry).unwrap();
@@ -411,18 +424,39 @@ mod tests {
     }
 
     #[test]
-    fn transient_recheck_preserves_seen_even_if_capture_failed() {
-        let mut seen = HashSet::from([1]);
+    fn transient_recheck_takes_precedence_over_capture_failure() {
         let captured = vec![(
             2,
             Err(FlussLakeError::DataUnavailable("no baseline".into())),
         )];
-        let result = discovered_ranges(captured, Err(connection_error()), &mut HashSet::new());
-        assert!(
-            finish_round(&mut seen, result.map(|r| (HashSet::from([1, 2]), r)))
-                .unwrap()
-                .is_empty()
-        );
+        let error = discovered_ranges(
+            captured,
+            Err(connection_error("recheck partitions")),
+            &mut HashSet::new(),
+        )
+        .unwrap_err();
+        assert!(retriable_discovery_error(&error));
+    }
+
+    #[tokio::test]
+    async fn admission_failure_preserves_discovery_state_until_retry_succeeds() {
+        let table = TablePath::new("db", "t");
+        let mut seen = HashSet::from([1]);
+        let bucket = TableBucket::new_with_partition(7, Some(2), 0);
+        let mut restored = HashSet::from([bucket.clone()]);
+        let lease_error = connection_error("protect queued KV snapshots");
+        let mut events = finish_round(&table, &mut seen, &mut restored, Err(lease_error)).unwrap();
+        assert!(events.try_next().await.unwrap().is_none());
         assert_eq!(seen, HashSet::from([1]));
+        assert!(restored.contains(&bucket));
+
+        let round = PreparedRound {
+            seen: HashSet::from([1, 2]),
+            retry: HashSet::new(),
+            events: stream::empty().boxed(),
+        };
+        drop(finish_round(&table, &mut seen, &mut restored, Ok(round)).unwrap());
+        assert!(seen.contains(&2));
+        assert!(restored.is_empty());
     }
 }
