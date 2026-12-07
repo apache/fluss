@@ -153,11 +153,6 @@ public class PluginLakeStorageWrapper implements LakeStoragePlugin {
         }
 
         @Override
-        public LakeSource<?> createLakeSource(TablePath tablePath) {
-            return inner.createLakeSource(tablePath);
-        }
-
-        @Override
         public LakeSource<?> createLakeSource(TablePath tablePath, TableConfig tableConfig) {
             return inner.createLakeSource(tablePath, tableConfig);
         }
