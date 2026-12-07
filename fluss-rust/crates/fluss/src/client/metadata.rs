@@ -980,6 +980,7 @@ mod tests {
                 &ListPartitionInfosResponse {
                     partitions_info: vec![PbPartitionInfo {
                         partition_id: 42,
+                        remote_data_dir: Some("s3://bucket-b/path".to_string()),
                         ..Default::default()
                     }],
                     ..Default::default()
@@ -991,6 +992,7 @@ mod tests {
                 ApiKey::GetTable,
                 &GetTableInfoResponse {
                     table_id: 1,
+                    remote_data_dir: Some("s3://bucket-a/path".to_string()),
                     table_json: pb_table_metadata("parts", 1, true, vec![]).table_json,
                     ..Default::default()
                 },
@@ -1007,6 +1009,10 @@ mod tests {
         .unwrap();
         assert_eq!(partitions[0].get_partition_id(), 42);
         assert_eq!(partitions[0].get_bucket_count(), 4);
+        assert_eq!(
+            partitions[0].get_remote_data_dir(),
+            Some("s3://bucket-b/path")
+        );
         server.await.unwrap();
     }
 

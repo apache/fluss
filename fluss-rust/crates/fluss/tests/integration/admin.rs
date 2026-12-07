@@ -18,8 +18,8 @@
 #[cfg(test)]
 mod admin_test {
     use crate::integration::utils::{
-        create_partitions, create_table, get_shared_cluster, wait_for_partitions_ready,
-        wait_for_table_buckets_ready,
+        create_partitions, create_table, get_shared_cluster, server_predates_1_0,
+        wait_for_partitions_ready, wait_for_table_buckets_ready,
     };
     use fluss::client::{FlussAdmin, FlussConnection};
     use fluss::config::Config;
@@ -145,6 +145,16 @@ mod admin_test {
             .get_table_info(&table_path)
             .await
             .expect("Failed to get table info");
+
+        let table = connection.get_table(&table_path).await.unwrap();
+        assert_eq!(
+            table_info.get_remote_data_dir().is_some(),
+            !server_predates_1_0()
+        );
+        assert_eq!(
+            table.get_table_info().get_remote_data_dir(),
+            table_info.get_remote_data_dir()
+        );
 
         // verify table comment
         assert_eq!(

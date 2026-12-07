@@ -366,9 +366,16 @@ inline Schema from_ffi_schema(const ffi::FfiSchema& ffi_schema) {
     return schema;
 }
 
-inline TableInfo from_ffi_table_info(const ffi::FfiTableInfo& ffi_info) {
-    TableInfo info;
+inline std::optional<std::string> from_ffi_optional_string(const ffi::FfiOptionalString& value) {
+    if (value.present) {
+        return std::string(value.value);
+    }
+    return std::nullopt;
+}
 
+inline TableInfoWithRemoteDataDir from_ffi_table_info(const ffi::FfiTableInfo& ffi_info) {
+    TableInfoWithRemoteDataDir info;
+    info.remote_data_dir = from_ffi_optional_string(ffi_info.remote_data_dir);
     info.table_id = ffi_info.table_id;
     info.schema_id = ffi_info.schema_id;
     info.table_path = TablePath{std::string(ffi_info.table_path.database_name),

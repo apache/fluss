@@ -1251,12 +1251,14 @@ GenericRow Table::NewRow() const {
     return row;
 }
 
-TableInfo Table::GetTableInfo() const {
+TableInfo Table::GetTableInfo() const { return GetTableInfoWithRemoteDataDir(); }
+
+TableInfoWithRemoteDataDir Table::GetTableInfoWithRemoteDataDir() const {
     if (!Available()) {
-        return TableInfo{};
+        return {};
     }
-    auto ffi_info = table_->get_table_info_from_table();
-    return utils::from_ffi_table_info(ffi_info);
+    auto info = table_->get_table_info_from_table();
+    return utils::from_ffi_table_info(info);
 }
 
 Result Table::GetArrowSchema(std::shared_ptr<arrow::Schema>& out) const {

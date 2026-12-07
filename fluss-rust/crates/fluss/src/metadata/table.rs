@@ -1177,6 +1177,7 @@ pub struct TableInfo {
     /// that a malformed property only breaks writers, not metadata loading.
     stats_index_mapping: std::result::Result<Vec<usize>, String>,
     bucket_count_epoch: i64,
+    remote_data_dir: Option<String>,
 }
 
 impl TableInfo {
@@ -1488,12 +1489,23 @@ impl TableInfo {
             modified_time,
             stats_index_mapping,
             bucket_count_epoch: 0,
+            remote_data_dir: None,
         }
     }
 
     pub fn with_bucket_count_epoch(mut self, bucket_count_epoch: i64) -> Self {
         self.bucket_count_epoch = bucket_count_epoch;
         self
+    }
+
+    pub(crate) fn with_remote_data_dir(mut self, remote_data_dir: Option<String>) -> Self {
+        self.remote_data_dir = remote_data_dir;
+        self
+    }
+
+    /// The server-assigned table directory, if reported. Each partition has its own data directory.
+    pub fn get_remote_data_dir(&self) -> Option<&str> {
+        self.remote_data_dir.as_deref()
     }
 
     pub fn get_table_path(&self) -> &TablePath {

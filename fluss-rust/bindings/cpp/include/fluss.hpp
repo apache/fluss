@@ -779,6 +779,11 @@ struct TableInfo {
     Schema schema;
 };
 
+/// Table metadata including the server-assigned directory, if reported by the cluster.
+struct TableInfoWithRemoteDataDir : TableInfo {
+    std::optional<std::string> remote_data_dir;
+};
+
 namespace detail {
 struct ColumnInfo {
     size_t index;
@@ -1582,6 +1587,11 @@ struct PartitionInfo {
     int32_t bucket_count{0};
 };
 
+/// Partition metadata including the partition's own directory, if reported by the cluster.
+struct PartitionInfoWithRemoteDataDir : PartitionInfo {
+    std::optional<std::string> remote_data_dir;
+};
+
 struct ServerNode {
     int32_t id;
     std::string host;
@@ -1826,6 +1836,7 @@ class Admin {
     Result DropTable(const TablePath& table_path, bool ignore_if_not_exists = false);
 
     Result GetTableInfo(const TablePath& table_path, TableInfo& out);
+    Result GetTableInfo(const TablePath& table_path, TableInfoWithRemoteDataDir& out);
 
     /// Queries saved next offsets across tables without moving a scanner. Missing commits
     /// have no value. Any bucket error fails the query; deadline is 30 seconds including retries.
@@ -1847,6 +1858,12 @@ class Admin {
     Result ListPartitionInfos(const TablePath& table_path,
                               const std::unordered_map<std::string, std::string>& partition_spec,
                               std::vector<PartitionInfo>& out);
+
+    Result ListPartitionInfos(const TablePath& table_path,
+                              std::vector<PartitionInfoWithRemoteDataDir>& out);
+    Result ListPartitionInfos(const TablePath& table_path,
+                              const std::unordered_map<std::string, std::string>& partition_spec,
+                              std::vector<PartitionInfoWithRemoteDataDir>& out);
 
     Result CreatePartition(const TablePath& table_path,
                            const std::unordered_map<std::string, std::string>& partition_spec,
@@ -1911,6 +1928,7 @@ class Table {
     Result NewPrefixLookup(std::vector<std::string> lookup_columns, PrefixLookuper& out);
 
     TableInfo GetTableInfo() const;
+    TableInfoWithRemoteDataDir GetTableInfoWithRemoteDataDir() const;
 
     /// The table's Arrow schema. `AppendWriter::AppendArrowBatch` requires a
     /// batch whose column types match it, so this is what to build or cast

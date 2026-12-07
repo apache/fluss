@@ -192,6 +192,13 @@ TEST_F(AdminTest, PartitionApis) {
 
     ASSERT_OK(adm.CreateTable(table_path, table_descriptor, true));
 
+    fluss::TableInfoWithRemoteDataDir table_info;
+    ASSERT_OK(adm.GetTableInfo(table_path, table_info));
+    fluss::Table table;
+    ASSERT_OK(
+        fluss_test::FlussTestEnvironment::Instance()->GetConnection().GetTable(table_path, table));
+    EXPECT_EQ(table.GetTableInfoWithRemoteDataDir().remote_data_dir, table_info.remote_data_dir);
+
     // No partitions initially
     std::vector<fluss::PartitionInfo> partitions;
     ASSERT_OK(adm.ListPartitionInfos(table_path, partitions));
@@ -210,10 +217,14 @@ TEST_F(AdminTest, PartitionApis) {
 
     // List with partial spec filter - should find the partition
     std::unordered_map<std::string, std::string> partial_spec = {{"dt", "2024-01-15"}};
-    std::vector<fluss::PartitionInfo> partitions_with_spec;
+    std::vector<fluss::PartitionInfoWithRemoteDataDir> all_with_dirs;
+    ASSERT_OK(adm.ListPartitionInfos(table_path, all_with_dirs));
+    ASSERT_EQ(all_with_dirs.size(), 1u);
+    std::vector<fluss::PartitionInfoWithRemoteDataDir> partitions_with_spec;
     ASSERT_OK(adm.ListPartitionInfos(table_path, partial_spec, partitions_with_spec));
     ASSERT_EQ(partitions_with_spec.size(), 1u);
     EXPECT_EQ(partitions_with_spec[0].partition_name, "2024-01-15$EMEA");
+    EXPECT_EQ(partitions_with_spec[0].remote_data_dir, all_with_dirs[0].remote_data_dir);
 
     // List with non-matching spec - should find no partitions
     std::unordered_map<std::string, std::string> non_matching_spec = {{"dt", "2024-01-16"}};
