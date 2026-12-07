@@ -17,13 +17,12 @@
 use super::*;
 use crate::boundary::{
     collect_kv_snapshots, list_server_offsets, partition_bucket_count, partition_identity,
-    required_offset, retain_live_ranges,
+    required_offset,
 };
 use crate::partition::PartitionScope;
 use crate::pruning::PartitionPruner;
 use crate::{FlussLakeLogPartition, FlussLakeLogRange, FlussLakePartitionIdentity};
 use fluss::client::FlussAdmin;
-use fluss::error::{Error as ClientError, FlussError, RpcError};
 use fluss::metadata::{PartitionInfo, TableInfo};
 use fluss::rpc::message::OffsetSpec;
 use futures::channel::mpsc::UnboundedSender;
@@ -210,28 +209,12 @@ impl Discovery {
             .buffered(8)
             .collect()
             .await;
-            // A partition can be listed before its buckets are ready. Defer just that
-            // partition so a slow tablet does not hold up other new assignments.
-            let captured = captured
-                .into_iter()
-                .filter_map(|(id, result)| {
-                    if result
-                        .as_ref()
-                        .is_err_and(|e| bucket_not_ready(e) || discovery_timed_out(e))
-                    {
-                        retry.insert(id);
-                        None
-                    } else {
-                        Some((Some(id), result))
-                    }
-                })
-                .collect();
-            // Offset RPCs resolve names. Never assign a replacement's offsets to an old partition ID.
+            // Offset RPCs resolve names; only admit the partition IDs that survived capture.
             let live = self
                 .list()
                 .await
                 .map(|parts| parts.iter().map(PartitionInfo::get_partition_id).collect());
-            retain_live_ranges(captured, live)?
+            discovered_ranges(captured, live, &mut retry)?
         };
         let live = self
             .admin
@@ -253,7 +236,7 @@ impl Discovery {
                 .admin
                 .get_latest_kv_snapshots(path, Some(&p.name))
                 .await
-                .map_err(|e| execution_client_error("discover KV snapshot", e))?;
+                .map_err(|e| crate::error::planning_client_error("discover KV snapshot", e))?;
             collect_kv_snapshots(latest, self.info.table_id, Some(p.id), p.count)?
         } else {
             HashMap::new()
@@ -347,55 +330,99 @@ fn finish_round(
             *seen = ids;
             Ok(ranges)
         }
-        Err(e) if discovery_timed_out(&e) => Ok(Vec::new()),
+        Err(e) if retriable_discovery_error(&e) => Ok(Vec::new()),
         Err(e) => Err(e),
     }
 }
 
-fn discovery_timed_out(error: &FlussLakeError) -> bool {
-    let FlussLakeError::Client { source, .. } = error else {
-        return false;
-    };
-    source.api_error() == Some(FlussError::RequestTimeOut)
-        || matches!(source.as_ref(), ClientError::RpcError { source: RpcError::IO(io), .. }
-            if io.kind() == std::io::ErrorKind::TimedOut)
+fn retriable_discovery_error(error: &FlussLakeError) -> bool {
+    matches!(error, FlussLakeError::Client { source, .. } if source.is_retriable())
 }
 
-fn bucket_not_ready(error: &FlussLakeError) -> bool {
-    use FlussError::{
-        LeaderNotAvailableException, NotLeaderOrFollower, UnknownTableOrBucketException,
-    };
-    matches!(error, FlussLakeError::Client { source, .. }
-        if matches!(source.api_error(), Some(NotLeaderOrFollower | LeaderNotAvailableException | UnknownTableOrBucketException)))
+fn discovered_ranges(
+    captured: Vec<(i64, Result<Vec<FlussLakeLogRange>>)>,
+    live: Result<HashSet<i64>>,
+    retry: &mut HashSet<i64>,
+) -> Result<Vec<FlussLakeLogRange>> {
+    // A failed recheck cannot tell whether a capture error belongs to a deleted partition.
+    let live = live?;
+    let mut ranges = Vec::new();
+    for (id, result) in captured {
+        if !live.contains(&id) {
+            continue;
+        }
+        match result {
+            Err(e) if retriable_discovery_error(&e) => {
+                retry.insert(id);
+            }
+            result => ranges.extend(result?),
+        }
+    }
+    Ok(ranges)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::error::planning_client_error;
+    use fluss::error::{FlussError, RpcError};
 
-    #[test]
-    fn unknown_bucket_is_retried_only_while_capturing_a_new_partition() {
-        let error = planning_client_error(
-            "get server-issued earliest offsets",
-            FlussError::UnknownTableOrBucketException
-                .to_api_error(None)
-                .into(),
-        );
-        assert!(bucket_not_ready(&error));
-        assert!(finish_round(&mut HashSet::new(), Err(error)).is_err());
+    fn connection_error() -> FlussLakeError {
+        planning_client_error(
+            "discover partitions",
+            RpcError::ConnectionError("connection refused".into()).into(),
+        )
     }
 
     #[test]
-    fn timed_out_discovery_keeps_existing_partitions_and_retries_new_ones() {
-        let mut seen = HashSet::from([1]);
+    fn partition_timeout_or_disconnect_does_not_block_ready_partitions() {
+        let ready = FlussLakeLogRange::new(
+            TableBucket::new_with_partition(7, Some(1), 0),
+            FlussLakeLogPartition::Ordinary(FlussLakePartitionIdentity::KeyValues(vec![(
+                "region".into(),
+                "east".into(),
+            )])),
+            1,
+            None,
+            0,
+            0,
+        );
         let timeout = planning_client_error(
-            "recheck partitions",
+            "list offsets",
             FlussError::RequestTimeOut.to_api_error(None).into(),
         );
-        assert!(finish_round(&mut seen, Err(timeout)).unwrap().is_empty());
+        let captured = vec![
+            (1, Ok(vec![ready.clone()])),
+            (2, Err(timeout)),
+            (3, Err(connection_error())),
+        ];
+        let mut retry = HashSet::new();
+        let ranges = discovered_ranges(captured, Ok(HashSet::from([1, 2, 3])), &mut retry).unwrap();
+        assert_eq!(ranges, [ready]);
+        assert_eq!(retry, HashSet::from([2, 3]));
+        let missing_baseline = vec![(
+            1,
+            Err(FlussLakeError::DataUnavailable("no baseline".into())),
+        )];
+        assert!(matches!(
+            discovered_ranges(missing_baseline, Ok(HashSet::from([1])), &mut retry),
+            Err(FlussLakeError::DataUnavailable(_))
+        ));
+    }
+
+    #[test]
+    fn transient_recheck_preserves_seen_even_if_capture_failed() {
+        let mut seen = HashSet::from([1]);
+        let captured = vec![(
+            2,
+            Err(FlussLakeError::DataUnavailable("no baseline".into())),
+        )];
+        let result = discovered_ranges(captured, Err(connection_error()), &mut HashSet::new());
+        assert!(
+            finish_round(&mut seen, result.map(|r| (HashSet::from([1, 2]), r)))
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(seen, HashSet::from([1]));
-        finish_round(&mut seen, Ok((HashSet::from([1, 2]), Vec::new()))).unwrap();
-        assert_eq!(seen, HashSet::from([1, 2]));
     }
 }
