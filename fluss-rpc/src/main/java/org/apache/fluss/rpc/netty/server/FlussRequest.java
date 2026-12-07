@@ -55,8 +55,8 @@ public final class FlussRequest implements RpcRequest {
     private volatile long requestDequeTimeMs;
     private volatile long requestCompletedTimeMs;
     private volatile boolean cancelled = false;
-    // set once by the decoder before the request is queued
-    @Nullable private volatile RequestsMetrics.Metrics metrics;
+    // Set once by the decoder before the request is published through the queue.
+    @Nullable private RequestsMetrics.Metrics metrics;
 
     public FlussRequest(
             short apiKey,

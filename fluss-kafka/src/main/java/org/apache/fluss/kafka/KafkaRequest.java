@@ -67,8 +67,8 @@ public class KafkaRequest implements RpcRequest {
     private final AtomicBoolean bufferReleased = new AtomicBoolean();
     private volatile boolean cancelled = false;
     private volatile boolean closeConnectionAfterResponse;
-    // set once by the decoder before the request is queued
-    @Nullable private volatile RequestsMetrics.Metrics metrics;
+    // Set once by the decoder before the request is published through the queue.
+    @Nullable private RequestsMetrics.Metrics metrics;
 
     /** Creates a request that snapshots identity from the supplied connection security state. */
     protected KafkaRequest(
