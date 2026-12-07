@@ -850,11 +850,6 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
                     newConfig.get(
                             ConfigOptions
                                     .KV_ROCKSDB_MANAGED_MEMORY_WRITE_BUFFER_FLUSH_THRESHOLD_RATIO);
-            if (maxSize <= 0
-                    || defaultBudget <= 0
-                    || !(writeBufferRatio > 0 && writeBufferRatio <= 1)) {
-                throw new ConfigException("Invalid dynamic managed RocksDB memory settings.");
-            }
             managedMemory.reconfigure(maxSize, defaultBudget, writeBufferRatio);
         }
 

@@ -2851,11 +2851,14 @@ public class ConfigOptions {
     public static final ConfigOption<Boolean> KV_USE_DYNAMIC_LEVEL_SIZE =
             key("kv.rocksdb.compaction.level.use-dynamic-size")
                     .booleanType()
-                    .defaultValue(true)
+                    .defaultValue(false)
                     .withDescription(
-                            "Computes LEVEL compaction targets dynamically, following the RocksDB default. "
-                                    + "Set to false to keep fixed level targets. "
-                                    + "Takes effect when opening a RocksDB instance.");
+                            "If true, RocksDB will pick target size of each level dynamically. From an empty DB, "
+                                    + "RocksDB would make last level the base level, which means merging L0 data into the last level, "
+                                    + "until it exceeds max_bytes_for_level_base. And then repeat this process for second last level and so on. "
+                                    + "The default value is `false`. "
+                                    + "For more information, please refer to %s https://github.com/facebook/rocksdb/wiki/Leveled-Compaction#level_compaction_dynamic_level_bytes-is-true"
+                                    + "RocksDB's doc.");
 
     public static final ConfigOption<List<KvCompressionType>> KV_COMPRESSION_PER_LEVEL =
             key("kv.rocksdb.compression.per.level")

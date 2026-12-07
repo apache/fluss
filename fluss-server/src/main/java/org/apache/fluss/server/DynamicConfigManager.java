@@ -21,7 +21,6 @@ import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.config.ConfigOption;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
-import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.config.cluster.AlterConfig;
 import org.apache.fluss.config.cluster.ConfigEntry;
 import org.apache.fluss.config.cluster.ConfigValidator;
@@ -30,6 +29,7 @@ import org.apache.fluss.config.provider.ConfigProviders;
 import org.apache.fluss.exception.ConfigException;
 import org.apache.fluss.security.acl.FlussPrincipal;
 import org.apache.fluss.server.authorizer.ZkNodeChangeNotificationWatcher;
+import org.apache.fluss.server.kv.rocksdb.ManagedMemoryConfigValidator;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.data.ZkData.ConfigEntityChangeNotificationSequenceZNode;
 import org.apache.fluss.server.zk.data.ZkData.ConfigEntityChangeNotificationZNode;
@@ -199,6 +199,7 @@ public class DynamicConfigManager {
             throws Exception {
         Map<String, String> persistentProps = zooKeeperClient.fetchEntityConfig();
         prepareIncrementalConfigs(clusterConfigChanges, persistentProps);
+        ManagedMemoryConfigValidator.validateOverrides(clusterConfigChanges);
         alterServerConfigs(persistentProps, requester);
     }
 
@@ -224,7 +225,6 @@ public class DynamicConfigManager {
                     }
                     switch (alterConfigOp.opType()) {
                         case SET:
-                            validateManagedMemoryOverride(configKey, configValue);
                             configsProps.put(configKey, configValue);
                             break;
                         case DELETE:
@@ -243,27 +243,6 @@ public class DynamicConfigManager {
                                     "Unsupported config operation type " + alterConfigOp.opType());
                     }
                 });
-    }
-
-    private static void validateManagedMemoryOverride(String key, String value) {
-        try {
-            if (key.equals(ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE.key())
-                    || key.equals(
-                            ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET.key())) {
-                if (value == null || MemorySize.parse(value).getBytes() <= 0) {
-                    throw new ConfigException(key + " must be positive when set dynamically.");
-                }
-            } else if (key.equals(
-                    ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_WRITE_BUFFER_FLUSH_THRESHOLD_RATIO
-                            .key())) {
-                double ratio = value == null ? Double.NaN : Double.parseDouble(value);
-                if (!(ratio > 0 && ratio <= 1)) {
-                    throw new ConfigException(key + " must be finite and in (0, 1].");
-                }
-            }
-        } catch (IllegalArgumentException e) {
-            throw new ConfigException("Invalid managed RocksDB memory override for " + key, e);
-        }
     }
 
     private void appendCollectionConfig(
