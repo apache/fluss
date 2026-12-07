@@ -23,8 +23,10 @@ import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.metrics.CharacterFilter;
+import org.apache.fluss.metrics.Histogram;
 import org.apache.fluss.metrics.Meter;
 import org.apache.fluss.metrics.Metric;
+import org.apache.fluss.metrics.MetricNames;
 import org.apache.fluss.metrics.groups.AbstractMetricGroup;
 import org.apache.fluss.metrics.groups.GenericMetricGroup;
 import org.apache.fluss.metrics.groups.MetricGroup;
@@ -207,6 +209,15 @@ class KafkaProtocolPluginITCase extends KafkaServerTestBase {
             assertThat(((Meter) produceMetrics.get("requestsPerSecond")).getCount()).isZero();
             assertThat(metadata.getRequestsCount().getCount()).isEqualTo(2);
             assertThat(produce.getErrorsCount().getCount()).isEqualTo(2);
+
+            Histogram produceSyncTime =
+                    (Histogram) produceMetrics.get(MetricNames.REQUEST_SYNC_PROCESS_TIME_US);
+            Histogram metadataSyncTime =
+                    (Histogram) metadataMetrics.get(MetricNames.REQUEST_SYNC_PROCESS_TIME_US);
+            waitUntil(
+                    () -> produceSyncTime.getCount() == 2 && metadataSyncTime.getCount() == 2,
+                    Duration.ofSeconds(10),
+                    "Kafka Produce and Metadata worker time was not recorded");
         } finally {
             metricGroup.close();
         }
