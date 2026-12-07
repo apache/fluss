@@ -17,13 +17,13 @@
 use super::*;
 use crate::boundary::{
     collect_kv_snapshots, list_server_offsets, partition_bucket_count, partition_identity,
-    required_offset, retain_live_ranges,
+    required_offset,
 };
 use crate::partition::PartitionScope;
 use crate::pruning::PartitionPruner;
 use crate::{FlussLakeLogPartition, FlussLakeLogRange, FlussLakePartitionIdentity};
 use fluss::client::FlussAdmin;
-use fluss::metadata::{PartitionInfo, TableInfo};
+use fluss::metadata::{PartitionInfo, TableInfo, TablePath};
 use fluss::rpc::message::OffsetSpec;
 use futures::channel::mpsc::UnboundedSender;
 
@@ -33,6 +33,12 @@ struct NewPartition {
     identity: FlussLakePartitionIdentity,
     count: i32,
     buckets: Vec<i32>,
+}
+
+struct PreparedRound {
+    seen: HashSet<i64>,
+    retry: HashSet<i64>,
+    events: UnionReadStream,
 }
 
 pub(super) struct Discovery {
@@ -136,8 +142,9 @@ impl Discovery {
             (self, timer, restored),
             |(mut d, mut timer, mut restored)| async move {
                 timer.tick().await;
-                let ranges = d.discover(&mut restored).await?;
-                let events = d.admit(ranges).await?;
+                let round = d.discover(&restored).await;
+                let events =
+                    finish_round(d.context.table_path(), &mut d.seen, &mut restored, round)?;
                 Ok(Some((events, (d, timer, restored))))
             },
         )
@@ -173,18 +180,14 @@ impl Discovery {
             .map_err(|e| execution_client_error("discover partitions", e))
     }
 
-    async fn discover(
-        &mut self,
-        restored: &mut HashSet<TableBucket>,
-    ) -> Result<Vec<FlussLakeLogRange>> {
+    async fn discover(&self, restored: &HashSet<TableBucket>) -> Result<PreparedRound> {
         let listed = self.list().await?;
-        let ids = listed.iter().map(PartitionInfo::get_partition_id).collect();
+        let mut ids: HashSet<_> = listed.iter().map(PartitionInfo::get_partition_id).collect();
         let mut pending = self.select(
             listed
                 .into_iter()
                 .filter(|p| !self.seen.contains(&p.get_partition_id())),
         )?;
-        self.seen = ids;
         let mut retry = HashSet::new();
         pending.retain_mut(|p| {
             if !restored.is_empty() {
@@ -201,34 +204,20 @@ impl Discovery {
         let ranges = if pending.is_empty() {
             Vec::new()
         } else {
-            let d = &*self;
             let captured: Vec<_> = stream::iter(
                 pending
                     .into_iter()
-                    .map(|p| async move { (p.id, d.capture(p).await) }),
+                    .map(|p| async move { (p.id, self.capture(p).await) }),
             )
             .buffered(8)
             .collect()
             .await;
-            // The coordinator can list a partition before its tablet has a leader.
-            // Retry just that partition next tick, without disturbing active cursors.
-            let captured = captured
-                .into_iter()
-                .filter_map(|(id, result)| {
-                    if result.as_ref().is_err_and(awaiting_leader) {
-                        retry.insert(id);
-                        None
-                    } else {
-                        Some((Some(id), result))
-                    }
-                })
-                .collect();
-            // Offset RPCs resolve names. Never assign a replacement's offsets to an old partition ID.
+            // Offset RPCs resolve names; only admit the partition IDs that survived capture.
             let live = self
                 .list()
                 .await
                 .map(|parts| parts.iter().map(PartitionInfo::get_partition_id).collect());
-            retain_live_ranges(captured, live)?
+            discovered_ranges(captured, live, &mut retry)?
         };
         let live = self
             .admin
@@ -237,10 +226,13 @@ impl Discovery {
             .map_err(|e| execution_client_error("recheck discovery table", e))?;
         self.context.validate_table(&live)?;
         for id in &retry {
-            self.seen.remove(id);
+            ids.remove(id);
         }
-        restored.retain(|b| b.partition_id().is_some_and(|id| retry.contains(&id)));
-        Ok(ranges)
+        Ok(PreparedRound {
+            seen: ids,
+            retry,
+            events: self.admit(ranges).await?,
+        })
     }
 
     async fn capture(&self, p: NewPartition) -> Result<Vec<FlussLakeLogRange>> {
@@ -250,7 +242,7 @@ impl Discovery {
                 .admin
                 .get_latest_kv_snapshots(path, Some(&p.name))
                 .await
-                .map_err(|e| execution_client_error("discover KV snapshot", e))?;
+                .map_err(|e| crate::error::planning_client_error("discover KV snapshot", e))?;
             collect_kv_snapshots(latest, self.info.table_id, Some(p.id), p.count)?
         } else {
             HashMap::new()
@@ -334,8 +326,137 @@ impl Discovery {
     }
 }
 
-fn awaiting_leader(error: &FlussLakeError) -> bool {
-    use fluss::error::FlussError::{LeaderNotAvailableException, NotLeaderOrFollower};
-    matches!(error, FlussLakeError::Client { source, .. }
-        if matches!(source.api_error(), Some(NotLeaderOrFollower | LeaderNotAvailableException)))
+// A round is safe to retry until its event stream has been handed to the caller.
+fn finish_round(
+    table: &TablePath,
+    seen: &mut HashSet<i64>,
+    restored: &mut HashSet<TableBucket>,
+    round: Result<PreparedRound>,
+) -> Result<UnionReadStream> {
+    match round {
+        Ok(round) => {
+            *seen = round.seen;
+            restored.retain(|b| b.partition_id().is_some_and(|id| round.retry.contains(&id)));
+            Ok(round.events)
+        }
+        Err(e) if retriable_discovery_error(&e) => {
+            log::warn!("Partition discovery for {table} will retry: {e}");
+            Ok(stream::empty().boxed())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn retriable_discovery_error(error: &FlussLakeError) -> bool {
+    matches!(error, FlussLakeError::Client { source, .. } if source.is_retriable())
+}
+
+fn discovered_ranges(
+    captured: Vec<(i64, Result<Vec<FlussLakeLogRange>>)>,
+    live: Result<HashSet<i64>>,
+    retry: &mut HashSet<i64>,
+) -> Result<Vec<FlussLakeLogRange>> {
+    // A failed recheck cannot tell whether a capture error belongs to a deleted partition.
+    let live = live?;
+    let mut ranges = Vec::new();
+    for (id, result) in captured {
+        if !live.contains(&id) {
+            continue;
+        }
+        match result {
+            Err(e) if retriable_discovery_error(&e) => {
+                log::warn!("Will retry discovery for partition {id}: {e}");
+                retry.insert(id);
+            }
+            result => ranges.extend(result?),
+        }
+    }
+    Ok(ranges)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::planning_client_error;
+    use fluss::error::{FlussError, RpcError};
+
+    fn connection_error(action: &str) -> FlussLakeError {
+        execution_client_error(
+            action,
+            RpcError::ConnectionError("connection refused".into()).into(),
+        )
+    }
+
+    #[test]
+    fn partition_timeout_or_disconnect_does_not_block_ready_partitions() {
+        let ready = FlussLakeLogRange::new(
+            TableBucket::new_with_partition(7, Some(1), 0),
+            FlussLakeLogPartition::Ordinary(FlussLakePartitionIdentity::KeyValues(vec![(
+                "region".into(),
+                "east".into(),
+            )])),
+            1,
+            None,
+            0,
+            0,
+        );
+        let timeout = planning_client_error(
+            "list offsets",
+            FlussError::RequestTimeOut.to_api_error(None).into(),
+        );
+        let captured = vec![
+            (1, Ok(vec![ready.clone()])),
+            (2, Err(timeout)),
+            (3, Err(connection_error("list offsets"))),
+        ];
+        let mut retry = HashSet::new();
+        let ranges = discovered_ranges(captured, Ok(HashSet::from([1, 2, 3])), &mut retry).unwrap();
+        assert_eq!(ranges, [ready]);
+        assert_eq!(retry, HashSet::from([2, 3]));
+        let missing_baseline = vec![(
+            1,
+            Err(FlussLakeError::DataUnavailable("no baseline".into())),
+        )];
+        assert!(matches!(
+            discovered_ranges(missing_baseline, Ok(HashSet::from([1])), &mut retry),
+            Err(FlussLakeError::DataUnavailable(_))
+        ));
+    }
+
+    #[test]
+    fn transient_recheck_takes_precedence_over_capture_failure() {
+        let captured = vec![(
+            2,
+            Err(FlussLakeError::DataUnavailable("no baseline".into())),
+        )];
+        let error = discovered_ranges(
+            captured,
+            Err(connection_error("recheck partitions")),
+            &mut HashSet::new(),
+        )
+        .unwrap_err();
+        assert!(retriable_discovery_error(&error));
+    }
+
+    #[tokio::test]
+    async fn admission_failure_preserves_discovery_state_until_retry_succeeds() {
+        let table = TablePath::new("db", "t");
+        let mut seen = HashSet::from([1]);
+        let bucket = TableBucket::new_with_partition(7, Some(2), 0);
+        let mut restored = HashSet::from([bucket.clone()]);
+        let lease_error = connection_error("protect queued KV snapshots");
+        let mut events = finish_round(&table, &mut seen, &mut restored, Err(lease_error)).unwrap();
+        assert!(events.try_next().await.unwrap().is_none());
+        assert_eq!(seen, HashSet::from([1]));
+        assert!(restored.contains(&bucket));
+
+        let round = PreparedRound {
+            seen: HashSet::from([1, 2]),
+            retry: HashSet::new(),
+            events: stream::empty().boxed(),
+        };
+        drop(finish_round(&table, &mut seen, &mut restored, Ok(round)).unwrap());
+        assert!(seen.contains(&2));
+        assert!(restored.is_empty());
+    }
 }
