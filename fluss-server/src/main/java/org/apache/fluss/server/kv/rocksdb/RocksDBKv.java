@@ -364,22 +364,46 @@ public class RocksDBKv implements AutoCloseable {
          * @throws LookupLimitExceededException if another candidate exists beyond the limit
          */
         public List<byte[]> readAll(int maxCandidates) throws IOException {
+            List<byte[]> values = new ArrayList<>();
+            forEach(null, maxCandidates, false, (key, value) -> values.add(value));
+            return values;
+        }
+
+        /**
+         * Visits values and, when requested, keys from the fixed view.
+         *
+         * @param limit maximum rows to visit without advancing further, or null for the entire
+         *     prefix
+         * @param maxCandidates maximum candidates before reporting overflow, or 0 for no bound
+         */
+        public void forEach(
+                @Nullable Integer limit,
+                int maxCandidates,
+                boolean includeKey,
+                KeyValueConsumer consumer)
+                throws IOException {
             checkArgument(maxCandidates >= 0, "maxCandidates must be nonnegative.");
             if (closed) {
                 throw new IOException("Prefix lookup is closed.");
             }
-            List<byte[]> values = new ArrayList<>();
+            if (limit != null && limit <= 0) {
+                return;
+            }
             try {
                 iterator.seek(prefixKey);
-                while (iterator.isValid()) {
-                    if (maxCandidates > 0 && values.size() == maxCandidates) {
+                int count = 0;
+                while (iterator.isValid() && (limit == null || count < limit)) {
+                    if (maxCandidates > 0 && count == maxCandidates) {
                         throw new LookupLimitExceededException(
                                 "The lookup candidate limit of "
                                         + maxCandidates
                                         + " was exceeded.");
                     }
-                    values.add(iterator.value());
-                    iterator.next();
+                    consumer.accept(includeKey ? iterator.key() : null, iterator.value());
+                    count++;
+                    if (limit == null || count < limit) {
+                        iterator.next();
+                    }
                 }
             } catch (RuntimeException e) {
                 if (e.getCause() instanceof RocksDBException) {
@@ -387,7 +411,13 @@ public class RocksDBKv implements AutoCloseable {
                 }
                 throw e;
             }
-            return values;
+        }
+
+        /** Consumes a stored key and value pair during a prefix lookup. */
+        @FunctionalInterface
+        public interface KeyValueConsumer {
+            /** Processes the current stored key and value. */
+            void accept(@Nullable byte[] key, byte[] value) throws IOException;
         }
 
         @Override

@@ -20,9 +20,13 @@ package org.apache.fluss.server.coordinator.bulkload;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.AuthorizationException;
+import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
+import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.row.encode.KvValueEncoding;
 import org.apache.fluss.rpc.gateway.CoordinatorGateway;
 import org.apache.fluss.rpc.messages.AbortBulkLoadRequest;
 import org.apache.fluss.rpc.messages.AllocateBulkLoadBucketSnapshotRequest;
@@ -40,6 +44,8 @@ import org.apache.fluss.security.acl.OperationType;
 import org.apache.fluss.security.acl.PermissionType;
 import org.apache.fluss.security.acl.Resource;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
+import org.apache.fluss.server.zk.data.BucketAssignment;
+import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.server.zk.data.bulkload.BulkLoadTransaction;
 
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
@@ -51,11 +57,13 @@ import java.util.List;
 
 import static org.apache.fluss.record.TestData.DATA1_TABLE_DESCRIPTOR_PK;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.toPbAclInfos;
+import static org.apache.fluss.server.coordinator.CoordinatorServer.DEFAULT_DATABASE;
+import static org.apache.fluss.server.testutils.KvTestUtils.registerInternalTable;
 import static org.apache.fluss.server.testutils.RpcMessageTestUtils.createTable;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Verifies table permissions for BulkLoad RPCs. */
+/** Verifies table eligibility and permissions for BulkLoad RPCs. */
 class BulkLoadAuthorizationITCase {
     private static final TablePath PATH = TablePath.of("bulkload_auth", "orders");
 
@@ -74,7 +82,7 @@ class BulkLoadAuthorizationITCase {
         CoordinatorGateway internal = CLUSTER.newCoordinatorClient();
         CoordinatorGateway external = CLUSTER.newCoordinatorClient("CLIENT");
         PbBulkLoadHandle handle =
-                internal.beginBulkLoad(begin("internal-load")).get().getStatus().getHandle();
+                internal.beginBulkLoad(begin(PATH, "internal-load")).get().getStatus().getHandle();
         GetBulkLoadInfoRequest info = new GetBulkLoadInfoRequest().setHandle(handle);
         ListInProgressBulkLoadsRequest list = new ListInProgressBulkLoadsRequest();
         list.setTablePath()
@@ -89,7 +97,7 @@ class BulkLoadAuthorizationITCase {
                 .isEqualTo(BulkLoadTransaction.RUNNING);
         assertThat(external.listInProgressBulkLoads(list).get().getTransactionsCount())
                 .isEqualTo(1);
-        assertDenied(() -> external.beginBulkLoad(begin("external-load")).get());
+        assertDenied(() -> external.beginBulkLoad(begin(PATH, "external-load")).get());
         assertDenied(
                 () ->
                         external.allocateBulkLoadBucketSnapshot(
@@ -123,6 +131,34 @@ class BulkLoadAuthorizationITCase {
                 .hasRootCauseInstanceOf(UnknownTableOrBucketException.class);
     }
 
+    @Test
+    void testBeginBulkLoadRejectsKeyExcludedValues() throws Exception {
+        TablePath path = TablePath.of(DEFAULT_DATABASE, "bulkload_key_excluded");
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(DATA1_TABLE_DESCRIPTOR_PK.getSchema())
+                        .distributedBy(1, "a")
+                        .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 1)
+                        .property(ConfigOptions.TABLE_LOG_FORMAT, LogFormat.COMPACTED)
+                        .property(
+                                ConfigOptions.TABLE_KV_VALUE_ENCODING, KvValueEncoding.KEY_EXCLUDED)
+                        .build();
+        int serverId = CLUSTER.getTabletServerNodes().get(0).id();
+        long tableId =
+                registerInternalTable(
+                        CLUSTER,
+                        path,
+                        descriptor,
+                        TableAssignment.builder().add(0, BucketAssignment.of(serverId)).build());
+        CLUSTER.waitAndGetLeaderReplica(new TableBucket(tableId, 0));
+
+        CoordinatorGateway coordinator = CLUSTER.newCoordinatorClient();
+        assertThatThrownBy(() -> coordinator.beginBulkLoad(begin(path, "key-excluded")).get())
+                .rootCause()
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessage("BulkLoad does not support KEY_EXCLUDED KV values.");
+    }
+
     private static void assertDenied(ThrowingCallable call) {
         assertThatThrownBy(call).rootCause().isInstanceOf(AuthorizationException.class);
     }
@@ -142,11 +178,11 @@ class BulkLoadAuthorizationITCase {
         CLUSTER.waitUntilAuthenticationSync(bindings, true);
     }
 
-    private static BeginBulkLoadRequest begin(String id) {
+    private static BeginBulkLoadRequest begin(TablePath path, String id) {
         BeginBulkLoadRequest request = new BeginBulkLoadRequest().setBulkLoadId(id);
         request.setTablePath()
-                .setDatabaseName(PATH.getDatabaseName())
-                .setTableName(PATH.getTableName());
+                .setDatabaseName(path.getDatabaseName())
+                .setTableName(path.getTableName());
         return request;
     }
 }

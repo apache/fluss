@@ -66,6 +66,7 @@ import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePartition;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.row.encode.KvValueEncoding;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.rpc.gateway.CoordinatorGateway;
 import org.apache.fluss.rpc.messages.AbortBulkLoadRequest;
@@ -832,6 +833,11 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
 
         // Check table creation permissions based on table type
         validateTableCreationPermission(tableDescriptor, tablePath);
+        if (Configuration.fromMap(tableDescriptor.getProperties())
+                        .get(ConfigOptions.TABLE_KV_VALUE_ENCODING)
+                != KvValueEncoding.FULL_ROW) {
+            throw new InvalidTableException("KV value encoding is reserved for internal tables.");
+        }
 
         // apply system defaults if the config is not set
         tableDescriptor = applySystemDefaults(tablePath, tableDescriptor, lakeCatalogContainer);

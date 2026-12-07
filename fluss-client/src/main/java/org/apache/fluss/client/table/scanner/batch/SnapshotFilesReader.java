@@ -19,7 +19,6 @@ package org.apache.fluss.client.table.scanner.batch;
 
 import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.exception.FlussRuntimeException;
-import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableInfo;
@@ -28,7 +27,9 @@ import org.apache.fluss.rocksdb.RocksDBHandle;
 import org.apache.fluss.rocksdb.RocksIteratorWrapper;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.ProjectedRow;
+import org.apache.fluss.row.encode.KeyExcludedValueCodec;
 import org.apache.fluss.row.encode.KvKeyLayout;
+import org.apache.fluss.row.encode.KvValueEncoding;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.utils.CloseableIterator;
@@ -51,6 +52,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.function.BiFunction;
 
 /**
  * A reader to read kv snapshot files to {@link ScanRecord}s. It will return the {@link ScanRecord}s
@@ -62,7 +64,8 @@ class SnapshotFilesReader implements CloseableIterator<InternalRow> {
     private final int targetSchemaId;
     private final Schema targetSchema;
     private final SchemaGetter schemaGetter;
-    private final ValueDecoder valueDecoder;
+    private final BiFunction<byte[], byte[], BinaryValue> decodeValue;
+    private final boolean keyExcluded;
     @Nullable private final int[] projectedFields;
     private RocksIteratorWrapper rocksIteratorWrapper;
 
@@ -89,8 +92,24 @@ class SnapshotFilesReader implements CloseableIterator<InternalRow> {
         this.schemaGetter = schemaGetter;
         KvFormat kvFormat = tableInfo.getTableConfig().getKvFormat();
         KvKeyLayout kvKeyLayout = tableInfo.getTableConfig().getKvKeyLayout();
-        KvValueLayout kvValueLayout = KvValueLayout.fromTableConfig(tableInfo.getTableConfig());
-        this.valueDecoder = new ValueDecoder(schemaGetter, kvFormat, kvValueLayout);
+        this.keyExcluded =
+                tableInfo.getTableConfig().getKvValueEncoding() == KvValueEncoding.KEY_EXCLUDED;
+        if (keyExcluded) {
+            KeyExcludedValueCodec.Decoder decoder =
+                    new KeyExcludedValueCodec(tableInfo, schemaGetter).newDecoder();
+            this.decodeValue =
+                    (key, value) -> {
+                        BinaryValue decoded = decoder.decode(key, value);
+                        return new BinaryValue(decoded.schemaId, decoded.row.copy());
+                    };
+        } else {
+            ValueDecoder decoder =
+                    new ValueDecoder(
+                            schemaGetter,
+                            kvFormat,
+                            KvValueLayout.fromTableConfig(tableInfo.getTableConfig()));
+            this.decodeValue = (key, value) -> decoder.decodeValue(value);
+        }
         this.projectedFields = projectedFields;
         closeableRegistry = new CloseableRegistry();
         try {
@@ -178,9 +197,9 @@ class SnapshotFilesReader implements CloseableIterator<InternalRow> {
     @Override
     public InternalRow next() {
         byte[] value = rocksIteratorWrapper.value();
+        byte[] key = keyExcluded ? rocksIteratorWrapper.key() : null;
         rocksIteratorWrapper.next();
-
-        BinaryValue originValue = valueDecoder.decodeValue(value);
+        BinaryValue originValue = decodeValue.apply(key, value);
         InternalRow originRow = originValue.row;
         if (targetSchemaId != originValue.schemaId) {
             int[] indexMapping =

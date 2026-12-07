@@ -644,6 +644,44 @@ class TableDescriptorValidationTest {
     }
 
     @Test
+    void testKvValueEncodingIsInternalAndFixed() {
+        TableDescriptor descriptor =
+                pkTableWithProperty(ConfigOptions.TABLE_KV_VALUE_ENCODING.key(), "KEY_EXCLUDED");
+        assertThatCode(() -> validate(descriptor, null)).doesNotThrowAnyException();
+        assertThatThrownBy(
+                        () ->
+                                TableDescriptorValidation.validateAlterTableProperties(
+                                        plainTableInfo(),
+                                        Collections.singleton(
+                                                ConfigOptions.TABLE_KV_VALUE_ENCODING.key())))
+                .isInstanceOf(InvalidAlterTableException.class)
+                .hasMessageContaining(ConfigOptions.TABLE_KV_VALUE_ENCODING.key());
+    }
+
+    @Test
+    void testKeyExcludedRequiresNonLakeCompactedPrimaryKeyTable() {
+        TableDescriptor noPrimaryKey =
+                logTableWithProperty(ConfigOptions.TABLE_KV_VALUE_ENCODING.key(), "KEY_EXCLUDED");
+        TableDescriptor indexed =
+                pkTableWithProperties(
+                        ConfigOptions.TABLE_KV_VALUE_ENCODING.key(),
+                        "KEY_EXCLUDED",
+                        ConfigOptions.TABLE_KV_FORMAT.key(),
+                        "INDEXED");
+        TableDescriptor lake =
+                pkTableWithProperties(
+                        ConfigOptions.TABLE_KV_VALUE_ENCODING.key(),
+                        "KEY_EXCLUDED",
+                        ConfigOptions.TABLE_DATALAKE_FORMAT.key(),
+                        "PAIMON");
+        for (TableDescriptor descriptor : Arrays.asList(noPrimaryKey, indexed, lake)) {
+            assertThatThrownBy(() -> validate(descriptor, null))
+                    .isInstanceOf(InvalidConfigException.class)
+                    .hasMessageContaining("KEY_EXCLUDED requires");
+        }
+    }
+
+    @Test
     void testAlterHistoricalLookupMode() {
         TableInfo currentTable =
                 TableInfo.of(

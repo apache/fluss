@@ -47,7 +47,9 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -247,6 +249,16 @@ class RocksDBKvTest {
                 try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(prefix)) {
                     assertThat(lookup.readAll())
                             .containsExactly(new byte[] {5}, new byte[] {3}, new byte[] {4});
+                    List<byte[]> keys = new ArrayList<>();
+                    lookup.forEach(4, 0, true, (key, value) -> keys.add(key));
+                    assertThat(keys).containsExactly(key1, key3, key4);
+                }
+                try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(new byte[0])) {
+                    List<byte[]> values = new ArrayList<>();
+                    lookup.forEach(4, 0, true, (key, value) -> values.add(value));
+                    assertThat(values)
+                            .containsExactly(
+                                    new byte[] {5}, new byte[] {3}, new byte[] {4}, new byte[] {9});
                 }
                 kv.db.flush(options);
                 try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(prefix)) {

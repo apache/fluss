@@ -35,6 +35,8 @@ import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.BinaryValue;
 import org.apache.fluss.record.ChangeType;
@@ -53,6 +55,8 @@ import org.apache.fluss.record.TestData;
 import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.record.bytesview.MultiBytesView;
 import org.apache.fluss.row.BinaryRow;
+import org.apache.fluss.row.encode.CompactedKeyEncoder;
+import org.apache.fluss.row.encode.KvValueEncoding;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.row.encode.ValueEncoder;
@@ -207,6 +211,7 @@ class KvTabletTest {
                         tmpKvDir,
                         schemaGetter,
                         tableConfig,
+                        null,
                         clock);
     }
 
@@ -236,65 +241,6 @@ class KvTabletTest {
                 true,
                 clock,
                 true);
-    }
-
-    private KvTablet createKvTablet(
-            PhysicalTablePath tablePath,
-            TableBucket tableBucket,
-            LogTablet logTablet,
-            File tmpKvDir,
-            SchemaGetter schemaGetter,
-            Map<String, String> tableConfig)
-            throws Exception {
-        return createKvTablet(
-                tablePath,
-                tableBucket,
-                logTablet,
-                tmpKvDir,
-                schemaGetter,
-                tableConfig,
-                null,
-                SystemClock.getInstance());
-    }
-
-    private KvTablet createKvTablet(
-            PhysicalTablePath tablePath,
-            TableBucket tableBucket,
-            LogTablet logTablet,
-            File tmpKvDir,
-            SchemaGetter schemaGetter,
-            Map<String, String> tableConfig,
-            Clock clock)
-            throws Exception {
-        return createKvTablet(
-                tablePath,
-                tableBucket,
-                logTablet,
-                tmpKvDir,
-                schemaGetter,
-                tableConfig,
-                null,
-                clock);
-    }
-
-    private KvTablet createKvTablet(
-            PhysicalTablePath tablePath,
-            TableBucket tableBucket,
-            LogTablet logTablet,
-            File tmpKvDir,
-            SchemaGetter schemaGetter,
-            Map<String, String> tableConfig,
-            KvFlushScheduler kvFlushScheduler)
-            throws Exception {
-        return createKvTablet(
-                tablePath,
-                tableBucket,
-                logTablet,
-                tmpKvDir,
-                schemaGetter,
-                tableConfig,
-                kvFlushScheduler,
-                SystemClock.getInstance());
     }
 
     private KvTablet createKvTablet(
@@ -336,6 +282,19 @@ class KvTabletTest {
                     clock,
                     tableConf);
         }
+        TableInfo tableInfo =
+                TableInfo.of(
+                        tablePath.getTablePath(),
+                        tableBucket.getTableId(),
+                        schemaGetter.getLatestSchemaInfo().getSchemaId(),
+                        TableDescriptor.builder()
+                                .schema(schemaGetter.getLatestSchemaInfo().getSchema())
+                                .distributedBy(1)
+                                .properties(tableConfig)
+                                .build(),
+                        "file://remote",
+                        0L,
+                        0L);
         return KvTablet.create(
                 tablePath,
                 tableBucket,
@@ -352,11 +311,75 @@ class KvTabletTest {
                 tableConf.getChangelogImage(),
                 KvManager.getDefaultRateLimiter(),
                 null,
+                null,
+                null,
                 kvFlushScheduler,
                 null,
                 autoIncrementManager,
                 clock,
-                tableConf);
+                tableInfo);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testKeyExcludedTaggedRowTtl(boolean timeInKey) throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .fromColumns(eventTimeSchema().getColumns())
+                        .primaryKey(
+                                timeInKey
+                                        ? Arrays.asList("id", "event_time")
+                                        : Collections.singletonList("id"))
+                        .build();
+        Map<String, String> config = kvTtlEventTimeConfig();
+        config.put(
+                ConfigOptions.TABLE_KV_VALUE_ENCODING.key(), KvValueEncoding.KEY_EXCLUDED.name());
+        TablePath path = TablePath.of("testDb", "tagged");
+        schemaGetter = new TestingSchemaGetter(DEFAULT_SCHEMA_ID, schema);
+        logTablet = createLogTablet(tempLogDir, 1L, PhysicalTablePath.of(path));
+        long eventTime = System.currentTimeMillis();
+        Object[] fields = {1, eventTime, "payload"};
+        BinaryRow row = compactedRow(schema.getRowType(), fields);
+        byte[] key =
+                CompactedKeyEncoder.createKeyEncoder(
+                                schema.getRowType(), schema.getPrimaryKeyColumnNames())
+                        .encodeKey(row);
+        try (KvFlushScheduler scheduler = new KvFlushScheduler(conf)) {
+            kvTablet =
+                    createKvTablet(
+                            PhysicalTablePath.of(path),
+                            logTablet.getTableBucket(),
+                            logTablet,
+                            tmpKvDir,
+                            schemaGetter,
+                            config,
+                            scheduler,
+                            SystemClock.getInstance());
+            kvTablet.putAsLeader(
+                    kvRecordBatchFactory.ofRecords(
+                            KvRecordTestUtils.KvRecordFactory.of(schema.getRowType())
+                                    .ofRecord(key, fields)),
+                    null);
+            flushAndWait(kvTablet, Long.MAX_VALUE);
+            byte[] stored = kvTablet.getRocksDBKv().get(key);
+            assertThat(readTaggedValueTag(stored)).isEqualTo(eventTime);
+            RowType payloadType =
+                    timeInKey
+                            ? RowType.of(DataTypes.STRING())
+                            : RowType.of(DataTypes.BIGINT(), DataTypes.STRING());
+            Object[] payload =
+                    timeInKey ? new Object[] {"payload"} : new Object[] {eventTime, "payload"};
+            assertThat(stored)
+                    .hasSize(
+                            KvValueLayout.TAGGED.rowPayloadOffset()
+                                    + compactedRow(payloadType, payload).getSizeInBytes());
+            byte[] expected = ValueEncoder.encodeValue(DEFAULT_SCHEMA_ID, row);
+            assertThat(kvTablet.multiGet(Collections.singletonList(key)).get(0).toByteArray())
+                    .isEqualTo(expected);
+            assertThat(kvTablet.prefixLookup(key, 1).get(0).toByteArray()).isEqualTo(expected);
+            assertThat(kvTablet.limitScan(1).get(0).toByteArray()).isEqualTo(expected);
+            kvTablet.close();
+        }
     }
 
     @Test
@@ -2020,7 +2043,8 @@ class KvTabletTest {
                         tmpKvDir,
                         schemaGetter,
                         new HashMap<>(),
-                        manualScheduler);
+                        manualScheduler,
+                        SystemClock.getInstance());
 
         byte[] key = "k1".getBytes();
         kvTablet.putAsLeader(
@@ -2055,7 +2079,8 @@ class KvTabletTest {
                         tmpKvDir,
                         schemaGetter,
                         new HashMap<>(),
-                        manualScheduler);
+                        manualScheduler,
+                        SystemClock.getInstance());
 
         byte[] key = "k1".getBytes();
         kvTablet.putAsLeader(
@@ -2087,7 +2112,8 @@ class KvTabletTest {
                         tmpKvDir,
                         schemaGetter,
                         new HashMap<>(),
-                        manualScheduler);
+                        manualScheduler,
+                        SystemClock.getInstance());
 
         // The 500-entry budget groups complete 400-entry batches into writes of 800 and 400.
         int recordCount = 1200;
@@ -2135,7 +2161,8 @@ class KvTabletTest {
                         tmpKvDir,
                         schemaGetter,
                         new HashMap<>(),
-                        manualScheduler);
+                        manualScheduler,
+                        SystemClock.getInstance());
 
         byte[] key = "flush-key".getBytes();
         kvTablet.putAsLeader(
@@ -2170,7 +2197,8 @@ class KvTabletTest {
                         tmpKvDir,
                         schemaGetter,
                         new HashMap<>(),
-                        manualScheduler);
+                        manualScheduler,
+                        SystemClock.getInstance());
 
         byte[] key = "k1".getBytes();
         kvTablet.putAsLeader(
@@ -2214,7 +2242,8 @@ class KvTabletTest {
                         tmpKvDir,
                         schemaGetter,
                         new HashMap<>(),
-                        manualScheduler);
+                        manualScheduler,
+                        SystemClock.getInstance());
 
         byte[] key = "retry-key".getBytes();
         kvTablet.putAsLeader(
@@ -2269,7 +2298,8 @@ class KvTabletTest {
                         tmpKvDir,
                         schemaGetter,
                         new HashMap<>(),
-                        manualScheduler);
+                        manualScheduler,
+                        SystemClock.getInstance());
 
         byte[] key = "owned-flush-key".getBytes();
         kvTablet.putAsLeader(
@@ -2303,7 +2333,8 @@ class KvTabletTest {
                         tmpKvDir,
                         schemaGetter,
                         new HashMap<>(),
-                        manualScheduler);
+                        manualScheduler,
+                        SystemClock.getInstance());
 
         kvTablet.setFlushState(KvTablet.FlushState.STORAGE_BLOCKED);
         kvTablet.close();

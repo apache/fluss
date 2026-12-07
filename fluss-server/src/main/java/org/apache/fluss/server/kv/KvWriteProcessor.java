@@ -73,6 +73,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.BiFunction;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
@@ -116,6 +117,7 @@ public final class KvWriteProcessor {
     private final AutoIncrementManager autoIncrementManager;
     private final KvStateValueEncoder stateValueEncoder;
     private final ValueDecoder valueDecoder;
+    private final BiFunction<byte[], byte[], BinaryValue> localValueDecoder;
     private final ValueDecoder lakeValueDecoder;
     @Nullable private final RowTtlTimestampProvider rowTtlTimestampProvider;
     private final Clock clock;
@@ -136,6 +138,7 @@ public final class KvWriteProcessor {
             AutoIncrementManager autoIncrementManager,
             KvStateValueEncoder stateValueEncoder,
             ValueDecoder valueDecoder,
+            BiFunction<byte[], byte[], BinaryValue> localValueDecoder,
             @Nullable RowTtlTimestampProvider rowTtlTimestampProvider,
             Clock clock,
             boolean skipUnchangedUpsert,
@@ -157,6 +160,7 @@ public final class KvWriteProcessor {
         this.autoIncrementManager = autoIncrementManager;
         this.stateValueEncoder = stateValueEncoder;
         this.valueDecoder = valueDecoder;
+        this.localValueDecoder = localValueDecoder;
         this.lakeValueDecoder = new ValueDecoder(schemaGetter, kvFormat, KvValueLayout.PLAIN);
         this.rowTtlTimestampProvider = rowTtlTimestampProvider;
         this.clock = clock;
@@ -555,7 +559,7 @@ public final class KvWriteProcessor {
             throws Exception {
         return stateAccessor.lookup(
                 localStateKey,
-                valueDecoder,
+                localValueDecoder,
                 historicalValueLookup == null
                         ? null
                         : () -> historicalValueLookup.lookup(BytesUtils.toArray(primaryKey)));

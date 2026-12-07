@@ -19,9 +19,11 @@ package org.apache.fluss.server.kv.scan;
 
 import org.apache.fluss.exception.KvStorageException;
 import org.apache.fluss.metadata.TableBucket;
-import org.apache.fluss.row.encode.KvValueLayout;
+import org.apache.fluss.record.DefaultValueRecordBatch;
+import org.apache.fluss.server.kv.KvValueReader;
 import org.apache.fluss.server.kv.rocksdb.RocksDBKv;
 import org.apache.fluss.server.utils.ResourceGuard;
+import org.apache.fluss.utils.ByteArraySlice;
 import org.apache.fluss.utils.IOUtils;
 
 import io.github.fluss_contrib.rocksdb.ReadOptions;
@@ -34,6 +36,7 @@ import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
 import java.io.Closeable;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -42,16 +45,15 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * RocksIterator} cursor, and a {@link ResourceGuard.Lease} that keeps the underlying RocksDB alive
  * for the lifetime of the scan.
  *
- * <p>Cursor methods ({@link #advance()}, {@link #isValid()}, {@link #currentValue()}) are
- * single-threaded; callers must hold the {@link #tryAcquireForUse()} flag while mutating cursor or
- * sequence-id state. {@link #close()} is thread-safe and fences on that flag.
+ * <p>Callers must acquire exclusive use via {@link #tryAcquireForUse()} before accessing the cursor
+ * or updating the call sequence ID.
  */
 @NotThreadSafe
 public class ScannerContext implements Closeable {
     private final String scannerId;
     private final byte[] scannerIdBytes;
     private final TableBucket tableBucket;
-    private final KvValueLayout kvValueLayout;
+    private final KvValueReader valueReader;
     private final RocksDBKv rocksDBKv;
     private final RocksIterator iterator;
     @Nullable private final Slice upperBound;
@@ -86,13 +88,13 @@ public class ScannerContext implements Closeable {
             long limit,
             long logOffset,
             long initialAccessTimeMs,
-            KvValueLayout kvValueLayout,
+            KvValueReader valueReader,
             @Nullable Slice upperBound) {
         this.upperBound = upperBound;
+        this.valueReader = valueReader;
         this.scannerId = scannerId;
         this.scannerIdBytes = scannerId.getBytes(StandardCharsets.UTF_8);
         this.tableBucket = tableBucket;
-        this.kvValueLayout = kvValueLayout;
         this.rocksDBKv = rocksDBKv;
         this.iterator = iterator;
         this.readOptions = readOptions;
@@ -121,17 +123,23 @@ public class ScannerContext implements Closeable {
         return tableBucket;
     }
 
-    /** Returns the physical layout of values read by this scanner. */
-    public KvValueLayout getKvValueLayout() {
-        return kvValueLayout;
-    }
-
     public boolean isValid() {
         return iterator.isValid() && remainingLimit != 0;
     }
 
     public byte[] currentValue() {
         return iterator.value();
+    }
+
+    /**
+     * Appends the current row without advancing the cursor. The caller must hold exclusive use and
+     * ensure {@link #isValid()} is {@code true}.
+     */
+    public void appendCurrentValue(DefaultValueRecordBatch.Builder builder) throws IOException {
+        ByteArraySlice slice =
+                valueReader.response(
+                        valueReader.requiresKey() ? iterator.key() : null, iterator.value());
+        builder.append(slice.array(), slice.offset(), slice.length());
     }
 
     /** Advances the cursor; must be called only when {@link #isValid()} is {@code true}. */

@@ -28,6 +28,7 @@ import org.apache.fluss.metadata.LakeLookupMode;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.MergeEngineType;
 import org.apache.fluss.row.encode.KvKeyLayout;
+import org.apache.fluss.row.encode.KvValueEncoding;
 import org.apache.fluss.utils.AutoPartitionStrategy;
 
 import java.time.Duration;
@@ -75,6 +76,12 @@ public class TableConfig {
     @Internal
     public KvKeyLayout getKvKeyLayout() {
         return config.get(ConfigOptions.TABLE_KV_KEY_LAYOUT);
+    }
+
+    /** Gets the fixed internal selection of fields persisted in KV values. */
+    @Internal
+    public KvValueEncoding getKvValueEncoding() {
+        return config.get(ConfigOptions.TABLE_KV_VALUE_ENCODING);
     }
 
     /** Gets the kv format of the table. */
