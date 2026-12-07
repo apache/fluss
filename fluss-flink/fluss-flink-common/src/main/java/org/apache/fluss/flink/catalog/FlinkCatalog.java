@@ -276,13 +276,11 @@ public class FlinkCatalog extends AbstractCatalog {
         return Optional.of(new FlinkTableFactory(lakeFlinkCatalog, this::getSinkTableInfo));
     }
 
-    private @Nullable TableInfo getSinkTableInfo(
-            DynamicTableFactory.Context context, Configuration clientConfig) {
-        // This Admin can only provide metadata for writers using the Catalog endpoints.
-        if (!new HashSet<>(getFlussConfiguration().get(BOOTSTRAP_SERVERS))
-                .equals(new HashSet<>(clientConfig.get(BOOTSTRAP_SERVERS)))) {
-            return null;
-        }
+    static boolean hasAggregationMergeEngine(CatalogTable table) {
+        return table instanceof AggregateCatalogTable;
+    }
+
+    private TableInfo getSinkTableInfo(DynamicTableFactory.Context context) {
         TablePath tablePath = toTablePath(context.getObjectIdentifier().toObjectPath());
         CatalogTable origin = context.getCatalogTable().getOrigin();
         if (origin instanceof AggregateCatalogTable) {

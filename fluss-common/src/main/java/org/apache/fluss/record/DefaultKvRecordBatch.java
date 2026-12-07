@@ -89,9 +89,6 @@ public class DefaultKvRecordBatch implements KvRecordBatch {
     /** Attribute flag indicating that each record carries a mutation type byte. */
     static final byte HAS_MUTATION_TYPE_FLAG = 0x01;
 
-    /** Mask of all attribute bits that this version understands. */
-    static final byte KNOWN_ATTRIBUTES_MASK = HAS_MUTATION_TYPE_FLAG;
-
     public static final int KV_OVERHEAD = LENGTH_OFFSET + LENGTH_LENGTH;
 
     private MemorySegment segment;
@@ -117,17 +114,6 @@ public class DefaultKvRecordBatch implements KvRecordBatch {
                             + " is smaller than the minimum allowed overhead "
                             + RECORD_BATCH_HEADER_SIZE
                             + ")");
-        }
-        // Reject batches that use attribute bits this version does not understand.
-        // Reject unrecognized extensions rather than decoding them with this version's layout.
-        byte attributes = segment.get(position + ATTRIBUTES_OFFSET);
-        byte unknownBits = (byte) (attributes & ~KNOWN_ATTRIBUTES_MASK);
-        if (unknownBits != 0) {
-            throw new CorruptMessageException(
-                    "Record batch uses unsupported attribute bits: 0x"
-                            + Integer.toHexString(unknownBits & 0xFF)
-                            + ". This may indicate a newer record format that this server version"
-                            + " does not support.");
         }
         if (!isValid()) {
             throw new CorruptMessageException(

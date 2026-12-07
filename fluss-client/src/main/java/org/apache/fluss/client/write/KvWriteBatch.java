@@ -96,9 +96,19 @@ public class KvWriteBatch extends WriteBatch {
     boolean tryAppendRecord(WriteRecord writeRecord, WriteCallback callback) throws Exception {
         // A PUT_KV request carries one projection for all of its batches.
         if (!Arrays.equals(targetColumns, writeRecord.getTargetColumns())) {
-            return false;
+            throw new IllegalStateException(
+                    String.format(
+                            "target columns %s of the write record to append are not the same as the current target columns %s in the batch.",
+                            Arrays.toString(writeRecord.getTargetColumns()),
+                            Arrays.toString(targetColumns)));
         }
-        validateRecordConsistency(writeRecord);
+        if (writeRecord.getMergeMode() != this.mergeMode) {
+            throw new IllegalStateException(
+                    String.format(
+                            "Cannot mix records with different mergeMode in the same batch. "
+                                    + "Batch mergeMode: %s, Record mergeMode: %s",
+                            this.mergeMode, writeRecord.getMergeMode()));
+        }
 
         // RETRACT requires a batch with explicit mutation types.
         if (!hasMutationType && writeRecord.getMutationType() == MutationType.RETRACT) {
@@ -119,16 +129,6 @@ public class KvWriteBatch extends WriteBatch {
             callbacks.add(callback);
             recordCount++;
             return true;
-        }
-    }
-
-    private void validateRecordConsistency(WriteRecord writeRecord) {
-        if (writeRecord.getMergeMode() != this.mergeMode) {
-            throw new IllegalStateException(
-                    String.format(
-                            "Cannot mix records with different mergeMode in the same batch. "
-                                    + "Batch mergeMode: %s, Record mergeMode: %s",
-                            this.mergeMode, writeRecord.getMergeMode()));
         }
     }
 

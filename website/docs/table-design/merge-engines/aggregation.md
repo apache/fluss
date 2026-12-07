@@ -49,6 +49,12 @@ CREATE TABLE product_stats (
 );
 ```
 
+Before planning an INSERT into an aggregation table, disable the Flink SQL sink upsert materializer in the session. Fluss rejects any other value, including the Flink default `AUTO`. Apply this setting before replanning existing SQL writes to aggregation tables.
+
+```sql
+SET 'table.exec.sink.upsert-materialize' = 'NONE';
+```
+
 Specify the aggregate function for each non-primary key field using connector options:
 
 ```sql
@@ -1490,7 +1496,7 @@ Flink's `table.optimizer.non-deterministic-update.strategy = TRY_RESOLVE` can ad
 
 These rules do not check whether the input matches a previously written contribution. In particular, the last-value functions do not retain earlier values to restore after a retract. SUM uses the field's numeric representation, so subtraction does not imply an exact inverse for every numeric value.
 
-Primary keys are retained. For partial writes, only target value fields are retracted; other fields retain their state. Retraction also applies when the key has no current row: each targeted field starts with a null accumulator. For example, retracting `(1, 3)` from an absent SUM key creates `(1, -3)`, including when the SUM column is declared `NOT NULL`. If a field rule produces NULL for a `NOT NULL` column, the batch fails and the error identifies the column.
+Primary keys are retained. For partial writes, only target value fields are retracted; other fields retain their state. Retraction also applies when the key has no current row: each targeted field starts with a null accumulator. For example, retracting `(1, 3)` from an absent SUM key creates `(1, -3)`, including when the SUM column is declared `NOT NULL`. A retract that would produce NULL for a `NOT NULL` column fails the batch and identifies the column. A participating `NOT NULL` input to LAST_VALUE or LAST_VALUE_IGNORE_NULLS is rejected when the TabletServer handles the retract. Insert-only writes can still use these functions on `NOT NULL` columns.
 
 Zero, a product of one, empty arrays or maps, and all-null aggregate fields do not imply that the record should be removed. Retraction retains the row, including a row whose only non-null fields are its primary key. Explicit deletion has separate rules described below.
 
@@ -1518,15 +1524,7 @@ For example, an aggregation table can configure `fields.maximum.ignore-retract=t
 
 For an existing table written through its Fluss Catalog with retract enabled, use SQL `OPTIONS` to set job options such as `sink.enable-retract` and `sink.ignore-delete`. The sink uses the target table's persisted aggregation rules. A statement cannot change the effective value of `fields.<column>.ignore-retract`. Restating the same effective value is allowed.
 
-For contribution-based aggregation writes, set the following Flink SQL TableConfig before submitting the INSERT statement, matching [Paimon's aggregation recommendation](https://paimon.apache.org/docs/2.1/primary-key-table/merge-engine/aggregation/):
-
-```sql
-SET 'table.exec.sink.upsert-materialize' = 'NONE';
-```
-
-The sink upsert materializer maintains an upsert view for each target primary key. It can suppress a contribution's retraction or re-emit an older row, which Fluss then treats as another contribution. Disabling it preserves the input contribution changelog. Under `AUTO`, some plans already omit the operator, such as plans whose inferred upsert key matches the target primary key. Flink 2.2 and 2.3 also skip it when the planner recognizes the sink as accepting UPDATE_BEFORE. Check the actual INSERT plan with `EXPLAIN`. The source changelog alone does not determine whether the planner inserts the operator.
-
-When independently keyed source rows feed one aggregation key, Flink 1.20 may insert the materializer under `AUTO`. Flink 2.3 may reject the same query with the default `table.exec.sink.require-on-conflict=true`, or insert the materializer if only the conflict check is disabled. Setting materialization to `NONE` preserves the contribution stream in both cases. For example, two source keys contributing 10 and 20 to the same target key, followed by deletion of the second source row, should leave a SUM of 10. If the materializer restores the earlier row as a new positive contribution, the result can instead be 40.
+The Flink SQL requirement to [disable the sink upsert materializer](#configuration) applies to all aggregation writes, including writes with retract disabled. The materializer maintains an upsert view for each target primary key. It can suppress a contribution's retraction or re-emit an older row as another input contribution. For example, if two source keys contribute 10 and 20 to the same target key, deleting the second source row should leave a SUM of 10. If the materializer restores the earlier row as a new contribution, the result can be 40. The setting applies to SQL statements planned in the same session, including statements targeting other sinks.
 
 For an aggregation sink with `sink.enable-retract=true`:
 
@@ -1586,9 +1584,11 @@ Recognized duplicate batches carrying mutation types return their original write
 
 KV batches retain magic 0. Attributes bit 0 indicates that each record carries an explicit MutationType byte, and the batch CRC covers that attribute. This extension leaves the persisted KV and changelog encodings unchanged.
 
-Retract requires PUT_KV API version 4 or later. The RPC connection queues writes until version negotiation completes, without consuming the write retry budget. If the negotiated version is below 4, a PUT_KV request containing any batch carrying mutation types fails with `UnsupportedVersionException` before transmission. This rejects the entire request, including any batches without mutation types grouped with it. Ordinary upsert and delete writes start batches without mutation types and remain compatible when sent in requests without mutation types.
+Upgrade all TabletServers before enabling `sink.enable-retract` or calling `UpsertWriter.retract(row)`. During a rolling upgrade, a bucket can still be led by a TabletServer that does not support retract. Retract requires PUT_KV API version 4 or later. The RPC connection queues writes until version negotiation completes, without consuming the write retry budget. If the negotiated version is below 4, a PUT_KV request containing any batch carrying mutation types fails with `UnsupportedVersionException` before transmission. This rejects the entire request, including any batches without mutation types grouped with it. Ordinary upsert and delete writes start batches without mutation types and remain compatible when sent in requests without mutation types.
 
 After schema evolution, fields absent from the input row do not participate in retract. When Flink recreates the sink writer during task failover, a SQL job writing through its Fluss Catalog to the same table uses its original plan schema for retract. Upserts continue to use the current schema. An explicitly supplied NULL still participates according to the field's aggregation function; for example, LAST_VALUE retract clears that field. Integer SUM uses the same fixed-width arithmetic as forward aggregation, including wraparound at the type boundary.
+
+A KV batch uses one schema ID. After a writer for an old SQL plan reopens, alternating UPDATE_BEFORE and UPDATE_AFTER for the same bucket can produce one record per batch because retract and upsert use different schema IDs. Replan the statement against the current table schema to avoid these schema-driven batch splits.
 
 ## Delete Behavior
 

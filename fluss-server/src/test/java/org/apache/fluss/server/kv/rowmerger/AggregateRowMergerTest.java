@@ -21,6 +21,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.exception.InvalidRecordException;
+import org.apache.fluss.metadata.AggFunction;
 import org.apache.fluss.metadata.AggFunctions;
 import org.apache.fluss.metadata.DeleteBehavior;
 import org.apache.fluss.metadata.KvFormat;
@@ -1141,14 +1142,16 @@ class AggregateRowMergerTest {
     @ParameterizedTest
     @EnumSource(KvFormat.class)
     void testRetractNonNullableField(KvFormat format) {
-        for (boolean sum : new boolean[] {true, false}) {
+        for (AggFunction function :
+                new AggFunction[] {
+                    AggFunctions.SUM(),
+                    AggFunctions.LAST_VALUE(),
+                    AggFunctions.LAST_VALUE_IGNORE_NULLS()
+                }) {
             Schema schema =
                     Schema.newBuilder()
                             .column("id", DataTypes.INT())
-                            .column(
-                                    "amount",
-                                    DataTypes.INT().copy(false),
-                                    sum ? AggFunctions.SUM() : AggFunctions.LAST_VALUE())
+                            .column("amount", DataTypes.INT().copy(false), function)
                             .primaryKey("id")
                             .build();
             AggregateRowMerger merger =
@@ -1157,6 +1160,14 @@ class AggregateRowMergerTest {
                             format,
                             new TestingSchemaGetter(new SchemaInfo(schema, SCHEMA_ID)));
             merger.configureTargetColumns(null, SCHEMA_ID, schema);
+            if (!function.equals(AggFunctions.SUM())) {
+                assertThatThrownBy(() -> merger.validateRetract(SCHEMA_ID))
+                        .isInstanceOf(InvalidRecordException.class)
+                        .hasMessageContaining("amount")
+                        .hasMessageContaining("NOT NULL");
+                continue;
+            }
+            merger.validateRetract(SCHEMA_ID);
             RowEncoder encoder = RowEncoder.create(format, schema.getRowType());
             encoder.startNewRow();
             encoder.encodeField(0, 1);
@@ -1166,15 +1177,8 @@ class AggregateRowMergerTest {
             encoder.encodeField(0, 1);
             encoder.encodeField(1, 10);
             BinaryValue old = toBinaryValue(encoder.finishRow());
-            if (sum) {
-                assertThat(merger.retract(null, input).row.getInt(1)).isEqualTo(-3);
-                assertThat(merger.retract(old, input).row.getInt(1)).isEqualTo(7);
-            } else {
-                assertThatThrownBy(() -> merger.retract(old, input))
-                        .isInstanceOf(InvalidRecordException.class)
-                        .hasMessageContaining("amount")
-                        .hasMessageContaining("NOT NULL");
-            }
+            assertThat(merger.retract(null, input).row.getInt(1)).isEqualTo(-3);
+            assertThat(merger.retract(old, input).row.getInt(1)).isEqualTo(7);
         }
     }
 

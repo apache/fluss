@@ -44,6 +44,7 @@ import org.apache.flink.configuration.ConfigOption;
 import org.apache.flink.configuration.ExecutionOptions;
 import org.apache.flink.configuration.ReadableConfig;
 import org.apache.flink.table.api.ValidationException;
+import org.apache.flink.table.api.config.ExecutionConfigOptions.UpsertMaterialize;
 import org.apache.flink.table.api.config.TableConfigOptions;
 import org.apache.flink.table.catalog.ObjectIdentifier;
 import org.apache.flink.table.catalog.ResolvedCatalogTable;
@@ -66,8 +67,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.BiFunction;
+import java.util.function.Function;
 
+import static org.apache.flink.table.api.config.ExecutionConfigOptions.TABLE_EXEC_SINK_UPSERT_MATERIALIZE;
 import static org.apache.fluss.config.ConfigOptions.TABLE_DATALAKE_FORMAT;
 import static org.apache.fluss.config.ConfigOptions.TABLE_DELETE_BEHAVIOR;
 import static org.apache.fluss.config.FlussConfigUtils.CLIENT_PREFIX;
@@ -86,17 +88,16 @@ import static org.apache.fluss.flink.utils.FlinkConversions.toFlinkOption;
 public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTableSinkFactory {
 
     protected final LakeFlinkCatalog lakeFlinkCatalog;
-    private final BiFunction<Context, Configuration, TableInfo> sinkTableInfoLoader;
+    private final Function<Context, TableInfo> sinkTableInfoLoader;
     private volatile LakeTableFactory lakeTableFactory;
 
     /** Creates a factory without access to a Fluss Catalog's Admin. */
     public FlinkTableFactory(LakeFlinkCatalog lakeFlinkCatalog) {
-        this(lakeFlinkCatalog, (context, clientConfig) -> null);
+        this(lakeFlinkCatalog, context -> null);
     }
 
     FlinkTableFactory(
-            LakeFlinkCatalog lakeFlinkCatalog,
-            BiFunction<Context, Configuration, TableInfo> sinkTableInfoLoader) {
+            LakeFlinkCatalog lakeFlinkCatalog, Function<Context, TableInfo> sinkTableInfoLoader) {
         this.lakeFlinkCatalog = lakeFlinkCatalog;
         this.sinkTableInfoLoader = sinkTableInfoLoader;
     }
@@ -246,7 +247,7 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
                 tableOptions.get(toFlinkOption(ConfigOptions.TABLE_MERGE_ENGINE));
         PlannedTableSchema plannedRetractSchema = null;
         if (enableRetract) {
-            TableInfo tableInfo = sinkTableInfoLoader.apply(context, clientConfig);
+            TableInfo tableInfo = sinkTableInfoLoader.apply(context);
             if (tableInfo != null) {
                 // The enclosing Flink ROW can be NOT NULL independently of its fields.
                 if (rowType.getFields()
@@ -268,6 +269,20 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
                             tableOptions.get(option));
                 }
             }
+        }
+
+        // SQL hints can change options, but they cannot change the stored merge engine.
+        boolean aggregationSink =
+                mergeEngineType == MergeEngineType.AGGREGATION
+                        || FlinkCatalog.hasAggregationMergeEngine(resolvedCatalogTable.getOrigin());
+        if (aggregationSink
+                && context.getConfiguration().get(TABLE_EXEC_SINK_UPSERT_MATERIALIZE)
+                        != UpsertMaterialize.NONE) {
+            throw new ValidationException(
+                    "Flink SQL sinks using the aggregation merge engine require the upsert "
+                            + "materializer to be disabled. Run SET '"
+                            + TABLE_EXEC_SINK_UPSERT_MATERIALIZE.key()
+                            + "' = 'NONE' before planning the INSERT.");
         }
 
         // For primary key tables with any merge engine, keyed shuffle must be enabled

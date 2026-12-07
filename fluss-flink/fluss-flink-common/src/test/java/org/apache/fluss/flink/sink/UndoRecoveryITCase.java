@@ -309,7 +309,6 @@ abstract class UndoRecoveryITCase {
         TablePath targetPath = TablePath.of(DEFAULT_DB, target);
         File failMarker = new File(failureMarkerDir, "schema-recovery");
         StreamTableEnvironment tEnv = initTableEnvironment(null, true);
-        tEnv.getConfig().set("table.exec.sink.upsert-materialize", "NONE");
         tEnv.createTemporarySystemFunction("fail_on_key_once", new FailOnKeyOnce(failMarker));
         String schema = " (id BIGINT NOT NULL, total BIGINT, PRIMARY KEY (id) NOT ENFORCED)";
         tEnv.executeSql("CREATE TABLE " + source + schema);
@@ -1037,6 +1036,7 @@ abstract class UndoRecoveryITCase {
 
         StreamTableEnvironment tEnv =
                 StreamTableEnvironment.create(env, EnvironmentSettings.inStreamingMode());
+        tEnv.getConfig().set("table.exec.sink.upsert-materialize", "NONE");
 
         tEnv.executeSql(
                 String.format(
@@ -1139,6 +1139,7 @@ abstract class UndoRecoveryITCase {
 
         StreamTableEnvironment tEnv =
                 StreamTableEnvironment.create(execEnv, EnvironmentSettings.inStreamingMode());
+        tEnv.getConfig().set("table.exec.sink.upsert-materialize", "NONE");
 
         tEnv.executeSql(
                 String.format(

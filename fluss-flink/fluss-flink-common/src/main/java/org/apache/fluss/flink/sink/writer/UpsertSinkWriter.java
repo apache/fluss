@@ -27,10 +27,8 @@ import org.apache.fluss.client.table.writer.UpsertResult;
 import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.row.OperationType;
-import org.apache.fluss.flink.row.RowWithOp;
 import org.apache.fluss.flink.sink.PlannedTableSchema;
 import org.apache.fluss.flink.sink.serializer.FlussSerializationSchema;
-import org.apache.fluss.flink.sink.serializer.RowDataSerializationSchema.SqlRetractRow;
 import org.apache.fluss.flink.sink.undo.ProducerOffsetReporter;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
@@ -45,7 +43,6 @@ import org.apache.flink.table.types.logical.RowType;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
-import java.util.Arrays;
 import java.util.concurrent.CompletableFuture;
 import java.util.stream.IntStream;
 
@@ -53,8 +50,6 @@ import java.util.stream.IntStream;
 public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
 
     private transient UpsertWriter upsertWriter;
-    @Nullable private transient UpsertWriter unboundRetractWriter;
-    @Nullable private transient int[] presentInputColumns;
     @Nullable private final PlannedTableSchema plannedRetractSchema;
     @Nullable private transient UpsertWriter plannedSchemaRetractWriter;
     @Nullable private transient ProjectedRow historicalRetractRow;
@@ -126,58 +121,29 @@ public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
         }
         upsertWriter = upsert.createWriter();
         TableInfo current = table.getTableInfo();
-        if (plannedRetractSchema != null && plannedRetractSchema.isVersionOf(current)) {
-            if (plannedRetractSchema.getSchemaId() == current.getSchemaId()) {
-                plannedSchemaRetractWriter = upsertWriter;
-            } else {
-                // ADD COLUMN preserves the historical schema as a prefix of the aligned row.
-                historicalRetractRow =
-                        ProjectedRow.from(
-                                IntStream.range(0, tableRowType.getFieldCount()).toArray());
-                Upsert historical =
-                        ((FlussTable) table).newUpsertForSchema(plannedRetractSchema.getSchemaId());
-                plannedSchemaRetractWriter =
-                        historical.partialUpdate(targetColumnIndexes).createWriter();
-            }
+        if (plannedRetractSchema != null
+                && plannedRetractSchema.isVersionOf(current)
+                && plannedRetractSchema.getSchemaId() != current.getSchemaId()) {
+            // ADD COLUMN preserves the historical schema as a prefix of the aligned row.
+            historicalRetractRow =
+                    ProjectedRow.from(IntStream.range(0, tableRowType.getFieldCount()).toArray());
+            Upsert historical =
+                    ((FlussTable) table).newUpsertForSchema(plannedRetractSchema.getSchemaId());
+            plannedSchemaRetractWriter =
+                    historical.partialUpdate(targetColumnIndexes).createWriter();
         }
         LOG.info("Finished opening Fluss {}.", this.getClass().getSimpleName());
     }
 
     @Override
     CompletableFuture<?> writeRow(OperationType opType, InternalRow internalRow) {
+        if (opType == OperationType.RETRACT && plannedSchemaRetractWriter != null) {
+            return writeRow(
+                    opType,
+                    historicalRetractRow.replaceRow(internalRow),
+                    plannedSchemaRetractWriter);
+        }
         return writeRow(opType, internalRow, upsertWriter);
-    }
-
-    @Override
-    CompletableFuture<?> writeRow(RowWithOp row) {
-        if (row.getOperationType() != OperationType.RETRACT) {
-            return super.writeRow(row);
-        }
-        if (plannedSchemaRetractWriter != null) {
-            InternalRow retractRow = row.getRow();
-            if (historicalRetractRow != null) {
-                retractRow = historicalRetractRow.replaceRow(retractRow);
-            }
-            return writeRow(OperationType.RETRACT, retractRow, plannedSchemaRetractWriter);
-        }
-        if (!(row instanceof SqlRetractRow)) {
-            return super.writeRow(row);
-        }
-        int[] columns = ((SqlRetractRow) row).getPresentInputColumns();
-        if (unboundRetractWriter == null || !Arrays.equals(columns, presentInputColumns)) {
-            presentInputColumns = columns;
-            if (targetColumnIndexes != null) {
-                columns =
-                        Arrays.stream(columns)
-                                .filter(
-                                        column ->
-                                                Arrays.stream(targetColumnIndexes)
-                                                        .anyMatch(target -> target == column))
-                                .toArray();
-            }
-            unboundRetractWriter = table.newUpsert().partialUpdate(columns).createWriter();
-        }
-        return writeRow(row.getOperationType(), row.getRow(), unboundRetractWriter);
     }
 
     private CompletableFuture<?> writeRow(
