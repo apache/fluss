@@ -17,6 +17,10 @@
 
 mod lookup;
 mod types;
+#[cfg(feature = "union_read")]
+mod union_read;
+#[cfg(feature = "union_read")]
+use union_read::{UnionArrowBatch, UnionReader};
 mod write_callback;
 use lookup::{
     LookupCompletion, PendingLookup, PendingPrefixLookup, PrefixLookupCompletion,
@@ -317,6 +321,72 @@ mod ffi {
         arrow_batches: FfiArrowRecordBatches,
     }
 
+    #[cfg(feature = "union_read")]
+    enum FfiUnionMode {
+        Bounded,
+        Streaming,
+        Resume,
+    }
+
+    #[cfg(feature = "union_read")]
+    #[namespace = "fluss"]
+    #[repr(i32)]
+    enum UnionReadKind {
+        Snapshot,
+        SnapshotTaskFinished,
+        BucketSnapshot,
+        BucketReady,
+        SchemaChanged,
+        SnapshotFinished,
+        Changes,
+        PartitionsDropped,
+        TimedOut,
+        Finished,
+    }
+
+    #[cfg(feature = "union_read")]
+    #[namespace = "fluss"]
+    extern "C++" {
+        include!("fluss.hpp");
+        type UnionReadKind;
+    }
+
+    #[cfg(feature = "union_read")]
+    struct FfiUnionOptions {
+        mode: FfiUnionMode,
+        completed_tasks: Vec<String>,
+        bootstrap_concurrency: usize,
+        discovery_interval_ms: u64,
+        view_digest: [u8; 32],
+        has_projection: bool,
+        projection: Vec<usize>,
+        names: Vec<String>,
+        predicate: Vec<FfiPredicateNode>,
+        offsets: Vec<FfiReaderStopOffset>,
+        properties: Vec<HashMapValue>,
+        budget: usize,
+        has_budget: bool,
+    }
+
+    #[cfg(feature = "union_read")]
+    struct FfiUnionBatch {
+        bucket: FfiReaderBucket,
+        changes: Vec<u8>,
+        data: Box<UnionArrowBatch>,
+    }
+    #[cfg(feature = "union_read")]
+    struct FfiUnionEvent {
+        result: FfiResult,
+        kind: UnionReadKind,
+        task: String,
+        bucket: FfiReaderBucket,
+        captured_schema_id: i32,
+        observed_schema_id: i32,
+        offsets: Vec<FfiReaderStopOffset>,
+        changes: Vec<FfiUnionBatch>,
+        view_digest: [u8; 32],
+    }
+
     struct FfiBoundedReadResult {
         result: FfiResult,
         arrow_batches: FfiArrowRecordBatches,
@@ -331,6 +401,7 @@ mod ffi {
         offset: i64,
     }
 
+    #[derive(Default)]
     struct FfiReaderBucket {
         table_id: i64,
         has_partition_id: bool,
@@ -465,6 +536,26 @@ mod ffi {
     struct FfiPtrResult {
         result: FfiResult,
         ptr: usize,
+    }
+
+    #[cfg(feature = "union_read")]
+    extern "Rust" {
+        type UnionArrowBatch;
+        unsafe fn export_union_batch(
+            self: &UnionArrowBatch,
+            array: usize,
+            schema: usize,
+        ) -> FfiResult;
+        type UnionReader;
+        unsafe fn delete_union_reader(reader: *mut UnionReader);
+        fn capture_union_context(self: &Table, bytes: &mut Vec<u8>) -> FfiResult;
+        fn open_union(self: &Table, context: &[u8], options: FfiUnionOptions) -> FfiPtrResult;
+        unsafe fn union_next(
+            self: &mut UnionReader,
+            timeout_ms: u64,
+            array: usize,
+            schema: usize,
+        ) -> FfiUnionEvent;
     }
 
     extern "Rust" {
@@ -2777,20 +2868,9 @@ impl LogScanner {
             return client_err_ptr("Batch-based scanner not available".to_string());
         };
 
-        let mut stopping_offsets = HashMap::with_capacity(offsets.len());
-        for offset in offsets {
-            let partition_id = offset.has_partition_id.then_some(offset.partition_id);
-            let bucket = fcore::metadata::TableBucket::new_with_partition(
-                offset.table_id,
-                partition_id,
-                offset.bucket_id,
-            );
-            if stopping_offsets.insert(bucket, offset.offset).is_some() {
-                return client_err_ptr(
-                    "Duplicate bucket in bounded reader stopping offsets".to_string(),
-                );
-            }
-        }
+        let Some(stopping_offsets) = unique_reader_offsets(offsets) else {
+            return client_err_ptr("Duplicate bucket in bounded reader stopping offsets".into());
+        };
 
         match fcore::client::RecordBatchLogReader::new_until_offsets(
             scanner.new_shared_handle(),
@@ -2888,6 +2968,24 @@ impl LogScanner {
     }
 }
 
+fn unique_reader_offsets(
+    offsets: Vec<ffi::FfiReaderStopOffset>,
+) -> Option<HashMap<fcore::metadata::TableBucket, i64>> {
+    let mut result = HashMap::with_capacity(offsets.len());
+    for offset in offsets {
+        let bucket = reader_bucket_to_core(
+            offset.table_id,
+            offset.has_partition_id,
+            offset.partition_id,
+            offset.bucket_id,
+        );
+        if result.insert(bucket, offset.offset).is_some() {
+            return None;
+        }
+    }
+    Some(result)
+}
+
 fn reader_bucket_to_core(
     table_id: i64,
     has_partition_id: bool,
@@ -2907,6 +3005,11 @@ fn reader_bucket_to_core(
 const BATCH_AVAILABLE: i32 = 0;
 const TIMED_OUT: i32 = 1;
 const FINISHED: i32 = 2;
+
+#[cfg(feature = "union_read")]
+unsafe fn delete_union_reader(reader: *mut UnionReader) {
+    unsafe { drop(Box::from_raw(reader)) };
+}
 
 unsafe fn delete_record_batch_log_reader(reader: *mut RecordBatchLogReader) {
     if !reader.is_null() {

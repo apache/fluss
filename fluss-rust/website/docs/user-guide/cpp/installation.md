@@ -82,7 +82,7 @@ add_subdirectory(vendor/fluss-rust/bindings/cpp)
 target_link_libraries(your_target PRIVATE fluss_cpp)
 ```
 
-If you distribute prebuilt archives, ship both the CMake wrapper and Cargo static library
-(both are named `libfluss_cpp.a` in their respective build directories). Use the example's
-link command from `cmake --build <build-dir> --verbose` for the platform libraries, and
-define `FLUSS_ENABLE_UNION_READ` for consumers only when the archives include UnionRead.
+For prebuilt SDKs, ship both `libfluss_cpp.a` archives (CMake and Cargo) and rebuild
+callers with headers from the same revision. Use the example's verbose link command
+(`cmake --build <build-dir> --verbose`) for platform libraries. Define
+`FLUSS_ENABLE_UNION_READ` only when the archives include UnionRead.
