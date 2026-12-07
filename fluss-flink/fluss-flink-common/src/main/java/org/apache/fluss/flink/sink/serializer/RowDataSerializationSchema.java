@@ -42,7 +42,6 @@ import javax.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.stream.IntStream;
 
 /**
  * Default implementation of RowDataConverter for RowData.
@@ -110,10 +109,6 @@ public class RowDataSerializationSchema implements FlussSerializationSchema<RowD
      */
     @Nullable private transient ProjectedRow outputProjection;
 
-    @Nullable private transient int[] inputIndexes;
-    private transient int lastInputArity = -1;
-    @Nullable private transient int[] presentInputColumns;
-
     /**
      * Estimator for calculating the size of RowData instances. Maybe null if there is no need to
      * calculate size.
@@ -149,18 +144,16 @@ public class RowDataSerializationSchema implements FlussSerializationSchema<RowD
     @Override
     public void open(InitializationContext context) throws Exception {
         this.converter = new FlinkAsFlussRow();
-        this.lastInputArity = -1;
         List<String> targetFieldNames = context.getRowSchema().getFieldNames();
         List<String> inputFieldNames = context.getInputRowSchema().getFieldNames();
         this.outputPadding = new PaddingRow(inputFieldNames.size());
         if (targetFieldNames.size() != inputFieldNames.size()) {
-            inputIndexes = new int[targetFieldNames.size()];
+            int[] inputIndexes = new int[targetFieldNames.size()];
             for (int i = 0; i < inputIndexes.length; i++) {
                 inputIndexes[i] = inputFieldNames.indexOf(targetFieldNames.get(i));
             }
             outputProjection = ProjectedRow.from(inputIndexes);
         } else {
-            inputIndexes = null;
             outputProjection = null;
         }
         if (context.isStatisticEnabled()) {
@@ -197,86 +190,7 @@ public class RowDataSerializationSchema implements FlussSerializationSchema<RowD
         if (outputProjection != null) {
             row = outputProjection.replaceRow(row);
         }
-        return toRowWithOp(row, opType, estimatedSizeInBytes, inputArity);
-    }
-
-    /** Creates an internal SQL serializer that preserves input field presence for retracts. */
-    @Internal
-    public static RowDataSerializationSchema forSqlUpsert(SinkOperationMode mode) {
-        return mode.retractEnabled()
-                ? new SqlUpsertSerializationSchema(mode)
-                : new RowDataSerializationSchema(mode);
-    }
-
-    RowWithOp toRowWithOp(
-            InternalRow row, OperationType opType, @Nullable Long estimatedSize, int inputArity) {
-        return new RowWithOp(row, opType, estimatedSize);
-    }
-
-    /** Returns the columns present in an unbound SQL input after schema alignment. */
-    @Nullable
-    final int[] presentRetractColumns(int arity) {
-        if (lastInputArity != arity) {
-            lastInputArity = arity;
-            if (inputIndexes == null) {
-                presentInputColumns =
-                        arity >= outputPadding.getFieldCount()
-                                ? null
-                                : IntStream.range(0, arity).toArray();
-                return presentInputColumns;
-            }
-            List<Integer> present = new ArrayList<>();
-            for (int i = 0; i < inputIndexes.length; i++) {
-                if (inputIndexes[i] >= 0 && inputIndexes[i] < arity) {
-                    present.add(i);
-                }
-            }
-            presentInputColumns =
-                    present.size() == inputIndexes.length
-                            ? null
-                            : present.stream().mapToInt(Integer::intValue).toArray();
-        }
-        return presentInputColumns;
-    }
-
-    private static final class SqlUpsertSerializationSchema extends RowDataSerializationSchema {
-        private static final long serialVersionUID = 1L;
-
-        private SqlUpsertSerializationSchema(SinkOperationMode mode) {
-            super(mode);
-        }
-
-        @Override
-        RowWithOp toRowWithOp(
-                InternalRow row,
-                OperationType opType,
-                @Nullable Long estimatedSize,
-                int inputArity) {
-            if (opType == OperationType.RETRACT) {
-                int[] presentInputColumns = presentRetractColumns(inputArity);
-                if (presentInputColumns != null) {
-                    return new SqlRetractRow(row, estimatedSize, presentInputColumns);
-                }
-            }
-            return super.toRowWithOp(row, opType, estimatedSize, inputArity);
-        }
-    }
-
-    /** A SQL retract whose input omits fields from the current table schema. */
-    @Internal
-    public static final class SqlRetractRow extends RowWithOp {
-        private final int[] presentInputColumns;
-
-        private SqlRetractRow(
-                InternalRow row, @Nullable Long estimatedSize, int[] presentInputColumns) {
-            super(row, OperationType.RETRACT, estimatedSize);
-            this.presentInputColumns = presentInputColumns;
-        }
-
-        /** Returns the table column positions represented by the SQL input. */
-        public int[] getPresentInputColumns() {
-            return presentInputColumns;
-        }
+        return new RowWithOp(row, opType, estimatedSizeInBytes);
     }
 
     /**

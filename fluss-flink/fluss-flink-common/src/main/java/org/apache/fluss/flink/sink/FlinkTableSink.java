@@ -274,7 +274,7 @@ public class FlinkTableSink
                                 partitionKeys,
                                 lakeFormat,
                                 distributionMode,
-                                RowDataSerializationSchema.forSqlUpsert(
+                                new RowDataSerializationSchema(
                                         enableRetract
                                                 ? SinkOperationMode.retract(sinkIgnoreDelete)
                                                 : SinkOperationMode.upsert(sinkIgnoreDelete)),

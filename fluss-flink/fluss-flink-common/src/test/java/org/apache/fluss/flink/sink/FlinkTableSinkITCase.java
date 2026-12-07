@@ -555,6 +555,7 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
     @Test
     @MultiVersionTest
     void testAggregationMergeEngineRejectsBucketBalance() {
+        tEnv.getConfig().set("table.exec.sink.upsert-materialize", "NONE");
         // Undo Recovery for aggregation tables assumes one writer per bucket, while
         // bucket_balance may fan one bucket out to several subtasks, so the combination
         // must be rejected when the sink is planned.
@@ -1628,6 +1629,7 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
     @Test
     @MultiVersionTest
     void testComprehensiveAggregationFunctions() throws Exception {
+        tEnv.getConfig().set("table.exec.sink.upsert-materialize", "NONE");
         disableSinkRequireOnConflict();
         // Test all 11 aggregate functions (each function tested once with representative data type)
         tEnv.executeSql(
@@ -1759,6 +1761,7 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
 
     @Test
     void testDistinctLastNAggregation() throws Exception {
+        tEnv.getConfig().set("table.exec.sink.upsert-materialize", "NONE");
         tEnv.executeSql(
                 "CREATE TABLE distinct_last_n (id INT PRIMARY KEY NOT ENFORCED, events ARRAY<STRING>) WITH ("
                         + "'table.merge-engine' = 'aggregation', "
@@ -1783,6 +1786,7 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
 
     @Test
     void testLastNAggregation() throws Exception {
+        tEnv.getConfig().set("table.exec.sink.upsert-materialize", "NONE");
         tEnv.executeSql(
                 "create table last_n_agg ("
                         + "id int not null primary key not enforced, "
@@ -1822,6 +1826,7 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
 
     @Test
     void testCollectionAggregation() throws Exception {
+        tEnv.getConfig().set("table.exec.sink.upsert-materialize", "NONE");
         tEnv.executeSql(
                 "create table collection_agg ("
                         + "id int not null primary key not enforced, "
@@ -1857,6 +1862,7 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
     @Test
     @MultiVersionTest
     void testPartialUpdateOnAggregationMergeEngine() throws Exception {
+        tEnv.getConfig().set("table.exec.sink.upsert-materialize", "NONE");
         disableSinkRequireOnConflict();
         tEnv.executeSql(
                 "create table agg_partial_update ("
@@ -1927,16 +1933,22 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
     @ValueSource(booleans = {false, true})
     @MultiVersionTest
     void testRetractHintCannotOverrideFieldRule(boolean tableValue) {
+        tEnv.getConfig().set("table.exec.sink.upsert-materialize", "NONE");
         String option = "fields.mx.ignore-retract";
         boolean hintValue = !tableValue;
+        String target = tableNames.tableName("retract_hint_target_" + tableValue);
         tEnv.executeSql(
-                "CREATE TABLE retract_hint_target (k INT NOT NULL, mx INT, "
+                "CREATE TABLE "
+                        + target
+                        + " (k INT NOT NULL, mx INT, "
                         + "PRIMARY KEY (k) NOT ENFORCED) WITH ("
                         + "'table.merge-engine' = 'aggregation', 'fields.mx.agg' = 'max'"
                         + (tableValue ? ", '" + option + "' = 'true'" : "")
                         + ")");
         String insert =
-                "INSERT INTO retract_hint_target /*+ OPTIONS("
+                "INSERT INTO "
+                        + target
+                        + " /*+ OPTIONS("
                         + "'sink.enable-retract' = '%s', 'sink.ignore-delete' = '%s', "
                         + "'%s' = '%s') */ SELECT 1, 10";
 
@@ -1946,14 +1958,16 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
                                         String.format(insert, true, false, option, hintValue)))
                 .rootCause()
                 .isInstanceOf(ValidationException.class)
-                .hasMessageContaining("retract_hint_target")
+                .hasMessageContaining(target)
                 .hasMessageContaining(option)
                 .hasMessageContaining("table value " + tableValue)
                 .hasMessageContaining("statement value " + hintValue);
 
         assertThat(
                         tEnv.explainSql(
-                                "INSERT INTO retract_hint_target /*+ OPTIONS('sink.enable-retract'='true') */ "
+                                "INSERT INTO "
+                                        + target
+                                        + " /*+ OPTIONS('sink.enable-retract'='true') */ "
                                         + "SELECT 1, 10"))
                 .isNotEmpty();
         assertThat(tEnv.explainSql(String.format(insert, true, true, option, tableValue)))
@@ -1962,29 +1976,16 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
                 .isNotEmpty();
     }
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     @MultiVersionTest
-    void testRetractPlanningAllowsBootstrapServerOverride() {
-        tEnv.executeSql(
-                "CREATE TABLE retract_hint_target (k INT NOT NULL, total BIGINT, "
-                        + "PRIMARY KEY (k) NOT ENFORCED) WITH ("
-                        + "'table.merge-engine' = 'aggregation', 'fields.total.agg' = 'sum')");
-        assertThat(
-                        tEnv.explainSql(
-                                "INSERT INTO retract_hint_target /*+ OPTIONS("
-                                        + "'sink.enable-retract' = 'true', "
-                                        + "'bootstrap.servers' = 'localhost:1') */ SELECT 1, 10"))
-                .isNotEmpty();
-    }
-
-    @Test
-    @MultiVersionTest
-    void testRetractWhenSchemaChangesDuringPlanning() throws Exception {
+    void testRetractWhenSchemaChangesDuringPlanning(boolean overrideBootstrapServers)
+            throws Exception {
         env.setParallelism(1);
         tEnv.getConfig().set(ExecutionConfigOptions.TABLE_EXEC_RESOURCE_DEFAULT_PARALLELISM, 1);
         tEnv.getConfig().set("table.exec.sink.upsert-materialize", "NONE");
         tEnv.executeSql(
-                "CREATE TABLE planning_target (k INT NOT NULL, amount INT NOT NULL, "
+                "CREATE TABLE planning_target (k INT NOT NULL, amount INT, "
                         + "PRIMARY KEY (k) NOT ENFORCED) WITH ('table.merge-engine' = 'aggregation', "
                         + "'fields.amount.agg' = 'sum', 'bucket.num' = '4')");
         TablePath path = TablePath.of(DEFAULT_DB, "planning_target");
@@ -2004,10 +2005,18 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
                                     .returns(Types.ROW(Types.INT, Types.INT))
                                     .setParallelism(1)));
             StatementSet statements = tEnv.createStatementSet();
+            String bootstrapHint =
+                    overrideBootstrapServers
+                            ? ", 'bootstrap.servers' = '"
+                                    + FLUSS_CLUSTER_EXTENSION.getBootstrapServers()
+                                    + ",localhost:1'"
+                            : "";
             // Both buckets drain together when the bounded sink flushes.
             statements.addInsertSql(
                     "INSERT INTO planning_target /*+ OPTIONS('sink.enable-retract'='true', "
-                            + "'client.writer.batch-timeout'='1 min') */ SELECT f0, f1 FROM changes");
+                            + "'client.writer.batch-timeout'='1 min'"
+                            + bootstrapHint
+                            + ") */ SELECT f0, f1 FROM changes");
             connection
                     .getAdmin()
                     .alterTable(
@@ -2067,8 +2076,6 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
     void testPartialSinkRetractsContributionsFromDistinctRows() throws Exception {
         disableSinkRequireOnConflict();
         tEnv.getConfig().set(ExecutionConfigOptions.TABLE_EXEC_RESOURCE_DEFAULT_PARALLELISM, 1);
-        // Preserve contributions from distinct source rows through the sink.
-        tEnv.getConfig().set("table.exec.sink.upsert-materialize", "NONE");
         tEnv.executeSql(
                 "CREATE TABLE contribution_input ("
                         + "id INT NOT NULL, k INT NOT NULL, amount BIGINT, "
@@ -2079,10 +2086,36 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
                         + "'table.merge-engine' = 'aggregation', 'sink.enable-retract' = 'true', "
                         + "'fields.total.agg' = 'sum', 'fields.untouched.agg' = 'last_value', "
                         + "'table.delete.behavior' = 'allow')");
-        tEnv.executeSql("INSERT INTO contribution_agg VALUES (1, 0, 7), (2, 0, 7)").await();
-        TableResult pipeline =
-                tEnv.executeSql(
-                        "INSERT INTO contribution_agg (k, total) SELECT k, amount FROM contribution_input");
+        String insert =
+                "INSERT INTO contribution_agg (k, total) SELECT k, amount FROM contribution_input";
+        assertThatThrownBy(() -> tEnv.explainSql(insert))
+                .rootCause()
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("SET 'table.exec.sink.upsert-materialize' = 'NONE'");
+        assertThatThrownBy(
+                        () ->
+                                tEnv.explainSql(
+                                        "INSERT INTO contribution_agg /*+ OPTIONS('sink.enable-retract'='false') */ "
+                                                + "(k, total) SELECT k, amount FROM contribution_input"))
+                .rootCause()
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("SET 'table.exec.sink.upsert-materialize' = 'NONE'");
+        assertThatThrownBy(
+                        () ->
+                                tEnv.explainSql(
+                                        "INSERT INTO contribution_agg /*+ OPTIONS('sink.enable-retract'='false', "
+                                                + "'table.merge-engine'='first_row') */ VALUES (1, 10, 7)"))
+                .rootCause()
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("SET 'table.exec.sink.upsert-materialize' = 'NONE'");
+        assertThat(tEnv.explainSql("INSERT INTO contribution_input VALUES (101, 1, 10)"))
+                .contains("contribution_input");
+        tEnv.getConfig().set("table.exec.sink.upsert-materialize", "NONE");
+        tEnv.executeSql(
+                        "INSERT INTO contribution_agg /*+ OPTIONS('sink.enable-retract'='false') */ "
+                                + "VALUES (1, 0, 7), (2, 0, 7)")
+                .await();
+        TableResult pipeline = tEnv.executeSql(insert);
         TableResult queryResult =
                 tEnv.executeSql("SELECT k, total, untouched FROM contribution_agg");
 
@@ -2093,13 +2126,13 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
             tEnv.executeSql("INSERT INTO contribution_input VALUES (102, 1, 20)").await();
             assertResultsIgnoreOrder(rows, Arrays.asList("-U[1, 10, 7]", "+U[1, 30, 7]"), false);
 
+            tBatchEnv.executeSql("DELETE FROM contribution_input WHERE id = 102").await();
+            assertResultsIgnoreOrder(rows, Arrays.asList("-U[1, 30, 7]", "+U[1, 10, 7]"), false);
             tEnv.executeSql("INSERT INTO contribution_input VALUES (101, 1, 15)").await();
             assertResultsIgnoreOrder(
                     rows,
-                    Arrays.asList("-U[1, 30, 7]", "+U[1, 20, 7]", "-U[1, 20, 7]", "+U[1, 35, 7]"),
+                    Arrays.asList("-U[1, 10, 7]", "+U[1, 0, 7]", "-U[1, 0, 7]", "+U[1, 15, 7]"),
                     false);
-            tBatchEnv.executeSql("DELETE FROM contribution_input WHERE id = 102").await();
-            assertResultsIgnoreOrder(rows, Arrays.asList("-U[1, 35, 7]", "+U[1, 15, 7]"), false);
 
             tEnv.executeSql("INSERT INTO contribution_input VALUES (101, 2, 15)").await();
             assertResultsIgnoreOrder(
@@ -2127,6 +2160,7 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
     void testSqlRetractPreservesCollectionPayloads() throws Exception {
         disableSinkRequireOnConflict();
         tEnv.getConfig().set(ExecutionConfigOptions.TABLE_EXEC_RESOURCE_DEFAULT_PARALLELISM, 1);
+        tEnv.getConfig().set("table.exec.sink.upsert-materialize", "NONE");
         String columns =
                 " (k INT NOT NULL, items ARRAY<INT>, attrs MAP<INT, STRING>, "
                         + "PRIMARY KEY (k) NOT ENFORCED)";

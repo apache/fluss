@@ -30,6 +30,8 @@ import org.apache.fluss.server.kv.rowmerger.aggregate.AggregateFieldsProcessor;
 import org.apache.fluss.server.kv.rowmerger.aggregate.AggregationContext;
 import org.apache.fluss.server.kv.rowmerger.aggregate.AggregationContextCache;
 import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldAggregator;
+import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldLastNonNullValueAgg;
+import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldLastValueAgg;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
@@ -229,14 +231,36 @@ public class AggregateRowMerger implements RowMerger {
             @Nullable BitSet targetColumnIds) {
         FieldAggregator[] aggregators = context.getAggregators();
         List<Schema.Column> columns = context.getSchema().getColumns();
+        BitSet primaryKeyColumns = context.getPrimaryKeyColsBitSet();
         for (int i = 0; i < aggregators.length; i++) {
             Schema.Column column = columns.get(i);
-            if (aggregators[i] != null
-                    && (targetColumnIds == null || targetColumnIds.get(column.getColumnId()))
-                    && inputContext.getFieldIndex(column.getColumnId()) != null
-                    && !aggregators[i].supportsRetract()) {
+            FieldAggregator aggregator = aggregators[i];
+            if (aggregator == null
+                    || primaryKeyColumns.get(i)
+                    || (targetColumnIds != null && !targetColumnIds.get(column.getColumnId()))) {
+                continue;
+            }
+            Integer inputIndex = inputContext.getFieldIndex(column.getColumnId());
+            if (inputIndex == null) {
+                continue;
+            }
+            if (!aggregator.supportsRetract()) {
                 throw new InvalidRecordException(
                         String.format("Column '%s' does not support RETRACT.", column.getName()));
+            }
+            if (!column.getDataType().isNullable()
+                    && (aggregator instanceof FieldLastValueAgg
+                            || (aggregator instanceof FieldLastNonNullValueAgg
+                                    && !inputContext
+                                            .getSchema()
+                                            .getColumns()
+                                            .get(inputIndex)
+                                            .getDataType()
+                                            .isNullable()))) {
+                throw new InvalidRecordException(
+                        "Cannot retract field '"
+                                + column.getName()
+                                + "': the result is NULL for a NOT NULL column.");
             }
         }
     }
