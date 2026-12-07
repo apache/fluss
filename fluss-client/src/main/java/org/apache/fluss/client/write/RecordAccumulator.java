@@ -110,7 +110,7 @@ public final class RecordAccumulator {
     /** The arrow buffer allocator to allocate memory for arrow log write batch. */
     private final BufferAllocator bufferAllocator;
 
-    /** The chunked allocation manager factory, stored for explicit direct memory release. */
+    /** The chunked allocation manager factory, stored for explicit off-heap memory release. */
     private final ChunkedAllocationManager.ChunkedFactory chunkedFactory;
 
     /** Coordinates batch memory deallocation with resource destruction. */
@@ -233,7 +233,9 @@ public final class RecordAccumulator {
                 Math.max(1, (int) conf.get(ConfigOptions.CLIENT_WRITER_BATCH_SIZE).getBytes());
 
         this.writerBufferPool = LazyMemorySegmentPool.createWriterBufferPool(conf);
-        this.chunkedFactory = new ChunkedAllocationManager.ChunkedFactory();
+        this.chunkedFactory =
+                new ChunkedAllocationManager.ChunkedFactory(
+                        conf.get(ConfigOptions.CLIENT_ARROW_USE_DIRECT_MEMORY));
         this.bufferAllocator = createBufferAllocator(chunkedFactory);
         this.arrowWriterPool = new ArrowWriterPool(bufferAllocator);
         this.incomplete = new IncompleteBatches();

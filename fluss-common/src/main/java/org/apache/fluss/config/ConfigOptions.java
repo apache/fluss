@@ -1449,6 +1449,18 @@ public class ConfigOptions {
                                     + "to be able to track the source of requests beyond just ip/port by allowing "
                                     + "a logical application name to be included in server-side request logging.");
 
+    public static final ConfigOption<Boolean> CLIENT_ARROW_USE_DIRECT_MEMORY =
+            key("client.arrow.use-direct-memory")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to allocate client Arrow buffers through Netty direct buffers. "
+                                    + "Applies to Arrow reads and writes. By default, native memory is "
+                                    + "allocated through Unsafe, without JVM or Netty direct-memory "
+                                    + "accounting. Both modes use off-heap memory and reuse chunks. "
+                                    + "When enabled, allocations are subject to the applicable JVM or "
+                                    + "Netty direct-memory limit, including cached chunks.");
+
     public static final ConfigOption<Duration> CLIENT_CONNECT_TIMEOUT =
             key("client.connect-timeout")
                     .durationType()

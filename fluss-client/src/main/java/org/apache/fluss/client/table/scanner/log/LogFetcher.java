@@ -131,7 +131,9 @@ public class LogFetcher implements Closeable {
             RemoteFileDownloader remoteFileDownloader,
             LogRecordReadContext.SchemaResolution schemaResolution) {
         this.tableReadContexts = new HashMap<>();
-        this.chunkedFactory = new ChunkedAllocationManager.ChunkedFactory();
+        this.chunkedFactory =
+                new ChunkedAllocationManager.ChunkedFactory(
+                        conf.get(ConfigOptions.CLIENT_ARROW_USE_DIRECT_MEMORY));
         this.logScannerStatus = logScannerStatus;
         this.maxFetchBytes =
                 (int) conf.get(ConfigOptions.CLIENT_SCANNER_LOG_FETCH_MAX_BYTES).getBytes();
