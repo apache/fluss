@@ -153,12 +153,40 @@ Complete API reference for the Fluss C++ client.
 |-------------------------------------------|-------------------------------------|
 | `CreateLookuper(Lookuper& out) -> Result` | Create a lookuper for point lookups |
 
+## Bounded and streaming UnionRead
+
+Capture a boundary with `Table::CaptureUnionReadContext`, or pass the boundary bytes
+captured by the Java or Rust SDK for the same table. Apply projection and filtering
+on `TableScan` before opening a reader. Omitting projection returns all columns; an
+explicitly empty projection returns zero columns and preserves the row count.
+
+| Method | What `UnionReadReader::Next` returns |
+|---|---|
+| `CreateBoundedUnionReader` | Arrow snapshot batches, then `Finished`. |
+| `CreateStreamingUnionReader` | Snapshot batches tagged with a task token, then `SnapshotTaskFinished` for each task. `SnapshotFinished` hands off to live changes. |
+| `ResumeUnionReadBootstrap` | Skips tasks whose tokens were committed with their staged rows; reads the remaining snapshot tasks and follows changes. |
+| `ResumeStreamingUnionReader` | Continues from the committed checkpoint with the same boundary, projection, filter and discovery mode. |
+
+Stage rows by task token. On `SnapshotTaskFinished`, persist the opaque token with that task's staged rows. Discard incomplete task output before retrying. On `SnapshotFinished`, publish the snapshot and its checkpoint together. For each `Changes` event, commit the rows and merge its offset advances into the checkpoint, including when no row passes the filter. PK streaming requires FULL changelog images.
+
+By default the assignment is fixed. A single reader can follow new partitions by setting
+`UnionReadOptions::partition_discovery_interval_ms` to a positive interval. Stage any
+`BucketSnapshot` rows by bucket; at `BucketReady`, publish them and add the supplied cursor together.
+On `PartitionsDropped`, remove the retired cursors. `SchemaChanged` reports both schema IDs;
+output still uses the captured schema. On `TimedOut`, continue polling the same reader.
+Use `bootstrap_concurrency` to limit active snapshot tasks per reader (default: two).
+
+For each PK bucket, bounded reads and streaming bootstrap use the baseline captured in
+the context: a readable Paimon snapshot, a Fluss KV snapshot, or the complete log.
+A KV snapshot must remain available until the reader downloads it.
+
 ## `TableScan`
 
 | Method                                                               | Description                                   |
 |----------------------------------------------------------------------|-----------------------------------------------|
 | `ProjectByIndex(std::vector<size_t> column_indices) -> TableScan&`   | Project columns by index                      |
 | `ProjectByName(std::vector<std::string> column_names) -> TableScan&` | Project columns by name                       |
+| `Filter(Predicate predicate) -> TableScan&`                          | Replaces the scan predicate; use `Filter(a.And(b))` to require both conditions. UnionRead returns exact matches; Arrow log scans may return non-matching rows. |
 | `Limit(int32_t row_number) -> TableScan&`                            | Set a positive row limit (enables `CreateBucketBatchScanner`; rejected by log scanners) |
 | `CreateLogScanner(LogScanner& out) -> Result`                        | Create a record-based log scanner; on a primary-key table, subscribes to its CDC changelog (per-record `change_type`) |
 | `CreateRecordBatchLogScanner(LogScanner& out) -> Result`             | Create an Arrow RecordBatch-based log scanner (log tables only — no per-record change types) |

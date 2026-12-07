@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -49,6 +50,7 @@ struct Admin;
 struct Table;
 struct AppendWriter;
 struct WriteResult;
+struct UnionReader;
 class WriteCallback;
 class WriteCallbackCapacity;
 struct LogScanner;
@@ -1905,6 +1907,10 @@ class Table {
     TableUpsert NewUpsert();
     TableLookup NewLookup();
     TableScan NewScan();
+#ifdef FLUSS_ENABLE_UNION_READ
+    /// Capture the bounded snapshot and per-bucket stops as a portable PbUnionReadContext.
+    Result CaptureUnionReadContext(std::vector<uint8_t>& out) const;
+#endif
 
     /// Creates a prefix lookuper. `lookup_columns` must be the table's bucket-key
     /// columns (a strict prefix of the primary key); fails otherwise.
@@ -1994,6 +2000,71 @@ class TableLookup {
     ffi::Table* table_{nullptr};
 };
 
+#ifdef FLUSS_ENABLE_UNION_READ
+/// Runtime settings are not part of a persisted read boundary.
+struct UnionReadOptions {
+    std::unordered_map<std::string, std::string> catalog_properties;
+    std::optional<size_t> pk_memory_budget_bytes;
+    /// Streaming only. Unset uses the Rust reader default (two active bootstrap tasks).
+    std::optional<size_t> bootstrap_concurrency;
+    /// Streaming only. Unset keeps the bucket assignment fixed.
+    std::optional<int64_t> partition_discovery_interval_ms;
+};
+
+enum class UnionReadKind : int32_t {
+    Snapshot,
+    SnapshotTaskFinished,
+    BucketSnapshot,
+    BucketReady,
+    SchemaChanged,
+    SnapshotFinished,
+    Changes,
+    PartitionsDropped,
+    TimedOut,
+    Finished
+};
+
+struct UnionReadCheckpoint {
+    std::array<uint8_t, 32> view_digest{};
+    std::vector<ReaderStopOffset> next_offsets;
+};
+struct UnionReadChangeBatch {
+    TableBucket bucket;
+    std::shared_ptr<arrow::RecordBatch> batch;
+    /// Empty for append; otherwise one kind per row, in order.
+    std::vector<ChangeType> change_types;
+};
+struct UnionReadEvent {
+    UnionReadKind kind{UnionReadKind::Finished};
+    std::shared_ptr<arrow::RecordBatch> snapshot;
+    std::vector<UnionReadChangeBatch> changes;
+    /// Opaque task token on streaming Snapshot and SnapshotTaskFinished.
+    std::string task_token;
+    /// Identifies the staged rows on BucketSnapshot. BucketReady carries one next_offset.
+    std::optional<TableBucket> bucket;
+    /// Valid on SchemaChanged. Output continues to use the captured schema.
+    int32_t captured_schema_id{};
+    int32_t observed_schema_id{};
+    /// Full checkpoint on SnapshotFinished.
+    std::optional<UnionReadCheckpoint> checkpoint;
+    /// Advances on Changes, initial cursor on BucketReady, retired cursors on PartitionsDropped.
+    std::vector<ReaderStopOffset> next_offsets;
+};
+
+/// Single-consumer cursor. Drop it to release the stream; previously returned rows stay valid.
+class UnionReadReader {
+   public:
+    /// A timeout does not end or restart the read. On error, discard this attempt.
+    Result Next(int64_t timeout_ms, UnionReadEvent& out);
+
+   private:
+    friend class TableScan;
+    struct Deleter {
+        void operator()(ffi::UnionReader*) const noexcept;
+    };
+    std::unique_ptr<ffi::UnionReader, Deleter> reader_;
+};
+#endif
 
 class TableScan {
    public:
@@ -2005,10 +2076,8 @@ class TableScan {
     TableScan& ProjectByIndex(std::vector<size_t> column_indices);
     TableScan& ProjectByName(std::vector<std::string> column_names);
 
-    /// Pushes a predicate down for conservative server-side RecordBatch pruning.
-    ///
-    /// Only Arrow log scans support this. Returned batches may contain
-    /// non-matching rows and must be filtered again by the caller.
+    /// Replaces the scan predicate. Use Filter(a.And(b)) to require both conditions.
+    /// Arrow log scans may return non-matching rows; UnionRead returns exact matches.
     TableScan& Filter(Predicate predicate);
 
     TableScan& Limit(int32_t row_number);
@@ -2052,16 +2121,42 @@ class TableScan {
     Result CreateRecordBatchLogReader(Admin& admin, const std::vector<TableBucket>& buckets,
                                       const TimestampRange& range, RecordBatchLogReader& out);
 
+#ifdef FLUSS_ENABLE_UNION_READ
+    /// Read the filtered snapshot as Arrow batches until Finished.
+    Result CreateBoundedUnionReader(const std::vector<uint8_t>& context, UnionReadReader& out,
+                                    const UnionReadOptions& options = {}) const;
+    /// Bootstrap then follow changes. Set a discovery interval to include new partitions.
+    Result CreateStreamingUnionReader(const std::vector<uint8_t>& context, UnionReadReader& out,
+                                      const UnionReadOptions& options = {}) const;
+    /// Retry bootstrap using only tokens committed with the corresponding staged task output.
+    Result ResumeUnionReadBootstrap(const std::vector<uint8_t>& context,
+                                    const std::vector<std::string>& completed_tasks,
+                                    UnionReadReader& out,
+                                    const UnionReadOptions& options = {}) const;
+    /// Resume the original query from the last committed checkpoint.
+    Result ResumeStreamingUnionReader(const std::vector<uint8_t>& context,
+                                      const UnionReadCheckpoint& checkpoint, UnionReadReader& out,
+                                      const UnionReadOptions& options = {}) const;
+#endif
+
     Result CreateBucketBatchScanner(const TableBucket& bucket, BatchScanner& out);
 
    private:
     friend class Table;
     explicit TableScan(ffi::Table* table) noexcept;
 
-    std::vector<size_t> ResolveNameProjection() const;
+    bool HasEmptyProjection() const;
+    std::vector<size_t> ResolveProjection() const;
     Result DoCreateBatchScanner(RecordBatchLogScanner& out, const ConsumerGroupOptions* group);
     Result DoCreateScanner(LogScanner& out, bool is_record_batch,
                            const ConsumerGroupOptions* group = nullptr);
+    struct EncodedPredicate;
+    EncodedPredicate EncodePredicate() const;
+#ifdef FLUSS_ENABLE_UNION_READ
+    Result OpenUnionReader(const std::vector<uint8_t>&, bool streaming, const UnionReadCheckpoint*,
+                           UnionReadReader&, const UnionReadOptions&,
+                           const std::vector<std::string>& completed_tasks = {}) const;
+#endif
 
     ffi::Table* table_{nullptr};
     std::vector<size_t> projection_;
