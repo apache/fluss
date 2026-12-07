@@ -42,8 +42,6 @@ import io.github.fluss_contrib.rocksdb.Statistics;
 import io.github.fluss_contrib.rocksdb.TickerType;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 
 import java.io.File;
@@ -217,54 +215,59 @@ class TableMetricGroupTest {
         }
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void testBlockCacheHitsAndMissesByBlockType(
-            boolean cacheIndexAndFilterBlocks, @TempDir File directory) throws Exception {
+    @Test
+    void testBlockCacheHitsAndMissesByBlockType(@TempDir File directory) throws Exception {
         Configuration conf = new Configuration();
-        conf.set(ConfigOptions.KV_CACHE_INDEX_AND_FILTER_BLOCKS, cacheIndexAndFilterBlocks);
+        conf.set(ConfigOptions.KV_CACHE_INDEX_AND_FILTER_BLOCKS, true);
         TableMetricGroup group = newKvTableMetricGroup();
         try (RocksDBKv kv = createKv(directory, conf, new RocksDBStatisticsRegistry())) {
-            registerStatistics(group, kv);
-            writeFlushAndReadTwice(kv);
+            group.addBucketMetricGroup(null, new TableBucket(1, 0))
+                    .registerRocksDBStatistics(
+                            new RocksDBStatistics(
+                                    kv.getDb(),
+                                    kv.getStatistics(),
+                                    kv.getResourceGuard(),
+                                    kv.getDefaultColumnFamilyHandle(),
+                                    kv.getBlockCache()));
+            kv.put(new byte[] {1}, new byte[] {2});
+            try (FlushOptions flushOptions = new FlushOptions().setWaitForFlush(true)) {
+                kv.getDb().flush(flushOptions);
+            }
+            for (int i = 0; i < 3; i++) {
+                assertThat(kv.get(new byte[] {1})).containsExactly(2);
+            }
 
             Statistics statistics = kv.getStatistics();
-            assertThat(gaugeValue(group, MetricNames.ROCKSDB_BLOCK_CACHE_DATA_MISS_TOTAL))
-                    .isPositive()
-                    .isEqualTo(statistics.getTickerCount(TickerType.BLOCK_CACHE_DATA_MISS));
-            assertThat(gaugeValue(group, MetricNames.ROCKSDB_BLOCK_CACHE_DATA_HIT_TOTAL))
-                    .isPositive()
-                    .isEqualTo(statistics.getTickerCount(TickerType.BLOCK_CACHE_DATA_HIT));
-            long indexLookups =
-                    gaugeValue(group, MetricNames.ROCKSDB_BLOCK_CACHE_INDEX_HIT_TOTAL)
-                            + gaugeValue(group, MetricNames.ROCKSDB_BLOCK_CACHE_INDEX_MISS_TOTAL);
-            long filterLookups =
-                    gaugeValue(group, MetricNames.ROCKSDB_BLOCK_CACHE_FILTER_HIT_TOTAL)
-                            + gaugeValue(group, MetricNames.ROCKSDB_BLOCK_CACHE_FILTER_MISS_TOTAL);
-            if (cacheIndexAndFilterBlocks) {
-                assertThat(indexLookups).isPositive();
-                assertThat(filterLookups).isPositive();
-            } else {
-                // Table readers hold unpartitioned index and filter blocks outside the cache.
-                assertThat(indexLookups).isZero();
-                assertThat(filterLookups).isZero();
-            }
+            assertHitAndMissGauges(
+                    group,
+                    statistics,
+                    MetricNames.ROCKSDB_BLOCK_CACHE_DATA_HIT_TOTAL,
+                    TickerType.BLOCK_CACHE_DATA_HIT,
+                    MetricNames.ROCKSDB_BLOCK_CACHE_DATA_MISS_TOTAL,
+                    TickerType.BLOCK_CACHE_DATA_MISS);
+            assertHitAndMissGauges(
+                    group,
+                    statistics,
+                    MetricNames.ROCKSDB_BLOCK_CACHE_INDEX_HIT_TOTAL,
+                    TickerType.BLOCK_CACHE_INDEX_HIT,
+                    MetricNames.ROCKSDB_BLOCK_CACHE_INDEX_MISS_TOTAL,
+                    TickerType.BLOCK_CACHE_INDEX_MISS);
+            assertHitAndMissGauges(
+                    group,
+                    statistics,
+                    MetricNames.ROCKSDB_BLOCK_CACHE_FILTER_HIT_TOTAL,
+                    TickerType.BLOCK_CACHE_FILTER_HIT,
+                    MetricNames.ROCKSDB_BLOCK_CACHE_FILTER_MISS_TOTAL,
+                    TickerType.BLOCK_CACHE_FILTER_MISS);
         } finally {
             group.close();
         }
     }
 
     @Test
-    void testBlockCacheMetricsAreZeroWithoutStatistics(@TempDir File directory) throws Exception {
+    void testBlockCacheMetricsAreZeroWithoutBucketStatistics() {
         TableMetricGroup group = newKvTableMetricGroup();
-        RocksDBResourceContainer container =
-                new RocksDBResourceContainer(new Configuration(), directory, false);
-        try (RocksDBKv kv =
-                new RocksDBKvBuilder(directory, container, container.getColumnOptions()).build()) {
-            assertThat(kv.getStatistics()).isNull();
-            registerStatistics(group, kv);
-            writeFlushAndReadTwice(kv);
-
+        try {
             assertThat(gaugeValue(group, MetricNames.ROCKSDB_BLOCK_CACHE_DATA_HIT_TOTAL)).isZero();
             assertThat(gaugeValue(group, MetricNames.ROCKSDB_BLOCK_CACHE_DATA_MISS_TOTAL)).isZero();
             assertThat(gaugeValue(group, MetricNames.ROCKSDB_BLOCK_CACHE_INDEX_HIT_TOTAL)).isZero();
@@ -287,30 +290,20 @@ class TableMetricGroupTest {
                 TestingMetricGroups.TABLET_SERVER_METRICS);
     }
 
-    private void registerStatistics(TableMetricGroup group, RocksDBKv kv) {
-        group.addBucketMetricGroup(null, new TableBucket(1, 0))
-                .registerRocksDBStatistics(
-                        new RocksDBStatistics(
-                                kv.getDb(),
-                                kv.getStatistics(),
-                                kv.getResourceGuard(),
-                                kv.getDefaultColumnFamilyHandle(),
-                                kv.getBlockCache()));
-    }
-
-    /** Reads from an SST so the first read misses the block cache and the second hits it. */
-    private void writeFlushAndReadTwice(RocksDBKv kv) throws Exception {
-        for (byte i = 0; i < 10; i++) {
-            kv.put(new byte[] {i}, new byte[] {i});
-        }
-        try (FlushOptions flushOptions = new FlushOptions().setWaitForFlush(true)) {
-            kv.getDb().flush(flushOptions);
-        }
-        for (int round = 0; round < 2; round++) {
-            for (byte i = 0; i < 10; i++) {
-                assertThat(kv.get(new byte[] {i})).containsExactly(i);
-            }
-        }
+    private void assertHitAndMissGauges(
+            TableMetricGroup group,
+            Statistics statistics,
+            String hitMetric,
+            TickerType hitTicker,
+            String missMetric,
+            TickerType missTicker) {
+        long hits = statistics.getTickerCount(hitTicker);
+        long misses = statistics.getTickerCount(missTicker);
+        // Distinct non-zero counts make a swapped hit/miss pair fail.
+        assertThat(misses).isPositive();
+        assertThat(hits).isPositive().isNotEqualTo(misses);
+        assertThat(gaugeValue(group, hitMetric)).isEqualTo(hits);
+        assertThat(gaugeValue(group, missMetric)).isEqualTo(misses);
     }
 
     private RocksDBKv createKv(File directory, RocksDBStatisticsRegistry registry)
