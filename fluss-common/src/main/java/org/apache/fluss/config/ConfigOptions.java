@@ -2930,8 +2930,20 @@ public class ConfigOptions {
                     .booleanType()
                     .defaultValue(true)
                     .withDescription(
-                            "If true, every newly created SST file will contain a Bloom filter. "
-                                    + "It is enabled by default.");
+                            "Adds whole-key entries to Bloom filters in new SST files. "
+                                    + "This setting is independent of `kv.rocksdb.use-prefix-bloom-filter`.");
+
+    public static final ConfigOption<Boolean> KV_USE_PREFIX_BLOOM_FILTER =
+            key("kv.rocksdb.use-prefix-bloom-filter")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Adds prefix entries to Bloom filters for primary-key KV tables whose bucket keys "
+                                    + "form a supported strict prefix of the physical primary key. "
+                                    + "This setting is independent of `kv.rocksdb.use-bloom-filter`. "
+                                    + "Unsupported key layouts and historical KV state retain their existing behavior, "
+                                    + "with fallback reasons logged at DEBUG. Restart TabletServers to apply to existing KV instances. "
+                                    + "New SST files acquire these filters during flush and compaction. Existing SSTs remain readable.");
 
     public static final ConfigOption<Double> KV_BLOOM_FILTER_BITS_PER_KEY =
             key("kv.rocksdb.bloom-filter.bits-per-key")
@@ -2946,8 +2958,8 @@ public class ConfigOptions {
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "If true, RocksDB will use block-based filter instead of full filter, this only take effect when bloom filter is used. "
-                                    + "The default value is `false`.");
+                            "Legacy option ignored by the bundled RocksDB library. Fluss requires `false` "
+                                    + "when partitioned indexes and whole-key Bloom filtering are both enabled.");
 
     public static final ConfigOption<Boolean> KV_CACHE_INDEX_AND_FILTER_BLOCKS =
             key("kv.rocksdb.block.cache-index-and-filter-blocks")
@@ -2964,8 +2976,8 @@ public class ConfigOptions {
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "Enables partitioned indexes. If `kv.rocksdb.use-bloom-filter` is true, "
-                                    + "Bloom filters are partitioned as well. Requires a positive "
+                            "Enables partitioned indexes and partitions any whole-key or prefix Bloom filters "
+                                    + "enabled for the table. Requires a positive "
                                     + "`kv.rocksdb.block.metadata-blocksize`; when `kv.rocksdb.use-bloom-filter` "
                                     + "is true, `kv.rocksdb.bloom-filter.block-based-mode` must be `false`. "
                                     + "Only newly generated SSTs "

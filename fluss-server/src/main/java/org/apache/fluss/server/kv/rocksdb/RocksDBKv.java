@@ -305,7 +305,9 @@ public class RocksDBKv implements AutoCloseable {
             if (upperBound != null) {
                 upperBoundSlice = new Slice(upperBound);
             }
-            readOptions = new ReadOptions().setTotalOrderSeek(true);
+            // Keep total-order seeks outside the extractor's domain. For in-domain seeks,
+            // prefixSameAsStart allows compatible SSTs to use their prefix filters.
+            readOptions = new ReadOptions().setTotalOrderSeek(true).setPrefixSameAsStart(true);
             if (upperBoundSlice != null) {
                 readOptions.setIterateUpperBound(upperBoundSlice);
             }
