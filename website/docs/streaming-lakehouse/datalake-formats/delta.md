@@ -10,7 +10,7 @@ sidebar_position: 5
 [Delta Lake](https://delta.io/) is an open table format that adds ACID transactions on top of Parquet files. Spark, Trino, Flink, DuckDB and many other engines can read it.
 To integrate Fluss with Delta Lake, you must enable lakehouse storage and configure Delta Lake as the lakehouse storage. For more details, see [Deploying Lakestream](../../install-deploy/deploying-streaming-lakehouse.md).
 
-Fluss tiers data to standard Delta tables through [Delta Kernel](https://github.com/delta-io/delta/tree/master/kernel). Any Delta reader can read these tables without Fluss JARs.
+Fluss tiers data to standard Delta tables through [Delta Kernel](https://github.com/delta-io/delta/tree/master/kernel). Delta readers can read these tables without Fluss JARs if they support the [table features](#table-mapping-between-fluss-and-delta-lake) that the tables use.
 
 > **NOTE**: Fluss v$FLUSS_VERSION_SHORT$ currently supports tiering Log Tables to Delta Lake only.
 
@@ -156,6 +156,11 @@ datalake.delta.fs.s3a.path.style.access: true
 Pass the same options to the tiering service as `--datalake.delta.<option> <value>`.
 For union read, the Flink clusters also need the credentials, see [Union Read with Apache Flink](#union-read-with-apache-flink).
 
+> **NOTE**: Delta Kernel commits to `s3a://` tables through `S3SingleDriverLogStore`, which keeps concurrent commits from overwriting each other only within one JVM.
+> Fluss commits to a table from the tiering service, and from the CoordinatorServer when `ALTER TABLE` changes its properties.
+> If another process commits to the same table at the same time, for example another engine running `OPTIMIZE`, one of the two commits can be lost.
+> Don't let other engines write to a Delta tiered table on S3.
+
 ### Start Tiering Service to Delta Lake
 
 Then, start the datalake tiering service to tier Fluss data to Delta Lake. For the general process, see [Deploying Lakestream](../../install-deploy/deploying-streaming-lakehouse.md).
@@ -185,8 +190,11 @@ When a Fluss log table is created or altered with the option `'table.datalake.en
 
 - The schema of the Delta table matches the Fluss table schema and contains only the user-defined columns. Fluss doesn't add system columns.
 - The Fluss partition keys become the partition columns of the Delta table.
-- The table has the `domainMetadata` table feature, which Fluss uses to record the tiering progress (see [Commit Metadata](#commit-metadata)).
-- If a Delta table already exists at the path, for example from an earlier attempt to create the same Fluss table, Fluss reuses it when its schema and partition columns match the Fluss table and it has the `domainMetadata` feature. Otherwise, creating the table fails. When a new Fluss table is created, the existing Delta table must also be empty: no data files and no `fluss.tiering` domain metadata. Dropping a Fluss table doesn't drop its Delta table, so drop or move the Delta table, or use another table name, before you create a Fluss table with the same name again.
+- The table has the `domainMetadata` table feature, which Fluss uses to record the tiering progress (see [Commit Metadata](#commit-metadata)). It's a writer feature, so readers don't need to support it.
+- A table with `TIMESTAMP` columns also has the `timestampNtz` table feature, because these columns map to `TIMESTAMP_NTZ`. Readers must support this feature to read the table.
+- If a Delta table already exists at the path, for example from an earlier attempt to create the same Fluss table, Fluss reuses it when its schema and partition columns match the Fluss table and it has the `domainMetadata` feature. Otherwise, creating the table fails. When a new Fluss table is created, the existing Delta table must also be empty: no data files and no `fluss.tiering` domain metadata. When datalake is enabled on an existing Fluss table, Fluss skips this check, so the table can continue with the data it tiered before datalake was disabled.
+- A reused Delta table keeps its own `delta.*` properties. Fluss doesn't apply the `delta.*` properties of the Fluss table to it.
+- Dropping a Fluss table doesn't drop its Delta table. Drop or move the Delta table, or use another table name, before you create a Fluss table with the same name again, even if you enable datalake on it only later.
 
 ```sql title="Flink SQL"
 USE CATALOG fluss_catalog;
@@ -224,6 +232,7 @@ WITH (
 ```
 
 Partition keys can be of type CHAR, STRING, BOOLEAN, TINYINT, SMALLINT, INT, BIGINT, FLOAT, DOUBLE, DATE, TIMESTAMP and TIMESTAMP_LTZ.
+Fluss also allows BINARY, BYTES and TIME partition keys, but tiering them to Delta Lake isn't supported: creating such a table with datalake enabled, or enabling datalake on it, fails.
 
 ### Delta Table Properties
 
@@ -283,7 +292,7 @@ CREATE CATALOG fluss_catalog WITH (
 
 Fluss reads the Delta version it registered as the latest lake snapshot, so the Delta data lines up with the tiered Fluss offsets.
 If a newer Delta version holds the same Fluss data, for example after another engine ran `OPTIMIZE`, Fluss reads the newer version instead.
-Column projection is pushed down to the Parquet reader. Filters and limits aren't pushed down to Delta Lake yet.
+Column projection is pushed down to the Parquet reader. Filters aren't pushed down to Delta Lake yet.
 
 Key behavior for data retention:
 
@@ -346,9 +355,14 @@ A Delta tiered table is a standard Delta table, so other engines can write to it
 - **Allowed**: `OPTIMIZE` and `ZORDER`, `VACUUM`, checkpoints and log cleanup, and changes of other table properties outside `fluss.*`, except the ones listed under **Not allowed**.
 - **Not allowed**: data changes (`INSERT`, `DELETE`, `UPDATE`, `MERGE`, overwrite), schema or partition changes, changes to the `fluss.tiering` domain metadata, CHECK constraints (`delta.constraints.*`), and column mapping (`delta.columnMapping.mode`). Delta Kernel can't write to a table with CHECK constraints or column mapping, so tiering the table fails.
 
-Before each commit, the tiering service checks that the schema and partition columns of the Delta table still match the Fluss table, and fails the commit with a message naming the difference.
-The tiering service then tries the table again in later rounds, until the Delta table matches the Fluss table again.
+The tiering service checks that the Delta table still matches the Fluss table:
+
+- Before each commit, it checks the schema and partition columns, and fails the commit with a message naming the difference. It tries the table again in later rounds.
+- When a round starts writing the table, it checks the column names. If they differ, the writer fails to open and the Flink tiering job fails over. This also interrupts the other tables that the job tiers.
+
+Both failures repeat until the Delta table matches the Fluss table again.
 Data written by other engines can't be detected reliably, so don't write data to the table outside Fluss.
+For tables on S3, also see the note on concurrent commits in [Amazon S3 and S3-Compatible Storage](#amazon-s3-and-s3-compatible-storage).
 
 ### Retention
 
@@ -372,7 +386,6 @@ Domain metadata survives checkpoints and log cleanup. When Fluss recovers a lake
 - Schema changes such as `ALTER TABLE ... ADD COLUMN` aren't supported for Delta tiered tables yet. Bucket count changes are rejected for tables with bucket keys.
 - Column-mapped Delta tables aren't supported.
 - The Fluss catalog `$lake` suffix doesn't expose Delta tables yet. Use a Delta Lake reader to read Delta-only data.
-- Union read doesn't push filters or limits down to Delta Lake yet.
+- Union read doesn't push filters down to Delta Lake yet.
 - Fluss doesn't compact Delta tables. Use Spark `OPTIMIZE` and `VACUUM`.
 - Commits through a catalog, such as Unity Catalog, aren't supported. Fluss commits to the Delta table path directly.
-- Delta Kernel escapes the directory names of `TIMESTAMP` and `TIMESTAMP_LTZ` partitions twice, for example `t=2026-11-19%2010%253A00%253A00.000000`. Delta Lake readers aren't affected, because they take file paths and partition values from the Delta log. Tools that derive partition values from directory names, such as Hive-style partition discovery, read the escaped text instead, for example `2026-11-19 10%3A00%3A00.000000`.

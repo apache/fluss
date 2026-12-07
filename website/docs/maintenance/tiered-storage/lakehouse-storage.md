@@ -48,6 +48,7 @@ For format-specific configuration, see:
 - [Iceberg](../../streaming-lakehouse/datalake-formats/iceberg.md)
 - [Hudi](../../streaming-lakehouse/datalake-formats/hudi.md)
 - [Lance](../../streaming-lakehouse/datalake-formats/lance.md)
+- [Delta Lake](../../streaming-lakehouse/datalake-formats/delta.md)
 
 ## Table-Level Options
 
