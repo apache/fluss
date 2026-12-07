@@ -727,10 +727,37 @@ public class ReplicaManager implements ServerReconfigurable {
                 appendToLocalLog(entriesPerBucket, requiredAcks, userContext);
         LOG.debug("Append records to local log in {} ms", System.currentTimeMillis() - startTime);
 
+        completeLogAppend(timeoutMs, requiredAcks, appendResult, responseCallback);
+    }
+
+    /**
+     * Appends one bucket synchronously without registering acknowledgements or waking followers.
+     */
+    public ProduceLogResultForBucket appendRecordsToLocalLog(
+            TableBucket bucket,
+            MemoryLogRecords records,
+            int requiredAcks,
+            @Nullable UserContext userContext) {
+        if (isRequiredAcksInvalid(requiredAcks)) {
+            throw new InvalidRequiredAcksException("Invalid required acks: " + requiredAcks);
+        }
+        localDiskManager.ensureWritable();
+        return appendToLocalLog(bucket, records, requiredAcks, userContext);
+    }
+
+    /**
+     * Completes a Produce request after its local appends and their resource cleanup. The
+     * acknowledgement timeout starts when this method registers the delayed write.
+     */
+    public void completeLogAppend(
+            int timeoutMs,
+            int requiredAcks,
+            Map<TableBucket, ProduceLogResultForBucket> appendResult,
+            Consumer<List<ProduceLogResultForBucket>> responseCallback) {
         // Register any delayed write before waking followers. The append has already released
         // the replica locks, so completion checks can run directly here.
         maybeAddDelayedWrite(
-                timeoutMs, requiredAcks, entriesPerBucket.size(), appendResult, responseCallback);
+                timeoutMs, requiredAcks, appendResult.size(), appendResult, responseCallback);
         completeDelayedFetches(appendResult);
     }
 
@@ -1666,47 +1693,47 @@ public class ReplicaManager implements ServerReconfigurable {
             @Nullable UserContext userContext) {
         Map<TableBucket, ProduceLogResultForBucket> resultForBucketMap = new HashMap<>();
         for (Map.Entry<TableBucket, MemoryLogRecords> entry : entriesPerBucket.entrySet()) {
-            TableBucket tb = entry.getKey();
-            MemoryLogRecords records = entry.getValue();
-            TableMetricGroup tableMetrics = null;
-            try {
-                Replica replica = getReplicaOrException(tb);
-                tableMetrics = replica.tableMetrics();
-                tableMetrics.totalProduceLogRequests().inc();
-                // record user metrics before appending to log,
-                // so that if appending fails, we still account the bytes.
-                userMetrics.incBytesIn(userContext, replica.getTablePath(), records.sizeInBytes());
-                LOG.trace("Append records to local log tablet for table bucket {}", tb);
-                LogAppendInfo appendInfo = replica.appendRecordsToLeader(records, requiredAcks);
-
-                long baseOffset = appendInfo.firstOffset();
-                LOG.trace(
-                        "Append to log {} beginning at offset {} and ending at offset {}",
-                        tb,
-                        baseOffset,
-                        appendInfo.lastOffset());
-
-                resultForBucketMap.put(
-                        tb,
-                        new ProduceLogResultForBucket(tb, baseOffset, appendInfo.lastOffset() + 1));
-                tableMetrics.incLogBytesIn(appendInfo.validBytes());
-                tableMetrics.incLogMessageIn(appendInfo.numMessages());
-            } catch (Exception e) {
-                if (isUnexpectedException(e)) {
-                    LOG.error("Error append records to local log on replica {}", tb, e);
-                    // NOTE: Failed produce requests metric is not incremented for known exceptions
-                    // since it is supposed to indicate un-expected failure of a server in
-                    // handling a produce request
-                    if (tableMetrics != null) {
-                        tableMetrics.failedProduceLogRequests().inc();
-                    }
-                }
-                resultForBucketMap.put(
-                        tb, new ProduceLogResultForBucket(tb, ApiError.fromThrowable(e)));
-            }
+            resultForBucketMap.put(
+                    entry.getKey(),
+                    appendToLocalLog(entry.getKey(), entry.getValue(), requiredAcks, userContext));
         }
-
         return resultForBucketMap;
+    }
+
+    private ProduceLogResultForBucket appendToLocalLog(
+            TableBucket tb,
+            MemoryLogRecords records,
+            int requiredAcks,
+            @Nullable UserContext userContext) {
+        TableMetricGroup tableMetrics = null;
+        try {
+            Replica replica = getReplicaOrException(tb);
+            tableMetrics = replica.tableMetrics();
+            tableMetrics.totalProduceLogRequests().inc();
+            // Account for received bytes even if the append fails.
+            userMetrics.incBytesIn(userContext, replica.getTablePath(), records.sizeInBytes());
+            LOG.trace("Append records to local log tablet for table bucket {}", tb);
+            LogAppendInfo appendInfo = replica.appendRecordsToLeader(records, requiredAcks);
+
+            long baseOffset = appendInfo.firstOffset();
+            LOG.trace(
+                    "Append to log {} beginning at offset {} and ending at offset {}",
+                    tb,
+                    baseOffset,
+                    appendInfo.lastOffset());
+
+            tableMetrics.incLogBytesIn(appendInfo.validBytes());
+            tableMetrics.incLogMessageIn(appendInfo.numMessages());
+            return new ProduceLogResultForBucket(tb, baseOffset, appendInfo.lastOffset() + 1);
+        } catch (Exception e) {
+            if (isUnexpectedException(e)) {
+                LOG.error("Error append records to local log on replica {}", tb, e);
+                if (tableMetrics != null) {
+                    tableMetrics.failedProduceLogRequests().inc();
+                }
+            }
+            return new ProduceLogResultForBucket(tb, ApiError.fromThrowable(e));
+        }
     }
 
     private Map<TableBucket, PutKvResultForBucket> putToLocalKv(

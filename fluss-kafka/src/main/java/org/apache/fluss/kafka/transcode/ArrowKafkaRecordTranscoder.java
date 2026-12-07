@@ -20,10 +20,13 @@ package org.apache.fluss.kafka.transcode;
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.RecordTooLargeException;
+import org.apache.fluss.exception.TimeoutException;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.Record;
 import org.apache.fluss.kafka.format.KafkaFieldDecoder;
 import org.apache.fluss.kafka.format.KafkaFormatFactoryRegistry;
 import org.apache.fluss.memory.LazyMemorySegmentPool;
+import org.apache.fluss.memory.MemoryAllocation;
 import org.apache.fluss.metadata.KafkaTableSchema;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.record.ChangeType;
@@ -92,12 +95,12 @@ public final class ArrowKafkaRecordTranscoder implements KafkaRecordTranscoder {
                                         formats));
         KafkaFieldDecoder valueDecoder = plan.valueDecoder();
         KafkaRowAssembler assembler = plan.rowAssembler();
-        ArrowWriter writer = null;
-        long epoch = 0;
+        MemoryAllocation allocation = null;
         ArrowWalBuilder builder = null;
         boolean ownershipTransferred = false;
         try {
-            writer =
+            allocation = memorySegmentPool.newAllocation();
+            ArrowWriter writer =
                     writerPool.getOrCreateWriter(
                             tableInfo.getTableId(),
                             tableInfo.getSchemaId(),
@@ -105,18 +108,17 @@ public final class ArrowKafkaRecordTranscoder implements KafkaRecordTranscoder {
                             Integer.MAX_VALUE,
                             tableInfo.getRowType(),
                             tableInfo.getTableConfig().getArrowCompressionInfo());
-            epoch = writer.getEpoch();
-            builder = new ArrowWalBuilder(tableInfo.getSchemaId(), writer, memorySegmentPool, true);
+            builder = new ArrowWalBuilder(tableInfo.getSchemaId(), writer, allocation, true);
             for (Record record : records) {
                 builder.append(
                         ChangeType.APPEND_ONLY,
                         assembler.assemble(
                                 valueDecoder.decode(record.value()), record, partitionId));
             }
-            EncodedRecords result = new EncodedRecords(builder.build(), builder);
+            EncodedRecords result = new EncodedRecords(builder.build(), allocation);
             ownershipTransferred = true;
             return result;
-        } catch (KafkaRecordEncodingException e) {
+        } catch (KafkaRecordEncodingException | RecordTooLargeException | TimeoutException e) {
             throw e;
         } catch (Exception e) {
             throw new FlussRuntimeException(
@@ -125,11 +127,13 @@ public final class ArrowKafkaRecordTranscoder implements KafkaRecordTranscoder {
                             + " bytes).",
                     e);
         } finally {
-            if (!ownershipTransferred) {
-                if (builder != null) {
-                    builder.deallocate();
-                } else if (writer != null) {
-                    writer.recycle(epoch);
+            if (!ownershipTransferred && allocation != null) {
+                try {
+                    if (builder != null) {
+                        builder.releaseEncoderResources();
+                    }
+                } finally {
+                    allocation.close();
                 }
             }
         }

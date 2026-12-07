@@ -17,15 +17,13 @@
 
 package org.apache.fluss.kafka;
 
-import org.apache.fluss.kafka.api.produce.ProduceHandler;
+import org.apache.fluss.config.Configuration;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceBackend;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceResult;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceResult.PartitionResult;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceResult.TopicResult;
-import org.apache.fluss.kafka.dispatcher.KafkaApiRegistry;
-import org.apache.fluss.kafka.dispatcher.KafkaRequestDispatcher;
-import org.apache.fluss.kafka.error.KafkaErrorMapper;
+import org.apache.fluss.kafka.mapping.KafkaTopicMapper;
 import org.apache.fluss.rpc.netty.server.RequestChannel;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.core.JsonParser;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.core.async.ByteBufferFeeder;
@@ -53,6 +51,7 @@ import org.apache.kafka.common.requests.ProduceResponse;
 import org.apache.kafka.common.requests.RequestHeader;
 import org.apache.kafka.common.requests.RequestUtils;
 import org.apache.kafka.common.requests.ResponseHeader;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -62,6 +61,9 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.apache.fluss.rpc.netty.server.KafkaMetricsTestUtils.createRequestMetrics;
@@ -197,27 +199,98 @@ class KafkaProduceBufferLifecycleTest {
         }
     }
 
-    private static void processRequest(KafkaRequest request, KafkaProduceBackend backend) {
-        KafkaRequestDispatcher dispatcher =
-                new KafkaRequestDispatcher(
-                        new KafkaApiRegistry(
-                                Collections.singletonList(new ProduceHandler(backend))),
-                        new KafkaErrorMapper());
+    @Test
+    void testDisconnectKeepsBorrowedFrameUntilSynchronousWriteReturns() throws Exception {
+        RequestChannel requests = new RequestChannel(100);
+        EmbeddedChannel channel =
+                new EmbeddedChannel(
+                        new KafkaCommandDecoder(requests, "KAFKA", null, createRequestMetrics()));
+        ByteBuf buffer = requestBuffer((short) 11, (short) -1, true, "{\"value\":2}");
+        CountDownLatch writing = new CountDownLatch(1);
+        CompletableFuture<Void> disconnected = new CompletableFuture<>();
+        CompletableFuture<KafkaProduceResult> pending = new CompletableFuture<>();
+        AtomicInteger refCount = new AtomicInteger(-1);
+        AtomicReference<JsonNode> decoded = new AtomicReference<>();
         try {
-            dispatcher
-                    .dispatch(request)
-                    .whenComplete(
-                            (response, failure) -> {
-                                if (failure == null) {
-                                    request.complete(response);
-                                } else {
-                                    request.fail(failure);
-                                }
-                            });
+            channel.writeInbound(buffer);
+            KafkaRequest parsed = (KafkaRequest) requests.pollRequest(1000);
+            assertThat(parsed).isNotNull();
+            CompletableFuture<Void> worker =
+                    CompletableFuture.runAsync(
+                            () ->
+                                    processRequest(
+                                            parsed,
+                                            command -> {
+                                                writing.countDown();
+                                                disconnected.join();
+                                                refCount.set(buffer.refCnt());
+                                                if (buffer.refCnt() != 0) {
+                                                    decoded.set(
+                                                            decodeJson(
+                                                                    command.topics()
+                                                                            .get(0)
+                                                                            .partitions()
+                                                                            .get(0)
+                                                                            .records()
+                                                                            .get(0)
+                                                                            .value()));
+                                                }
+                                                return pending;
+                                            }));
+            assertThat(writing.await(10, TimeUnit.SECONDS)).isTrue();
+            channel.close().syncUninterruptibly();
+            disconnected.complete(null);
+            worker.get(10, TimeUnit.SECONDS);
+            assertThat(refCount).hasValue(1);
+            assertThat(decoded.get().get("value").asInt()).isEqualTo(2);
+            assertThat(buffer.refCnt()).isZero();
+            assertThat(pending).isNotDone();
+        } finally {
+            disconnected.complete(null);
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    private static void processRequest(KafkaRequest request, KafkaProduceBackend backend) {
+        KafkaRequestHandler handler =
+                new KafkaRequestHandler(
+                        new KafkaTopicMapper(new Configuration()),
+                        query -> {
+                            throw new AssertionError("Unexpected metadata request");
+                        },
+                        backend);
+        try {
+            handler.processRequest(request);
         } finally {
             // Mirror RequestProcessor's cleanup immediately after handler invocation, without
             // waiting for the write future or letting response cleanup mask a missing release.
             request.releaseBuffer();
+        }
+    }
+
+    @Test
+    void testWorkerSkipsProduceReleasedBeforeDispatch() throws Exception {
+        RequestChannel requests = new RequestChannel(100);
+        EmbeddedChannel channel =
+                new EmbeddedChannel(
+                        new KafkaCommandDecoder(requests, "KAFKA", null, createRequestMetrics()));
+        ByteBuf buffer = requestBuffer((short) 11, (short) 1, true, "{\"value\":2}");
+        AtomicInteger writes = new AtomicInteger();
+        try {
+            channel.writeInbound(buffer);
+            channel.close().syncUninterruptibly();
+            KafkaRequest parsed = (KafkaRequest) requests.pollRequest(1000);
+            assertThat(parsed).isNotNull();
+            assertThat(buffer.refCnt()).isZero();
+            processRequest(
+                    parsed,
+                    ignored -> {
+                        writes.incrementAndGet();
+                        return new CompletableFuture<>();
+                    });
+            assertThat(writes).hasValue(0);
+        } finally {
+            channel.finishAndReleaseAll();
         }
     }
 

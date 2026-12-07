@@ -34,10 +34,8 @@ import org.apache.fluss.metadata.KafkaTableSchema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
-import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.rpc.entity.ProduceLogResultForBucket;
 import org.apache.fluss.rpc.netty.server.Session;
-import org.apache.fluss.security.acl.FlussPrincipal;
 import org.apache.fluss.server.entity.UserContext;
 import org.apache.fluss.server.metadata.TabletServerMetadataCache;
 import org.apache.fluss.server.replica.ReplicaManager;
@@ -86,64 +84,62 @@ public final class GatewayKafkaProduceBackend implements KafkaProduceBackend {
     public CompletableFuture<KafkaProduceResult> write(KafkaProduceCommand command) {
         setCurrentSession(command);
         List<CompletableFuture<TopicResult>> topics = new ArrayList<>();
-        try (AppendBatch batch =
-                new AppendBatch(command.timeoutMs(), command.acks(), command.principal())) {
-            for (TopicWrite topic : command.topics()) {
-                List<CompletableFuture<PartitionResult>> partitions = new ArrayList<>();
-                for (PartitionWrite partition : topic.partitions()) {
-                    CompletableFuture<PartitionResult> result = new CompletableFuture<>();
-                    partitions.add(result);
-                    TablePath path;
-                    TableBucket bucket;
-                    TableInfo tableInfo;
-                    try {
-                        path = topicMapper.toTablePath(topic.topicName());
-                        long tableId =
-                                metadataCache
-                                        .getTableId(path)
-                                        .orElseThrow(
-                                                () ->
-                                                        new TableNotExistException(
-                                                                "Unknown table: " + path));
-                        bucket = new TableBucket(tableId, partition.partitionId());
-                        tableInfo = replicaManager.getReplicaOrException(bucket).getTableInfo();
-                        if (!KafkaTableSchema.isEnabled(tableInfo.toTableDescriptor())) {
-                            throw new TableNotExistException(
-                                    "Table " + path + " is not enabled for Kafka.");
-                        }
-                    } catch (Exception failure) {
-                        result.complete(
-                                new PartitionResult(
-                                        partition.partitionId(),
-                                        Errors.UNKNOWN_TOPIC_OR_PARTITION,
-                                        -1L,
-                                        failure.getMessage()));
-                        continue;
-                    }
-                    try {
-                        service.authorizeTable(WRITE, path);
-                        EncodedRecords converted =
-                                transcoder.transcode(
-                                        partition.partitionId(), partition.records(), tableInfo);
-                        batch.convertedRecords.add(converted);
-                        batch.entriesPerBucket.put(bucket, converted.records());
-                        batch.results.put(bucket, result);
-                    } catch (Exception failure) {
-                        result.complete(failedPartition(partition.partitionId(), failure));
-                    }
-                }
-                String topicName = topic.topicName();
-                topics.add(
-                        FutureUtils.combineAll(partitions)
-                                .thenApply(
-                                        results ->
-                                                new TopicResult(
-                                                        topicName, new ArrayList<>(results))));
+        Map<TableBucket, PartitionAppend> appends = new HashMap<>();
+        for (TopicWrite topic : command.topics()) {
+            List<CompletableFuture<PartitionResult>> partitions = new ArrayList<>();
+            for (PartitionWrite partition : topic.partitions()) {
+                CompletableFuture<PartitionResult> result = new CompletableFuture<>();
+                partitions.add(result);
+                prepareAppend(topic.topicName(), partition, result, appends);
             }
-            batch.appendLogs();
+            String topicName = topic.topicName();
+            topics.add(
+                    FutureUtils.combineAll(partitions)
+                            .thenApply(
+                                    results ->
+                                            new TopicResult(topicName, new ArrayList<>(results))));
         }
+        appendLogs(command, appends);
         return FutureUtils.combineAll(topics)
                 .thenApply(results -> new KafkaProduceResult(new ArrayList<>(results)));
+    }
+
+    private void prepareAppend(
+            String topicName,
+            PartitionWrite partition,
+            CompletableFuture<PartitionResult> result,
+            Map<TableBucket, PartitionAppend> appends) {
+        TablePath path;
+        TableBucket bucket;
+        TableInfo tableInfo;
+        try {
+            path = topicMapper.toTablePath(topicName);
+            long tableId =
+                    metadataCache
+                            .getTableId(path)
+                            .orElseThrow(
+                                    () -> new TableNotExistException("Unknown table: " + path));
+            bucket = new TableBucket(tableId, partition.partitionId());
+            tableInfo = replicaManager.getReplicaOrException(bucket).getTableInfo();
+            if (!KafkaTableSchema.isEnabled(tableInfo.toTableDescriptor())) {
+                throw new TableNotExistException("Table " + path + " is not enabled for Kafka.");
+            }
+        } catch (Exception failure) {
+            result.complete(
+                    new PartitionResult(
+                            partition.partitionId(),
+                            Errors.UNKNOWN_TOPIC_OR_PARTITION,
+                            -1L,
+                            failure.getMessage()));
+            return;
+        }
+        try {
+            service.authorizeTable(WRITE, path);
+            PartitionAppend append = new PartitionAppend(partition, tableInfo, result);
+            append.previous = appends.put(bucket, append);
+        } catch (Exception failure) {
+            result.complete(failedPartition(partition.partitionId(), failure));
+        }
     }
 
     private void setCurrentSession(KafkaProduceCommand command) {
@@ -162,49 +158,74 @@ public final class GatewayKafkaProduceBackend implements KafkaProduceBackend {
         transcoder.close();
     }
 
-    private final class AppendBatch implements AutoCloseable {
-        private final int timeoutMs;
-        private final short acks;
-        private final FlussPrincipal principal;
-        private final Map<TableBucket, MemoryLogRecords> entriesPerBucket = new HashMap<>();
-        private final Map<TableBucket, CompletableFuture<PartitionResult>> results =
-                new HashMap<>();
-        private final List<EncodedRecords> convertedRecords = new ArrayList<>();
-
-        private AppendBatch(int timeoutMs, short acks, FlussPrincipal principal) {
-            this.timeoutMs = timeoutMs;
-            this.acks = acks;
-            this.principal = principal;
+    private void appendLogs(
+            KafkaProduceCommand command, Map<TableBucket, PartitionAppend> appends) {
+        if (appends.isEmpty()) {
+            return;
         }
-
-        private void appendLogs() {
-            if (entriesPerBucket.isEmpty()) {
-                return;
+        Map<TableBucket, ProduceLogResultForBucket> responses = new HashMap<>();
+        Map<TableBucket, CompletableFuture<PartitionResult>> pending = new HashMap<>();
+        UserContext userContext = new UserContext(command.principal());
+        for (Map.Entry<TableBucket, PartitionAppend> entry : appends.entrySet()) {
+            TableBucket bucket = entry.getKey();
+            // Aliases may resolve to the same bucket. As before, only the last successfully
+            // converted input for the bucket is appended.
+            boolean appendSelected = false;
+            for (PartitionAppend append = entry.getValue();
+                    append != null;
+                    append = append.previous) {
+                try (EncodedRecords encoded =
+                        transcoder.transcode(
+                                bucket.getBucket(), append.partition.records(), append.tableInfo)) {
+                    if (appendSelected) {
+                        append.result.complete(
+                                new PartitionResult(
+                                        bucket.getBucket(),
+                                        Errors.INVALID_REQUEST,
+                                        -1L,
+                                        "Another topic in the request resolves to this bucket."));
+                        continue;
+                    }
+                    appendSelected = true;
+                    ProduceLogResultForBucket response =
+                            replicaManager.appendRecordsToLocalLog(
+                                    bucket, encoded.records(), command.acks(), userContext);
+                    responses.put(bucket, response);
+                    pending.put(bucket, append.result);
+                } catch (Exception failure) {
+                    append.result.complete(failedPartition(bucket.getBucket(), failure));
+                }
             }
-            // The callback retains only bucket identities and result futures, never the input
-            // payloads or converted records. Local append consumes all records synchronously.
-            Map<TableBucket, CompletableFuture<PartitionResult>> pending = new HashMap<>(results);
+        }
+        if (!responses.isEmpty()) {
+            // Delayed acknowledgements retain results only, after all partition scopes close.
             try {
-                replicaManager.appendRecordsToLog(
-                        timeoutMs,
-                        acks,
-                        entriesPerBucket,
-                        new UserContext(principal),
-                        responses -> completeResults(pending, responses));
+                replicaManager.completeLogAppend(
+                        command.timeoutMs(),
+                        command.acks(),
+                        responses,
+                        results -> completeResults(pending, results));
             } catch (Exception failure) {
                 pending.forEach(
                         (bucket, result) ->
                                 result.complete(failedPartition(bucket.getBucket(), failure)));
-            } finally {
-                close();
             }
         }
+    }
 
-        @Override
-        public void close() {
-            convertedRecords.forEach(EncodedRecords::close);
-            convertedRecords.clear();
-            entriesPerBucket.clear();
+    private static final class PartitionAppend {
+        private final PartitionWrite partition;
+        private final TableInfo tableInfo;
+        private final CompletableFuture<PartitionResult> result;
+        private PartitionAppend previous;
+
+        private PartitionAppend(
+                PartitionWrite partition,
+                TableInfo tableInfo,
+                CompletableFuture<PartitionResult> result) {
+            this.partition = partition;
+            this.tableInfo = tableInfo;
+            this.result = result;
         }
     }
 

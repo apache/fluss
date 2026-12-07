@@ -24,6 +24,7 @@ import org.apache.fluss.config.KafkaValueConversionType;
 import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.InvalidTableException;
+import org.apache.fluss.exception.TimeoutException;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.Record;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.RecordHeader;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.TimestampType;
@@ -64,6 +65,7 @@ import javax.annotation.Nullable;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -452,7 +454,10 @@ class ArrowKafkaRecordTranscoderTest {
             for (byte value = 1; value <= 2; value++) {
                 byte[] payload = {value};
                 encodes.add(
-                        executor.submit(() -> transcodeBlocked(table, payload, entered, finish)));
+                        executor.submit(
+                                () ->
+                                        transcodeBlocked(
+                                                transcoder, table, payload, entered, finish)));
             }
             assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
             assertThat(allocator.getAllocatedMemory()).isPositive();
@@ -542,19 +547,35 @@ class ArrowKafkaRecordTranscoderTest {
     }
 
     @Test
-    void testMemoryPoolFailureReturnsWriter() {
-        memorySegmentPool.close();
-        assertThatThrownBy(
-                        () ->
-                                transcode(
-                                        binaryTable(1, 1, ArrowCompressionType.NONE),
-                                        new byte[] {1}))
-                .isInstanceOf(FlussRuntimeException.class)
-                .cause()
-                .isInstanceOf(FlussRuntimeException.class)
-                .hasMessageContaining("Memory segment pool closed");
-        assertThat(idleWriter(transcoder)).isNotNull();
-        assertThat(allocator.getAllocatedMemory()).isZero();
+    void testFirstPageTimeoutRecyclesWriter() throws Exception {
+        byte[] payload = {1};
+        TableInfo table = binaryTable(1, 1, ArrowCompressionType.NONE);
+        Configuration configuration = new Configuration();
+        MemorySize pageSize = MemorySize.parse("4kb");
+        configuration.set(ConfigOptions.SERVER_BUFFER_MEMORY_SIZE, pageSize);
+        configuration.set(ConfigOptions.SERVER_BUFFER_PAGE_SIZE, pageSize);
+        configuration.set(ConfigOptions.SERVER_BUFFER_PER_REQUEST_MEMORY_SIZE, pageSize);
+        configuration.set(ConfigOptions.SERVER_BUFFER_POOL_WAIT_TIMEOUT, Duration.ofMillis(50));
+        try (LazyMemorySegmentPool pool =
+                        LazyMemorySegmentPool.createServerBufferPool(configuration);
+                ArrowKafkaRecordTranscoder converter =
+                        new ArrowKafkaRecordTranscoder(allocator, pool)) {
+            MemorySegment heldPage = pool.nextSegment();
+            try {
+                assertThatThrownBy(() -> converter.transcode(0, records(payload), table))
+                        .isInstanceOf(TimeoutException.class)
+                        .hasMessageContaining("Timed out waiting");
+                assertThat(pool.usedPages()).isEqualTo(1);
+                assertThat(idleWriter(converter)).isNotNull();
+                assertThat(allocator.getAllocatedMemory()).isZero();
+            } finally {
+                pool.returnPage(heldPage);
+            }
+            try (EncodedRecords output = converter.transcode(0, records(payload), table)) {
+                assertRecords(output.records(), table, payload);
+            }
+            assertThat(pool.usedPages()).isZero();
+        }
     }
 
     private void assertTranscoderRemainsUsable(TableInfo table) throws Exception {
@@ -579,8 +600,12 @@ class ArrowKafkaRecordTranscoderTest {
         return records;
     }
 
-    private EncodedRecords transcodeBlocked(
-            TableInfo table, byte[] value, CountDownLatch entered, CountDownLatch finish)
+    private static EncodedRecords transcodeBlocked(
+            ArrowKafkaRecordTranscoder converter,
+            TableInfo table,
+            byte[] value,
+            CountDownLatch entered,
+            CountDownLatch finish)
             throws Exception {
         List<Record> records =
                 new AbstractList<Record>() {
@@ -604,7 +629,7 @@ class ArrowKafkaRecordTranscoderTest {
                         return 2;
                     }
                 };
-        return transcoder.transcode(0, records, table);
+        return converter.transcode(0, records, table);
     }
 
     private static ArrowWriter idleWriter(ArrowKafkaRecordTranscoder transcoder) {

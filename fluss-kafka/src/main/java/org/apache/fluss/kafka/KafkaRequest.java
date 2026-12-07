@@ -61,7 +61,7 @@ public class KafkaRequest implements RpcRequest {
     private volatile long requestDequeTimeMs;
     private volatile long requestCompletedTimeMs;
     private final CompletableFuture<AbstractResponse> future;
-    private final AtomicBoolean bufferReleased = new AtomicBoolean();
+    private final AtomicBoolean bufferClaimed = new AtomicBoolean();
     private volatile boolean cancelled = false;
     private volatile boolean closeConnectionAfterResponse;
 
@@ -97,9 +97,18 @@ public class KafkaRequest implements RpcRequest {
 
     @Override
     public void releaseBuffer() {
-        if (bufferReleased.compareAndSet(false, true)) {
-            ReferenceCountUtil.safeRelease(buffer);
+        if (tryClaimBuffer()) {
+            releaseClaimedBuffer();
         }
+    }
+
+    // The caller that claims the request buffer must release it exactly once.
+    boolean tryClaimBuffer() {
+        return bufferClaimed.compareAndSet(false, true);
+    }
+
+    void releaseClaimedBuffer() {
+        ReferenceCountUtil.safeRelease(buffer);
     }
 
     public ApiKeys apiKey() {

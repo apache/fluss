@@ -35,7 +35,11 @@ import org.apache.fluss.rpc.netty.server.RequestHandler;
 import org.apache.fluss.rpc.protocol.RequestType;
 import org.apache.fluss.server.tablet.TabletService;
 
+import org.apache.kafka.common.protocol.ApiKeys;
+import org.apache.kafka.common.requests.AbstractResponse;
+
 import java.util.Arrays;
+import java.util.concurrent.CompletableFuture;
 
 /** Entry point that dispatches Kafka protocol requests to registered API handlers. */
 public class KafkaRequestHandler implements RequestHandler<KafkaRequest> {
@@ -78,16 +82,26 @@ public class KafkaRequestHandler implements RequestHandler<KafkaRequest> {
     @Override
     public void processRequest(KafkaRequest request) {
         request.setRequestDequeTimeMs(System.currentTimeMillis());
-        dispatcher
-                .dispatch(request)
-                .whenComplete(
-                        (response, failure) -> {
-                            if (failure == null) {
-                                request.complete(response);
-                            } else {
-                                request.fail(failure);
-                            }
-                        });
+        boolean produce = request.apiKey() == ApiKeys.PRODUCE;
+        if (produce && !request.tryClaimBuffer()) {
+            return;
+        }
+        CompletableFuture<AbstractResponse> result;
+        try {
+            result = dispatcher.dispatch(request);
+        } finally {
+            if (produce) {
+                request.releaseClaimedBuffer();
+            }
+        }
+        result.whenComplete(
+                (response, failure) -> {
+                    if (failure == null) {
+                        request.complete(response);
+                    } else {
+                        request.fail(failure);
+                    }
+                });
     }
 
     /** Releases conversion resources after request processing has stopped. */
