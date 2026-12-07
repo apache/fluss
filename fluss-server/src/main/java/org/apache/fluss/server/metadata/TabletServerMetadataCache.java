@@ -342,7 +342,7 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                                 bucketCountEpochByTableId.remove(previousId);
                                 removedTablePaths.add(tablePath);
                             }
-                            tableProperties.update(tableId, tableInfo.getProperties());
+                            tableProperties.update(tableInfo);
                             // Copy only the changed bucket map. Older snapshots retain their map.
                             Map<Integer, BucketMetadata> tableBuckets =
                                     new HashMap<>(
@@ -528,7 +528,7 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                         tableProperties.remove(previousId);
                         bucketMetadataMapForTables.remove(previousId);
                     }
-                    tableProperties.update(tableId, tableInfo.getProperties());
+                    tableProperties.update(tableInfo);
                     pathByTableId.put(tableId, tablePath);
 
                     // Update bucket metadata for this table

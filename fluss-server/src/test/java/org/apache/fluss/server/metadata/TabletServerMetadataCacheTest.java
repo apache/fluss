@@ -1291,30 +1291,37 @@ public class TabletServerMetadataCacheTest {
     @Test
     void testMetadataViewRetainsPartitionedIngressProperties() {
         TabletServerMetadataCache cache = new TabletServerMetadataCache(null);
-        TableMetadata table = kafkaTable(DATA1_TABLE_ID, "true", Collections.emptyList());
-        Configuration properties = table.getTableInfo().getProperties();
-        properties.set(ConfigOptions.TABLE_KAFKA_WRITE_MODE, "partitioned-ingest");
-        properties.set(ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS, 7);
-        cache.updateTableMetadata(table);
+        TableMetadata table = new TableMetadata(partitionTableInfo, Collections.emptyList());
+        Configuration properties = partitionTableInfo.getProperties();
+        properties.set(ConfigOptions.TABLE_KAFKA_ENABLED, true);
+        cache.updateClusterMetadata(
+                new ClusterMetadata(
+                        coordinatorServer,
+                        aliveTableServers,
+                        Collections.singletonList(table),
+                        Collections.emptyList()));
         MetadataView.Table original =
-                cache.getMetadataView("CLIENT", path -> true).getTable(DATA1_TABLE_ID).get();
+                cache.getMetadataView("CLIENT", path -> true).getTable(partitionTableId).get();
         assertThat(original.isKafkaEnabled()).isTrue();
-        assertThat(original.isPartitionedIngest()).isTrue();
-        assertThat(original.getIngressPartitions()).isEqualTo(7);
+        assertThat(original.isPartitioned()).isTrue();
+        assertThat(original.getIngressPartitions()).isEqualTo(partitionTableInfo.getNumBuckets());
         assertThat(original.getBuckets()).isEmpty();
 
         properties.set(ConfigOptions.TABLE_KAFKA_ENABLED, false);
+        properties.set(ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS, 7);
         cache.updateTableMetadata(table);
         MetadataView.Table disabled =
-                cache.getMetadataView("CLIENT", path -> true).getTable(DATA1_TABLE_ID).get();
+                cache.getMetadataView("CLIENT", path -> true).getTable(partitionTableId).get();
         assertThat(disabled.isKafkaEnabled()).isFalse();
+        assertThat(disabled.isPartitioned()).isTrue();
         assertThat(disabled.getIngressPartitions()).isEqualTo(7);
         assertThat(original.isKafkaEnabled()).isTrue();
+        assertThat(original.getIngressPartitions()).isEqualTo(partitionTableInfo.getNumBuckets());
 
         properties.set(ConfigOptions.TABLE_KAFKA_ENABLED, true);
         properties.set(ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS, 0);
         cache.updateTableMetadata(table);
-        assertThat(cache.getMetadataView("CLIENT", path -> true).getTable(DATA1_TABLE_ID))
+        assertThat(cache.getMetadataView("CLIENT", path -> true).getTable(partitionTableId))
                 .hasValueSatisfying(invalid -> assertThat(invalid.isKafkaEnabled()).isFalse());
     }
 

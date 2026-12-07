@@ -87,7 +87,17 @@ class TableRegistrationJsonSerdeTest extends JsonSerdeTestBase<TableRegistration
                         TableRegistrationJsonSerde.INSTANCE);
         assertThat(restored).isEqualTo(registration);
         assertThat(restored.kafkaRoutingInitialized).isTrue();
-        assertThat(restored.newBucketCount(32).kafkaRoutingInitialized).isTrue();
+        TableRegistration rescaled = restored.newBucketCount(32);
+        assertThat(rescaled.kafkaRoutingInitialized).isTrue();
+        assertThat(rescaled.properties).containsEntry("table.kafka.ingress.partitions", "16");
+        assertThat(restored.properties).doesNotContainKey("table.kafka.ingress.partitions");
+        assertThat(rescaled.newBucketCount(64).properties).isEqualTo(rescaled.properties);
+        assertThat(
+                        JsonSerdeUtils.readValue(
+                                JsonSerdeUtils.writeValueAsBytes(
+                                        rescaled, TableRegistrationJsonSerde.INSTANCE),
+                                TableRegistrationJsonSerde.INSTANCE))
+                .isEqualTo(rescaled);
         assertThat(restored.newRemoteDataDir("file://another").kafkaRoutingInitialized).isTrue();
     }
 
@@ -95,12 +105,18 @@ class TableRegistrationJsonSerdeTest extends JsonSerdeTestBase<TableRegistration
     void testLegacyEnabledTableInitializesKafkaRouting() throws Exception {
         String legacy =
                 expectedJsons()[0].replace(
-                        "\"properties\":{}", "\"properties\":{\"table.kafka.enabled\":\"true\"}");
+                        "\"properties\":{}",
+                        "\"properties\":{\"table.kafka.enabled\":\"true\",\"table.kafka.write.mode\":\"partitioned-ingest\",\"table.kafka.ingress.partitions\":\"5\"}");
         TableRegistration restored =
                 JsonSerdeUtils.readValue(
                         legacy.getBytes(StandardCharsets.UTF_8),
                         TableRegistrationJsonSerde.INSTANCE);
         assertThat(restored.kafkaRoutingInitialized).isTrue();
+        assertThat(restored.isPartitioned()).isTrue();
+        assertThat(restored.properties)
+                .hasSize(2)
+                .containsEntry("table.kafka.enabled", "true")
+                .containsEntry("table.kafka.ingress.partitions", "5");
     }
 
     @Override

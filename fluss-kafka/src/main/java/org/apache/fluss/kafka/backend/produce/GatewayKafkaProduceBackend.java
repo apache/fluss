@@ -119,7 +119,7 @@ public final class GatewayKafkaProduceBackend implements KafkaProduceBackend {
                                         .getMetadataView(command.listenerName(), ignored -> true)
                                         .getTable(path)
                                         .orElse(null);
-                        if (visible != null && visible.isPartitionedIngest()) {
+                        if (visible != null && visible.isPartitioned()) {
                             if (!visible.isKafkaEnabled()) {
                                 throw new TableNotExistException(
                                         "Table " + path + " is not enabled for Kafka.");

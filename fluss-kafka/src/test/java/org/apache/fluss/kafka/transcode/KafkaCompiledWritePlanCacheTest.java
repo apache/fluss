@@ -19,7 +19,8 @@ package org.apache.fluss.kafka.transcode;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.KafkaValueConversionType;
-import org.apache.fluss.kafka.format.KafkaDecodedValue;
+import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.Record;
+import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.TimestampType;
 import org.apache.fluss.kafka.format.KafkaFormatFactoryRegistry;
 import org.apache.fluss.metadata.KafkaTableSchema;
 import org.apache.fluss.metadata.LogFormat;
@@ -27,6 +28,7 @@ import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
@@ -35,6 +37,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -80,8 +83,6 @@ class KafkaCompiledWritePlanCacheTest {
                 cache.getOrCompile(recreated, () -> compile(recreated, compileCount));
 
         assertThat(propertyPlan).isSameAs(first);
-        assertThat(propertyPlan.valueDecoder()).isSameAs(first.valueDecoder());
-        assertThat(schemaPlan.valueDecoder()).isNotSameAs(first.valueDecoder());
         assertThat(schemaPlan).isNotSameAs(propertyPlan);
         assertThat(recreatedPlan).isNotSameAs(schemaPlan);
         assertThat(cache.getIfPresent(propertyChange)).isSameAs(propertyPlan);
@@ -159,15 +160,17 @@ class KafkaCompiledWritePlanCacheTest {
                                                         return compile(tableInfo);
                                                     });
                                     String json = "{\"id\":" + id + ",\"extra\":" + id + "}";
-                                    KafkaDecodedValue decoded =
-                                            plan.valueDecoder()
-                                                    .decode(
-                                                            ByteBuffer.wrap(
-                                                                    json.getBytes(
-                                                                            StandardCharsets
-                                                                                    .UTF_8)));
-                                    assertThat(decoded.valueFields()).containsExactly(id);
-                                    assertThat(decoded.rescue())
+                                    Record record =
+                                            new Record(
+                                                    0L,
+                                                    TimestampType.CREATE_TIME,
+                                                    null,
+                                                    ByteBuffer.wrap(
+                                                            json.getBytes(StandardCharsets.UTF_8)),
+                                                    Collections.emptyList());
+                                    GenericRow row = plan.rowAssembler().assemble(record, 0, 0L);
+                                    assertThat(row.getInt(0)).isEqualTo(id);
+                                    assertThat(row.getString(1).toString())
                                             .isEqualTo("{\"extra\":" + id + "}");
                                     return plan;
                                 }));

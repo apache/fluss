@@ -19,6 +19,7 @@ package org.apache.fluss.server.metadata;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.metadata.TableInfo;
 
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
@@ -57,12 +58,12 @@ final class ServerTablePropertyCache {
     /** Primitive Kafka routing properties published atomically with table routing. */
     static final class KafkaProperties {
         final boolean enabled;
-        final boolean partitionedIngest;
+        final boolean partitioned;
         final int ingressPartitions;
 
-        private KafkaProperties(boolean enabled, boolean partitionedIngest, int ingressPartitions) {
+        private KafkaProperties(boolean enabled, boolean partitioned, int ingressPartitions) {
             this.enabled = enabled;
-            this.partitionedIngest = partitionedIngest;
+            this.partitioned = partitioned;
             this.ingressPartitions = ingressPartitions;
         }
     }
@@ -75,27 +76,31 @@ final class ServerTablePropertyCache {
             propertiesByTableId = new HashMap<>(cache.propertiesByTableId);
         }
 
-        void update(long tableId, Configuration properties) {
+        void update(TableInfo table) {
+            Configuration properties = table.getProperties();
+            boolean partitioned = table.isPartitioned();
             // DDL validates these properties. Historical invalid values must not enable Kafka or
             // prevent the remaining cluster metadata from being applied.
             KafkaProperties kafkaProperties;
             try {
                 boolean enabled = properties.get(ConfigOptions.TABLE_KAFKA_ENABLED);
-                String mode = properties.get(ConfigOptions.TABLE_KAFKA_WRITE_MODE);
-                boolean partitionedIngest = "partitioned-ingest".equals(mode);
                 int ingressPartitions =
-                        partitionedIngest
-                                ? properties
-                                        .getOptional(ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS)
-                                        .orElse(0)
+                        partitioned
+                                ? properties.getInt(
+                                        ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS,
+                                        table.getNumBuckets())
                                 : 0;
-                boolean valid = partitionedIngest ? ingressPartitions > 0 : "direct".equals(mode);
+                boolean valid =
+                        partitioned
+                                ? ingressPartitions > 0
+                                : !properties.contains(
+                                        ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS);
                 kafkaProperties =
-                        new KafkaProperties(enabled && valid, partitionedIngest, ingressPartitions);
+                        new KafkaProperties(enabled && valid, partitioned, ingressPartitions);
             } catch (IllegalArgumentException e) {
-                kafkaProperties = new KafkaProperties(false, false, 0);
+                kafkaProperties = new KafkaProperties(false, partitioned, 0);
             }
-            propertiesByTableId.put(tableId, kafkaProperties);
+            propertiesByTableId.put(table.getTableId(), kafkaProperties);
         }
 
         void remove(long tableId) {

@@ -146,7 +146,6 @@ class PartitionedKafkaPreparationTest extends KafkaServerTestBase {
                         .partitionedBy("p")
                         .distributedBy(1)
                         .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
-                        .property(ConfigOptions.TABLE_KAFKA_WRITE_MODE, "partitioned-ingest")
                         .property(ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS, 1)
                         .build();
         zkClient.registerTable(

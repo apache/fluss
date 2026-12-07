@@ -42,6 +42,7 @@ public final class KafkaErrorMapper {
                 return Errors.NONE;
             case TABLE_NOT_EXIST:
             case DATABASE_NOT_EXIST:
+            case PARTITION_NOT_EXISTS:
             case UNKNOWN_TABLE_OR_BUCKET_EXCEPTION:
                 return Errors.UNKNOWN_TOPIC_OR_PARTITION;
             case NOT_LEADER_OR_FOLLOWER:

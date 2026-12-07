@@ -26,6 +26,8 @@ import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.config.KafkaValueConversionLayout;
+import org.apache.fluss.config.KafkaValueConversionType;
 import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.kafka.backend.produce.PartitionedWriteOptions;
 import org.apache.fluss.metadata.DatabaseDescriptor;
@@ -36,8 +38,10 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.server.replica.ReplicaManager;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
+import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
 
 import org.apache.kafka.clients.producer.KafkaProducer;
@@ -58,6 +62,7 @@ import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.net.Socket;
@@ -71,6 +76,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
 import static org.apache.fluss.kafka.KafkaSocketTestUtils.connect;
 import static org.apache.fluss.kafka.KafkaSocketTestUtils.sendRequest;
@@ -171,7 +177,7 @@ class KafkaPartitionedProduceITCase {
                                         input(ingress, json(7, "A"), json(8, "missing")))),
                         path.toString(),
                         ingress,
-                        Errors.INVALID_RECORD);
+                        Errors.UNKNOWN_TOPIC_OR_PARTITION);
                 // Error completion is the barrier: no target append has been submitted.
                 assertThat(CLUSTER.waitAndGetLeaderReplica(aBucket).getLocalLogEndOffset())
                         .isEqualTo(2);
@@ -238,6 +244,109 @@ class KafkaPartitionedProduceITCase {
         }
     }
 
+    @ParameterizedTest
+    @EnumSource(KafkaValueConversionType.class)
+    void testMappedPartitionAndValueReadback(KafkaValueConversionType format) throws Exception {
+        TablePath path = TablePath.of(DATABASE, "mapped_" + format.name());
+        boolean nested = format == KafkaValueConversionType.PARSE_JSON;
+        DataType valueType =
+                nested
+                        ? DataTypes.ROW(
+                                DataTypes.FIELD("seq", DataTypes.INT()),
+                                DataTypes.FIELD(
+                                        "meta",
+                                        DataTypes.ROW(
+                                                DataTypes.FIELD("region", DataTypes.STRING()))))
+                        : format == KafkaValueConversionType.STRING
+                                ? DataTypes.STRING()
+                                : DataTypes.BYTES();
+        String regionExpression = nested ? "value.json('$.meta.region')" : "header('x-region')";
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("_kafka_value", valueType)
+                                        .column("dt", DataTypes.STRING().copy(false))
+                                        .column("region", DataTypes.STRING().copy(false))
+                                        .build())
+                        .partitionedBy("dt", "region")
+                        .distributedBy(2)
+                        .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
+                        .property(ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_TYPE, format)
+                        .property(
+                                ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_LAYOUT,
+                                KafkaValueConversionLayout.NESTED)
+                        .property(
+                                ConfigOptions.TABLE_KAFKA_PARTITION_MAPPING,
+                                "dt=date_format(metadata.timestamp,'yyyyMMdd','UTC'); region="
+                                        + regionExpression)
+                        .build();
+        try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
+                Admin admin = connection.getAdmin();
+                KafkaProducer<byte[], byte[]> producer = producer("1")) {
+            admin.createDatabase(DATABASE, DatabaseDescriptor.EMPTY, true).get();
+            admin.createTable(path, descriptor, false).get();
+            String day = "20240101";
+            List<String> regions = Arrays.asList("east", "west");
+            Map<String, PartitionInfo> partitions = new HashMap<>();
+            List<Future<RecordMetadata>> writes = new ArrayList<>();
+            for (String region : regions) {
+                Map<String, String> spec = new HashMap<>();
+                spec.put("dt", day);
+                spec.put("region", region);
+                partitions.put(region, createPartition(admin, path, new PartitionSpec(spec)));
+            }
+            for (String region : regions) {
+                byte[] payload;
+                if (nested) {
+                    payload =
+                            ("{\"seq\":7,\"meta\":{\"region\":\"" + region + "\"}}")
+                                    .getBytes(StandardCharsets.UTF_8);
+                } else if (format == KafkaValueConversionType.STRING) {
+                    payload = ("event-東京-" + region).getBytes(StandardCharsets.UTF_8);
+                } else {
+                    payload = new byte[] {0, (byte) 0xff, 7};
+                }
+                ProducerRecord<byte[], byte[]> record =
+                        new ProducerRecord<>(path.toString(), 1, 1704067200000L, null, payload);
+                if (!nested) {
+                    record.headers().add("x-region", region.getBytes(StandardCharsets.UTF_8));
+                }
+                writes.add(producer.send(record));
+            }
+            producer.flush();
+            for (Future<RecordMetadata> write : writes) {
+                assertThat(write.get(30, TimeUnit.SECONDS).partition()).isEqualTo(1);
+            }
+            for (String region : regions) {
+                List<String> storedRegions =
+                        read(
+                                connection,
+                                path,
+                                partitions.get(region),
+                                1,
+                                1,
+                                row -> {
+                                    assertThat(row.getString(1).toString()).isEqualTo(day);
+                                    if (nested) {
+                                        InternalRow value = row.getRow(0, 2);
+                                        assertThat(value.getInt(0)).isEqualTo(7);
+                                        assertThat(value.getRow(1, 1).getString(0).toString())
+                                                .isEqualTo(region);
+                                    } else if (format == KafkaValueConversionType.STRING) {
+                                        assertThat(row.getString(0).toString())
+                                                .isEqualTo("event-東京-" + region);
+                                    } else {
+                                        assertThat(row.getBytes(0))
+                                                .containsExactly((byte) 0, (byte) 0xff, (byte) 7);
+                                    }
+                                    return row.getString(2).toString();
+                                });
+                assertThat(storedRegions).containsExactly(region);
+            }
+        }
+    }
+
     private static void createTable(Admin admin, TablePath path, int replication) throws Exception {
         admin.createDatabase(DATABASE, DatabaseDescriptor.EMPTY, true).get();
         admin.createTable(
@@ -253,8 +362,6 @@ class KafkaPartitionedProduceITCase {
                                 .property(ConfigOptions.TABLE_REPLICATION_FACTOR, replication)
                                 .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
                                 .property(
-                                        ConfigOptions.TABLE_KAFKA_WRITE_MODE, "partitioned-ingest")
-                                .property(
                                         ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS,
                                         INGRESS_PARTITIONS)
                                 .build(),
@@ -265,7 +372,12 @@ class KafkaPartitionedProduceITCase {
 
     private static PartitionInfo createPartition(Admin admin, TablePath path, String value)
             throws Exception {
-        PartitionSpec spec = new PartitionSpec(Collections.singletonMap("dt", value));
+        return createPartition(
+                admin, path, new PartitionSpec(Collections.singletonMap("dt", value)));
+    }
+
+    private static PartitionInfo createPartition(Admin admin, TablePath path, PartitionSpec spec)
+            throws Exception {
         admin.createPartition(path, spec, false).get();
         PartitionInfo partition = admin.listPartitionInfos(path, spec).get().get(0);
         long tableId = admin.getTableInfo(path).get().getTableId();
@@ -348,17 +460,35 @@ class KafkaPartitionedProduceITCase {
             int bucket,
             int expected)
             throws Exception {
+        return read(
+                connection,
+                path,
+                partition,
+                bucket,
+                expected,
+                row -> {
+                    assertThat(row.getString(1).toString()).isEqualTo(partition.getPartitionName());
+                    return row.getInt(0);
+                });
+    }
+
+    private static <T> List<T> read(
+            Connection connection,
+            TablePath path,
+            PartitionInfo partition,
+            int bucket,
+            int expected,
+            Function<InternalRow, T> project)
+            throws Exception {
         try (Table table = connection.getTable(path);
                 LogScanner scanner = table.newScan().createLogScanner()) {
             scanner.subscribeFromBeginning(partition.getPartitionId(), bucket);
-            List<Integer> rows = new ArrayList<>();
+            List<T> rows = new ArrayList<>();
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
             while (rows.size() < expected && System.nanoTime() < deadline) {
                 for (ScanRecord record : scanner.poll(Duration.ofSeconds(1))) {
                     assertThat(record.logOffset()).isEqualTo(rows.size());
-                    assertThat(record.getRow().getString(1).toString())
-                            .isEqualTo(partition.getPartitionName());
-                    rows.add(record.getRow().getInt(0));
+                    rows.add(project.apply(record.getRow()));
                 }
             }
             assertThat(rows).hasSize(expected);

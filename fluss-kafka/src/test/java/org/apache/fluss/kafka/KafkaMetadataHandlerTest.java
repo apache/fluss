@@ -149,20 +149,21 @@ public class KafkaMetadataHandlerTest {
         }
     }
 
-    @Test
-    public void testPartitionedIngestPublishesFixedIngressPartitionsWithoutPhysicalPartitions() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testPartitionedTablePublishesIngressWithoutPhysicalPartitions(
+            boolean explicitCount) {
         TestingMetadataGatewayService service = new TestingMetadataGatewayService();
-        service.putTable(
-                "kafka.ingest",
-                125L,
+        TableDescriptor.Builder builder =
                 TableDescriptor.builder()
                         .schema(Schema.newBuilder().column("dt", DataTypes.STRING()).build())
                         .partitionedBy("dt")
-                        .distributedBy(3)
-                        .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
-                        .property(ConfigOptions.TABLE_KAFKA_WRITE_MODE, "partitioned-ingest")
-                        .property(ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS, 7)
-                        .build());
+                        .distributedBy(explicitCount ? 3 : 7)
+                        .property(ConfigOptions.TABLE_KAFKA_ENABLED, true);
+        if (explicitCount) {
+            builder.property(ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS, 7);
+        }
+        service.putTable("kafka.ingest", 125L, builder.build());
         MetadataRequest request = topicsRequest((short) 11, "kafka.ingest");
         MetadataResponseTopic first =
                 handle(service, request, (short) 11).data().topics().find("kafka.ingest");
@@ -241,7 +242,6 @@ public class KafkaMetadataHandlerTest {
                             .partitionedBy("dt")
                             .distributedBy(1)
                             .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
-                            .property(ConfigOptions.TABLE_KAFKA_WRITE_MODE, "partitioned-ingest")
                             .property(ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS, count)
                             .build());
             MetadataResponseTopic topic =

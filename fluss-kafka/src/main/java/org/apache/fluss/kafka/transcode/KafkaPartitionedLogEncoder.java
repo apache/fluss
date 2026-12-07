@@ -18,25 +18,26 @@
 package org.apache.fluss.kafka.transcode;
 
 import org.apache.fluss.annotation.Internal;
-import org.apache.fluss.bucketing.BucketingFunction;
 import org.apache.fluss.exception.LeaderNotAvailableException;
+import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.Record;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.RecordHeader;
 import org.apache.fluss.kafka.format.KafkaFormatFactoryRegistry;
 import org.apache.fluss.memory.LazyMemorySegmentPool;
 import org.apache.fluss.metadata.KafkaTableSchema;
+import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.RowPartitionGetter;
-import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.server.metadata.BucketMetadata;
 import org.apache.fluss.server.metadata.PartitionMetadata;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocator;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.utils.AutoPartitionStrategy;
 import org.apache.fluss.utils.IOUtils;
 import org.apache.fluss.utils.PartitionUtils;
 
@@ -47,7 +48,6 @@ import javax.annotation.concurrent.ThreadSafe;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -109,6 +109,11 @@ public final class KafkaPartitionedLogEncoder implements AutoCloseable {
                                 new KafkaTopicWritePlan(
                                         KafkaTableSchema.resolve(tableInfo.toTableDescriptor()),
                                         formats));
+        checkArgument(
+                kafkaPartitionId < plan.ingressPartitions(),
+                "Kafka partition ID is outside the configured ingress range.");
+        AutoPartitionStrategy autoPartition = tableInfo.getTableConfig().getAutoPartitionStrategy();
+        long ingestionTime = System.currentTimeMillis();
         RowPartitionGetter partitionGetter =
                 new RowPartitionGetter(tableInfo.getRowType(), tableInfo.getPartitionKeys());
         Map<String, List<GenericRow>> partitionRows = new LinkedHashMap<>();
@@ -121,13 +126,8 @@ public final class KafkaPartitionedLogEncoder implements AutoCloseable {
                         "Estimated decoded Kafka rows exceed " + maxDecodedBytes + " bytes.");
             }
             decodedBytes += estimatedBytes;
-            GenericRow row =
-                    plan.rowAssembler()
-                            .assemble(
-                                    plan.valueDecoder().decode(record.value()),
-                                    record,
-                                    kafkaPartitionId);
-            String name = partitionName(row, tableInfo, partitionGetter);
+            GenericRow row = plan.rowAssembler().assemble(record, kafkaPartitionId, ingestionTime);
+            String name = partitionName(row, tableInfo, partitionGetter, autoPartition);
             partitionRows.computeIfAbsent(name, ignored -> new ArrayList<>()).add(row);
             checkTargetCount(partitionRows.size(), maxTargets);
         }
@@ -136,45 +136,22 @@ public final class KafkaPartitionedLogEncoder implements AutoCloseable {
                         partitionResolver.apply(
                                 Collections.unmodifiableCollection(
                                         new ArrayList<>(partitionRows.keySet()))));
-        KeyEncoder bucketKeyEncoder =
-                tableInfo.hasBucketKey()
-                        ? KeyEncoder.ofBucketKeyEncoder(
-                                tableInfo.getRowType(),
-                                tableInfo.getBucketKeys(),
-                                tableInfo.getTableConfig().getDataLakeFormat().orElse(null))
-                        : null;
-        BucketingFunction bucketing =
-                BucketingFunction.of(tableInfo.getTableConfig().getDataLakeFormat().orElse(null));
-        Map<TableBucket, List<GenericRow>> targetRows = new LinkedHashMap<>();
-        Map<TableBucket, PartitionMetadata> targetPartitions = new HashMap<>();
-        for (Map.Entry<String, List<GenericRow>> entry : partitionRows.entrySet()) {
-            PartitionMetadata partition = partitions.get(entry.getKey());
-            validatePartition(tableInfo, entry.getKey(), partition);
-            int bucketCount = partition.getBucketCount();
-            for (GenericRow row : entry.getValue()) {
-                int bucket =
-                        bucketKeyEncoder == null
-                                ? kafkaPartitionId % bucketCount
-                                : bucketing.bucketing(bucketKeyEncoder.encodeKey(row), bucketCount);
-                TableBucket target =
-                        new TableBucket(tableInfo.getTableId(), partition.getPartitionId(), bucket);
-                targetRows.computeIfAbsent(target, ignored -> new ArrayList<>()).add(row);
-                targetPartitions.put(target, partition);
-                checkTargetCount(targetRows.size(), maxTargets);
-            }
+        for (String name : partitionRows.keySet()) {
+            validatePartition(tableInfo, name, partitions.get(name));
         }
-        partitionRows.clear();
-        List<EncodedTarget> targets = new ArrayList<>(targetRows.size());
+        List<EncodedTarget> targets = new ArrayList<>(partitionRows.size());
         boolean ownershipTransferred = false;
         try {
             long outputBytes = 0;
-            for (Map.Entry<TableBucket, List<GenericRow>> entry : targetRows.entrySet()) {
-                PartitionMetadata partition = targetPartitions.get(entry.getKey());
-                OptionalInt leader = leaderId(partition, entry.getKey().getBucket());
+            for (Map.Entry<String, List<GenericRow>> entry : partitionRows.entrySet()) {
+                PartitionMetadata partition = partitions.get(entry.getKey());
+                int bucketCount = partition.getBucketCount();
+                int bucket = kafkaPartitionId % bucketCount;
+                TableBucket target =
+                        new TableBucket(tableInfo.getTableId(), partition.getPartitionId(), bucket);
+                OptionalInt leader = leaderId(partition, bucket);
                 EncodedRecords encoded = arrowEncoder.encodeRows(entry.getValue(), tableInfo);
-                targets.add(
-                        new EncodedTarget(
-                                entry.getKey(), partition.getBucketCount(), leader, encoded));
+                targets.add(new EncodedTarget(target, bucketCount, leader, encoded));
                 entry.getValue().clear();
                 int encodedBytes = encoded.records().sizeInBytes();
                 if (encodedBytes > maxOutputBytes - outputBytes) {
@@ -199,11 +176,19 @@ public final class KafkaPartitionedLogEncoder implements AutoCloseable {
     }
 
     private static String partitionName(
-            GenericRow row, TableInfo table, RowPartitionGetter getter) {
+            GenericRow row,
+            TableInfo table,
+            RowPartitionGetter getter,
+            AutoPartitionStrategy autoPartition) {
         try {
             ResolvedPartitionSpec spec = getter.getResolvedPartitionSpec(row);
+            PartitionSpec partitionSpec = spec.toPartitionSpec();
             PartitionUtils.validatePartitionSpec(
-                    table.getTablePath(), table.getPartitionKeys(), spec.toPartitionSpec(), false);
+                    table.getTablePath(), table.getPartitionKeys(), partitionSpec, false);
+            if (autoPartition.isAutoPartitionEnabled()) {
+                PartitionUtils.validateAutoPartitionTime(
+                        partitionSpec, table.getPartitionKeys(), autoPartition);
+            }
             return spec.getPartitionName();
         } catch (RuntimeException failure) {
             throw new KafkaRecordEncodingException(
@@ -218,7 +203,7 @@ public final class KafkaPartitionedLogEncoder implements AutoCloseable {
     private static void validatePartition(
             TableInfo table, String name, PartitionMetadata partition) {
         if (partition == null) {
-            throw new KafkaRecordEncodingException(
+            throw new PartitionNotExistException(
                     "Fluss partition '" + name + "' does not exist; create it before writing.");
         }
         if (partition.getTableId() != table.getTableId()

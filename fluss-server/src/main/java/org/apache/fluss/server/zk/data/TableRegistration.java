@@ -29,6 +29,7 @@ import org.apache.fluss.metadata.TablePath;
 
 import javax.annotation.Nullable;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -74,7 +75,7 @@ public class TableRegistration {
      */
     public final long bucketCountEpoch;
 
-    /** Whether Kafka routing has been fixed by the table's first Kafka enablement. */
+    /** Whether the logical ingress partition count was fixed by the first Kafka enablement. */
     public final boolean kafkaRoutingInitialized;
 
     public TableRegistration(
@@ -214,13 +215,20 @@ public class TableRegistration {
      * registrations.
      */
     public TableRegistration newBucketCount(int newBucketCount) {
+        // Preserve the original logical Kafka partition count across a physical rescale.
+        Map<String, String> updatedProperties = properties;
+        String ingressKey = ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS.key();
+        if (kafkaRoutingInitialized && isPartitioned() && !properties.containsKey(ingressKey)) {
+            updatedProperties = new HashMap<>(properties);
+            updatedProperties.put(ingressKey, String.valueOf(bucketCount));
+        }
         final long currentMillis = System.currentTimeMillis();
         return new TableRegistration(
                 tableId,
                 comment,
                 partitionKeys,
                 new TableDistribution(newBucketCount, bucketKeys),
-                properties,
+                updatedProperties,
                 customProperties,
                 remoteDataDir,
                 createdTime,

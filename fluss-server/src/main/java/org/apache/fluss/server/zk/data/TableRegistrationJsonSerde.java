@@ -154,6 +154,9 @@ public class TableRegistrationJsonSerde
         TableDistribution distribution = new TableDistribution(bucketCount, bucketKeys);
 
         Map<String, String> properties = deserializeProperties(node.get(PROPERTIES_NAME));
+        // Older registrations could store the redundant routing mode. Drop it on read so
+        // subsequent ALTERs can validate the descriptor against the current table options.
+        properties.remove("table.kafka.write.mode");
         Map<String, String> customProperties =
                 deserializeProperties(node.get(CUSTOM_PROPERTIES_NAME));
 

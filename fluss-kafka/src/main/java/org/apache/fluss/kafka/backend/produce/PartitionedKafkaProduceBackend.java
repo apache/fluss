@@ -31,7 +31,6 @@ import org.apache.fluss.kafka.backend.produce.KafkaProduceResult.PartitionResult
 import org.apache.fluss.kafka.error.KafkaErrorMapper;
 import org.apache.fluss.kafka.transcode.KafkaPartitionedLogEncoder;
 import org.apache.fluss.kafka.transcode.KafkaPartitionedLogEncoder.EncodedTarget;
-import org.apache.fluss.kafka.transcode.KafkaRecordEncodingException;
 import org.apache.fluss.metadata.KafkaTableSchema;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
@@ -225,7 +224,7 @@ final class PartitionedKafkaProduceBackend implements AutoCloseable {
                 resolved.put(metadata.getPartitionName(), metadata);
             }
         } catch (PartitionNotExistException failure) {
-            throw new KafkaRecordEncodingException(failure.getMessage(), failure);
+            throw failure;
         } catch (RuntimeException failure) {
             throw new NetworkException("Could not resolve partition metadata.", failure);
         }
@@ -290,12 +289,6 @@ final class PartitionedKafkaProduceBackend implements AutoCloseable {
                         || !KafkaTableSchema.isEnabled(table.toTableDescriptor())) {
                     throw new TableNotExistException("Kafka table identity or enablement changed.");
                 }
-                KafkaTableSchema schema = KafkaTableSchema.resolve(table.toTableDescriptor());
-                checkArgument(
-                        schema.isPartitionedIngest(), "Table is not in partitioned ingest mode.");
-                checkArgument(
-                        partitionId >= 0 && partitionId < schema.ingressPartitions(),
-                        "Kafka partition ID is outside the configured ingress range.");
                 unsubmitted.addAll(
                         encoder.encode(
                                 partitionId,

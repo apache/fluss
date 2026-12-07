@@ -21,7 +21,6 @@ import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.Record;
-import org.apache.fluss.kafka.format.KafkaFieldDecoder;
 import org.apache.fluss.kafka.format.KafkaFormatFactoryRegistry;
 import org.apache.fluss.memory.LazyMemorySegmentPool;
 import org.apache.fluss.metadata.KafkaTableSchema;
@@ -92,16 +91,15 @@ public final class ArrowKafkaRecordTranscoder implements KafkaRecordTranscoder {
                                 new KafkaTopicWritePlan(
                                         KafkaTableSchema.resolve(tableInfo.toTableDescriptor()),
                                         formats));
-        KafkaFieldDecoder valueDecoder = plan.valueDecoder();
         KafkaRowAssembler assembler = plan.rowAssembler();
+        long ingestionTime = System.currentTimeMillis();
         return encode(
                 tableInfo,
                 builder -> {
                     for (Record record : records) {
                         builder.append(
                                 ChangeType.APPEND_ONLY,
-                                assembler.assemble(
-                                        valueDecoder.decode(record.value()), record, partitionId));
+                                assembler.assemble(record, partitionId, ingestionTime));
                     }
                 });
     }

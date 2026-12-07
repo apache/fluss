@@ -17,12 +17,14 @@
 
 package org.apache.fluss.kafka.transcode;
 
-import org.apache.fluss.bucketing.BucketingFunction;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.config.KafkaValueConversionLayout;
 import org.apache.fluss.exception.LeaderNotAvailableException;
+import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.Record;
+import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.RecordHeader;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.TimestampType;
 import org.apache.fluss.kafka.transcode.KafkaPartitionedLogEncoder.EncodedTarget;
 import org.apache.fluss.memory.LazyMemorySegmentPool;
@@ -37,21 +39,25 @@ import org.apache.fluss.record.LogRecordBatch;
 import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.BinaryString;
-import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
-import org.apache.fluss.row.encode.KeyEncoder;
+import org.apache.fluss.row.TimestampLtz;
+import org.apache.fluss.row.TimestampNtz;
 import org.apache.fluss.server.metadata.BucketMetadata;
 import org.apache.fluss.server.metadata.PartitionMetadata;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocator;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocatorUtil;
+import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.utils.CloseableIterator;
 import org.apache.fluss.utils.IOUtils;
+import org.apache.fluss.utils.PartitionUtils;
 
 import org.apache.kafka.common.errors.RecordTooLargeException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -64,9 +70,12 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.fail;
 
 /** Tests partition extraction, physical routing, input ordering and prepared-batch ownership. */
 class KafkaPartitionedLogEncoderTest {
@@ -119,11 +128,43 @@ class KafkaPartitionedLogEncoderTest {
     }
 
     @Test
-    void testNativeBucketKeysUseEachPhysicalPartitionsBucketCount() throws Exception {
+    void testAlteredMappingReplacesCachedFlatProjection() throws Exception {
+        List<Record> records = Collections.singletonList(record("a", 1, 10));
+        TableInfo table = table(false);
+        encoder.encode(0, records, table, names -> partitions(), 1, 1024 * 1024, 1024 * 1024)
+                .forEach(EncodedTarget::close);
+
+        table.getProperties().set(ConfigOptions.TABLE_KAFKA_PARTITION_MAPPING, "day='b'");
+        List<EncodedTarget> changed =
+                encoder.encode(
+                        0,
+                        records,
+                        table,
+                        names -> {
+                            assertThat(names).containsExactly("b$1");
+                            return Collections.singletonMap("b$1", partition("b$1", 103, 2));
+                        },
+                        1,
+                        1024 * 1024,
+                        1024 * 1024);
+        try {
+            forEachRow(
+                    changed.get(0),
+                    table,
+                    row -> {
+                        assertThat(row.getString(0).toString()).isEqualTo("b");
+                        assertThat(row.getInt(1)).isOne();
+                        assertThat(row.getInt(2)).isEqualTo(10);
+                        assertThat(row.getString(4).toString()).isEqualTo("{\"day\":\"a\"}");
+                    });
+        } finally {
+            changed.forEach(EncodedTarget::close);
+        }
+    }
+
+    @Test
+    void testBucketKeysAreIgnoredForKafkaRouting() throws Exception {
         TableInfo table = table(true);
-        KeyEncoder bucketKey =
-                KeyEncoder.ofBucketKeyEncoder(table.getRowType(), table.getBucketKeys(), null);
-        BucketingFunction bucketing = BucketingFunction.of(null);
         List<Record> input = new ArrayList<>();
         Map<TableBucket, List<Integer>> expected = new LinkedHashMap<>();
         for (int id = 0; id < 32; id++) {
@@ -131,11 +172,7 @@ class KafkaPartitionedLogEncoderTest {
             int region = id % 2 == 0 ? 1 : 2;
             int count = id % 2 == 0 ? 2 : 8;
             long partitionId = id % 2 == 0 ? 101L : 102L;
-            int bucket =
-                    bucketing.bucketing(
-                            bucketKey.encodeKey(
-                                    GenericRow.of(BinaryString.fromString(day), region, id)),
-                            count);
+            int bucket = 5 % count;
             input.add(record(day, region, id));
             expected.computeIfAbsent(
                             new TableBucket(42, partitionId, bucket), ignored -> new ArrayList<>())
@@ -198,7 +235,7 @@ class KafkaPartitionedLogEncoderTest {
                                         10,
                                         1024 * 1024,
                                         1024 * 1024))
-                .isInstanceOf(KafkaRecordEncodingException.class)
+                .isInstanceOf(PartitionNotExistException.class)
                 .hasMessageContaining("does not exist");
         assertThat(allocator.getAllocatedMemory()).isZero();
         assertThat(memoryPool.availableMemory()).isEqualTo(memoryPool.totalSize());
@@ -266,10 +303,7 @@ class KafkaPartitionedLogEncoderTest {
 
     @Test
     void testTargetLimitRejectsBeforeAllocatingArrow() {
-        List<Record> records = new ArrayList<>();
-        for (int id = 0; id < 32; id++) {
-            records.add(record("a", 1, id));
-        }
+        List<Record> records = Arrays.asList(record("a", 1, 0), record("b", 2, 1));
         assertThatThrownBy(
                         () ->
                                 encoder.encode(
@@ -300,7 +334,6 @@ class KafkaPartitionedLogEncoderTest {
                         .partitionedBy("day", "region")
                         .distributedBy(2)
                         .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
-                        .property(ConfigOptions.TABLE_KAFKA_WRITE_MODE, "partitioned-ingest")
                         .property(ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS, 6)
                         .build();
         TableInfo table =
@@ -378,9 +411,331 @@ class KafkaPartitionedLogEncoderTest {
         assertThat(allocator.getAllocatedMemory()).isZero();
     }
 
+    private static TableInfo mappedTable(String format, DataType targetType, String expression) {
+        DataType valueType;
+        switch (format) {
+            case "parse_json":
+                valueType =
+                        DataTypes.ROW(
+                                DataTypes.FIELD("n", DataTypes.BIGINT()),
+                                DataTypes.FIELD(
+                                        "meta",
+                                        DataTypes.ROW(
+                                                DataTypes.FIELD("flag", DataTypes.BOOLEAN()))));
+                break;
+            case "binary":
+                valueType = DataTypes.BYTES();
+                break;
+            case "string":
+                valueType = DataTypes.STRING();
+                break;
+            default:
+                throw new IllegalArgumentException(format);
+        }
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("p", targetType.copy(false))
+                                        .column("_kafka_value", valueType)
+                                        .column("_kafka_rescue", DataTypes.STRING())
+                                        .build())
+                        .partitionedBy("p")
+                        .distributedBy(2)
+                        .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
+                        .property(ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_TYPE.key(), format)
+                        .property(
+                                ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_LAYOUT,
+                                KafkaValueConversionLayout.NESTED)
+                        .property(ConfigOptions.TABLE_KAFKA_PARTITION_MAPPING, "p=" + expression)
+                        .build();
+        return TableInfo.of(TablePath.of("fluss", "mapped"), 42, 1, descriptor, null, 1L, 1L);
+    }
+
+    @ParameterizedTest
+    @MethodSource("typedMappings")
+    void testMappingRoutesAndStoresTypedPartitionColumn(
+            String format, String expression, DataType type, Object expected) throws Exception {
+        TableInfo table = mappedTable(format, type, expression);
+        Record record =
+                new Record(
+                        86400123L,
+                        TimestampType.CREATE_TIME,
+                        buffer("{\"n\":7}"),
+                        format.equals("parse_json")
+                                ? buffer("{\"n\":7,\"meta\":{\"flag\":true}}")
+                                : format.equals("binary")
+                                        ? ByteBuffer.wrap(new byte[] {(byte) 0xff})
+                                        : buffer(" 42 "),
+                        Arrays.asList(
+                                new RecordHeader("region", new byte[] {(byte) 0xff}),
+                                new RecordHeader(
+                                        "region", " East ".getBytes(StandardCharsets.UTF_8))));
+        String partition = PartitionUtils.convertValueOfType(expected, type.getTypeRoot());
+        List<EncodedTarget> targets =
+                encoder.encode(
+                        1,
+                        Collections.singletonList(record),
+                        table,
+                        names -> {
+                            assertThat(names).containsExactly(partition);
+                            return Collections.singletonMap(
+                                    partition, partition(partition, 101, 2));
+                        },
+                        1,
+                        1024 * 1024,
+                        1024 * 1024);
+        try {
+            assertThat(targets).hasSize(1);
+            assertThat(targets.get(0).tableBucket()).isEqualTo(new TableBucket(42, 101L, 1));
+            forEachRow(
+                    targets.get(0),
+                    table,
+                    row -> {
+                        assertThat(InternalRow.createFieldGetter(type, 0).getFieldOrNull(row))
+                                .isEqualTo(expected);
+                        switch (format) {
+                            case "binary":
+                                assertThat(row.getBytes(1)).containsExactly((byte) 0xff);
+                                break;
+                            case "string":
+                                assertThat(row.getString(1).toString()).isEqualTo(" 42 ");
+                                break;
+                            case "parse_json":
+                                InternalRow nested = row.getRow(1, 2);
+                                assertThat(nested.getLong(0)).isEqualTo(7L);
+                                assertThat(nested.getRow(1, 1).getBoolean(0)).isTrue();
+                                break;
+                            default:
+                                throw new IllegalArgumentException(format);
+                        }
+                    });
+        } finally {
+            targets.forEach(EncodedTarget::close);
+        }
+    }
+
+    private static Stream<Arguments> typedMappings() {
+        return Stream.of(
+                Arguments.of(
+                        "binary",
+                        "metadata.timestamp",
+                        DataTypes.TIMESTAMP_LTZ(3),
+                        TimestampLtz.fromEpochMillis(86400123L)),
+                Arguments.of(
+                        "binary",
+                        "date_format(metadata.timestamp,'yyyyMMdd','UTC')",
+                        DataTypes.STRING(),
+                        BinaryString.fromString("19700102")),
+                Arguments.of("binary", "to_date(metadata.timestamp,'UTC')", DataTypes.DATE(), 1),
+                Arguments.of(
+                        "binary",
+                        "parse_timestamp(from_unixtime(86400,'yyyyMMdd','UTC'),'yyyyMMdd','UTC')",
+                        DataTypes.BIGINT(),
+                        86400000L),
+                Arguments.of(
+                        "binary",
+                        "upper(substring(lower(trim(header('region'))),0,2))",
+                        DataTypes.CHAR(2),
+                        BinaryString.fromString("EA")),
+                Arguments.of(
+                        "binary",
+                        "mod(metadata.partition,2)",
+                        DataTypes.STRING(),
+                        BinaryString.fromString("1")),
+                Arguments.of(
+                        "binary",
+                        "hash_mod(key.string,13)",
+                        DataTypes.BIGINT(),
+                        (long) Math.floorMod("{\"n\":7}".hashCode(), 13)),
+                Arguments.of(
+                        "binary",
+                        "key.bytes",
+                        DataTypes.BYTES(),
+                        "{\"n\":7}".getBytes(StandardCharsets.UTF_8)),
+                Arguments.of("binary", "key.json('$.n')", DataTypes.TINYINT(), (byte) 7),
+                Arguments.of("string", "trim(value.string)", DataTypes.SMALLINT(), (short) 42),
+                Arguments.of(
+                        "parse_json",
+                        "coalesce(value.json('$.missing'),value.json('$.n'))",
+                        DataTypes.INT(),
+                        7),
+                Arguments.of("parse_json", "value.json('$.meta.flag')", DataTypes.BOOLEAN(), true),
+                Arguments.of("parse_json", "value.json('$.n')", DataTypes.FLOAT(), 7f),
+                Arguments.of("parse_json", "value.json('$.n')", DataTypes.DOUBLE(), 7d),
+                Arguments.of("string", "'ff01'", DataTypes.BINARY(2), new byte[] {(byte) 0xff, 1}),
+                Arguments.of(
+                        "string",
+                        "'1970-01-02-00-00-00_123456'",
+                        DataTypes.TIMESTAMP(6),
+                        TimestampNtz.fromMillis(86400123L, 456000)),
+                Arguments.of("string", "'01-01-01_001'", DataTypes.TIME(3), 3661001));
+    }
+
+    @Test
+    void testIngestionTimeIsSharedAcrossTheBatch() throws Exception {
+        TableInfo table = mappedTable("binary", DataTypes.BIGINT(), "metadata.ingestion_time");
+        List<Record> input = Collections.nCopies(100, record("any"));
+        List<EncodedTarget> targets =
+                encoder.encode(
+                        0,
+                        input,
+                        table,
+                        names -> {
+                            assertThat(names).hasSize(1);
+                            String time = names.iterator().next();
+                            assertThat(Long.parseLong(time)).isPositive();
+                            return Collections.singletonMap(time, partition(time, 101, 2));
+                        },
+                        1,
+                        1024 * 1024,
+                        1024 * 1024);
+        try {
+            assertThat(targets).hasSize(1);
+            assertThat(
+                            targets.get(0)
+                                    .encodedRecords()
+                                    .records()
+                                    .batches()
+                                    .iterator()
+                                    .next()
+                                    .getRecordCount())
+                    .isEqualTo(input.size());
+        } finally {
+            targets.forEach(EncodedTarget::close);
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("invalidMappings")
+    void testInvalidMappingAbortsBeforeResolution(
+            String format, DataType type, String expr, Record record) {
+        assertRejected(mappedTable(format, type, expr), record);
+    }
+
+    private static Stream<Arguments> invalidMappings() {
+        DataType str = DataTypes.STRING();
+        ByteBuffer malformed = ByteBuffer.wrap(new byte[] {(byte) 0xc3});
+        Record invalidUtf8 =
+                new Record(
+                        0L,
+                        TimestampType.UNKNOWN,
+                        malformed,
+                        malformed,
+                        Collections.singletonList(new RecordHeader("h", new byte[] {(byte) 0xc3})));
+        Record lastNull =
+                new Record(
+                        0L,
+                        TimestampType.UNKNOWN,
+                        null,
+                        null,
+                        Arrays.asList(
+                                new RecordHeader("h", new byte[] {'a'}),
+                                new RecordHeader("h", null)));
+        Record badJsonKey =
+                new Record(
+                        0L,
+                        TimestampType.UNKNOWN,
+                        buffer("{\"n\":1} {}"),
+                        null,
+                        Collections.emptyList());
+        Record arrayKey =
+                new Record(
+                        0L,
+                        TimestampType.UNKNOWN,
+                        buffer("{\"a\":[1]}"),
+                        null,
+                        Collections.emptyList());
+        return Stream.of(
+                Arguments.of("binary", str, "header('h')", invalidUtf8),
+                Arguments.of("binary", str, "header('h')", lastNull),
+                Arguments.of("binary", str, "key.string", invalidUtf8),
+                Arguments.of("binary", DataTypes.BINARY(2), "key.bytes", invalidUtf8),
+                Arguments.of("binary", str, "key.json('$.n')", invalidUtf8),
+                Arguments.of("binary", str, "key.json('$.n')", badJsonKey),
+                Arguments.of("binary", str, "key.json('$.a')", arrayKey),
+                Arguments.of("string", str, "value.string", invalidUtf8),
+                Arguments.of("string", str, "value.string", record("a/b")),
+                Arguments.of("string", DataTypes.INT(), "value.string", record("4294967296")),
+                Arguments.of("string", DataTypes.BOOLEAN(), "value.string", record("yes")),
+                Arguments.of("string", DataTypes.BYTES(), "value.string", record("xy")),
+                Arguments.of("string", DataTypes.FLOAT(), "value.string", record("1e100")),
+                Arguments.of(
+                        "string",
+                        DataTypes.TIMESTAMP_LTZ(9),
+                        "metadata.timestamp",
+                        new Record(
+                                Long.MAX_VALUE,
+                                TimestampType.CREATE_TIME,
+                                null,
+                                null,
+                                Collections.emptyList())),
+                Arguments.of("parse_json", str, "value.json('$.extra')", record("{\"extra\":{}}")),
+                Arguments.of(
+                        "parse_json", str, "value.json('$.extra')", record("{\"extra\":null}")),
+                Arguments.of("parse_json", str, "value.json('$.extra')", record("{}")),
+                Arguments.of("parse_json", str, "value.json('$.extra')", record("{")),
+                Arguments.of("parse_json", str, "value.json('$.extra')", invalidUtf8),
+                Arguments.of(
+                        "parse_json",
+                        DataTypes.TINYINT(),
+                        "value.json('$.n')",
+                        record("{\"n\":128}")),
+                Arguments.of(
+                        "parse_json",
+                        DataTypes.BIGINT(),
+                        "value.json('$.n')",
+                        record("{\"n\":1.5}")),
+                Arguments.of(
+                        "string",
+                        DataTypes.BIGINT(),
+                        "parse_timestamp(value.string,'yyyyMMdd','UTC')",
+                        record("invalid")));
+    }
+
+    @Test
+    void testAutoPartitionTimeValidatedBeforeRouting() {
+        TableInfo table = mappedTable("string", DataTypes.STRING(), "value.string");
+        table.getProperties().set(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED, true);
+        assertRejected(table, record("not_a_date"));
+    }
+
+    private void assertRejected(TableInfo table, Record record) {
+        assertThatThrownBy(
+                        () ->
+                                encoder.encode(
+                                        1,
+                                        Collections.singletonList(record),
+                                        table,
+                                        names ->
+                                                fail(
+                                                        "Invalid records reached partition resolution"),
+                                        1,
+                                        1024 * 1024,
+                                        1024 * 1024))
+                .isInstanceOf(KafkaRecordEncodingException.class);
+        assertThat(memoryPool.availableMemory()).isEqualTo(memoryPool.totalSize());
+    }
+
+    private static ByteBuffer buffer(String text) {
+        return ByteBuffer.wrap(text.getBytes(StandardCharsets.UTF_8));
+    }
+
     private static List<Integer> readIds(EncodedTarget target, TableInfo table, int kafkaPartition)
             throws Exception {
         List<Integer> result = new ArrayList<>();
+        forEachRow(
+                target,
+                table,
+                row -> {
+                    result.add(row.getInt(2));
+                    assertThat(row.getRow(3, 3).getInt(2)).isEqualTo(kafkaPartition);
+                });
+        return result;
+    }
+
+    private static void forEachRow(
+            EncodedTarget target, TableInfo table, Consumer<InternalRow> check) throws Exception {
         assertThat(target.encodedRecords().records().batches()).hasSize(1);
         LogRecordBatch batch = target.encodedRecords().records().batches().iterator().next();
         batch.ensureValid();
@@ -391,13 +746,9 @@ class KafkaPartitionedLogEncoderTest {
                                 new TestingSchemaGetter(
                                         new SchemaInfo(table.getSchema(), table.getSchemaId())));
                 CloseableIterator<LogRecord> records = batch.records(context)) {
-            while (records.hasNext()) {
-                InternalRow row = records.next().getRow();
-                result.add(row.getInt(2));
-                assertThat(row.getRow(3, 3).getInt(2)).isEqualTo(kafkaPartition);
-            }
+            assertThat(records.hasNext()).isTrue();
+            records.forEachRemaining(record -> check.accept(record.getRow()));
         }
-        return result;
     }
 
     private static Map<String, PartitionMetadata> partitions() {
@@ -421,7 +772,7 @@ class KafkaPartitionedLogEncoderTest {
         Schema schema =
                 Schema.newBuilder()
                         .column("day", DataTypes.STRING())
-                        .column("region", DataTypes.INT())
+                        .column("region", DataTypes.INT().copy(false))
                         .column("id", DataTypes.INT())
                         .column(
                                 "_kafka_metadata",
@@ -437,7 +788,6 @@ class KafkaPartitionedLogEncoderTest {
                         .partitionedBy("day", "region")
                         .distributedBy(32, keyed ? new String[] {"id"} : new String[0])
                         .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
-                        .property(ConfigOptions.TABLE_KAFKA_WRITE_MODE, "partitioned-ingest")
                         .property(ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS, 6)
                         .build();
         return TableInfo.of(TablePath.of("fluss", "partitioned"), 42, 1, descriptor, null, 1L, 1L);

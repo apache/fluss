@@ -72,7 +72,7 @@ public final class MetadataView {
                                 path,
                                 id.getAsLong(),
                                 properties.enabled,
-                                properties.partitionedIngest,
+                                properties.partitioned,
                                 properties.ingressPartitions,
                                 snapshot.getBucketMetadataForTable(id.getAsLong()).values()));
     }
@@ -87,7 +87,7 @@ public final class MetadataView {
         private final TablePath tablePath;
         private final long tableId;
         private final boolean kafkaEnabled;
-        private final boolean partitionedIngest;
+        private final boolean partitioned;
         private final int ingressPartitions;
         private final Collection<BucketMetadata> buckets;
 
@@ -95,13 +95,13 @@ public final class MetadataView {
                 TablePath tablePath,
                 long tableId,
                 boolean kafkaEnabled,
-                boolean partitionedIngest,
+                boolean partitioned,
                 int ingressPartitions,
                 Collection<BucketMetadata> buckets) {
             this.tablePath = tablePath;
             this.tableId = tableId;
             this.kafkaEnabled = kafkaEnabled;
-            this.partitionedIngest = partitionedIngest;
+            this.partitioned = partitioned;
             this.ingressPartitions = ingressPartitions;
             this.buckets = buckets;
         }
@@ -122,8 +122,8 @@ public final class MetadataView {
         }
 
         /** Returns whether this table exposes logical Kafka ingress partitions. */
-        public boolean isPartitionedIngest() {
-            return partitionedIngest;
+        public boolean isPartitioned() {
+            return partitioned;
         }
 
         /** Returns the logical Kafka partition count, or zero for direct writes. */

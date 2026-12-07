@@ -17,10 +17,12 @@
 
 package org.apache.fluss.kafka.backend.produce;
 
+import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.Record;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.RecordHeader;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.TimestampType;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceResult.PartitionResult;
+import org.apache.fluss.kafka.transcode.KafkaRecordEncodingException;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.rpc.messages.ProduceLogResponse;
 
@@ -178,9 +180,22 @@ class PartitionedKafkaProduceBackendTest {
     }
 
     @Test
+    void testPartitionResolutionAndExtractionErrors() {
+        assertResult(
+                GatewayKafkaProduceBackend.failedPartition(
+                        5, new PartitionNotExistException("Missing partition")),
+                Errors.UNKNOWN_TOPIC_OR_PARTITION);
+        assertResult(
+                GatewayKafkaProduceBackend.failedPartition(
+                        5, new KafkaRecordEncodingException("Invalid partition value")),
+                Errors.INVALID_RECORD);
+    }
+
+    @Test
     void testNativeErrorsMapWithoutExposingPhysicalOffset() {
         org.apache.fluss.rpc.protocol.Errors[] nativeErrors = {
             org.apache.fluss.rpc.protocol.Errors.NOT_LEADER_OR_FOLLOWER,
+            org.apache.fluss.rpc.protocol.Errors.PARTITION_NOT_EXISTS,
             org.apache.fluss.rpc.protocol.Errors.REQUEST_TIME_OUT,
             org.apache.fluss.rpc.protocol.Errors.NOT_ENOUGH_REPLICAS_AFTER_APPEND_EXCEPTION,
             org.apache.fluss.rpc.protocol.Errors.AUTHORIZATION_EXCEPTION,
@@ -188,6 +203,7 @@ class PartitionedKafkaProduceBackendTest {
         };
         Errors[] expectedErrors = {
             Errors.NOT_LEADER_OR_FOLLOWER,
+            Errors.UNKNOWN_TOPIC_OR_PARTITION,
             Errors.REQUEST_TIMED_OUT,
             Errors.NOT_ENOUGH_REPLICAS_AFTER_APPEND,
             Errors.TOPIC_AUTHORIZATION_FAILED,

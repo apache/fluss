@@ -11,9 +11,9 @@ Kafka mapping with `table.kafka.enabled=true`.
 
 ## Supported tables
 
-Kafka mapping supports non-partitioned [Log Tables](table-design/table-types/log-table.md) with
+Kafka mapping supports [Log Tables](table-design/table-types/log-table.md) with
 the Arrow log format and no primary key. CREATE and ALTER validate the mapping before saving it.
-All declared columns and nested value fields must be nullable, including ROW fields, ARRAY
+Partition columns can be declared `NOT NULL`. Other columns and nested value fields must be nullable, including ROW fields, ARRAY
 elements, MAP values, and system columns. MAP keys retain Fluss's non-null constraint. The four
 system columns are optional and can be declared independently.
 
@@ -82,8 +82,11 @@ coordinator also creates the configured default database if it is missing, even 
 cluster. Create other databases and all tables through Fluss; Kafka CreateTopics and DeleteTopics
 are not supported.
 
-A Kafka partition maps to the Fluss bucket with the same number, so the topic partition count must
-match the table bucket count.
+For a non-partitioned table, each Kafka partition maps to the Fluss bucket with the same number.
+For a partitioned table, Kafka metadata advertises logical ingress partitions even before the first
+Fluss partition exists. Each logical partition has an ingress leader selected from the live brokers.
+Within each target Fluss partition, Kafka writes use bucket
+`kafkaPartitionId % partitionBucketCount`, including on tables with a bucket key.
 
 ## Create or enable a table
 
@@ -127,6 +130,8 @@ Set these table properties with CREATE or ALTER TABLE.
 | `table.kafka.enabled` | Boolean | `false` | Enable Kafka mapping for the table. |
 | `table.kafka.convert.value.type` | Enum | `parse_json` | Convert values as `binary`, `string`, or `parse_json`. |
 | `table.kafka.convert.value.layout` | Enum | `flat` | JSON layout: `flat` maps top-level columns; `nested` maps fields in `_kafka_value ROW<...>`. Ignored for binary and string. |
+| `table.kafka.ingress.partitions` | Integer | Table bucket count at first enablement | Logical Kafka partition count for partitioned tables, from 1 to 4096. Fixed after the first enablement. |
+| `table.kafka.partition.mapping` | String | None | Semicolon-separated partition column assignments, for example `dt = date_format(metadata.timestamp, 'yyyyMMdd'); region = lower(header('region'))`. |
 | `table.kafka.convert.key.type` | Enum | None | Optional `binary` key conversion; requires `_kafka_key BYTES`. |
 
 Declare `_kafka_key BYTES` to store Kafka keys as bytes; `table.kafka.convert.key.type` can be
@@ -139,8 +144,40 @@ omitted. To discard keys, omit both the column and the property.
 | `parse_json` with `flat` | Top-level business columns | Map JSON object members to columns by name. |
 | `parse_json` with `nested` | `_kafka_value ROW<...>` | Map JSON members to fields in the value ROW. |
 
-Binary, string, and nested JSON use `_kafka_value`; other top-level columns must be optional
-system columns. Flat JSON uses top-level business columns and cannot declare `_kafka_value`.
+Binary, string, and nested JSON use `_kafka_value`. Their other top-level columns may be system
+columns or explicitly mapped partition columns. Flat JSON uses top-level business columns and
+requires a schema without `_kafka_value`. Unmapped partition columns come from same-name JSON
+fields. An explicitly mapped partition column is excluded from the flat JSON projection.
+
+### Partition mappings
+
+In all four value layouts, `table.kafka.partition.mapping` assigns expressions to partition
+columns. For example, a table partitioned by `dt` and `region` can use
+`dt = date_format(metadata.timestamp, 'yyyyMMdd', 'UTC'); region = lower(header('x-region'))`.
+Create the target Fluss partitions before producing records.
+
+| Source | Value |
+|---|---|
+| `metadata.timestamp`, `metadata.ingestion_time` | Epoch milliseconds from the Kafka record or the server's batch ingestion time. An absent record timestamp yields null. |
+| `metadata.partition` | Logical Kafka partition ID. |
+| `header('name')` | UTF-8 text of the last header with that name. |
+| `key.string`, `key.bytes`, `key.json('$.a.b')` | UTF-8 text, raw bytes, or a scalar at a JSON field path in the key. |
+| `value.string`, `value.json('$.a.b')` | The text of a string value or a scalar at a field path in a parsed JSON value, respectively. |
+
+Expressions support `date_format`, `from_unixtime`, `to_date`, `parse_timestamp`, `coalesce`,
+`lower`, `upper`, `trim`, `substring`, `mod`, and `hash_mod`. String results use the target
+type's Fluss partition text format. For example, `shard = header('x-shard')` can populate an
+`INT` column from the text `42`. A millisecond timestamp can populate a `BIGINT` or
+`TIMESTAMP_LTZ` partition column. A `BINARY(n)` partition column requires exactly `n` bytes.
+
+Missing headers, absent keys or values, and missing or null JSON fields yield null. Use
+`coalesce` for a fallback. If a final partition value is null, fails conversion, or violates the
+table's partition rules, the logical Kafka partition batch fails with `INVALID_RECORD` before any
+rows are written. A valid partition value that refers to a missing Fluss partition yields
+`UNKNOWN_TOPIC_OR_PARTITION`.
+
+### JSON values
+
 JSON values must be objects. Nested ROW, ARRAY, and MAP schemas are supported. System names are
 reserved at the table's top level, but are ordinary names inside business ROWs.
 

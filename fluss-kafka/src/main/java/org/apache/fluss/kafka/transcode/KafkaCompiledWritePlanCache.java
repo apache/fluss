@@ -19,6 +19,8 @@ package org.apache.fluss.kafka.transcode;
 
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.VisibleForTesting;
+import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.config.Configuration;
 import org.apache.fluss.metadata.TableInfo;
 
 import com.github.benmanes.caffeine.cache.Cache;
@@ -29,16 +31,14 @@ import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
 
 import java.time.Duration;
+import java.util.Arrays;
+import java.util.List;
 import java.util.function.Supplier;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
-/**
- * Bounded cache of Kafka write plans keyed by table ID and schema ID, with idle expiration.
- *
- * <p>Table and schema IDs identify an immutable schema. Compilation is atomic for each key.
- */
+/** Bounded cache of Kafka write plans. Conversion properties can change without a new schema ID. */
 @Internal
 @ThreadSafe
 final class KafkaCompiledWritePlanCache {
@@ -46,9 +46,10 @@ final class KafkaCompiledWritePlanCache {
     static final long DEFAULT_MAXIMUM_SIZE = 1_000L;
     private static final Duration EXPIRE_AFTER_ACCESS = Duration.ofMinutes(5);
 
-    private final Cache<String, KafkaTopicWritePlan> plans;
+    private final Cache<List<?>, KafkaTopicWritePlan> plans;
 
-    public KafkaCompiledWritePlanCache() {
+    /** Creates a bounded write plan cache with the default capacity. */
+    KafkaCompiledWritePlanCache() {
         this(DEFAULT_MAXIMUM_SIZE);
     }
 
@@ -70,8 +71,7 @@ final class KafkaCompiledWritePlanCache {
     }
 
     /**
-     * Returns the cached write plan for the given table and schema IDs, or compiles a new one if
-     * none is cached.
+     * Returns the plan for the current schema and conversion properties, compiling it on demand.
      */
     public KafkaTopicWritePlan getOrCompile(
             TableInfo tableInfo, Supplier<KafkaTopicWritePlan> planCompiler) {
@@ -79,15 +79,12 @@ final class KafkaCompiledWritePlanCache {
         return plans.get(key(tableInfo), ignored -> checkNotNull(planCompiler.get()));
     }
 
-    /** Invalidates the cached write plan for the given table and schema IDs, if any. */
+    /** Invalidates the cached plan for this schema and its conversion properties. */
     public void invalidate(TableInfo tableInfo) {
         plans.invalidate(key(tableInfo));
     }
 
-    /**
-     * Returns the cached write plan for the given table and schema IDs, or {@code null} if none is
-     * cached.
-     */
+    /** Returns the matching plan, or {@code null} when the cache has no entry. */
     @Nullable
     KafkaTopicWritePlan getIfPresent(TableInfo tableInfo) {
         return plans.getIfPresent(key(tableInfo));
@@ -99,8 +96,16 @@ final class KafkaCompiledWritePlanCache {
         return plans.estimatedSize();
     }
 
-    private static String key(TableInfo tableInfo) {
-        checkNotNull(tableInfo);
-        return tableInfo.getTableId() + "-" + tableInfo.getSchemaId();
+    private static List<?> key(TableInfo tableInfo) {
+        Configuration properties = tableInfo.getProperties();
+        return Arrays.asList(
+                tableInfo.getTableId(),
+                tableInfo.getSchemaId(),
+                properties.getValue(ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_TYPE),
+                properties.getValue(ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_LAYOUT),
+                properties.get(ConfigOptions.TABLE_KAFKA_PARTITION_MAPPING),
+                properties.getOptional(ConfigOptions.TABLE_AUTO_PARTITION_TIMEZONE).orElse("UTC"),
+                properties.getInt(
+                        ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS, tableInfo.getNumBuckets()));
     }
 }

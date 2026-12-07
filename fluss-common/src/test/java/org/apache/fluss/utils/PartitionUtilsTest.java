@@ -660,6 +660,23 @@ class PartitionUtilsTest {
     // ---- Round-trip tests for parseValueOfType ----
 
     @Test
+    void testMalformedAndOverflowingPartitionText() {
+        assertThatThrownBy(() -> parseValueOfType("xz", DataTypeRoot.BINARY))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(
+                        () -> parseValueOfType("24-00-00_000", DataTypeRoot.TIME_WITHOUT_TIME_ZONE))
+                .isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> parseValueOfType("9000000-01-01", DataTypeRoot.DATE))
+                .isInstanceOf(ArithmeticException.class);
+        assertThatThrownBy(
+                        () ->
+                                parseValueOfType(
+                                        "2020-01-01-00-00-00_1234567890",
+                                        DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void testRoundTripString() {
         assertRoundTrip(BinaryString.fromString("Fluss"), DataTypeRoot.STRING);
     }

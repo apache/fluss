@@ -160,7 +160,7 @@ public final class GatewayKafkaMetadataBackend implements KafkaMetadataBackend {
             }
             // Native DDL validates the write contract when Kafka compatibility is enabled.
             topicMapper.toTopicName(tablePath);
-            if (table.isPartitionedIngest()
+            if (table.isPartitioned()
                     && (table.getIngressPartitions() <= 0
                             || table.getIngressPartitions()
                                     > KafkaTableSchema.MAX_INGRESS_PARTITIONS)) {
@@ -176,7 +176,7 @@ public final class GatewayKafkaMetadataBackend implements KafkaMetadataBackend {
                     Collections.emptyList());
         }
         List<Partition> partitions = new ArrayList<>();
-        if (table.isPartitionedIngest()) {
+        if (table.isPartitioned()) {
             for (int partitionId = 0; partitionId < table.getIngressPartitions(); partitionId++) {
                 int leaderId = ingressLeader(table.getTableId(), partitionId, aliveBrokerIds);
                 List<Integer> replicas =
