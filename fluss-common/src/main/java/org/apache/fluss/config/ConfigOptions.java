@@ -1548,9 +1548,10 @@ public class ConfigOptions {
     public static final ConfigOption<Boolean> CLIENT_WRITER_VARIANT_SHREDDING_ENABLED =
             key("client.writer.variant.shredding.enabled")
                     .booleanType()
-                    .defaultValue(true)
+                    .defaultValue(false)
                     .withDescription(
                             "Enable writer-local inference of typed top-level fields in VARIANT columns for Arrow log writes. "
+                                    + "Disabled by default; evaluate write and full-value read overhead before enabling. "
                                     + "Layouts change only for new batches. Requires servers and readers that support shredded Arrow batches.");
 
     public static final ConfigOption<Double> CLIENT_WRITER_VARIANT_SHREDDING_PRESENCE_THRESHOLD =

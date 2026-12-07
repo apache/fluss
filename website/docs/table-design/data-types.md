@@ -60,9 +60,11 @@ as an `arrow.parquet.variant` struct with binary `metadata` and `value` children
 SQL `NULL` is represented by the struct validity bitmap, while JSON `null`
 remains an encoded value in a valid struct.
 
-Arrow log writers automatically infer shredding layouts for top-level Variant
-object fields. Matching primitive values are stored in typed
-children; other values remain in binary fallbacks or the residual object.
+Automatic shredding is disabled by default. Set
+`client.writer.variant.shredding.enabled = true` on the client to let Arrow log
+writers infer shredding layouts for top-level Variant object fields. Matching
+primitive values are stored in typed children; other values remain in binary
+fallbacks or the residual object.
 Inference preserves integer encoding widths as TINYINT, SMALLINT, INT, or BIGINT.
 Different widths count as distinct types when selecting the dominant type; values
 with another width remain in binary fallbacks to preserve their original encoding.
@@ -71,6 +73,10 @@ remain in binary storage, preserving Variant equality and hashing. Readers
 reconstruct the complete Variant, preserving missing fields, SQL NULL, JSON null,
 and empty objects. Each shredded batch carries its own physical Arrow schema, so
 consecutive batches can use different layouts or remain unshredded.
+
+Shredding adds statistics collection and field splitting on writes, and
+reconstruction when reading complete Variant values. Evaluate these costs against
+compression benefits for your workload before enabling it.
 
 Sampling is local to the underlying client writer. Ordinary `AppendWriter`
 instances on the same connection share that writer and its batches; separate
@@ -90,7 +96,7 @@ The following client options control inference:
 
 | Option | Default | Meaning and validation |
 | --- | --- | --- |
-| `client.writer.variant.shredding.enabled` | `true` | Enable inference for top-level Variant columns in Arrow log writes. |
+| `client.writer.variant.shredding.enabled` | `false` | Enable inference for top-level Variant columns in Arrow log writes. |
 | `client.writer.variant.shredding.presence-threshold` | `0.5` | Minimum fraction of sampled rows containing a field, in `[0, 1]`. SQL NULL and non-object rows count in the denominator; a JSON null field counts as present. |
 | `client.writer.variant.shredding.type-consistency-threshold` | `0.9` | Minimum dominant-type fraction among present, non-null field values, in `[0, 1]`. Null-only fields are not selected. |
 | `client.writer.variant.shredding.max-fields` | `100` | Maximum selected fields per Variant column. Must be non-negative; `0` disables shredding. |
@@ -105,7 +111,7 @@ writes do not use this inference.
 
 Before enabling shredding, upgrade all servers and readers of the table to support
 the embedded physical schema; support for unshredded Variant alone is insufficient.
-Set `client.writer.variant.shredding.enabled = false` on writers until that upgrade
-is complete. Disabling it affects new writes only; existing shredded batches still
-require capable readers. Sub-field projection and native Flink, Spark, and lake
+Leave shredding disabled until that upgrade is complete. Disabling it affects new
+writes only; existing shredded batches still require capable readers.
+Sub-field projection and native Flink, Spark, and lake
 format mappings are not supported yet.

@@ -132,6 +132,7 @@ class VariantShreddingManagerTest {
     @Test
     void testColumnIsolationAndNullsInPresenceDenominator() {
         Configuration conf = new Configuration();
+        conf.set(ConfigOptions.CLIENT_WRITER_VARIANT_SHREDDING_ENABLED, true);
         conf.set(ConfigOptions.CLIENT_WRITER_VARIANT_SHREDDING_MIN_SAMPLE_SIZE, 4);
         conf.set(ConfigOptions.CLIENT_WRITER_VARIANT_SHREDDING_PRESENCE_THRESHOLD, 0.75);
         TableState state =
@@ -158,7 +159,8 @@ class VariantShreddingManagerTest {
     @Test
     void testDefaults() {
         Configuration conf = new Configuration();
-        assertThat(conf.get(ConfigOptions.CLIENT_WRITER_VARIANT_SHREDDING_ENABLED)).isTrue();
+        assertThat(conf.get(ConfigOptions.CLIENT_WRITER_VARIANT_SHREDDING_ENABLED)).isFalse();
+        assertThat(new VariantShreddingManager(conf).forTable(tableInfo(1, 1, SCHEMA))).isNull();
         assertThat(conf.get(ConfigOptions.CLIENT_WRITER_VARIANT_SHREDDING_PRESENCE_THRESHOLD))
                 .isEqualTo(0.5);
         assertThat(
@@ -170,6 +172,7 @@ class VariantShreddingManagerTest {
                 .isEqualTo(100);
         assertThat(conf.get(ConfigOptions.CLIENT_WRITER_VARIANT_SHREDDING_MIN_SAMPLE_SIZE))
                 .isEqualTo(1000);
+        conf.set(ConfigOptions.CLIENT_WRITER_VARIANT_SHREDDING_ENABLED, true);
         TableState state = new VariantShreddingManager(conf).forTable(tableInfo(1, 1, SCHEMA));
         observe(state, TEXT, 999);
         assertThat(state.schemaForNextBatch()).isEmpty();
@@ -221,6 +224,7 @@ class VariantShreddingManagerTest {
     @ValueSource(doubles = {0, 1})
     void testThresholdBoundaries(double value) {
         Configuration conf = new Configuration();
+        conf.set(ConfigOptions.CLIENT_WRITER_VARIANT_SHREDDING_ENABLED, true);
         conf.set(ConfigOptions.CLIENT_WRITER_VARIANT_SHREDDING_PRESENCE_THRESHOLD, value);
         conf.set(ConfigOptions.CLIENT_WRITER_VARIANT_SHREDDING_TYPE_CONSISTENCY_THRESHOLD, value);
         conf.set(ConfigOptions.CLIENT_WRITER_VARIANT_SHREDDING_MIN_SAMPLE_SIZE, 1);
@@ -247,6 +251,7 @@ class VariantShreddingManagerTest {
 
     private static VariantShreddingManager manager(int minSampleSize) {
         Configuration conf = new Configuration();
+        conf.set(ConfigOptions.CLIENT_WRITER_VARIANT_SHREDDING_ENABLED, true);
         conf.set(ConfigOptions.CLIENT_WRITER_VARIANT_SHREDDING_MIN_SAMPLE_SIZE, minSampleSize);
         return new VariantShreddingManager(conf);
     }

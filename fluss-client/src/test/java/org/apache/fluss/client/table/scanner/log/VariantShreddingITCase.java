@@ -160,6 +160,7 @@ class VariantShreddingITCase extends ClientToServerITCaseBase {
 
     private Configuration writerConfig() {
         Configuration conf = new Configuration(clientConf);
+        conf.set(ConfigOptions.CLIENT_WRITER_VARIANT_SHREDDING_ENABLED, true);
         conf.set(ConfigOptions.CLIENT_WRITER_VARIANT_SHREDDING_MIN_SAMPLE_SIZE, 4);
         return conf;
     }
