@@ -62,6 +62,11 @@ public class PaimonLakeStorage implements LakeStorage {
     }
 
     @Override
+    public LakeSource<PaimonSplit> createLakeSource(TablePath tablePath) {
+        return new PaimonLakeSource(paimonConfig, tablePath);
+    }
+
+    @Override
     public LakeSource<PaimonSplit> createLakeSource(TablePath tablePath, TableConfig tableConfig) {
         return new PaimonLakeSource(
                 paimonConfig, tablePath, tableConfig.getDataLakeBranch().orElse(null));

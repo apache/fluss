@@ -77,8 +77,7 @@ class IcebergSplitSerializerTest extends IcebergSourceTestBase {
         table.refresh();
         Snapshot snapshot = table.currentSnapshot();
 
-        LakeSource<IcebergSplit> lakeSource =
-                lakeStorage.createLakeSource(tablePath, DEFAULT_TABLE_CONFIG);
+        LakeSource<IcebergSplit> lakeSource = lakeStorage.createLakeSource(tablePath);
         List<IcebergSplit> plan = lakeSource.createPlanner(snapshot::snapshotId).plan();
 
         IcebergSplit originalIcebergSplit = plan.get(0);
@@ -160,8 +159,7 @@ class IcebergSplitSerializerTest extends IcebergSourceTestBase {
         table.refresh();
         Snapshot snapshot = table.currentSnapshot();
 
-        LakeSource<IcebergSplit> lakeSource =
-                lakeStorage.createLakeSource(tablePath, DEFAULT_TABLE_CONFIG);
+        LakeSource<IcebergSplit> lakeSource = lakeStorage.createLakeSource(tablePath);
         List<IcebergSplit> plan = lakeSource.createPlanner(snapshot::snapshotId).plan();
 
         IcebergSplit original = plan.get(0);

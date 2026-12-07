@@ -44,15 +44,33 @@ public interface LakeStorage {
     LakeCatalog createLakeCatalog();
 
     /**
+     * Creates a lake source using the lake storage's default branch behavior.
+     *
+     * @param tablePath the resolved lake database and table name
+     * @return a configured lake source
+     */
+    LakeSource<?> createLakeSource(TablePath tablePath);
+
+    /**
      * Creates a lake source with the Fluss table's destination configuration. The lake source
      * provides capabilities for split planning and record reading, enabling efficient distributed
      * processing of lakehouse data.
      *
+     * <p>The default implementation delegates to {@link #createLakeSource(TablePath)} when no
+     * branch is configured. Implementations supporting explicit branches must override this method.
+     *
      * @param tablePath the resolved lake database and table name
      * @param tableConfig the Fluss table configuration, including its target branch
      * @return a configured lake source
+     * @throws UnsupportedOperationException if an explicit branch is configured but not supported
      */
-    LakeSource<?> createLakeSource(TablePath tablePath, TableConfig tableConfig);
+    default LakeSource<?> createLakeSource(TablePath tablePath, TableConfig tableConfig) {
+        if (tableConfig.getDataLakeBranch().isPresent()) {
+            throw new UnsupportedOperationException(
+                    "Reading a specific branch is not supported for this lake storage.");
+        }
+        return createLakeSource(tablePath);
+    }
 
     /**
      * Creates a TabletServer-scoped manager for lake table lookupers and their shared resources.

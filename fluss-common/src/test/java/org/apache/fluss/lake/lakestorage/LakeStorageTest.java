@@ -17,12 +17,14 @@
 
 package org.apache.fluss.lake.lakestorage;
 
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.exception.TableAlreadyExistException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.lake.lakestorage.LakeTableLookuperManager.LookupCacheOptions;
 import org.apache.fluss.lake.source.LakeSource;
+import org.apache.fluss.lake.source.TestingLakeSource;
 import org.apache.fluss.lake.writer.LakeTieringFactory;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableChange;
@@ -32,6 +34,8 @@ import org.apache.fluss.plugin.PluginManager;
 import org.apache.fluss.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
 import java.util.Collections;
@@ -53,6 +57,62 @@ class LakeStorageTest {
             TableDescriptor.builder()
                     .schema(Schema.newBuilder().column("id", DataTypes.BIGINT()).build())
                     .build();
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testCreateLakeSourceWithoutBranch(boolean wrapPlugin) {
+        TestPaimonLakeStorage inner = new TestPaimonLakeStorage();
+        LakeStorage storage = wrapPlugin ? wrapLakeStorage(inner) : inner;
+        TablePath tablePath = TablePath.of("lake_db", "events");
+
+        assertThat(storage.createLakeSource(tablePath)).isSameAs(inner.lakeSource);
+        assertThat(inner.sourceTablePath).isEqualTo(tablePath);
+        inner.sourceTablePath = null;
+
+        assertThat(storage.createLakeSource(tablePath, new TableConfig(new Configuration())))
+                .isSameAs(inner.lakeSource);
+        assertThat(inner.sourceTablePath).isEqualTo(tablePath);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testCreateLakeSourceRejectsUnsupportedBranch(boolean wrapPlugin) {
+        TestPaimonLakeStorage inner = new TestPaimonLakeStorage();
+        LakeStorage storage = wrapPlugin ? wrapLakeStorage(inner) : inner;
+        Configuration configuration = new Configuration();
+        configuration.set(ConfigOptions.TABLE_DATALAKE_BRANCH, "rt");
+
+        assertThatThrownBy(
+                        () ->
+                                storage.createLakeSource(
+                                        TablePath.of("lake_db", "events"),
+                                        new TableConfig(configuration)))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage("Reading a specific branch is not supported for this lake storage.");
+        assertThat(inner.sourceTablePath).isNull();
+    }
+
+    @Test
+    void testWrappedLakeStorageForwardsBranchConfiguration() {
+        TablePath tablePath = TablePath.of("lake_db", "events");
+        Configuration configuration = new Configuration();
+        configuration.set(ConfigOptions.TABLE_DATALAKE_BRANCH, "rt");
+        TableConfig tableConfig = new TableConfig(configuration);
+        LakeSource<?> branchSource = new TestingLakeSource();
+        LakeStorage storage =
+                wrapLakeStorage(
+                        new TestPaimonLakeStorage() {
+                            @Override
+                            public LakeSource<?> createLakeSource(
+                                    TablePath path, TableConfig config) {
+                                assertThat(path).isEqualTo(tablePath);
+                                assertThat(config).isSameAs(tableConfig);
+                                return branchSource;
+                            }
+                        });
+
+        assertThat(storage.createLakeSource(tablePath, tableConfig)).isSameAs(branchSource);
+    }
 
     @Test
     void testLookupCacheOptionsRejectInvalidResourceLimits() {
@@ -146,6 +206,17 @@ class LakeStorageTest {
         assertThat(innerLookuperManager.closed).isTrue();
     }
 
+    private static LakeStorage wrapLakeStorage(LakeStorage storage) {
+        return PluginLakeStorageWrapper.of(
+                        new TestPluginLakeStoragePlugin() {
+                            @Override
+                            public LakeStorage createLakeStorage(Configuration configuration) {
+                                return storage;
+                            }
+                        })
+                .createLakeStorage(new Configuration());
+    }
+
     private static class TestingPluginManager implements PluginManager {
 
         private final Map<Class<?>, Iterator<?>> plugins;
@@ -177,6 +248,9 @@ class LakeStorageTest {
     }
 
     private static class TestPaimonLakeStorage implements LakeStorage {
+        private final LakeSource<?> lakeSource = new TestingLakeSource();
+        private TablePath sourceTablePath;
+
         public TestPaimonLakeStorage() {}
 
         @Override
@@ -190,8 +264,9 @@ class LakeStorageTest {
         }
 
         @Override
-        public LakeSource<?> createLakeSource(TablePath tablePath, TableConfig tableConfig) {
-            throw new UnsupportedOperationException("Not implemented");
+        public LakeSource<?> createLakeSource(TablePath tablePath) {
+            sourceTablePath = tablePath;
+            return lakeSource;
         }
 
         @Override

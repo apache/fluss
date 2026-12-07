@@ -18,7 +18,6 @@
 package org.apache.fluss.lake.lance;
 
 import org.apache.fluss.config.Configuration;
-import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.lake.lakestorage.LakeStorage;
 import org.apache.fluss.lake.lance.tiering.LanceCommittable;
 import org.apache.fluss.lake.lance.tiering.LanceLakeTieringFactory;
@@ -46,7 +45,7 @@ public class LanceLakeStorage implements LakeStorage {
     }
 
     @Override
-    public LakeSource<?> createLakeSource(TablePath tablePath, TableConfig tableConfig) {
+    public LakeSource<?> createLakeSource(TablePath tablePath) {
         throw new UnsupportedOperationException("Not implemented");
     }
 }

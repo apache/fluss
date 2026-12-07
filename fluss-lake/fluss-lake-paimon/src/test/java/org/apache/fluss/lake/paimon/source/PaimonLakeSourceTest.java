@@ -86,8 +86,9 @@ class PaimonLakeSourceTest extends PaimonSourceTestBase {
         PaimonSourceTestBase.beforeAll();
     }
 
-    @Test
-    void testReadBoundBranch() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"main", "rt"})
+    void testReadBoundBranch(String branch) throws Exception {
         TablePath tablePath = TablePath.of(DEFAULT_DB, DEFAULT_TABLE);
         createTable(tablePath, SCHEMA);
         writeRecord(
@@ -114,7 +115,11 @@ class PaimonLakeSourceTest extends PaimonSourceTestBase {
         Configuration tableConfiguration = new Configuration();
         tableConfiguration.set(ConfigOptions.TABLE_DATALAKE_BRANCH, "rt");
         LakeSource<PaimonSplit> source =
-                lakeStorage.createLakeSource(tablePath, new TableConfig(tableConfiguration)).copy();
+                ("main".equals(branch)
+                                ? lakeStorage.createLakeSource(tablePath)
+                                : lakeStorage.createLakeSource(
+                                        tablePath, new TableConfig(tableConfiguration)))
+                        .copy();
         List<Integer> ids = new ArrayList<>();
         for (PaimonSplit split : source.createPlanner(() -> 1).plan()) {
             RecordReader reader = source.createRecordReader(() -> split);
@@ -124,7 +129,7 @@ class PaimonLakeSourceTest extends PaimonSourceTestBase {
                 }
             }
         }
-        assertThat(ids).containsExactly(2);
+        assertThat(ids).containsExactly("main".equals(branch) ? 1 : 2);
     }
 
     @Test
