@@ -34,7 +34,7 @@ pub enum RpcError {
     #[error("Rpc Decode Error: {0}")]
     RpcDecodeError(#[from] DecodeError),
 
-    #[error("connection error")]
+    #[error("Connection error: {0}")]
     ConnectionError(String),
 
     #[error("IO Error: {0}")]

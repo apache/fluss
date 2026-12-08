@@ -1286,6 +1286,7 @@ fn new_connection(config: &ffi::FfiConfig) -> ffi::FfiPtrResult {
         Ok(v) => v,
         Err(e) => return client_err_ptr(format!("Invalid bucket assigner type: {e}")),
     };
+    let defaults = fluss::config::Config::default();
     let config_core = fluss::config::Config {
         bootstrap_servers: config.bootstrap_servers.to_string(),
         writer_request_max_size: config.writer_request_max_size,
@@ -1318,6 +1319,13 @@ fn new_connection(config: &ffi::FfiConfig) -> ffi::FfiPtrResult {
         connect_timeout_ms: config.connect_timeout_ms,
         connection_max_idle_time_ms: config.connection_max_idle_time_ms,
         security_protocol: config.security_protocol.to_string(),
+        security_ssl_enabled: defaults.security_ssl_enabled,
+        security_ssl_ca_path: defaults.security_ssl_ca_path,
+        security_ssl_certificate_path: defaults.security_ssl_certificate_path,
+        security_ssl_key_path: defaults.security_ssl_key_path,
+        security_ssl_enabled_protocols: defaults.security_ssl_enabled_protocols,
+        security_ssl_endpoint_identification_algorithm: defaults
+            .security_ssl_endpoint_identification_algorithm,
         security_sasl_mechanism: config.security_sasl_mechanism.to_string(),
         security_sasl_username: config.security_sasl_username.to_string(),
         security_sasl_password: config.security_sasl_password.to_string(),
