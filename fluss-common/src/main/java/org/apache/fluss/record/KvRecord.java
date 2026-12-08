@@ -61,7 +61,5 @@ public interface KvRecord {
      * null row.
      */
     @Internal
-    default MutationType getMutationType() {
-        return getRow() == null ? MutationType.DELETE : MutationType.UPSERT;
-    }
+    MutationType getMutationType();
 }

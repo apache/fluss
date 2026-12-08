@@ -217,6 +217,11 @@ public class KvRecordTestUtils {
         }
 
         @Override
+        public MutationType getMutationType() {
+            return row == null ? MutationType.DELETE : MutationType.UPSERT;
+        }
+
+        @Override
         public int getSizeInBytes() {
             throw new UnsupportedOperationException();
         }

@@ -104,9 +104,7 @@ public interface KvRecordBatch {
      * by attributes bit 0 and does not change the batch magic.
      */
     @Internal
-    default boolean hasMutationType() {
-        return false;
-    }
+    boolean hasMutationType();
 
     /**
      * Get the iterable of {@link KvRecord} in this batch.

@@ -58,7 +58,7 @@ import java.util.Set;
  * <p>This class is thread-safe as it is guaranteed to be accessed by a single thread at a time
  * (protected by KvTablet's write lock).
  */
-public class AggregateRowMerger implements RowMerger {
+public class AggregateRowMerger implements RetractRowMerger {
 
     // Cache configuration constants
     private static final int PARTIAL_MERGER_CACHE_MAX_SIZE = 4;
@@ -177,7 +177,7 @@ public class AggregateRowMerger implements RowMerger {
     }
 
     @Override
-    public RowMerger configureTargetColumns(
+    public RetractRowMerger configureTargetColumns(
             @Nullable int[] targetColumns, short latestSchemaId, Schema latestSchema) {
         if (targetColumns == null) {
             this.targetSchemaId = latestSchemaId;
@@ -318,7 +318,7 @@ public class AggregateRowMerger implements RowMerger {
      * <p>This class is thread-safe as it is guaranteed to be accessed by a single thread at a time
      * (protected by KvTablet's write lock).
      */
-    private static class PartialAggregateRowMerger implements RowMerger {
+    private static class PartialAggregateRowMerger implements RetractRowMerger {
         // Cache size and expiration configuration
         private static final int TARGET_POS_BITSET_CACHE_MAX_SIZE = 4;
         private static final Duration TARGET_POS_BITSET_CACHE_EXPIRE_DURATION =
@@ -469,7 +469,7 @@ public class AggregateRowMerger implements RowMerger {
         }
 
         @Override
-        public RowMerger configureTargetColumns(
+        public RetractRowMerger configureTargetColumns(
                 @Nullable int[] targetColumns, short latestSchemaId, Schema latestSchema) {
             throw new IllegalStateException(
                     "PartialAggregateRowMerger does not support reconfigure target merge columns.");

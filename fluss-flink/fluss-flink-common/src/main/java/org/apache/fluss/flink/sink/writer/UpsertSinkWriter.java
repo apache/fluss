@@ -127,10 +127,10 @@ public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
             // ADD COLUMN preserves the historical schema as a prefix of the aligned row.
             historicalRetractRow =
                     ProjectedRow.from(IntStream.range(0, tableRowType.getFieldCount()).toArray());
-            Upsert historical =
-                    ((FlussTable) table).newUpsertForSchema(plannedRetractSchema.getSchemaId());
             plannedSchemaRetractWriter =
-                    historical.partialUpdate(targetColumnIndexes).createWriter();
+                    ((FlussTable) table)
+                            .createHistoricalRetractWriter(
+                                    plannedRetractSchema.getSchemaId(), targetColumnIndexes);
         }
         LOG.info("Finished opening Fluss {}.", this.getClass().getSimpleName());
     }
