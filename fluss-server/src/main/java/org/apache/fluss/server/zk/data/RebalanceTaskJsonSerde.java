@@ -26,6 +26,8 @@ import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.databind.JsonNode;
 import org.apache.fluss.utils.json.JsonDeserializer;
 import org.apache.fluss.utils.json.JsonSerializer;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -48,6 +50,7 @@ public class RebalanceTaskJsonSerde
     private static final String REBALANCE_PLAN = "rebalance_plan";
     private static final String STARTED_AT_MS = "started_at_ms";
     private static final String COMPLETED_AT_MS = "completed_at_ms";
+    private static final String FAILURE_REASON = "failure_reason";
 
     private static final String TABLE_ID = "table_id";
     private static final String PARTITION_ID = "partition_id";
@@ -59,6 +62,7 @@ public class RebalanceTaskJsonSerde
     private static final String NEW_LEADER = "new_leader";
     private static final String ORIGIN_REPLICAS = "origin_replicas";
     private static final String NEW_REPLICAS = "new_replicas";
+    private static final String BUCKET_STATUS = "bucket_status";
 
     private static final int VERSION = 3;
 
@@ -71,6 +75,9 @@ public class RebalanceTaskJsonSerde
         generator.writeBooleanField(CANCEL_REQUESTED, rebalanceTask.isCancelRequested());
         generator.writeNumberField(STARTED_AT_MS, rebalanceTask.getStartedAtMs());
         generator.writeNumberField(COMPLETED_AT_MS, rebalanceTask.getCompletedAtMs());
+        if (rebalanceTask.getFailureReason() != null) {
+            generator.writeStringField(FAILURE_REASON, rebalanceTask.getFailureReason());
+        }
 
         generator.writeArrayFieldStart(REBALANCE_PLAN);
         // first to write none-partitioned tables.
@@ -83,7 +90,8 @@ public class RebalanceTaskJsonSerde
                 serializeRebalancePlanForBucket(
                         generator,
                         bucketPlan,
-                        rebalanceTask.getCanceledBuckets().contains(bucketPlan.getTableBucket()));
+                        rebalanceTask.getCanceledBuckets().contains(bucketPlan.getTableBucket()),
+                        rebalanceTask.getOwnBucketStatus(bucketPlan.getTableBucket()));
             }
             generator.writeEndArray();
             generator.writeEndObject();
@@ -100,7 +108,8 @@ public class RebalanceTaskJsonSerde
                 serializeRebalancePlanForBucket(
                         generator,
                         bucketPlan,
-                        rebalanceTask.getCanceledBuckets().contains(bucketPlan.getTableBucket()));
+                        rebalanceTask.getCanceledBuckets().contains(bucketPlan.getTableBucket()),
+                        rebalanceTask.getOwnBucketStatus(bucketPlan.getTableBucket()));
             }
             generator.writeEndArray();
             generator.writeEndObject();
@@ -120,11 +129,12 @@ public class RebalanceTaskJsonSerde
         boolean cancelRequested =
                 node.has(CANCEL_REQUESTED) && node.get(CANCEL_REQUESTED).asBoolean();
 
+        Map<TableBucket, RebalancePlanForBucket> planForBuckets = new HashMap<>();
         // Absent in a task written before version 3.
         long startedAtMs = node.has(STARTED_AT_MS) ? node.get(STARTED_AT_MS).asLong() : -1L;
         long completedAtMs = node.has(COMPLETED_AT_MS) ? node.get(COMPLETED_AT_MS).asLong() : -1L;
-        Map<TableBucket, RebalancePlanForBucket> planForBuckets = new HashMap<>();
         Set<TableBucket> canceledBuckets = new HashSet<>();
+        Map<TableBucket, RebalanceStatus> bucketStatuses = new HashMap<>();
         for (JsonNode tablePartitionPlanNode : rebalancePlanNode) {
             long tableId = tablePartitionPlanNode.get(TABLE_ID).asLong();
 
@@ -139,6 +149,15 @@ public class RebalanceTaskJsonSerde
                 TableBucket tableBucket = new TableBucket(tableId, partitionId, bucketId);
                 if (bucketPlanNode.has(CANCELED) && bucketPlanNode.get(CANCELED).asBoolean()) {
                     canceledBuckets.add(tableBucket);
+                }
+                // Optional: absent when the bucket ended with the task status. An unknown code
+                // (written by a newer version) also falls back to the task status.
+                if (bucketPlanNode.has(BUCKET_STATUS)) {
+                    RebalanceStatus bucketStatus =
+                            RebalanceStatus.of(bucketPlanNode.get(BUCKET_STATUS).asInt());
+                    if (bucketStatus != null) {
+                        bucketStatuses.put(tableBucket, bucketStatus);
+                    }
                 }
 
                 int originLeader = bucketPlanNode.get(ORIGINAL_LEADER).asInt();
@@ -170,17 +189,25 @@ public class RebalanceTaskJsonSerde
                 planForBuckets,
                 cancelRequested,
                 canceledBuckets,
+                bucketStatuses,
                 startedAtMs,
-                completedAtMs);
+                completedAtMs,
+                node.has(FAILURE_REASON) ? node.get(FAILURE_REASON).asText() : null);
     }
 
     private void serializeRebalancePlanForBucket(
-            JsonGenerator generator, RebalancePlanForBucket bucketPlan, boolean canceled)
+            JsonGenerator generator,
+            RebalancePlanForBucket bucketPlan,
+            boolean canceled,
+            @Nullable RebalanceStatus bucketStatus)
             throws IOException {
         generator.writeStartObject();
         generator.writeNumberField(BUCKET_ID, bucketPlan.getBucketId());
         if (canceled) {
             generator.writeBooleanField(CANCELED, true);
+        }
+        if (bucketStatus != null) {
+            generator.writeNumberField(BUCKET_STATUS, bucketStatus.getCode());
         }
         generator.writeNumberField(ORIGINAL_LEADER, bucketPlan.getOriginalLeader());
         generator.writeNumberField(NEW_LEADER, bucketPlan.getNewLeader());

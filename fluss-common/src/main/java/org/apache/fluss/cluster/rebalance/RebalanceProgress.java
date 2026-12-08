@@ -17,6 +17,7 @@
 
 package org.apache.fluss.cluster.rebalance;
 
+import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.metadata.TableBucket;
 
 import java.text.NumberFormat;
@@ -30,6 +31,7 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
  *
  * @since 0.9
  */
+@PublicEvolving
 public class RebalanceProgress {
 
     /** The rebalance id. */

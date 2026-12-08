@@ -37,7 +37,8 @@ import java.util.Optional;
  * Procedure to list rebalance progress.
  *
  * <p>This procedure allows querying rebalance progress. See {@link
- * Admin#listRebalanceProgress(String)} for more details.
+ * Admin#listRebalanceProgress(String)} for more details. To list all known rebalances as summaries,
+ * see {@link ListAllRebalancesProcedure}.
  *
  * <p>Usage examples:
  *
