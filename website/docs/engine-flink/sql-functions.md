@@ -80,7 +80,6 @@ same primary key.
 
 ```sql
 USE CATALOG fluss_catalog;
-SET 'table.exec.sink.upsert-materialize' = 'NONE';
 
 -- Store one cumulative bitmap per page in Fluss.
 CREATE TABLE page_uv (

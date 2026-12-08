@@ -998,8 +998,6 @@ abstract class FlinkTableFactoryTest {
             ObjectIdentifier objectIdentifier, ResolvedSchema schema, Map<String, String> options) {
 
         FlinkTableFactory tableFactory = createFlinkTableFactory();
-        Configuration configuration = new Configuration();
-        configuration.setString("table.exec.sink.upsert-materialize", "NONE");
         FactoryUtil.DefaultDynamicTableContext context =
                 new FactoryUtil.DefaultDynamicTableContext(
                         objectIdentifier,
@@ -1011,7 +1009,7 @@ abstract class FlinkTableFactoryTest {
                                         options),
                                 schema),
                         Collections.emptyMap(),
-                        configuration,
+                        new Configuration(),
                         Thread.currentThread().getContextClassLoader(),
                         false);
         return tableFactory.createDynamicTableSink(context);

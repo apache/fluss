@@ -181,11 +181,9 @@ CREATE TABLE user_dict (
 
 ### Create the Page User Profile Table
 
-Create the `page_user_profile` table using the **Aggregation Merge Engine**. The primary key represents the business dimensions and time bucket — `(channel, city, ymd, hh)`. The `uid` is only the visitor identifier stored in the bitmap, not the table key. Each row accumulates a UV bitmap and a PV counter directly at the storage layer. Set the Flink SQL session option below before planning writes to this table.
+Create the `page_user_profile` table using the **Aggregation Merge Engine**. The primary key represents the business dimensions and time bucket — `(channel, city, ymd, hh)`. The `uid` is only the visitor identifier stored in the bitmap, not the table key. Each row accumulates a UV bitmap and a PV counter directly at the storage layer.
 
 ```sql
-SET 'table.exec.sink.upsert-materialize' = 'NONE';
-
 CREATE TABLE page_user_profile (
     channel   STRING,
     city      STRING,
