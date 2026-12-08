@@ -619,6 +619,19 @@ pub trait ToArrow {
     fn append_to(&self, builder: &mut dyn ArrayBuilder) -> Result<()>;
 }
 
+pub(super) fn ipc_buffer_range(
+    buffer: &arrow::ipc::Buffer,
+    body_length: usize,
+) -> Result<(usize, usize)> {
+    let invalid = || ParseError("Invalid Arrow IPC buffer range".into());
+    let offset = usize::try_from(buffer.offset()).map_err(|_| invalid())?;
+    let size = usize::try_from(buffer.length()).map_err(|_| invalid())?;
+    if offset > body_length || size > body_length - offset {
+        return Err(invalid().into());
+    }
+    Ok((offset, size))
+}
+
 /// Parse an Arrow IPC message from a byte slice.
 ///
 /// Server returns RecordBatch message (without Schema message) in the encapsulated message format.
@@ -660,7 +673,7 @@ fn parse_ipc_message(
         )))?
     }
 
-    if data.len() < 8 + metadata_size {
+    if metadata_size > data.len() - 8 {
         Err(ParseError(format!(
             "Invalid data length. Remaining data length {} is shorter than specified size {}",
             data.len() - 8,
@@ -674,10 +687,20 @@ fn parse_ipc_message(
         .header_as_record_batch()
         .ok_or(ParseError(String::from("Not a record batch")))?;
 
-    let metadata_padded_size = (metadata_size + 7) & !7;
-    let body_start = 8 + metadata_padded_size;
+    let body_start = (8 + metadata_size)
+        .checked_next_multiple_of(8)
+        .ok_or_else(|| ParseError("Invalid Arrow IPC body offset".into()))?;
+    let body_length = usize::try_from(message.bodyLength())
+        .ok()
+        .filter(|&length| body_start <= data.len() && length <= data.len() - body_start)
+        .ok_or_else(|| ParseError("Invalid Arrow IPC body length".into()))?;
+    if let Some(buffers) = batch_metadata.buffers() {
+        for buffer in buffers {
+            ipc_buffer_range(buffer, body_length)?;
+        }
+    }
     // Slicing the `Bytes` bumps a refcount; `Buffer::from(&[u8])` would copy.
-    let body_buffer = Buffer::from(data.slice(body_start..));
+    let body_buffer = Buffer::from(data.slice(body_start..body_start + body_length));
 
     Ok((batch_metadata, body_buffer, message.version()))
 }
@@ -1465,6 +1488,10 @@ impl ReadContext {
             .map(|p| p.ordered_fields.as_slice())
     }
 
+    pub(crate) fn can_prune_file(&self) -> bool {
+        self.decode_plan.file_read_plan.is_some()
+    }
+
     pub(crate) fn read_projected_ipc(
         &self,
         length: usize,
@@ -1479,6 +1506,9 @@ impl ReadContext {
 
     pub(crate) fn record_batch(&self, data: Bytes) -> Result<RecordBatch> {
         let (batch_metadata, body_buffer, version) = parse_ipc_message(&data)?;
+        if let Some(plan) = &self.decode_plan.file_read_plan {
+            plan.validate_layout(&batch_metadata)?;
+        }
         let record_batch = read_record_batch(
             &body_buffer,
             batch_metadata,
@@ -2434,7 +2464,7 @@ mod tests {
         let buffers_offset = buffers.bytes().as_ptr() as usize - data.as_ptr() as usize;
         let nodes_offset =
             metadata.nodes().unwrap().bytes().as_ptr() as usize - data.as_ptr() as usize;
-        let mut cases = vec![data[..7].to_vec(), data[..data.len() - 1].to_vec()];
+        let mut cases = vec![data.slice(..7), data.slice(..data.len() - 1)];
         for (offset, value) in [
             (4, u32::MAX),
             (buffers_offset - 4, 0),
@@ -2442,7 +2472,7 @@ mod tests {
         ] {
             let mut invalid = data.to_vec();
             LittleEndian::write_u32(&mut invalid[offset..offset + 4], value);
-            cases.push(invalid);
+            cases.push(Bytes::from(invalid));
         }
         // Both selected and skipped buffer descriptors must stay inside this batch.
         for index in [1, 3] {
@@ -2451,6 +2481,8 @@ mod tests {
                 let descriptor = arrow::ipc::Buffer::new(offset, size);
                 let start = buffers_offset + index * 16;
                 invalid[start..start + 16].copy_from_slice(&descriptor.0);
+                let invalid = Bytes::from(invalid);
+                assert!(parse_ipc_message(&invalid).is_err());
                 cases.push(invalid);
             }
         }
@@ -2465,6 +2497,7 @@ mod tests {
                 Ok(())
             });
             assert!(result.is_err());
+            assert!(context.record_batch(invalid).is_err());
         }
         Ok(())
     }
@@ -2501,11 +2534,6 @@ mod tests {
         assert_eq!(
             context.record_batch(selected.clone())?,
             batch.project(&[0])?
-        );
-        eprintln!(
-            "projected IPC: {bytes_read}/{} bytes read, {} bytes retained",
-            data.len(),
-            selected.len()
         );
         assert!(
             bytes_read < data.len() / 10,

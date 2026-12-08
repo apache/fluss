@@ -105,6 +105,15 @@ impl ReadContextResolver {
         self.check_crc && !self.is_server_projected(is_remote)
     }
 
+    pub(crate) fn may_prune_remote_file(&self, schema_id: i16) -> bool {
+        if self.fixed_target.is_none() && self.projected_fields.is_none() {
+            return false;
+        }
+        // An uncached write schema may omit or add source columns during alignment.
+        self.resolve(schema_id, true)
+            .is_none_or(|context| context.can_prune_file())
+    }
+
     fn is_server_projected(&self, is_remote: bool) -> bool {
         !is_remote && self.projected_fields.is_some()
     }
@@ -299,6 +308,28 @@ mod tests {
             &resolver.resolve(0, false).unwrap(),
             &resolver.resolve(1, false).unwrap()
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn unprojected_fixed_scan_can_prune_columns_of_another_write_schema() -> Result<()> {
+        let target = Schema::builder().column("id", DataTypes::int()).build()?;
+        let context = Arc::new(ReadContext::new(
+            to_arrow_schema(target.row_type())?,
+            Arc::new(target.row_type().clone()),
+            true,
+        ));
+        let resolver = ReadContextResolver::new(2, context.clone(), context, None);
+        assert!(!resolver.may_prune_remote_file(1));
+        let resolver = resolver.with_fixed_schema(&target);
+        assert!(!resolver.may_prune_remote_file(2));
+        assert!(resolver.may_prune_remote_file(1));
+        let source = Schema::builder()
+            .column("id", DataTypes::int())
+            .column("removed", DataTypes::string())
+            .build()?;
+        resolver.register_schema(1, &source)?;
+        assert!(resolver.may_prune_remote_file(1));
         Ok(())
     }
 

@@ -3240,7 +3240,8 @@ mod tests {
             )]),
         )?;
         let mut builder = MemoryLogRecordsArrowBuilder::new(config, false)?;
-        let name_value = "alice".repeat(4096);
+        // The uncompressed batch exceeds 64 KiB, while both compressed batches fit below it.
+        let name_value = "alice".repeat(16 * 1024);
         for name in [Some(name_value.as_str()), None] {
             let mut row = GenericRow::new(2);
             row.set_field(0, 7_i32);
@@ -3397,9 +3398,9 @@ mod tests {
                 assert!(scanner.poll(Duration::ZERO).await?.is_empty());
             }
             let bytes_read = read_count.load(std::sync::atomic::Ordering::Relaxed);
-            if check_crc {
+            if check_crc || compression != "NONE" {
                 assert!(bytes_read >= data.len());
-            } else if compression == "NONE" && !fields.contains(&1) {
+            } else if !fields.contains(&1) {
                 assert!(
                     bytes_read < data.len() / 2,
                     "read {bytes_read} of {} bytes",
@@ -3607,76 +3608,112 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn projected_file_errors_are_cached_until_seek() -> Result<()> {
-        for batch_mode in [false, true] {
-            let (inner, _, _) = scanner_fixture(true)?;
-            let (row_type, data) = crate::test_utils::build_append_only_batch(&[(7, "payload")]);
-            let context = Arc::new(ReadContext::with_projection_pushdown(
-                to_arrow_schema(&row_type)?,
-                Arc::new(row_type.project(&[0])?),
-                vec![0],
-                true,
-            )?);
-            let resolver = Arc::new(
-                ReadContextResolver::new(1, context.clone(), context, Some(vec![0]))
-                    .with_check_crc(false),
+    async fn file_decode_errors_are_cached_until_seek() -> Result<()> {
+        let table_path = TablePath::new("db", "tbl");
+        let metadata = Arc::new(Metadata::new_for_test(build_cluster_arc(&table_path, 1, 1)));
+        for (fields, payload_len) in [
+            (None, 8),
+            (Some(vec![0, 1]), 8),
+            (Some(vec![0]), 8),
+            (Some(vec![0]), 64 * 1024),
+        ] {
+            let (row_type, data) =
+                crate::test_utils::build_append_only_batch(&[(7, &"x".repeat(payload_len))]);
+            let table_info = crate::test_utils::build_table_info_with_columns(
+                table_path.clone(),
+                1,
+                1,
+                row_type.fields().clone(),
             );
-            let fetcher = &inner.log_fetcher;
-            let bucket = TableBucket::new(1, 0);
-            inner
-                .log_scanner_status
-                .assign_scan_bucket(bucket.clone(), 0);
-            fetcher.nodes_with_pending_fetch_requests.lock().insert(1);
-            let directory = tempfile::tempdir()?;
-            let add = |bytes: &[u8], offset| -> Result<_> {
-                let path = directory.path().join(format!("{offset}.log"));
-                std::fs::write(&path, bytes)?;
-                let logs =
-                    LogRecordsBatches::from_file(std::fs::File::open(&path)?, 0, path.clone())?;
-                let read_count = logs.file_bytes_read();
-                fetcher
-                    .log_fetch_buffer
-                    .add(Box::new(DefaultCompletedFetch::new(
-                        bucket.clone(),
-                        logs,
-                        bytes.len(),
-                        resolver.clone(),
-                        true,
-                        offset,
-                        0,
-                    )));
-                Ok((path, read_count))
-            };
             let mut bad = data.clone();
             bad[..8].copy_from_slice(&1_i64.to_le_bytes());
-            bad[RECORDS_OFFSET..].fill(0);
-            let (path, read_count) = add(&[data.clone(), bad].concat(), 0)?;
-            assert_eq!(poll_test_offsets(&inner, batch_mode).await?, vec![0]);
-            let error = poll_test_offsets(&inner, batch_mode)
-                .await
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("Invalid projected Arrow IPC"), "{error}");
-            let reads = read_count.load(std::sync::atomic::Ordering::Relaxed);
-            for _ in 0..3 {
-                assert_eq!(
-                    poll_test_offsets(&inner, batch_mode)
-                        .now_or_never()
-                        .unwrap()
-                        .unwrap_err()
-                        .to_string(),
-                    error
+            // Keep the file complete, but declare a body one byte shorter than its last buffer.
+            let metadata_start = RECORDS_OFFSET + 8;
+            let message = arrow::ipc::root_as_message(&bad[metadata_start..]).unwrap();
+            let buffers = message.header_as_record_batch().unwrap().buffers().unwrap();
+            let last = buffers.get(buffers.len() - 1);
+            let body_length = last.offset() + last.length() - 1;
+            let slot = message
+                ._tab
+                .vtable()
+                .get(arrow::ipc::Message::VT_BODYLENGTH);
+            let offset = metadata_start + message._tab.loc() + usize::from(slot);
+            bad[offset..offset + 8].copy_from_slice(&body_length.to_le_bytes());
+            let file_data = [data.as_slice(), bad.as_slice()].concat();
+            for batch_mode in [false, true] {
+                let inner = Arc::new(LogScannerInner::new(
+                    &table_info,
+                    metadata.clone(),
+                    Arc::new(RpcClient::new()),
+                    &Config {
+                        scanner_log_check_crc: false,
+                        ..Config::default()
+                    },
+                    fields.clone(),
+                    false,
+                    None,
+                    test_admin(&metadata),
+                )?);
+                let fetcher = &inner.log_fetcher;
+                let bucket = TableBucket::new(1, 0);
+                inner
+                    .log_scanner_status
+                    .assign_scan_bucket(bucket.clone(), 0);
+                fetcher.nodes_with_pending_fetch_requests.lock().insert(1);
+                let directory = tempfile::tempdir()?;
+                let add = |bytes: &[u8], offset| -> Result<_> {
+                    let path = directory.path().join(format!("{offset}.log"));
+                    std::fs::write(&path, bytes)?;
+                    let logs =
+                        LogRecordsBatches::from_file(std::fs::File::open(&path)?, 0, path.clone())?;
+                    let bytes_read = logs.file_bytes_read();
+                    fetcher
+                        .log_fetch_buffer
+                        .add(Box::new(DefaultCompletedFetch::new(
+                            bucket.clone(),
+                            logs,
+                            bytes.len(),
+                            fetcher.resolver.clone(),
+                            true,
+                            offset,
+                            0,
+                        )));
+                    Ok((path, bytes_read))
+                };
+                let (path, bytes_read) = add(&file_data, 0)?;
+                assert_eq!(poll_test_offsets(&inner, batch_mode).await?, vec![0]);
+                let error = poll_test_offsets(&inner, batch_mode).await.unwrap_err();
+                assert!(
+                    matches!(error, Error::LogDecodeError { offset: 1, .. }),
+                    "{error}"
                 );
-                assert_eq!(read_count.load(std::sync::atomic::Ordering::Relaxed), reads);
-                assert!(path.exists());
-                assert_eq!(inner.log_scanner_status.get_bucket_offset(&bucket), Some(1));
+                let error = error.to_string();
+                assert!(error.contains("Invalid Arrow IPC buffer range"), "{error}");
+                let bytes_at_error = bytes_read.load(std::sync::atomic::Ordering::Relaxed);
+                assert!(bytes_at_error > 0);
+                for _ in 0..3 {
+                    assert_eq!(
+                        poll_test_offsets(&inner, batch_mode)
+                            .now_or_never()
+                            .unwrap()
+                            .unwrap_err()
+                            .to_string(),
+                        error
+                    );
+                    assert_eq!(
+                        bytes_read.load(std::sync::atomic::Ordering::Relaxed),
+                        bytes_at_error
+                    );
+                    assert!(path.exists());
+                    assert_eq!(inner.log_scanner_status.get_bucket_offset(&bucket), Some(1));
+                }
+                change_subscription(&inner, batch_mode, Some(2), false).await?;
+                let mut recovery = data.clone();
+                recovery[..8].copy_from_slice(&2_i64.to_le_bytes());
+                add(&recovery, 2)?;
+                assert_eq!(poll_test_offsets(&inner, batch_mode).await?, vec![2]);
+                assert!(!path.exists());
             }
-            change_subscription(&inner, batch_mode, Some(2), false).await?;
-            let mut recovery = data;
-            recovery[..8].copy_from_slice(&2_i64.to_le_bytes());
-            add(&recovery, 2)?;
-            assert_eq!(poll_test_offsets(&inner, batch_mode).await?, vec![2]);
-            assert!(!path.exists());
         }
         Ok(())
     }

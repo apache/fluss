@@ -127,6 +127,20 @@ pub fn record_batch_header_size(magic: u8) -> Result<usize> {
     }
 }
 
+/// V2 inserts the leader epoch before the CRC, shifting all subsequent header fields.
+fn header_field_shift(magic: u8) -> usize {
+    if magic >= LOG_MAGIC_VALUE_V2 {
+        LEADER_EPOCH_LENGTH
+    } else {
+        0
+    }
+}
+
+fn read_schema_id(header: &[u8]) -> i16 {
+    let offset = SCHEMA_ID_OFFSET + header_field_shift(header[MAGIC_OFFSET]);
+    LittleEndian::read_i16(&header[offset..])
+}
+
 /// Safely convert batch size from i32 to usize with validation.
 ///
 /// Validates that:
@@ -270,6 +284,8 @@ struct FileSource {
     _cleanup: Option<FileCleanupGuard>, // Drops AFTER file (field order matters!)
     #[cfg(test)]
     bytes_read: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    read_calls: usize,
 }
 
 impl FileSource {
@@ -294,6 +310,8 @@ impl FileSource {
             _cleanup: Some(FileCleanupGuard { file_path }),
             #[cfg(test)]
             bytes_read: Arc::default(),
+            #[cfg(test)]
+            read_calls: 0,
         })
     }
 
@@ -303,8 +321,11 @@ impl FileSource {
         self.file.seek(SeekFrom::Start(pos))?;
         self.file.read_exact(buf)?;
         #[cfg(test)]
-        self.bytes_read
-            .fetch_add(buf.len(), std::sync::atomic::Ordering::Relaxed);
+        {
+            self.read_calls += 1;
+            self.bytes_read
+                .fetch_add(buf.len(), std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -321,7 +342,7 @@ impl FileSource {
         }
 
         // Read only the header to extract base_offset and batch_size
-        let mut header_buf = vec![0u8; LOG_OVERHEAD];
+        let mut header_buf = [0u8; LOG_OVERHEAD];
         self.read_at(actual_pos as u64, &mut header_buf)?;
 
         let base_offset = LittleEndian::read_i64(&header_buf[BASE_OFFSET_OFFSET..]);
@@ -385,6 +406,9 @@ impl LogRecordsSource {
     }
 }
 
+// For small batches, one contiguous read is cheaper than seeking to individual buffers.
+const MIN_BATCH_SIZE_FOR_SELECTIVE_READ: usize = 64 * 1024;
+
 pub struct LogRecordsBatches {
     source: LogRecordsSource,
     current_pos: usize,
@@ -433,6 +457,14 @@ impl LogRecordsBatches {
     }
 
     #[cfg(test)]
+    pub(crate) fn file_read_calls(&self) -> usize {
+        let LogRecordsSource::File(source) = &self.source else {
+            panic!("expected file source")
+        };
+        source.lock().read_calls
+    }
+
+    #[cfg(test)]
     pub(crate) fn file_bytes_read(&self) -> Arc<std::sync::atomic::AtomicUsize> {
         let LogRecordsSource::File(source) = &self.source else {
             panic!("expected file source")
@@ -440,37 +472,65 @@ impl LogRecordsBatches {
         Arc::clone(&source.lock().bytes_read)
     }
 
-    /// Delay file body reads until the source schema is resolved when CRC is disabled.
-    pub(crate) fn next_for_scan(&mut self, check_crc: bool) -> Option<Result<LogRecordBatch>> {
-        if check_crc || matches!(self.source, LogRecordsSource::Memory(_)) {
+    /// Defer large file reads only for schemas that may need a subset of the buffers.
+    pub(crate) fn next_for_scan(
+        &mut self,
+        check_crc: bool,
+        may_prune: impl FnOnce(i16) -> bool,
+    ) -> Option<Result<LogRecordBatch>> {
+        let LogRecordsSource::File(source) = &self.source else {
+            return self.next();
+        };
+        if check_crc {
             return self.next();
         }
-        let size = match self.next_batch_size() {
-            Ok(Some(size)) => size,
-            Ok(None) => return None,
-            Err(error) => return Some(Err(error)),
-        };
-        let LogRecordsSource::File(source) = &self.source else {
-            unreachable!()
-        };
-        let result = (|| {
+        if self.remaining_bytes < LOG_OVERHEAD {
+            return None;
+        }
+
+        let read = || -> Result<Option<(usize, LogRecordBatch)>> {
             let mut file = source.lock();
-            let data =
-                file.read_batch_data(self.current_pos, size.min(V2_RECORD_BATCH_HEADER_SIZE))?;
-            Ok(LogRecordBatch {
-                data,
-                file: Some(FileBatch {
-                    source: Arc::clone(source),
-                    position: self.current_pos,
-                    size,
-                }),
-            })
-        })();
-        if result.is_ok() {
+            // The smallest fixed header contains the batch length and schema ID for all magics.
+            let prefix_len = self.remaining_bytes.min(RECORD_BATCH_HEADER_SIZE);
+            let mut header = [0; V2_RECORD_BATCH_HEADER_SIZE];
+            let start = file.base_offset + self.current_pos;
+            file.read_at(start as u64, &mut header[..prefix_len])?;
+            let size = validate_batch_size(LittleEndian::read_i32(&header[LENGTH_OFFSET..]))?;
+            if size > self.remaining_bytes {
+                return Ok(None);
+            }
+            if size >= MIN_BATCH_SIZE_FOR_SELECTIVE_READ {
+                let Ok(header_size) = record_batch_header_size(header[MAGIC_OFFSET]) else {
+                    // The scanner reports unsupported magic with the batch's offset.
+                    let batch = LogRecordBatch::new(Bytes::copy_from_slice(&header[..prefix_len]));
+                    return Ok(Some((size, batch)));
+                };
+                if may_prune(read_schema_id(&header[..prefix_len])) {
+                    if header_size > prefix_len {
+                        file.read_at(
+                            (start + prefix_len) as u64,
+                            &mut header[prefix_len..header_size],
+                        )?;
+                    }
+                    let batch = LogRecordBatch {
+                        data: Bytes::copy_from_slice(&header[..header_size]),
+                        file: Some(FileBatch {
+                            source: Arc::clone(source),
+                            position: self.current_pos,
+                            size,
+                        }),
+                    };
+                    return Ok(Some((size, batch)));
+                }
+            }
+            let data = file.read_batch_data(self.current_pos, size)?;
+            Ok(Some((size, LogRecordBatch::new(data))))
+        };
+        Some(read().transpose()?.map(|(size, batch)| {
             self.current_pos += size;
             self.remaining_bytes -= size;
-        }
-        Some(result)
+            batch
+        }))
     }
 
     /// Try to get the size of the next batch.
@@ -538,16 +598,8 @@ impl LogRecordBatch {
         self.data[MAGIC_OFFSET]
     }
 
-    /// Byte shift of every header field at or after the CRC, relative to the
-    /// V0/V1 layout: V2 inserts the leader epoch before the CRC. Decode entry
-    /// points gate on [`record_batch_header_size`] first, so unknown magics
-    /// never reach the accessors that use this.
     fn header_field_shift(&self) -> usize {
-        if self.magic() >= LOG_MAGIC_VALUE_V2 {
-            LEADER_EPOCH_LENGTH
-        } else {
-            0
-        }
+        header_field_shift(self.magic())
     }
 
     pub fn commit_timestamp(&self) -> i64 {
@@ -667,8 +719,7 @@ impl LogRecordBatch {
     }
 
     pub fn schema_id(&self) -> i16 {
-        let offset = SCHEMA_ID_OFFSET + self.header_field_shift();
-        LittleEndian::read_i16(&self.data[offset..offset + SCHEMA_ID_LENGTH])
+        read_schema_id(&self.data)
     }
 
     pub fn base_log_offset(&self) -> i64 {
@@ -763,15 +814,16 @@ impl LogRecordBatch {
                 });
             }
             let bytes = read_range(records_offset, count)?;
-            let changes = bytes
-                .iter()
-                .map(|&byte| {
-                    ChangeType::from_byte_value(byte).map_err(|message| Error::UnexpectedError {
+            let mut changes = Vec::with_capacity(count);
+            for &byte in &bytes {
+                let change_type = ChangeType::from_byte_value(byte).map_err(|message| {
+                    Error::UnexpectedError {
                         message,
                         source: None,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
+                    }
+                })?;
+                changes.push(change_type);
+            }
             (BatchChangeTypes::PerRecord(changes), records_offset + count)
         };
         let arrow_len = size - arrow_offset;
@@ -925,16 +977,48 @@ mod tests {
         build_append_only_batch, build_table_info, splice_change_type_vector, splice_leader_epoch,
         splice_statistics_section, uncompressed_arrow_batch_config,
     };
-    fn lazy_file_batch(data: &[u8]) -> Result<LogRecordBatch> {
+    fn file_batch_for_scan(data: &[u8]) -> Result<LogRecordBatch> {
         let mut temporary = tempfile::NamedTempFile::new()?;
         temporary.write_all(&[0xFF; 7])?;
         temporary.write_all(data)?;
         let (file, path) = temporary.keep().map_err(|e| e.error)?;
         let mut batches = LogRecordsBatches::from_file(file, 7, path.clone())?;
-        let batch = batches.next_for_scan(false).unwrap()?;
+        let batch = batches.next_for_scan(false, |_| true).unwrap()?;
         drop(batches);
-        assert!(path.exists(), "pending batch must retain the file");
+        assert_eq!(path.exists(), batch.file.is_some());
         Ok(batch)
+    }
+
+    #[test]
+    fn small_file_batches_use_one_full_read_after_the_header() -> Result<()> {
+        let (row_type, data) = build_append_only_batch(&[(1, "a")]);
+        let context = ReadContext::with_projection_pushdown(
+            to_arrow_schema(&row_type)?,
+            Arc::new(row_type.project(&[0])?),
+            vec![0],
+            true,
+        )?;
+        let mut temporary = tempfile::NamedTempFile::new()?;
+        for size in [65_535, 65_536] {
+            let stats_len = size - data.len() - STATISTICS_LENGTH_LENGTH;
+            temporary.write_all(&splice_statistics_section(&data, &vec![0; stats_len]))?;
+        }
+        let (file, path) = temporary.keep().map_err(|e| e.error)?;
+        let mut batches = LogRecordsBatches::from_file(file, 0, path)?;
+        let small = batches.next_for_scan(false, |_| true).unwrap()?;
+        assert_eq!(small.records(&context)?.count(), 1);
+        assert_eq!(small.record_batch(&context)?.num_rows(), 1);
+        assert_eq!(batches.file_read_calls(), 2);
+        let bytes = batches.file_bytes_read();
+        let after_small = bytes.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(after_small, RECORD_BATCH_HEADER_SIZE + 65_535);
+
+        let large = batches.next_for_scan(false, |_| true).unwrap()?;
+        assert_eq!(large.records(&context)?.count(), 1);
+        assert_eq!(large.record_batch(&context)?.num_rows(), 1);
+        assert!(bytes.load(std::sync::atomic::Ordering::Relaxed) - after_small < 65_536);
+        assert!(batches.next_for_scan(false, |_| true).is_none());
+        Ok(())
     }
 
     #[test]
@@ -950,7 +1034,7 @@ mod tests {
         let stats = vec![0; 65536];
         let mut data =
             splice_statistics_section(&splice_change_type_vector(&data, &changes), &stats);
-        let batch = lazy_file_batch(&data)?;
+        let batch = file_batch_for_scan(&data)?;
         let records: Vec<_> = batch.records(&context)?.collect();
         assert_eq!(
             records.iter().map(|r| *r.change_type()).collect::<Vec<_>>(),
@@ -963,7 +1047,7 @@ mod tests {
 
         let offset = V1_RECORD_BATCH_HEADER_SIZE + stats.len();
         data[offset..].fill(99);
-        let batch = lazy_file_batch(&data)?;
+        let batch = file_batch_for_scan(&data)?;
         assert!(
             batch
                 .records(&context)
@@ -984,7 +1068,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_arrow_record_counts() -> Result<()> {
-        let (row_type, data) = build_append_only_batch(&[(1, "a"), (2, "b")]);
+        let (row_type, data) = build_append_only_batch(&[(1, &"a".repeat(64 * 1024)), (2, "b")]);
         let schema = to_arrow_schema(&row_type)?;
         let row_type = Arc::new(row_type);
         let contexts =
@@ -1022,7 +1106,7 @@ mod tests {
                 let v1 = splice_statistics_section(&bytes, &[0xAB; 8]);
                 let v2 = splice_leader_epoch(&v1, 7);
                 for bytes in [bytes, v1, v2] {
-                    let file_batch = lazy_file_batch(&bytes)?;
+                    let file_batch = file_batch_for_scan(&bytes)?;
                     for batch in [LogRecordBatch::new(Bytes::from(bytes)), file_batch] {
                         assert!(batch.is_valid(), "the checksum must not cause the failure");
                         for context in &contexts {
@@ -1064,8 +1148,9 @@ mod tests {
             bytes[CRC_OFFSET..CRC_OFFSET + CRC_LENGTH].copy_from_slice(&crc.to_le_bytes());
             let v1 = splice_statistics_section(&bytes, &[]);
             let v2 = splice_leader_epoch(&v1, 7);
-            for bytes in [bytes.clone(), v1, v2] {
-                let file_batch = lazy_file_batch(&bytes)?;
+            let with_statistics = splice_statistics_section(&bytes, &vec![0; 64 * 1024]);
+            for bytes in [bytes.clone(), v1, v2, with_statistics] {
+                let file_batch = file_batch_for_scan(&bytes)?;
                 for batch in [LogRecordBatch::new(Bytes::from(bytes)), file_batch] {
                     assert!(batch.is_valid());
                     assert_eq!(batch.next_log_offset(), 1);
