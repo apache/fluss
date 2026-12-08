@@ -1779,6 +1779,11 @@ public final class Replica {
     }
 
     public List<ByteArraySlice> prefixLookup(byte[] prefixKey) {
+        return prefixLookup(prefixKey, 0);
+    }
+
+    /** Returns the local prefix matches subject to the candidate limit. */
+    public List<ByteArraySlice> prefixLookup(byte[] prefixKey, int maxCandidates) {
         if (!isKvTable()) {
             throw new NonPrimaryKeyTableException(
                     "Try to do prefix lookup on a non primary key table: " + getTablePath());
@@ -1796,7 +1801,7 @@ public final class Replica {
                         }
                         checkNotNull(
                                 kvTablet, "KvTablet for the replica to get key shouldn't be null.");
-                        return kvTablet.prefixLookup(prefixKey);
+                        return kvTablet.prefixLookup(prefixKey, maxCandidates);
                     } catch (IOException e) {
                         String errorMsg =
                                 String.format(

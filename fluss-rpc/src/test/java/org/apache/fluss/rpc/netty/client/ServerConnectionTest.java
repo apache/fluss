@@ -47,6 +47,8 @@ import org.apache.fluss.rpc.messages.PbApiVersion;
 import org.apache.fluss.rpc.messages.PbLookupReqForBucket;
 import org.apache.fluss.rpc.messages.PbTableMetadata;
 import org.apache.fluss.rpc.messages.PbTablePath;
+import org.apache.fluss.rpc.messages.PrefixLookupRequest;
+import org.apache.fluss.rpc.messages.PrefixLookupResponse;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
 import org.apache.fluss.rpc.messages.ProduceLogResponse;
 import org.apache.fluss.rpc.messages.PutKvRequest;
@@ -90,6 +92,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.fluss.metrics.MetricNames.CLIENT_BYTES_IN_RATE_AVG;
 import static org.apache.fluss.metrics.MetricNames.CLIENT_BYTES_IN_RATE_TOTAL;
@@ -479,10 +482,12 @@ public class ServerConnectionTest {
         }
     }
 
-    @Test
-    void testRejectHistoricalWritesForOldServer() throws Exception {
+    @ParameterizedTest
+    @ValueSource(shorts = {0, 1})
+    void testRejectUnsupportedRequestsForOldServer(short prefixLookupVersion) throws Exception {
         nettyServer.close();
-        buildNettyServer(new OldWriteGatewayService());
+        OldVersionGatewayService oldServer = new OldVersionGatewayService(prefixLookupVersion);
+        buildNettyServer(oldServer);
 
         ServerConnection connection =
                 new ServerConnection(
@@ -522,6 +527,17 @@ public class ServerConnectionTest {
                     .isInstanceOf(UnsupportedVersionException.class)
                     .hasMessageContaining("require PRODUCE_LOG version 1 or newer")
                     .hasMessageContaining("negotiated version 0");
+
+            PrefixLookupRequest lookup = new PrefixLookupRequest().setTableId(1);
+            assertThat(connection.send(ApiKeys.PREFIX_LOOKUP, lookup).get())
+                    .isInstanceOf(PrefixLookupResponse.class);
+            assertThatThrownBy(
+                            () ->
+                                    connection
+                                            .send(ApiKeys.PREFIX_LOOKUP, lookup.setMaxCandidates(2))
+                                            .get())
+                    .hasCauseInstanceOf(UnsupportedVersionException.class);
+            assertThat(oldServer.prefixLookups).hasValue(1);
         } finally {
             connection.close().get();
         }
@@ -635,7 +651,14 @@ public class ServerConnectionTest {
         }
     }
 
-    private static class OldWriteGatewayService extends TestingTabletGatewayService {
+    private static class OldVersionGatewayService extends TestingTabletGatewayService {
+        private final short prefixLookupVersion;
+        private final AtomicInteger prefixLookups = new AtomicInteger();
+
+        private OldVersionGatewayService(short prefixLookupVersion) {
+            this.prefixLookupVersion = prefixLookupVersion;
+        }
+
         @Override
         public CompletableFuture<ApiVersionsResponse> apiVersions(ApiVersionsRequest request) {
             return super.apiVersions(request)
@@ -646,6 +669,8 @@ public class ServerConnectionTest {
                                         apiVersion.setMaxVersion(2);
                                     } else if (apiVersion.getApiKey() == ApiKeys.PRODUCE_LOG.id) {
                                         apiVersion.setMaxVersion(0);
+                                    } else if (apiVersion.getApiKey() == ApiKeys.PREFIX_LOOKUP.id) {
+                                        apiVersion.setMaxVersion(prefixLookupVersion);
                                     }
                                 }
                                 return response;
@@ -660,6 +685,12 @@ public class ServerConnectionTest {
         @Override
         public CompletableFuture<ProduceLogResponse> produceLog(ProduceLogRequest request) {
             return CompletableFuture.completedFuture(new ProduceLogResponse());
+        }
+
+        @Override
+        public CompletableFuture<PrefixLookupResponse> prefixLookup(PrefixLookupRequest request) {
+            prefixLookups.incrementAndGet();
+            return CompletableFuture.completedFuture(new PrefixLookupResponse());
         }
     }
 

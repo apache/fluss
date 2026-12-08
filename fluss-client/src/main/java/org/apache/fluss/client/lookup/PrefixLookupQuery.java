@@ -24,6 +24,8 @@ import org.apache.fluss.metadata.TablePath;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 
+import static org.apache.fluss.utils.Preconditions.checkArgument;
+
 /**
  * Class to represent a prefix lookup operation, it contains the table id, bucketNums and related
  * CompletableFuture.
@@ -31,15 +33,31 @@ import java.util.concurrent.CompletableFuture;
 @Internal
 public class PrefixLookupQuery extends AbstractLookupQuery<List<byte[]>> {
     private final CompletableFuture<List<byte[]>> future;
+    private final int maxCandidates;
 
     PrefixLookupQuery(
             TablePath tablePath, TableBucket tableBucket, byte[] prefixKey, int bucketCount) {
+        this(tablePath, tableBucket, prefixKey, bucketCount, 0);
+    }
+
+    PrefixLookupQuery(
+            TablePath tablePath,
+            TableBucket tableBucket,
+            byte[] prefixKey,
+            int bucketCount,
+            int maxCandidates) {
         super(tablePath, tableBucket, prefixKey, null, bucketCount);
+        checkArgument(maxCandidates >= 0, "maxCandidates must be nonnegative.");
         this.future = new CompletableFuture<>();
+        this.maxCandidates = maxCandidates;
     }
 
     PrefixLookupQuery(TablePath tablePath, TableBucket tableBucket, byte[] prefixKey) {
         this(tablePath, tableBucket, prefixKey, 0);
+    }
+
+    public int maxCandidates() {
+        return maxCandidates;
     }
 
     @Override

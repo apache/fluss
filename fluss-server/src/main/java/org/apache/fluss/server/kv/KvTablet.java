@@ -1326,6 +1326,12 @@ public final class KvTablet {
     }
 
     public List<ByteArraySlice> prefixLookup(byte[] prefixKey) throws IOException {
+        return prefixLookup(prefixKey, 0);
+    }
+
+    /** Returns the prefix matches subject to the candidate limit. */
+    public List<ByteArraySlice> prefixLookup(byte[] prefixKey, int maxCandidates)
+            throws IOException {
         try (RocksDBKv.PrefixLookup lookup =
                 inReadLock(
                         kvLock,
@@ -1335,7 +1341,7 @@ public final class KvTablet {
                             }
                             return rocksDBKv.openPrefixLookup(prefixKey);
                         })) {
-            return toValueBodySlices(lookup.readAll());
+            return toValueBodySlices(lookup.readAll(maxCandidates));
         }
     }
 

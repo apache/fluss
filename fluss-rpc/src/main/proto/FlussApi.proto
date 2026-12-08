@@ -333,6 +333,11 @@ message LookupResponse {
 message PrefixLookupRequest {
   required int64 table_id = 1;
   repeated PbPrefixLookupReqForBucket buckets_req = 2;
+  // Per-prefix positive candidate limit (v2). An absent limit means unbounded.
+  // If any prefix in a bucket batch exceeds the limit, the entire bucket batch
+  // returns LOOKUP_LIMIT_EXCEEDED with no partial results. Other buckets are
+  // handled independently.
+  optional int32 max_candidates = 3;
 }
 
 message PrefixLookupResponse {
