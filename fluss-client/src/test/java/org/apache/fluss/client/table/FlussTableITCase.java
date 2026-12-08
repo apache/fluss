@@ -28,6 +28,7 @@ import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.scanner.log.ScanRecords;
 import org.apache.fluss.client.table.writer.AppendWriter;
 import org.apache.fluss.client.table.writer.DeleteResult;
+import org.apache.fluss.client.table.writer.RetractResult;
 import org.apache.fluss.client.table.writer.TableWriter;
 import org.apache.fluss.client.table.writer.UpsertResult;
 import org.apache.fluss.client.table.writer.UpsertWriter;
@@ -2222,7 +2223,7 @@ class FlussTableITCase extends ClientToServerITCaseBase {
 
     @Test
     void testRetractAppliesSum() throws Exception {
-        TablePath tablePath = TablePath.of("test_db_1", "test_retract_sum_table");
+        TablePath tablePath = tableNames.tablePath("test_db_1", "test_retract_sum_table");
         createTable(tablePath, aggSumTableDescriptor(), false);
 
         try (Table table = conn.getTable(tablePath)) {
@@ -2251,8 +2252,30 @@ class FlussTableITCase extends ClientToServerITCaseBase {
     }
 
     @Test
+    void testJavaWriterKeepsTypedBatchesAfterFirstRetract() throws Exception {
+        TablePath path = tableNames.tablePath("test_db_1", "retract_sticky_batch");
+        createTable(path, aggSumTableDescriptor(), false);
+        Configuration config = new Configuration(clientConf);
+        config.set(ConfigOptions.CLIENT_WRITER_BATCH_TIMEOUT, Duration.ofMinutes(1));
+
+        try (Connection connection = ConnectionFactory.createConnection(config);
+                Table table = connection.getTable(path)) {
+            UpsertWriter writer = table.newUpsert().createWriter();
+            CompletableFuture<?> first = writer.retract(row(1, 2L));
+            writer.flush();
+            first.get();
+
+            CompletableFuture<UpsertResult> upsert = writer.upsert(row(1, 10L));
+            CompletableFuture<RetractResult> retract = writer.retract(row(1, 3L));
+            writer.flush();
+            long offset = upsert.get().getLogEndOffset();
+            assertThat(retract.get().getLogEndOffset()).isEqualTo(offset);
+        }
+    }
+
+    @Test
     void testOverwriteWriterRejectsRetractBeforeEnqueue() throws Exception {
-        TablePath path = TablePath.of("test_db_1", "overwrite_retract");
+        TablePath path = tableNames.tablePath("test_db_1", "overwrite_retract");
         createTable(path, aggSumTableDescriptor(), false);
         try (Table table = conn.getTable(path)) {
             UpsertWriter writer = table.newUpsert().mergeMode(MergeMode.OVERWRITE).createWriter();
@@ -2269,7 +2292,7 @@ class FlussTableITCase extends ClientToServerITCaseBase {
 
     @Test
     void testMergeMapRetractMissingKeyProducesNoUpdate() throws Exception {
-        TablePath path = TablePath.of("test_db_1", "merge_map_missing_key");
+        TablePath path = tableNames.tablePath("test_db_1", "merge_map_missing_key");
         Schema schema =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
@@ -2340,7 +2363,7 @@ class FlussTableITCase extends ClientToServerITCaseBase {
 
     @Test
     void testRetractArithmeticFailureIdentifiesRecord() throws Exception {
-        TablePath tablePath = TablePath.of("test_db_1", "test_retract_arithmetic_failure");
+        TablePath tablePath = tableNames.tablePath("test_db_1", "test_retract_arithmetic_failure");
         Schema schema =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
@@ -2380,7 +2403,7 @@ class FlussTableITCase extends ClientToServerITCaseBase {
 
     @Test
     void testRetractHonorsPersistedFieldIgnoreRule() throws Exception {
-        TablePath tablePath = TablePath.of("test_db_1", "test_retract_ignore_field");
+        TablePath tablePath = tableNames.tablePath("test_db_1", "test_retract_ignore_field");
         Schema schema =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
@@ -2409,7 +2432,8 @@ class FlussTableITCase extends ClientToServerITCaseBase {
     @ParameterizedTest
     @ValueSource(strings = {"compacted", "indexed"})
     void testProductCollectAndMergeMapRetract(String kvFormat) throws Exception {
-        TablePath tablePath = TablePath.of("test_db_1", "retract_product_collections_" + kvFormat);
+        TablePath tablePath =
+                tableNames.tablePath("test_db_1", "retract_product_collections_" + kvFormat);
         Schema schema =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
@@ -2464,7 +2488,7 @@ class FlussTableITCase extends ClientToServerITCaseBase {
 
     @Test
     void testRetractRequiresIdempotentWriter() throws Exception {
-        TablePath tablePath = TablePath.of("test_db_1", "test_retract_idempotence_table");
+        TablePath tablePath = tableNames.tablePath("test_db_1", "test_retract_idempotence_table");
         createTable(tablePath, aggSumTableDescriptor(), false);
 
         Configuration nonIdempotentConf = new Configuration(clientConf);
@@ -2482,7 +2506,7 @@ class FlussTableITCase extends ClientToServerITCaseBase {
 
     @Test
     void testRetractOnNonAggregationTableThrows() throws Exception {
-        TablePath tablePath = TablePath.of("test_db_1", "test_retract_non_agg_table");
+        TablePath tablePath = tableNames.tablePath("test_db_1", "test_retract_non_agg_table");
         Schema schema =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())

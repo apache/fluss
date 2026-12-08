@@ -17,12 +17,16 @@
 
 package org.apache.fluss.record;
 
+import org.apache.fluss.exception.InvalidKvMutationException;
+import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.memory.UnmanagedPagedOutputView;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.row.TestInternalRowGenerator;
 import org.apache.fluss.row.compacted.CompactedRow;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -127,6 +131,23 @@ class DefaultKvRecordBatchTest extends KvTestBase {
         }
         assertThatThrownBy(() -> MutationType.fromValue((byte) 3))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"20, 1", "3, 2", "2, 128"})
+    void testTypedRecordRejectsOutOfBoundsLengths(int bodyLength, int keyLength) {
+        MemorySegment segment = MemorySegment.allocateHeapMemory(7);
+        segment.putInt(0, bodyLength);
+        segment.put(4, MutationType.DELETE.getValue());
+        segment.put(5, (byte) keyLength);
+        KvRecordReadContext context =
+                KvRecordReadContext.createReadContext(
+                        KvFormat.COMPACTED, new TestingSchemaGetter(1, DATA1_SCHEMA));
+        assertThatThrownBy(
+                        () ->
+                                DefaultKvRecord.readFromWithMutationType(
+                                        segment, 0, segment.size(), schemaId, context))
+                .isInstanceOf(InvalidKvMutationException.class);
     }
 
     @Test

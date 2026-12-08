@@ -214,8 +214,7 @@ class FlussSinkBuilderTest {
                         new OrderSerializationSchema(),
                         true,
                         null,
-                        false,
-                        null);
+                        false);
 
         writerBuilder.addPreWriteTopology(input);
 
@@ -248,8 +247,7 @@ class FlussSinkBuilderTest {
                             new OrderSerializationSchema(),
                             true,
                             null,
-                            false,
-                            null);
+                            false);
 
             assertThatThrownBy(() -> writerBuilder.addPreWriteTopology(input))
                     .isInstanceOf(IllegalArgumentException.class)

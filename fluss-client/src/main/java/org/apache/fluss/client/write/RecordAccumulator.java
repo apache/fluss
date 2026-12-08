@@ -1135,10 +1135,7 @@ public final class RecordAccumulator {
                         writeRecord.getTargetColumns(),
                         writeRecord.getMergeMode(),
                         isHistoricalPartition,
-                        // Only RETRACT starts a batch with mutation types. Ordinary upsert/delete
-                        // records start batches without this attribute for compatibility with
-                        // older servers, but may join a batch that already carries mutation types.
-                        writeRecord.isRetract(),
+                        writeRecord.useMutationType(),
                         clock.milliseconds());
 
             case ARROW_LOG:

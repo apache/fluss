@@ -60,6 +60,8 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
     /** Whether this table supports retract (only AGGREGATION merge engine). */
     private final boolean supportsRetract;
 
+    private boolean useMutationType;
+
     UpsertWriterImpl(
             TablePath tablePath,
             TableInfo tableInfo,
@@ -74,7 +76,18 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
             @Nullable int[] partialUpdateColumns,
             WriterClient writerClient,
             MergeMode mergeMode) {
+        this(tablePath, tableInfo, partialUpdateColumns, writerClient, mergeMode, false);
+    }
+
+    UpsertWriterImpl(
+            TablePath tablePath,
+            TableInfo tableInfo,
+            @Nullable int[] partialUpdateColumns,
+            WriterClient writerClient,
+            MergeMode mergeMode,
+            boolean useMutationType) {
         super(tablePath, tableInfo, writerClient);
+        this.useMutationType = useMutationType;
         RowType rowType = tableInfo.getRowType();
         sanityCheck(
                 rowType,
@@ -190,7 +203,8 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
                         bucketKey,
                         writeFormat,
                         targetColumns,
-                        mergeMode);
+                        mergeMode,
+                        useMutationType);
         return sendWithResult(record, UpsertResult::new);
     }
 
@@ -214,7 +228,8 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
                         bucketKey,
                         writeFormat,
                         targetColumns,
-                        mergeMode);
+                        mergeMode,
+                        useMutationType);
         return sendWithResult(record, DeleteResult::new);
     }
 
@@ -239,6 +254,7 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
                             + "retry correctness. Please enable 'client.writer.enable-idempotence'.");
         }
         checkFieldCount(row);
+        useMutationType = true;
         byte[] key = primaryKeyEncoder.encodeKey(row);
         byte[] bucketKey = bucketCalculator.encodeKey(row, key);
         WriteRecord record =

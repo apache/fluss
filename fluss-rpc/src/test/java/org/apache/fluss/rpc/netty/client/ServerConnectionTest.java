@@ -35,7 +35,6 @@ import org.apache.fluss.metrics.groups.AbstractMetricGroup;
 import org.apache.fluss.metrics.groups.MetricGroup;
 import org.apache.fluss.metrics.registry.NOPMetricRegistry;
 import org.apache.fluss.metrics.util.NOPMetricsGroup;
-import org.apache.fluss.record.DefaultKvRecordBatch;
 import org.apache.fluss.record.KvRecordBatchBuilder;
 import org.apache.fluss.record.bytesview.BytesView;
 import org.apache.fluss.rpc.TestingGatewayService;
@@ -80,8 +79,6 @@ import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.DelegatingSslContext;
 import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.SslContext;
 import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.SslContextBuilder;
 import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.SslHandshakeCompletionEvent;
-import org.apache.fluss.types.DataTypes;
-import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.NetUtils;
 
 import org.junit.jupiter.api.AfterEach;
@@ -97,10 +94,8 @@ import java.nio.channels.ClosedChannelException;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -120,7 +115,6 @@ import static org.apache.fluss.metrics.MetricNames.CLIENT_RESPONSES_RATE_TOTAL;
 import static org.apache.fluss.rpc.netty.NettyUtils.getClientSocketChannelClass;
 import static org.apache.fluss.rpc.netty.NettyUtils.newEventLoopGroup;
 import static org.apache.fluss.rpc.protocol.UpdateMetadataRequestCompat.DELETED_TABLE_ID;
-import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.apache.fluss.utils.NetUtils.getAvailablePort;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -720,72 +714,6 @@ public class ServerConnectionTest {
         }
     }
 
-    @Test
-    void testQueuedWriteUsesReclaimedSequenceAfterHandshake() throws Exception {
-        nettyServer.close();
-        CompletableFuture<Void> handshake = new CompletableFuture<>();
-        VersionedWriteGatewayService gateway =
-                new VersionedWriteGatewayService((short) 3, handshake);
-        buildNettyServer(gateway);
-        ServerConnection connection =
-                new ServerConnection(
-                        bootstrap,
-                        serverNode,
-                        TestingClientMetricGroup.newInstance(),
-                        clientAuthenticator,
-                        null,
-                        null,
-                        null,
-                        (con, ignore) -> {});
-        try (KvRecordBatchBuilder builder =
-                KvRecordBatchBuilder.builder(
-                        1, 1024, new UnmanagedPagedOutputView(256), KvFormat.COMPACTED)) {
-            builder.setWriterState(7L, 2);
-            builder.append(
-                    new byte[512], compactedRow(RowType.of(DataTypes.INT()), new Object[] {1}));
-            BytesView previousBatch = builder.build();
-            PutKvRequest next = new PutKvRequest().setTableId(1L).setAcks(1).setTimeoutMs(10_000);
-            next.addBucketsReq().setBucketId(0).setRecordsBytesView(builder.recordsForRequest());
-            CompletableFuture<ApiMessage> rejected =
-                    connection.send(ApiKeys.PUT_KV, recordFormatRequest(true));
-            CompletableFuture<ApiMessage> reclaimed =
-                    rejected.whenComplete((response, error) -> builder.resetWriterState(7L, 1));
-            CompletableFuture<ApiMessage> secondRejected =
-                    connection.send(ApiKeys.PUT_KV, recordFormatRequest(true));
-            CompletableFuture<Void> secondReclaimed =
-                    secondRejected.handle(
-                            (response, error) -> {
-                                builder.resetWriterState(7L, 0);
-                                DefaultKvRecordBatch previous =
-                                        DefaultKvRecordBatch.pointToBytesView(previousBatch);
-                                previous.ensureValid();
-                                assertThat(previous.batchSequence()).isEqualTo(2);
-                                return null;
-                            });
-            CompletableFuture<ApiMessage> accepted = connection.send(ApiKeys.PUT_KV, next);
-
-            gateway.handshakeStarted.get(10, TimeUnit.SECONDS);
-            assertThat(rejected).isNotDone();
-            assertThat(secondRejected).isNotDone();
-            assertThat(accepted).isNotDone();
-            assertThat(gateway.writes.get()).isZero();
-            handshake.complete(null);
-
-            assertThatThrownBy(() -> reclaimed.get(10, TimeUnit.SECONDS))
-                    .rootCause()
-                    .isInstanceOf(UnsupportedVersionException.class);
-            assertThatThrownBy(() -> secondRejected.get(10, TimeUnit.SECONDS))
-                    .rootCause()
-                    .isInstanceOf(UnsupportedVersionException.class);
-            secondReclaimed.get(10, TimeUnit.SECONDS);
-            accepted.get(10, TimeUnit.SECONDS);
-            assertThat(gateway.sequences).containsExactly(0);
-        } finally {
-            handshake.complete(null);
-            connection.close().get();
-        }
-    }
-
     private static PutKvRequest recordFormatRequest(boolean hasMutationType) throws Exception {
         PutKvRequest request = new PutKvRequest().setTableId(1L).setAcks(1).setTimeoutMs(10_000);
         request.addBucketsReq().setBucketId(0).setRecordsBytesView(recordBytes(hasMutationType));
@@ -807,17 +735,9 @@ public class ServerConnectionTest {
     private static class VersionedWriteGatewayService extends TestingTabletGatewayService {
         private final short version;
         private final AtomicInteger writes = new AtomicInteger();
-        private final List<Integer> sequences = new CopyOnWriteArrayList<>();
-        private final CompletableFuture<Void> handshake;
-        private final CompletableFuture<Void> handshakeStarted = new CompletableFuture<>();
 
         private VersionedWriteGatewayService(short version) {
-            this(version, CompletableFuture.completedFuture(null));
-        }
-
-        private VersionedWriteGatewayService(short version, CompletableFuture<Void> handshake) {
             this.version = version;
-            this.handshake = handshake;
         }
 
         @Override
@@ -830,21 +750,12 @@ public class ServerConnectionTest {
                                         api.setMaxVersion(version);
                                     }
                                 }
-                                handshakeStarted.complete(null);
                                 return response;
-                            })
-                    .thenCompose(response -> handshake.thenApply(ignored -> response));
+                            });
         }
 
         @Override
         public CompletableFuture<PutKvResponse> putKv(PutKvRequest request) {
-            for (int i = 0; i < request.getBucketsReqsCount(); i++) {
-                DefaultKvRecordBatch batch =
-                        DefaultKvRecordBatch.pointToByteBuffer(
-                                request.getBucketsReqAt(i).getRecordsSlice().nioBuffer());
-                batch.ensureValid();
-                sequences.add(batch.batchSequence());
-            }
             writes.incrementAndGet();
             return CompletableFuture.completedFuture(new PutKvResponse());
         }

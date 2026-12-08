@@ -244,8 +244,7 @@ public class FlussSinkBuilder<InputT> {
                             serializationSchema,
                             enableUndoRecovery,
                             producerId,
-                            enableRetract,
-                            null);
+                            enableRetract);
         } else {
             LOG.info("Initializing Fluss append sink writer ...");
             writerBuilder =

@@ -74,11 +74,38 @@ public final class WriteRecord {
             WriteFormat writeFormat,
             @Nullable int[] targetColumns,
             MergeMode mergeMode) {
+        return forUpsert(
+                tableInfo,
+                tablePath,
+                row,
+                key,
+                bucketKey,
+                writeFormat,
+                targetColumns,
+                mergeMode,
+                false);
+    }
+
+    /** Creates an upsert with the writer's KV batch format. */
+    public static WriteRecord forUpsert(
+            TableInfo tableInfo,
+            PhysicalTablePath tablePath,
+            BinaryRow row,
+            byte[] key,
+            byte[] bucketKey,
+            WriteFormat writeFormat,
+            @Nullable int[] targetColumns,
+            MergeMode mergeMode,
+            boolean useMutationType) {
         checkNotNull(row, "row must not be null");
         checkNotNull(key, "key must not be null");
         checkNotNull(bucketKey, "bucketKey must not be null");
         checkArgument(writeFormat.isKv(), "writeFormat must be a KV format");
-        int estimatedSizeInBytes = DefaultKvRecord.sizeOf(key, row) + RECORD_BATCH_HEADER_SIZE;
+        int estimatedSizeInBytes =
+                (useMutationType
+                                ? DefaultKvRecord.sizeOfWithMutationType(key, row)
+                                : DefaultKvRecord.sizeOf(key, row))
+                        + RECORD_BATCH_HEADER_SIZE;
         return new WriteRecord(
                 tableInfo,
                 tablePath,
@@ -88,7 +115,9 @@ public final class WriteRecord {
                 writeFormat,
                 targetColumns,
                 estimatedSizeInBytes,
-                mergeMode);
+                mergeMode,
+                false,
+                useMutationType);
     }
 
     /**
@@ -120,6 +149,7 @@ public final class WriteRecord {
                 targetColumns,
                 estimatedSizeInBytes,
                 mergeMode,
+                true,
                 true);
     }
 
@@ -150,10 +180,28 @@ public final class WriteRecord {
             WriteFormat writeFormat,
             @Nullable int[] targetColumns,
             MergeMode mergeMode) {
+        return forDelete(
+                tableInfo, tablePath, key, bucketKey, writeFormat, targetColumns, mergeMode, false);
+    }
+
+    /** Creates a delete with the writer's KV batch format. */
+    public static WriteRecord forDelete(
+            TableInfo tableInfo,
+            PhysicalTablePath tablePath,
+            byte[] key,
+            byte[] bucketKey,
+            WriteFormat writeFormat,
+            @Nullable int[] targetColumns,
+            MergeMode mergeMode,
+            boolean useMutationType) {
         checkNotNull(key, "key must not be null");
         checkNotNull(bucketKey, "key must not be null");
         checkArgument(writeFormat.isKv(), "writeFormat must be a KV format");
-        int estimatedSizeInBytes = DefaultKvRecord.sizeOf(key, null) + RECORD_BATCH_HEADER_SIZE;
+        int estimatedSizeInBytes =
+                (useMutationType
+                                ? DefaultKvRecord.sizeOfWithMutationType(key, null)
+                                : DefaultKvRecord.sizeOf(key, null))
+                        + RECORD_BATCH_HEADER_SIZE;
         return new WriteRecord(
                 tableInfo,
                 tablePath,
@@ -163,7 +211,9 @@ public final class WriteRecord {
                 writeFormat,
                 targetColumns,
                 estimatedSizeInBytes,
-                mergeMode);
+                mergeMode,
+                false,
+                useMutationType);
     }
 
     /** Create a write record for append operation for indexed format. */
@@ -255,6 +305,7 @@ public final class WriteRecord {
     private final MergeMode mergeMode;
 
     private final boolean retract;
+    private final boolean useMutationType;
 
     private WriteRecord(
             TableInfo tableInfo,
@@ -276,6 +327,7 @@ public final class WriteRecord {
                 targetColumns,
                 estimatedSizeInBytes,
                 mergeMode,
+                false,
                 false);
     }
 
@@ -289,7 +341,8 @@ public final class WriteRecord {
             @Nullable int[] targetColumns,
             int estimatedSizeInBytes,
             MergeMode mergeMode,
-            boolean retract) {
+            boolean retract,
+            boolean useMutationType) {
         this.tableInfo = tableInfo;
         this.physicalTablePath = physicalTablePath;
         this.key = key;
@@ -300,6 +353,7 @@ public final class WriteRecord {
         this.estimatedSizeInBytes = estimatedSizeInBytes;
         this.mergeMode = mergeMode;
         this.retract = retract;
+        this.useMutationType = useMutationType;
     }
 
     public PhysicalTablePath getPhysicalTablePath() {
@@ -343,6 +397,11 @@ public final class WriteRecord {
     /** Returns whether this write retracts a contribution. */
     public boolean isRetract() {
         return retract;
+    }
+
+    /** Returns whether this record starts a batch carrying mutation types. */
+    public boolean useMutationType() {
+        return useMutationType;
     }
 
     /**

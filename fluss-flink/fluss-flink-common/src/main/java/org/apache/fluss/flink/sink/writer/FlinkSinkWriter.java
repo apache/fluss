@@ -119,12 +119,17 @@ public abstract class FlinkSinkWriter<InputT> implements SinkWriter<InputT> {
         try {
             this.serializationSchema.open(
                     new SerializerInitContextImpl(
-                            table.getTableInfo().getRowType(), tableRowType, false));
+                            prepareWriteSchema(table.getTableInfo()), tableRowType, false));
         } catch (Exception e) {
             throw new FlussRuntimeException(e);
         }
 
         initMetrics();
+    }
+
+    /** Selects the writing schema used to initialize the serializer and writer. */
+    protected org.apache.fluss.types.RowType prepareWriteSchema(TableInfo currentTable) {
+        return currentTable.getRowType();
     }
 
     protected void initMetrics() {

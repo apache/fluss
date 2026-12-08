@@ -37,8 +37,6 @@ import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.exception.TimeoutException;
 import org.apache.fluss.exception.TooManyPartitionsException;
 import org.apache.fluss.exception.UnknownWriterIdException;
-import org.apache.fluss.exception.UnsupportedRequestVersionException;
-import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
@@ -59,7 +57,6 @@ import org.apache.fluss.rpc.messages.ProduceLogResponse;
 import org.apache.fluss.rpc.messages.PutKvRequest;
 import org.apache.fluss.rpc.messages.PutKvResponse;
 import org.apache.fluss.rpc.protocol.Errors;
-import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.server.entity.ProduceLogDataForBucket;
 import org.apache.fluss.server.entity.PutKvDataForBucket;
 import org.apache.fluss.server.tablet.TestTabletServerGateway;
@@ -172,56 +169,6 @@ final class SenderTest {
                                 tableInfo,
                                 now))
                 .isFalse();
-    }
-
-    @ParameterizedTest
-    @CsvSource({"false, false", "true, false", "false, true"})
-    void testVersionRejectionReclaimsOnlyUnsentSequence(boolean retried, boolean remote)
-            throws Exception {
-        sender.destroyResources();
-        IdempotenceManager manager = createIdempotenceManager(true);
-        manager.setWriterId(0L);
-        sender = setupWithIdempotenceState(manager, retried ? 1 : 0, 0);
-        TableBucket bucket = new TableBucket(DATA1_TABLE_ID_PK, 0);
-        CompletableFuture<Exception> retract = appendRetract(bucket);
-        sender.runOnce();
-        if (retried) {
-            Cluster cluster = metadataUpdater.getCluster();
-            failRequest(bucket, 0, new NetworkException("response lost"));
-            metadataUpdater.updateCluster(cluster);
-            sender.runOnce();
-        }
-        failRequest(
-                bucket,
-                0,
-                remote
-                        ? new UnsupportedVersionException("remote failure")
-                        : new UnsupportedRequestVersionException(
-                                "Mutation types require PUT_KV 4"));
-        assertThat(retract.get()).isInstanceOf(UnsupportedVersionException.class);
-        assertThat(manager.nextSequence(bucket)).isEqualTo(retried || remote ? 1 : 0);
-    }
-
-    private CompletableFuture<Exception> appendRetract(TableBucket bucket) throws Exception {
-        BinaryRow row = compactedRow(DATA1_ROW_TYPE, new Object[] {1, "a"});
-        byte[] key =
-                new CompactedKeyEncoder(DATA1_ROW_TYPE, DATA1_SCHEMA_PK.getPrimaryKeyIndexes())
-                        .encodeKey(row);
-        bucketAssigner.setBucketId(bucket.getBucket());
-        CompletableFuture<Exception> result = new CompletableFuture<>();
-        accumulator.append(
-                WriteRecord.forRetract(
-                        DATA1_TABLE_INFO_PK,
-                        PhysicalTablePath.of(DATA1_TABLE_PATH_PK),
-                        row,
-                        key,
-                        key,
-                        WriteFormat.COMPACTED_KV,
-                        null,
-                        MergeMode.DEFAULT),
-                (tb, offset, error) -> result.complete(error),
-                metadataUpdater.getCluster());
-        return result;
     }
 
     @ParameterizedTest

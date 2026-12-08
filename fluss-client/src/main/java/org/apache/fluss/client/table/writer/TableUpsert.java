@@ -17,6 +17,7 @@
 
 package org.apache.fluss.client.table.writer;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.client.write.WriterClient;
 import org.apache.fluss.metadata.MergeEngineType;
 import org.apache.fluss.metadata.TableInfo;
@@ -32,6 +33,17 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /** API for configuring and creating {@link UpsertWriter}. */
 public class TableUpsert implements Upsert {
+
+    /** Creates a writer whose first KV batch carries mutation types. */
+    @Internal
+    public static UpsertWriter createRetractableWriter(
+            TablePath tablePath,
+            TableInfo tableInfo,
+            WriterClient writerClient,
+            @Nullable int[] targetColumns) {
+        return new UpsertWriterImpl(
+                tablePath, tableInfo, targetColumns, writerClient, MergeMode.DEFAULT, true);
+    }
 
     private final TablePath tablePath;
     private final TableInfo tableInfo;

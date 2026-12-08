@@ -49,6 +49,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -88,6 +89,26 @@ class FieldCollectionAggregatorTest {
         BinaryValue result =
                 merger.retract(stored, value(schema, format, GenericMap.of(reordered, 123)));
         assertThat(result.row.getMap(1).size()).isZero();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testMergeMapRetractCannotMatchTheSameNestedEntryTwice(boolean arrayKeys) {
+        DataType keyType = arrayKeys ? DataTypes.ARRAY(DataTypes.INT()) : DataTypes.INT();
+        MapType nestedType = DataTypes.MAP(keyType, DataTypes.INT());
+        Schema schema =
+                schema(DataTypes.MAP(nestedType, DataTypes.INT()), AggFunctions.MERGE_MAP());
+        KvFormat format = KvFormat.COMPACTED;
+        AggregateRowMerger merger = merger(schema, format);
+        Object one = arrayKeys ? GenericArray.of(1) : 1;
+        Object two = arrayKeys ? GenericArray.of(2) : 2;
+        InternalMap repeated = new ColumnarMap(GenericArray.of(one, one), GenericArray.of(10, 10));
+        InternalMap distinct = new ColumnarMap(GenericArray.of(one, two), GenericArray.of(10, 20));
+        BinaryValue a = value(schema, format, GenericMap.of(repeated, 123));
+        BinaryValue b = value(schema, format, GenericMap.of(distinct, 123));
+
+        assertThat(merger.retract(a, b).row.getMap(1).size()).isOne();
+        assertThat(merger.retract(b, a).row.getMap(1).size()).isOne();
     }
 
     @ParameterizedTest

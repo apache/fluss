@@ -194,6 +194,8 @@ public class DefaultKvRecordBatch implements KvRecordBatch {
             return Collections.emptyIterator();
         }
         final boolean hasMutationType = hasMutationType();
+        final int batchEnd =
+                hasMutationType ? position + Math.min(sizeInBytes(), segment.size() - position) : 0;
 
         return new KvRecordIterator() {
             final short schemaId = schemaId();
@@ -206,7 +208,7 @@ public class DefaultKvRecordBatch implements KvRecordBatch {
                 if (hasMutationType) {
                     kvRecord =
                             DefaultKvRecord.readFromWithMutationType(
-                                    segment, position, schemaId, readContext);
+                                    segment, position, batchEnd - position, schemaId, readContext);
                 } else {
                     kvRecord = DefaultKvRecord.readFrom(segment, position, schemaId, readContext);
                 }

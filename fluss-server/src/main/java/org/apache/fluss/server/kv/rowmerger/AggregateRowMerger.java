@@ -25,6 +25,7 @@ import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.record.BinaryValue;
 import org.apache.fluss.row.BinaryRow;
+import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.RowEncoder;
 import org.apache.fluss.server.kv.rowmerger.aggregate.AggregateFieldsProcessor;
 import org.apache.fluss.server.kv.rowmerger.aggregate.AggregationContext;
@@ -166,6 +167,11 @@ public class AggregateRowMerger implements RetractRowMerger {
     @Override
     public DeleteBehavior deleteBehavior() {
         return deleteBehavior;
+    }
+
+    @Override
+    public boolean targetRowsEqual(InternalRow before, InternalRow after) {
+        return contextCache.getContext(targetSchemaId).rowsEqual(before, after);
     }
 
     @Override
@@ -458,6 +464,11 @@ public class AggregateRowMerger implements RetractRowMerger {
         @Override
         public DeleteBehavior deleteBehavior() {
             return deleteBehavior;
+        }
+
+        @Override
+        public boolean targetRowsEqual(InternalRow before, InternalRow after) {
+            return contextCache.getContext(targetSchemaId).rowsEqual(before, after);
         }
 
         @Override
