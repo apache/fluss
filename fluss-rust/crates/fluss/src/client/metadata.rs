@@ -30,7 +30,6 @@ use parking_lot::{Mutex, MutexGuard, RwLock};
 use rand::seq::SliceRandom;
 use std::collections::HashSet;
 use std::future::Future;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -79,23 +78,27 @@ impl Metadata {
             .send_modify(|v| *v = v.wrapping_add(1));
     }
 
+    /// Checks that `bootstrap` resolves, and keeps its host name: TLS checks the server
+    /// certificate against the name the user configured. The transport resolves the name again
+    /// when it connects.
     async fn resolve_bootstrap(bootstrap: &str) -> Result<ServerNode> {
-        let addrs =
-            tokio::net::lookup_host(bootstrap)
-                .await
-                .map_err(|e| Error::IllegalArgument {
-                    message: format!("Invalid bootstrap address '{bootstrap}': {e}"),
-                })?;
-
-        // Prefer IPv4 addresses; if none are available, fall back to the first IPv6.
-        let addr = addrs
-            .min_by_key(SocketAddr::is_ipv6)
+        let invalid = |reason: String| Error::IllegalArgument {
+            message: format!("Invalid bootstrap address '{bootstrap}': {reason}"),
+        };
+        let addr = tokio::net::lookup_host(bootstrap)
+            .await
+            .map_err(|e| invalid(e.to_string()))?
+            .next()
             .ok_or_else(|| Error::IllegalArgument {
                 message: format!("Unable to resolve bootstrap address '{bootstrap}'"),
             })?;
+        let (host, _) = bootstrap
+            .rsplit_once(':')
+            .ok_or_else(|| invalid("missing port".to_string()))?;
+        let host = host.trim_start_matches('[').trim_end_matches(']');
         Ok(ServerNode::new(
             -1,
-            addr.ip().to_string(),
+            host.to_string(),
             addr.port().into(),
             ServerType::Unknown,
         ))
@@ -1411,10 +1414,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolves_bootstrap_hostnames_and_prefers_ipv4() {
+    async fn bootstrap_keeps_the_configured_host_name() {
         for (address, host) in [
             ("127.0.0.1:8080", "127.0.0.1"),
-            ("localhost:8080", "127.0.0.1"),
+            ("localhost:8080", "localhost"),
             ("[::1]:8080", "::1"),
         ] {
             let node = Metadata::resolve_bootstrap(address).await.unwrap();

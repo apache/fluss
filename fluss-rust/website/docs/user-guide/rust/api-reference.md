@@ -37,13 +37,19 @@ Complete API reference for the Fluss Rust client.
 | `lookup_max_retries`                  | `i32`           | `i32::MAX`         | Maximum number of times a lookup is resent after a retriable error. Waiting for a bucket's leader is not a retry, so this is not a lookup timeout |
 | `lookup_retry_backoff_ms`             | `u64`           | `100`              | Initial delay in ms before a lookup that failed with a retriable error is resent, doubling with each retry of that lookup; also before a bucket without a known leader is refreshed again, doubling with each refresh of that bucket and shared by its lookups. ±20% jitter; `0` resends and refreshes immediately |
 | `lookup_retry_max_backoff_ms`         | `u64`           | `1000`             | Cap in ms for the lookup retry delay and the refresh delay of a bucket without a known leader, applied before jitter; must be >= `lookup_retry_backoff_ms` |
-| `connect_timeout_ms`                  | `u64`           | `15000`            | Connection establishment timeout in milliseconds, including TCP connect, API negotiation and SASL authentication |
+| `connect_timeout_ms`                  | `u64`           | `15000`            | Connection establishment timeout in milliseconds, including TCP connect, TLS handshake, API negotiation and authentication |
 | `connection_max_idle_time_ms`         | `u64`           | `600000` (10 min)  | Idle cached connections are closed after this many milliseconds, failing the requests still waiting on them with a retriable error; `0` disables closing idle connections |
-| `security_protocol`                   | `String`        | `"PLAINTEXT"`      | `PLAINTEXT` (default) or `sasl` for SASL auth                                        |
+| `security_protocol`                   | `String`        | `"PLAINTEXT"`      | `PLAINTEXT` (default), `sasl` for SASL auth, or `mTLS` to authenticate with the client certificate. Other values are rejected |
 | `security_sasl_mechanism`             | `String`        | `"PLAIN"`          | SASL mechanism (only `PLAIN` is supported)                                           |
 | `security_sasl_username`              | `String`        | (empty)            | SASL username (required when protocol is `sasl`)                                     |
 | `security_sasl_password`              | `String`        | (empty)            | SASL password (required when protocol is `sasl`)                                     |
 | `security_sasl_authorization_id`       | `Option<String>` | `None`            | SASL/PLAIN effective user; requires a server-side proxy grant. Unset or empty uses the authenticated user |
+| `security_ssl_enabled`                 | `bool`           | `false`           | Connect over TLS. Must match the server listener                                     |
+| `security_ssl_ca_path`                 | `Option<String>` | `None`            | PEM file with the CA certificates that sign the server certificates. Unset uses the system trust store |
+| `security_ssl_certificate_path`        | `Option<String>` | `None`            | PEM file with the client certificate chain, for mTLS. Set together with `security_ssl_key_path` |
+| `security_ssl_key_path`                | `Option<String>` | `None`            | PEM file with one unencrypted PKCS#8 client private key (`BEGIN PRIVATE KEY`), for mTLS |
+| `security_ssl_enabled_protocols`       | `String`         | `"TLSv1.2,TLSv1.3"` | Comma-separated TLS versions the client accepts: `TLSv1.2`, `TLSv1.3` or both     |
+| `security_ssl_endpoint_identification_algorithm` | `String` | `"https"`       | `https` checks that the server certificate is valid for the host name or IP address the client connects to. Empty skips that check; the certificate chain is still verified |
 
 ## `FlussConnection`
 

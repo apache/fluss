@@ -17,6 +17,7 @@
 
 use crate::rpc::api_key::ApiKey;
 use crate::rpc::api_version::ApiVersion;
+use crate::rpc::fluss_api_error::ApiError;
 use prost::DecodeError;
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,7 +35,7 @@ pub enum RpcError {
     #[error("Rpc Decode Error: {0}")]
     RpcDecodeError(#[from] DecodeError),
 
-    #[error("connection error")]
+    #[error("Connection error: {0}")]
     ConnectionError(String),
 
     #[error("IO Error: {0}")]
@@ -42,6 +43,9 @@ pub enum RpcError {
 
     #[error("Connection is poisoned: {0}")]
     Poisoned(Arc<RpcError>),
+
+    #[error("Server failed the connection: {0}")]
+    ServerFailure(ApiError),
 
     #[error("Connection closed after {0:?} without reads or writes")]
     IdleConnectionClosed(Duration),
@@ -58,6 +62,15 @@ pub enum RpcError {
 }
 
 impl RpcError {
+    /// The error the server failed the connection with, if any.
+    pub(crate) fn server_failure(&self) -> Option<&ApiError> {
+        match self {
+            Self::Poisoned(cause) => cause.server_failure(),
+            Self::ServerFailure(error) => Some(error),
+            _ => None,
+        }
+    }
+
     /// A broken transport can be retried on a new connection. Invalid frames or
     /// undecodable responses do not become valid by rediscovering the endpoint.
     pub(crate) fn is_transport_failure(&self) -> bool {
