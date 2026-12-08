@@ -819,7 +819,9 @@ public class ConfigOptions {
                     .stringType()
                     .noDefaultValue()
                     .withDescription(
-                            "PEM file with the private key of `security.ssl.certificate.path`.");
+                            "PEM file with the private key of `security.ssl.certificate.path`, as "
+                                    + "an unencrypted RSA or EC key in PKCS#8 format "
+                                    + "(`BEGIN PRIVATE KEY`).");
 
     public static final ConfigOption<String> SERVER_SSL_CA_PATH =
             key("security.ssl.ca.path")
@@ -1871,7 +1873,8 @@ public class ConfigOptions {
                     .noDefaultValue()
                     .withDescription(
                             "PEM file with the private key of "
-                                    + "`client.security.ssl.certificate.path`.");
+                                    + "`client.security.ssl.certificate.path`, as an unencrypted "
+                                    + "RSA or EC key in PKCS#8 format (`BEGIN PRIVATE KEY`).");
 
     public static final ConfigOption<String> CLIENT_SSL_CA_PATH =
             key("client.security.ssl.ca.path")

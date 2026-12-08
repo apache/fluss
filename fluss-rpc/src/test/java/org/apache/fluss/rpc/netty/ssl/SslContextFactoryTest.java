@@ -1206,7 +1206,7 @@ class SslContextFactoryTest {
         assertThat(storeConfig.describeFiles())
                 .isEqualTo(
                         String.format(
-                                "the keystore '%s' and the truststore '%s'", keyStore, trustStore));
+                                "the keystore '%s', the truststore '%s'", keyStore, trustStore));
         assertThat(storeConfig.describeCertificateFile())
                 .isEqualTo(String.format("the keystore '%s'", keyStore));
 
@@ -1216,7 +1216,7 @@ class SslContextFactoryTest {
         assertThat(pemConfig.describeFiles())
                 .isEqualTo(
                         String.format(
-                                "the certificate file '%s', the key file '%s' and the CA file '%s'",
+                                "the certificate file '%s', the key file '%s', the CA file '%s'",
                                 certificatePem, keyPem, caPem));
         assertThat(pemConfig.describeCertificateFile())
                 .isEqualTo(String.format("the certificate file '%s'", certificatePem));

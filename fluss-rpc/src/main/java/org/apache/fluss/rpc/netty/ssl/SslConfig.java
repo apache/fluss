@@ -37,17 +37,18 @@ import java.security.KeyStore;
 import java.security.KeyStoreException;
 import java.security.Security;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * The parsed and validated TLS configuration for one side (server or client) of an RPC connection.
@@ -586,6 +587,11 @@ public final class SslConfig {
         return list == null ? Collections.emptyList() : list;
     }
 
+    @Nullable
+    private static String describeFile(String what, @Nullable String path) {
+        return path == null ? null : String.format("the %s '%s'", what, path);
+    }
+
     /**
      * Server-only: the listener names for which TLS is enabled, as configured via {@code
      * security.ssl.enabled.listeners}. Never empty for a server-side config (an empty list means
@@ -670,46 +676,30 @@ public final class SslConfig {
     }
 
     /**
-     * The file that holds the certificate, used for log messages.
-     *
-     * <p>Returns {@code the keystore '<path>'} or {@code the certificate file '<path>'}, or {@code
-     * null} without a certificate.
+     * The file that holds the certificate, for log messages, or {@code null} without a certificate.
      */
     @Nullable
-    public String describeCertificateFile() {
-        if (certificatePath != null) {
-            return String.format("the certificate file '%s'", certificatePath);
-        }
-        return keystorePath == null ? null : String.format("the keystore '%s'", keystorePath);
+    String describeCertificateFile() {
+        return certificatePath != null
+                ? describeFile("certificate file", certificatePath)
+                : describeFile("keystore", keystorePath);
     }
 
     /**
-     * All configured key and trust files, used for log messages.
-     *
-     * <p>For example, {@code the keystore '<path>' and the truststore '<path>'}.
+     * All configured key and trust files, for log messages, e.g. {@code the keystore '<path>', the
+     * truststore '<path>'}.
      */
-    public String describeFiles() {
-        List<String> files = new ArrayList<>();
-        String certificateFile = describeCertificateFile();
-        if (certificateFile != null) {
-            files.add(certificateFile);
-        }
-        if (keyPath != null) {
-            files.add(String.format("the key file '%s'", keyPath));
-        }
-        if (truststorePath != null) {
-            files.add(String.format("the truststore '%s'", truststorePath));
-        }
-        if (caPath != null) {
-            files.add(String.format("the CA file '%s'", caPath));
-        }
-        if (files.isEmpty()) {
-            return "the JVM default truststore";
-        }
-        int last = files.size() - 1;
-        return last == 0
-                ? files.get(0)
-                : String.join(", ", files.subList(0, last)) + " and " + files.get(last);
+    String describeFiles() {
+        String files =
+                Stream.of(
+                                describeFile("keystore", keystorePath),
+                                describeFile("certificate file", certificatePath),
+                                describeFile("key file", keyPath),
+                                describeFile("truststore", truststorePath),
+                                describeFile("CA file", caPath))
+                        .filter(Objects::nonNull)
+                        .collect(Collectors.joining(", "));
+        return files.isEmpty() ? "the JVM default truststore" : files;
     }
 
     public String endpointIdentificationAlgorithm() {

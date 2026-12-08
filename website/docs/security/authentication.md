@@ -158,7 +158,7 @@ A listener uses mTLS when its `security.protocol.map` entry is `mTLS`. Such a li
 | security.ssl.truststore.path          | String | (none)        | Truststore with the certificates the server trusts. Required for `mTLS` listeners, unless `security.ssl.ca.path` is set. The server accepts only client certificates it can verify with this truststore. |
 | security.ssl.truststore.password      | String | (none)        | The password of the server truststore.                                                                                                        |
 | security.ssl.certificate.path         | String | (none)        | PEM file with the certificate chain of the server. See [PEM Files](#pem-files).                                                               |
-| security.ssl.key.path                 | String | (none)        | PEM file with the private key of the server with an RSA or EC key in PKCS#8 format. See [PEM Files](#pem-files).                                 |
+| security.ssl.key.path                 | String | (none)        | PEM file with the unencrypted RSA or EC private key of the server, in PKCS#8 format. See [PEM Files](#pem-files).                             |
 | security.ssl.ca.path                  | String | (none)        | PEM file with the CA certificates the server trusts. See [PEM Files](#pem-files).                                                             |
 | security.ssl.principal.mapping.rules  | String | DEFAULT       | Rules that map the DN of a client certificate to a principal name. See [Principal Mapping Rules](#principal-mapping-rules).                    |
 | security.ssl.reload.interval          | Duration | 5 min       | The interval to check the key and trust files of the server for changes. `0 ms` disables the periodic check. See [Certificate Rotation](#certificate-rotation). |
@@ -195,7 +195,7 @@ A name may contain commas and colons, e.g. `User:spiffe://example.org/fluss`. A 
 | client.security.ssl.truststore.path     | String  | (none)        | Truststore with the certificates the client trusts. If neither this nor `client.security.ssl.ca.path` is set, the JVM default truststore is used. |
 | client.security.ssl.truststore.password | String  | (none)        | The password of the client truststore.                                                              |
 | client.security.ssl.certificate.path    | String  | (none)        | PEM file with the certificate chain of the client. See [PEM Files](#pem-files).                     |
-| client.security.ssl.key.path            | String  | (none)        | PEM file with the private key of the client with an RSA or EC key in PKCS#8 format. See [PEM Files](#pem-files). |
+| client.security.ssl.key.path            | String  | (none)        | PEM file with the unencrypted RSA or EC private key of the client, in PKCS#8 format. See [PEM Files](#pem-files). |
 | client.security.ssl.ca.path             | String  | (none)        | PEM file with the CA certificates the client trusts. See [PEM Files](#pem-files).                   |
 | client.security.ssl.reload.interval     | Duration | 5 min        | The interval to check the key and trust files of the client for changes. `0 ms` disables the periodic check. See [Certificate Rotation](#certificate-rotation). |
 
@@ -236,7 +236,7 @@ Instead of a keystore and a truststore, servers and clients can read PEM files. 
 | PEM file                        | Replaces                         | Content                                                                                |
 |---------------------------------|----------------------------------|----------------------------------------------------------------------------------------|
 | `security.ssl.certificate.path` | `security.ssl.keystore.path`     | The certificate, followed by the intermediate CA certificates, if any.                 |
-| `security.ssl.key.path`         | `security.ssl.keystore.path`     | The private key of the certificate with an unencrypted RSA or EC key in PKCS#8 format (`BEGIN PRIVATE KEY`). |
+| `security.ssl.key.path`         | `security.ssl.keystore.path`     | The unencrypted RSA or EC private key of the certificate, in PKCS#8 format (`BEGIN PRIVATE KEY`). |
 | `security.ssl.ca.path`          | `security.ssl.truststore.path`   | The CA certificates to trust.                                                          |
 
 The client options are the same with the `client.` prefix.
