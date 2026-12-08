@@ -42,10 +42,12 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -133,22 +135,46 @@ public class IcebergSplitPlanner implements Planner<IcebergSplit> {
     /**
      * Sorts splits so that the files of each bucket are in write order.
      *
-     * <p>If the table has an {@code __offset} column and every file records its lower bound, the
-     * files are ordered by it. The offsets of a bucket's files do not overlap, also after
-     * compaction, which rewrites runs of files sorted by {@code __offset}, so this order is exact.
-     * Otherwise, the files are ordered by {@link #SEQUENCE_NUMBER_ORDER}.
+     * <p>The files are first ordered by {@link #SEQUENCE_NUMBER_ORDER}. If the table has an {@code
+     * __offset} column, the files of each bucket whose files all record its lower bound are then
+     * reordered by it, within the positions that bucket already holds. The offsets of a bucket's
+     * files do not overlap, also after compaction, which rewrites runs of files sorted by {@code
+     * __offset}, so this order is exact. A bucket with a file lacking the bound keeps the sequence
+     * number order, without affecting other buckets.
      */
     @VisibleForTesting
     static void sortInWriteOrder(List<IcebergSplit> splits, @Nullable Integer offsetFieldId) {
-        if (offsetFieldId != null
-                && splits.stream()
-                        .allMatch(split -> offsetLowerBound(split, offsetFieldId) != null)) {
-            splits.sort(
-                    Comparator.<IcebergSplit, Long>comparing(
-                                    split -> offsetLowerBound(split, offsetFieldId))
-                            .thenComparing(SEQUENCE_NUMBER_ORDER));
-        } else {
-            splits.sort(SEQUENCE_NUMBER_ORDER);
+        splits.sort(SEQUENCE_NUMBER_ORDER);
+        if (offsetFieldId == null) {
+            return;
+        }
+        Map<Map.Entry<List<String>, Integer>, List<Integer>> positionsByBucket =
+                new LinkedHashMap<>();
+        for (int i = 0; i < splits.size(); i++) {
+            IcebergSplit split = splits.get(i);
+            positionsByBucket
+                    .computeIfAbsent(
+                            new AbstractMap.SimpleImmutableEntry<>(
+                                    split.partition(), split.bucket()),
+                            k -> new ArrayList<>())
+                    .add(i);
+        }
+        Comparator<IcebergSplit> offsetOrder =
+                Comparator.<IcebergSplit, Long>comparing(
+                                split -> offsetLowerBound(split, offsetFieldId))
+                        .thenComparing(SEQUENCE_NUMBER_ORDER);
+        for (List<Integer> positions : positionsByBucket.values()) {
+            List<IcebergSplit> bucketSplits = new ArrayList<>(positions.size());
+            for (int position : positions) {
+                bucketSplits.add(splits.get(position));
+            }
+            if (bucketSplits.stream()
+                    .allMatch(split -> offsetLowerBound(split, offsetFieldId) != null)) {
+                bucketSplits.sort(offsetOrder);
+                for (int i = 0; i < positions.size(); i++) {
+                    splits.set(positions.get(i), bucketSplits.get(i));
+                }
+            }
         }
     }
 

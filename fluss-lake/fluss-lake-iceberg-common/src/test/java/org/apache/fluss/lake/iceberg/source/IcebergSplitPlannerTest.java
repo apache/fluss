@@ -29,6 +29,8 @@ import org.apache.fluss.types.StringType;
 
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.Metrics;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
@@ -46,6 +48,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.annotation.Nullable;
 
+import java.nio.ByteBuffer;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
@@ -247,7 +250,8 @@ class IcebergSplitPlannerTest extends IcebergSourceTestBase {
 
         // The files share a sequence number. Iceberg may list them in any order when the commit
         // spans several manifests, which a shuffle stands in for.
-        assertSortRestoresWriteOrder(tablePath, table, null, locationsOf(dataFiles));
+        assertSortRestoresWriteOrder(
+                tablePath, table, null, Collections.singletonMap(0, locationsOf(dataFiles)));
     }
 
     @Test
@@ -264,16 +268,9 @@ class IcebergSplitPlannerTest extends IcebergSourceTestBase {
         List<DataFile> dataFiles = new ArrayList<>();
         AppendFiles append = table.newAppend();
         for (int i = 0; i < 4; i++) {
-            try (TaskWriter<Record> taskWriter =
-                    TaskWriterFactory.createTaskWriter(table, null, 0)) {
-                for (long offset = i * 10L; offset < i * 10L + 3; offset++) {
-                    taskWriter.write(createIcebergRecord(schema, 1, offset));
-                }
-                DataFile[] files = taskWriter.dataFiles();
-                assertThat(files).hasSize(1);
-                dataFiles.add(files[0]);
-                append.appendFile(files[0]);
-            }
+            DataFile dataFile = writeLegacyDataFile(table, schema, 0, i * 10L);
+            dataFiles.add(dataFile);
+            append.appendFile(dataFile);
         }
         append.commit();
         table.refresh();
@@ -282,7 +279,45 @@ class IcebergSplitPlannerTest extends IcebergSourceTestBase {
                 tablePath,
                 table,
                 table.schema().findField(OFFSET_COLUMN_NAME).fieldId(),
-                locationsOf(dataFiles));
+                Collections.singletonMap(0, locationsOf(dataFiles)));
+    }
+
+    @Test
+    void testSortFallsBackToSequenceNumberOnlyForBucketsMissingOffsets() throws Exception {
+        TablePath tablePath = TablePath.of(DEFAULT_DB, "log_legacy_two_buckets_" + DEFAULT_TABLE);
+        Schema schema =
+                new Schema(
+                        optional(1, "c1", Types.IntegerType.get()),
+                        required(2, OFFSET_COLUMN_NAME, Types.LongType.get()));
+        createTable(tablePath, schema, PartitionSpec.builderFor(schema).bucket("c1", 2).build());
+        Table table = getTable(tablePath);
+        int offsetFieldId = table.schema().findField(OFFSET_COLUMN_NAME).fieldId();
+
+        // Bucket 1 has files without an __offset lower bound, each in its own commit, so it can
+        // only be ordered by sequence number.
+        List<DataFile> bucketOneFiles = new ArrayList<>();
+        for (int i = 0; i < 2; i++) {
+            DataFile dataFile =
+                    withoutLowerBound(
+                            table, writeLegacyDataFile(table, schema, 1, i * 10L), offsetFieldId);
+            table.newAppend().appendFile(dataFile).commit();
+            bucketOneFiles.add(dataFile);
+        }
+        // Bucket 0 has files with bounds in one commit, which only __offset can order.
+        List<DataFile> bucketZeroFiles = new ArrayList<>();
+        AppendFiles append = table.newAppend();
+        for (int i = 0; i < 4; i++) {
+            DataFile dataFile = writeLegacyDataFile(table, schema, 0, i * 10L);
+            bucketZeroFiles.add(dataFile);
+            append.appendFile(dataFile);
+        }
+        append.commit();
+        table.refresh();
+
+        Map<Integer, List<String>> expectedLocationsByBucket = new HashMap<>();
+        expectedLocationsByBucket.put(0, locationsOf(bucketZeroFiles));
+        expectedLocationsByBucket.put(1, locationsOf(bucketOneFiles));
+        assertSortRestoresWriteOrder(tablePath, table, offsetFieldId, expectedLocationsByBucket);
     }
 
     @Test
@@ -373,7 +408,7 @@ class IcebergSplitPlannerTest extends IcebergSourceTestBase {
             TablePath tablePath,
             Table table,
             @Nullable Integer offsetFieldId,
-            List<String> expectedLocations)
+            Map<Integer, List<String>> expectedLocationsByBucket)
             throws Exception {
         long snapshotId = table.currentSnapshot().snapshotId();
         List<IcebergSplit> splits =
@@ -386,10 +421,44 @@ class IcebergSplitPlannerTest extends IcebergSourceTestBase {
             List<IcebergSplit> shuffled = new ArrayList<>(splits);
             Collections.shuffle(shuffled, random);
             IcebergSplitPlanner.sortInWriteOrder(shuffled, offsetFieldId);
-            assertThat(shuffled)
-                    .extracting(split -> split.fileScanTask().file().location())
-                    .containsExactlyElementsOf(expectedLocations);
+            Map<Integer, List<String>> locationsByBucket = new HashMap<>();
+            for (IcebergSplit split : shuffled) {
+                locationsByBucket
+                        .computeIfAbsent(split.bucket(), k -> new ArrayList<>())
+                        .add(split.fileScanTask().file().location());
+            }
+            assertThat(locationsByBucket).isEqualTo(expectedLocationsByBucket);
         }
+    }
+
+    /** Writes one file of a legacy table holding three rows from {@code startOffset} on. */
+    private DataFile writeLegacyDataFile(Table table, Schema schema, int bucket, long startOffset)
+            throws Exception {
+        try (TaskWriter<Record> taskWriter =
+                TaskWriterFactory.createTaskWriter(table, null, bucket)) {
+            for (long offset = startOffset; offset < startOffset + 3; offset++) {
+                taskWriter.write(createIcebergRecord(schema, 1, offset));
+            }
+            DataFile[] files = taskWriter.dataFiles();
+            assertThat(files).hasSize(1);
+            return files[0];
+        }
+    }
+
+    /** Returns a copy of the file whose metrics lack the lower bound of the given field. */
+    private static DataFile withoutLowerBound(Table table, DataFile dataFile, int fieldId) {
+        Map<Integer, ByteBuffer> lowerBounds = new HashMap<>(dataFile.lowerBounds());
+        lowerBounds.remove(fieldId);
+        Metrics metrics =
+                new Metrics(
+                        dataFile.recordCount(),
+                        dataFile.columnSizes(),
+                        dataFile.valueCounts(),
+                        dataFile.nullValueCounts(),
+                        dataFile.nanValueCounts(),
+                        lowerBounds,
+                        dataFile.upperBounds());
+        return DataFiles.builder(table.spec()).copy(dataFile).withMetrics(metrics).build();
     }
 
     private static List<String> locationsOf(List<DataFile> dataFiles) {
