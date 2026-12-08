@@ -1314,7 +1314,7 @@ public class FlinkSourceEnumerator
                             tableInfo.getNumBuckets(),
                             this::listPartitions);
             List<SourceSplitBase> generatedSplits =
-                    lakeSplitGenerator.generateHybridLakeFlussSplits();
+                    lakeSplitGenerator.generateHybridLakeFlussSplits(streaming);
             if (generatedSplits == null) {
                 // no hybrid lake splits, set the pending splits to empty list
                 pendingHybridLakeFlussSplits = Collections.emptyList();

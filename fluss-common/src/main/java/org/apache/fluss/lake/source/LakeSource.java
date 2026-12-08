@@ -101,12 +101,31 @@ public interface LakeSource<Split extends LakeSplit> extends Serializable {
      */
     LakeSource<Split> copy();
 
-    /**
-     * Context interface for planners, providing the snapshot id of the table in data-lake to plan
-     * splits.
-     */
+    /** Context for planning splits from a lake snapshot. */
     interface PlannerContext extends Serializable {
+        /** Creates a planning context for the given snapshot and read mode. */
+        static PlannerContext of(long snapshotId, boolean streaming) {
+            return new PlannerContext() {
+                @Override
+                public long snapshotId() {
+                    return snapshotId;
+                }
+
+                @Override
+                public Boolean isStreaming() {
+                    return streaming;
+                }
+            };
+        }
+
+        /** Returns the ID of the snapshot to plan. */
         long snapshotId();
+
+        /** Returns whether the read is streaming, or {@code null} if the mode is unspecified. */
+        @Nullable
+        default Boolean isStreaming() {
+            return null;
+        }
     }
 
     /**
