@@ -45,8 +45,12 @@ public final class KafkaPartitionFunctionRegistry {
 
     /** Loads providers visible to the current thread's context class loader. */
     public KafkaPartitionFunctionRegistry() {
+        this(ServiceLoader.load(KafkaPartitionFunction.class));
+    }
+
+    KafkaPartitionFunctionRegistry(Iterable<KafkaPartitionFunction> providers) {
         BuiltInPartitionFunctions.register(this::register);
-        for (KafkaPartitionFunction function : ServiceLoader.load(KafkaPartitionFunction.class)) {
+        for (KafkaPartitionFunction function : providers) {
             register(function);
         }
     }

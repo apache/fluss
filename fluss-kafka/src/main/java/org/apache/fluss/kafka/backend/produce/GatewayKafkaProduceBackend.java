@@ -107,13 +107,6 @@ public final class GatewayKafkaProduceBackend implements KafkaProduceBackend {
                     TableInfo tableInfo;
                     try {
                         path = topicMapper.toTablePath(topic.topicName());
-                        long tableId =
-                                metadataCache
-                                        .getTableId(path)
-                                        .orElseThrow(
-                                                () ->
-                                                        new TableNotExistException(
-                                                                "Unknown table: " + path));
                         MetadataView.Table visible =
                                 metadataCache
                                         .getMetadataView(command.listenerName(), ignored -> true)
@@ -139,7 +132,7 @@ public final class GatewayKafkaProduceBackend implements KafkaProduceBackend {
                                     partitionedBackend
                                             .write(
                                                     path,
-                                                    tableId,
+                                                    visible.getTableId(),
                                                     partition,
                                                     command.acks(),
                                                     deadlineNanos)
@@ -157,6 +150,13 @@ public final class GatewayKafkaProduceBackend implements KafkaProduceBackend {
                             }
                             continue;
                         }
+                        long tableId =
+                                metadataCache
+                                        .getTableId(path)
+                                        .orElseThrow(
+                                                () ->
+                                                        new TableNotExistException(
+                                                                "Unknown table: " + path));
                         bucket = new TableBucket(tableId, partition.partitionId());
                         tableInfo = replicaManager.getReplicaOrException(bucket).getTableInfo();
                         if (!KafkaTableSchema.isEnabled(tableInfo.toTableDescriptor())) {

@@ -32,6 +32,7 @@ import org.apache.fluss.types.DataTypeRoot;
 
 import org.junit.jupiter.api.Test;
 
+import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -39,6 +40,7 @@ import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 
 import static org.apache.fluss.metadata.TablePath.detectInvalidName;
 import static org.apache.fluss.record.TestData.DATA1_SCHEMA;
@@ -665,7 +667,7 @@ class PartitionUtilsTest {
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(
                         () -> parseValueOfType("24-00-00_000", DataTypeRoot.TIME_WITHOUT_TIME_ZONE))
-                .isInstanceOf(RuntimeException.class);
+                .isInstanceOf(DateTimeException.class);
         assertThatThrownBy(() -> parseValueOfType("9000000-01-01", DataTypeRoot.DATE))
                 .isInstanceOf(ArithmeticException.class);
         assertThatThrownBy(
@@ -674,6 +676,32 @@ class PartitionUtilsTest {
                                         "2020-01-01-00-00-00_1234567890",
                                         DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void testValidateAutoPartitionTimeWithIndefiniteRetention() {
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED, true);
+        conf.set(ConfigOptions.TABLE_AUTO_PARTITION_TIME_UNIT, AutoPartitionTimeUnit.DAY);
+        conf.set(ConfigOptions.TABLE_AUTO_PARTITION_NUM_RETENTION, -1);
+        AutoPartitionStrategy strategy = AutoPartitionStrategy.from(conf);
+        List<String> keys = Collections.singletonList("dt");
+        assertThatNoException()
+                .isThrownBy(
+                        () ->
+                                validateAutoPartitionTime(
+                                        new PartitionSpec(
+                                                Collections.singletonMap("dt", "20200101")),
+                                        keys,
+                                        strategy));
+        assertThatThrownBy(
+                        () ->
+                                validateAutoPartitionTime(
+                                        new PartitionSpec(
+                                                Collections.singletonMap("dt", "not_a_date")),
+                                        keys,
+                                        strategy))
+                .isInstanceOf(InvalidPartitionException.class);
     }
 
     @Test

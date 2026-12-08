@@ -24,6 +24,7 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.exception.PartitionNotExistException;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.PartitionWrite;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.Record;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.RecordHeader;
@@ -79,6 +80,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 import static org.apache.fluss.kafka.backend.produce.PartitionedKafkaProduceBackend.partitionResult;
@@ -637,6 +639,101 @@ class PartitionedKafkaProduceBackendTest {
         assertThat(result.baseOffset()).isEqualTo(-1L);
     }
 
+    @Test
+    void testInitialMissingLeaderRetriesLocallyAndSucceeds() throws Exception {
+        try (WriteFixture fixture = new WriteFixture()) {
+            // Attempt 0 has no leader for partition 101; retry refreshes and discovers leader 2.
+            BucketMetadata noLeader = new BucketMetadata(0, null, 0, Collections.singletonList(1));
+            fixture.routes.put(
+                    "101",
+                    new PartitionMetadata(
+                            fixture.table.getTableId(),
+                            "101",
+                            101L,
+                            Collections.singletonList(noLeader),
+                            1));
+            AtomicInteger resolves = new AtomicInteger();
+            fixture.onResolve =
+                    names -> {
+                        if (resolves.incrementAndGet() >= 2) {
+                            fixture.route("101", 101L, 2);
+                        }
+                    };
+            CompletableFuture<PartitionResult> result = fixture.write(0, "101");
+            NativeWrite write = fixture.nextRequest();
+            assertThat(write.node.id()).isEqualTo(2);
+            assertThat(write.partitionIds()).containsExactly(101L);
+            write.reply(NONE);
+            assertThat(result.get(5, TimeUnit.SECONDS).error()).isEqualTo(Errors.NONE);
+            assertThat(resolves.get()).isGreaterThanOrEqualTo(2);
+            fixture.assertAllPagesReturned();
+        }
+    }
+
+    @Test
+    void testRetryStopsImmediatelyWhenBucketCountChanges() throws Exception {
+        try (WriteFixture fixture = new WriteFixture()) {
+            AtomicInteger resolves = new AtomicInteger();
+            fixture.onResolve =
+                    names -> {
+                        if (resolves.incrementAndGet() == 2) {
+                            BucketMetadata b0 =
+                                    new BucketMetadata(0, 2, 1, Collections.singletonList(2));
+                            BucketMetadata b1 =
+                                    new BucketMetadata(1, 2, 1, Collections.singletonList(2));
+                            fixture.routes.put(
+                                    "101",
+                                    new PartitionMetadata(
+                                            fixture.table.getTableId(),
+                                            "101",
+                                            101L,
+                                            Arrays.asList(b0, b1),
+                                            2));
+                        }
+                    };
+            CompletableFuture<PartitionResult> result = fixture.write(0, "101");
+            fixture.nextRequest().reply(NOT_LEADER_OR_FOLLOWER);
+            PartitionResult outcome = result.get(5, TimeUnit.SECONDS);
+            assertThat(outcome.error()).isEqualTo(Errors.UNKNOWN_TOPIC_OR_PARTITION);
+            assertThat(resolves.get()).isEqualTo(2);
+            assertThat(fixture.history).hasSize(1);
+            fixture.assertAllPagesReturned();
+        }
+    }
+
+    @Test
+    void testRetryShortCircuitsWhenDeadlineCannotFitBackoff() throws Exception {
+        try (WriteFixture fixture = new WriteFixture()) {
+            long tightDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(40);
+            CompletableFuture<PartitionResult> result =
+                    fixture.writeBefore(tightDeadline, 0, "101");
+            fixture.nextRequest().reply(NOT_LEADER_OR_FOLLOWER);
+            PartitionResult outcome = result.get(5, TimeUnit.SECONDS);
+            assertThat(outcome.error()).isEqualTo(Errors.REQUEST_TIMED_OUT);
+            assertThat(fixture.history).hasSize(1);
+            fixture.assertAllPagesReturned();
+        }
+    }
+
+    @Test
+    void testRetryFailsWhenTableDisappearsBeforeRedispatch() throws Exception {
+        try (WriteFixture fixture = new WriteFixture()) {
+            AtomicInteger verifications = new AtomicInteger();
+            fixture.onVerify =
+                    () -> {
+                        if (verifications.incrementAndGet() >= 2) {
+                            throw new TableNotExistException("Table dropped during retry.");
+                        }
+                    };
+            CompletableFuture<PartitionResult> result = fixture.write(0, "101");
+            fixture.nextRequest().reply(NOT_LEADER_OR_FOLLOWER);
+            PartitionResult outcome = result.get(5, TimeUnit.SECONDS);
+            assertThat(outcome.error()).isEqualTo(Errors.UNKNOWN_TOPIC_OR_PARTITION);
+            assertThat(fixture.history).hasSize(1);
+            fixture.assertAllPagesReturned();
+        }
+    }
+
     private static PartitionResult result(Errors error, long offset) {
         return new PartitionResult(5, error, offset, error.name());
     }
@@ -708,6 +805,7 @@ class PartitionedKafkaProduceBackendTest {
 
         private final Map<String, PartitionMetadata> routes = new ConcurrentHashMap<>();
         private Consumer<Collection<String>> onResolve = ignored -> {};
+        private Runnable onVerify = () -> {};
         private short acks = 1;
 
         private WriteFixture() {
@@ -807,6 +905,7 @@ class PartitionedKafkaProduceBackendTest {
 
         @Override
         public void verifyTable(TablePath requested, long tableId) {
+            onVerify.run();
             assertThat(resolveTable(requested).getTableId()).isEqualTo(tableId);
         }
 

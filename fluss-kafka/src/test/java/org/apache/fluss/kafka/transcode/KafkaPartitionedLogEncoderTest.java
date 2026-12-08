@@ -684,10 +684,117 @@ class KafkaPartitionedLogEncoderTest {
     }
 
     @Test
-    void testAutoPartitionTimeValidatedBeforeRouting() {
+    void testAutoPartitionTableWritesWithIndefiniteRetentionAndExistingPartitions()
+            throws Exception {
         TableInfo table = mappedTable("string", DataTypes.STRING(), "_kafka_value");
         table.getProperties().set(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED, true);
-        assertRejected(table, record("not_a_date"));
+        table.getProperties().set(ConfigOptions.TABLE_AUTO_PARTITION_NUM_RETENTION, -1);
+        // Existing older/today partitions must route normally even when num-retention = -1.
+        List<EncodedTarget> targets =
+                encoder.encode(
+                        1,
+                        Arrays.asList(record("20200101"), record("20261208")),
+                        table,
+                        names -> {
+                            Map<String, PartitionMetadata> resolved = new LinkedHashMap<>();
+                            resolved.put("20200101", partition("20200101", 201, 4));
+                            resolved.put("20261208", partition("20261208", 202, 4));
+                            return resolved;
+                        },
+                        4,
+                        1024 * 1024,
+                        1024 * 1024);
+        try {
+            assertThat(targets)
+                    .extracting(EncodedTarget::partitionName)
+                    .containsExactly("20200101", "20261208");
+        } finally {
+            IOUtils.closeAllQuietly(targets);
+        }
+        assertThat(memoryPool.availableMemory()).isEqualTo(memoryPool.totalSize());
+
+        // Missing partitions reach resolution and fail with PartitionNotExistException.
+        assertThatThrownBy(
+                        () ->
+                                encoder.encode(
+                                        1,
+                                        Collections.singletonList(record("20190101")),
+                                        table,
+                                        names -> Collections.emptyMap(),
+                                        1,
+                                        1024 * 1024,
+                                        1024 * 1024))
+                .isInstanceOf(PartitionNotExistException.class);
+        assertThat(memoryPool.availableMemory()).isEqualTo(memoryPool.totalSize());
+    }
+
+    @Test
+    void testNegativeEpochTimestampPrecisionTruncation() throws Exception {
+        // -1 ms (1969-12-31 23:59:59.999) truncates to -1000 ms for TIMESTAMP_LTZ(0).
+        TableInfo ltz0Table = mappedTable("binary", DataTypes.TIMESTAMP_LTZ(0), "-1");
+        List<EncodedTarget> ltz0Targets =
+                encoder.encode(
+                        0,
+                        Collections.singletonList(record("")),
+                        ltz0Table,
+                        names ->
+                                Collections.singletonMap(
+                                        "1969-12-31-23-59-59_",
+                                        partition("1969-12-31-23-59-59_", 301, 2)),
+                        1,
+                        1024 * 1024,
+                        1024 * 1024);
+        try {
+            assertThat(ltz0Targets).hasSize(1);
+            forEachRow(
+                    ltz0Targets.get(0),
+                    ltz0Table,
+                    row ->
+                            assertThat(row.getTimestampLtz(0, 0).getEpochMillisecond())
+                                    .isEqualTo(-1000L));
+        } finally {
+            IOUtils.closeAllQuietly(ltz0Targets);
+        }
+
+        // Pre-1970 string with sub-millisecond nanos truncates cleanly to precision 6.
+        TableInfo baseLtz6 = mappedTable("string", DataTypes.TIMESTAMP_LTZ(6), "_kafka_value");
+        TableInfo ltz6Table =
+                TableInfo.of(
+                        baseLtz6.getTablePath(), 43, 1, baseLtz6.toTableDescriptor(), null, 1L, 1L);
+        PartitionMetadata ltz6Partition =
+                new PartitionMetadata(
+                        43,
+                        "1969-12-31-23-59-59_123456",
+                        302,
+                        Arrays.asList(
+                                new BucketMetadata(0, 10, 0, Collections.singletonList(10)),
+                                new BucketMetadata(1, 11, 0, Collections.singletonList(11))),
+                        2);
+        List<EncodedTarget> ltz6Targets =
+                encoder.encode(
+                        0,
+                        Collections.singletonList(record("1969-12-31-23-59-59_123456789")),
+                        ltz6Table,
+                        names ->
+                                Collections.singletonMap(
+                                        "1969-12-31-23-59-59_123456", ltz6Partition),
+                        1,
+                        1024 * 1024,
+                        1024 * 1024);
+        try {
+            assertThat(ltz6Targets).hasSize(1);
+            forEachRow(
+                    ltz6Targets.get(0),
+                    ltz6Table,
+                    row -> {
+                        TimestampLtz ts = row.getTimestampLtz(0, 6);
+                        assertThat(ts.getEpochMillisecond()).isEqualTo(-877L);
+                        assertThat(ts.getNanoOfMillisecond()).isEqualTo(456000);
+                    });
+        } finally {
+            IOUtils.closeAllQuietly(ltz6Targets);
+        }
+        assertThat(memoryPool.availableMemory()).isEqualTo(memoryPool.totalSize());
     }
 
     private void assertRejected(TableInfo table, Record record) {

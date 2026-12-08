@@ -141,8 +141,8 @@ final class KafkaPartitionExtractor {
                                 : (TimestampNtz) parse(value, root);
                 millis = timestamp.getMillisecond();
                 nanos = timestamp.getNanoOfMillisecond();
-            } else if (value instanceof Long) {
-                millis = (Long) value;
+            } else if (value instanceof Integer || value instanceof Long) {
+                millis = ((Number) value).longValue();
                 nanos = 0;
             } else {
                 TimestampLtz timestamp =

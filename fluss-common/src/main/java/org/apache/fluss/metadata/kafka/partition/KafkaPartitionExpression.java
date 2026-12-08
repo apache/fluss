@@ -95,7 +95,8 @@ public final class KafkaPartitionExpression {
                 return root == DataTypeRoot.INTEGER
                         || root == DataTypeRoot.BIGINT
                         || root == DataTypeRoot.STRING
-                        || root == DataTypeRoot.CHAR;
+                        || root == DataTypeRoot.CHAR
+                        || root == DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE;
             case BIGINT:
                 return root == DataTypeRoot.BIGINT
                         || root == DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE;

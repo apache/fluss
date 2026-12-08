@@ -443,11 +443,8 @@ final class PartitionedKafkaProduceBackend implements AutoCloseable {
                 try {
                     groups = groupByLeader(batch, retrying);
                 } catch (LeaderNotAvailableException missingLeader) {
-                    if (retrying) {
-                        retryOrFinish(failedPartition(partitionId, missingLeader));
-                        return;
-                    }
-                    throw missingLeader;
+                    retryOrFinish(failedPartition(partitionId, missingLeader));
+                    return;
                 }
                 routing.verifyTable(path, tableId);
                 dispatch(groups);

@@ -36,6 +36,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.ZoneId;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -245,8 +246,68 @@ class KafkaPartitionExpressionTest {
         assertThat(expression.compile().eval(record)).isEqualTo("EAST");
     }
 
+    @Test
+    void testSmallIntegerLiteralsBindToTimestampLtz() {
+        assertThat(resolve("0", DataTypes.TIMESTAMP_LTZ(3), "UTC").compile().eval(record))
+                .isEqualTo(0);
+        assertThat(resolve("-1", DataTypes.TIMESTAMP_LTZ(3), "UTC").compile().eval(record))
+                .isEqualTo(-1);
+    }
+
     private Object eval(String expression, DataType target) {
         return resolve(expression, target, "UTC").compile().eval(record);
+    }
+
+    @Test
+    void testRejectsDuplicateSpiFunctions() {
+        KafkaPartitionFunction collidesBuiltIn =
+                new KafkaPartitionFunction() {
+                    @Override
+                    public String name() {
+                        return "lower";
+                    }
+
+                    @Override
+                    public BoundCall bind(
+                            List<KafkaPartitionExpression> args,
+                            KafkaValueConversionType valueType,
+                            ZoneId defaultZone) {
+                        return new BoundCall(Type.STRING, ignored -> ctx -> "");
+                    }
+                };
+        assertThatThrownBy(
+                        () ->
+                                new KafkaPartitionFunctionRegistry(
+                                        Collections.singletonList(collidesBuiltIn)))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("Duplicate Kafka partition function 'lower'");
+
+        KafkaPartitionFunction collidesMetadata =
+                new KafkaPartitionFunction() {
+                    @Override
+                    public String name() {
+                        return "metadata.timestamp";
+                    }
+
+                    @Override
+                    public BoundCall bind(
+                            List<KafkaPartitionExpression> args,
+                            KafkaValueConversionType valueType,
+                            ZoneId defaultZone) {
+                        return new BoundCall(Type.BIGINT, ignored -> ctx -> 0L);
+                    }
+                };
+        assertThatThrownBy(
+                        () ->
+                                new KafkaPartitionFunctionRegistry(
+                                        Collections.singletonList(collidesMetadata)))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("Duplicate Kafka partition function 'metadata.timestamp'");
+
+        TestingPartitionFunction spi = new TestingPartitionFunction();
+        assertThatThrownBy(() -> new KafkaPartitionFunctionRegistry(Arrays.asList(spi, spi)))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("Duplicate Kafka partition function 'required_header'");
     }
 
     private KafkaPartitionExpression resolve(String input, DataType target, String zone) {

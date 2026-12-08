@@ -37,7 +37,6 @@ import org.apache.fluss.server.metadata.PartitionMetadata;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocator;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.RowType;
-import org.apache.fluss.utils.AutoPartitionStrategy;
 import org.apache.fluss.utils.IOUtils;
 import org.apache.fluss.utils.PartitionUtils;
 
@@ -112,7 +111,6 @@ public final class KafkaPartitionedLogEncoder implements AutoCloseable {
                                 new KafkaTopicWritePlan(
                                         KafkaTableSchema.resolve(tableInfo.toTableDescriptor()),
                                         formats));
-        AutoPartitionStrategy autoPartition = tableInfo.getTableConfig().getAutoPartitionStrategy();
         long ingestionTime = System.currentTimeMillis();
         RowPartitionGetter partitionGetter =
                 new RowPartitionGetter(tableInfo.getRowType(), tableInfo.getPartitionKeys());
@@ -127,7 +125,7 @@ public final class KafkaPartitionedLogEncoder implements AutoCloseable {
             }
             decodedBytes += estimatedBytes;
             GenericRow row = plan.rowAssembler().assemble(record, kafkaPartitionId, ingestionTime);
-            String name = partitionName(row, tableInfo, partitionGetter, autoPartition);
+            String name = partitionName(row, tableInfo, partitionGetter);
             partitionRows.computeIfAbsent(name, ignored -> new ArrayList<>()).add(row);
             checkTargetCount(partitionRows.size(), maxTargets);
         }
@@ -177,19 +175,12 @@ public final class KafkaPartitionedLogEncoder implements AutoCloseable {
     }
 
     private static String partitionName(
-            GenericRow row,
-            TableInfo table,
-            RowPartitionGetter getter,
-            AutoPartitionStrategy autoPartition) {
+            GenericRow row, TableInfo table, RowPartitionGetter getter) {
         try {
             ResolvedPartitionSpec spec = getter.getResolvedPartitionSpec(row);
             PartitionSpec partitionSpec = spec.toPartitionSpec();
             PartitionUtils.validatePartitionSpec(
                     table.getTablePath(), table.getPartitionKeys(), partitionSpec, false);
-            if (autoPartition.isAutoPartitionEnabled()) {
-                PartitionUtils.validateAutoPartitionTime(
-                        partitionSpec, table.getPartitionKeys(), autoPartition);
-            }
             return spec.getPartitionName();
         } catch (RuntimeException failure) {
             throw new KafkaRecordEncodingException(
@@ -307,9 +298,14 @@ public final class KafkaPartitionedLogEncoder implements AutoCloseable {
                 throw new UnknownTableOrBucketException(
                         "Kafka partition was removed or recreated: " + partitionName);
             }
-            if (partition.getBucketCount() == null
-                    || partition.getBucketCount() != routingBucketCount) {
+            if (partition.getBucketCount() == null) {
                 throw new LeaderNotAvailableException(
+                        "The actual bucket count for partition '"
+                                + partitionName
+                                + "' is unavailable.");
+            }
+            if (partition.getBucketCount() != routingBucketCount) {
+                throw new UnknownTableOrBucketException(
                         "Bucket distribution changed for partition " + partitionName);
             }
             return KafkaPartitionedLogEncoder.leaderId(partition, tableBucket.getBucket());
