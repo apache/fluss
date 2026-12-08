@@ -121,7 +121,13 @@ public class TableDescriptorValidation {
                     throw new InvalidConfigException(
                             String.format("'%s' refers to unknown column '%s'.", key, field));
                 }
-                validateOptionValue(tableConf, FlussConfigUtils.fieldIgnoreRetractOption(field));
+                if (validateOptionValue(tableConf, FlussConfigUtils.fieldIgnoreRetractOption(field))
+                        && schema.getPrimaryKeyColumnNames().contains(field)) {
+                    throw new InvalidConfigException(
+                            String.format(
+                                    "'%s' cannot be true for primary key column '%s'.",
+                                    key, field));
+                }
                 continue;
             }
 
@@ -963,9 +969,9 @@ public class TableDescriptorValidation {
         }
     }
 
-    private static void validateOptionValue(ReadableConfig options, ConfigOption<?> option) {
+    private static <T> T validateOptionValue(ReadableConfig options, ConfigOption<T> option) {
         try {
-            options.get(option);
+            return options.get(option);
         } catch (Throwable t) {
             throw new InvalidConfigException(
                     String.format(

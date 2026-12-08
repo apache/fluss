@@ -33,6 +33,7 @@ import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.testutils.common.MultiVersionTest;
 
 import org.apache.flink.api.common.JobID;
@@ -302,15 +303,17 @@ abstract class UndoRecoveryITCase {
     @Test
     @MultiVersionTest
     void testRetractAfterSchemaEvolutionAndFailover() throws Exception {
-        String source = "schema_recovery_source";
-        String target = "schema_recovery_target";
+        TestTableNames names = new TestTableNames();
+        String source = names.tableName("schema_recovery_source");
+        String target = names.tableName("schema_recovery_target");
         TablePath sourcePath = TablePath.of(DEFAULT_DB, source);
         TablePath targetPath = TablePath.of(DEFAULT_DB, target);
         File failMarker = new File(failureMarkerDir, "schema-recovery");
         StreamTableEnvironment tEnv = initTableEnvironment(null, true);
         tEnv.getConfig().set("table.exec.sink.upsert-materialize", "NONE");
         tEnv.createTemporarySystemFunction("fail_on_key_once", new FailOnKeyOnce(failMarker));
-        String schema = " (id BIGINT NOT NULL, total BIGINT, PRIMARY KEY (id) NOT ENFORCED)";
+        String schema =
+                " (id BIGINT NOT NULL, total BIGINT NOT NULL, PRIMARY KEY (id) NOT ENFORCED)";
         tEnv.executeSql("CREATE TABLE " + source + schema);
         tEnv.executeSql(
                 "CREATE TABLE "
@@ -337,34 +340,52 @@ abstract class UndoRecoveryITCase {
                             targetPath,
                             Collections.singletonList(
                                     TableChange.addColumn(
-                                            "maximum",
+                                            "tag",
                                             org.apache.fluss.types.DataTypes.BIGINT(),
                                             null,
                                             TableChange.ColumnPosition.last(),
-                                            AggFunctions.MAX())),
+                                            AggFunctions.LAST_VALUE())),
                             false)
                     .get();
             assertThat(admin.getTableInfo(targetPath).get().getSchemaId())
                     .isGreaterThan(oldSchemaId);
 
-            writer.upsert(row(99L, 1L)).get();
-            retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 99L)).isEqualTo(1L));
-            assertThat(failMarker).exists();
+            try (Table evolvedTarget = conn.getTable(targetPath)) {
+                UpsertWriter seed = evolvedTarget.newUpsert().createWriter();
+                seed.upsert(row(3L, 0L, 42L)).get();
+                writer.upsert(row(3L, 7L)).get();
+                Lookuper lookuper = evolvedTarget.newLookup().createLookuper();
+                retry(
+                        DEFAULT_TIMEOUT,
+                        () -> {
+                            InternalRow result = lookuper.lookup(row(3L)).get().getSingletonRow();
+                            assertThat(result.getLong(1)).isEqualTo(7L);
+                            assertThat(result.isNullAt(2)).isTrue();
+                        });
 
-            // The restarted task still uses the two-column SQL input. Matching an explicit null
-            // against the added MAX column would reject the DELETE-derived retract.
-            writer.delete(row(1L, null)).get();
-            writer.upsert(row(2L, 15L)).get();
-            retry(
-                    DEFAULT_TIMEOUT,
-                    () -> {
-                        assertThat(lookupSum(targetPath, 1L)).isEqualTo(0L);
-                        assertThat(lookupSum(targetPath, 2L)).isEqualTo(15L);
-                    });
+                writer.upsert(row(99L, 1L)).get();
+                retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 99L)).isEqualTo(1L));
+                assertThat(failMarker).exists();
+
+                // Give the new column a value before retracting with the restored plan.
+                seed.upsert(row(3L, 0L, 42L)).get();
+                writer.delete(row(3L, null)).get();
+                writer.upsert(row(2L, 15L)).get();
+                retry(DEFAULT_TIMEOUT, () -> assertSumAndTag(lookuper, 3L, 0L, 42L));
+                retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 2L)).isEqualTo(15L));
+            }
         } finally {
             job.cancel().get();
             waitForJobTermination(job, DEFAULT_TIMEOUT);
         }
+    }
+
+    private static void assertSumAndTag(Lookuper lookuper, long key, long sum, long tag)
+            throws Exception {
+        InternalRow result = lookuper.lookup(row(key)).get().getSingletonRow();
+        assertThat(result.getLong(1)).isEqualTo(sum);
+        assertThat(result.isNullAt(2)).isFalse();
+        assertThat(result.getLong(2)).isEqualTo(tag);
     }
 
     /** Injects a single task failure after the test submits the marker key. */

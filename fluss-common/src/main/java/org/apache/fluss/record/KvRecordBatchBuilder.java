@@ -18,7 +18,6 @@
 package org.apache.fluss.record;
 
 import org.apache.fluss.annotation.Internal;
-import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.memory.AbstractPagedOutputView;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.memory.MemorySegmentOutputView;
@@ -28,7 +27,6 @@ import org.apache.fluss.record.bytesview.MultiBytesView;
 import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.compacted.CompactedRow;
 import org.apache.fluss.row.indexed.IndexedRow;
-import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBuf;
 import org.apache.fluss.utils.crc.Crc32C;
 
 import javax.annotation.Nullable;
@@ -181,13 +179,14 @@ public class KvRecordBatchBuilder implements AutoCloseable {
         this.batchSequence = batchBaseSequence;
     }
 
-    public synchronized void resetWriterState(long writerId, int batchSequence) {
+    public void resetWriterState(long writerId, int batchSequence) {
+        // trigger to rewrite batch header
+        this.builtBuffer = null;
         this.writerId = writerId;
         this.batchSequence = batchSequence;
-        this.builtBuffer = null;
     }
 
-    public synchronized BytesView build() throws IOException {
+    public BytesView build() throws IOException {
         if (aborted) {
             throw new IllegalStateException("Attempting to build an aborted record batch");
         }
@@ -202,41 +201,6 @@ public class KvRecordBatchBuilder implements AutoCloseable {
                         .addMemorySegmentByteViewList(pagedOutputView.getWrittenSegments())
                         .build();
         return builtBuffer;
-    }
-
-    /**
-     * Returns the records for one PUT_KV request. The first byte access picks up sequence changes
-     * made while the request waited for the connection. Version checks and encoding then use the
-     * same buffer for that send attempt.
-     */
-    @Internal
-    public BytesView recordsForRequest() {
-        int length = sizeInBytes;
-        return new BytesView() {
-            private ByteBuf records;
-
-            @Override
-            public ByteBuf getByteBuf() {
-                if (records == null) {
-                    try {
-                        records = build().getByteBuf();
-                    } catch (IOException e) {
-                        throw new FlussRuntimeException("Failed to build KV record batch.", e);
-                    }
-                }
-                return records;
-            }
-
-            @Override
-            public int getBytesLength() {
-                return length;
-            }
-
-            @Override
-            public int getZeroCopyLength() {
-                return length;
-            }
-        };
     }
 
     public long writerId() {

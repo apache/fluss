@@ -35,6 +35,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 
 /** Merge two maps. */
@@ -43,6 +44,7 @@ public class FieldMergeMapAgg extends FieldAggregator {
     private static final long serialVersionUID = 1L;
     private final boolean binaryKeys;
     private final boolean binaryValues;
+    private transient BiPredicate<Object, Object> retractKeysEqual;
     private final InternalArray.ElementGetter keyGetter;
     private final InternalArray.ElementGetter valueGetter;
 
@@ -127,11 +129,13 @@ public class FieldMergeMapAgg extends FieldAggregator {
     private Predicate<Object> retractKeyMatcher(InternalMap input) {
         MapType mapType = (MapType) fieldType;
         if (mapType.getKeyType().isAnyOf(DataTypeRoot.ARRAY, DataTypeRoot.MAP, DataTypeRoot.ROW)) {
+            if (retractKeysEqual == null) {
+                retractKeysEqual = FieldValueEquality.forType(mapType.getKeyType());
+            }
             InternalArray keys = input.keyArray();
             return key -> {
                 for (int i = 0; i < keys.size(); i++) {
-                    if (FieldValueEquality.elementsEqual(
-                            key, keyGetter.getElementOrNull(keys, i), mapType.getKeyType())) {
+                    if (retractKeysEqual.test(key, keyGetter.getElementOrNull(keys, i))) {
                         return true;
                     }
                 }

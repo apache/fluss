@@ -73,7 +73,6 @@ class FlinkTableSinkTest {
                 new ArrayList<>(),
                 DistributionMode.BUCKET,
                 null, // producerId
-                enableRetract,
-                null);
+                enableRetract);
     }
 }

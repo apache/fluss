@@ -312,10 +312,23 @@ class TableDescriptorValidationTest {
                         .schema(schema)
                         .distributedBy(1)
                         .property("table.merge-engine", "aggregation")
+                        .property("fields.id.ignore-retract", "false")
                         .property("fields.value.ignore-retract", "true")
                         .build()
                         .withReplicationFactor(3);
         TableDescriptorValidation.validateTableDescriptor(descriptor, 100, null);
+
+        assertThatThrownBy(
+                        () ->
+                                TableDescriptorValidation.validateTableDescriptor(
+                                        TableDescriptor.builder(descriptor)
+                                                .property("fields.id.ignore-retract", "true")
+                                                .build(),
+                                        100,
+                                        null))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining("fields.id.ignore-retract")
+                .hasMessageContaining("primary key");
 
         assertThatThrownBy(
                         () ->

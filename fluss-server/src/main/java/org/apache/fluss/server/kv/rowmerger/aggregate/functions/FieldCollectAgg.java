@@ -36,6 +36,7 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 
 /** Collects array elements, retaining their first occurrence order when distinct is enabled. */
@@ -48,6 +49,7 @@ public class FieldCollectAgg extends FieldAggregator {
     private final DataType elementType;
     private final boolean spliceable;
     private final InternalArray.ElementGetter elementGetter;
+    private transient BiPredicate<Object, Object> retractElementsEqual;
 
     /** Creates a collector for the given array type and duplicate handling. */
     public FieldCollectAgg(ArrayType dataType, boolean distinct) {
@@ -158,6 +160,9 @@ public class FieldCollectAgg extends FieldAggregator {
 
     private Predicate<Object> retractMatcher(InternalArray input) {
         if (elementType.isAnyOf(DataTypeRoot.ARRAY, DataTypeRoot.MAP, DataTypeRoot.ROW)) {
+            if (retractElementsEqual == null) {
+                retractElementsEqual = FieldValueEquality.forType(elementType);
+            }
             List<Object> pending = new ArrayList<>(input.size());
             for (int i = 0; i < input.size(); i++) {
                 pending.add(elementGetter.getElementOrNull(input, i));
@@ -190,7 +195,7 @@ public class FieldCollectAgg extends FieldAggregator {
     private boolean retractOne(List<Object> pending, Object element) {
         Iterator<Object> iterator = pending.iterator();
         while (iterator.hasNext()) {
-            if (FieldValueEquality.elementsEqual(iterator.next(), element, elementType)) {
+            if (retractElementsEqual.test(iterator.next(), element)) {
                 iterator.remove();
                 return true;
             }

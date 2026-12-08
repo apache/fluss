@@ -89,7 +89,6 @@ public class FlinkTableSink
     @Nullable private final String producerId;
 
     private final boolean enableRetract;
-    @Nullable private final PlannedTableSchema plannedRetractSchema;
 
     private boolean appliedUpdates = false;
     @Nullable private GenericRow deleteRow;
@@ -125,8 +124,7 @@ public class FlinkTableSink
                 bucketKeys,
                 distributionMode,
                 producerId,
-                false,
-                null);
+                false);
     }
 
     /** Creates a sink with field retraction enabled when configured. */
@@ -146,8 +144,7 @@ public class FlinkTableSink
             List<String> bucketKeys,
             DistributionMode distributionMode,
             @Nullable String producerId,
-            boolean enableRetract,
-            @Nullable PlannedTableSchema plannedRetractSchema) {
+            boolean enableRetract) {
         this.tablePath = tablePath;
         this.flussConfig = flussConfig;
         this.tableRowType = tableRowType;
@@ -163,7 +160,6 @@ public class FlinkTableSink
         this.lakeFormat = lakeFormat;
         this.producerId = producerId;
         this.enableRetract = enableRetract;
-        this.plannedRetractSchema = plannedRetractSchema;
         if (enableRetract && mergeEngineType != MergeEngineType.AGGREGATION) {
             throw new ValidationException("sink.enable-retract requires an aggregation table.");
         }
@@ -275,8 +271,7 @@ public class FlinkTableSink
                                         : new RowDataSerializationSchema(false, sinkIgnoreDelete),
                                 enableUndoRecovery,
                                 producerId,
-                                enableRetract,
-                                plannedRetractSchema)
+                                enableRetract)
                         : new FlinkSink.AppendSinkWriterBuilder<>(
                                 tablePath,
                                 flussConfig,
@@ -317,8 +312,7 @@ public class FlinkTableSink
                         bucketKeys,
                         distributionMode,
                         producerId,
-                        enableRetract,
-                        plannedRetractSchema);
+                        enableRetract);
         sink.appliedUpdates = appliedUpdates;
         sink.deleteRow = deleteRow;
         return sink;

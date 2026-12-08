@@ -97,12 +97,15 @@ public class DefaultKvRecord implements KvRecord {
         this.segment = segment;
         this.offset = offset;
         this.sizeInBytes = sizeInBytes;
+        if (mutationType != null) {
+            readTypedKeyAndRow();
+            return;
+        }
         try {
-            readKeyAndRow();
+            int keyOffset = offset + LENGTH_LENGTH;
+            int keyLength = VarLengthUtils.readUnsignedVarInt(segment, keyOffset);
+            readKeyAndRow(keyOffset + VarLengthUtils.sizeOfUnsignedVarInt(keyLength), keyLength);
         } catch (IOException e) {
-            if (mutationType != null) {
-                throw new InvalidKvMutationException("Found invalid typed KV record structure.", e);
-            }
             throw new InvalidRecordException("Found invalid kv record structure.", e);
         }
     }
@@ -189,29 +192,27 @@ public class DefaultKvRecord implements KvRecord {
         return sizeInBytes + LENGTH_LENGTH;
     }
 
-    /**
-     * Read a KvRecord carrying an explicit mutation type from the given memory segment. The
-     * MutationType byte is read and stored explicitly. Must set mutationType BEFORE pointTo so that
-     * readKeyAndRow knows to skip the extra byte.
-     */
+    /** Reads a typed record within its enclosing batch. */
     static KvRecord readFromWithMutationType(
             MemorySegment segment,
             int position,
+            int remaining,
             short schemaId,
             KvRecordBatch.ReadContext readContext) {
+        if (remaining < LENGTH_LENGTH) {
+            throw new InvalidKvMutationException("Truncated typed KV record length.");
+        }
         int sizeInBytes = segment.getInt(position);
-        if (sizeInBytes < MIN_RECORD_SIZE_WITH_MUTATION_TYPE) {
+        if (sizeInBytes < MIN_RECORD_SIZE_WITH_MUTATION_TYPE
+                || sizeInBytes > remaining - LENGTH_LENGTH) {
             throw new InvalidKvMutationException(
-                    "Invalid KvRecord size with mutation type: "
+                    "Invalid typed KV record length "
                             + sizeInBytes
                             + " at position "
                             + position
-                            + ". Minimum size is "
-                            + MIN_RECORD_SIZE_WITH_MUTATION_TYPE
-                            + " bytes.");
+                            + ".");
         }
         DefaultKvRecord kvRecord = new DefaultKvRecord(readContext.getRowDecoder(schemaId));
-        // Read the mutation type byte before pointTo, so readKeyAndRow can skip it.
         byte mutationByte = segment.get(position + LENGTH_LENGTH);
         try {
             kvRecord.mutationType = MutationType.fromValue(mutationByte);
@@ -247,25 +248,29 @@ public class DefaultKvRecord implements KvRecord {
                 + (row == null ? 0 : row.getSizeInBytes());
     }
 
-    private void readKeyAndRow() throws IOException {
-        int currentOffset = offset + LENGTH_LENGTH;
-        // Skip the explicit mutation type byte, if present (already read before pointTo).
-        if (mutationType != null) {
-            currentOffset += MUTATION_TYPE_LENGTH;
+    private void readTypedKeyAndRow() {
+        int keyOffset = offset + LENGTH_LENGTH + MUTATION_TYPE_LENGTH;
+        int end = offset + sizeInBytes;
+        long keyLength = 0;
+        for (int shift = 0; shift < Integer.SIZE && keyOffset < end; shift += 7) {
+            byte octet = segment.get(keyOffset++);
+            keyLength |= (long) (octet & 0x7f) << shift;
+            if (octet >= 0) {
+                if (keyLength > end - keyOffset) {
+                    break;
+                }
+                readKeyAndRow(keyOffset, (int) keyLength);
+                return;
+            }
         }
-        // now, read key;
-        // read the length of key size
-        int keyLength = VarLengthUtils.readUnsignedVarInt(segment, currentOffset);
-        int bytesForKeyLength = VarLengthUtils.sizeOfUnsignedVarInt(keyLength);
-        // seek to the position of real key
-        currentOffset += bytesForKeyLength;
-        key = segment.wrap(currentOffset, keyLength);
+        throw new InvalidKvMutationException(
+                "Invalid key length in typed KV record at position " + offset + ".");
+    }
 
-        // seek to the position of value
-        currentOffset += keyLength;
-        // now, read value;
-        int nonValueLength = currentOffset - this.offset;
-        int valueLength = sizeInBytes - nonValueLength;
+    private void readKeyAndRow(int keyOffset, int keyLength) {
+        key = segment.wrap(keyOffset, keyLength);
+        int currentOffset = keyOffset + keyLength;
+        int valueLength = sizeInBytes - (currentOffset - offset);
         if (valueLength == 0) {
             value = null;
         } else {

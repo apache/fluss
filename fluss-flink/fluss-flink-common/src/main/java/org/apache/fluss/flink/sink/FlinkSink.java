@@ -274,7 +274,6 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
         private final boolean enableUndoRecovery;
         @Nullable private final String producerId;
         private final boolean retractEnabled;
-        @Nullable private final PlannedTableSchema plannedRetractSchema;
 
         /**
          * Optional factory for reporting offsets to the upstream UndoRecoveryOperator.
@@ -301,8 +300,7 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
                 FlussSerializationSchema<InputT> flussSerializationSchema,
                 boolean enableUndoRecovery,
                 @Nullable String producerId,
-                boolean retractEnabled,
-                @Nullable PlannedTableSchema plannedRetractSchema) {
+                boolean retractEnabled) {
             this.tablePath = tablePath;
             this.flussConfig = flussConfig;
             this.tableRowType = tableRowType;
@@ -316,7 +314,6 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
             this.enableUndoRecovery = enableUndoRecovery;
             this.producerId = producerId;
             this.retractEnabled = retractEnabled;
-            this.plannedRetractSchema = plannedRetractSchema;
         }
 
         @Override
@@ -338,8 +335,7 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
                     mailboxExecutor,
                     flussSerializationSchema,
                     offsetReporter,
-                    retractEnabled,
-                    plannedRetractSchema);
+                    retractEnabled);
         }
 
         @Override

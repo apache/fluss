@@ -53,7 +53,6 @@ import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer.TruncateReason;
 import org.apache.fluss.server.kv.rowmerger.DefaultRowMerger;
 import org.apache.fluss.server.kv.rowmerger.RetractRowMerger;
 import org.apache.fluss.server.kv.rowmerger.RowMerger;
-import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldValueEquality;
 import org.apache.fluss.server.kv.wal.ArrowWalBuilder;
 import org.apache.fluss.server.kv.wal.CompactedWalBuilder;
 import org.apache.fluss.server.kv.wal.IndexWalBuilder;
@@ -446,7 +445,7 @@ public final class KvWriteProcessor {
                     if (retractMerger == null) {
                         if (!(writeContext.rowMerger instanceof RetractRowMerger)) {
                             throw new InvalidKvMutationException(
-                                    "RETRACT records are only supported for aggregation merge engine tables.");
+                                    "RETRACT records require an aggregation merge engine table in DEFAULT merge mode.");
                         }
                         retractMerger = (RetractRowMerger) writeContext.rowMerger;
                         retractMerger.validateRetract(schemaIdOfNewData);
@@ -478,10 +477,7 @@ public final class KvWriteProcessor {
                                         writeContext.autoIncrementUpdater,
                                         stateAccessor);
                     } else if (!sameRowAfterRetract(
-                            oldValue,
-                            newValue,
-                            latestSchemaRow,
-                            writeContext.latestSchema.getRowType())) {
+                            oldValue, newValue, latestSchemaRow, retractMerger)) {
                         logOffset =
                                 applyUpdate(
                                         key,
@@ -504,13 +500,12 @@ public final class KvWriteProcessor {
             BinaryValue oldValue,
             BinaryValue newValue,
             PaddingRow latestSchemaRow,
-            RowType latestRowType) {
+            RetractRowMerger merger) {
         if (oldValue.schemaId == newValue.schemaId) {
             return newValue.equals(oldValue);
         }
         // Compare the same row images a CDC reader would see after ADD COLUMN.
-        return FieldValueEquality.rowsEqual(
-                latestSchemaRow.replaceRow(oldValue.row), newValue.row, latestRowType);
+        return merger.targetRowsEqual(latestSchemaRow.replaceRow(oldValue.row), newValue.row);
     }
 
     private long processDeletion(

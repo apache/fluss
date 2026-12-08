@@ -19,6 +19,7 @@ package org.apache.fluss.server.kv.rowmerger;
 
 import org.apache.fluss.exception.InvalidKvMutationException;
 import org.apache.fluss.record.BinaryValue;
+import org.apache.fluss.row.InternalRow;
 
 import javax.annotation.Nullable;
 
@@ -36,6 +37,9 @@ public interface RetractRowMerger extends RowMerger {
      * @return the aggregate row after retraction
      */
     BinaryValue retract(@Nullable BinaryValue oldValue, BinaryValue retractValue);
+
+    /** Compares the before and after images of a retraction in the configured target schema. */
+    boolean targetRowsEqual(InternalRow before, InternalRow after);
 
     /**
      * Validates that the participating fields in the input schema can be retracted.

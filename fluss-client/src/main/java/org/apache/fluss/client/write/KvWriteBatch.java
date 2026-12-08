@@ -113,7 +113,11 @@ public class KvWriteBatch extends WriteBatch {
                             this.mergeMode, writeRecord.getMergeMode()));
         }
 
-        // RETRACT requires a batch with explicit mutation types.
+        // Keep an opted-in writer's records out of a legacy batch shared with another writer.
+        if (!hasMutationType && writeRecord.useMutationType()) {
+            return false;
+        }
+        // RETRACT must never enter a legacy batch, even if its format hint is absent.
         if (!hasMutationType && writeRecord.isRetract()) {
             return false;
         }
@@ -155,16 +159,6 @@ public class KvWriteBatch extends WriteBatch {
         } catch (IOException e) {
             throw new FlussRuntimeException("Failed to build kv record batch.", e);
         }
-    }
-
-    /** Returns a batch view that resolves the writer sequence when the request reads its bytes. */
-    public BytesView recordsForRequest() {
-        if (!hasMutationType) {
-            // Keep the ordinary batch checksum on the sender. A sequence reset still
-            // invalidates this build before the request first reads the bytes.
-            build();
-        }
-        return recordsBuilder.recordsForRequest();
     }
 
     @Override

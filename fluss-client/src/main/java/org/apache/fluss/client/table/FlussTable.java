@@ -68,6 +68,12 @@ public class FlussTable implements Table {
         return tableInfo;
     }
 
+    /** Returns the schema history for this table. */
+    @Internal
+    public SchemaGetter getSchemaGetter() {
+        return schemaGetter;
+    }
+
     @Override
     public Scan newScan() {
         return new TableScan(conn, tableInfo, schemaGetter);
@@ -97,14 +103,16 @@ public class FlussTable implements Table {
         return new TableUpsert(tablePath, tableInfo, conn.getOrCreateWriterClient());
     }
 
-    /** Creates a writer to retract contributions encoded with a historical schema. */
+    /** Creates a retractable writer using the selected encoding schema. */
     @Internal
-    public UpsertWriter createHistoricalRetractWriter(int schemaId, @Nullable int[] targetColumns) {
+    public UpsertWriter createRetractableUpsertWriter(int schemaId, @Nullable int[] targetColumns) {
         checkState(hasPrimaryKey, "Table %s is not a Primary Key Table.", tablePath);
-        TableInfo historical = tableInfo.withSchema(schemaId, schemaGetter.getSchema(schemaId));
-        return new TableUpsert(tablePath, historical, conn.getOrCreateWriterClient())
-                .partialUpdate(targetColumns)
-                .createWriter();
+        TableInfo writeTable =
+                schemaId == tableInfo.getSchemaId()
+                        ? tableInfo
+                        : tableInfo.withSchema(schemaId, schemaGetter.getSchema(schemaId));
+        return TableUpsert.createRetractableWriter(
+                tablePath, writeTable, conn.getOrCreateWriterClient(), targetColumns);
     }
 
     @Override

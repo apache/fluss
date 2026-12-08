@@ -45,7 +45,6 @@ import org.apache.fluss.flink.utils.FlinkConversions;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.DatabaseChange;
 import org.apache.fluss.metadata.DatabaseDescriptor;
-import org.apache.fluss.metadata.MergeEngineType;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.TableChange;
@@ -69,7 +68,6 @@ import org.apache.flink.table.catalog.CatalogPartition;
 import org.apache.flink.table.catalog.CatalogPartitionSpec;
 import org.apache.flink.table.catalog.CatalogTable;
 import org.apache.flink.table.catalog.CatalogView;
-import org.apache.flink.table.catalog.DefaultCatalogTable;
 import org.apache.flink.table.catalog.FunctionLanguage;
 import org.apache.flink.table.catalog.ObjectPath;
 import org.apache.flink.table.catalog.ResolvedCatalogBaseTable;
@@ -272,17 +270,6 @@ public class FlinkCatalog extends AbstractCatalog {
     @Override
     public Optional<Factory> getFactory() {
         return Optional.of(new FlinkTableFactory(lakeFlinkCatalog));
-    }
-
-    @Nullable
-    static TableInfo getAggregationTableSnapshot(TablePath tablePath, CatalogTable origin) {
-        if (origin instanceof AggregateCatalogTable) {
-            TableInfo snapshot = ((AggregateCatalogTable) origin).snapshot;
-            if (tablePath.equals(snapshot.getTablePath())) {
-                return snapshot;
-            }
-        }
-        return null;
     }
 
     @Override
@@ -576,10 +563,6 @@ public class FlinkCatalog extends AbstractCatalog {
                 CatalogTable table = ((CatalogTable) catalogBaseTable).copy(newOptions);
                 if (supportIndex()) {
                     table = wrapWithIndexes(table, tableInfo);
-                }
-                if (tableInfo.getTableConfig().getMergeEngineType().orElse(null)
-                        == MergeEngineType.AGGREGATION) {
-                    return new AggregateCatalogTable(table, table.getOptions(), tableInfo);
                 }
                 return table;
             } else if (CatalogBaseTable.TableKind.MATERIALIZED_TABLE
@@ -1186,33 +1169,6 @@ public class FlinkCatalog extends AbstractCatalog {
         flussConfigs.putAll(securityConfigs);
         flussConfigs.putAll(fileSystemConfigs);
         return Configuration.fromMap(flussConfigs);
-    }
-
-    /**
-     * Keeps the resolved fields and their Fluss schema identity together across SQL option hints.
-     */
-    private static final class AggregateCatalogTable extends DefaultCatalogTable {
-        private final TableInfo snapshot;
-
-        private AggregateCatalogTable(
-                CatalogTable table, Map<String, String> options, TableInfo snapshot) {
-            super(
-                    table.getUnresolvedSchema(),
-                    table.getComment(),
-                    table.getPartitionKeys(),
-                    options);
-            this.snapshot = snapshot;
-        }
-
-        @Override
-        public CatalogTable copy(Map<String, String> options) {
-            return new AggregateCatalogTable(this, options, snapshot);
-        }
-
-        @Override
-        public CatalogTable copy() {
-            return copy(getOptions());
-        }
     }
 
     private CatalogTable wrapWithIndexes(CatalogTable table, TableInfo tableInfo) {

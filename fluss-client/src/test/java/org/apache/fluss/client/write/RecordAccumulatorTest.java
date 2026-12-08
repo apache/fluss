@@ -66,6 +66,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
@@ -769,8 +770,10 @@ class RecordAccumulatorTest {
                 DATA1_TABLE_INFO.getModifiedTime());
     }
 
-    @Test
-    void testOnlyRetractRecordCreatesBatchWithMutationType() throws Exception {
+    @ParameterizedTest
+    @CsvSource({"false, false", "true, false", "true, true"})
+    void testRetractBatchLayout(boolean useMutationType, boolean precedingLegacyUpsert)
+            throws Exception {
         RecordAccumulator accum = createTestRecordAccumulator(64 * 1024, Integer.MAX_VALUE);
         BucketLocation bucket =
                 new BucketLocation(
@@ -802,7 +805,9 @@ class RecordAccumulatorTest {
                         key,
                         key,
                         WriteFormat.COMPACTED_KV,
-                        null);
+                        null,
+                        MergeMode.DEFAULT,
+                        useMutationType);
         WriteRecord retract =
                 WriteRecord.forRetract(
                         DATA1_TABLE_INFO_PK,
@@ -813,11 +818,53 @@ class RecordAccumulatorTest {
                         WriteFormat.COMPACTED_KV,
                         null,
                         MergeMode.DEFAULT);
-        for (WriteRecord record : Arrays.asList(upsert, retract, upsert)) {
+        WriteRecord delete =
+                WriteRecord.forDelete(
+                        DATA1_TABLE_INFO_PK,
+                        DATA1_PHYSICAL_TABLE_PATH_PK,
+                        key,
+                        key,
+                        WriteFormat.COMPACTED_KV,
+                        null,
+                        MergeMode.DEFAULT,
+                        useMutationType);
+        if (useMutationType) {
+            assertThat(upsert.getEstimatedSizeInBytes())
+                    .isEqualTo(
+                            DefaultKvRecord.sizeOfWithMutationType(key, row)
+                                    + DefaultKvRecordBatch.RECORD_BATCH_HEADER_SIZE);
+            assertThat(delete.getEstimatedSizeInBytes())
+                    .isEqualTo(
+                            DefaultKvRecord.sizeOfWithMutationType(key, null)
+                                    + DefaultKvRecordBatch.RECORD_BATCH_HEADER_SIZE);
+        }
+        WriteRecord first =
+                precedingLegacyUpsert
+                        ? WriteRecord.forUpsert(
+                                DATA1_TABLE_INFO_PK,
+                                DATA1_PHYSICAL_TABLE_PATH_PK,
+                                row,
+                                key,
+                                key,
+                                WriteFormat.COMPACTED_KV,
+                                null)
+                        : upsert;
+        List<WriteRecord> records = new ArrayList<>();
+        records.add(first);
+        if (precedingLegacyUpsert) {
+            records.add(upsert);
+        }
+        records.addAll(Arrays.asList(retract, upsert, delete));
+        for (WriteRecord record : records) {
             accum.append(record, writeCallback, pkCluster);
         }
 
-        for (boolean typed : new boolean[] {false, true}) {
+        int typedCount = useMutationType ? 4 : 3;
+        boolean[] batchFormats =
+                useMutationType && !precedingLegacyUpsert
+                        ? new boolean[] {true}
+                        : new boolean[] {false, true};
+        for (boolean typed : batchFormats) {
             List<ReadyWriteBatch> batches =
                     accum.drain(pkCluster, Collections.singleton(node1.id()), Integer.MAX_VALUE)
                             .get(node1.id());
@@ -826,7 +873,7 @@ class RecordAccumulatorTest {
                     DefaultKvRecordBatch.pointToBytesView(batches.get(0).writeBatch().build());
             batch.ensureValid();
             assertThat(batch.hasMutationType()).isEqualTo(typed);
-            assertThat(batch.getRecordCount()).isEqualTo(typed ? 2 : 1);
+            assertThat(batch.getRecordCount()).isEqualTo(typed ? typedCount : 1);
         }
     }
 

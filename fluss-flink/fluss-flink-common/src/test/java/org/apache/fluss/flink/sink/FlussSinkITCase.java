@@ -316,7 +316,7 @@ public class FlussSinkITCase extends FlinkTestBase {
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void testCustomRetractUsesWriterProjection(boolean partial) throws Exception {
-        TablePath path = TablePath.of(DEFAULT_DB, "custom_retract_" + partial);
+        TablePath path = tableNames.tablePath(DEFAULT_DB, "custom_retract");
         Schema schema =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())

@@ -31,7 +31,6 @@ import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.RetriableException;
 import org.apache.fluss.exception.StorageBackpressureException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
-import org.apache.fluss.exception.UnsupportedRequestVersionException;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
@@ -702,18 +701,6 @@ public class Sender implements Runnable {
         Throwable cause = Errors.maybeUnwrapException(t);
         if (cause instanceof Error) {
             recordFatalError(cause);
-            return;
-        }
-
-        if (cause instanceof UnsupportedRequestVersionException) {
-            for (ReadyWriteBatch batch : writeBatches) {
-                // Only the first attempt is known to be unsent. An earlier attempt may have
-                // reached the server even if its response was lost.
-                failBatch(
-                        batch,
-                        (UnsupportedRequestVersionException) cause,
-                        batch.writeBatch().attempts() == 0);
-            }
             return;
         }
 

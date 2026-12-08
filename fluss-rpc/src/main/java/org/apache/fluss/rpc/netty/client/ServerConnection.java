@@ -26,7 +26,6 @@ import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.InvalidServerTypeException;
 import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.exception.RetriableAuthenticationException;
-import org.apache.fluss.exception.UnsupportedRequestVersionException;
 import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.rpc.messages.AlterTableRequest;
 import org.apache.fluss.rpc.messages.ApiMessage;
@@ -484,7 +483,7 @@ final class ServerConnection {
         if (apiKey == ApiKeys.PUT_KV
                 && version < ApiKeys.PUT_KV_MUTATION_TYPE_VERSION
                 && hasKvMutationType((PutKvRequest) rawRequest)) {
-            throw new UnsupportedRequestVersionException(
+            throw new UnsupportedVersionException(
                     "KV records with mutation types require PUT_KV version "
                             + ApiKeys.PUT_KV_MUTATION_TYPE_VERSION
                             + " or newer, but server "

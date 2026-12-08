@@ -1516,7 +1516,7 @@ In a Flink job, the failed write causes task failure. Recovery can replay the sa
 | --- | --- | --- |
 | `fields.<column>.ignore-retract` | `false` | Preserve this field on retract while retaining its configured upsert aggregation. This also permits a function without a retract implementation, such as MAX, to coexist with retractable fields. |
 
-Configure `fields.<column>.ignore-retract` on the aggregation table. Field retraction is independent of `table.delete.behavior`, which controls explicit delete operations.
+Configure `fields.<column>.ignore-retract=true` on value columns of the aggregation table. Primary key columns always identify the row and cannot enable this option. Field retraction is independent of `table.delete.behavior`, which controls explicit delete operations.
 
 For example, an aggregation table can configure `fields.maximum.ignore-retract=true` alongside a SUM field. Retracting a row subtracts its SUM contribution and preserves the existing maximum. Upserting a row still applies MAX to that field. A field missing from an older input schema is preserved, rather than treated as an explicit null retract.
 
@@ -1524,7 +1524,7 @@ For example, an aggregation table can configure `fields.maximum.ignore-retract=t
 
 `sink.enable-retract` defaults to `false`. In this default mode, Flink keeps the existing upsert changelog negotiation: UPDATE_BEFORE is excluded, and DELETE follows the existing delete path. Existing jobs do not acquire field retract semantics automatically.
 
-For an existing table written through its Fluss Catalog with retract enabled, use SQL `OPTIONS` to set job options such as `sink.enable-retract` and `sink.ignore-delete`. The sink uses the target table's persisted aggregation rules. A statement cannot change the effective value of `fields.<column>.ignore-retract`. Restating the same effective value is allowed.
+Use SQL `OPTIONS` to set job options such as `sink.enable-retract` and `sink.ignore-delete`. The TabletServer uses the target table's persisted `fields.<column>.ignore-retract` rules even if a statement specifies a different value. With retract enabled, the planner rejects this option for an unknown column.
 
 Flink SQL aggregation sinks with `sink.enable-retract=true` require the sink upsert materializer to be disabled. Set the following option in the session before planning the INSERT.
 
@@ -1592,11 +1592,15 @@ Recognized duplicate batches carrying mutation types return their original write
 
 KV batches retain magic 0. Attributes bit 0 indicates that each record carries an explicit MutationType byte, and the batch CRC covers that attribute. This extension leaves the persisted KV and changelog encodings unchanged.
 
-Upgrade all TabletServers before enabling `sink.enable-retract` or calling `UpsertWriter.retract(row)`. During a rolling upgrade, a bucket can still be led by a TabletServer that does not support retract. Retract requires PUT_KV API version 4 or later. The RPC connection queues writes until version negotiation completes, without consuming the write retry budget. If the negotiated version is below 4, a PUT_KV request containing any batch carrying mutation types fails with `UnsupportedVersionException` before transmission. This rejects the entire request, including any batches without mutation types grouped with it. Ordinary upsert and delete writes start batches without mutation types and remain compatible when sent in requests without mutation types.
+Upgrade all TabletServers before enabling retract. A Flink sink with `sink.enable-retract=true` uses batches carrying mutation types from its first record, including insert-only input. A Java `UpsertWriter` initially uses the original batch format and switches to batches carrying mutation types after its first retract. A batch carrying mutation types requires PUT_KV API version 4 or later. If version negotiation selects a version below 4, the connection rejects the entire request containing the typed batch before transmission. Writers that do not enable or call retract continue to use the original format.
 
-After schema evolution, fields absent from the input row do not participate in retract. When Flink recreates the sink writer during task failover, a SQL job writing through its Fluss Catalog to the same table uses its original plan schema for retract. Upserts continue to use the current schema. An explicitly supplied NULL still participates according to the field's aggregation function; for example, LAST_VALUE retract clears that field. Integer SUM uses the same fixed-width arithmetic as forward aggregation, including wraparound at the type boundary.
+When a retract-enabled SQL writer opens after columns have been added, it looks up the schema matching the plan's field names and types in the destination table's history. If it finds a match, it encodes both upserts and retracts with that schema. Otherwise it uses the current schema. A full-row statement continues to write full rows. A statement with an explicit target-column list keeps that projection.
 
-A KV batch uses one schema ID. After a writer for an old SQL plan reopens, alternating UPDATE_BEFORE and UPDATE_AFTER for the same bucket can produce one record per batch because retract and upsert use different schema IDs. Replan the statement against the current table schema to avoid these schema-driven batch splits.
+Suppose an existing job writes `id` and `amount`. After a nullable `tag LAST_VALUE` column is added, another writer sets `tag` to 42. An old-plan retract skips the absent column and preserves 42. An old-plan full-row upsert on an existing key passes NULL to the forward LAST_VALUE function and clears the tag. On a new key, the first upsert is stored using the old schema, so a newly added nullable COUNT column reads as NULL. A full-row insert planned with the COUNT column initializes it to 0 for a NULL input. An explicitly supplied NULL in a retract follows the targeted field's rule.
+
+A KV batch carries one encoding schema ID. Alternating upserts and retracts from the same plan can share a batch for the same bucket. Records encoded with different schemas still require separate batches.
+
+Integer SUM uses the same fixed-width arithmetic as forward aggregation, including wraparound at the type boundary.
 
 ## Delete Behavior
 

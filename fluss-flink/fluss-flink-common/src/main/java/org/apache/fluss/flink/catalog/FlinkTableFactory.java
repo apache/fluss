@@ -25,7 +25,6 @@ import org.apache.fluss.flink.FlinkConnectorOptions;
 import org.apache.fluss.flink.lake.LakeFlinkCatalog;
 import org.apache.fluss.flink.lake.LakeTableFactory;
 import org.apache.fluss.flink.sink.FlinkTableSink;
-import org.apache.fluss.flink.sink.PlannedTableSchema;
 import org.apache.fluss.flink.sink.shuffle.DistributionMode;
 import org.apache.fluss.flink.source.BinlogFlinkTableSource;
 import org.apache.fluss.flink.source.BucketsFlinkTableSource;
@@ -33,10 +32,8 @@ import org.apache.fluss.flink.source.ChangelogFlinkTableSource;
 import org.apache.fluss.flink.source.FlinkTableSource;
 import org.apache.fluss.flink.source.reader.LeaseContext;
 import org.apache.fluss.flink.utils.FlinkConnectorOptionsUtils;
-import org.apache.fluss.flink.utils.FlinkConversions;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.MergeEngineType;
-import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 
 import org.apache.flink.api.common.RuntimeExecutionMode;
@@ -236,30 +233,17 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
         boolean enableRetract = tableOptions.get(FlinkConnectorOptions.SINK_ENABLE_RETRACT);
         MergeEngineType mergeEngineType =
                 tableOptions.get(toFlinkOption(ConfigOptions.TABLE_MERGE_ENGINE));
-        PlannedTableSchema plannedRetractSchema = null;
         if (enableRetract) {
-            TableInfo tableInfo =
-                    FlinkCatalog.getAggregationTableSnapshot(
-                            tablePath, resolvedCatalogTable.getOrigin());
-            if (tableInfo != null) {
-                // The enclosing Flink ROW can be NOT NULL independently of its fields.
-                if (rowType.getFields()
-                        .equals(
-                                FlinkConversions.toFlinkRowType(tableInfo.getRowType())
-                                        .getFields())) {
-                    plannedRetractSchema =
-                            new PlannedTableSchema(tableInfo.getTableId(), tableInfo.getSchemaId());
-                }
-                TableConfig persisted = tableInfo.getTableConfig();
-                mergeEngineType = persisted.getMergeEngineType().orElse(null);
-                for (String column : tableInfo.getSchema().getColumnNames()) {
-                    ConfigOption<Boolean> option =
-                            toFlinkOption(FlussConfigUtils.fieldIgnoreRetractOption(column));
-                    validateRetractOption(
-                            tablePath,
-                            option.key(),
-                            persisted.isFieldIgnoreRetract(column),
-                            tableOptions.get(option));
+            Set<String> columns = new HashSet<>(rowType.getFieldNames());
+            for (String key : resolvedCatalogTable.getOptions().keySet()) {
+                if (FlussConfigUtils.isFieldIgnoreRetractConfig(key)) {
+                    String column = FlussConfigUtils.fieldNameOfIgnoreRetractOption(key);
+                    if (!columns.contains(column)) {
+                        throw new ValidationException(
+                                String.format(
+                                        "Unknown column '%s' in Fluss table option '%s' for %s.",
+                                        column, key, tablePath));
+                    }
                 }
             }
         }
@@ -299,19 +283,7 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
                 getBucketKeys(tableOptions),
                 distributionMode,
                 tableOptions.getOptional(FlinkConnectorOptions.SINK_PRODUCER_ID).orElse(null),
-                enableRetract,
-                plannedRetractSchema);
-    }
-
-    private static void validateRetractOption(
-            TablePath tablePath, String key, boolean tableValue, boolean statementValue) {
-        if (tableValue != statementValue) {
-            throw new ValidationException(
-                    String.format(
-                            "Cannot override Fluss table option '%s' for %s: table value %s, "
-                                    + "statement value %s. Configure this option on the Fluss table.",
-                            key, tablePath, tableValue, statementValue));
-        }
+                enableRetract);
     }
 
     @Override

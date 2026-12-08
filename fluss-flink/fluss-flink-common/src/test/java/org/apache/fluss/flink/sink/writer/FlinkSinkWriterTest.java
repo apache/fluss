@@ -26,7 +26,6 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.flink.row.OperationType;
-import org.apache.fluss.flink.sink.PlannedTableSchema;
 import org.apache.fluss.flink.sink.serializer.RowDataSerializationSchema;
 import org.apache.fluss.flink.utils.FlinkConversions;
 import org.apache.fluss.flink.utils.FlinkTestBase;
@@ -232,9 +231,7 @@ public class FlinkSinkWriterTest extends FlinkTestBase {
                                 context.getMailboxExecutor(),
                                 RowDataSerializationSchema.forRetract(false),
                                 null,
-                                true,
-                                new PlannedTableSchema(
-                                        planTable.getTableId(), planTable.getSchemaId()))) {
+                                true)) {
             UpsertWriter seed = table.newUpsert().createWriter();
             seed.upsert(row(1, 100L, 21, 9)).get();
             writer.initialize(context.metricGroup());
@@ -252,7 +249,6 @@ public class FlinkSinkWriterTest extends FlinkTestBase {
                 assertThat(actual.isNullAt(3)).isTrue();
             } else {
                 assertThat(actual.getInt(3)).isEqualTo(9);
-                // The old SQL plan's forward path still pads the missing field with null.
                 writer.write(
                         GenericRowData.ofKind(RowKind.UPDATE_AFTER, 1, 15L, null),
                         new MockSinkWriterContext());
