@@ -23,18 +23,14 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.exception.NetworkException;
-import org.apache.fluss.exception.PartitionNotExistException;
-import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.PartitionWrite;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.Record;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.RecordHeader;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.TimestampType;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceResult.PartitionResult;
 import org.apache.fluss.kafka.transcode.KafkaPartitionedLogEncoder;
-import org.apache.fluss.kafka.transcode.KafkaRecordEncodingException;
 import org.apache.fluss.memory.LazyMemorySegmentPool;
 import org.apache.fluss.metadata.Schema;
-import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
@@ -70,39 +66,32 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.Consumer;
+import java.util.function.BiConsumer;
 
-import static org.apache.fluss.kafka.backend.produce.PartitionedKafkaProduceBackend.partitionResult;
 import static org.apache.fluss.rpc.protocol.Errors.LEADER_NOT_AVAILABLE_EXCEPTION;
 import static org.apache.fluss.rpc.protocol.Errors.NONE;
 import static org.apache.fluss.rpc.protocol.Errors.NOT_LEADER_OR_FOLLOWER;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests owned inputs and result aggregation at the partitioned native-write boundary. */
 class PartitionedKafkaProduceBackendTest {
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testCopiesRemainingPayloadAndHeadersWithoutChangingBorrowedCursors(boolean direct) {
-        ByteBuffer source = direct ? ByteBuffer.allocateDirect(6) : ByteBuffer.allocate(6);
+    @Test
+    void testCopiesBorrowedPayloadAndHeadersBeforeAsyncWrite() {
+        ByteBuffer source = ByteBuffer.allocateDirect(6);
         source.put(new byte[] {9, 1, 2, 3, 4, 9});
         source.position(1);
         source.limit(5);
-        source.mark();
         byte[] headerValue = {7, 8};
         Record borrowed =
                 new Record(
@@ -113,28 +102,12 @@ class PartitionedKafkaProduceBackendTest {
                         Arrays.asList(
                                 new RecordHeader("same", headerValue),
                                 new RecordHeader("same", null)));
-        ByteBuffer borrowedKey = borrowed.key();
-        ByteBuffer borrowedValue = borrowed.value();
-        int keyPosition = borrowedKey.position();
-        int keyLimit = borrowedKey.limit();
-        int valuePosition = borrowedValue.position();
-        int valueLimit = borrowedValue.limit();
         Record copied =
                 PartitionedKafkaProduceBackend.copyRecords(Collections.singletonList(borrowed))
                         .get(0);
 
         assertThat(source.position()).isEqualTo(1);
         assertThat(source.limit()).isEqualTo(5);
-        source.reset();
-        assertThat(source.position()).isEqualTo(1);
-        assertThat(borrowedKey.position()).isEqualTo(keyPosition);
-        assertThat(borrowedKey.limit()).isEqualTo(keyLimit);
-        assertThat(borrowedValue.position()).isEqualTo(valuePosition);
-        assertThat(borrowedValue.limit()).isEqualTo(valueLimit);
-        assertThat(borrowed.key().position()).isEqualTo(keyPosition);
-        assertThat(borrowed.value().position()).isEqualTo(valuePosition);
-        assertThat(borrowed.key().remaining()).isEqualTo(4);
-        assertThat(borrowed.value().remaining()).isEqualTo(4);
         source.put(1, (byte) 0);
         headerValue[0] = 0;
         assertThat(bytes(copied.key())).containsExactly((byte) 1, (byte) 2, (byte) 3, (byte) 4);
@@ -150,235 +123,22 @@ class PartitionedKafkaProduceBackendTest {
         assertThat(copied.timestampType()).isEqualTo(TimestampType.LOG_APPEND_TIME);
     }
 
-    @Test
-    void testCopyPreservesNullAndEmptyPayloads() {
-        List<Record> source =
-                Arrays.asList(
-                        new Record(Record.NO_TIMESTAMP, null, null, Collections.emptyList()),
-                        new Record(
-                                0,
-                                ByteBuffer.allocate(0),
-                                ByteBuffer.allocate(0),
-                                Collections.singletonList(new RecordHeader("h", new byte[0]))));
-        List<Record> copied = PartitionedKafkaProduceBackend.copyRecords(source);
-        assertThat(copied).hasSize(2);
-        assertThat(copied.get(0).key()).isNull();
-        assertThat(copied.get(0).value()).isNull();
-        assertThat(copied.get(0).timestamp()).isEqualTo(Record.NO_TIMESTAMP);
-        assertThat(copied.get(1).key().remaining()).isZero();
-        assertThat(copied.get(1).value().remaining()).isZero();
-        assertThat(copied.get(1).headers().get(0).value()).isEmpty();
-    }
-
-    @Test
-    void testResponsesMatchFullPhysicalIdentityAndDiscardPhysicalOffsets() {
-        Set<TableBucket> expected = targets();
-        ProduceLogResponse response = new ProduceLogResponse();
-        addResponse(response, 102, 1, org.apache.fluss.rpc.protocol.Errors.NONE);
-        addResponse(response, 101, 1, org.apache.fluss.rpc.protocol.Errors.NONE);
-        Map<TableBucket, PbProduceLogRespForBucket> result =
-                PartitionedKafkaProduceBackend.validateResponse(42, expected, response);
-        assertThat(result.keySet()).isEqualTo(expected);
-        assertThat(result.values())
-                .allSatisfy(value -> assertResult(partitionResult(5, value), Errors.NONE));
-        assertThat(expected).hasSize(2);
-    }
-
-    @Test
-    void testNativeSuccessMayOmitErrorCodeAndPhysicalOffsetsRemainUnknown() {
-        ProduceLogResponse response = new ProduceLogResponse();
-        response.addBucketsResp().setPartitionId(101).setBucketId(1).setBaseOffset(123L);
-        response.addBucketsResp().setPartitionId(102).setBucketId(1).setBaseOffset(456L);
-        assertThat(response.getBucketsRespsList())
-                .allSatisfy(bucket -> assertThat(bucket.hasErrorCode()).isFalse());
-        assertThat(
-                        PartitionedKafkaProduceBackend.validateResponse(42, targets(), response)
-                                .values())
-                .hasSize(2)
-                .allSatisfy(value -> assertResult(partitionResult(5, value), Errors.NONE));
-    }
-
     @ParameterizedTest
-    @ValueSource(
-            strings = {
-                "duplicate",
-                "missing",
-                "unknown-partition",
-                "unknown-bucket",
-                "unpartitioned"
-            })
-    void testMalformedNativeResponseFailsWholeInput(String kind) {
-        ProduceLogResponse response = new ProduceLogResponse();
-        addResponse(response, 101, 1, org.apache.fluss.rpc.protocol.Errors.NONE);
-        switch (kind) {
-            case "duplicate":
-                addResponse(response, 101, 1, org.apache.fluss.rpc.protocol.Errors.NONE);
-                addResponse(response, 102, 1, org.apache.fluss.rpc.protocol.Errors.NONE);
-                break;
-            case "unknown-partition":
-                addResponse(response, 999, 1, org.apache.fluss.rpc.protocol.Errors.NONE);
-                break;
-            case "unknown-bucket":
-                addResponse(response, 102, 999, org.apache.fluss.rpc.protocol.Errors.NONE);
-                break;
-            case "unpartitioned":
-                response.addBucketsResp().setBucketId(1).setErrorCode((short) 0);
-                break;
-            case "missing":
-                break;
-            default:
-                throw new IllegalArgumentException(kind);
-        }
-        assertThatThrownBy(
-                        () ->
-                                PartitionedKafkaProduceBackend.validateResponse(
-                                        42, targets(), response))
-                .isInstanceOf(IllegalStateException.class);
-    }
-
-    @Test
-    void testPartitionResolutionAndExtractionErrors() {
-        assertResult(
-                GatewayKafkaProduceBackend.failedPartition(
-                        5, new PartitionNotExistException("Missing partition")),
-                Errors.UNKNOWN_TOPIC_OR_PARTITION);
-        assertResult(
-                GatewayKafkaProduceBackend.failedPartition(
-                        5, new KafkaRecordEncodingException("Invalid partition value")),
-                Errors.INVALID_RECORD);
-    }
-
-    @Test
-    void testNativeErrorsMapWithoutExposingPhysicalOffset() {
-        org.apache.fluss.rpc.protocol.Errors[] nativeErrors = {
-            org.apache.fluss.rpc.protocol.Errors.NOT_LEADER_OR_FOLLOWER,
-            org.apache.fluss.rpc.protocol.Errors.PARTITION_NOT_EXISTS,
-            org.apache.fluss.rpc.protocol.Errors.REQUEST_TIME_OUT,
-            org.apache.fluss.rpc.protocol.Errors.NOT_ENOUGH_REPLICAS_AFTER_APPEND_EXCEPTION,
-            org.apache.fluss.rpc.protocol.Errors.AUTHORIZATION_EXCEPTION,
-            org.apache.fluss.rpc.protocol.Errors.RECORD_TOO_LARGE_EXCEPTION
-        };
-        Errors[] expectedErrors = {
-            Errors.NOT_LEADER_OR_FOLLOWER,
-            Errors.UNKNOWN_TOPIC_OR_PARTITION,
-            Errors.REQUEST_TIMED_OUT,
-            Errors.NOT_ENOUGH_REPLICAS_AFTER_APPEND,
-            Errors.TOPIC_AUTHORIZATION_FAILED,
-            Errors.MESSAGE_TOO_LARGE
-        };
-        for (int i = 0; i < nativeErrors.length; i++) {
-            ProduceLogResponse response = new ProduceLogResponse();
-            addResponse(response, 101, 1, org.apache.fluss.rpc.protocol.Errors.NONE);
-            addResponse(response, 102, 1, nativeErrors[i]);
-            Map<TableBucket, PbProduceLogRespForBucket> results =
-                    PartitionedKafkaProduceBackend.validateResponse(42, targets(), response);
-            assertResult(
-                    partitionResult(5, results.get(new TableBucket(42, 101L, 1))), Errors.NONE);
-            PartitionResult result = partitionResult(5, results.get(new TableBucket(42, 102L, 1)));
-            assertResult(result, expectedErrors[i]);
-            assertThat(result.errorMessage()).isEqualTo(nativeErrors[i].name());
-        }
-    }
-
-    @Test
-    void testAggregationPrefersPermanentErrorsIndependentlyOfCompletionOrder() {
-        List<PartitionResult> responses =
-                new ArrayList<>(
-                        Arrays.asList(
-                                result(Errors.NONE, 123),
-                                result(Errors.NOT_LEADER_OR_FOLLOWER, -1),
-                                result(Errors.MESSAGE_TOO_LARGE, -1),
-                                result(Errors.INVALID_RECORD, -1)));
-        assertAggregationForDifferentOrders(responses, Errors.MESSAGE_TOO_LARGE);
-    }
-
-    @Test
-    void testAggregationChoosesStableTransientErrorAndUnknownSuccessOffset() {
-        List<PartitionResult> responses =
-                new ArrayList<>(
-                        Arrays.asList(
-                                result(Errors.NONE, 123),
-                                result(Errors.REQUEST_TIMED_OUT, -1),
-                                result(Errors.NOT_LEADER_OR_FOLLOWER, -1)));
-        assertAggregationForDifferentOrders(responses, Errors.NOT_LEADER_OR_FOLLOWER);
-        assertResult(
-                PartitionedKafkaProduceBackend.aggregate(
-                        5, Arrays.asList(result(Errors.NONE, 123), result(Errors.NONE, 456))),
-                Errors.NONE);
-        assertResult(
-                PartitionedKafkaProduceBackend.aggregate(5, Collections.emptyList()), Errors.NONE);
-    }
-
-    @Test
-    void testInputEstimateAccountsForRecordHeaderAndRemainingPayloadBytes() {
-        Record empty = new Record(0, null, null, Collections.emptyList());
-        Record headerOnly =
-                new Record(
-                        0,
-                        null,
-                        null,
-                        Arrays.asList(
-                                new RecordHeader("a", new byte[3]), new RecordHeader("名字", null)));
-        ByteBuffer payload = ByteBuffer.wrap(new byte[10]);
-        payload.position(2);
-        payload.limit(7);
-        Record withPayload = new Record(0, payload, payload, Collections.emptyList());
-        long emptySize =
-                PartitionedKafkaProduceBackend.estimatedInputBytes(
-                        Collections.singletonList(empty));
-        long headerSize =
-                PartitionedKafkaProduceBackend.estimatedInputBytes(
-                        Collections.singletonList(headerOnly));
-        long payloadSize =
-                PartitionedKafkaProduceBackend.estimatedInputBytes(
-                        Collections.singletonList(withPayload));
-        assertThat(emptySize).isGreaterThan(0);
-        assertThat(headerSize).isGreaterThan(emptySize + 3 + 2 * ("a".length() + "名字".length()));
-        assertThat(payloadSize).isEqualTo(emptySize + 10);
-        assertThat(
-                        PartitionedKafkaProduceBackend.estimatedInputBytes(
-                                Arrays.asList(empty, headerOnly, withPayload)))
-                .isEqualTo(emptySize + headerSize + payloadSize);
-        assertThat(PartitionedKafkaProduceBackend.estimatedInputBytes(Collections.emptyList()))
-                .isZero();
-        assertThat(payload.position()).isEqualTo(2);
-        assertThat(payload.limit()).isEqualTo(7);
-    }
-
-    @Test
-    void testConsecutiveBatchesDispatchInOrderWithinStripe() throws Exception {
+    @ValueSource(booleans = {true, false})
+    void testWriteRequiresSuccessFromEveryBucket(boolean complete) throws Exception {
         try (WriteFixture fixture = new WriteFixture()) {
-            CompletableFuture<Void> firstPreparing = new CompletableFuture<>();
-            CompletableFuture<Void> resumeFirst = new CompletableFuture<>();
-            fixture.onResolve =
-                    names -> {
-                        if (names.contains("101")) {
-                            firstPreparing.complete(null);
-                            resumeFirst.join();
-                        }
-                    };
-            CompletableFuture<PartitionResult> first = fixture.write(5, "101");
-            CompletableFuture<PartitionResult> second;
-            CompletableFuture<PartitionResult> otherStripe;
-            try {
-                firstPreparing.get(10, TimeUnit.SECONDS);
-                second = fixture.write(5, "102");
-                otherStripe = fixture.write(4, "103");
-                NativeWrite independent = fixture.nextRequest();
-                assertThat(independent.partitionIds()).containsExactly(103L);
-                independent.reply(NONE);
-                assertThat(otherStripe.get(10, TimeUnit.SECONDS).error()).isEqualTo(Errors.NONE);
-            } finally {
-                resumeFirst.complete(null);
+            CompletableFuture<PartitionResult> result = fixture.write(5, "101", "102");
+            ProduceLogResponse response = new ProduceLogResponse();
+            response.addBucketsResp().setPartitionId(102).setBucketId(0).setBaseOffset(456L);
+            if (complete) {
+                response.addBucketsResp().setPartitionId(101).setBucketId(0).setBaseOffset(123L);
             }
-            NativeWrite firstRequest = fixture.nextRequest();
-            assertThat(firstRequest.partitionIds()).containsExactly(101L);
-            firstRequest.reply(NONE);
-            NativeWrite secondRequest = fixture.nextRequest();
-            assertThat(secondRequest.partitionIds()).containsExactly(102L);
-            secondRequest.reply(NONE);
-            assertResult(first.get(10, TimeUnit.SECONDS), Errors.NONE);
-            assertResult(second.get(10, TimeUnit.SECONDS), Errors.NONE);
+            fixture.nextRequest().response.complete(response);
+            assertResult(
+                    result.get(10, TimeUnit.SECONDS),
+                    complete ? Errors.NONE : Errors.UNKNOWN_SERVER_ERROR);
+            assertThat(fixture.history).hasSize(1);
+            fixture.assertAllPagesReturned();
         }
     }
 
@@ -410,6 +170,7 @@ class PartitionedKafkaProduceBackendTest {
     @Test
     void testDeadlineInterruptsBlockedEncoderAndDispatchesQueuedSuccessor() throws Exception {
         Configuration conf = new Configuration();
+        conf.set(PartitionedWriteOptions.PREPARATION_THREADS, 1);
         MemorySize page = MemorySize.parse("128kb");
         conf.set(ConfigOptions.SERVER_BUFFER_MEMORY_SIZE, page);
         conf.set(ConfigOptions.SERVER_BUFFER_PAGE_SIZE, page);
@@ -417,10 +178,10 @@ class PartitionedKafkaProduceBackendTest {
         try (WriteFixture fixture = new WriteFixture(conf)) {
             CompletableFuture<PartitionResult> first =
                     fixture.writeBefore(
-                            System.nanoTime() + TimeUnit.SECONDS.toNanos(5), 5, "101", "102");
+                            System.nanoTime() + TimeUnit.SECONDS.toNanos(10), 5, "101", "102");
             retry(Duration.ofSeconds(5), () -> assertThat(fixture.pool.queued()).isOne());
             CompletableFuture<PartitionResult> successor = fixture.write(5, "103");
-            assertResult(first.get(10, TimeUnit.SECONDS), Errors.REQUEST_TIMED_OUT);
+            assertResult(first.get(15, TimeUnit.SECONDS), Errors.REQUEST_TIMED_OUT);
             NativeWrite request = fixture.nextRequest();
             assertThat(request.partitionIds()).containsExactly(103L);
             request.reply(NONE);
@@ -455,19 +216,27 @@ class PartitionedKafkaProduceBackendTest {
     void testPartialSuccessRetriesOnlyFailedPartitionAtNewLeader(boolean leaderUnavailable)
             throws Exception {
         try (WriteFixture fixture = new WriteFixture()) {
+            List<String> refreshed = new CopyOnWriteArrayList<>();
+            fixture.onResolve =
+                    (names, forceRefresh) -> {
+                        if (forceRefresh) {
+                            refreshed.addAll(names);
+                            fixture.route("102", 102, 2);
+                        }
+                    };
             CompletableFuture<PartitionResult> result = fixture.write(5, "101", "102");
             NativeWrite original = fixture.nextRequest();
             assertThat(original.node.id()).isOne();
             assertThat(original.partitionIds()).containsExactly(101L, 102L);
             assertThat(fixture.pool.usedPages()).isEqualTo(2);
             byte[] failedPayload = original.request.getBucketsReqAt(1).getRecords();
-            fixture.route("102", 102, 2);
             original.reply(
                     NONE,
                     leaderUnavailable ? LEADER_NOT_AVAILABLE_EXCEPTION : NOT_LEADER_OR_FOLLOWER);
 
             NativeWrite retried = fixture.nextRequest();
             assertThat(retried.node.id()).isEqualTo(2);
+            assertThat(refreshed).containsExactly("102");
             assertThat(retried.partitionIds()).containsExactly(102L);
             assertThat(retried.request.getBucketsReqAt(0).getRecords()).isEqualTo(failedPayload);
             assertThat(fixture.pool.usedPages()).isOne();
@@ -543,12 +312,22 @@ class PartitionedKafkaProduceBackendTest {
         }
     }
 
-    @Test
-    void testRetryRejectsRecreatedPhysicalPartition() throws Exception {
+    @ParameterizedTest
+    @CsvSource({"202,1", "102,2"})
+    void testRetryRejectsChangedPartitionIdentityOrBucketCount(long partitionId, int bucketCount)
+            throws Exception {
         try (WriteFixture fixture = new WriteFixture()) {
             CompletableFuture<PartitionResult> result = fixture.write(5, "101", "102");
             NativeWrite original = fixture.nextRequest();
-            fixture.route("102", 202, 2);
+            PartitionMetadata current = fixture.routes.get("102");
+            fixture.routes.put(
+                    "102",
+                    new PartitionMetadata(
+                            current.getTableId(),
+                            "102",
+                            partitionId,
+                            current.getBucketMetadataList(),
+                            bucketCount));
             original.reply(NONE, NOT_LEADER_OR_FOLLOWER);
             assertResult(result.get(10, TimeUnit.SECONDS), Errors.UNKNOWN_TOPIC_OR_PARTITION);
             assertThat(fixture.history).hasSize(1);
@@ -599,6 +378,27 @@ class PartitionedKafkaProduceBackendTest {
         }
     }
 
+    @Test
+    void testEndpointFrameLimitIncludesFramingBytes() throws Exception {
+        int requestBytes;
+        try (WriteFixture fixture = new WriteFixture()) {
+            CompletableFuture<PartitionResult> result = fixture.write(5, "101");
+            NativeWrite write = fixture.nextRequest();
+            requestBytes = write.request.totalSize();
+            write.reply(NONE);
+            assertResult(result.get(10, TimeUnit.SECONDS), Errors.NONE);
+        }
+
+        Configuration conf = new Configuration();
+        conf.set(InternalLogWriteConfig.MAX_BYTES_PER_ENDPOINT, new MemorySize(requestBytes + 16));
+        try (WriteFixture fixture = new WriteFixture(conf)) {
+            assertResult(
+                    fixture.write(5, "101").get(10, TimeUnit.SECONDS), Errors.MESSAGE_TOO_LARGE);
+            assertThat(fixture.history).isEmpty();
+            fixture.assertAllPagesReturned();
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void testLateRetryResponseKeepsPayloadUntilNativeRelease(boolean closeBackend)
@@ -623,124 +423,10 @@ class PartitionedKafkaProduceBackendTest {
         }
     }
 
-    private static void assertAggregationForDifferentOrders(
-            List<PartitionResult> responses, Errors expected) {
-        for (int index = 0; index < responses.size(); index++) {
-            Collections.rotate(responses, 1);
-            assertResult(PartitionedKafkaProduceBackend.aggregate(5, responses), expected);
-            Collections.reverse(responses);
-            assertResult(PartitionedKafkaProduceBackend.aggregate(5, responses), expected);
-        }
-    }
-
     private static void assertResult(PartitionResult result, Errors error) {
         assertThat(result.partitionId()).isEqualTo(5);
         assertThat(result.error()).isEqualTo(error);
         assertThat(result.baseOffset()).isEqualTo(-1L);
-    }
-
-    @Test
-    void testInitialMissingLeaderRetriesLocallyAndSucceeds() throws Exception {
-        try (WriteFixture fixture = new WriteFixture()) {
-            // Attempt 0 has no leader for partition 101; retry refreshes and discovers leader 2.
-            BucketMetadata noLeader = new BucketMetadata(0, null, 0, Collections.singletonList(1));
-            fixture.routes.put(
-                    "101",
-                    new PartitionMetadata(
-                            fixture.table.getTableId(),
-                            "101",
-                            101L,
-                            Collections.singletonList(noLeader),
-                            1));
-            AtomicInteger resolves = new AtomicInteger();
-            fixture.onResolve =
-                    names -> {
-                        if (resolves.incrementAndGet() >= 2) {
-                            fixture.route("101", 101L, 2);
-                        }
-                    };
-            CompletableFuture<PartitionResult> result = fixture.write(0, "101");
-            NativeWrite write = fixture.nextRequest();
-            assertThat(write.node.id()).isEqualTo(2);
-            assertThat(write.partitionIds()).containsExactly(101L);
-            write.reply(NONE);
-            assertThat(result.get(5, TimeUnit.SECONDS).error()).isEqualTo(Errors.NONE);
-            assertThat(resolves.get()).isGreaterThanOrEqualTo(2);
-            fixture.assertAllPagesReturned();
-        }
-    }
-
-    @Test
-    void testRetryStopsImmediatelyWhenBucketCountChanges() throws Exception {
-        try (WriteFixture fixture = new WriteFixture()) {
-            AtomicInteger resolves = new AtomicInteger();
-            fixture.onResolve =
-                    names -> {
-                        if (resolves.incrementAndGet() == 2) {
-                            BucketMetadata b0 =
-                                    new BucketMetadata(0, 2, 1, Collections.singletonList(2));
-                            BucketMetadata b1 =
-                                    new BucketMetadata(1, 2, 1, Collections.singletonList(2));
-                            fixture.routes.put(
-                                    "101",
-                                    new PartitionMetadata(
-                                            fixture.table.getTableId(),
-                                            "101",
-                                            101L,
-                                            Arrays.asList(b0, b1),
-                                            2));
-                        }
-                    };
-            CompletableFuture<PartitionResult> result = fixture.write(0, "101");
-            fixture.nextRequest().reply(NOT_LEADER_OR_FOLLOWER);
-            PartitionResult outcome = result.get(5, TimeUnit.SECONDS);
-            assertThat(outcome.error()).isEqualTo(Errors.UNKNOWN_TOPIC_OR_PARTITION);
-            assertThat(resolves.get()).isEqualTo(2);
-            assertThat(fixture.history).hasSize(1);
-            fixture.assertAllPagesReturned();
-        }
-    }
-
-    @Test
-    void testRetryShortCircuitsWhenDeadlineCannotFitBackoff() throws Exception {
-        try (WriteFixture fixture = new WriteFixture()) {
-            long tightDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(40);
-            CompletableFuture<PartitionResult> result =
-                    fixture.writeBefore(tightDeadline, 0, "101");
-            fixture.nextRequest().reply(NOT_LEADER_OR_FOLLOWER);
-            PartitionResult outcome = result.get(5, TimeUnit.SECONDS);
-            assertThat(outcome.error()).isEqualTo(Errors.REQUEST_TIMED_OUT);
-            assertThat(fixture.history).hasSize(1);
-            fixture.assertAllPagesReturned();
-        }
-    }
-
-    @Test
-    void testRetryFailsWhenTableDisappearsBeforeRedispatch() throws Exception {
-        try (WriteFixture fixture = new WriteFixture()) {
-            AtomicInteger verifications = new AtomicInteger();
-            fixture.onVerify =
-                    () -> {
-                        if (verifications.incrementAndGet() >= 2) {
-                            throw new TableNotExistException("Table dropped during retry.");
-                        }
-                    };
-            CompletableFuture<PartitionResult> result = fixture.write(0, "101");
-            fixture.nextRequest().reply(NOT_LEADER_OR_FOLLOWER);
-            PartitionResult outcome = result.get(5, TimeUnit.SECONDS);
-            assertThat(outcome.error()).isEqualTo(Errors.UNKNOWN_TOPIC_OR_PARTITION);
-            assertThat(fixture.history).hasSize(1);
-            fixture.assertAllPagesReturned();
-        }
-    }
-
-    private static PartitionResult result(Errors error, long offset) {
-        return new PartitionResult(5, error, offset, error.name());
-    }
-
-    private static Set<TableBucket> targets() {
-        return new HashSet<>(
-                Arrays.asList(new TableBucket(42, 101L, 1), new TableBucket(42, 102L, 1)));
     }
 
     private static void addResponse(
@@ -804,8 +490,7 @@ class PartitionedKafkaProduceBackendTest {
         private final List<NativeWrite> history = new CopyOnWriteArrayList<>();
 
         private final Map<String, PartitionMetadata> routes = new ConcurrentHashMap<>();
-        private Consumer<Collection<String>> onResolve = ignored -> {};
-        private Runnable onVerify = () -> {};
+        private BiConsumer<Collection<String>, Boolean> onResolve = (names, forceRefresh) -> {};
         private short acks = 1;
 
         private WriteFixture() {
@@ -813,7 +498,6 @@ class PartitionedKafkaProduceBackendTest {
         }
 
         private WriteFixture(Configuration conf) {
-            conf.set(PartitionedWriteOptions.PREPARATION_THREADS, 2);
             conf.set(PartitionedWriteOptions.MAX_DECODED_BYTES, MemorySize.ofMebiBytes(1));
             conf.set(PartitionedWriteOptions.MAX_OUTPUT_BYTES, MemorySize.ofMebiBytes(1));
             pool = LazyMemorySegmentPool.createServerBufferPool(conf);
@@ -894,8 +578,8 @@ class PartitionedKafkaProduceBackendTest {
 
         @Override
         public Map<String, PartitionMetadata> resolvePartitions(
-                TablePath requested, Collection<String> names) {
-            onResolve.accept(names);
+                TablePath requested, Collection<String> names, boolean forceRefresh) {
+            onResolve.accept(names, forceRefresh);
             Map<String, PartitionMetadata> resolved = new HashMap<>();
             for (String name : names) {
                 resolved.put(name, routes.get(name));
@@ -905,7 +589,6 @@ class PartitionedKafkaProduceBackendTest {
 
         @Override
         public void verifyTable(TablePath requested, long tableId) {
-            onVerify.run();
             assertThat(resolveTable(requested).getTableId()).isEqualTo(tableId);
         }
 

@@ -246,7 +246,8 @@ final class PartitionedKafkaProduceBackend implements AutoCloseable {
         TableInfo resolveTable(TablePath path);
 
         /** Returns the latest available physical partition metadata for the requested names. */
-        Map<String, PartitionMetadata> resolvePartitions(TablePath path, Collection<String> names);
+        Map<String, PartitionMetadata> resolvePartitions(
+                TablePath path, Collection<String> names, boolean forceRefresh);
 
         /** Resolves the leader's internal RPC endpoint. */
         ServerNode resolveNode(int leaderId);
@@ -285,14 +286,15 @@ final class PartitionedKafkaProduceBackend implements AutoCloseable {
 
         @Override
         public Map<String, PartitionMetadata> resolvePartitions(
-                TablePath path, Collection<String> names) {
+                TablePath path, Collection<String> names, boolean forceRefresh) {
             List<PhysicalTablePath> paths = new ArrayList<>();
             for (String name : names) {
                 paths.add(PhysicalTablePath.of(path, name));
             }
             Map<String, PartitionMetadata> resolved = new HashMap<>();
             try {
-                for (PartitionMetadata metadata : service.getPartitionsForWrite(paths)) {
+                for (PartitionMetadata metadata :
+                        service.getPartitionsForWrite(paths, forceRefresh)) {
                     resolved.put(metadata.getPartitionName(), metadata);
                 }
             } catch (PartitionNotExistException failure) {
@@ -479,7 +481,7 @@ final class PartitionedKafkaProduceBackend implements AutoCloseable {
                             table,
                             names -> {
                                 Map<String, PartitionMetadata> partitions =
-                                        routing.resolvePartitions(path, names);
+                                        routing.resolvePartitions(path, names, false);
                                 try {
                                     ensureActive();
                                 } catch (TimeoutException expired) {
@@ -508,7 +510,7 @@ final class PartitionedKafkaProduceBackend implements AutoCloseable {
                 for (Payload payload : batch) {
                     names.add(payload.target.partitionName());
                 }
-                partitions = routing.resolvePartitions(path, names);
+                partitions = routing.resolvePartitions(path, names, true);
             }
             Map<ServerNode, List<Payload>> groups = new LinkedHashMap<>();
             for (Payload payload : batch) {
@@ -527,6 +529,8 @@ final class PartitionedKafkaProduceBackend implements AutoCloseable {
         }
 
         private void dispatch(Map<ServerNode, List<Payload>> groups) throws TimeoutException {
+            InternalLogWriteClient client = forwarding.get();
+            long frameLimit = Math.min(maxRequestBytes, client.maxBytesPerEndpoint());
             Map<ServerNode, ProduceLogRequest> requests = new LinkedHashMap<>();
             // Validate every frame before submitting any part of this attempt.
             for (Map.Entry<ServerNode, List<Payload>> group : groups.entrySet()) {
@@ -548,16 +552,15 @@ final class PartitionedKafkaProduceBackend implements AutoCloseable {
                                             encoded.getPosition(),
                                             encoded.sizeInBytes()));
                 }
-                if ((long) request.totalSize() + 32 > maxRequestBytes) {
+                if (InternalLogWriteClient.estimatedFrameBytes(request) > frameLimit) {
                     throw new RecordTooLargeException(
-                            "Native forwarding frame exceeds the request limit.");
+                            "Native forwarding frame exceeds " + frameLimit + " bytes.");
                 }
                 requests.put(group.getKey(), request);
             }
             synchronized (this) {
                 responsesRemaining = groups.size();
             }
-            InternalLogWriteClient client = forwarding.get();
             for (Map.Entry<ServerNode, List<Payload>> group : groups.entrySet()) {
                 send(client, group.getKey(), requests.get(group.getKey()), group.getValue());
             }

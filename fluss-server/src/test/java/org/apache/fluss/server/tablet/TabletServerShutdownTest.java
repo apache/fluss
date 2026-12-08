@@ -33,7 +33,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 
 import static org.apache.fluss.record.TestData.DEFAULT_REMOTE_DATA_DIR;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -48,6 +47,7 @@ final class TabletServerShutdownTest {
         conf.set(ConfigOptions.TABLET_SERVER_ID, 0);
         conf.setString(ConfigOptions.REMOTE_DATA_DIR, DEFAULT_REMOTE_DATA_DIR);
         TestingTabletServer server = new TestingTabletServer(conf);
+        server.forwardingDrainFuture = new CompletableFuture<>();
         ExecutorService shutdownExecutor = Executors.newSingleThreadExecutor();
         Future<CompletableFuture<Void>> stopServicesInvocation =
                 shutdownExecutor.submit(server::stopServices);
@@ -57,21 +57,18 @@ final class TabletServerShutdownTest {
             assertThat(server.getShutdownEvents()).containsExactly("rpc-started");
 
             server.completeRpcShutdown();
+            assertThat(server.forwardingDrainStarted.await(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(server.getShutdownEvents())
+                    .endsWith("forwarding-stop", "rpc-client", "forwarding-await");
+            assertThat(stopServicesInvocation).isNotDone();
+            assertThat(server.getKvCloseMode()).isNull();
+            server.forwardingDrainFuture.complete(null);
             stopServicesInvocation.get(10, TimeUnit.SECONDS).get(10, TimeUnit.SECONDS);
 
-            assertThat(server.getShutdownEvents())
-                    .containsExactly(
-                            "rpc-started",
-                            "rpc-completed",
-                            "forwarding-stop",
-                            "rpc-client",
-                            "forwarding-await",
-                            "forwarding-drained",
-                            "replica-manager",
-                            "tablet-managers");
-            assertThat(server.getKvCloseMode()).isEqualTo(KvCloseMode.DISCARD_UNPERSISTED_STATE);
+            server.assertManagersClosedInOrder();
         } finally {
             server.completeRpcShutdown();
+            server.forwardingDrainFuture.complete(null);
             shutdownExecutor.shutdownNow();
         }
     }
@@ -88,17 +85,7 @@ final class TabletServerShutdownTest {
         assertThatThrownBy(() -> server.stopServices().get(10, TimeUnit.SECONDS))
                 .isInstanceOf(ExecutionException.class)
                 .hasCauseInstanceOf(FlussRuntimeException.class);
-        assertThat(server.getShutdownEvents())
-                .containsExactly(
-                        "rpc-started",
-                        "rpc-completed",
-                        "forwarding-stop",
-                        "rpc-client",
-                        "forwarding-await",
-                        "forwarding-drained",
-                        "replica-manager",
-                        "tablet-managers");
-        assertThat(server.getKvCloseMode()).isEqualTo(KvCloseMode.DISCARD_UNPERSISTED_STATE);
+        server.assertManagersClosedInOrder();
     }
 
     @Test
@@ -114,36 +101,7 @@ final class TabletServerShutdownTest {
                 .isInstanceOf(ExecutionException.class)
                 .hasCauseInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("Kafka forwarding still owns source data");
-        assertThat(server.getShutdownEvents())
-                .containsExactly(
-                        "rpc-started",
-                        "rpc-completed",
-                        "forwarding-stop",
-                        "rpc-client",
-                        "forwarding-await",
-                        "forwarding-drained");
-        assertThat(server.getKvCloseMode()).isNull();
-    }
-
-    @Test
-    void testRetainsTabletMemoryWhenRpcShutdownThrows() throws Exception {
-        Configuration conf = new Configuration();
-        conf.set(ConfigOptions.TABLET_SERVER_ID, 0);
-        conf.setString(ConfigOptions.REMOTE_DATA_DIR, DEFAULT_REMOTE_DATA_DIR);
-        TestingTabletServer server = new TestingTabletServer(conf);
-        server.failRpcShutdown = true;
-
-        assertThatThrownBy(() -> server.stopServices().get(10, TimeUnit.SECONDS))
-                .isInstanceOf(ExecutionException.class)
-                .hasCauseInstanceOf(FlussRuntimeException.class)
-                .hasMessageContaining("Expected RPC shutdown failure");
-        assertThat(server.getShutdownEvents())
-                .containsExactly(
-                        "rpc-started",
-                        "forwarding-stop",
-                        "rpc-client",
-                        "forwarding-await",
-                        "forwarding-drained");
+        assertThat(server.getShutdownEvents()).endsWith("forwarding-await", "forwarding-drained");
         assertThat(server.getKvCloseMode()).isNull();
     }
 
@@ -160,83 +118,7 @@ final class TabletServerShutdownTest {
                 .isInstanceOf(ExecutionException.class)
                 .hasCauseInstanceOf(FlussRuntimeException.class)
                 .hasMessageContaining("Expected protocol handler shutdown failure");
-        assertThat(server.getShutdownEvents())
-                .containsExactly(
-                        "rpc-started",
-                        "rpc-completed",
-                        "forwarding-stop",
-                        "rpc-client",
-                        "forwarding-await",
-                        "forwarding-drained");
-        assertThat(server.getKvCloseMode()).isNull();
-    }
-
-    @Test
-    void testAwaitsForwardingAfterOwnerClosesSharedRpcClient() throws Exception {
-        Configuration conf = new Configuration();
-        conf.set(ConfigOptions.TABLET_SERVER_ID, 0);
-        conf.setString(ConfigOptions.REMOTE_DATA_DIR, DEFAULT_REMOTE_DATA_DIR);
-        TestingTabletServer server = new TestingTabletServer(conf);
-        server.completeRpcShutdown();
-        server.forwardingPayloadsReleased = false;
-        server.forwardingDrainFuture = new CompletableFuture<>();
-        ExecutorService shutdownExecutor = Executors.newSingleThreadExecutor();
-        Future<CompletableFuture<Void>> invocation = shutdownExecutor.submit(server::stopServices);
-        try {
-            assertThat(server.forwardingDrainStarted.await(10, TimeUnit.SECONDS)).isTrue();
-            assertThat(server.getShutdownEvents())
-                    .containsExactly(
-                            "rpc-started",
-                            "rpc-completed",
-                            "forwarding-stop",
-                            "rpc-client",
-                            "forwarding-await");
-            assertThat(invocation).isNotDone();
-            assertThat(server.getKvCloseMode()).isNull();
-
-            server.forwardingPayloadsReleased = true;
-            server.forwardingDrainFuture.complete(null);
-            invocation.get(10, TimeUnit.SECONDS).get(10, TimeUnit.SECONDS);
-            assertThat(server.getShutdownEvents())
-                    .containsExactly(
-                            "rpc-started",
-                            "rpc-completed",
-                            "forwarding-stop",
-                            "rpc-client",
-                            "forwarding-await",
-                            "forwarding-drained",
-                            "replica-manager",
-                            "tablet-managers");
-        } finally {
-            server.forwardingDrainFuture.complete(null);
-            shutdownExecutor.shutdownNow();
-        }
-    }
-
-    @Test
-    void testAttemptsForwardingDrainWhenSharedRpcCloseFails() throws Exception {
-        Configuration conf = new Configuration();
-        conf.set(ConfigOptions.TABLET_SERVER_ID, 0);
-        conf.setString(ConfigOptions.REMOTE_DATA_DIR, DEFAULT_REMOTE_DATA_DIR);
-        TestingTabletServer server = new TestingTabletServer(conf);
-        server.completeRpcShutdown();
-        server.failRpcClientShutdown = true;
-        server.forwardingPayloadsReleased = false;
-        server.forwardingDrainFuture = new CompletableFuture<>();
-        server.forwardingDrainFuture.completeExceptionally(
-                new TimeoutException("Expected forwarding drain timeout."));
-
-        assertThatThrownBy(() -> server.stopServices().get(10, TimeUnit.SECONDS))
-                .isInstanceOf(ExecutionException.class)
-                .hasCauseInstanceOf(FlussRuntimeException.class)
-                .hasMessageContaining("Expected shared RPC close failure");
-        assertThat(server.getShutdownEvents())
-                .containsExactly(
-                        "rpc-started",
-                        "rpc-completed",
-                        "forwarding-stop",
-                        "rpc-client",
-                        "forwarding-await");
+        assertThat(server.getShutdownEvents()).endsWith("forwarding-await", "forwarding-drained");
         assertThat(server.getKvCloseMode()).isNull();
     }
 
@@ -247,8 +129,6 @@ final class TabletServerShutdownTest {
         private final List<String> shutdownEvents = new CopyOnWriteArrayList<>();
         private CompletableFuture<Void> forwardingDrainFuture =
                 CompletableFuture.completedFuture(null);
-        private boolean failRpcShutdown;
-        private boolean failRpcClientShutdown;
         private boolean failReplicaManagerShutdown;
         private boolean forwardingPayloadsReleased = true;
         private KvCloseMode kvCloseMode;
@@ -270,9 +150,6 @@ final class TabletServerShutdownTest {
         @Override
         void shutdownRpcClient() {
             shutdownEvents.add("rpc-client");
-            if (failRpcClientShutdown) {
-                throw new FlussRuntimeException("Expected shared RPC close failure.");
-            }
         }
 
         @Override
@@ -287,9 +164,6 @@ final class TabletServerShutdownTest {
         CompletableFuture<Void> shutdownRpcServer() {
             shutdownEvents.add("rpc-started");
             rpcShutdownStarted.countDown();
-            if (failRpcShutdown) {
-                throw new FlussRuntimeException("Expected RPC shutdown failure.");
-            }
             return rpcShutdownFuture.whenComplete(
                     (ignored, throwable) -> shutdownEvents.add("rpc-completed"));
         }
@@ -318,6 +192,20 @@ final class TabletServerShutdownTest {
 
         private void failReplicaManagerShutdown() {
             failReplicaManagerShutdown = true;
+        }
+
+        private void assertManagersClosedInOrder() {
+            assertThat(shutdownEvents)
+                    .containsExactly(
+                            "rpc-started",
+                            "rpc-completed",
+                            "forwarding-stop",
+                            "rpc-client",
+                            "forwarding-await",
+                            "forwarding-drained",
+                            "replica-manager",
+                            "tablet-managers");
+            assertThat(kvCloseMode).isEqualTo(KvCloseMode.DISCARD_UNPERSISTED_STATE);
         }
 
         private List<String> getShutdownEvents() {

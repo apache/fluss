@@ -59,7 +59,7 @@ public final class InternalLogWriteConfig {
     public static final ConfigOption<MemorySize> MAX_BYTES_PER_ENDPOINT =
             ConfigBuilder.key("kafka.forwarding.max-bytes-per-endpoint")
                     .memoryType()
-                    .defaultValue(MemorySize.parse("32mb"))
+                    .defaultValue(MemorySize.parse("64mb"))
                     .withDescription("Maximum admitted Kafka forwarding bytes per endpoint.");
 
     /** Network bytes retained conservatively after native requests fail. */
@@ -69,6 +69,14 @@ public final class InternalLogWriteConfig {
                     .defaultValue(MemorySize.parse("32mb"))
                     .withDescription(
                             "Maximum retained Kafka request bytes with unconfirmed network cleanup; reaching the limit rejects new forwarding.");
+
+    /** How long to charge a failed request against the unconfirmed network-byte budget. */
+    public static final ConfigOption<Duration> UNCONFIRMED_NETWORK_BYTES_TTL =
+            ConfigBuilder.key("kafka.forwarding.unconfirmed-network-bytes-ttl")
+                    .durationType()
+                    .defaultValue(Duration.ofSeconds(30))
+                    .withDescription(
+                            "Time to retain each failed Kafka forwarding request's estimated network bytes.");
 
     /** Maximum time the close caller waits for source payload cleanup. */
     public static final ConfigOption<Duration> CLOSE_TIMEOUT =
@@ -83,6 +91,7 @@ public final class InternalLogWriteConfig {
     final long maxBytes;
     final long maxBytesPerEndpoint;
     final long maxUnconfirmedNetworkBytes;
+    final long unconfirmedNetworkBytesTtlMillis;
     final long closeTimeoutMillis;
 
     /** Reads and validates forwarding limits without modifying the supplied configuration. */
@@ -92,6 +101,8 @@ public final class InternalLogWriteConfig {
         maxBytes = configuration.get(MAX_BYTES).getBytes();
         maxBytesPerEndpoint = configuration.get(MAX_BYTES_PER_ENDPOINT).getBytes();
         maxUnconfirmedNetworkBytes = configuration.get(MAX_UNCONFIRMED_NETWORK_BYTES).getBytes();
+        unconfirmedNetworkBytesTtlMillis =
+                configuration.get(UNCONFIRMED_NETWORK_BYTES_TTL).toMillis();
         closeTimeoutMillis = configuration.get(CLOSE_TIMEOUT).toMillis();
         checkArgument(
                 maxRequests > 0 && maxRequestsPerEndpoint > 0,
@@ -101,6 +112,9 @@ public final class InternalLogWriteConfig {
                 "Forwarding byte limits must be positive.");
         checkArgument(
                 maxUnconfirmedNetworkBytes > 0, "Unconfirmed network-byte limit must be positive.");
+        checkArgument(
+                unconfirmedNetworkBytesTtlMillis > 0,
+                "Unconfirmed network-byte TTL must be at least one millisecond.");
         checkArgument(closeTimeoutMillis > 0, "Forwarding close timeout must be positive.");
     }
 }

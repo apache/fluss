@@ -135,6 +135,23 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
         return serverMetadataSnapshot.getTableId(tablePath);
     }
 
+    /** Returns the cached descriptor for writes to a Kafka-enabled partitioned table. */
+    public Optional<TableInfo> getKafkaPartitionedTableInfo(TablePath tablePath) {
+        return inLock(
+                metadataLock,
+                () -> {
+                    OptionalLong id = serverMetadataSnapshot.getTableId(tablePath);
+                    if (!id.isPresent()) {
+                        return Optional.empty();
+                    }
+                    ServerTablePropertyCache.KafkaProperties properties =
+                            tablePropertyCache.getKafkaProperties(id.getAsLong());
+                    return properties == null
+                            ? Optional.empty()
+                            : Optional.ofNullable(properties.partitionedTableInfo);
+                });
+    }
+
     public Optional<TablePath> getTablePath(long tableId) {
         return serverMetadataSnapshot.getTablePath(tableId);
     }

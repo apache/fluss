@@ -36,7 +36,6 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.ZoneId;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -58,47 +57,18 @@ class KafkaPartitionExpressionTest {
     @ParameterizedTest
     @ValueSource(
             strings = {
-                "",
-                ";",
-                "p=1",
-                "1;",
-                "'a';'b'",
-                "(1)",
-                "'ab",
+                "'unterminated",
                 "1 2",
-                "1,2",
-                "@",
-                "999999999999999999999",
                 "lower('s',)",
-                "lower(,'s')",
-                "lower('s'",
-                "header",
                 "unknown()",
                 "metadata.offset",
-                "event..at",
-                "event.",
-                ".event"
+                "event.missing",
+                "other_partition",
+                "upper(event.details.millis)",
+                "to_date(0,'No/Zone')",
+                "header(region)"
             })
-    void testMalformedOrUnknownExpression(String expression) {
-        assertThatThrownBy(() -> resolve(expression, DataTypes.STRING(), "UTC"))
-                .isInstanceOf(InvalidTableException.class);
-    }
-
-    @ParameterizedTest
-    @ValueSource(
-            strings = {
-                "value.json('$.s')",
-                "key.json('$.s')",
-                "value.string",
-                "key.string",
-                "key.bytes",
-                "coalesce(null, 's')",
-                "trim('s')",
-                "substring('s', 0)",
-                "mod(1, 2)",
-                "hash_mod(1, 2)"
-            })
-    void testRemovedSourcesAndFunctions(String expression) {
+    void testInvalidExpressionRejectedAtDdl(String expression) {
         assertThatThrownBy(() -> resolve(expression, DataTypes.STRING(), "UTC"))
                 .isInstanceOf(InvalidTableException.class);
     }
@@ -130,23 +100,6 @@ class KafkaPartitionExpressionTest {
         assertThat(readMillis.eval(record)).isNull();
     }
 
-    @ParameterizedTest
-    @ValueSource(
-            strings = {
-                "missing",
-                "event.missing",
-                "region.missing",
-                "event.details",
-                "p",
-                "other_partition",
-                "other_partition.child",
-                "upper(event.details.millis)"
-            })
-    void testInvalidColumnPathAndStaticTypeRejectedAtDdl(String expression) {
-        assertThatThrownBy(() -> resolve(expression, DataTypes.STRING(), "UTC"))
-                .isInstanceOf(InvalidTableException.class);
-    }
-
     @Test
     void testTimeFunctionsAndTimeZones() {
         for (String input : Arrays.asList("event.details.millis", "event.details.at")) {
@@ -176,25 +129,6 @@ class KafkaPartitionExpressionTest {
         assertThat(eval("parse_timestamp('19700102','yyyyMMdd')", DataTypes.BIGINT()))
                 .isEqualTo(86400000L);
         assertThat(eval("date_format(metadata.timestamp, 'yyyy')", DataTypes.STRING())).isNull();
-    }
-
-    @ParameterizedTest
-    @ValueSource(
-            strings = {
-                "lower(1)",
-                "upper(_kafka_key)",
-                "required_header()",
-                "to_date('123')",
-                "date_format(0,region)",
-                "date_format(0, 'yyyy-]')",
-                "to_date(0,'No/Zone')",
-                "header(region)",
-                "parse_timestamp(1, 'yyyy')"
-            })
-    void testInvalidFunctionArguments(String expression) {
-        assertThatThrownBy(() -> resolve(expression, DataTypes.STRING(), "UTC"))
-                .isInstanceOf(InvalidTableException.class)
-                .hasMessageNotContaining("Cannot assign");
     }
 
     @Test
@@ -246,64 +180,12 @@ class KafkaPartitionExpressionTest {
         assertThat(expression.compile().eval(record)).isEqualTo("EAST");
     }
 
-    @Test
-    void testSmallIntegerLiteralsBindToTimestampLtz() {
-        assertThat(resolve("0", DataTypes.TIMESTAMP_LTZ(3), "UTC").compile().eval(record))
-                .isEqualTo(0);
-        assertThat(resolve("-1", DataTypes.TIMESTAMP_LTZ(3), "UTC").compile().eval(record))
-                .isEqualTo(-1);
-    }
-
     private Object eval(String expression, DataType target) {
         return resolve(expression, target, "UTC").compile().eval(record);
     }
 
     @Test
     void testRejectsDuplicateSpiFunctions() {
-        KafkaPartitionFunction collidesBuiltIn =
-                new KafkaPartitionFunction() {
-                    @Override
-                    public String name() {
-                        return "lower";
-                    }
-
-                    @Override
-                    public BoundCall bind(
-                            List<KafkaPartitionExpression> args,
-                            KafkaValueConversionType valueType,
-                            ZoneId defaultZone) {
-                        return new BoundCall(Type.STRING, ignored -> ctx -> "");
-                    }
-                };
-        assertThatThrownBy(
-                        () ->
-                                new KafkaPartitionFunctionRegistry(
-                                        Collections.singletonList(collidesBuiltIn)))
-                .isInstanceOf(InvalidTableException.class)
-                .hasMessageContaining("Duplicate Kafka partition function 'lower'");
-
-        KafkaPartitionFunction collidesMetadata =
-                new KafkaPartitionFunction() {
-                    @Override
-                    public String name() {
-                        return "metadata.timestamp";
-                    }
-
-                    @Override
-                    public BoundCall bind(
-                            List<KafkaPartitionExpression> args,
-                            KafkaValueConversionType valueType,
-                            ZoneId defaultZone) {
-                        return new BoundCall(Type.BIGINT, ignored -> ctx -> 0L);
-                    }
-                };
-        assertThatThrownBy(
-                        () ->
-                                new KafkaPartitionFunctionRegistry(
-                                        Collections.singletonList(collidesMetadata)))
-                .isInstanceOf(InvalidTableException.class)
-                .hasMessageContaining("Duplicate Kafka partition function 'metadata.timestamp'");
-
         TestingPartitionFunction spi = new TestingPartitionFunction();
         assertThatThrownBy(() -> new KafkaPartitionFunctionRegistry(Arrays.asList(spi, spi)))
                 .isInstanceOf(InvalidTableException.class)

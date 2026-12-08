@@ -59,7 +59,7 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
  * <p>A deadline only completes the business result. Source payloads and admission remain owned
  * until the private native future terminates. This adapter never disconnects or closes the shared
  * client, and never replays submitted requests. Network bytes whose cleanup cannot be confirmed
- * remain charged for this adapter's lifetime.
+ * remain charged for the configured retention period.
  */
 @Internal
 @ThreadSafe
@@ -109,14 +109,36 @@ public final class InternalLogWriteClient implements AutoCloseable {
     @VisibleForTesting
     InternalLogWriteClient(
             RpcClient rpcClient, InternalLogWriteConfig limits, LongSupplier nanoTime) {
+        this(
+                rpcClient,
+                limits,
+                nanoTime,
+                new ScheduledThreadPoolExecutor(
+                        1, new ExecutorThreadFactory("kafka-log-forwarding")));
+    }
+
+    @VisibleForTesting
+    InternalLogWriteClient(
+            RpcClient rpcClient,
+            InternalLogWriteConfig limits,
+            LongSupplier nanoTime,
+            ScheduledThreadPoolExecutor control) {
         this.rpcClient = checkNotNull(rpcClient);
         this.limits = checkNotNull(limits);
         this.nanoTime = checkNotNull(nanoTime);
-        this.control =
-                new ScheduledThreadPoolExecutor(
-                        1, new ExecutorThreadFactory("kafka-log-forwarding"));
+        this.control = checkNotNull(control);
         control.setRemoveOnCancelPolicy(true);
         control.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+    }
+
+    /** Returns the active byte budget for one physical server endpoint. */
+    public long maxBytesPerEndpoint() {
+        return limits.maxBytesPerEndpoint;
+    }
+
+    /** Includes space for framing and the largest timeout varint filled in at dispatch. */
+    public static long estimatedFrameBytes(ProduceLogRequest request) {
+        return (long) request.totalSize() + 32;
     }
 
     /**
@@ -137,8 +159,7 @@ public final class InternalLogWriteClient implements AutoCloseable {
         try {
             checkNotNull(node);
             checkNotNull(request);
-            // Allow for framing and the largest timeout varint before it is filled at dispatch.
-            long bytes = (long) request.totalSize() + 32;
+            long bytes = estimatedFrameBytes(request);
             attempt = new Attempt(node, request, deadlineNanos, releasePayload, bytes);
         } catch (Throwable failure) {
             release(releasePayload);
@@ -360,9 +381,7 @@ public final class InternalLogWriteClient implements AutoCloseable {
         if (failure != null) {
             // Native failure does not prove physical network-buffer cleanup. Charge only this
             // attempt, without resetting a connection also used by replication and other callers.
-            synchronized (admissionLock) {
-                unconfirmedNetworkBytes += attempt.bytes;
-            }
+            retainUnconfirmedNetworkBytes(attempt.bytes);
             finish(attempt, null, failure);
         } else if (!(response instanceof ProduceLogResponse)) {
             Throwable invalid = new IllegalStateException("Unexpected native produce response.");
@@ -370,6 +389,21 @@ public final class InternalLogWriteClient implements AutoCloseable {
         } else {
             finish(attempt, (ProduceLogResponse) response, null);
         }
+    }
+
+    private void retainUnconfirmedNetworkBytes(long bytes) {
+        synchronized (admissionLock) {
+            unconfirmedNetworkBytes += bytes;
+        }
+        // Retain only the charge. The source payload can be released as soon as the RPC finishes.
+        control.schedule(
+                () -> {
+                    synchronized (admissionLock) {
+                        unconfirmedNetworkBytes = Math.max(0L, unconfirmedNetworkBytes - bytes);
+                    }
+                },
+                limits.unconfirmedNetworkBytesTtlMillis,
+                TimeUnit.MILLISECONDS);
     }
 
     private void expire(Attempt attempt) {
@@ -426,7 +460,9 @@ public final class InternalLogWriteClient implements AutoCloseable {
     private void completeDrain() {
         synchronized (admissionLock) {
             if (shutdownWhenDrained && admittedRequests == 0) {
+                // Shutdown cancels the delayed byte releases. They own no source payloads.
                 control.shutdown();
+                unconfirmedNetworkBytes = 0;
                 if (cleanupFailure == null) {
                     drained.complete(null);
                 } else {

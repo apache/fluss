@@ -28,8 +28,11 @@ import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.GroupId;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.LogFormat;
+import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.ValueDecoder;
@@ -52,13 +55,18 @@ import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.log.FetchParams;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.metadata.BucketMetadata;
+import org.apache.fluss.server.metadata.PartitionMetadata;
 import org.apache.fluss.server.metadata.SystemTables;
 import org.apache.fluss.server.metadata.TableMetadata;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.replica.ReplicaTestBase;
 import org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetSchema;
 import org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetTableConfig;
+import org.apache.fluss.server.zk.data.BucketAssignment;
+import org.apache.fluss.server.zk.data.LeaderAndIsr;
+import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.TableRegistration;
+import org.apache.fluss.server.zk.data.ZkVersion;
 import org.apache.fluss.testutils.common.ManuallyTriggeredScheduledExecutorService;
 
 import org.junit.jupiter.api.AfterEach;
@@ -74,10 +82,13 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalInt;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
+import static org.apache.fluss.record.TestData.DATA1_SCHEMA;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_ID;
+import static org.apache.fluss.record.TestData.PARTITION_TABLE_ID;
 import static org.apache.fluss.server.coordinator.CoordinatorContext.INITIAL_COORDINATOR_EPOCH;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getNotifyLakeTableOffset;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
@@ -108,6 +119,80 @@ class TabletServiceTest extends ReplicaTestBase {
         if (lakeCatalogLoader != null) {
             lakeCatalogLoader.close();
         }
+    }
+
+    @Test
+    void testTableInfoForWriteUsesPushedMetadataAfterColdLookup() throws Exception {
+        TablePath path = TablePath.of("db", "write_table_info");
+        registerPartitionedTable(path);
+        TabletService service = createService();
+        TableInfo fromZk = service.getTableInfoForWrite(path);
+        assertThat(fromZk.getTableId()).isEqualTo(PARTITION_TABLE_ID);
+
+        serverMetadataCache.updateTableMetadata(new TableMetadata(fromZk, Collections.emptyList()));
+        assertThat(service.getTableInfoForWrite(path)).isSameAs(fromZk);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testForcedPartitionRefreshReplacesCachedLeader(boolean hasOldLeader) throws Exception {
+        TablePath path = TablePath.of("db", "write_leader_refresh_" + hasOldLeader);
+        registerPartitionedTable(path);
+        serverMetadataCache.updateTableMetadata(
+                new TableMetadata(metadataManager.getTable(path), Collections.emptyList()));
+        long partitionId = 101L;
+        zkClient.registerPartitionAssignmentAndMetadata(
+                partitionId,
+                "p1",
+                new PartitionAssignment(
+                        PARTITION_TABLE_ID, Collections.singletonMap(0, BucketAssignment.of(1, 2))),
+                remoteDataDir,
+                path,
+                PARTITION_TABLE_ID,
+                1);
+        TableBucket bucket = new TableBucket(PARTITION_TABLE_ID, partitionId, 0);
+        int version = ZkVersion.MATCH_ANY_VERSION.getVersion();
+        if (hasOldLeader) {
+            zkClient.registerLeaderAndIsr(
+                    bucket, new LeaderAndIsr(1, INITIAL_COORDINATOR_EPOCH), version);
+        }
+        TabletService service = createService();
+        PhysicalTablePath partition = PhysicalTablePath.of(path, "p1");
+        List<PhysicalTablePath> paths = Collections.singletonList(partition);
+        OptionalInt oldLeader = hasOldLeader ? OptionalInt.of(1) : OptionalInt.empty();
+        assertThat(service.getPartitionsForWrite(paths, false))
+                .extracting(p -> p.getBucketMetadataList().get(0).getLeaderId())
+                .containsExactly(oldLeader);
+
+        LeaderAndIsr newLeader = new LeaderAndIsr(2, INITIAL_COORDINATOR_EPOCH);
+        if (hasOldLeader) {
+            zkClient.updateLeaderAndIsr(bucket, newLeader, version);
+        } else {
+            zkClient.registerLeaderAndIsr(bucket, newLeader, version);
+        }
+        assertThat(service.getPartitionsForWrite(paths, false))
+                .extracting(p -> p.getBucketMetadataList().get(0).getLeaderId())
+                .containsExactly(oldLeader);
+        assertThat(service.getPartitionsForWrite(paths, true))
+                .extracting(p -> p.getBucketMetadataList().get(0).getLeaderId())
+                .containsExactly(OptionalInt.of(2));
+        assertThat(serverMetadataCache.getPartitionMetadata(partition))
+                .map(PartitionMetadata::getBucketMetadataList)
+                .hasValueSatisfying(
+                        buckets -> assertThat(buckets.get(0).getLeaderId()).hasValue(2));
+    }
+
+    private void registerPartitionedTable(TablePath path) throws Exception {
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(DATA1_SCHEMA)
+                        .partitionedBy("b")
+                        .distributedBy(1)
+                        .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
+                        .build();
+        zkClient.registerTable(
+                path, TableRegistration.newTable(PARTITION_TABLE_ID, remoteDataDir, descriptor));
+        zkClient.registerFirstSchema(path, DATA1_SCHEMA);
     }
 
     @ParameterizedTest

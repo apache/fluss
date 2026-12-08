@@ -30,8 +30,8 @@ import java.util.Map;
 /**
  * Immutable cache of selected table properties, published with the routing snapshot.
  *
- * <p>Only Kafka enablement and logical routing primitives are retained, never property maps,
- * descriptors or schemas. Reads never access ZK.
+ * <p>Kafka metadata lookups use the routing properties. Partitioned Kafka writes also need the
+ * table descriptor to encode records.
  */
 @ThreadSafe
 final class ServerTablePropertyCache {
@@ -54,14 +54,16 @@ final class ServerTablePropertyCache {
         return new Builder(this);
     }
 
-    /** Primitive Kafka routing properties published atomically with table routing. */
+    /** Kafka write and routing metadata published atomically with table routing. */
     static final class KafkaProperties {
         final boolean enabled;
         final int partitionedBucketCount;
+        @Nullable final TableInfo partitionedTableInfo;
 
-        private KafkaProperties(boolean enabled, int partitionedBucketCount) {
+        private KafkaProperties(boolean enabled, TableInfo table) {
             this.enabled = enabled;
-            this.partitionedBucketCount = partitionedBucketCount;
+            this.partitionedBucketCount = table.isPartitioned() ? table.getNumBuckets() : 0;
+            this.partitionedTableInfo = enabled && table.isPartitioned() ? table : null;
         }
     }
 
@@ -81,10 +83,7 @@ final class ServerTablePropertyCache {
                 // Historical malformed flags must not prevent publishing the metadata snapshot.
                 enabled = false;
             }
-            propertiesByTableId.put(
-                    table.getTableId(),
-                    new KafkaProperties(
-                            enabled, table.isPartitioned() ? table.getNumBuckets() : 0));
+            propertiesByTableId.put(table.getTableId(), new KafkaProperties(enabled, table));
         }
 
         void remove(long tableId) {

@@ -188,16 +188,17 @@ argument types, and the assignment to the partition column. String results use t
 Fluss partition text format. For example, `header('x-shard')` can populate an INT from the
 text `42`. A `BINARY(n)` target requires exactly `n` bytes.
 
-Create the target Fluss partitions before producing records. A null or invalid partition value
-fails the logical Kafka partition batch with `INVALID_RECORD` before dispatch. A missing physical
-partition returns `UNKNOWN_TOPIC_OR_PARTITION`.
+Create the target Fluss partitions before producing records. A null or invalid partition value,
+including the reserved value `__historical__`, fails the logical Kafka partition batch with
+`INVALID_RECORD` before dispatch. A missing physical partition returns `UNKNOWN_TOPIC_OR_PARTITION`.
 
 ### Partitioned Produce retries
 
 Each ingress broker prepares consecutive batches for a logical partition in FIFO order. If a
 physical bucket rejects the write before append with `NOT_LEADER_OR_FOLLOWER` or
-`LEADER_NOT_AVAILABLE`, the broker resolves its leader again and retries that bucket. It waits 50, 100, and
-200 milliseconds before successive retries, within the original Produce timeout. A successful
+`LEADER_NOT_AVAILABLE`, the broker fetches the current leader from ZooKeeper and retries that
+bucket. It also refreshes from ZooKeeper if the cached bucket has no leader. It waits 50, 100,
+and 200 milliseconds before successive retries, within the original Produce timeout. A successful
 bucket is complete for that request. A timeout, disconnect, permanent error, or loss of leadership
 after append ends local retries. With `acks=all`, a routing error from an older server that omits
 the append offset also ends local retries because its write outcome is unknown.
@@ -205,6 +206,18 @@ the append offset also ends local retries because its write outcome is unknown.
 A producer that retries the whole batch after an error can duplicate records already appended to
 other physical buckets. Partitioned Produce returns a base offset of `-1` because a logical
 Kafka partition can write to several independent Fluss logs.
+
+### Partitioned Produce forwarding limits
+
+A TabletServer checks all destination frames before forwarding a batch. A frame that exceeds
+either `netty.server.max-request-size` or `kafka.forwarding.max-bytes-per-endpoint` (default
+64 MiB), including framing overhead, returns `MESSAGE_TOO_LARGE`. Concurrent requests share
+the endpoint byte budget.
+
+When a native forwarding request completes exceptionally, its estimated network bytes count
+against `kafka.forwarding.max-unconfirmed-network-bytes` (default 32 MiB). Reaching this
+threshold temporarily blocks new forwarding. Each charge expires independently after
+`kafka.forwarding.unconfirmed-network-bytes-ttl` (default 30 seconds).
 
 ### JSON values
 

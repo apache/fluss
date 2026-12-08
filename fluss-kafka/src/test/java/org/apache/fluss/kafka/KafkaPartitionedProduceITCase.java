@@ -33,12 +33,16 @@ import org.apache.fluss.kafka.backend.produce.PartitionedWriteOptions;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PartitionSpec;
+import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.server.metadata.BucketMetadata;
+import org.apache.fluss.server.metadata.PartitionMetadata;
+import org.apache.fluss.server.metadata.TabletServerMetadataCache;
 import org.apache.fluss.server.replica.ReplicaManager;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.types.DataType;
@@ -75,6 +79,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.OptionalInt;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
@@ -164,19 +169,18 @@ class KafkaPartitionedProduceITCase {
                 assertThat(read(connection, path, a, 0, 2)).containsExactly(1, 3);
                 assertThat(read(connection, path, b, ingress, 1)).containsExactly(2);
 
-                assertResult(
-                        query(
-                                socket,
-                                topic(
-                                        path.toString(),
-                                        input(
-                                                ingress,
-                                                json(4, "A"),
-                                                json(5, "B"),
-                                                "{\"seq\":6,\"dt\":null}"))),
-                        path.toString(),
-                        ingress,
-                        Errors.INVALID_RECORD);
+                for (String invalid :
+                        Arrays.asList("{\"seq\":6,\"dt\":null}", json(6, "__historical__"))) {
+                    assertResult(
+                            query(
+                                    socket,
+                                    topic(
+                                            path.toString(),
+                                            input(ingress, json(4, "A"), json(5, "B"), invalid))),
+                            path.toString(),
+                            ingress,
+                            Errors.INVALID_RECORD);
+                }
                 assertResult(
                         query(
                                 socket,
@@ -213,6 +217,47 @@ class KafkaPartitionedProduceITCase {
                 assertThat(rows.subList(0, 2)).containsExactly(1, 3);
                 assertThat(rows.subList(2, 6)).containsExactlyInAnyOrder(10, 11, 12, 13);
             }
+        }
+    }
+
+    @Test
+    void testProduceRefreshesMissingCachedLeader() throws Exception {
+        TablePath path = TablePath.of(DATABASE, "refresh_leader");
+        try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
+                Admin admin = connection.getAdmin()) {
+            createTable(admin, path, 1);
+            PartitionInfo partition = createPartition(admin, path, "A");
+            long tableId = admin.getTableInfo(path).get().getTableId();
+            int leader =
+                    CLUSTER.waitAndGetLeader(
+                            new TableBucket(tableId, partition.getPartitionId(), 0));
+            ServerNode ingress = CLUSTER.getTabletServerNodes("KAFKA").get(0);
+            TabletServerMetadataCache cache =
+                    CLUSTER.getTabletServerById(ingress.id()).getMetadataCache();
+            PhysicalTablePath target = PhysicalTablePath.of(path, partition.getPartitionName());
+            retry(
+                    Duration.ofSeconds(30),
+                    () -> assertCachedLeader(cache, target, OptionalInt.of(leader)));
+            // Only the ingress loses the leader. ZooKeeper still has the original assignment.
+            cache.updatePartitionMetadata(
+                    new PartitionMetadata(
+                            tableId,
+                            partition.getPartitionName(),
+                            partition.getPartitionId(),
+                            Collections.singletonList(
+                                    new BucketMetadata(
+                                            0, null, null, Collections.singletonList(leader))),
+                            1));
+            assertCachedLeader(cache, target, OptionalInt.empty());
+            try (Socket socket = connect(ingress, 15000)) {
+                assertResult(
+                        query(socket, topic(path.toString(), input(0, json(1, "A")))),
+                        path.toString(),
+                        0,
+                        Errors.NONE);
+            }
+            assertCachedLeader(cache, target, OptionalInt.of(leader));
+            assertThat(read(connection, path, partition, 0, 1)).containsExactly(1);
         }
     }
 
@@ -365,6 +410,15 @@ class KafkaPartitionedProduceITCase {
                 assertThat(storedRegions).containsExactly(region);
             }
         }
+    }
+
+    private static void assertCachedLeader(
+            TabletServerMetadataCache cache, PhysicalTablePath target, OptionalInt leader) {
+        assertThat(
+                        cache.getPartitionMetadata(target)
+                                .map(PartitionMetadata::getBucketMetadataList)
+                                .map(buckets -> buckets.get(0).getLeaderId()))
+                .contains(leader);
     }
 
     private static void createTable(Admin admin, TablePath path, int replication) throws Exception {

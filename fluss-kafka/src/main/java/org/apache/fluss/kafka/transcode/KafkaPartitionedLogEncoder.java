@@ -54,6 +54,7 @@ import java.util.Map;
 import java.util.OptionalInt;
 import java.util.function.Function;
 
+import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
@@ -178,6 +179,10 @@ public final class KafkaPartitionedLogEncoder implements AutoCloseable {
             GenericRow row, TableInfo table, RowPartitionGetter getter) {
         try {
             ResolvedPartitionSpec spec = getter.getResolvedPartitionSpec(row);
+            checkArgument(
+                    !spec.getPartitionValues().contains(HISTORICAL_PARTITION_VALUE),
+                    "Partition value '%s' is reserved for historical writes.",
+                    HISTORICAL_PARTITION_VALUE);
             PartitionSpec partitionSpec = spec.toPartitionSpec();
             PartitionUtils.validatePartitionSpec(
                     table.getTablePath(), table.getPartitionKeys(), partitionSpec, false);

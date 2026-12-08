@@ -287,7 +287,8 @@ public final class TabletService extends RpcServiceBase
      * Resolves a table for an already authorized write without relying on a thread-local session.
      */
     public TableInfo getTableInfoForWrite(TablePath path) throws Exception {
-        return metadataManager.getTable(path);
+        Optional<TableInfo> cached = metadataCache.getKafkaPartitionedTableInfo(path);
+        return cached.isPresent() ? cached.get() : metadataManager.getTable(path);
     }
 
     /**
@@ -295,6 +296,15 @@ public final class TabletService extends RpcServiceBase
      * for every cache miss. This method may perform blocking metadata I/O.
      */
     public List<PartitionMetadata> getPartitionsForWrite(Collection<PhysicalTablePath> paths) {
+        return getPartitionsForWrite(paths, false);
+    }
+
+    /** Resolves write targets, reading current leaders from ZooKeeper when a refresh is forced. */
+    public List<PartitionMetadata> getPartitionsForWrite(
+            Collection<PhysicalTablePath> paths, boolean forceRefresh) {
+        if (forceRefresh) {
+            return metadataFunctionProvider.getPartitionsMetadataFromZK(paths);
+        }
         Map<PhysicalTablePath, PartitionMetadata> cached =
                 metadataFunctionProvider.getPartitionsMetadataFromCache(paths);
         List<PartitionMetadata> result = new ArrayList<>();
