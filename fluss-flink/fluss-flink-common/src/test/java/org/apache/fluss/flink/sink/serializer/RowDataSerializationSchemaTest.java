@@ -50,7 +50,7 @@ class RowDataSerializationSchemaTest {
             throws Exception {
         RowDataSerializationSchema schema =
                 retract
-                        ? new RowDataSerializationSchema(SinkOperationMode.retract(ignoreDelete))
+                        ? RowDataSerializationSchema.forRetract(ignoreDelete)
                         : new RowDataSerializationSchema(append, ignoreDelete);
         RowType rowType = RowType.of(new IntType());
         schema.open(

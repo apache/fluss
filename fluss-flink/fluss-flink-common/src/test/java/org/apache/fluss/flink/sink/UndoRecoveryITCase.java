@@ -26,7 +26,6 @@ import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.flink.sink.serializer.RowDataSerializationSchema;
-import org.apache.fluss.flink.sink.serializer.SinkOperationMode;
 import org.apache.fluss.flink.sink.testutils.CountingSource;
 import org.apache.fluss.flink.sink.testutils.FailingCountingSource;
 import org.apache.fluss.metadata.AggFunctions;
@@ -917,8 +916,7 @@ abstract class UndoRecoveryITCase {
                         .setBootstrapServers(bootstrapServers)
                         .setDatabase(tablePath.getDatabaseName())
                         .setTable(tablePath.getTableName())
-                        .setSerializationSchema(
-                                new RowDataSerializationSchema(SinkOperationMode.upsert(true)));
+                        .setSerializationSchema(new RowDataSerializationSchema(false, true));
         if (producerId != null) {
             sinkBuilder.setProducerId(producerId);
         }
@@ -987,8 +985,7 @@ abstract class UndoRecoveryITCase {
                         .setBootstrapServers(bootstrapServers)
                         .setDatabase(tablePath.getDatabaseName())
                         .setTable(tablePath.getTableName())
-                        .setSerializationSchema(
-                                new RowDataSerializationSchema(SinkOperationMode.upsert(true)));
+                        .setSerializationSchema(new RowDataSerializationSchema(false, true));
         if (producerId != null) {
             sinkBuilder.setProducerId(producerId);
         }

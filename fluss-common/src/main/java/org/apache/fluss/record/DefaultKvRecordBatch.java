@@ -17,6 +17,7 @@
 
 package org.apache.fluss.record;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.exception.CorruptMessageException;
@@ -160,6 +161,7 @@ public class DefaultKvRecordBatch implements KvRecordBatch {
         return segment.getInt(position + RECORDS_COUNT_OFFSET);
     }
 
+    @Internal
     @Override
     public boolean hasMutationType() {
         return (segment.get(position + ATTRIBUTES_OFFSET) & HAS_MUTATION_TYPE_FLAG) != 0;
@@ -169,6 +171,7 @@ public class DefaultKvRecordBatch implements KvRecordBatch {
      * Reads the mutation type flag from a batch header at the buffer's current position without
      * changing the buffer position.
      */
+    @Internal
     public static boolean hasMutationType(ByteBuffer buffer) {
         return (buffer.get(buffer.position() + ATTRIBUTES_OFFSET) & HAS_MUTATION_TYPE_FLAG) != 0;
     }

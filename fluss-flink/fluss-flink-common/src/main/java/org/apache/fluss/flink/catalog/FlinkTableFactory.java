@@ -67,7 +67,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.Function;
 
 import static org.apache.flink.table.api.config.ExecutionConfigOptions.TABLE_EXEC_SINK_UPSERT_MATERIALIZE;
 import static org.apache.fluss.config.ConfigOptions.TABLE_DATALAKE_FORMAT;
@@ -88,18 +87,10 @@ import static org.apache.fluss.flink.utils.FlinkConversions.toFlinkOption;
 public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTableSinkFactory {
 
     protected final LakeFlinkCatalog lakeFlinkCatalog;
-    private final Function<Context, TableInfo> sinkTableInfoLoader;
     private volatile LakeTableFactory lakeTableFactory;
 
-    /** Creates a factory without access to a Fluss Catalog's Admin. */
     public FlinkTableFactory(LakeFlinkCatalog lakeFlinkCatalog) {
-        this(lakeFlinkCatalog, context -> null);
-    }
-
-    FlinkTableFactory(
-            LakeFlinkCatalog lakeFlinkCatalog, Function<Context, TableInfo> sinkTableInfoLoader) {
         this.lakeFlinkCatalog = lakeFlinkCatalog;
-        this.sinkTableInfoLoader = sinkTableInfoLoader;
     }
 
     @Override
@@ -247,7 +238,9 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
                 tableOptions.get(toFlinkOption(ConfigOptions.TABLE_MERGE_ENGINE));
         PlannedTableSchema plannedRetractSchema = null;
         if (enableRetract) {
-            TableInfo tableInfo = sinkTableInfoLoader.apply(context);
+            TableInfo tableInfo =
+                    FlinkCatalog.getAggregationTableSnapshot(
+                            tablePath, resolvedCatalogTable.getOrigin());
             if (tableInfo != null) {
                 // The enclosing Flink ROW can be NOT NULL independently of its fields.
                 if (rowType.getFields()

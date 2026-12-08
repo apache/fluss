@@ -78,17 +78,18 @@ class KvWriteBatchTest {
 
     @Test
     void testTryAppendWithWriteLimit() throws Exception {
-        // Use a write limit that fits exactly N records with no leftover space
-        int headerSize = DefaultKvRecordBatch.RECORD_BATCH_HEADER_SIZE;
-        int numRecords = 5;
-        int writeLimit = headerSize + numRecords * estimatedSizeInBytes;
+        int writeLimit = 100;
         KvWriteBatch kvProducerBatch =
                 createKvWriteBatch(
                         new TableBucket(DATA1_TABLE_ID_PK, 0),
                         writeLimit,
                         MemorySegment.allocateHeapMemory(writeLimit));
 
-        for (int i = 0; i < numRecords; i++) {
+        for (int i = 0;
+                i
+                        < (writeLimit - DefaultKvRecordBatch.RECORD_BATCH_HEADER_SIZE)
+                                / estimatedSizeInBytes;
+                i++) {
             boolean appendResult =
                     kvProducerBatch.tryAppend(createWriteRecord(), newWriteCallback());
 
@@ -104,7 +105,8 @@ class KvWriteBatchTest {
     void testToBytes() throws Exception {
         KvWriteBatch kvProducerBatch = createKvWriteBatch(new TableBucket(DATA1_TABLE_ID_PK, 0));
 
-        assertThat(kvProducerBatch.tryAppend(createWriteRecord(), newWriteCallback())).isTrue();
+        boolean appendResult = kvProducerBatch.tryAppend(createWriteRecord(), newWriteCallback());
+        assertThat(appendResult).isTrue();
         DefaultKvRecordBatch kvRecords =
                 DefaultKvRecordBatch.pointToBytesView(kvProducerBatch.build());
         assertDefaultKvRecordBatchEquals(kvRecords);
@@ -114,7 +116,8 @@ class KvWriteBatchTest {
     void testCompleteTwice() throws Exception {
         KvWriteBatch kvWriteBatch = createKvWriteBatch(new TableBucket(DATA1_TABLE_ID_PK, 0));
 
-        assertThat(kvWriteBatch.tryAppend(createWriteRecord(), newWriteCallback())).isTrue();
+        boolean appendResult = kvWriteBatch.tryAppend(createWriteRecord(), newWriteCallback());
+        assertThat(appendResult).isTrue();
 
         assertThat(kvWriteBatch.complete()).isTrue();
         assertThatThrownBy(kvWriteBatch::complete)
@@ -127,7 +130,8 @@ class KvWriteBatchTest {
     void testFailedTwice() throws Exception {
         KvWriteBatch kvWriteBatch = createKvWriteBatch(new TableBucket(DATA1_TABLE_ID_PK, 0));
 
-        assertThat(kvWriteBatch.tryAppend(createWriteRecord(), newWriteCallback())).isTrue();
+        boolean appendResult = kvWriteBatch.tryAppend(createWriteRecord(), newWriteCallback());
+        assertThat(appendResult).isTrue();
 
         assertThat(kvWriteBatch.completeExceptionally(new IllegalStateException("test failed.")))
                 .isTrue();
@@ -139,12 +143,14 @@ class KvWriteBatchTest {
     @Test
     void testClose() throws Exception {
         KvWriteBatch kvProducerBatch = createKvWriteBatch(new TableBucket(DATA1_TABLE_ID_PK, 0));
-        assertThat(kvProducerBatch.tryAppend(createWriteRecord(), newWriteCallback())).isTrue();
+        boolean appendResult = kvProducerBatch.tryAppend(createWriteRecord(), newWriteCallback());
+        assertThat(appendResult).isTrue();
 
         kvProducerBatch.close();
         assertThat(kvProducerBatch.isClosed()).isTrue();
 
-        assertThat(kvProducerBatch.tryAppend(createWriteRecord(), newWriteCallback())).isFalse();
+        appendResult = kvProducerBatch.tryAppend(createWriteRecord(), newWriteCallback());
+        assertThat(appendResult).isFalse();
     }
 
     @Test

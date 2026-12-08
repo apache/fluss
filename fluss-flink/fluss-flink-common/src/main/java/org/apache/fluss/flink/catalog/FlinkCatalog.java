@@ -92,7 +92,6 @@ import org.apache.flink.table.catalog.exceptions.TablePartitionedException;
 import org.apache.flink.table.catalog.stats.CatalogColumnStatistics;
 import org.apache.flink.table.catalog.stats.CatalogTableStatistics;
 import org.apache.flink.table.expressions.Expression;
-import org.apache.flink.table.factories.DynamicTableFactory;
 import org.apache.flink.table.factories.Factory;
 import org.apache.flink.table.procedures.Procedure;
 import org.apache.flink.table.types.AbstractDataType;
@@ -109,7 +108,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -273,30 +271,22 @@ public class FlinkCatalog extends AbstractCatalog {
 
     @Override
     public Optional<Factory> getFactory() {
-        return Optional.of(new FlinkTableFactory(lakeFlinkCatalog, this::getSinkTableInfo));
+        return Optional.of(new FlinkTableFactory(lakeFlinkCatalog));
     }
 
     static boolean hasAggregationMergeEngine(CatalogTable table) {
         return table instanceof AggregateCatalogTable;
     }
 
-    private TableInfo getSinkTableInfo(DynamicTableFactory.Context context) {
-        TablePath tablePath = toTablePath(context.getObjectIdentifier().toObjectPath());
-        CatalogTable origin = context.getCatalogTable().getOrigin();
+    @Nullable
+    static TableInfo getAggregationTableSnapshot(TablePath tablePath, CatalogTable origin) {
         if (origin instanceof AggregateCatalogTable) {
             TableInfo snapshot = ((AggregateCatalogTable) origin).snapshot;
             if (tablePath.equals(snapshot.getTablePath())) {
                 return snapshot;
             }
         }
-        try {
-            return admin.getTableInfo(tablePath).get();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new CatalogException("Interrupted while reading Fluss table " + tablePath, e);
-        } catch (ExecutionException e) {
-            throw new CatalogException("Failed to read Fluss table " + tablePath, e.getCause());
-        }
+        return null;
     }
 
     @Override

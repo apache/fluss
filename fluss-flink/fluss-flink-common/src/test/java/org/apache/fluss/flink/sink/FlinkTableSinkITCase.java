@@ -1976,11 +1976,9 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
                 .isNotEmpty();
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
+    @Test
     @MultiVersionTest
-    void testRetractWhenSchemaChangesDuringPlanning(boolean overrideBootstrapServers)
-            throws Exception {
+    void testRetractWhenSchemaChangesDuringPlanning() throws Exception {
         env.setParallelism(1);
         tEnv.getConfig().set(ExecutionConfigOptions.TABLE_EXEC_RESOURCE_DEFAULT_PARALLELISM, 1);
         tEnv.getConfig().set("table.exec.sink.upsert-materialize", "NONE");
@@ -2005,18 +2003,10 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
                                     .returns(Types.ROW(Types.INT, Types.INT))
                                     .setParallelism(1)));
             StatementSet statements = tEnv.createStatementSet();
-            String bootstrapHint =
-                    overrideBootstrapServers
-                            ? ", 'bootstrap.servers' = '"
-                                    + FLUSS_CLUSTER_EXTENSION.getBootstrapServers()
-                                    + ",localhost:1'"
-                            : "";
             // Both buckets drain together when the bounded sink flushes.
             statements.addInsertSql(
                     "INSERT INTO planning_target /*+ OPTIONS('sink.enable-retract'='true', "
-                            + "'client.writer.batch-timeout'='1 min'"
-                            + bootstrapHint
-                            + ") */ SELECT f0, f1 FROM changes");
+                            + "'client.writer.batch-timeout'='1 min') */ SELECT f0, f1 FROM changes");
             connection
                     .getAdmin()
                     .alterTable(

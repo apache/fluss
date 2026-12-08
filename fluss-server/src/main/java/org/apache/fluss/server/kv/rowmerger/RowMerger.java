@@ -19,7 +19,7 @@ package org.apache.fluss.server.kv.rowmerger;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.TableConfig;
-import org.apache.fluss.exception.InvalidRecordException;
+import org.apache.fluss.exception.InvalidKvMutationException;
 import org.apache.fluss.metadata.DeleteBehavior;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.MergeEngineType;
@@ -79,10 +79,11 @@ public interface RowMerger {
      * Validates that the participating fields in the input schema can be retracted.
      *
      * @param inputSchemaId schema ID of the retract record
-     * @throws InvalidRecordException if the merge engine or a participating field cannot retract
+     * @throws InvalidKvMutationException if the merge engine or a participating field cannot
+     *     retract
      */
     default void validateRetract(short inputSchemaId) {
-        throw new InvalidRecordException(
+        throw new InvalidKvMutationException(
                 "RETRACT records are only supported for aggregation merge engine tables.");
     }
 

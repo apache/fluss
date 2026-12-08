@@ -20,6 +20,7 @@ package org.apache.fluss.server.kv;
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.compression.ArrowCompressionInfo;
 import org.apache.fluss.exception.DeletionDisabledException;
+import org.apache.fluss.exception.InvalidKvMutationException;
 import org.apache.fluss.exception.InvalidRecordException;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.SchemaNotExistException;
@@ -408,7 +409,7 @@ public final class KvWriteProcessor {
             switch (kvRecord.getMutationType()) {
                 case UPSERT:
                     if (value == null) {
-                        throw new InvalidRecordException(
+                        throw new InvalidKvMutationException(
                                 "UPSERT record must carry a non-null row value.");
                     }
                     logOffset =
@@ -426,7 +427,7 @@ public final class KvWriteProcessor {
                     break;
                 case DELETE:
                     if (value != null) {
-                        throw new InvalidRecordException(
+                        throw new InvalidKvMutationException(
                                 "DELETE record must not carry a row value.");
                     }
                     logOffset =
@@ -446,7 +447,7 @@ public final class KvWriteProcessor {
                         retractValidated = true;
                     }
                     if (value == null) {
-                        throw new InvalidRecordException(
+                        throw new InvalidKvMutationException(
                                 "RETRACT record must carry a non-null row value.");
                     }
                     BinaryValue oldValue =
@@ -455,7 +456,7 @@ public final class KvWriteProcessor {
                     try {
                         newValue = writeContext.rowMerger.retract(oldValue, value);
                     } catch (InvalidRecordException e) {
-                        throw new InvalidRecordException(
+                        throw new InvalidKvMutationException(
                                 String.format(
                                         "Cannot retract record in %s with encoded primary key %s: %s",
                                         tableBucket, Arrays.toString(primaryKey), e.getMessage()),
@@ -488,7 +489,7 @@ public final class KvWriteProcessor {
                     }
                     break;
                 default:
-                    throw new InvalidRecordException(
+                    throw new InvalidKvMutationException(
                             "Unknown MutationType: " + kvRecord.getMutationType());
             }
         }

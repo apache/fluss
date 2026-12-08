@@ -875,6 +875,14 @@ SELECT * FROM test_string_agg WHERE id = 1;
 ```java
 Schema schema = Schema.newBuilder()
     .column("id", DataTypes.BIGINT())
+    .column("tags", DataTypes.STRING(), AggFunctions.STRING_AGG(";"))  // Specify delimiter inline
+    .primaryKey("id")
+    .build();
+```
+
+```java
+Schema schema = Schema.newBuilder()
+    .column("id", DataTypes.BIGINT())
     .column("tags1", DataTypes.STRING(), AggFunctions.STRING_AGG())
     .column("tags2", DataTypes.STRING(), AggFunctions.STRING_AGG(";"))  // Specify delimiter inline
     .primaryKey("id")
@@ -1651,7 +1659,7 @@ When using the `aggregation` merge engine, be aware of the following critical li
 
 Flink provides exactly-once writes to an aggregation table when a single Flink job is the only writer, or when multiple Flink jobs use explicit partial updates on non-overlapping sets of non-primary-key columns. Thanks to Flink's checkpointing mechanism, in the event of a failure and recovery, the Flink connector automatically performs an undo operation to roll back the table state to what it was at the last successful checkpoint. This ensures no over-counting or under-counting: data remains consistent and accurate.
 
-[Writer-batch deduplication](#ordering-and-recovery) protects transport retries within a writer session. Exactly-once across application failures and replay requires a recovery protocol. Applications using the Fluss client API directly must implement their own recovery logic and account for concurrent writers when restoring table state.
+However, when using the Fluss client API directly (outside of Flink), exactly-once is not provided out of the box. In such cases, users must implement their own recovery logic (similar to what the Flink connector does) by explicitly resetting the table state to a previous version by performing undo operations.
 
 For detailed information about Exactly-Once implementation, please refer to: [FIP-21: Aggregation Merge Engine](https://cwiki.apache.org/confluence/display/FLUSS/FIP-21%3A+Aggregation+Merge+Engine)
 

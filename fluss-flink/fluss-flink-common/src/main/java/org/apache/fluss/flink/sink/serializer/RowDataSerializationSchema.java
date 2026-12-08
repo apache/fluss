@@ -116,23 +116,26 @@ public class RowDataSerializationSchema implements FlussSerializationSchema<RowD
     @Nullable private transient RowDataSizeEstimator sizeEstimator;
 
     /**
-     * Constructs a new {@code RowDataSerializationSchema} from a {@link SinkOperationMode}.
+     * Constructs a new {@code RowSerializationSchema}.
      *
-     * @param mode the sink operation mode encapsulating all boolean flags
+     * @param isAppendOnly whether the schema is append-only (only INSERTs allowed)
+     * @param ignoreDelete whether to ignore DELETE and UPDATE_BEFORE operations
      */
-    @Internal
-    public RowDataSerializationSchema(SinkOperationMode mode) {
-        this.isAppendOnly = mode.isAppendOnly();
-        this.ignoreDelete = mode.isIgnoreDelete();
-        this.retractEnabled = mode.retractEnabled();
+    public RowDataSerializationSchema(boolean isAppendOnly, boolean ignoreDelete) {
+        this(isAppendOnly, ignoreDelete, false);
     }
 
-    /** Creates a serializer with the existing append/upsert and ignore-delete behavior. */
-    public RowDataSerializationSchema(boolean isAppendOnly, boolean ignoreDelete) {
-        this(
-                isAppendOnly
-                        ? SinkOperationMode.appendOnly(ignoreDelete)
-                        : SinkOperationMode.upsert(ignoreDelete));
+    /** Creates a serializer that maps DELETE and UPDATE_BEFORE to field retractions. */
+    @Internal
+    public static RowDataSerializationSchema forRetract(boolean ignoreDelete) {
+        return new RowDataSerializationSchema(false, ignoreDelete, true);
+    }
+
+    private RowDataSerializationSchema(
+            boolean isAppendOnly, boolean ignoreDelete, boolean retractEnabled) {
+        this.isAppendOnly = isAppendOnly;
+        this.ignoreDelete = ignoreDelete;
+        this.retractEnabled = retractEnabled;
     }
 
     /**
@@ -148,13 +151,14 @@ public class RowDataSerializationSchema implements FlussSerializationSchema<RowD
         List<String> inputFieldNames = context.getInputRowSchema().getFieldNames();
         this.outputPadding = new PaddingRow(inputFieldNames.size());
         if (targetFieldNames.size() != inputFieldNames.size()) {
-            int[] inputIndexes = new int[targetFieldNames.size()];
-            for (int i = 0; i < inputIndexes.length; i++) {
-                inputIndexes[i] = inputFieldNames.indexOf(targetFieldNames.get(i));
+            // there is a schema evolution happens (e.g., ADD COLUMN), need to build index mapping
+            int[] indexMapping = new int[targetFieldNames.size()];
+            for (int i = 0; i < targetFieldNames.size(); i++) {
+                String fieldName = targetFieldNames.get(i);
+                int fieldIndex = inputFieldNames.indexOf(fieldName);
+                indexMapping[i] = fieldIndex;
             }
-            outputProjection = ProjectedRow.from(inputIndexes);
-        } else {
-            outputProjection = null;
+            outputProjection = ProjectedRow.from(indexMapping);
         }
         if (context.isStatisticEnabled()) {
             this.sizeEstimator = new RowDataSizeEstimator(context.getRowSchema());
@@ -166,7 +170,8 @@ public class RowDataSerializationSchema implements FlussSerializationSchema<RowD
      * InternalRow} and the corresponding {@link OperationType}.
      *
      * @param value the Flink row to serialize
-     * @return the serialized row, with {@link OperationType#IGNORE} for filtered records
+     * @return the serialized row with operation type, or {@code null} if the operation should be
+     *     ignored
      * @throws Exception if serialization fails
      */
     @Override
@@ -176,19 +181,18 @@ public class RowDataSerializationSchema implements FlussSerializationSchema<RowD
                     "Converter not initialized. The open() method must be called before serializing records.");
         }
         InternalRow row = converter.replace(value);
-        OperationType opType = toOperationType(value.getRowKind());
-        Long estimatedSizeInBytes = null;
-        if (sizeEstimator != null) {
-            estimatedSizeInBytes = sizeEstimator.estimateSize(value);
-        }
         // handling schema evolution for changes before job compilation
-        int inputArity = value.getArity();
-        if (inputArity < outputPadding.getFieldCount()) {
+        if (row.getFieldCount() < outputPadding.getFieldCount()) {
             row = outputPadding.replaceRow(row);
         }
         // handling schema evolution for changes after job compilation
         if (outputProjection != null) {
             row = outputProjection.replaceRow(row);
+        }
+        OperationType opType = toOperationType(value.getRowKind());
+        Long estimatedSizeInBytes = null;
+        if (sizeEstimator != null) {
+            estimatedSizeInBytes = sizeEstimator.estimateSize(value);
         }
         return new RowWithOp(row, opType, estimatedSizeInBytes);
     }
@@ -198,7 +202,7 @@ public class RowDataSerializationSchema implements FlussSerializationSchema<RowD
      * configuration.
      *
      * @param rowKind the Flink row kind
-     * @return the corresponding operation type
+     * @return the corresponding operation type, or {@code null} if the operation should be ignored
      * @throws UnsupportedOperationException if the row kind is not supported in the current mode
      */
     private OperationType toOperationType(RowKind rowKind) {
@@ -215,8 +219,8 @@ public class RowDataSerializationSchema implements FlussSerializationSchema<RowD
                 case INSERT:
                 case UPDATE_AFTER:
                     return OperationType.UPSERT;
-                case UPDATE_BEFORE:
                 case DELETE:
+                case UPDATE_BEFORE:
                     return retractEnabled ? OperationType.RETRACT : OperationType.DELETE;
                 default:
                     throw new UnsupportedOperationException("Unsupported row kind: " + rowKind);

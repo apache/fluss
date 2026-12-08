@@ -441,6 +441,10 @@ public class Sender implements Runnable {
      * ProduceLogRequest} or {@link PutKvRequest}.
      */
     private void sendWriteRequest(int destination, short acks, List<ReadyWriteBatch> batches) {
+        if (batches.isEmpty()) {
+            return;
+        }
+
         // Snapshot each idempotent batch's send-time lastAckedBatchSequence, so a later
         // out-of-order response can be recognized as stale (and retried) if the acked sequence
         // has advanced while the batch was in flight.

@@ -17,7 +17,6 @@
 
 package org.apache.fluss.server.kv.rowmerger.aggregate;
 
-import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.Schema;
@@ -38,10 +37,6 @@ public class AggregationContextCache {
     private final SchemaGetter schemaGetter;
     private final KvFormat kvFormat;
     private final TableConfig tableConfig;
-
-    public AggregationContextCache(SchemaGetter schemaGetter, KvFormat kvFormat) {
-        this(schemaGetter, kvFormat, new TableConfig(new Configuration()));
-    }
 
     /** Creates a cache using the table's field retract configuration. */
     public AggregationContextCache(
