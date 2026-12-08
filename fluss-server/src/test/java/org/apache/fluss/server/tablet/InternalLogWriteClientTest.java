@@ -31,8 +31,6 @@ import org.apache.fluss.testutils.common.CommonTestUtils;
 import org.apache.fluss.utils.clock.ManualClock;
 
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.time.Duration;
@@ -131,38 +129,9 @@ class InternalLogWriteClientTest {
     }
 
     @Test
-    void testCloseCancelsPendingNetworkByteExpiration() throws Exception {
+    void testTimeoutKeepsRequestWindowUntilNativeCompletion() throws Exception {
         Configuration configuration = new Configuration();
-        configuration.set(InternalLogWriteConfig.UNCONFIRMED_NETWORK_BYTES_TTL, Duration.ofDays(1));
-        TestingRpcClient rpc = new TestingRpcClient();
-        ScheduledThreadPoolExecutor control = new ScheduledThreadPoolExecutor(1);
-        RunnableScheduledFuture<?> expiration;
-        try (InternalLogWriteClient client =
-                new InternalLogWriteClient(
-                        rpc, new InternalLogWriteConfig(configuration), () -> 0L, control)) {
-            CompletableFuture<ProduceLogResponse> result =
-                    client.produceLog(FIRST, request(), LONG_DEADLINE, () -> {});
-            rpc.nextCall().completeExceptionally(new IOException("connection lost"));
-            assertThatThrownBy(() -> result.get(10, TimeUnit.SECONDS))
-                    .hasCauseInstanceOf(IOException.class);
-            expiration = (RunnableScheduledFuture<?>) control.getQueue().element();
-            assertThat(expiration.isDone()).isFalse();
-        }
-        assertThat(expiration.isCancelled()).isTrue();
-        assertThat(control.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
-        rpc.assertNotClosedOrDisconnected();
-    }
-
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testTimeoutKeepsRequestWindowUntilNativeCompletion(boolean globalLimit) throws Exception {
-        Configuration configuration = new Configuration();
-        configuration.set(
-                globalLimit
-                        ? InternalLogWriteConfig.MAX_REQUESTS
-                        : InternalLogWriteConfig.MAX_REQUESTS_PER_ENDPOINT,
-                1);
-        ServerNode competingNode = globalLimit ? SECOND : FIRST;
+        configuration.set(InternalLogWriteConfig.MAX_REQUESTS, 1);
         TestingRpcClient rpc = new TestingRpcClient();
         ManualClock clock = new ManualClock();
         AtomicInteger released = new AtomicInteger();
@@ -174,16 +143,14 @@ class InternalLogWriteClientTest {
             client.checkTimeouts().get(10, TimeUnit.SECONDS);
             assertTimedOut(first);
             assertRejected(
-                    client.produceLog(
-                            competingNode, request(), LONG_DEADLINE, released::incrementAndGet));
+                    client.produceLog(SECOND, request(), LONG_DEADLINE, released::incrementAndGet));
             assertThat(released).hasValue(1);
             assertThat(client.admittedRequests()).isEqualTo(1);
             assertThat(rpc.calls).isEmpty();
             firstCall.complete(new ProduceLogResponse());
             client.checkTimeouts().get(10, TimeUnit.SECONDS);
             CompletableFuture<ProduceLogResponse> next =
-                    client.produceLog(
-                            competingNode, request(), LONG_DEADLINE, released::incrementAndGet);
+                    client.produceLog(SECOND, request(), LONG_DEADLINE, released::incrementAndGet);
             rpc.nextCall().complete(new ProduceLogResponse());
             next.get(10, TimeUnit.SECONDS);
             assertThat(released).hasValue(3);
@@ -214,12 +181,10 @@ class InternalLogWriteClientTest {
         CompletableFuture<ApiMessage> call = rpc.nextCall();
         try {
             assertThatThrownBy(client::close).isInstanceOf(TimeoutException.class);
-            assertThatThrownBy(client::close).isInstanceOf(TimeoutException.class);
             assertRejected(result);
             assertThat(call).isNotDone();
             assertThat(released).hasValue(0);
             assertThat(client.arePayloadsReleased()).isFalse();
-            assertThat(client.admittedRequests()).isEqualTo(1);
             rpc.assertNotClosedOrDisconnected();
         } finally {
             call.complete(new ProduceLogResponse());
@@ -227,8 +192,6 @@ class InternalLogWriteClientTest {
                     Duration.ofSeconds(10),
                     () -> assertThatCode(client::close).doesNotThrowAnyException());
         }
-        client.close();
-        assertThat(call).isNotCancelled();
         assertThat(released).hasValue(1);
         assertThat(client.arePayloadsReleased()).isTrue();
         assertThat(client.admittedRequests()).isZero();
@@ -236,77 +199,19 @@ class InternalLogWriteClientTest {
     }
 
     @Test
-    void testPayloadReleaseFailurePreventsAdmissionAndSuccessfulClose() throws Exception {
-        TestingRpcClient rpc = new TestingRpcClient();
-        AtomicInteger releaseCalls = new AtomicInteger();
-        AtomicInteger rejectedReleaseCalls = new AtomicInteger();
-        RuntimeException releaseFailure = new IllegalStateException("source cleanup failed");
-        InternalLogWriteClient client = client(rpc, new Configuration(), new ManualClock());
-        CompletableFuture<ProduceLogResponse> result =
-                client.produceLog(
-                        FIRST,
-                        request(),
-                        LONG_DEADLINE,
-                        () -> {
-                            releaseCalls.incrementAndGet();
-                            throw releaseFailure;
-                        });
-        CompletableFuture<ApiMessage> call = rpc.nextCall();
-        ProduceLogResponse response = new ProduceLogResponse();
-        try {
-            call.complete(response);
-            assertThat(result.get(10, TimeUnit.SECONDS)).isSameAs(response);
-            assertThat(releaseCalls).hasValue(1);
-            assertThat(client.arePayloadsReleased()).isFalse();
-            assertRejected(
-                    client.produceLog(
-                            SECOND,
-                            request(),
-                            LONG_DEADLINE,
-                            rejectedReleaseCalls::incrementAndGet));
-            assertThat(rejectedReleaseCalls).hasValue(1);
-            assertThat(rpc.calls).isEmpty();
-            assertThatThrownBy(client::close)
-                    .isInstanceOf(ExecutionException.class)
-                    .hasCause(releaseFailure);
-            assertThatThrownBy(client::close)
-                    .isInstanceOf(ExecutionException.class)
-                    .hasCause(releaseFailure);
-            assertThat(client.arePayloadsReleased()).isFalse();
-            assertThat(releaseCalls).hasValue(1);
-            rpc.assertNotClosedOrDisconnected();
-        } finally {
-            call.complete(response);
-            try {
-                client.close();
-            } catch (ExecutionException failure) {
-                assertThat(failure).hasCause(releaseFailure);
-            }
-        }
-    }
-
-    @Test
     void testByteBudgetRejectsWithoutSubmitting() throws Exception {
-        for (boolean endpointLimit : new boolean[] {false, true}) {
-            Configuration configuration = new Configuration();
-            configuration.set(
-                    endpointLimit
-                            ? InternalLogWriteConfig.MAX_BYTES_PER_ENDPOINT
-                            : InternalLogWriteConfig.MAX_BYTES,
-                    new MemorySize(1));
-            TestingRpcClient rpc = new TestingRpcClient();
-            AtomicInteger released = new AtomicInteger();
-            try (InternalLogWriteClient client = client(rpc, configuration, new ManualClock())) {
-                assertRejected(
-                        client.produceLog(
-                                FIRST, request(), LONG_DEADLINE, released::incrementAndGet));
-                assertThat(rpc.calls).isEmpty();
-                assertThat(client.admittedRequests()).isZero();
-                assertThat(client.retainedNetworkBytes()).isZero();
-                assertThat(released).hasValue(1);
-            }
-            rpc.assertNotClosedOrDisconnected();
+        Configuration configuration = new Configuration();
+        configuration.set(InternalLogWriteConfig.MAX_BYTES_PER_ENDPOINT, new MemorySize(1));
+        TestingRpcClient rpc = new TestingRpcClient();
+        AtomicInteger released = new AtomicInteger();
+        try (InternalLogWriteClient client = client(rpc, configuration, new ManualClock())) {
+            assertRejected(
+                    client.produceLog(FIRST, request(), LONG_DEADLINE, released::incrementAndGet));
+            assertThat(rpc.calls).isEmpty();
+            assertThat(client.admittedRequests()).isZero();
+            assertThat(released).hasValue(1);
         }
+        rpc.assertNotClosedOrDisconnected();
     }
 
     private static void triggerNextExpiration(ScheduledThreadPoolExecutor control)

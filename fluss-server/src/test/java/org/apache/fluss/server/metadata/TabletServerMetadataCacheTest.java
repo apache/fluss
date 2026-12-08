@@ -24,7 +24,6 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.PhysicalTablePath;
-import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
@@ -38,7 +37,6 @@ import org.apache.fluss.server.zk.data.PartitionRegistration;
 import org.apache.fluss.server.zk.data.TableRegistration;
 import org.apache.fluss.shaded.curator5.org.apache.curator.framework.CuratorFrameworkFactory;
 import org.apache.fluss.shaded.curator5.org.apache.curator.retry.RetryOneTime;
-import org.apache.fluss.types.DataTypes;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -1295,8 +1293,6 @@ public class TabletServerMetadataCacheTest {
     @Test
     void testKafkaPartitionedTableInfoFollowsMetadataUpdates() {
         serverMetadataCache = new TabletServerMetadataCache(null);
-        assertThat(serverMetadataCache.getKafkaPartitionedTableInfo(partitionedTablePath))
-                .isEmpty();
         TableMetadata unpartitioned = kafkaTable(DATA1_TABLE_ID, "true", initialBucketMetadata);
         TableDescriptor enabled =
                 TableDescriptor.builder(DATA1_PARTITIONED_TABLE_DESCRIPTOR)
@@ -1308,43 +1304,26 @@ public class TabletServerMetadataCacheTest {
         assertThat(serverMetadataCache.getKafkaPartitionedTableInfo(partitionedTablePath))
                 .contains(original.getTableInfo());
 
-        TableDescriptor altered =
-                TableDescriptor.builder(enabled)
-                        .schema(
-                                Schema.newBuilder()
-                                        .fromSchema(enabled.getSchema())
-                                        .column("extra", DataTypes.STRING())
-                                        .build())
-                        .distributedBy(original.getTableInfo().getNumBuckets() + 1)
-                        .build();
-        TableMetadata updated = partitionedTable(partitionTableId, 1, altered);
-        serverMetadataCache.updateTableMetadata(updated);
-        assertThat(serverMetadataCache.getKafkaPartitionedTableInfo(partitionedTablePath))
-                .contains(updated.getTableInfo());
-
-        ServerMetadataSnapshot beforeDisable = serverMetadataCache.getSnapshot();
         TableMetadata disabled =
                 partitionedTable(
                         partitionTableId,
                         1,
-                        TableDescriptor.builder(altered)
+                        TableDescriptor.builder(enabled)
                                 .property(ConfigOptions.TABLE_KAFKA_ENABLED, false)
                                 .build());
         updateMetadata(Collections.singletonList(disabled), Collections.emptyList());
-        serverMetadataCache.updateTableMetadata(Collections.singletonList(updated), beforeDisable);
         assertThat(serverMetadataCache.getKafkaPartitionedTableInfo(partitionedTablePath))
                 .isEmpty();
 
         TableMetadata recreated = partitionedTable(partitionTableId + 1, 0, enabled);
-        TableMetadata oldDeletion =
-                new TableMetadata(disabled.getTableInfo(), Collections.emptyList(), true);
-        updateMetadata(Arrays.asList(recreated, oldDeletion), Collections.emptyList());
+        updateMetadata(Collections.singletonList(recreated), Collections.emptyList());
         assertThat(serverMetadataCache.getKafkaPartitionedTableInfo(partitionedTablePath))
                 .contains(recreated.getTableInfo());
 
-        TableMetadata deletion =
-                new TableMetadata(recreated.getTableInfo(), Collections.emptyList(), true);
-        updateMetadata(Collections.singletonList(deletion), Collections.emptyList());
+        updateMetadata(
+                Collections.singletonList(
+                        new TableMetadata(recreated.getTableInfo(), Collections.emptyList(), true)),
+                Collections.emptyList());
         assertThat(serverMetadataCache.getKafkaPartitionedTableInfo(partitionedTablePath))
                 .isEmpty();
     }

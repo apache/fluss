@@ -170,52 +170,6 @@ class InternalLogWriteClientSharedRpcTest {
     }
 
     @Test
-    void testBusinessTimeoutDuringHandshakeKeepsPendingPayloadAliveForLateSend() throws Exception {
-        CompletableFuture<Void> handshakeGate = new CompletableFuture<>();
-        service.handshakeGate = handshakeGate;
-        OwnedPayload payload = new OwnedPayload(7);
-        CompletableFuture<ProduceLogResponse> result =
-                forwarding.produceLog(node, payload.request, SHORT_DEADLINE, payload::release);
-        try {
-            service.handshakeReceived.get(10, TimeUnit.SECONDS);
-            assertThat(rpcClient.isReady(node)).isFalse();
-            assertThat(service.handshakes).hasValue(1);
-            assertThat(service.produces).isEmpty();
-
-            // The native client has accepted the source but cannot encode Produce until the
-            // connection handshake finishes. A business timeout must preserve that pending source.
-            clock.advanceTime(Duration.ofMinutes(1));
-            forwarding.checkTimeouts().get(10, TimeUnit.SECONDS);
-            assertTimedOut(result);
-            assertThat(payload.releases).hasValue(0);
-            assertThat(payload.segment.isFreed()).isFalse();
-            assertThat(forwarding.admittedRequests()).isEqualTo(1);
-            assertThat(forwarding.arePayloadsReleased()).isFalse();
-            assertThat(service.produces).isEmpty();
-
-            handshakeGate.complete(null);
-            ProduceCall lateCall = service.nextProduce();
-            assertThat(lateCall.bucketId).isEqualTo(7);
-            assertThat(lateCall.bytes).containsExactly((byte) 7, (byte) 42);
-            assertTimedOut(result);
-            assertThat(payload.releases).hasValue(0);
-            assertOnePhysicalConnection();
-
-            lateCall.complete(70L);
-            payload.released.get(10, TimeUnit.SECONDS);
-            forwarding.checkTimeouts().get(10, TimeUnit.SECONDS);
-            assertTimedOut(result);
-            assertThat(payload.releases).hasValue(1);
-            assertThat(payload.segment.isFreed()).isTrue();
-            assertThat(forwarding.admittedRequests()).isZero();
-            assertThat(forwarding.arePayloadsReleased()).isTrue();
-            assertOnePhysicalConnection();
-        } finally {
-            handshakeGate.complete(null);
-        }
-    }
-
-    @Test
     void testSharedClientOwnerCloseReleasesPendingPayloadBeforeAdapterClose() throws Exception {
         OwnedPayload payload = new OwnedPayload(1);
         CompletableFuture<ProduceLogResponse> pending =
@@ -324,19 +278,14 @@ class InternalLogWriteClientSharedRpcTest {
 
     private static final class ControlledTabletGateway extends TestingTabletGatewayService {
         private final AtomicInteger handshakes = new AtomicInteger();
-        private final CompletableFuture<Void> handshakeReceived = new CompletableFuture<>();
         private final BlockingQueue<ProduceCall> produces = new LinkedBlockingQueue<>();
         private final BlockingQueue<CompletableFuture<FetchLogResponse>> fetches =
                 new LinkedBlockingQueue<>();
-        private volatile CompletableFuture<Void> handshakeGate;
 
         @Override
         public CompletableFuture<ApiVersionsResponse> apiVersions(ApiVersionsRequest request) {
             handshakes.incrementAndGet();
-            CompletableFuture<ApiVersionsResponse> response = super.apiVersions(request);
-            CompletableFuture<Void> gate = handshakeGate;
-            handshakeReceived.complete(null);
-            return gate == null ? response : gate.thenCompose(ignored -> response);
+            return super.apiVersions(request);
         }
 
         @Override

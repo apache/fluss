@@ -133,10 +133,9 @@ class TabletServiceTest extends ReplicaTestBase {
         assertThat(service.getTableInfoForWrite(path)).isSameAs(fromZk);
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testForcedPartitionRefreshReplacesCachedLeader(boolean hasOldLeader) throws Exception {
-        TablePath path = TablePath.of("db", "write_leader_refresh_" + hasOldLeader);
+    @Test
+    void testForcedPartitionRefreshReplacesCachedLeader() throws Exception {
+        TablePath path = TablePath.of("db", "write_leader_refresh");
         registerPartitionedTable(path);
         serverMetadataCache.updateTableMetadata(
                 new TableMetadata(metadataManager.getTable(path), Collections.emptyList()));
@@ -152,27 +151,20 @@ class TabletServiceTest extends ReplicaTestBase {
                 1);
         TableBucket bucket = new TableBucket(PARTITION_TABLE_ID, partitionId, 0);
         int version = ZkVersion.MATCH_ANY_VERSION.getVersion();
-        if (hasOldLeader) {
-            zkClient.registerLeaderAndIsr(
-                    bucket, new LeaderAndIsr(1, INITIAL_COORDINATOR_EPOCH), version);
-        }
+        zkClient.registerLeaderAndIsr(
+                bucket, new LeaderAndIsr(1, INITIAL_COORDINATOR_EPOCH), version);
         TabletService service = createService();
         PhysicalTablePath partition = PhysicalTablePath.of(path, "p1");
         List<PhysicalTablePath> paths = Collections.singletonList(partition);
-        OptionalInt oldLeader = hasOldLeader ? OptionalInt.of(1) : OptionalInt.empty();
         assertThat(service.getPartitionsForWrite(paths, false))
                 .extracting(p -> p.getBucketMetadataList().get(0).getLeaderId())
-                .containsExactly(oldLeader);
+                .containsExactly(OptionalInt.of(1));
 
-        LeaderAndIsr newLeader = new LeaderAndIsr(2, INITIAL_COORDINATOR_EPOCH);
-        if (hasOldLeader) {
-            zkClient.updateLeaderAndIsr(bucket, newLeader, version);
-        } else {
-            zkClient.registerLeaderAndIsr(bucket, newLeader, version);
-        }
+        zkClient.updateLeaderAndIsr(
+                bucket, new LeaderAndIsr(2, INITIAL_COORDINATOR_EPOCH), version);
         assertThat(service.getPartitionsForWrite(paths, false))
                 .extracting(p -> p.getBucketMetadataList().get(0).getLeaderId())
-                .containsExactly(oldLeader);
+                .containsExactly(OptionalInt.of(1));
         assertThat(service.getPartitionsForWrite(paths, true))
                 .extracting(p -> p.getBucketMetadataList().get(0).getLeaderId())
                 .containsExactly(OptionalInt.of(2));

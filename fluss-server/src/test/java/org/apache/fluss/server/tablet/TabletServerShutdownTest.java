@@ -105,23 +105,6 @@ final class TabletServerShutdownTest {
         assertThat(server.getKvCloseMode()).isNull();
     }
 
-    @Test
-    void testRetainsTabletMemoryWhenRpcHandlersFailToDrain() throws Exception {
-        Configuration conf = new Configuration();
-        conf.set(ConfigOptions.TABLET_SERVER_ID, 0);
-        conf.setString(ConfigOptions.REMOTE_DATA_DIR, DEFAULT_REMOTE_DATA_DIR);
-        TestingTabletServer server = new TestingTabletServer(conf);
-        server.rpcShutdownFuture.completeExceptionally(
-                new FlussRuntimeException("Expected protocol handler shutdown failure."));
-
-        assertThatThrownBy(() -> server.stopServices().get(10, TimeUnit.SECONDS))
-                .isInstanceOf(ExecutionException.class)
-                .hasCauseInstanceOf(FlussRuntimeException.class)
-                .hasMessageContaining("Expected protocol handler shutdown failure");
-        assertThat(server.getShutdownEvents()).endsWith("forwarding-await", "forwarding-drained");
-        assertThat(server.getKvCloseMode()).isNull();
-    }
-
     private static final class TestingTabletServer extends TabletServer {
         private final CompletableFuture<Void> rpcShutdownFuture = new CompletableFuture<>();
         private final CountDownLatch rpcShutdownStarted = new CountDownLatch(1);

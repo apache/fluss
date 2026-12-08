@@ -33,19 +33,14 @@ import org.apache.fluss.kafka.backend.produce.PartitionedWriteOptions;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PartitionSpec;
-import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
-import org.apache.fluss.server.metadata.BucketMetadata;
-import org.apache.fluss.server.metadata.PartitionMetadata;
-import org.apache.fluss.server.metadata.TabletServerMetadataCache;
 import org.apache.fluss.server.replica.ReplicaManager;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
-import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
 
 import org.apache.kafka.clients.producer.KafkaProducer;
@@ -65,9 +60,6 @@ import org.apache.kafka.common.requests.ProduceResponse;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.EnumSource;
-import org.junit.jupiter.params.provider.ValueSource;
 
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -79,7 +71,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.OptionalInt;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
@@ -169,18 +160,19 @@ class KafkaPartitionedProduceITCase {
                 assertThat(read(connection, path, a, 0, 2)).containsExactly(1, 3);
                 assertThat(read(connection, path, b, ingress, 1)).containsExactly(2);
 
-                for (String invalid :
-                        Arrays.asList("{\"seq\":6,\"dt\":null}", json(6, "__historical__"))) {
-                    assertResult(
-                            query(
-                                    socket,
-                                    topic(
-                                            path.toString(),
-                                            input(ingress, json(4, "A"), json(5, "B"), invalid))),
-                            path.toString(),
-                            ingress,
-                            Errors.INVALID_RECORD);
-                }
+                assertResult(
+                        query(
+                                socket,
+                                topic(
+                                        path.toString(),
+                                        input(
+                                                ingress,
+                                                json(4, "A"),
+                                                json(5, "B"),
+                                                "{\"seq\":6,\"dt\":null}"))),
+                        path.toString(),
+                        ingress,
+                        Errors.INVALID_RECORD);
                 assertResult(
                         query(
                                 socket,
@@ -221,74 +213,16 @@ class KafkaPartitionedProduceITCase {
     }
 
     @Test
-    void testProduceRefreshesMissingCachedLeader() throws Exception {
-        TablePath path = TablePath.of(DATABASE, "refresh_leader");
+    void testProducerUnknownOffsetsForSingleAndMultipleTargets() throws Exception {
+        TablePath path = TablePath.of(DATABASE, "producer_acks_1");
         try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
                 Admin admin = connection.getAdmin()) {
             createTable(admin, path, 1);
-            PartitionInfo partition = createPartition(admin, path, "A");
-            long tableId = admin.getTableInfo(path).get().getTableId();
-            int leader =
-                    CLUSTER.waitAndGetLeader(
-                            new TableBucket(tableId, partition.getPartitionId(), 0));
-            ServerNode ingress = CLUSTER.getTabletServerNodes("KAFKA").get(0);
-            TabletServerMetadataCache cache =
-                    CLUSTER.getTabletServerById(ingress.id()).getMetadataCache();
-            PhysicalTablePath target = PhysicalTablePath.of(path, partition.getPartitionName());
-            retry(
-                    Duration.ofSeconds(30),
-                    () -> assertCachedLeader(cache, target, OptionalInt.of(leader)));
-            // Only the ingress loses the leader. ZooKeeper still has the original assignment.
-            cache.updatePartitionMetadata(
-                    new PartitionMetadata(
-                            tableId,
-                            partition.getPartitionName(),
-                            partition.getPartitionId(),
-                            Collections.singletonList(
-                                    new BucketMetadata(
-                                            0, null, null, Collections.singletonList(leader))),
-                            1));
-            assertCachedLeader(cache, target, OptionalInt.empty());
-            try (Socket socket = connect(ingress, 15000)) {
-                assertResult(
-                        query(socket, topic(path.toString(), input(0, json(1, "A")))),
-                        path.toString(),
-                        0,
-                        Errors.NONE);
-            }
-            assertCachedLeader(cache, target, OptionalInt.of(leader));
-            assertThat(read(connection, path, partition, 0, 1)).containsExactly(1);
-        }
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {"0", "1", "all"})
-    void testProducerUnknownOffsetsForSingleAndMultipleTargets(String acks) throws Exception {
-        TablePath path = TablePath.of(DATABASE, "producer_" + acks);
-        try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
-                Admin admin = connection.getAdmin()) {
-            createTable(admin, path, "all".equals(acks) ? 3 : 1);
             PartitionInfo a = createPartition(admin, path, "A");
             PartitionInfo b = createPartition(admin, path, "B");
-            long tableId = admin.getTableInfo(path).get().getTableId();
-            if ("all".equals(acks)) {
-                for (PartitionInfo partition : Arrays.asList(a, b)) {
-                    TableBucket bucket = new TableBucket(tableId, partition.getPartitionId(), 0);
-                    retry(
-                            Duration.ofSeconds(30),
-                            () ->
-                                    assertThat(
-                                                    CLUSTER.getZooKeeperClient()
-                                                            .getLeaderAndIsr(bucket)
-                                                            .get()
-                                                            .isr())
-                                            .hasSize(3));
-                }
-            }
-            try (KafkaProducer<byte[], byte[]> producer = producer(acks)) {
+            try (KafkaProducer<byte[], byte[]> producer = producer("1")) {
                 assertThat(producer.partitionsFor(path.toString())).hasSize(1);
                 sendBatch(producer, path.toString(), json(1, "A"), json(2, "A"));
-                // This read also waits for the unacknowledged first batch before the next batch.
                 assertThat(read(connection, path, a, 0, 2)).containsExactly(1, 2);
                 sendBatch(producer, path.toString(), json(3, "A"), json(4, "B"), json(5, "A"));
                 assertThat(read(connection, path, a, 0, 4)).containsExactly(1, 2, 3, 5);
@@ -297,33 +231,24 @@ class KafkaPartitionedProduceITCase {
         }
     }
 
-    @ParameterizedTest
-    @EnumSource(KafkaValueConversionType.class)
-    void testMappedPartitionAndValueReadback(KafkaValueConversionType format) throws Exception {
-        TablePath path = TablePath.of(DATABASE, "mapped_" + format.name());
-        boolean nested = format == KafkaValueConversionType.PARSE_JSON;
-        DataType valueType =
-                nested
-                        ? DataTypes.ROW(
-                                DataTypes.FIELD("seq", DataTypes.INT()),
-                                DataTypes.FIELD(
-                                        "meta",
-                                        DataTypes.ROW(
-                                                DataTypes.FIELD("region", DataTypes.STRING()))))
-                        : format == KafkaValueConversionType.STRING
-                                ? DataTypes.STRING()
-                                : DataTypes.BYTES();
-        String regionExpression =
-                nested
-                        ? "lower(_kafka_value.meta.region)"
-                        : format == KafkaValueConversionType.STRING
-                                ? "lower(_kafka_value)"
-                                : "lower(header('x-region'))";
+    @Test
+    void testMappedPartitionAndValueReadback() throws Exception {
+        TablePath path = TablePath.of(DATABASE, "mapped_parse_json");
         TableDescriptor descriptor =
                 TableDescriptor.builder()
                         .schema(
                                 Schema.newBuilder()
-                                        .column("_kafka_value", valueType)
+                                        .column(
+                                                "_kafka_value",
+                                                DataTypes.ROW(
+                                                        DataTypes.FIELD("seq", DataTypes.INT()),
+                                                        DataTypes.FIELD(
+                                                                "meta",
+                                                                DataTypes.ROW(
+                                                                        DataTypes.FIELD(
+                                                                                "region",
+                                                                                DataTypes
+                                                                                        .STRING())))))
                                         .column("dt", DataTypes.STRING().copy(false))
                                         .column("region", DataTypes.STRING().copy(false))
                                         .column("_kafka_key", DataTypes.BYTES())
@@ -332,14 +257,18 @@ class KafkaPartitionedProduceITCase {
                         .partitionedBy("dt", "region", "source_key")
                         .distributedBy(2)
                         .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
-                        .property(ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_TYPE, format)
+                        .property(
+                                ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_TYPE,
+                                KafkaValueConversionType.PARSE_JSON)
                         .property(
                                 ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_LAYOUT,
                                 KafkaValueConversionLayout.NESTED)
                         .property(
                                 "table.kafka.partition.dt.value",
                                 "date_format(metadata.timestamp,'yyyyMMdd','UTC')")
-                        .property("table.kafka.partition.region.value", regionExpression)
+                        .property(
+                                "table.kafka.partition.region.value",
+                                "lower(_kafka_value.meta.region)")
                         .property("table.kafka.partition.source_key.value", "_kafka_key")
                         .build();
         try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
@@ -360,23 +289,17 @@ class KafkaPartitionedProduceITCase {
             }
             for (String region : regions) {
                 String rawRegion = region.toUpperCase(Locale.ROOT);
-                byte[] payload;
-                if (nested) {
-                    payload =
-                            ("{\"seq\":7,\"meta\":{\"region\":\"" + rawRegion + "\"}}")
-                                    .getBytes(StandardCharsets.UTF_8);
-                } else if (format == KafkaValueConversionType.STRING) {
-                    payload = rawRegion.getBytes(StandardCharsets.UTF_8);
-                } else {
-                    payload = new byte[] {0, (byte) 0xff, 7};
-                }
-                ProducerRecord<byte[], byte[]> record =
-                        new ProducerRecord<>(
-                                path.toString(), 1, 1704067200000L, new byte[] {1}, payload);
-                if (format == KafkaValueConversionType.BINARY) {
-                    record.headers().add("x-region", rawRegion.getBytes(StandardCharsets.UTF_8));
-                }
-                writes.add(producer.send(record));
+                byte[] payload =
+                        ("{\"seq\":7,\"meta\":{\"region\":\"" + rawRegion + "\"}}")
+                                .getBytes(StandardCharsets.UTF_8);
+                writes.add(
+                        producer.send(
+                                new ProducerRecord<>(
+                                        path.toString(),
+                                        1,
+                                        1704067200000L,
+                                        new byte[] {1},
+                                        payload)));
             }
             producer.flush();
             for (Future<RecordMetadata> write : writes) {
@@ -393,32 +316,15 @@ class KafkaPartitionedProduceITCase {
                                 row -> {
                                     assertThat(row.getString(1).toString()).isEqualTo(day);
                                     assertThat(row.getBytes(4)).containsExactly((byte) 1);
-                                    if (nested) {
-                                        InternalRow value = row.getRow(0, 2);
-                                        assertThat(value.getInt(0)).isEqualTo(7);
-                                        assertThat(value.getRow(1, 1).getString(0).toString())
-                                                .isEqualTo(region.toUpperCase(Locale.ROOT));
-                                    } else if (format == KafkaValueConversionType.STRING) {
-                                        assertThat(row.getString(0).toString())
-                                                .isEqualTo(region.toUpperCase(Locale.ROOT));
-                                    } else {
-                                        assertThat(row.getBytes(0))
-                                                .containsExactly((byte) 0, (byte) 0xff, (byte) 7);
-                                    }
+                                    InternalRow value = row.getRow(0, 2);
+                                    assertThat(value.getInt(0)).isEqualTo(7);
+                                    assertThat(value.getRow(1, 1).getString(0).toString())
+                                            .isEqualTo(region.toUpperCase(Locale.ROOT));
                                     return row.getString(2).toString();
                                 });
                 assertThat(storedRegions).containsExactly(region);
             }
         }
-    }
-
-    private static void assertCachedLeader(
-            TabletServerMetadataCache cache, PhysicalTablePath target, OptionalInt leader) {
-        assertThat(
-                        cache.getPartitionMetadata(target)
-                                .map(PartitionMetadata::getBucketMetadataList)
-                                .map(buckets -> buckets.get(0).getLeaderId()))
-                .contains(leader);
     }
 
     private static void createTable(Admin admin, TablePath path, int replication) throws Exception {

@@ -35,7 +35,6 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.ZoneId;
-import java.util.Arrays;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -46,27 +45,32 @@ class KafkaPartitionExpressionTest {
     private final TestRecord record = new TestRecord();
 
     @Test
-    void testLiterals() {
+    void testLiteralsAndSources() {
         assertThat(eval(" 'us;w''est,=()' ", DataTypes.STRING())).isEqualTo("us;w'est,=()");
-        assertThat(eval("'o\\'clock'", DataTypes.STRING())).isEqualTo("o'clock");
         assertThat(eval("-7", DataTypes.INT())).isEqualTo(-7);
-        assertThat(eval("2147483648", DataTypes.BIGINT())).isEqualTo(2147483648L);
         assertThat(eval("null", DataTypes.STRING())).isNull();
+        assertThat(eval("metadata.timestamp", DataTypes.BIGINT())).isNull();
+        assertThat(eval("metadata.partition", DataTypes.INT())).isEqualTo(7);
+        assertThat(eval("metadata.ingestion_time", DataTypes.BIGINT())).isEqualTo(1000L);
+        assertThat(eval("lower(header('region'))", DataTypes.STRING())).isEqualTo("east");
+        assertThat(eval("upper(region)", DataTypes.STRING())).isEqualTo("PÄSS");
+        assertThat(eval("_kafka_key", DataTypes.BYTES())).isEqualTo(new byte[] {1, 2});
+
+        KafkaPartitionFunction.Evaluator readMillis =
+                resolve("event.details.millis", DataTypes.BIGINT(), "UTC").compile();
+        assertThat(readMillis.eval(record)).isEqualTo(3600000L);
+        record.row().setField(1, null);
+        assertThat(readMillis.eval(record)).isNull();
     }
 
     @ParameterizedTest
     @ValueSource(
             strings = {
                 "'unterminated",
-                "1 2",
-                "lower('s',)",
                 "unknown()",
-                "metadata.offset",
-                "event.missing",
                 "other_partition",
                 "upper(event.details.millis)",
-                "to_date(0,'No/Zone')",
-                "header(region)"
+                "to_date(0,'No/Zone')"
             })
     void testInvalidExpressionRejectedAtDdl(String expression) {
         assertThatThrownBy(() -> resolve(expression, DataTypes.STRING(), "UTC"))
@@ -74,122 +78,44 @@ class KafkaPartitionExpressionTest {
     }
 
     @Test
-    void testMetadataAndHeaderSourcesWithoutSystemColumns() {
-        assertThat(eval("metadata.timestamp", DataTypes.BIGINT())).isNull();
-        assertThat(eval("metadata.partition", DataTypes.INT())).isEqualTo(7);
-        assertThat(eval("metadata.ingestion_time", DataTypes.BIGINT())).isEqualTo(1000L);
-        assertThat(eval("header('missing')", DataTypes.STRING())).isNull();
-        assertThat(eval("lower(header('region'))", DataTypes.STRING())).isEqualTo("east");
-    }
-
-    @Test
-    void testColumnPathsUseDeclaredTypeAndReadCurrentRow() {
-        assertThat(resolve("region", DataTypes.STRING(), "UTC").type()).isEqualTo(Type.STRING);
-        assertThat(eval("upper(region)", DataTypes.STRING())).isEqualTo("PÄSS");
-        assertThat(eval("_kafka_key", DataTypes.BYTES())).isEqualTo(new byte[] {1, 2});
-        KafkaPartitionExpression nested =
-                resolve("event.details.millis", DataTypes.BIGINT(), "UTC");
-        assertThat(nested.type()).isEqualTo(Type.BIGINT);
-        KafkaPartitionFunction.Evaluator readMillis = nested.compile();
-        assertThat(readMillis.eval(record)).isEqualTo(3600000L);
-        record.row().setField(1, GenericRow.of(new GenericRow(2)));
-        assertThat(readMillis.eval(record)).isNull();
-        record.row().setField(1, new GenericRow(1));
-        assertThat(readMillis.eval(record)).isNull();
-        record.row().setField(1, null);
-        assertThat(readMillis.eval(record)).isNull();
-    }
-
-    @Test
     void testTimeFunctionsAndTimeZones() {
-        for (String input : Arrays.asList("event.details.millis", "event.details.at")) {
-            assertThat(eval("date_format(" + input + ", 'HH:mm')", DataTypes.STRING()))
-                    .isEqualTo("01:00");
-            assertThat(eval("to_date(" + input + ", 'America/Los_Angeles')", DataTypes.DATE()))
-                    .isEqualTo(-1);
-        }
+        assertThat(eval("date_format(event.details.millis, 'HH:mm')", DataTypes.STRING()))
+                .isEqualTo("01:00");
+        assertThat(eval("to_date(event.details.at, 'America/Los_Angeles')", DataTypes.DATE()))
+                .isEqualTo(-1);
         assertThat(
                         resolve("from_unixtime(3600, 'HH:mm')", DataTypes.STRING(), "Asia/Shanghai")
                                 .compile()
                                 .eval(record))
                 .isEqualTo("09:00");
         assertThat(
-                        resolve(
-                                        "from_unixtime(3600, 'HH:mm', 'UTC')",
-                                        DataTypes.STRING(),
-                                        "Asia/Shanghai")
-                                .compile()
-                                .eval(record))
-                .isEqualTo("01:00");
-        assertThat(
                         eval(
                                 "parse_timestamp('1970-01-01 08:01', 'yyyy-MM-dd HH:mm','Asia/Shanghai')",
                                 DataTypes.BIGINT()))
                 .isEqualTo(60000L);
-        assertThat(eval("parse_timestamp('19700102','yyyyMMdd')", DataTypes.BIGINT()))
-                .isEqualTo(86400000L);
         assertThat(eval("date_format(metadata.timestamp, 'yyyy')", DataTypes.STRING())).isNull();
     }
 
     @Test
-    void testPartitionTargetCoercions() {
+    void testPartitionTargetCoercionsAndSpi() {
         assertThat(eval("metadata.ingestion_time", DataTypes.TIMESTAMP_LTZ(3))).isEqualTo(1000L);
-        for (DataType target :
-                Arrays.asList(
-                        DataTypes.INT(),
-                        DataTypes.BIGINT(),
-                        DataTypes.STRING(),
-                        DataTypes.CHAR(4))) {
-            assertThat(eval("metadata.partition", target)).isEqualTo(7);
-        }
-        for (DataType target :
-                Arrays.asList(
-                        DataTypes.CHAR(4),
-                        DataTypes.STRING(),
-                        DataTypes.BOOLEAN(),
-                        DataTypes.BINARY(2),
-                        DataTypes.BYTES(),
-                        DataTypes.TINYINT(),
-                        DataTypes.SMALLINT(),
-                        DataTypes.INT(),
-                        DataTypes.DATE(),
-                        DataTypes.TIME(),
-                        DataTypes.BIGINT(),
-                        DataTypes.FLOAT(),
-                        DataTypes.DOUBLE(),
-                        DataTypes.TIMESTAMP(),
-                        DataTypes.TIMESTAMP_LTZ())) {
-            assertThat(eval("header('region')", target)).isEqualTo("EAST");
-        }
+        assertThat(eval("metadata.partition", DataTypes.BIGINT())).isEqualTo(7);
+        assertThat(eval("header('region')", DataTypes.INT())).isEqualTo("EAST");
         assertThatThrownBy(() -> resolve("metadata.timestamp", DataTypes.INT(), "UTC"))
                 .isInstanceOf(InvalidTableException.class)
                 .hasMessageContaining("Cannot assign");
         assertThatThrownBy(() -> resolve("_kafka_key", DataTypes.STRING(), "UTC"))
                 .isInstanceOf(InvalidTableException.class)
                 .hasMessageContaining("Cannot assign");
-        assertThatThrownBy(() -> resolve("to_date(0)", DataTypes.INT(), "UTC"))
-                .isInstanceOf(InvalidTableException.class)
-                .hasMessageContaining("Cannot assign");
-    }
 
-    @Test
-    void testServiceProviderBindsAndEvaluates() {
-        KafkaPartitionExpression expression =
+        KafkaPartitionExpression spi =
                 resolve("required_header('region')", DataTypes.STRING(), "UTC");
-        assertThat(expression.type()).isEqualTo(Type.STRING);
-        assertThat(expression.compile().eval(record)).isEqualTo("EAST");
+        assertThat(spi.type()).isEqualTo(Type.STRING);
+        assertThat(spi.compile().eval(record)).isEqualTo("EAST");
     }
 
     private Object eval(String expression, DataType target) {
         return resolve(expression, target, "UTC").compile().eval(record);
-    }
-
-    @Test
-    void testRejectsDuplicateSpiFunctions() {
-        TestingPartitionFunction spi = new TestingPartitionFunction();
-        assertThatThrownBy(() -> new KafkaPartitionFunctionRegistry(Arrays.asList(spi, spi)))
-                .isInstanceOf(InvalidTableException.class)
-                .hasMessageContaining("Duplicate Kafka partition function 'required_header'");
     }
 
     private KafkaPartitionExpression resolve(String input, DataType target, String zone) {

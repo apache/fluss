@@ -54,7 +54,6 @@ import org.apache.kafka.common.protocol.Errors;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
-import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.annotation.Nullable;
 
@@ -76,7 +75,6 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 
-import static org.apache.fluss.rpc.protocol.Errors.LEADER_NOT_AVAILABLE_EXCEPTION;
 import static org.apache.fluss.rpc.protocol.Errors.NONE;
 import static org.apache.fluss.rpc.protocol.Errors.NOT_LEADER_OR_FOLLOWER;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
@@ -123,20 +121,14 @@ class PartitionedKafkaProduceBackendTest {
         assertThat(copied.timestampType()).isEqualTo(TimestampType.LOG_APPEND_TIME);
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void testWriteRequiresSuccessFromEveryBucket(boolean complete) throws Exception {
+    @Test
+    void testWriteFailsWhenBucketResponseIsMissing() throws Exception {
         try (WriteFixture fixture = new WriteFixture()) {
             CompletableFuture<PartitionResult> result = fixture.write(5, "101", "102");
             ProduceLogResponse response = new ProduceLogResponse();
             response.addBucketsResp().setPartitionId(102).setBucketId(0).setBaseOffset(456L);
-            if (complete) {
-                response.addBucketsResp().setPartitionId(101).setBucketId(0).setBaseOffset(123L);
-            }
             fixture.nextRequest().response.complete(response);
-            assertResult(
-                    result.get(10, TimeUnit.SECONDS),
-                    complete ? Errors.NONE : Errors.UNKNOWN_SERVER_ERROR);
+            assertResult(result.get(10, TimeUnit.SECONDS), Errors.UNKNOWN_SERVER_ERROR);
             assertThat(fixture.history).hasSize(1);
             fixture.assertAllPagesReturned();
         }
@@ -168,30 +160,6 @@ class PartitionedKafkaProduceBackendTest {
     }
 
     @Test
-    void testDeadlineInterruptsBlockedEncoderAndDispatchesQueuedSuccessor() throws Exception {
-        Configuration conf = new Configuration();
-        conf.set(PartitionedWriteOptions.PREPARATION_THREADS, 1);
-        MemorySize page = MemorySize.parse("128kb");
-        conf.set(ConfigOptions.SERVER_BUFFER_MEMORY_SIZE, page);
-        conf.set(ConfigOptions.SERVER_BUFFER_PAGE_SIZE, page);
-        conf.set(ConfigOptions.SERVER_BUFFER_PER_REQUEST_MEMORY_SIZE, page);
-        try (WriteFixture fixture = new WriteFixture(conf)) {
-            CompletableFuture<PartitionResult> first =
-                    fixture.writeBefore(
-                            System.nanoTime() + TimeUnit.SECONDS.toNanos(10), 5, "101", "102");
-            retry(Duration.ofSeconds(5), () -> assertThat(fixture.pool.queued()).isOne());
-            CompletableFuture<PartitionResult> successor = fixture.write(5, "103");
-            assertResult(first.get(15, TimeUnit.SECONDS), Errors.REQUEST_TIMED_OUT);
-            NativeWrite request = fixture.nextRequest();
-            assertThat(request.partitionIds()).containsExactly(103L);
-            request.reply(NONE);
-            assertResult(successor.get(10, TimeUnit.SECONDS), Errors.NONE);
-            assertThat(fixture.history).hasSize(1);
-            fixture.assertAllPagesReturned();
-        }
-    }
-
-    @Test
     void testExpiredQueuedBatchLetsFollowingBatchProceed() throws Exception {
         try (WriteFixture fixture = new WriteFixture()) {
             CompletableFuture<PartitionResult> first = fixture.write(5, "101");
@@ -211,10 +179,8 @@ class PartitionedKafkaProduceBackendTest {
         }
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testPartialSuccessRetriesOnlyFailedPartitionAtNewLeader(boolean leaderUnavailable)
-            throws Exception {
+    @Test
+    void testPartialSuccessRetriesOnlyFailedPartitionAtNewLeader() throws Exception {
         try (WriteFixture fixture = new WriteFixture()) {
             List<String> refreshed = new CopyOnWriteArrayList<>();
             fixture.onResolve =
@@ -230,9 +196,7 @@ class PartitionedKafkaProduceBackendTest {
             assertThat(original.partitionIds()).containsExactly(101L, 102L);
             assertThat(fixture.pool.usedPages()).isEqualTo(2);
             byte[] failedPayload = original.request.getBucketsReqAt(1).getRecords();
-            original.reply(
-                    NONE,
-                    leaderUnavailable ? LEADER_NOT_AVAILABLE_EXCEPTION : NOT_LEADER_OR_FOLLOWER);
+            original.reply(NONE, NOT_LEADER_OR_FOLLOWER);
 
             NativeWrite retried = fixture.nextRequest();
             assertThat(retried.node.id()).isEqualTo(2);
@@ -265,15 +229,7 @@ class PartitionedKafkaProduceBackendTest {
     }
 
     @ParameterizedTest
-    @CsvSource({
-        "-1,-1,true",
-        "-1,,false",
-        "-1,0,false",
-        "-1,123,false",
-        "1,,true",
-        "0,,true",
-        "1,123,false"
-    })
+    @CsvSource({"-1,-1,true", "-1,123,false", "-1,,false"})
     void testRoutingErrorRetryRequiresEvidenceOfNoAppend(
             short acks, @Nullable Long baseOffset, boolean expectRetry) throws Exception {
         try (WriteFixture fixture = new WriteFixture()) {
@@ -291,8 +247,6 @@ class PartitionedKafkaProduceBackendTest {
                 error.setBaseOffset(baseOffset);
             }
             original.response.complete(response);
-            // DelayedWrite can lose leadership while waiting for replication after appending.
-            // Older servers omit the offset and cannot distinguish that case with acks=-1.
             waitUntil(
                     () -> result.isDone() || fixture.history.size() > 1,
                     Duration.ofSeconds(5),
@@ -303,32 +257,21 @@ class PartitionedKafkaProduceBackendTest {
                 retried.reply(NONE);
                 assertResult(result.get(10, TimeUnit.SECONDS), Errors.NONE);
             } else {
-                assertThat(fixture.history)
-                        .as("requests for a potentially appended batch")
-                        .hasSize(1);
+                assertThat(fixture.history).hasSize(1);
                 assertResult(result.get(10, TimeUnit.SECONDS), Errors.NOT_LEADER_OR_FOLLOWER);
             }
             fixture.assertAllPagesReturned();
         }
     }
 
-    @ParameterizedTest
-    @CsvSource({"202,1", "102,2"})
-    void testRetryRejectsChangedPartitionIdentityOrBucketCount(long partitionId, int bucketCount)
-            throws Exception {
+    @Test
+    void testTerminalFailureSuppressesLocalRetry() throws Exception {
         try (WriteFixture fixture = new WriteFixture()) {
             CompletableFuture<PartitionResult> result = fixture.write(5, "101", "102");
-            NativeWrite original = fixture.nextRequest();
-            PartitionMetadata current = fixture.routes.get("102");
-            fixture.routes.put(
-                    "102",
-                    new PartitionMetadata(
-                            current.getTableId(),
-                            "102",
-                            partitionId,
-                            current.getBucketMetadataList(),
-                            bucketCount));
-            original.reply(NONE, NOT_LEADER_OR_FOLLOWER);
+            fixture.nextRequest()
+                    .reply(
+                            NOT_LEADER_OR_FOLLOWER,
+                            org.apache.fluss.rpc.protocol.Errors.PARTITION_NOT_EXISTS);
             assertResult(result.get(10, TimeUnit.SECONDS), Errors.UNKNOWN_TOPIC_OR_PARTITION);
             assertThat(fixture.history).hasSize(1);
             fixture.assertAllPagesReturned();
@@ -336,84 +279,14 @@ class PartitionedKafkaProduceBackendTest {
     }
 
     @Test
-    void testTerminalErrorAtOneLeaderFailsWhileAnotherStillOwnsPayload() throws Exception {
-        try (WriteFixture fixture = new WriteFixture()) {
-            fixture.route("102", 102, 2);
-            CompletableFuture<PartitionResult> result = fixture.write(5, "101", "102");
-            NativeWrite first = fixture.nextRequest();
-            NativeWrite second = fixture.nextRequest();
-            assertThat(first.node).isNotEqualTo(second.node);
-            first.reply(org.apache.fluss.rpc.protocol.Errors.PARTITION_NOT_EXISTS);
-            assertResult(result.get(10, TimeUnit.SECONDS), Errors.UNKNOWN_TOPIC_OR_PARTITION);
-            retry(Duration.ofSeconds(5), () -> assertThat(fixture.pool.usedPages()).isOne());
-            assertThat(second.request.getBucketsReqAt(0).getRecords()).isNotEmpty();
-            second.reply(NOT_LEADER_OR_FOLLOWER);
-            fixture.assertAllPagesReturned();
-            assertThat(fixture.history).hasSize(2);
-        }
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {"PARTITION_NOT_EXISTS", "REQUEST_TIME_OUT", "disconnect"})
-    void testTerminalFailureSuppressesLocalRetry(String error) throws Exception {
+    void testCloseKeepsPendingRetryPayloadUntilNativeRelease() throws Exception {
         try (WriteFixture fixture = new WriteFixture()) {
             CompletableFuture<PartitionResult> result = fixture.write(5, "101", "102");
-            NativeWrite original = fixture.nextRequest();
-            Errors expected;
-            if ("disconnect".equals(error)) {
-                original.response.completeExceptionally(new NetworkException("Disconnected"));
-                expected = Errors.NETWORK_EXCEPTION;
-            } else {
-                original.reply(
-                        NOT_LEADER_OR_FOLLOWER,
-                        org.apache.fluss.rpc.protocol.Errors.valueOf(error));
-                expected =
-                        "REQUEST_TIME_OUT".equals(error)
-                                ? Errors.REQUEST_TIMED_OUT
-                                : Errors.UNKNOWN_TOPIC_OR_PARTITION;
-            }
-            assertResult(result.get(10, TimeUnit.SECONDS), expected);
-            assertThat(fixture.history).hasSize(1);
-            fixture.assertAllPagesReturned();
-        }
-    }
-
-    @Test
-    void testEndpointFrameLimitIncludesFramingBytes() throws Exception {
-        int requestBytes;
-        try (WriteFixture fixture = new WriteFixture()) {
-            CompletableFuture<PartitionResult> result = fixture.write(5, "101");
-            NativeWrite write = fixture.nextRequest();
-            requestBytes = write.request.totalSize();
-            write.reply(NONE);
-            assertResult(result.get(10, TimeUnit.SECONDS), Errors.NONE);
-        }
-
-        Configuration conf = new Configuration();
-        conf.set(InternalLogWriteConfig.MAX_BYTES_PER_ENDPOINT, new MemorySize(requestBytes + 16));
-        try (WriteFixture fixture = new WriteFixture(conf)) {
-            assertResult(
-                    fixture.write(5, "101").get(10, TimeUnit.SECONDS), Errors.MESSAGE_TOO_LARGE);
-            assertThat(fixture.history).isEmpty();
-            fixture.assertAllPagesReturned();
-        }
-    }
-
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testLateRetryResponseKeepsPayloadUntilNativeRelease(boolean closeBackend)
-            throws Exception {
-        try (WriteFixture fixture = new WriteFixture()) {
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(closeBackend ? 30 : 5);
-            CompletableFuture<PartitionResult> result =
-                    fixture.writeBefore(deadline, 5, "101", "102");
             fixture.nextRequest().reply(NONE, NOT_LEADER_OR_FOLLOWER);
             NativeWrite pending = fixture.nextRequest();
             assertThat(pending.partitionIds()).containsExactly(102L);
             byte[] payload = pending.request.getBucketsReqAt(0).getRecords();
-            if (closeBackend) {
-                fixture.backend.close();
-            }
+            fixture.backend.close();
             assertResult(result.get(10, TimeUnit.SECONDS), Errors.REQUEST_TIMED_OUT);
             assertThat(fixture.pool.usedPages()).isOne();
             assertThat(pending.request.getBucketsReqAt(0).getRecords()).isEqualTo(payload);

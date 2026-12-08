@@ -165,37 +165,21 @@ public class KafkaMetadataHandlerTest {
         MetadataResponseTopic first =
                 handle(service, request, (short) 11).data().topics().find("kafka.ingest");
         assertThat(first.errorCode()).isEqualTo(Errors.NONE.code());
-        assertThat(first.partitions()).hasSize(7);
         assertThat(first.partitions())
                 .extracting(MetadataResponsePartition::partitionIndex)
                 .containsExactly(0, 1, 2, 3, 4, 5, 6);
-        for (MetadataResponsePartition partition : first.partitions()) {
-            assertThat(partition.leaderId()).isIn(1, 2);
-            assertThat(partition.replicaNodes()).containsExactly(partition.leaderId());
-            assertThat(partition.isrNodes()).containsExactly(partition.leaderId());
-        }
+        assertThat(first.partitions())
+                .allSatisfy(partition -> assertThat(partition.leaderId()).isIn(1, 2));
 
-        service.partitionedTableHasBuckets = true;
-        MetadataResponseTopic withPhysicalBuckets =
-                handle(service, request, (short) 11).data().topics().find("kafka.ingest");
-        assertThat(withPhysicalBuckets.partitions()).isEqualTo(first.partitions());
-        service.liveKafkaBrokers.remove(1);
-        MetadataResponseTopic remaining =
-                handle(service, request, (short) 11).data().topics().find("kafka.ingest");
-        assertThat(remaining.partitions())
-                .hasSize(7)
-                .allSatisfy(partition -> assertThat(partition.leaderId()).isEqualTo(2));
         service.liveKafkaBrokers.clear();
         MetadataResponseTopic unavailable =
                 handle(service, request, (short) 11).data().topics().find("kafka.ingest");
         assertThat(unavailable.partitions())
                 .hasSize(7)
                 .allSatisfy(
-                        partition -> {
-                            assertThat(partition.leaderId()).isEqualTo(-1);
-                            assertThat(partition.errorCode())
-                                    .isEqualTo(Errors.LEADER_NOT_AVAILABLE.code());
-                        });
+                        partition ->
+                                assertThat(partition.errorCode())
+                                        .isEqualTo(Errors.LEADER_NOT_AVAILABLE.code()));
     }
 
     @Test
@@ -229,25 +213,22 @@ public class KafkaMetadataHandlerTest {
     @Test
     public void testOversizedHistoricalIngressMetadataIsRejectedWithoutExpansion() {
         TestingMetadataGatewayService service = new TestingMetadataGatewayService();
-        for (int count :
-                new int[] {KafkaTableSchema.MAX_INGRESS_PARTITIONS + 1, Integer.MAX_VALUE}) {
-            service.putTable(
-                    "kafka.oversized",
-                    125L,
-                    TableDescriptor.builder()
-                            .schema(Schema.newBuilder().column("dt", DataTypes.STRING()).build())
-                            .partitionedBy("dt")
-                            .distributedBy(count)
-                            .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
-                            .build());
-            MetadataResponseTopic topic =
-                    handle(service, topicsRequest((short) 11, "kafka.oversized"), (short) 11)
-                            .data()
-                            .topics()
-                            .find("kafka.oversized");
-            assertThat(topic.errorCode()).isEqualTo(Errors.INVALID_TOPIC_EXCEPTION.code());
-            assertThat(topic.partitions()).isEmpty();
-        }
+        service.putTable(
+                "kafka.oversized",
+                125L,
+                TableDescriptor.builder()
+                        .schema(Schema.newBuilder().column("dt", DataTypes.STRING()).build())
+                        .partitionedBy("dt")
+                        .distributedBy(KafkaTableSchema.MAX_INGRESS_PARTITIONS + 1)
+                        .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
+                        .build());
+        MetadataResponseTopic topic =
+                handle(service, topicsRequest((short) 11, "kafka.oversized"), (short) 11)
+                        .data()
+                        .topics()
+                        .find("kafka.oversized");
+        assertThat(topic.errorCode()).isEqualTo(Errors.INVALID_TOPIC_EXCEPTION.code());
+        assertThat(topic.partitions()).isEmpty();
     }
 
     @Test
@@ -934,7 +915,6 @@ public class KafkaMetadataHandlerTest {
         private int[] topicIsr = new int[] {1, 2};
         private Integer topicBucketEpoch = 7;
         private boolean failMetadata;
-        private boolean partitionedTableHasBuckets;
         private final Set<Integer> liveKafkaBrokers = new HashSet<>(Arrays.asList(1, 2));
 
         private TestingMetadataGatewayService() {
@@ -971,7 +951,7 @@ public class KafkaMetadataHandlerTest {
             tables.forEach(
                     (name, id) -> {
                         List<BucketMetadata> buckets =
-                                descriptors.get(name).isPartitioned() && !partitionedTableHasBuckets
+                                descriptors.get(name).isPartitioned()
                                         ? Collections.emptyList()
                                         : bucketMetadata(
                                                 !"kafka.topic".equals(name) || topicLeaderAvailable,

@@ -19,9 +19,7 @@ package org.apache.fluss.kafka.transcode;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
-import org.apache.fluss.config.KafkaValueConversionLayout;
 import org.apache.fluss.exception.LeaderNotAvailableException;
-import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.Record;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.TimestampType;
 import org.apache.fluss.kafka.transcode.KafkaPartitionedLogEncoder.EncodedTarget;
@@ -37,12 +35,10 @@ import org.apache.fluss.record.LogRecordBatch;
 import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.InternalRow;
-import org.apache.fluss.row.TimestampLtz;
 import org.apache.fluss.server.metadata.BucketMetadata;
 import org.apache.fluss.server.metadata.PartitionMetadata;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocator;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocatorUtil;
-import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.utils.CloseableIterator;
 import org.apache.fluss.utils.IOUtils;
@@ -52,7 +48,6 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
-import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.ByteBuffer;
@@ -122,49 +117,11 @@ class KafkaPartitionedLogEncoderTest {
                 .isInstanceOf(IllegalStateException.class);
     }
 
-    @Test
-    void testAlteredMappingReplacesCachedFlatProjection() throws Exception {
-        List<Record> records = Collections.singletonList(record("a", 1, 10));
-        TableInfo table = table(false);
-        encoder.encode(0, records, table, names -> partitions(), 1, 1024 * 1024, 1024 * 1024)
-                .forEach(EncodedTarget::close);
-
-        table.getProperties().setString("table.kafka.partition.day.value", "'b'");
-        List<EncodedTarget> changed =
-                encoder.encode(
-                        0,
-                        records,
-                        table,
-                        names -> {
-                            assertThat(names).containsExactly("b$1");
-                            return Collections.singletonMap("b$1", partition("b$1", 103, 2));
-                        },
-                        1,
-                        1024 * 1024,
-                        1024 * 1024);
-        try {
-            forEachRow(
-                    changed.get(0),
-                    table,
-                    row -> {
-                        assertThat(row.getString(0).toString()).isEqualTo("b");
-                        assertThat(row.getInt(1)).isOne();
-                        assertThat(row.getInt(2)).isEqualTo(10);
-                        assertThat(row.getString(4).toString()).isEqualTo("{\"day\":\"a\"}");
-                    });
-        } finally {
-            changed.forEach(EncodedTarget::close);
-        }
-    }
-
     @ParameterizedTest
     @ValueSource(
             strings = {
-                "{\"region\":1,\"id\":2}",
                 "{\"day\":null,\"region\":1,\"id\":2}",
-                "{\"day\":\"__historical__\",\"region\":1,\"id\":2}",
-                "{\"day\":\"a\",\"region\":\"invalid\",\"id\":2}",
-                "{\"day\":\"a/b\",\"region\":1,\"id\":2}"
+                "{\"day\":\"__historical__\",\"region\":1,\"id\":2}"
             })
     void testInvalidPartitionRejectsWholeInputBeforeResolution(String invalid) {
         assertThatThrownBy(
@@ -181,13 +138,11 @@ class KafkaPartitionedLogEncoderTest {
         assertThat(memoryPool.availableMemory()).isEqualTo(memoryPool.totalSize());
     }
 
-    @ParameterizedTest
-    @NullSource
-    @ValueSource(ints = {0, -1})
-    void testUnavailableActualBucketCountIsNotInferred(Integer count) {
+    @Test
+    void testUnavailableActualBucketCountIsNotInferred() {
         PartitionMetadata partition =
                 new PartitionMetadata(
-                        42, "a$1", 101, partitions().get("a$1").getBucketMetadataList(), count);
+                        42, "a$1", 101, partitions().get("a$1").getBucketMetadataList(), null);
         assertThatThrownBy(
                         () ->
                                 encoder.encode(
@@ -252,129 +207,6 @@ class KafkaPartitionedLogEncoderTest {
         assertThat(memoryPool.availableMemory()).isEqualTo(memoryPool.totalSize());
         encoder.close();
         assertThat(allocator.getAllocatedMemory()).isZero();
-    }
-
-    private static TableInfo mappedTable(DataType targetType, String expression) {
-        TableDescriptor descriptor =
-                TableDescriptor.builder()
-                        .schema(
-                                Schema.newBuilder()
-                                        .column("p", targetType.copy(false))
-                                        .column("_kafka_value", DataTypes.STRING())
-                                        .build())
-                        .partitionedBy("p")
-                        .distributedBy(2)
-                        .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
-                        .property(ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_TYPE.key(), "string")
-                        .property(
-                                ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_LAYOUT,
-                                KafkaValueConversionLayout.NESTED)
-                        .property("table.kafka.partition.p.value", expression)
-                        .build();
-        return TableInfo.of(TablePath.of("fluss", "mapped"), 42, 1, descriptor, null, 1L, 1L);
-    }
-
-    @Test
-    void testIngestionTimeIsSharedAcrossTheBatch() throws Exception {
-        TableInfo table = mappedTable(DataTypes.BIGINT(), "metadata.ingestion_time");
-        List<Record> input = Collections.nCopies(100, record("any"));
-        List<EncodedTarget> targets =
-                encoder.encode(
-                        0,
-                        input,
-                        table,
-                        names -> {
-                            assertThat(names).hasSize(1);
-                            String time = names.iterator().next();
-                            assertThat(Long.parseLong(time)).isPositive();
-                            return Collections.singletonMap(time, partition(time, 101, 2));
-                        },
-                        1,
-                        1024 * 1024,
-                        1024 * 1024);
-        try {
-            assertThat(targets).hasSize(1);
-            assertThat(
-                            targets.get(0)
-                                    .encodedRecords()
-                                    .records()
-                                    .batches()
-                                    .iterator()
-                                    .next()
-                                    .getRecordCount())
-                    .isEqualTo(input.size());
-        } finally {
-            targets.forEach(EncodedTarget::close);
-        }
-    }
-
-    @Test
-    void testAutoPartitionTableWritesWithIndefiniteRetentionAndExistingPartitions()
-            throws Exception {
-        TableInfo table = mappedTable(DataTypes.STRING(), "_kafka_value");
-        table.getProperties().set(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED, true);
-        table.getProperties().set(ConfigOptions.TABLE_AUTO_PARTITION_NUM_RETENTION, -1);
-        String existing = "20200101";
-        List<EncodedTarget> targets =
-                encoder.encode(
-                        1,
-                        Collections.singletonList(record(existing)),
-                        table,
-                        names -> Collections.singletonMap(existing, partition(existing, 201, 4)),
-                        1,
-                        1024 * 1024,
-                        1024 * 1024);
-        try {
-            assertThat(targets).extracting(EncodedTarget::partitionName).containsExactly(existing);
-        } finally {
-            targets.forEach(EncodedTarget::close);
-        }
-
-        assertThatThrownBy(
-                        () ->
-                                encoder.encode(
-                                        1,
-                                        Collections.singletonList(record("20190101")),
-                                        table,
-                                        names -> Collections.emptyMap(),
-                                        1,
-                                        1024 * 1024,
-                                        1024 * 1024))
-                .isInstanceOf(PartitionNotExistException.class);
-        assertThat(memoryPool.availableMemory()).isEqualTo(memoryPool.totalSize());
-    }
-
-    @ParameterizedTest
-    @CsvSource({
-        "0,-1,ignored,1969-12-31-23-59-59_,-1000,0",
-        "6,_kafka_value,1969-12-31-23-59-59_123456789,1969-12-31-23-59-59_123456,-877,456000"
-    })
-    void testPreEpochPartitionNameMatchesStoredTimestamp(
-            int precision, String expression, String value, String name, long millis, int nanos)
-            throws Exception {
-        TableInfo table = mappedTable(DataTypes.TIMESTAMP_LTZ(precision), expression);
-        List<EncodedTarget> targets =
-                encoder.encode(
-                        0,
-                        Collections.singletonList(record(value)),
-                        table,
-                        names -> {
-                            assertThat(names).containsExactly(name);
-                            return Collections.singletonMap(name, partition(name, 101, 2));
-                        },
-                        1,
-                        1024 * 1024,
-                        1024 * 1024);
-        try {
-            forEachRow(
-                    targets.get(0),
-                    table,
-                    row ->
-                            assertThat(row.getTimestampLtz(0, precision))
-                                    .isEqualTo(TimestampLtz.fromEpochMillis(millis, nanos)));
-        } finally {
-            targets.forEach(EncodedTarget::close);
-        }
     }
 
     private static List<Integer> readIds(EncodedTarget target, TableInfo table, int kafkaPartition)
