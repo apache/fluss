@@ -82,10 +82,7 @@ public interface UpsertWriter extends TableWriter {
      * @param row the input contribution to retract, including primary key fields
      * @return A {@link CompletableFuture} that returns retract result when complete normally.
      */
-    default CompletableFuture<RetractResult> retract(InternalRow row) {
-        throw new UnsupportedOperationException(
-                "retract() is not supported by this UpsertWriter implementation.");
-    }
+    CompletableFuture<RetractResult> retract(InternalRow row);
 
     /**
      * Delete a certain record from the Fluss table. The input must contain the primary key fields.

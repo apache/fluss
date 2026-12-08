@@ -52,6 +52,7 @@ import org.apache.fluss.server.kv.historical.LocalValueLookupResult;
 import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer;
 import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer.TruncateReason;
 import org.apache.fluss.server.kv.rowmerger.DefaultRowMerger;
+import org.apache.fluss.server.kv.rowmerger.RetractRowMerger;
 import org.apache.fluss.server.kv.rowmerger.RowMerger;
 import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldValueEquality;
 import org.apache.fluss.server.kv.wal.ArrowWalBuilder;
@@ -441,7 +442,7 @@ public final class KvWriteProcessor {
         long logOffset = startLogOffset;
         KvRecordBatch.ReadContext readContext =
                 KvRecordReadContext.createReadContext(kvFormat, schemaGetter);
-        boolean retractValidated = false;
+        RetractRowMerger retractMerger = null;
         // Each mutation observes the previous mutation's state. Client batching does not establish
         // a retract/upsert pair or suppress its intermediate CDC transition.
         for (KvRecord kvRecord : kvRecords.records(readContext)) {
@@ -485,9 +486,13 @@ public final class KvWriteProcessor {
                                     historicalValueLookup);
                     break;
                 case RETRACT:
-                    if (!retractValidated) {
-                        writeContext.rowMerger.validateRetract(schemaIdOfNewData);
-                        retractValidated = true;
+                    if (retractMerger == null) {
+                        if (!(writeContext.rowMerger instanceof RetractRowMerger)) {
+                            throw new InvalidKvMutationException(
+                                    "RETRACT records are only supported for aggregation merge engine tables.");
+                        }
+                        retractMerger = (RetractRowMerger) writeContext.rowMerger;
+                        retractMerger.validateRetract(schemaIdOfNewData);
                     }
                     if (value == null) {
                         throw new InvalidKvMutationException(
@@ -497,7 +502,7 @@ public final class KvWriteProcessor {
                             getPreviousValue(key, primaryKey, stateAccessor, historicalValueLookup);
                     BinaryValue newValue;
                     try {
-                        newValue = writeContext.rowMerger.retract(oldValue, value);
+                        newValue = retractMerger.retract(oldValue, value);
                     } catch (InvalidRecordException e) {
                         throw new InvalidKvMutationException(
                                 String.format(

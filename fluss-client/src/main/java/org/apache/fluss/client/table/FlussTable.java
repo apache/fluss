@@ -31,9 +31,12 @@ import org.apache.fluss.client.table.writer.TableAppend;
 import org.apache.fluss.client.table.writer.TableBulkLoad;
 import org.apache.fluss.client.table.writer.TableUpsert;
 import org.apache.fluss.client.table.writer.Upsert;
+import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+
+import javax.annotation.Nullable;
 
 import static org.apache.fluss.utils.Preconditions.checkState;
 
@@ -94,12 +97,14 @@ public class FlussTable implements Table {
         return new TableUpsert(tablePath, tableInfo, conn.getOrCreateWriterClient());
     }
 
-    /** Creates a writer builder for a known historical schema of this table. */
+    /** Creates a writer to retract contributions encoded with a historical schema. */
     @Internal
-    public Upsert newUpsertForSchema(int schemaId) {
+    public UpsertWriter createHistoricalRetractWriter(int schemaId, @Nullable int[] targetColumns) {
         checkState(hasPrimaryKey, "Table %s is not a Primary Key Table.", tablePath);
         TableInfo historical = tableInfo.withSchema(schemaId, schemaGetter.getSchema(schemaId));
-        return new TableUpsert(tablePath, historical, conn.getOrCreateWriterClient());
+        return new TableUpsert(tablePath, historical, conn.getOrCreateWriterClient())
+                .partialUpdate(targetColumns)
+                .createWriter();
     }
 
     @Override

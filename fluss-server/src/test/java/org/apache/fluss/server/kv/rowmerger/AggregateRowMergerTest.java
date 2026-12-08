@@ -174,7 +174,7 @@ class AggregateRowMergerTest {
         TestingSchemaGetter getter = new TestingSchemaGetter(new SchemaInfo(schema, 1));
         getter.updateLatestSchemaInfo(new SchemaInfo(schema, 2));
         TableConfig config = new TableConfig(new Configuration());
-        RowMerger merger =
+        RetractRowMerger merger =
                 new AggregateRowMerger(config, config.getKvFormat(), getter)
                         .configureTargetColumns(
                                 partial ? new int[] {0, 2} : null, (short) 2, schema);
@@ -1223,7 +1223,8 @@ class AggregateRowMergerTest {
     @Test
     void testPartialRetractFirstWrite() {
         AggregateRowMerger merger = createMerger(SCHEMA_SUM, new TableConfig(new Configuration()));
-        RowMerger partial = merger.configureTargetColumns(new int[] {0, 1}, SCHEMA_ID, SCHEMA_SUM);
+        RetractRowMerger partial =
+                merger.configureTargetColumns(new int[] {0, 1}, SCHEMA_ID, SCHEMA_SUM);
         BinaryValue value = toBinaryValue(compactedRow(ROW_TYPE_SUM, new Object[] {1, 30L, 10.5}));
 
         BinaryValue result = partial.retract(null, value);
@@ -1280,7 +1281,7 @@ class AggregateRowMergerTest {
                         .primaryKey("id", "tag")
                         .build();
         RowType type = schema.getRowType();
-        RowMerger merger =
+        RetractRowMerger merger =
                 createMerger(schema, new TableConfig(new Configuration()))
                         .configureTargetColumns(new int[] {0, 1, 2}, SCHEMA_ID, schema);
         BinaryValue result =
@@ -1304,7 +1305,7 @@ class AggregateRowMergerTest {
         AggregateRowMerger merger = createMerger(schema, tableConfig);
 
         // Partial update targeting id and val only
-        RowMerger partialMerger =
+        RetractRowMerger partialMerger =
                 merger.configureTargetColumns(new int[] {0, 1}, SCHEMA_ID, schema);
 
         // Existing row: id=1, val=42, other=null (non-target already null)

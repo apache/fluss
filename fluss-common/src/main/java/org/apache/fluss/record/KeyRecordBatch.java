@@ -105,6 +105,11 @@ public class KeyRecordBatch implements KvRecordBatch {
     }
 
     @Override
+    public boolean hasMutationType() {
+        return false;
+    }
+
+    @Override
     public int getRecordCount() {
         return keyBytes.size();
     }
@@ -241,6 +246,11 @@ public class KeyRecordBatch implements KvRecordBatch {
         @Override
         public BinaryRow getRow() {
             return row;
+        }
+
+        @Override
+        public MutationType getMutationType() {
+            return row == null ? MutationType.DELETE : MutationType.UPSERT;
         }
 
         @Override
