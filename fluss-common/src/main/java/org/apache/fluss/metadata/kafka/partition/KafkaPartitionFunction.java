@@ -19,6 +19,8 @@ package org.apache.fluss.metadata.kafka.partition;
 
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.config.KafkaValueConversionType;
+import org.apache.fluss.exception.InvalidTableException;
+import org.apache.fluss.types.DataType;
 
 import javax.annotation.Nullable;
 
@@ -43,18 +45,43 @@ public interface KafkaPartitionFunction {
             ZoneId defaultZone);
 
     /**
-     * Non-null runtime representations are String, byte[], Integer (INT or DATE in epoch days), and
-     * Long (BIGINT). JSON sources supply a scalar String, Number or Boolean. Any nullable source or
-     * function may return Java null.
+     * Static scalar types exposed to function providers. Character values are Java strings, binary
+     * values are byte arrays, and other columns use their Fluss internal representation. Any
+     * nullable source or function may return Java null.
      */
     enum Type {
         NULL,
+        CHAR,
         STRING,
+        BOOLEAN,
+        BINARY,
         BYTES,
+        DECIMAL,
+        TINYINT,
+        SMALLINT,
         INT,
         BIGINT,
+        FLOAT,
+        DOUBLE,
         DATE,
-        JSON
+        TIME_WITHOUT_TIME_ZONE,
+        TIMESTAMP_WITHOUT_TIME_ZONE,
+        TIMESTAMP_WITH_LOCAL_TIME_ZONE;
+
+        static Type forColumn(DataType type) {
+            switch (type.getTypeRoot()) {
+                case INTEGER:
+                    return INT;
+                case ARRAY:
+                case MAP:
+                case ROW:
+                case VARIANT:
+                    throw new InvalidTableException(
+                            "Unsupported Kafka partition source type " + type + ".");
+                default:
+                    return valueOf(type.getTypeRoot().name());
+            }
+        }
     }
 
     /** Evaluates one expression against the current record. */

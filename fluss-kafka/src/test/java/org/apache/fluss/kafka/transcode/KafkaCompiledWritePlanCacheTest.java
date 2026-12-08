@@ -92,6 +92,36 @@ class KafkaCompiledWritePlanCacheTest {
     }
 
     @Test
+    void testEachPartitionExpressionParticipatesInTheCacheKey() {
+        KafkaCompiledWritePlanCache cache = new KafkaCompiledWritePlanCache(10);
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("source", DataTypes.STRING())
+                                        .column("day", DataTypes.STRING())
+                                        .column("region", DataTypes.STRING())
+                                        .build())
+                        .partitionedBy("day", "region")
+                        .distributedBy(2)
+                        .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
+                        .property("table.kafka.partition.day.value", "source")
+                        .build();
+        TableInfo table =
+                TableInfo.of(TablePath.of("kafka", "mapped"), 1L, 1, descriptor, null, 1L, 1L);
+        KafkaTopicWritePlan first = cache.getOrCompile(table, () -> compile(table));
+        table.getProperties().setString("table.kafka.partition.region.value", "lower(source)");
+        KafkaTopicWritePlan both = cache.getOrCompile(table, () -> compile(table));
+        assertThat(both).isNotSameAs(first);
+        table.getProperties().setString("table.kafka.partition.day.value", "upper(source)");
+        assertThat(cache.getOrCompile(table, () -> compile(table))).isNotSameAs(both);
+        table.getProperties().setString("table.kafka.partition.day.value", "source");
+        assertThat(cache.getIfPresent(table)).isSameAs(both);
+        table.getProperties().removeKey("table.kafka.partition.region.value");
+        assertThat(cache.getIfPresent(table)).isSameAs(first);
+    }
+
+    @Test
     void testInvalidationOnlyRemovesMatchingTableAndSchema() {
         KafkaCompiledWritePlanCache cache = new KafkaCompiledWritePlanCache(10);
         TableInfo original = tableInfo("orders", 1L, 1, "v1");

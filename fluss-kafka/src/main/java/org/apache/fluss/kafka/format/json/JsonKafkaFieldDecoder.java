@@ -96,25 +96,9 @@ public final class JsonKafkaFieldDecoder implements KafkaFieldDecoder {
 
     @Override
     public KafkaDecodedValue decode(@Nullable ByteBuffer bytes) {
-        return decodeParsed(parseValue(bytes));
-    }
-
-    /** Reads the strict UTF-8 JSON object shared by projection and partition extraction. */
-    public static @Nullable ObjectNode parseValue(@Nullable ByteBuffer bytes) {
-        return (ObjectNode) parseJson(bytes, true);
-    }
-
-    /** Reads one strict UTF-8 JSON document from the remaining key bytes. */
-    public static @Nullable JsonNode parseKey(@Nullable ByteBuffer bytes) {
-        return parseJson(bytes, false);
-    }
-
-    private static @Nullable JsonNode parseJson(
-            @Nullable ByteBuffer bytes, boolean objectRequired) {
         if (bytes == null) {
-            return null;
+            return new KafkaDecodedValue(new Object[nested ? 1 : projection.size()], null);
         }
-        String source = objectRequired ? "value" : "key";
         try (Reader reader =
                         new InputStreamReader(
                                 new ByteBufferBackedInputStream(bytes.duplicate()),
@@ -123,58 +107,51 @@ public final class JsonKafkaFieldDecoder implements KafkaFieldDecoder {
                                         .onMalformedInput(CodingErrorAction.REPORT)
                                         .onUnmappableCharacter(CodingErrorAction.REPORT));
                 JsonParser parser = OBJECT_MAPPER.getFactory().createParser(reader)) {
-            JsonToken first = parser.nextToken();
-            if (objectRequired && first != JsonToken.START_OBJECT) {
+            if (parser.nextToken() != JsonToken.START_OBJECT) {
                 throw new KafkaRecordEncodingException(
                         "Kafka JSON record value must have an object root.");
             }
             JsonNode root = OBJECT_MAPPER.readTree(parser);
-            if (first == null || parser.nextToken() != null) {
+            if (parser.nextToken() != null) {
                 throw new KafkaRecordEncodingException(
-                        "Expected one JSON document in Kafka record " + source + ".");
+                        "Kafka record value is not valid strict UTF-8 JSON: trailing content.");
             }
-            return root;
+            ObjectNode rescuedFields = rescueEnabled ? OBJECT_MAPPER.createObjectNode() : null;
+            Iterator<Map.Entry<String, JsonNode>> fields = root.fields();
+            while (fields.hasNext()) {
+                Map.Entry<String, JsonNode> field = fields.next();
+                String name = field.getKey();
+                boolean reserved = !nested && KafkaTableSchema.isReservedName(name);
+                if (reserved || !projectedFields.contains(name)) {
+                    if (!rescueEnabled) {
+                        throw new KafkaRecordEncodingException(
+                                "Invalid Kafka record value at "
+                                        + JsonPath.field(JsonPath.ROOT, name)
+                                        + (reserved ? ": reserved field." : ": unknown field."));
+                    }
+                    rescuedFields.set(name, field.getValue());
+                }
+            }
+            Object[] values = new Object[projection.size()];
+            for (int i = 0; i < projection.size(); i++) {
+                String name = projection.nameAt(i);
+                values[i] =
+                        converters[i].convert(
+                                root.get(name),
+                                JsonPath.field(JsonPath.ROOT, name),
+                                rescueEnabled ? rescued -> rescuedFields.set(name, rescued) : null);
+            }
+            return new KafkaDecodedValue(
+                    nested ? new Object[] {GenericRow.of(values)} : values,
+                    rescuedFields == null || rescuedFields.isEmpty()
+                            ? null
+                            : rescuedFields.toString());
         } catch (KafkaRecordEncodingException e) {
             throw e;
         } catch (IOException | RuntimeException e) {
             throw new KafkaRecordEncodingException(
-                    "Kafka record " + source + " is not valid strict UTF-8 JSON.", e);
+                    "Kafka record value is not valid strict UTF-8 JSON.", e);
         }
-    }
-
-    /** Projects fields from the same parsed root used by partition expressions. */
-    public KafkaDecodedValue decodeParsed(@Nullable ObjectNode root) {
-        if (root == null) {
-            return new KafkaDecodedValue(new Object[nested ? 1 : projection.size()], null);
-        }
-        ObjectNode rescuedFields = rescueEnabled ? OBJECT_MAPPER.createObjectNode() : null;
-        Iterator<Map.Entry<String, JsonNode>> fields = root.fields();
-        while (fields.hasNext()) {
-            Map.Entry<String, JsonNode> field = fields.next();
-            String name = field.getKey();
-            boolean reserved = !nested && KafkaTableSchema.isReservedName(name);
-            if (reserved || !projectedFields.contains(name)) {
-                if (!rescueEnabled) {
-                    throw new KafkaRecordEncodingException(
-                            "Invalid Kafka record value at "
-                                    + JsonPath.field(JsonPath.ROOT, name)
-                                    + (reserved ? ": reserved field." : ": unknown field."));
-                }
-                rescuedFields.set(name, field.getValue());
-            }
-        }
-        Object[] values = new Object[projection.size()];
-        for (int i = 0; i < projection.size(); i++) {
-            String name = projection.nameAt(i);
-            values[i] =
-                    converters[i].convert(
-                            root.get(name),
-                            JsonPath.field(JsonPath.ROOT, name),
-                            rescueEnabled ? rescued -> rescuedFields.set(name, rescued) : null);
-        }
-        return new KafkaDecodedValue(
-                nested ? new Object[] {GenericRow.of(values)} : values,
-                rescuedFields == null || rescuedFields.isEmpty() ? null : rescuedFields.toString());
     }
 
     private static ObjectMapper createObjectMapper() {

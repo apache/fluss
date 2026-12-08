@@ -31,6 +31,7 @@ import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.function.Supplier;
@@ -98,14 +99,23 @@ final class KafkaCompiledWritePlanCache {
 
     private static List<?> key(TableInfo tableInfo) {
         Configuration properties = tableInfo.getProperties();
+        List<Object> mappings = new ArrayList<>(tableInfo.getPartitionKeys().size());
+        for (String column : tableInfo.getPartitionKeys()) {
+            mappings.add(
+                    properties
+                            .getRawValue(
+                                    ConfigOptions.TABLE_KAFKA_PARTITION_PREFIX
+                                            + column
+                                            + ConfigOptions.TABLE_KAFKA_PARTITION_VALUE_SUFFIX)
+                            .orElse(null));
+        }
         return Arrays.asList(
                 tableInfo.getTableId(),
                 tableInfo.getSchemaId(),
                 properties.getValue(ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_TYPE),
                 properties.getValue(ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_LAYOUT),
-                properties.get(ConfigOptions.TABLE_KAFKA_PARTITION_MAPPING),
+                mappings,
                 properties.getOptional(ConfigOptions.TABLE_AUTO_PARTITION_TIMEZONE).orElse("UTC"),
-                properties.getInt(
-                        ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS, tableInfo.getNumBuckets()));
+                tableInfo.getNumBuckets());
     }
 }

@@ -652,12 +652,16 @@ public class MetadataManager {
                                     + "The bucket count must be at least 1.",
                             newBucketNum, tablePath));
         }
-        if (newBucketNum > maxBucketNum) {
+        int limit =
+                tableInfo.getProperties().get(ConfigOptions.TABLE_KAFKA_ENABLED)
+                        ? Math.min(maxBucketNum, KafkaTableSchema.MAX_INGRESS_PARTITIONS)
+                        : maxBucketNum;
+        if (newBucketNum > limit) {
             throw new TooManyBucketsException(
                     String.format(
                             "Cannot alter 'bucket.num' to %d on table %s, "
                                     + "exceeding the maximum of %d buckets per partition.",
-                            newBucketNum, tablePath, maxBucketNum));
+                            newBucketNum, tablePath, limit));
         }
     }
 
@@ -835,20 +839,6 @@ public class MetadataManager {
                 getUpdatedTableDescriptor(tableDescriptor, tablePropertyChanges);
 
         if (newDescriptor != null) {
-            if (tableReg.kafkaRoutingInitialized) {
-                Configuration previous = Configuration.fromMap(tableDescriptor.getProperties());
-                Configuration updated = Configuration.fromMap(newDescriptor.getProperties());
-                if (!previous.getOptional(ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS)
-                        .equals(
-                                updated.getOptional(
-                                        ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS))) {
-                    throw new InvalidAlterTableException(
-                            "Kafka ingress partitions cannot change after Kafka "
-                                    + "is first enabled on table "
-                                    + tablePath
-                                    + '.');
-                }
-            }
             // is to enable datalake for the table
             if (isDataLakeEnabled(newDescriptor) && !isDataLakeEnabled(tableDescriptor)) {
                 // The table was created before cluster-level datalake was enabled.

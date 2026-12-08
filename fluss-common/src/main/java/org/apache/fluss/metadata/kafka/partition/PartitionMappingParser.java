@@ -20,13 +20,12 @@ package org.apache.fluss.metadata.kafka.partition;
 import org.apache.fluss.config.KafkaValueConversionType;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.metadata.kafka.partition.KafkaPartitionFunction.Type;
+import org.apache.fluss.types.RowType;
 
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 
 /** Recursive-descent parser. Each expression is bound as soon as its arguments are known. */
 final class PartitionMappingParser {
@@ -35,6 +34,8 @@ final class PartitionMappingParser {
     private final String input;
     private final KafkaPartitionFunctionRegistry registry;
     private final KafkaValueConversionType valueType;
+    private final RowType rowType;
+    private final List<String> partitionKeys;
     private final ZoneId zone;
     private int cursor;
     private int start;
@@ -45,23 +46,20 @@ final class PartitionMappingParser {
             String input,
             KafkaPartitionFunctionRegistry registry,
             KafkaValueConversionType valueType,
-            ZoneId zone) {
+            ZoneId zone,
+            RowType rowType,
+            List<String> partitionKeys) {
         this.input = input;
         this.registry = registry;
         this.valueType = valueType;
         this.zone = zone;
+        this.rowType = rowType;
+        this.partitionKeys = partitionKeys;
         next();
     }
 
-    Map<String, KafkaPartitionExpression> parse() {
-        Map<String, KafkaPartitionExpression> result = new LinkedHashMap<>();
-        do {
-            String column = take(Token.IDENTIFIER);
-            take(Token.EQUALS);
-            if (result.put(column, expression(0)) != null) {
-                throw error("Duplicate partition mapping for '" + column + "'");
-            }
-        } while (consume(Token.SEMICOLON) && token != Token.END);
+    KafkaPartitionExpression parse() {
+        KafkaPartitionExpression result = expression(0);
         take(Token.END);
         return result;
     }
@@ -90,18 +88,22 @@ final class PartitionMappingParser {
         if ("null".equals(name)) {
             return new KafkaPartitionExpression(null, Type.NULL);
         }
-        if (consume(Token.DOT)) {
-            name += "." + take(Token.IDENTIFIER);
+        if (!consume(Token.OPEN)) {
+            List<String> path = new ArrayList<>();
+            path.add(name);
+            while (consume(Token.DOT)) {
+                path.add(take(Token.IDENTIFIER));
+            }
+            return registry.bindSource(path, rowType, partitionKeys, zone);
         }
-        boolean isCall = consume(Token.OPEN);
         List<KafkaPartitionExpression> args = new ArrayList<>();
-        if (isCall && !consume(Token.CLOSE)) {
+        if (!consume(Token.CLOSE)) {
             do {
                 args.add(expression(depth + 1));
             } while (consume(Token.COMMA));
             take(Token.CLOSE);
         }
-        return registry.bind(name, Collections.unmodifiableList(args), isCall, valueType, zone);
+        return registry.bind(name, Collections.unmodifiableList(args), valueType, zone);
     }
 
     private boolean consume(Token expected) {
@@ -131,12 +133,6 @@ final class PartitionMappingParser {
         }
         char ch = input.charAt(cursor++);
         switch (ch) {
-            case '=':
-                token = Token.EQUALS;
-                return;
-            case ';':
-                token = Token.SEMICOLON;
-                return;
             case ',':
                 token = Token.COMMA;
                 return;
@@ -194,15 +190,13 @@ final class PartitionMappingParser {
 
     private InvalidTableException error(String message) {
         return new InvalidTableException(
-                message + " at offset " + start + " in table.kafka.partition.mapping.");
+                message + " at offset " + start + " in Kafka partition expression.");
     }
 
     private enum Token {
         IDENTIFIER,
         INTEGER,
         STRING,
-        EQUALS,
-        SEMICOLON,
         COMMA,
         DOT,
         OPEN,

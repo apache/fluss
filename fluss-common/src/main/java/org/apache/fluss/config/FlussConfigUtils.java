@@ -48,8 +48,6 @@ public class FlussConfigUtils {
         ALTERABLE_TABLE_OPTIONS =
                 Arrays.asList(
                         ConfigOptions.TABLE_KAFKA_ENABLED.key(),
-                        ConfigOptions.TABLE_KAFKA_PARTITION_MAPPING.key(),
-                        ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS.key(),
                         ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_TYPE.key(),
                         ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_LAYOUT.key(),
                         ConfigOptions.TABLE_KAFKA_CONVERT_KEY_TYPE.key(),
@@ -75,7 +73,8 @@ public class FlussConfigUtils {
     }
 
     public static boolean isAlterableTableOption(String key) {
-        return ALTERABLE_TABLE_OPTIONS.contains(key);
+        return key.startsWith(ConfigOptions.TABLE_KAFKA_PARTITION_PREFIX)
+                || ALTERABLE_TABLE_OPTIONS.contains(key);
     }
 
     /**

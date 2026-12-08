@@ -21,9 +21,9 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.KafkaValueConversionLayout;
 import org.apache.fluss.config.KafkaValueConversionType;
-import org.apache.fluss.exception.InvalidAlterTableException;
 import org.apache.fluss.exception.InvalidConfigException;
 import org.apache.fluss.exception.InvalidTableException;
+import org.apache.fluss.exception.TooManyBucketsException;
 import org.apache.fluss.kafka.mapping.KafkaTopicMapper;
 import org.apache.fluss.metadata.KafkaTableSchema;
 import org.apache.fluss.metadata.LogFormat;
@@ -73,6 +73,8 @@ class KafkaTableMappingITCase {
     private static final Configuration CONFIG = new Configuration();
 
     static {
+        // Allow a native table above Kafka's limit so enabling it exercises Kafka validation.
+        CONFIG.set(ConfigOptions.MAX_BUCKET_NUM, KafkaTableSchema.MAX_INGRESS_PARTITIONS + 1);
         CONFIG.set(ConfigOptions.KAFKA_ENABLED, true);
         CONFIG.set(ConfigOptions.KAFKA_DEFAULT_DATABASE, "kafka_default");
         CONFIG.setString("kafka.database", "legacy_database");
@@ -418,49 +420,55 @@ class KafkaTableMappingITCase {
     }
 
     @Test
-    void testPartitionedRoutingIsFixedAfterFirstEnablement() throws Exception {
-        TablePath path = TablePath.of("ddl", "partitioned_ingest");
-        TableDescriptor descriptor =
+    void testPerColumnMappingsCanBeAlteredIndependently() throws Exception {
+        TablePath path = TablePath.of("ddl", "alter_partition_mappings");
+        createTable(
+                CLUSTER,
+                path,
                 enabled()
                         .schema(
                                 Schema.newBuilder()
-                                        .column("id", DataTypes.BIGINT())
-                                        .column("dt", DataTypes.STRING())
+                                        .column("epoch_seconds", DataTypes.BIGINT())
+                                        .column("day", DataTypes.DATE())
+                                        .column("region", DataTypes.STRING())
                                         .build())
-                        .partitionedBy("dt")
+                        .partitionedBy("day", "region")
                         .property(
                                 ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_TYPE,
                                 KafkaValueConversionType.PARSE_JSON)
-                        .property(ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS, 3)
-                        .property(ConfigOptions.TABLE_KAFKA_ENABLED, false)
-                        .build();
-        createTable(CLUSTER, path, descriptor);
-        set(path, Collections.singletonMap("table.kafka.ingress.partitions", "5"));
-        set(path, Collections.singletonMap("table.kafka.enabled", "true"));
-        assertThat(KafkaTableSchema.resolve(stored(path)).ingressPartitions()).isEqualTo(5);
-        for (boolean enabled : Arrays.asList(true, false)) {
-            set(path, Collections.singletonMap("table.kafka.enabled", String.valueOf(enabled)));
-            GetTableInfoResponse before = info(path);
-            assertThatThrownBy(
-                            () ->
-                                    set(
-                                            path,
-                                            Collections.singletonMap(
-                                                    "table.kafka.ingress.partitions", "6")))
-                    .hasCauseInstanceOf(InvalidAlterTableException.class)
-                    .hasStackTraceContaining("cannot change after Kafka is first enabled");
-            assertThatThrownBy(() -> reset(path, "table.kafka.ingress.partitions"))
-                    .hasCauseInstanceOf(InvalidAlterTableException.class);
-            assertUnchanged(path, before);
-        }
-        set(path, Collections.singletonMap("table.kafka.enabled", "true"));
-        assertThat(KafkaTableSchema.resolve(stored(path)).ingressPartitions()).isEqualTo(5);
-        assertThat(stored(path).getProperties()).doesNotContainKey("kafka_routing_initialized");
+                        .property(
+                                "table.kafka.partition.day.value",
+                                "to_date(parse_timestamp(from_unixtime(epoch_seconds, 'yyyyMMdd'), 'yyyyMMdd'))")
+                        .build());
+
+        KafkaTableSchema before = KafkaTableSchema.resolve(stored(path));
+        assertThat(before.partitionMappings()).containsOnlyKeys("day");
+        assertThat(before.valueProjection().positions()).containsExactly(0, 2);
+        set(
+                path,
+                Collections.singletonMap(
+                        "table.kafka.partition.region.value", "upper(header('region'))"));
+        KafkaTableSchema both = KafkaTableSchema.resolve(stored(path));
+        assertThat(both.partitionMappings()).containsOnlyKeys("day", "region");
+        assertThat(both.valueProjection().positions()).containsExactly(0);
+        GetTableInfoResponse previous = info(path);
+        assertThatThrownBy(
+                        () ->
+                                set(
+                                        path,
+                                        Collections.singletonMap(
+                                                "table.kafka.partition.day.value", "region")))
+                .hasCauseInstanceOf(InvalidTableException.class);
+        assertUnchanged(path, previous);
+        reset(path, "table.kafka.partition.day.value");
+        KafkaTableSchema remaining = KafkaTableSchema.resolve(stored(path));
+        assertThat(remaining.partitionMappings()).containsOnlyKeys("region");
+        assertThat(remaining.valueProjection().positions()).containsExactly(0, 1);
     }
 
     @Test
-    void testImplicitIngressCountSurvivesPhysicalRescale() throws Exception {
-        TablePath path = TablePath.of("ddl", "implicit_ingress_rescale");
+    void testBucketCountChangePreservesPartitionMappings() throws Exception {
+        TablePath path = TablePath.of("ddl", "partitioned_rescale");
         createTable(
                 CLUSTER,
                 path,
@@ -473,13 +481,10 @@ class KafkaTableMappingITCase {
                         .partitionedBy("dt")
                         .distributedBy(3)
                         .property(
-                                ConfigOptions.TABLE_KAFKA_PARTITION_MAPPING,
-                                "dt=date_format(metadata.timestamp, 'yyyyMMdd')")
+                                "table.kafka.partition.dt.value",
+                                "date_format(metadata.timestamp, 'yyyyMMdd')")
                         .build());
         TableDescriptor original = stored(path);
-        assertThat(original.getProperties()).doesNotContainKey("table.kafka.ingress.partitions");
-        assertThat(KafkaTableSchema.resolve(original).ingressPartitions()).isEqualTo(3);
-
         AlterTableRequest rescale =
                 newAlterTableRequest(
                         path,
@@ -492,11 +497,22 @@ class KafkaTableMappingITCase {
 
         TableDescriptor rescaled = stored(path);
         assertThat(rescaled.getTableDistribution().get().getBucketCount()).contains(5);
-        KafkaTableSchema schema = KafkaTableSchema.resolve(rescaled);
-        assertThat(schema.ingressPartitions()).isEqualTo(3);
-        assertThat(schema.partitionMappings()).containsOnlyKeys("dt");
-        assertThatThrownBy(() -> reset(path, "table.kafka.ingress.partitions"))
-                .hasCauseInstanceOf(InvalidAlterTableException.class);
+        assertThat(kafkaProperties(rescaled)).isEqualTo(kafkaProperties(original));
+        assertThat(KafkaTableSchema.resolve(rescaled).partitionMappings()).containsOnlyKeys("dt");
+
+        AlterTableRequest tooManyBuckets =
+                newAlterTableRequest(
+                        path,
+                        Collections.emptyMap(),
+                        Collections.emptyList(),
+                        Collections.emptyList(),
+                        false);
+        tooManyBuckets
+                .setModifyBucketCount()
+                .setNewBucketCount(KafkaTableSchema.MAX_INGRESS_PARTITIONS + 1);
+        assertThatThrownBy(() -> gateway.alterTable(tooManyBuckets).get())
+                .hasCauseInstanceOf(TooManyBucketsException.class);
+        assertThat(stored(path)).isEqualTo(rescaled);
     }
 
     @Test
@@ -510,15 +526,14 @@ class KafkaTableMappingITCase {
                                 set(
                                         path,
                                         Collections.singletonMap(
-                                                "table.kafka.partition.mapping",
-                                                "dt = key.string")))
+                                                "table.kafka.partition.dt.value", "'20240101'")))
                 .hasCauseInstanceOf(InvalidTableException.class);
         assertThat(stored(path)).isEqualTo(before);
     }
 
     @Test
     void testPartitionedRoutingValidationOnCreateAndEnable() throws Exception {
-        TablePath path = TablePath.of("ddl", "partitioned_invalid_ingress");
+        TablePath path = TablePath.of("ddl", "partitioned_oversized");
         TableDescriptor invalid =
                 enabled()
                         .schema(Schema.newBuilder().column("dt", DataTypes.STRING()).build())
@@ -526,7 +541,7 @@ class KafkaTableMappingITCase {
                         .property(
                                 ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_TYPE,
                                 KafkaValueConversionType.PARSE_JSON)
-                        .property(ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS, 0)
+                        .distributedBy(KafkaTableSchema.MAX_INGRESS_PARTITIONS + 1)
                         .build();
         gateway.createDatabase(newCreateDatabaseRequest("ddl", true)).get();
         assertThatThrownBy(
@@ -545,9 +560,6 @@ class KafkaTableMappingITCase {
         assertThatThrownBy(() -> set(path, Collections.singletonMap("table.kafka.enabled", "true")))
                 .hasCauseInstanceOf(InvalidTableException.class);
         assertUnchanged(path, before);
-        set(path, Collections.singletonMap("table.kafka.ingress.partitions", "2"));
-        set(path, Collections.singletonMap("table.kafka.enabled", "true"));
-        assertThat(KafkaTableSchema.resolve(stored(path)).isPartitioned()).isTrue();
     }
 
     @ParameterizedTest

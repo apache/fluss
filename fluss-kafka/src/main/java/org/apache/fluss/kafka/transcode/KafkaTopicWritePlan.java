@@ -36,11 +36,9 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
 @ThreadSafe
 final class KafkaTopicWritePlan {
     private final KafkaRowAssembler rowAssembler;
-    private final int ingressPartitions;
 
     KafkaTopicWritePlan(KafkaTableSchema topicSchema, KafkaFormatFactoryRegistry formats) {
         KafkaFieldDecoder valueDecoder = formats.createDecoder(checkNotNull(topicSchema));
-        this.ingressPartitions = topicSchema.ingressPartitions();
         List<KafkaPartitionExtractor> extractors = new ArrayList<>();
         topicSchema
                 .partitionMappings()
@@ -55,10 +53,6 @@ final class KafkaTopicWritePlan {
                                             topicSchema.rowType().getTypeAt(position)));
                         });
         this.rowAssembler = new KafkaRowAssembler(topicSchema, valueDecoder, extractors);
-    }
-
-    int ingressPartitions() {
-        return ingressPartitions;
     }
 
     KafkaRowAssembler rowAssembler() {

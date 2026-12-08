@@ -72,8 +72,7 @@ public final class MetadataView {
                                 path,
                                 id.getAsLong(),
                                 properties.enabled,
-                                properties.partitioned,
-                                properties.ingressPartitions,
+                                properties.partitionedBucketCount,
                                 snapshot.getBucketMetadataForTable(id.getAsLong()).values()));
     }
 
@@ -87,22 +86,19 @@ public final class MetadataView {
         private final TablePath tablePath;
         private final long tableId;
         private final boolean kafkaEnabled;
-        private final boolean partitioned;
-        private final int ingressPartitions;
+        private final int partitionedBucketCount;
         private final Collection<BucketMetadata> buckets;
 
         private Table(
                 TablePath tablePath,
                 long tableId,
                 boolean kafkaEnabled,
-                boolean partitioned,
-                int ingressPartitions,
+                int partitionedBucketCount,
                 Collection<BucketMetadata> buckets) {
             this.tablePath = tablePath;
             this.tableId = tableId;
             this.kafkaEnabled = kafkaEnabled;
-            this.partitioned = partitioned;
-            this.ingressPartitions = ingressPartitions;
+            this.partitionedBucketCount = partitionedBucketCount;
             this.buckets = buckets;
         }
 
@@ -123,12 +119,12 @@ public final class MetadataView {
 
         /** Returns whether this table exposes logical Kafka ingress partitions. */
         public boolean isPartitioned() {
-            return partitioned;
+            return partitionedBucketCount > 0;
         }
 
         /** Returns the logical Kafka partition count, or zero for direct writes. */
-        public int getIngressPartitions() {
-            return ingressPartitions;
+        public int getPartitionedBucketCount() {
+            return partitionedBucketCount;
         }
 
         /** Returns this snapshot's immutable bucket metadata. */

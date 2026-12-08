@@ -26,7 +26,6 @@ import org.apache.fluss.utils.json.JsonSerdeUtils;
 
 import org.junit.jupiter.api.Test;
 
-import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
 
@@ -71,52 +70,21 @@ class TableRegistrationJsonSerdeTest extends JsonSerdeTestBase<TableRegistration
     }
 
     @Test
-    void testKafkaRoutingRemainsInitializedAfterDisableAndRoundtrip() throws Exception {
-        TableRegistration registration = createObjects()[0];
-        assertThat(registration.kafkaRoutingInitialized).isFalse();
-        registration =
-                registration.newProperties(
+    void testRescalingPreservesPropertiesAcrossRoundtrip() throws Exception {
+        TableRegistration registration =
+                createObjects()[0].newProperties(
                         Collections.singletonMap("table.kafka.enabled", "true"),
-                        Collections.emptyMap());
-        assertThat(registration.kafkaRoutingInitialized).isTrue();
-        registration = registration.newProperties(Collections.emptyMap(), Collections.emptyMap());
+                        Collections.singletonMap("owner", "team"));
+        TableRegistration rescaled = registration.newBucketCount(32);
         TableRegistration restored =
                 JsonSerdeUtils.readValue(
                         JsonSerdeUtils.writeValueAsBytes(
-                                registration, TableRegistrationJsonSerde.INSTANCE),
+                                rescaled, TableRegistrationJsonSerde.INSTANCE),
                         TableRegistrationJsonSerde.INSTANCE);
-        assertThat(restored).isEqualTo(registration);
-        assertThat(restored.kafkaRoutingInitialized).isTrue();
-        TableRegistration rescaled = restored.newBucketCount(32);
-        assertThat(rescaled.kafkaRoutingInitialized).isTrue();
-        assertThat(rescaled.properties).containsEntry("table.kafka.ingress.partitions", "16");
-        assertThat(restored.properties).doesNotContainKey("table.kafka.ingress.partitions");
-        assertThat(rescaled.newBucketCount(64).properties).isEqualTo(rescaled.properties);
-        assertThat(
-                        JsonSerdeUtils.readValue(
-                                JsonSerdeUtils.writeValueAsBytes(
-                                        rescaled, TableRegistrationJsonSerde.INSTANCE),
-                                TableRegistrationJsonSerde.INSTANCE))
-                .isEqualTo(rescaled);
-        assertThat(restored.newRemoteDataDir("file://another").kafkaRoutingInitialized).isTrue();
-    }
-
-    @Test
-    void testLegacyEnabledTableInitializesKafkaRouting() throws Exception {
-        String legacy =
-                expectedJsons()[0].replace(
-                        "\"properties\":{}",
-                        "\"properties\":{\"table.kafka.enabled\":\"true\",\"table.kafka.write.mode\":\"partitioned-ingest\",\"table.kafka.ingress.partitions\":\"5\"}");
-        TableRegistration restored =
-                JsonSerdeUtils.readValue(
-                        legacy.getBytes(StandardCharsets.UTF_8),
-                        TableRegistrationJsonSerde.INSTANCE);
-        assertThat(restored.kafkaRoutingInitialized).isTrue();
-        assertThat(restored.isPartitioned()).isTrue();
-        assertThat(restored.properties)
-                .hasSize(2)
-                .containsEntry("table.kafka.enabled", "true")
-                .containsEntry("table.kafka.ingress.partitions", "5");
+        assertThat(restored).isEqualTo(rescaled);
+        assertThat(restored.bucketCount).isEqualTo(32);
+        assertThat(restored.properties).isEqualTo(registration.properties);
+        assertThat(restored.customProperties).isEqualTo(registration.customProperties);
     }
 
     @Override

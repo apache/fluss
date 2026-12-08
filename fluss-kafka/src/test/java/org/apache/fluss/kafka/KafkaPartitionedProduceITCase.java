@@ -73,6 +73,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -86,7 +87,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 /** Real Kafka ingress, cross-server partition fanout, and native partitioned log readback. */
 class KafkaPartitionedProduceITCase {
     private static final String DATABASE = "partitioned_produce";
-    private static final int INGRESS_PARTITIONS = 4;
 
     @RegisterExtension
     static final FlussClusterExtension CLUSTER =
@@ -105,7 +105,7 @@ class KafkaPartitionedProduceITCase {
             try (KafkaProducer<byte[], byte[]> producer = producer("1")) {
                 // Logical ingress exists before the first physical partition is created.
                 assertThat(admin.listPartitionInfos(path).get()).isEmpty();
-                assertThat(producer.partitionsFor(path.toString())).hasSize(INGRESS_PARTITIONS);
+                assertThat(producer.partitionsFor(path.toString())).hasSize(1);
             }
             long tableId = admin.getTableInfo(path).get().getTableId();
             PartitionInfo a = createPartition(admin, path, "A");
@@ -117,6 +117,14 @@ class KafkaPartitionedProduceITCase {
             PartitionInfo b = createPartition(admin, path, "B");
             assertThat(a.getBucketCount()).isOne();
             assertThat(b.getBucketCount()).isEqualTo(3);
+            retry(
+                    Duration.ofSeconds(30),
+                    () -> {
+                        // A fresh producer observes the current broker snapshot on every probe.
+                        try (KafkaProducer<byte[], byte[]> producer = producer("1")) {
+                            assertThat(producer.partitionsFor(path.toString())).hasSize(3);
+                        }
+                    });
             TableBucket aBucket = new TableBucket(tableId, a.getPartitionId(), 0);
             int aLeader = CLUSTER.waitAndGetLeader(aBucket);
             int ingress = 0;
@@ -233,7 +241,7 @@ class KafkaPartitionedProduceITCase {
                 }
             }
             try (KafkaProducer<byte[], byte[]> producer = producer(acks)) {
-                assertThat(producer.partitionsFor(path.toString())).hasSize(INGRESS_PARTITIONS);
+                assertThat(producer.partitionsFor(path.toString())).hasSize(1);
                 sendBatch(producer, path.toString(), json(1, "A"), json(2, "A"));
                 // This read also waits for the unacknowledged first batch before the next batch.
                 assertThat(read(connection, path, a, 0, 2)).containsExactly(1, 2);
@@ -260,7 +268,12 @@ class KafkaPartitionedProduceITCase {
                         : format == KafkaValueConversionType.STRING
                                 ? DataTypes.STRING()
                                 : DataTypes.BYTES();
-        String regionExpression = nested ? "value.json('$.meta.region')" : "header('x-region')";
+        String regionExpression =
+                nested
+                        ? "lower(_kafka_value.meta.region)"
+                        : format == KafkaValueConversionType.STRING
+                                ? "lower(_kafka_value)"
+                                : "lower(header('x-region'))";
         TableDescriptor descriptor =
                 TableDescriptor.builder()
                         .schema(
@@ -268,8 +281,10 @@ class KafkaPartitionedProduceITCase {
                                         .column("_kafka_value", valueType)
                                         .column("dt", DataTypes.STRING().copy(false))
                                         .column("region", DataTypes.STRING().copy(false))
+                                        .column("_kafka_key", DataTypes.BYTES())
+                                        .column("source_key", DataTypes.BYTES().copy(false))
                                         .build())
-                        .partitionedBy("dt", "region")
+                        .partitionedBy("dt", "region", "source_key")
                         .distributedBy(2)
                         .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
                         .property(ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_TYPE, format)
@@ -277,9 +292,10 @@ class KafkaPartitionedProduceITCase {
                                 ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_LAYOUT,
                                 KafkaValueConversionLayout.NESTED)
                         .property(
-                                ConfigOptions.TABLE_KAFKA_PARTITION_MAPPING,
-                                "dt=date_format(metadata.timestamp,'yyyyMMdd','UTC'); region="
-                                        + regionExpression)
+                                "table.kafka.partition.dt.value",
+                                "date_format(metadata.timestamp,'yyyyMMdd','UTC')")
+                        .property("table.kafka.partition.region.value", regionExpression)
+                        .property("table.kafka.partition.source_key.value", "_kafka_key")
                         .build();
         try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
                 Admin admin = connection.getAdmin();
@@ -294,23 +310,26 @@ class KafkaPartitionedProduceITCase {
                 Map<String, String> spec = new HashMap<>();
                 spec.put("dt", day);
                 spec.put("region", region);
+                spec.put("source_key", "01");
                 partitions.put(region, createPartition(admin, path, new PartitionSpec(spec)));
             }
             for (String region : regions) {
+                String rawRegion = region.toUpperCase(Locale.ROOT);
                 byte[] payload;
                 if (nested) {
                     payload =
-                            ("{\"seq\":7,\"meta\":{\"region\":\"" + region + "\"}}")
+                            ("{\"seq\":7,\"meta\":{\"region\":\"" + rawRegion + "\"}}")
                                     .getBytes(StandardCharsets.UTF_8);
                 } else if (format == KafkaValueConversionType.STRING) {
-                    payload = ("event-東京-" + region).getBytes(StandardCharsets.UTF_8);
+                    payload = rawRegion.getBytes(StandardCharsets.UTF_8);
                 } else {
                     payload = new byte[] {0, (byte) 0xff, 7};
                 }
                 ProducerRecord<byte[], byte[]> record =
-                        new ProducerRecord<>(path.toString(), 1, 1704067200000L, null, payload);
-                if (!nested) {
-                    record.headers().add("x-region", region.getBytes(StandardCharsets.UTF_8));
+                        new ProducerRecord<>(
+                                path.toString(), 1, 1704067200000L, new byte[] {1}, payload);
+                if (format == KafkaValueConversionType.BINARY) {
+                    record.headers().add("x-region", rawRegion.getBytes(StandardCharsets.UTF_8));
                 }
                 writes.add(producer.send(record));
             }
@@ -328,14 +347,15 @@ class KafkaPartitionedProduceITCase {
                                 1,
                                 row -> {
                                     assertThat(row.getString(1).toString()).isEqualTo(day);
+                                    assertThat(row.getBytes(4)).containsExactly((byte) 1);
                                     if (nested) {
                                         InternalRow value = row.getRow(0, 2);
                                         assertThat(value.getInt(0)).isEqualTo(7);
                                         assertThat(value.getRow(1, 1).getString(0).toString())
-                                                .isEqualTo(region);
+                                                .isEqualTo(region.toUpperCase(Locale.ROOT));
                                     } else if (format == KafkaValueConversionType.STRING) {
                                         assertThat(row.getString(0).toString())
-                                                .isEqualTo("event-東京-" + region);
+                                                .isEqualTo(region.toUpperCase(Locale.ROOT));
                                     } else {
                                         assertThat(row.getBytes(0))
                                                 .containsExactly((byte) 0, (byte) 0xff, (byte) 7);
@@ -361,9 +381,6 @@ class KafkaPartitionedProduceITCase {
                                 .distributedBy(1)
                                 .property(ConfigOptions.TABLE_REPLICATION_FACTOR, replication)
                                 .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
-                                .property(
-                                        ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS,
-                                        INGRESS_PARTITIONS)
                                 .build(),
                         false)
                 .get();

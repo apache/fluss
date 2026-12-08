@@ -85,9 +85,10 @@ public final class KafkaPartitionExpression {
         DataTypeRoot root = target.getTypeRoot();
         switch (type()) {
             case NULL:
-            case JSON:
+            case CHAR:
             case STRING:
                 return PartitionUtils.PARTITION_KEY_SUPPORTED_TYPES.contains(root);
+            case BINARY:
             case BYTES:
                 return root == DataTypeRoot.BYTES || root == DataTypeRoot.BINARY;
             case INT:
@@ -101,7 +102,8 @@ public final class KafkaPartitionExpression {
             case DATE:
                 return root == DataTypeRoot.DATE;
             default:
-                throw new IllegalStateException("Unknown expression type " + type());
+                return type().name().equals(root.name())
+                        && PartitionUtils.PARTITION_KEY_SUPPORTED_TYPES.contains(root);
         }
     }
 

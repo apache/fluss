@@ -29,7 +29,6 @@ import org.apache.fluss.metadata.TablePath;
 
 import javax.annotation.Nullable;
 
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -75,9 +74,6 @@ public class TableRegistration {
      */
     public final long bucketCountEpoch;
 
-    /** Whether the logical ingress partition count was fixed by the first Kafka enablement. */
-    public final boolean kafkaRoutingInitialized;
-
     public TableRegistration(
             long tableId,
             @Nullable String comment,
@@ -98,8 +94,7 @@ public class TableRegistration {
                 remoteDataDir,
                 createdTime,
                 modifiedTime,
-                0L,
-                Boolean.parseBoolean(properties.get(ConfigOptions.TABLE_KAFKA_ENABLED.key())));
+                0L);
     }
 
     public TableRegistration(
@@ -112,8 +107,7 @@ public class TableRegistration {
             @Nullable String remoteDataDir,
             long createdTime,
             long modifiedTime,
-            long bucketCountEpoch,
-            boolean kafkaRoutingInitialized) {
+            long bucketCountEpoch) {
         checkArgument(
                 tableDistribution.getBucketCount().isPresent(),
                 "Bucket count is required for table registration.");
@@ -128,7 +122,6 @@ public class TableRegistration {
         this.createdTime = createdTime;
         this.modifiedTime = modifiedTime;
         this.bucketCountEpoch = bucketCountEpoch;
-        this.kafkaRoutingInitialized = kafkaRoutingInitialized;
     }
 
     public boolean isPartitioned() {
@@ -202,10 +195,7 @@ public class TableRegistration {
                 remoteDataDir,
                 createdTime,
                 currentMillis,
-                bucketCountEpoch,
-                kafkaRoutingInitialized
-                        || Boolean.parseBoolean(
-                                newProperties.get(ConfigOptions.TABLE_KAFKA_ENABLED.key())));
+                bucketCountEpoch);
     }
 
     /**
@@ -215,26 +205,18 @@ public class TableRegistration {
      * registrations.
      */
     public TableRegistration newBucketCount(int newBucketCount) {
-        // Preserve the original logical Kafka partition count across a physical rescale.
-        Map<String, String> updatedProperties = properties;
-        String ingressKey = ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS.key();
-        if (kafkaRoutingInitialized && isPartitioned() && !properties.containsKey(ingressKey)) {
-            updatedProperties = new HashMap<>(properties);
-            updatedProperties.put(ingressKey, String.valueOf(bucketCount));
-        }
         final long currentMillis = System.currentTimeMillis();
         return new TableRegistration(
                 tableId,
                 comment,
                 partitionKeys,
                 new TableDistribution(newBucketCount, bucketKeys),
-                updatedProperties,
+                properties,
                 customProperties,
                 remoteDataDir,
                 createdTime,
                 currentMillis,
-                bucketCountEpoch + 1,
-                kafkaRoutingInitialized);
+                bucketCountEpoch + 1);
     }
 
     /**
@@ -256,8 +238,7 @@ public class TableRegistration {
                 remoteDataDir,
                 createdTime,
                 modifiedTime,
-                bucketCountEpoch,
-                kafkaRoutingInitialized);
+                bucketCountEpoch);
     }
 
     @Override
@@ -274,7 +255,6 @@ public class TableRegistration {
                 && createdTime == that.createdTime
                 && modifiedTime == that.modifiedTime
                 && bucketCountEpoch == that.bucketCountEpoch
-                && kafkaRoutingInitialized == that.kafkaRoutingInitialized
                 && Objects.equals(comment, that.comment)
                 && Objects.equals(partitionKeys, that.partitionKeys)
                 && Objects.equals(bucketCount, that.bucketCount)
@@ -297,8 +277,7 @@ public class TableRegistration {
                 remoteDataDir,
                 createdTime,
                 modifiedTime,
-                bucketCountEpoch,
-                kafkaRoutingInitialized);
+                bucketCountEpoch);
     }
 
     @Override
@@ -327,8 +306,6 @@ public class TableRegistration {
                 + modifiedTime
                 + ", bucketCountEpoch="
                 + bucketCountEpoch
-                + ", kafkaRoutingInitialized="
-                + kafkaRoutingInitialized
                 + '}';
     }
 }

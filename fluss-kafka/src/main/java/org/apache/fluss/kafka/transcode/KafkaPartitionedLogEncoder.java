@@ -43,6 +43,7 @@ import org.apache.fluss.utils.PartitionUtils;
 
 import org.apache.kafka.common.errors.RecordTooLargeException;
 
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
 
 import java.util.ArrayList;
@@ -91,7 +92,9 @@ public final class KafkaPartitionedLogEncoder implements AutoCloseable {
             long maxOutputBytes,
             long maxDecodedBytes)
             throws Exception {
-        checkArgument(kafkaPartitionId >= 0, "Kafka partition ID must be non-negative.");
+        checkArgument(
+                kafkaPartitionId >= 0 && kafkaPartitionId < tableInfo.getNumBuckets(),
+                "Kafka partition ID is outside the table bucket range.");
         checkArgument(!records.isEmpty(), "Cannot encode an empty Kafka partition.");
         checkArgument(tableInfo.isPartitioned(), "The table must be partitioned.");
         checkArgument(maxTargets > 0, "The maximum target count must be positive.");
@@ -109,9 +112,6 @@ public final class KafkaPartitionedLogEncoder implements AutoCloseable {
                                 new KafkaTopicWritePlan(
                                         KafkaTableSchema.resolve(tableInfo.toTableDescriptor()),
                                         formats));
-        checkArgument(
-                kafkaPartitionId < plan.ingressPartitions(),
-                "Kafka partition ID is outside the configured ingress range.");
         AutoPartitionStrategy autoPartition = tableInfo.getTableConfig().getAutoPartitionStrategy();
         long ingestionTime = System.currentTimeMillis();
         RowPartitionGetter partitionGetter =
@@ -151,7 +151,8 @@ public final class KafkaPartitionedLogEncoder implements AutoCloseable {
                         new TableBucket(tableInfo.getTableId(), partition.getPartitionId(), bucket);
                 OptionalInt leader = leaderId(partition, bucket);
                 EncodedRecords encoded = arrowEncoder.encodeRows(entry.getValue(), tableInfo);
-                targets.add(new EncodedTarget(target, bucketCount, leader, encoded));
+                targets.add(
+                        new EncodedTarget(entry.getKey(), target, bucketCount, leader, encoded));
                 entry.getValue().clear();
                 int encodedBytes = encoded.records().sizeInBytes();
                 if (encodedBytes > maxOutputBytes - outputBytes) {
@@ -258,20 +259,28 @@ public final class KafkaPartitionedLogEncoder implements AutoCloseable {
 
     /** An encoded physical destination with the routing snapshot used to prepare its records. */
     public static final class EncodedTarget implements AutoCloseable {
+        private final String partitionName;
         private final TableBucket tableBucket;
         private final int routingBucketCount;
         private final OptionalInt leaderId;
         private final EncodedRecords encodedRecords;
 
         private EncodedTarget(
+                String partitionName,
                 TableBucket tableBucket,
                 int routingBucketCount,
                 OptionalInt leaderId,
                 EncodedRecords encodedRecords) {
+            this.partitionName = partitionName;
             this.tableBucket = tableBucket;
             this.routingBucketCount = routingBucketCount;
             this.leaderId = leaderId;
             this.encodedRecords = encodedRecords;
+        }
+
+        /** Returns the physical partition name used to refresh the leader on retry. */
+        public String partitionName() {
+            return partitionName;
         }
 
         /** Returns the pinned table, partition and bucket identity. */
@@ -287,6 +296,23 @@ public final class KafkaPartitionedLogEncoder implements AutoCloseable {
         /** Returns the snapshot's leader ID, or empty when routing needs to be refreshed. */
         public OptionalInt leaderId() {
             return leaderId;
+        }
+
+        /** Resolves the same physical bucket in a fresh partition snapshot. */
+        public OptionalInt refreshedLeader(@Nullable PartitionMetadata partition) {
+            if (partition == null
+                    || partition.getTableId() != tableBucket.getTableId()
+                    || partition.getPartitionId() != tableBucket.getPartitionId()
+                    || !partitionName.equals(partition.getPartitionName())) {
+                throw new UnknownTableOrBucketException(
+                        "Kafka partition was removed or recreated: " + partitionName);
+            }
+            if (partition.getBucketCount() == null
+                    || partition.getBucketCount() != routingBucketCount) {
+                throw new LeaderNotAvailableException(
+                        "Bucket distribution changed for partition " + partitionName);
+            }
+            return KafkaPartitionedLogEncoder.leaderId(partition, tableBucket.getBucket());
         }
 
         /** Returns the owned records, valid until this target is closed. */

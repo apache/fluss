@@ -134,7 +134,7 @@ class KafkaPartitionedLogEncoderTest {
         encoder.encode(0, records, table, names -> partitions(), 1, 1024 * 1024, 1024 * 1024)
                 .forEach(EncodedTarget::close);
 
-        table.getProperties().set(ConfigOptions.TABLE_KAFKA_PARTITION_MAPPING, "day='b'");
+        table.getProperties().setString("table.kafka.partition.day.value", "'b'");
         List<EncodedTarget> changed =
                 encoder.encode(
                         0,
@@ -263,6 +263,23 @@ class KafkaPartitionedLogEncoderTest {
         assertThat(allocator.getAllocatedMemory()).isZero();
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = {-1, 32})
+    void testRejectsKafkaPartitionOutsideTableBucketRange(int kafkaPartition) {
+        assertThatThrownBy(
+                        () ->
+                                encoder.encode(
+                                        kafkaPartition,
+                                        Collections.singletonList(record("a", 1, 1)),
+                                        table(false),
+                                        names -> fail("Invalid Kafka partition reached routing"),
+                                        1,
+                                        1024 * 1024,
+                                        1024 * 1024))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(memoryPool.availableMemory()).isEqualTo(memoryPool.totalSize());
+    }
+
     @Test
     void testChangedTableIdentityIsRejected() {
         PartitionMetadata partition =
@@ -332,9 +349,8 @@ class KafkaPartitionedLogEncoderTest {
                 TableDescriptor.builder()
                         .schema(schema.build())
                         .partitionedBy("day", "region")
-                        .distributedBy(2)
+                        .distributedBy(6)
                         .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
-                        .property(ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS, 6)
                         .build();
         TableInfo table =
                 TableInfo.of(TablePath.of("fluss", "wide"), 99, 1, descriptor, null, 1L, 1L);
@@ -418,6 +434,7 @@ class KafkaPartitionedLogEncoderTest {
                 valueType =
                         DataTypes.ROW(
                                 DataTypes.FIELD("n", DataTypes.BIGINT()),
+                                DataTypes.FIELD("event_time", DataTypes.TIMESTAMP_LTZ(3)),
                                 DataTypes.FIELD(
                                         "meta",
                                         DataTypes.ROW(
@@ -439,6 +456,7 @@ class KafkaPartitionedLogEncoderTest {
                                         .column("p", targetType.copy(false))
                                         .column("_kafka_value", valueType)
                                         .column("_kafka_rescue", DataTypes.STRING())
+                                        .column("_kafka_key", DataTypes.BYTES())
                                         .build())
                         .partitionedBy("p")
                         .distributedBy(2)
@@ -447,7 +465,7 @@ class KafkaPartitionedLogEncoderTest {
                         .property(
                                 ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_LAYOUT,
                                 KafkaValueConversionLayout.NESTED)
-                        .property(ConfigOptions.TABLE_KAFKA_PARTITION_MAPPING, "p=" + expression)
+                        .property("table.kafka.partition.p.value", expression)
                         .build();
         return TableInfo.of(TablePath.of("fluss", "mapped"), 42, 1, descriptor, null, 1L, 1L);
     }
@@ -463,14 +481,15 @@ class KafkaPartitionedLogEncoderTest {
                         TimestampType.CREATE_TIME,
                         buffer("{\"n\":7}"),
                         format.equals("parse_json")
-                                ? buffer("{\"n\":7,\"meta\":{\"flag\":true}}")
+                                ? buffer(
+                                        "{\"n\":7,\"event_time\":\"1970-01-02T00:00:00.123Z\",\"meta\":{\"flag\":true}}")
                                 : format.equals("binary")
                                         ? ByteBuffer.wrap(new byte[] {(byte) 0xff})
-                                        : buffer(" 42 "),
+                                        : buffer("42"),
                         Arrays.asList(
                                 new RecordHeader("region", new byte[] {(byte) 0xff}),
                                 new RecordHeader(
-                                        "region", " East ".getBytes(StandardCharsets.UTF_8))));
+                                        "region", "East".getBytes(StandardCharsets.UTF_8))));
         String partition = PartitionUtils.convertValueOfType(expected, type.getTypeRoot());
         List<EncodedTarget> targets =
                 encoder.encode(
@@ -499,12 +518,12 @@ class KafkaPartitionedLogEncoderTest {
                                 assertThat(row.getBytes(1)).containsExactly((byte) 0xff);
                                 break;
                             case "string":
-                                assertThat(row.getString(1).toString()).isEqualTo(" 42 ");
+                                assertThat(row.getString(1).toString()).isEqualTo("42");
                                 break;
                             case "parse_json":
-                                InternalRow nested = row.getRow(1, 2);
+                                InternalRow nested = row.getRow(1, 3);
                                 assertThat(nested.getLong(0)).isEqualTo(7L);
-                                assertThat(nested.getRow(1, 1).getBoolean(0)).isTrue();
+                                assertThat(nested.getRow(2, 1).getBoolean(0)).isTrue();
                                 break;
                             default:
                                 throw new IllegalArgumentException(format);
@@ -535,34 +554,29 @@ class KafkaPartitionedLogEncoderTest {
                         86400000L),
                 Arguments.of(
                         "binary",
-                        "upper(substring(lower(trim(header('region'))),0,2))",
-                        DataTypes.CHAR(2),
-                        BinaryString.fromString("EA")),
-                Arguments.of(
-                        "binary",
-                        "mod(metadata.partition,2)",
+                        "upper(lower(header('region')))",
                         DataTypes.STRING(),
-                        BinaryString.fromString("1")),
+                        BinaryString.fromString("EAST")),
+                Arguments.of("binary", "metadata.partition", DataTypes.INT(), 1),
                 Arguments.of(
                         "binary",
-                        "hash_mod(key.string,13)",
-                        DataTypes.BIGINT(),
-                        (long) Math.floorMod("{\"n\":7}".hashCode(), 13)),
-                Arguments.of(
-                        "binary",
-                        "key.bytes",
+                        "_kafka_key",
                         DataTypes.BYTES(),
                         "{\"n\":7}".getBytes(StandardCharsets.UTF_8)),
-                Arguments.of("binary", "key.json('$.n')", DataTypes.TINYINT(), (byte) 7),
-                Arguments.of("string", "trim(value.string)", DataTypes.SMALLINT(), (short) 42),
+                Arguments.of("binary", "_kafka_value", DataTypes.BYTES(), new byte[] {(byte) 0xff}),
+                Arguments.of("string", "_kafka_value", DataTypes.SMALLINT(), (short) 42),
+                Arguments.of("parse_json", "_kafka_value.n", DataTypes.BIGINT(), 7L),
+                Arguments.of("parse_json", "_kafka_value.meta.flag", DataTypes.BOOLEAN(), true),
                 Arguments.of(
                         "parse_json",
-                        "coalesce(value.json('$.missing'),value.json('$.n'))",
-                        DataTypes.INT(),
-                        7),
-                Arguments.of("parse_json", "value.json('$.meta.flag')", DataTypes.BOOLEAN(), true),
-                Arguments.of("parse_json", "value.json('$.n')", DataTypes.FLOAT(), 7f),
-                Arguments.of("parse_json", "value.json('$.n')", DataTypes.DOUBLE(), 7d),
+                        "date_format(_kafka_value.event_time,'yyyyMMdd','UTC')",
+                        DataTypes.STRING(),
+                        BinaryString.fromString("19700102")),
+                Arguments.of(
+                        "parse_json",
+                        "to_date(_kafka_value.event_time,'UTC')",
+                        DataTypes.DATE(),
+                        1),
                 Arguments.of("string", "'ff01'", DataTypes.BINARY(2), new byte[] {(byte) 0xff, 1}),
                 Arguments.of(
                         "string",
@@ -632,34 +646,16 @@ class KafkaPartitionedLogEncoderTest {
                         Arrays.asList(
                                 new RecordHeader("h", new byte[] {'a'}),
                                 new RecordHeader("h", null)));
-        Record badJsonKey =
-                new Record(
-                        0L,
-                        TimestampType.UNKNOWN,
-                        buffer("{\"n\":1} {}"),
-                        null,
-                        Collections.emptyList());
-        Record arrayKey =
-                new Record(
-                        0L,
-                        TimestampType.UNKNOWN,
-                        buffer("{\"a\":[1]}"),
-                        null,
-                        Collections.emptyList());
         return Stream.of(
                 Arguments.of("binary", str, "header('h')", invalidUtf8),
                 Arguments.of("binary", str, "header('h')", lastNull),
-                Arguments.of("binary", str, "key.string", invalidUtf8),
-                Arguments.of("binary", DataTypes.BINARY(2), "key.bytes", invalidUtf8),
-                Arguments.of("binary", str, "key.json('$.n')", invalidUtf8),
-                Arguments.of("binary", str, "key.json('$.n')", badJsonKey),
-                Arguments.of("binary", str, "key.json('$.a')", arrayKey),
-                Arguments.of("string", str, "value.string", invalidUtf8),
-                Arguments.of("string", str, "value.string", record("a/b")),
-                Arguments.of("string", DataTypes.INT(), "value.string", record("4294967296")),
-                Arguments.of("string", DataTypes.BOOLEAN(), "value.string", record("yes")),
-                Arguments.of("string", DataTypes.BYTES(), "value.string", record("xy")),
-                Arguments.of("string", DataTypes.FLOAT(), "value.string", record("1e100")),
+                Arguments.of("binary", str, "header('missing')", record("anything")),
+                Arguments.of("binary", DataTypes.BINARY(2), "_kafka_key", invalidUtf8),
+                Arguments.of("string", str, "_kafka_value", record("a/b")),
+                Arguments.of("string", DataTypes.INT(), "_kafka_value", record("4294967296")),
+                Arguments.of("string", DataTypes.BOOLEAN(), "_kafka_value", record("yes")),
+                Arguments.of("string", DataTypes.BYTES(), "_kafka_value", record("xy")),
+                Arguments.of("string", DataTypes.FLOAT(), "_kafka_value", record("1e100")),
                 Arguments.of(
                         "string",
                         DataTypes.TIMESTAMP_LTZ(9),
@@ -670,32 +666,26 @@ class KafkaPartitionedLogEncoderTest {
                                 null,
                                 null,
                                 Collections.emptyList())),
-                Arguments.of("parse_json", str, "value.json('$.extra')", record("{\"extra\":{}}")),
-                Arguments.of(
-                        "parse_json", str, "value.json('$.extra')", record("{\"extra\":null}")),
-                Arguments.of("parse_json", str, "value.json('$.extra')", record("{}")),
-                Arguments.of("parse_json", str, "value.json('$.extra')", record("{")),
-                Arguments.of("parse_json", str, "value.json('$.extra')", invalidUtf8),
                 Arguments.of(
                         "parse_json",
-                        DataTypes.TINYINT(),
-                        "value.json('$.n')",
-                        record("{\"n\":128}")),
+                        DataTypes.BOOLEAN(),
+                        "_kafka_value.meta.flag",
+                        record("{\"meta\":null}")),
                 Arguments.of(
-                        "parse_json",
-                        DataTypes.BIGINT(),
-                        "value.json('$.n')",
-                        record("{\"n\":1.5}")),
+                        "parse_json", DataTypes.BIGINT(), "_kafka_value.n", record("{\"n\":null}")),
+                Arguments.of("parse_json", DataTypes.BIGINT(), "_kafka_value.n", record("{}")),
+                Arguments.of("parse_json", DataTypes.BIGINT(), "_kafka_value.n", record("{")),
+                Arguments.of("parse_json", DataTypes.BIGINT(), "_kafka_value.n", invalidUtf8),
                 Arguments.of(
                         "string",
                         DataTypes.BIGINT(),
-                        "parse_timestamp(value.string,'yyyyMMdd','UTC')",
+                        "parse_timestamp(_kafka_value,'yyyyMMdd','UTC')",
                         record("invalid")));
     }
 
     @Test
     void testAutoPartitionTimeValidatedBeforeRouting() {
-        TableInfo table = mappedTable("string", DataTypes.STRING(), "value.string");
+        TableInfo table = mappedTable("string", DataTypes.STRING(), "_kafka_value");
         table.getProperties().set(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED, true);
         assertRejected(table, record("not_a_date"));
     }
@@ -788,7 +778,6 @@ class KafkaPartitionedLogEncoderTest {
                         .partitionedBy("day", "region")
                         .distributedBy(32, keyed ? new String[] {"id"} : new String[0])
                         .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
-                        .property(ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS, 6)
                         .build();
         return TableInfo.of(TablePath.of("fluss", "partitioned"), 42, 1, descriptor, null, 1L, 1L);
     }

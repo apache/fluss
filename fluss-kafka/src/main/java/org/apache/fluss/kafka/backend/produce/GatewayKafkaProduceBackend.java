@@ -128,7 +128,7 @@ public final class GatewayKafkaProduceBackend implements KafkaProduceBackend {
                                 service.authorizeTable(WRITE, path);
                                 if (partition.partitionId() < 0
                                         || partition.partitionId()
-                                                >= visible.getIngressPartitions()) {
+                                                >= visible.getPartitionedBucketCount()) {
                                     result.complete(
                                             new PartitionResult(
                                                     partition.partitionId(),

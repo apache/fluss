@@ -83,8 +83,10 @@ cluster. Create other databases and all tables through Fluss; Kafka CreateTopics
 are not supported.
 
 For a non-partitioned table, each Kafka partition maps to the Fluss bucket with the same number.
-For a partitioned table, Kafka metadata advertises logical ingress partitions even before the first
-Fluss partition exists. Each logical partition has an ingress leader selected from the live brokers.
+For a partitioned table, the table bucket count determines the number of Kafka partitions
+(1 to 4096). Metadata advertises IDs from zero through the bucket count minus one, even before the
+first Fluss partition exists. Rescaling the table changes this range. Rendezvous hashing assigns
+each Kafka partition to an ingress leader among the live brokers.
 Within each target Fluss partition, Kafka writes use bucket
 `kafkaPartitionId % partitionBucketCount`, including on tables with a bucket key.
 
@@ -118,8 +120,8 @@ ALTER TABLE sales.orders SET (
 );
 ```
 
-Set the property to `false` to disable Kafka mapping. Disabled tables are not subject to Kafka
-schema validation.
+Set the property to `false` to disable Kafka mapping. Conversion-schema checks run when Kafka
+mapping is enabled. Per-column partition properties must always name a declared partition column.
 
 ## Conversion properties
 
@@ -130,8 +132,7 @@ Set these table properties with CREATE or ALTER TABLE.
 | `table.kafka.enabled` | Boolean | `false` | Enable Kafka mapping for the table. |
 | `table.kafka.convert.value.type` | Enum | `parse_json` | Convert values as `binary`, `string`, or `parse_json`. |
 | `table.kafka.convert.value.layout` | Enum | `flat` | JSON layout: `flat` maps top-level columns; `nested` maps fields in `_kafka_value ROW<...>`. Ignored for binary and string. |
-| `table.kafka.ingress.partitions` | Integer | Table bucket count at first enablement | Logical Kafka partition count for partitioned tables, from 1 to 4096. Fixed after the first enablement. |
-| `table.kafka.partition.mapping` | String | None | Semicolon-separated partition column assignments, for example `dt = date_format(metadata.timestamp, 'yyyyMMdd'); region = lower(header('region'))`. |
+| `table.kafka.partition.<column>.value` | String | None | Expression that supplies the named partition column. Each property contains one expression. |
 | `table.kafka.convert.key.type` | Enum | None | Optional `binary` key conversion; requires `_kafka_key BYTES`. |
 
 Declare `_kafka_key BYTES` to store Kafka keys as bytes; `table.kafka.convert.key.type` can be
@@ -151,30 +152,59 @@ fields. An explicitly mapped partition column is excluded from the flat JSON pro
 
 ### Partition mappings
 
-In all four value layouts, `table.kafka.partition.mapping` assigns expressions to partition
-columns. For example, a table partitioned by `dt` and `region` can use
-`dt = date_format(metadata.timestamp, 'yyyyMMdd', 'UTC'); region = lower(header('x-region'))`.
-Create the target Fluss partitions before producing records.
+Use one property per explicitly mapped partition column. For a table partitioned by `dt` and
+`region`, these Flink SQL options derive a date from the record timestamp and a region from a
+Kafka header. The doubled quotes escape string literals inside a SQL property value.
+
+```sql
+'table.kafka.partition.dt.value' = 'date_format(metadata.timestamp, ''yyyyMMdd'', ''UTC'')',
+'table.kafka.partition.region.value' = 'lower(header(''x-region''))'
+```
 
 | Source | Value |
 |---|---|
-| `metadata.timestamp`, `metadata.ingestion_time` | Epoch milliseconds from the Kafka record or the server's batch ingestion time. An absent record timestamp yields null. |
+| `column`, `column.field`, `column.field.child` | A declared scalar field from the assembled row. Each intermediate field must be a ROW. Only non-partition columns may be referenced. |
+| `metadata.timestamp`, `metadata.ingestion_time` | Epoch milliseconds from the Kafka record or the server's batch preparation time. An absent record timestamp yields null. |
 | `metadata.partition` | Logical Kafka partition ID. |
-| `header('name')` | UTF-8 text of the last header with that name. |
-| `key.string`, `key.bytes`, `key.json('$.a.b')` | UTF-8 text, raw bytes, or a scalar at a JSON field path in the key. |
-| `value.string`, `value.json('$.a.b')` | The text of a string value or a scalar at a field path in a parsed JSON value, respectively. |
+| `header('name')` | Strict UTF-8 text from the last header with that name. A missing header or null header value yields null. |
 
-Expressions support `date_format`, `from_unixtime`, `to_date`, `parse_timestamp`, `coalesce`,
-`lower`, `upper`, `trim`, `substring`, `mod`, and `hash_mod`. String results use the target
-type's Fluss partition text format. For example, `shard = header('x-shard')` can populate an
-`INT` column from the text `42`. A millisecond timestamp can populate a `BIGINT` or
-`TIMESTAMP_LTZ` partition column. A `BINARY(n)` partition column requires exactly `n` bytes.
+Metadata and headers are available even when their system columns are omitted. To reference the
+record key, declare `_kafka_key BYTES` and use `_kafka_key`. In string or binary mode,
+`_kafka_value` reads the decoded scalar. With nested JSON, a reference such as
+`_kafka_value.address.region` reads the declared ROW field. A null intermediate ROW yields null.
 
-Missing headers, absent keys or values, and missing or null JSON fields yield null. Use
-`coalesce` for a fallback. If a final partition value is null, fails conversion, or violates the
-table's partition rules, the logical Kafka partition batch fails with `INVALID_RECORD` before any
-rows are written. A valid partition value that refers to a missing Fluss partition yields
-`UNKNOWN_TOPIC_OR_PARTITION`.
+| Function | Result |
+|---|---|
+| `date_format(ts, 'pattern' [, 'zone'])` | Formats epoch milliseconds or a `TIMESTAMP_LTZ` as a string. |
+| `from_unixtime(seconds, 'pattern' [, 'zone'])` | Formats epoch seconds as a string. |
+| `to_date(ts [, 'zone'])` | Converts epoch milliseconds or a `TIMESTAMP_LTZ` to a DATE. |
+| `parse_timestamp(text, 'pattern' [, 'zone'])` | Parses text into epoch milliseconds. |
+| `lower(text)`, `upper(text)` | Converts text to lower or upper case. |
+
+Patterns and time zones must be string literals. Omitting the zone uses
+`table.auto-partition.time-zone` when configured and UTC otherwise. Expressions can nest function
+calls and use single-quoted strings, signed integer literals, and `null`. DDL checks field paths,
+argument types, and the assignment to the partition column. String results use the target type's
+Fluss partition text format. For example, `header('x-shard')` can populate an INT from the
+text `42`. A `BINARY(n)` target requires exactly `n` bytes.
+
+Create the target Fluss partitions before producing records. A null or invalid partition value
+fails the logical Kafka partition batch with `INVALID_RECORD` before dispatch. A missing physical
+partition returns `UNKNOWN_TOPIC_OR_PARTITION`.
+
+### Partitioned Produce retries
+
+Each ingress broker prepares consecutive batches for a logical partition in FIFO order. If a
+physical bucket rejects the write before append with `NOT_LEADER_OR_FOLLOWER` or
+`LEADER_NOT_AVAILABLE`, the broker resolves its leader again and retries that bucket. It waits 50, 100, and
+200 milliseconds before successive retries, within the original Produce timeout. A successful
+bucket is complete for that request. A timeout, disconnect, permanent error, or loss of leadership
+after append ends local retries. With `acks=all`, a routing error from an older server that omits
+the append offset also ends local retries because its write outcome is unknown.
+
+A producer that retries the whole batch after an error can duplicate records already appended to
+other physical buckets. Partitioned Produce returns a base offset of `-1` because a logical
+Kafka partition can write to several independent Fluss logs.
 
 ### JSON values
 

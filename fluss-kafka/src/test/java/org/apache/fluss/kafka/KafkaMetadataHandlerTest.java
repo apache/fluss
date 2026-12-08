@@ -149,21 +149,18 @@ public class KafkaMetadataHandlerTest {
         }
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    public void testPartitionedTablePublishesIngressWithoutPhysicalPartitions(
-            boolean explicitCount) {
+    @Test
+    public void testPartitionedTablePublishesBucketCountWithoutPhysicalPartitions() {
         TestingMetadataGatewayService service = new TestingMetadataGatewayService();
-        TableDescriptor.Builder builder =
+        service.putTable(
+                "kafka.ingest",
+                125L,
                 TableDescriptor.builder()
                         .schema(Schema.newBuilder().column("dt", DataTypes.STRING()).build())
                         .partitionedBy("dt")
-                        .distributedBy(explicitCount ? 3 : 7)
-                        .property(ConfigOptions.TABLE_KAFKA_ENABLED, true);
-        if (explicitCount) {
-            builder.property(ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS, 7);
-        }
-        service.putTable("kafka.ingest", 125L, builder.build());
+                        .distributedBy(7)
+                        .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
+                        .build());
         MetadataRequest request = topicsRequest((short) 11, "kafka.ingest");
         MetadataResponseTopic first =
                 handle(service, request, (short) 11).data().topics().find("kafka.ingest");
@@ -240,9 +237,8 @@ public class KafkaMetadataHandlerTest {
                     TableDescriptor.builder()
                             .schema(Schema.newBuilder().column("dt", DataTypes.STRING()).build())
                             .partitionedBy("dt")
-                            .distributedBy(1)
+                            .distributedBy(count)
                             .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
-                            .property(ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS, count)
                             .build());
             MetadataResponseTopic topic =
                     handle(service, topicsRequest((short) 11, "kafka.oversized"), (short) 11)

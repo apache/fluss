@@ -23,6 +23,9 @@ import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.metadata.kafka.partition.KafkaPartitionFunction.BoundCall;
 import org.apache.fluss.metadata.kafka.partition.KafkaPartitionFunction.Evaluator;
 import org.apache.fluss.metadata.kafka.partition.KafkaPartitionFunction.Type;
+import org.apache.fluss.row.BinaryString;
+import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.RowType;
 
 import javax.annotation.Nullable;
@@ -30,6 +33,7 @@ import javax.annotation.Nullable;
 import java.time.ZoneId;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.ServiceLoader;
@@ -49,71 +53,111 @@ public final class KafkaPartitionFunctionRegistry {
 
     private void register(KafkaPartitionFunction function) {
         if (functions.putIfAbsent(function.name(), function) != null
-                || source(function.name()) != null) {
+                || metadataSource(function.name()) != null) {
             throw new InvalidTableException(
                     "Duplicate Kafka partition function '" + function.name() + "'.");
         }
     }
 
-    /** Parses and type-checks explicit mappings. Column names retain their declared case. */
+    /** Binds each partition column's expression to its target type and source fields. */
     public Map<String, KafkaPartitionExpression> resolve(
-            String mapping,
+            Map<String, String> mappings,
             List<String> partitionKeys,
             RowType rowType,
             KafkaValueConversionType valueType,
             ZoneId defaultZone) {
-        Map<String, KafkaPartitionExpression> expressions =
-                new PartitionMappingParser(mapping, this, valueType, defaultZone).parse();
-        expressions.forEach(
-                (column, expr) -> {
+        Map<String, KafkaPartitionExpression> result = new LinkedHashMap<>();
+        mappings.forEach(
+                (column, mapping) -> {
                     int position = rowType.getFieldIndex(column);
-                    if (!partitionKeys.contains(column) || position < 0) {
+                    if (position < 0 || !partitionKeys.contains(column)) {
                         throw new InvalidTableException(
-                                "Kafka partition mapping references non-partition column '"
-                                        + column
-                                        + "'.");
+                                "Unknown partition column '" + column + "'.");
                     }
-                    if (!expr.supports(rowType.getTypeAt(position))) {
+                    KafkaPartitionExpression expression =
+                            new PartitionMappingParser(
+                                            mapping,
+                                            this,
+                                            valueType,
+                                            defaultZone,
+                                            rowType,
+                                            partitionKeys)
+                                    .parse();
+                    if (!expression.supports(rowType.getTypeAt(position))) {
                         throw new InvalidTableException(
                                 "Cannot assign Kafka partition expression of type "
-                                        + expr.type()
+                                        + expression.type()
                                         + " to column '"
                                         + column
                                         + "' of type "
                                         + rowType.getTypeAt(position)
                                         + ".");
                     }
+                    result.put(column, expression);
                 });
-        return Collections.unmodifiableMap(expressions);
+        return Collections.unmodifiableMap(result);
     }
 
     KafkaPartitionExpression bind(
             String name,
             List<KafkaPartitionExpression> args,
-            boolean hasParentheses,
             KafkaValueConversionType valueType,
             ZoneId defaultZone) {
-        BoundCall call;
-        if (hasParentheses) {
-            KafkaPartitionFunction function = functions.get(name);
-            if (function == null) {
-                throw new InvalidTableException("Unknown Kafka partition function '" + name + "'.");
-            }
-            call = function.bind(args, valueType, defaultZone);
-        } else {
-            call = source(name);
-            if (call == null) {
-                throw new InvalidTableException("Unknown Kafka partition source '" + name + "'.");
-            }
-            if ("value.string".equals(name) && valueType != KafkaValueConversionType.STRING) {
-                throw new InvalidTableException("value.string requires string value conversion.");
-            }
+        KafkaPartitionFunction function = functions.get(name);
+        if (function == null) {
+            throw new InvalidTableException("Unknown Kafka partition function '" + name + "'.");
         }
-        return new KafkaPartitionExpression(name, args, call, defaultZone);
+        return new KafkaPartitionExpression(
+                name, args, function.bind(args, valueType, defaultZone), defaultZone);
+    }
+
+    KafkaPartitionExpression bindSource(
+            List<String> path, RowType rowType, List<String> partitionKeys, ZoneId zone) {
+        String name = String.join(".", path);
+        BoundCall source = metadataSource(name);
+        if (source == null) {
+            if (partitionKeys.contains(path.get(0))) {
+                throw new InvalidTableException(
+                        "Cannot reference partition column '"
+                                + path.get(0)
+                                + "' in a partition expression.");
+            }
+            InternalRow.FieldGetter[] getters = new InternalRow.FieldGetter[path.size()];
+            DataType type = rowType;
+            for (int i = 0; i < path.size(); i++) {
+                if (!(type instanceof RowType)) {
+                    throw new InvalidTableException(
+                            "Expected ROW before '" + path.get(i) + "' in " + name + ".");
+                }
+                RowType parent = (RowType) type;
+                int index = parent.getFieldIndex(path.get(i));
+                if (index < 0) {
+                    throw new InvalidTableException(
+                            "Unknown field '" + path.get(i) + "' in " + name + ".");
+                }
+                type = parent.getTypeAt(index);
+                getters[i] = InternalRow.createFieldGetter(type, index);
+            }
+            Type leaf = Type.forColumn(type);
+            source =
+                    source(
+                            leaf,
+                            record -> {
+                                Object value = record.row();
+                                for (InternalRow.FieldGetter getter : getters) {
+                                    if (value == null) {
+                                        return null;
+                                    }
+                                    value = getter.getFieldOrNull((InternalRow) value);
+                                }
+                                return value instanceof BinaryString ? value.toString() : value;
+                            });
+        }
+        return new KafkaPartitionExpression(name, Collections.emptyList(), source, zone);
     }
 
     @Nullable
-    private static BoundCall source(String name) {
+    private static BoundCall metadataSource(String name) {
         switch (name) {
             case "metadata.timestamp":
                 return source(Type.BIGINT, KafkaRecordEvalContext::timestamp);
@@ -121,12 +165,6 @@ public final class KafkaPartitionFunctionRegistry {
                 return source(Type.INT, KafkaRecordEvalContext::partition);
             case "metadata.ingestion_time":
                 return source(Type.BIGINT, KafkaRecordEvalContext::ingestionTime);
-            case "value.string":
-                return source(Type.STRING, KafkaRecordEvalContext::valueString);
-            case "key.string":
-                return source(Type.STRING, KafkaRecordEvalContext::keyString);
-            case "key.bytes":
-                return source(Type.BYTES, KafkaRecordEvalContext::keyBytes);
             default:
                 return null;
         }

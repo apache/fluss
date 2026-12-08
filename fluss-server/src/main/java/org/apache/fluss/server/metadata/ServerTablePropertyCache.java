@@ -18,7 +18,6 @@
 package org.apache.fluss.server.metadata;
 
 import org.apache.fluss.config.ConfigOptions;
-import org.apache.fluss.config.Configuration;
 import org.apache.fluss.metadata.TableInfo;
 
 import javax.annotation.Nullable;
@@ -58,13 +57,11 @@ final class ServerTablePropertyCache {
     /** Primitive Kafka routing properties published atomically with table routing. */
     static final class KafkaProperties {
         final boolean enabled;
-        final boolean partitioned;
-        final int ingressPartitions;
+        final int partitionedBucketCount;
 
-        private KafkaProperties(boolean enabled, boolean partitioned, int ingressPartitions) {
+        private KafkaProperties(boolean enabled, int partitionedBucketCount) {
             this.enabled = enabled;
-            this.partitioned = partitioned;
-            this.ingressPartitions = ingressPartitions;
+            this.partitionedBucketCount = partitionedBucketCount;
         }
     }
 
@@ -77,30 +74,17 @@ final class ServerTablePropertyCache {
         }
 
         void update(TableInfo table) {
-            Configuration properties = table.getProperties();
-            boolean partitioned = table.isPartitioned();
-            // DDL validates these properties. Historical invalid values must not enable Kafka or
-            // prevent the remaining cluster metadata from being applied.
-            KafkaProperties kafkaProperties;
+            boolean enabled;
             try {
-                boolean enabled = properties.get(ConfigOptions.TABLE_KAFKA_ENABLED);
-                int ingressPartitions =
-                        partitioned
-                                ? properties.getInt(
-                                        ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS,
-                                        table.getNumBuckets())
-                                : 0;
-                boolean valid =
-                        partitioned
-                                ? ingressPartitions > 0
-                                : !properties.contains(
-                                        ConfigOptions.TABLE_KAFKA_INGRESS_PARTITIONS);
-                kafkaProperties =
-                        new KafkaProperties(enabled && valid, partitioned, ingressPartitions);
+                enabled = table.getProperties().get(ConfigOptions.TABLE_KAFKA_ENABLED);
             } catch (IllegalArgumentException e) {
-                kafkaProperties = new KafkaProperties(false, partitioned, 0);
+                // Historical malformed flags must not prevent publishing the metadata snapshot.
+                enabled = false;
             }
-            propertiesByTableId.put(table.getTableId(), kafkaProperties);
+            propertiesByTableId.put(
+                    table.getTableId(),
+                    new KafkaProperties(
+                            enabled, table.isPartitioned() ? table.getNumBuckets() : 0));
         }
 
         void remove(long tableId) {

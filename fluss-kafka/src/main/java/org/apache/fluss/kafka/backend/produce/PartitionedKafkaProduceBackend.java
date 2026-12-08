@@ -24,6 +24,7 @@ import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.TableNotExistException;
+import org.apache.fluss.exception.UnknownTableOrBucketException;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.PartitionWrite;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.Record;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.RecordHeader;
@@ -41,12 +42,11 @@ import org.apache.fluss.record.bytesview.MemorySegmentBytesView;
 import org.apache.fluss.rpc.messages.PbProduceLogRespForBucket;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
 import org.apache.fluss.rpc.messages.ProduceLogResponse;
+import org.apache.fluss.server.metadata.MetadataView;
 import org.apache.fluss.server.metadata.PartitionMetadata;
 import org.apache.fluss.server.tablet.InternalLogWriteClient;
 import org.apache.fluss.server.tablet.TabletService;
-import org.apache.fluss.utils.IOUtils;
 import org.apache.fluss.utils.concurrent.ExecutorThreadFactory;
-import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import org.apache.kafka.common.errors.RecordTooLargeException;
 import org.apache.kafka.common.errors.RetriableException;
@@ -56,14 +56,17 @@ import javax.annotation.Nullable;
 import javax.annotation.concurrent.GuardedBy;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalInt;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
@@ -76,6 +79,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 
 import static org.apache.fluss.kafka.backend.produce.GatewayKafkaProduceBackend.failedPartition;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -83,9 +87,13 @@ import static org.apache.fluss.utils.Preconditions.checkArgument;
 /** Owns asynchronous preparation and fanout for partitioned Kafka inputs. */
 final class PartitionedKafkaProduceBackend implements AutoCloseable {
 
-    private final TabletService service;
+    private static final int MAX_RETRIES = 3;
+    private static final long INITIAL_BACKOFF_MS = 50;
+
+    private final Routing routing;
+    private final Supplier<InternalLogWriteClient> forwarding;
     private final KafkaPartitionedLogEncoder encoder;
-    private final ThreadPoolExecutor workers;
+    private final ThreadPoolExecutor[] workers;
     private final ScheduledThreadPoolExecutor deadlines;
     private final int maxPendingInputs;
     private final long maxPendingBytes;
@@ -97,11 +105,31 @@ final class PartitionedKafkaProduceBackend implements AutoCloseable {
     private final Object lock = new Object();
     // A task remains admitted until all raw RPC readers have released its output.
     private final Set<WriteTask> admitted = new HashSet<>();
+    // The head alone may dispatch or retry. Other logical partitions on its stripe remain runnable.
+    @GuardedBy("lock")
+    private final Map<TableBucket, Deque<WriteTask>> queues = new HashMap<>();
+
     private long reservedBytes;
     private boolean closed;
 
     PartitionedKafkaProduceBackend(TabletService service, Configuration conf) {
-        this.service = service;
+        this(
+                conf,
+                new KafkaPartitionedLogEncoder(
+                        service.getReplicaManager().getArrowBufferAllocator(),
+                        service.getReplicaManager().getMemorySegmentPool()),
+                new TabletRouting(service),
+                service::getInternalLogWriteClient);
+    }
+
+    PartitionedKafkaProduceBackend(
+            Configuration conf,
+            KafkaPartitionedLogEncoder encoder,
+            Routing routing,
+            Supplier<InternalLogWriteClient> forwarding) {
+        this.routing = routing;
+        this.forwarding = forwarding;
+        this.encoder = encoder;
         int threads = conf.get(PartitionedWriteOptions.PREPARATION_THREADS);
         maxPendingInputs = conf.get(PartitionedWriteOptions.MAX_PENDING_INPUTS);
         maxPendingBytes = conf.get(PartitionedWriteOptions.MAX_PENDING_BYTES).getBytes();
@@ -120,18 +148,17 @@ final class PartitionedKafkaProduceBackend implements AutoCloseable {
                         && maxOutputBytes < maxPendingBytes - maxDecodedBytes
                         && maxTargets > 0,
                 "Kafka partitioned write limits must be positive and fit the pending budget.");
-        encoder =
-                new KafkaPartitionedLogEncoder(
-                        service.getReplicaManager().getArrowBufferAllocator(),
-                        service.getReplicaManager().getMemorySegmentPool());
-        workers =
-                new ThreadPoolExecutor(
-                        threads,
-                        threads,
-                        0L,
-                        TimeUnit.MILLISECONDS,
-                        new ArrayBlockingQueue<>(maxPendingInputs),
-                        new ExecutorThreadFactory("kafka-partitioned-prepare"));
+        workers = new ThreadPoolExecutor[threads];
+        for (int i = 0; i < threads; i++) {
+            workers[i] =
+                    new ThreadPoolExecutor(
+                            1,
+                            1,
+                            0L,
+                            TimeUnit.MILLISECONDS,
+                            new ArrayBlockingQueue<>(maxPendingInputs),
+                            new ExecutorThreadFactory("kafka-partitioned-prepare-" + i));
+        }
         deadlines =
                 new ScheduledThreadPoolExecutor(
                         1, new ExecutorThreadFactory("kafka-partitioned-deadline"));
@@ -164,17 +191,14 @@ final class PartitionedKafkaProduceBackend implements AutoCloseable {
                                 acks,
                                 deadlineNanos,
                                 reservation);
+                queues.computeIfAbsent(task.logicalPartition, ignored -> new ArrayDeque<>())
+                        .addLast(task);
                 admitted.add(task);
                 reservedBytes += reservation;
             }
             // Copy while the caller still owns the Kafka network frame.
             task.records = copyRecords(input.records());
-            task.timer =
-                    deadlines.schedule(
-                            task::expire,
-                            Math.max(0L, deadlineNanos - System.nanoTime()),
-                            TimeUnit.NANOSECONDS);
-            workers.execute(task);
+            task.enqueueWhenReady();
             return task.result;
         } catch (Exception failure) {
             if (task != null) {
@@ -186,6 +210,7 @@ final class PartitionedKafkaProduceBackend implements AutoCloseable {
         }
     }
 
+    /** Stops preparation and retries. Raw RPCs retain their read references until completion. */
     @Override
     public void close() throws Exception {
         List<WriteTask> pending;
@@ -197,51 +222,121 @@ final class PartitionedKafkaProduceBackend implements AutoCloseable {
             pending = new ArrayList<>(admitted);
         }
         for (WriteTask task : pending) {
-            task.result.complete(
-                    failedPartition(task.partitionId, new RejectedExecutionException("Closing.")));
-        }
-        for (Runnable queued : workers.shutdownNow()) {
-            ((WriteTask) queued).releasePreparation();
-        }
-        if (!workers.awaitTermination(30, TimeUnit.SECONDS)) {
-            throw new IllegalStateException("Kafka preparation workers did not stop.");
+            task.abort(new RejectedExecutionException("Closing."));
         }
         deadlines.shutdownNow();
+        for (ThreadPoolExecutor worker : workers) {
+            for (Runnable queued : worker.shutdownNow()) {
+                ((WriteTask) queued).releasePreparation();
+            }
+        }
+        for (ThreadPoolExecutor worker : workers) {
+            if (!worker.awaitTermination(30, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("Kafka preparation worker did not stop.");
+            }
+        }
         encoder.close();
         // The TabletServer stops forwarding, closes its shared RPC client, then drains native
         // payload readers before closing Arrow/memory pools. This handler does not own the client.
     }
 
-    private Map<String, PartitionMetadata> resolvePartitions(
-            TablePath path, Collection<String> names) {
-        List<PhysicalTablePath> paths = new ArrayList<>();
-        for (String name : names) {
-            paths.add(PhysicalTablePath.of(path, name));
-        }
-        Map<String, PartitionMetadata> resolved = new HashMap<>();
-        try {
-            for (PartitionMetadata metadata : service.getPartitionsForWrite(paths)) {
-                resolved.put(metadata.getPartitionName(), metadata);
-            }
-        } catch (PartitionNotExistException failure) {
-            throw failure;
-        } catch (RuntimeException failure) {
-            throw new NetworkException("Could not resolve partition metadata.", failure);
-        }
-        return resolved;
+    /** Metadata lookups performed on the preparation stripe, including during a retry. */
+    interface Routing {
+        /** Loads the table descriptor used to validate and encode this batch. */
+        TableInfo resolveTable(TablePath path);
+
+        /** Returns the latest available physical partition metadata for the requested names. */
+        Map<String, PartitionMetadata> resolvePartitions(TablePath path, Collection<String> names);
+
+        /** Resolves the leader's internal RPC endpoint. */
+        ServerNode resolveNode(int leaderId);
+
+        /** Checks that the table still has the expected identity and Kafka is enabled. */
+        void verifyTable(TablePath path, long tableId);
     }
 
-    private TableInfo resolveTable(TablePath path) {
-        try {
-            return service.getTableInfoForWrite(path);
-        } catch (TableNotExistException failure) {
-            throw failure;
-        } catch (Exception failure) {
-            throw new NetworkException("Could not resolve table metadata.", failure);
+    private static final class TabletRouting implements Routing {
+        private final TabletService service;
+
+        private TabletRouting(TabletService service) {
+            this.service = service;
+        }
+
+        @Override
+        public ServerNode resolveNode(int leaderId) {
+            return service.getMetadataCache()
+                    .getTabletServer(leaderId, service.getInternalListenerName())
+                    .orElseThrow(
+                            () -> new LeaderNotAvailableException("No internal leader endpoint."));
+        }
+
+        @Override
+        public void verifyTable(TablePath path, long tableId) {
+            MetadataView.Table table =
+                    service.getMetadataCache()
+                            .getMetadataView(service.getInternalListenerName(), ignored -> true)
+                            .getTable(path)
+                            .orElseThrow(
+                                    () -> new TableNotExistException("Kafka mapping disappeared."));
+            if (table.getTableId() != tableId || !table.isKafkaEnabled()) {
+                throw new TableNotExistException("Kafka mapping is no longer enabled.");
+            }
+        }
+
+        @Override
+        public Map<String, PartitionMetadata> resolvePartitions(
+                TablePath path, Collection<String> names) {
+            List<PhysicalTablePath> paths = new ArrayList<>();
+            for (String name : names) {
+                paths.add(PhysicalTablePath.of(path, name));
+            }
+            Map<String, PartitionMetadata> resolved = new HashMap<>();
+            try {
+                for (PartitionMetadata metadata : service.getPartitionsForWrite(paths)) {
+                    resolved.put(metadata.getPartitionName(), metadata);
+                }
+            } catch (PartitionNotExistException failure) {
+                throw failure;
+            } catch (RuntimeException failure) {
+                throw new NetworkException("Could not resolve partition metadata.", failure);
+            }
+            return resolved;
+        }
+
+        @Override
+        public TableInfo resolveTable(TablePath path) {
+            try {
+                return service.getTableInfoForWrite(path);
+            } catch (TableNotExistException failure) {
+                throw failure;
+            } catch (Exception failure) {
+                throw new NetworkException("Could not resolve table metadata.", failure);
+            }
         }
     }
 
     private final class WriteTask implements Runnable {
+        private final ThreadPoolExecutor worker;
+        private final TableBucket logicalPartition;
+
+        @GuardedBy("lock")
+        private boolean ready;
+
+        @GuardedBy("lock")
+        private boolean submitted;
+        // One reference per unsettled bucket survives across attempts. Workers and native RPCs
+        // take independent references while reading, even if the logical result has timed out.
+        @GuardedBy("this")
+        private final Map<TableBucket, Payload> pending = new LinkedHashMap<>();
+
+        @GuardedBy("this")
+        private int responsesRemaining;
+
+        @GuardedBy("this")
+        private ScheduledFuture<?> retry;
+
+        private int retries;
+        private PartitionResult lastRoutingError;
         private final TablePath path;
         private final long tableId;
         private final int partitionId;
@@ -267,171 +362,345 @@ final class PartitionedKafkaProduceBackend implements AutoCloseable {
                 short acks,
                 long deadlineNanos,
                 long reservation) {
+            this.worker =
+                    workers[
+                            Math.floorMod(
+                                    Long.hashCode(tableId) * 31 + partitionId, workers.length)];
+            this.logicalPartition = new TableBucket(tableId, partitionId);
             this.path = path;
             this.tableId = tableId;
             this.partitionId = partitionId;
             this.acks = acks;
             this.deadlineNanos = deadlineNanos;
             this.reservation = reservation;
+            result.whenComplete(
+                    (ignored, failure) -> {
+                        releasePending();
+                        advanceQueue();
+                    });
+        }
+
+        private void enqueueWhenReady() throws TimeoutException {
+            synchronized (lock) {
+                ensureActive();
+                if (closed) {
+                    throw new RejectedExecutionException("Kafka forwarding is closing.");
+                }
+                timer =
+                        deadlines.schedule(
+                                this::expire,
+                                Math.max(0L, deadlineNanos - System.nanoTime()),
+                                TimeUnit.NANOSECONDS);
+                ready = true;
+                if (queues.get(logicalPartition).getFirst() == this) {
+                    submit();
+                }
+            }
+        }
+
+        @GuardedBy("lock")
+        private void submit() {
+            worker.execute(this);
+            submitted = true;
+        }
+
+        private void advanceQueue() {
+            synchronized (lock) {
+                Deque<WriteTask> queue = queues.get(logicalPartition);
+                boolean first = queue.getFirst() == this;
+                queue.remove(this);
+                if (ready && !submitted) {
+                    releasePreparation();
+                }
+                if (queue.isEmpty()) {
+                    queues.remove(logicalPartition);
+                } else if (first && !closed && queue.getFirst().ready) {
+                    queue.getFirst().submit();
+                }
+            }
         }
 
         @Override
         public void run() {
-            List<EncodedTarget> unsubmitted = new ArrayList<>();
+            List<Payload> batch = new ArrayList<>();
             try {
                 synchronized (executionLock) {
                     executingThread = Thread.currentThread();
                 }
                 ensureActive();
-                TableInfo table = resolveTable(path);
+                boolean retrying = preparationReleased.get();
+                if (retrying) {
+                    synchronized (this) {
+                        for (Payload payload : pending.values()) {
+                            batch.add(payload.retain());
+                        }
+                    }
+                } else {
+                    prepare(batch);
+                }
                 ensureActive();
-                if (table.getTableId() != tableId
-                        || !KafkaTableSchema.isEnabled(table.toTableDescriptor())) {
-                    throw new TableNotExistException("Kafka table identity or enablement changed.");
-                }
-                unsubmitted.addAll(
-                        encoder.encode(
-                                partitionId,
-                                records,
-                                table,
-                                names -> {
-                                    Map<String, PartitionMetadata> resolved =
-                                            resolvePartitions(path, names);
-                                    try {
-                                        ensureActive();
-                                    } catch (TimeoutException expired) {
-                                        throw new CompletionException(expired);
-                                    }
-                                    return resolved;
-                                },
-                                maxTargets,
-                                maxOutputBytes,
-                                maxDecodedBytes));
-                ensureActive();
-                // Resolve every endpoint before dispatch, so a missing route cannot append a
-                // prefix.
-                Map<ServerNode, List<EncodedTarget>> groups = new LinkedHashMap<>();
-                for (EncodedTarget target : unsubmitted) {
-                    if (!target.leaderId().isPresent()) {
-                        throw new LeaderNotAvailableException("Partition bucket has no leader.");
+                Map<ServerNode, List<Payload>> groups;
+                try {
+                    groups = groupByLeader(batch, retrying);
+                } catch (LeaderNotAvailableException missingLeader) {
+                    if (retrying) {
+                        retryOrFinish(failedPartition(partitionId, missingLeader));
+                        return;
                     }
-                    ServerNode node =
-                            service.getMetadataCache()
-                                    .getTabletServer(
-                                            target.leaderId().getAsInt(),
-                                            service.getInternalListenerName())
-                                    .orElseThrow(
-                                            () ->
-                                                    new LeaderNotAvailableException(
-                                                            "No internal leader endpoint."));
-                    groups.computeIfAbsent(node, ignored -> new ArrayList<>()).add(target);
+                    throw missingLeader;
                 }
-                // Recheck enablement/identity after slow preparation; never send to a recreated
-                // table.
-                org.apache.fluss.server.metadata.MetadataView.Table visible =
-                        service.getMetadataCache()
-                                .getMetadataView(service.getInternalListenerName(), ignored -> true)
-                                .getTable(path)
-                                .orElseThrow(
-                                        () ->
-                                                new TableNotExistException(
-                                                        "Kafka mapping disappeared."));
-                if (visible.getTableId() != tableId || !visible.isKafkaEnabled()) {
-                    throw new TableNotExistException("Kafka mapping is no longer enabled.");
-                }
-                InternalLogWriteClient forwarding = service.getInternalLogWriteClient();
-                Map<ServerNode, ProduceLogRequest> requests = new LinkedHashMap<>();
-                Map<ServerNode, Set<TableBucket>> expectedByNode = new HashMap<>();
-                for (Map.Entry<ServerNode, List<EncodedTarget>> group : groups.entrySet()) {
-                    ensureActive();
-                    ProduceLogRequest request =
-                            new ProduceLogRequest()
-                                    .setTableId(tableId)
-                                    .setAcks(acks)
-                                    .setTimeoutMs(remainingMillis());
-                    List<EncodedTarget> targets = group.getValue();
-                    Set<TableBucket> expected = new HashSet<>();
-                    for (EncodedTarget target : targets) {
-                        MemoryLogRecords encoded = target.encodedRecords().records();
-                        request.addBucketsReq()
-                                .setPartitionId(target.tableBucket().getPartitionId())
-                                .setBucketId(target.tableBucket().getBucket())
-                                .setRoutingBucketCount(target.routingBucketCount())
-                                .setRecordsBytesView(
-                                        new MemorySegmentBytesView(
-                                                encoded.getMemorySegment(),
-                                                encoded.getPosition(),
-                                                encoded.sizeInBytes()));
-                        expected.add(target.tableBucket());
-                    }
-                    if ((long) request.totalSize() + 32 > maxRequestBytes) {
-                        throw new RecordTooLargeException(
-                                "Native forwarding frame exceeds the request limit.");
-                    }
-                    requests.put(group.getKey(), request);
-                    expectedByNode.put(group.getKey(), expected);
-                }
-                List<CompletableFuture<PartitionResult>> responses = new ArrayList<>();
-                for (Map.Entry<ServerNode, List<EncodedTarget>> group : groups.entrySet()) {
-                    ensureActive();
-                    List<EncodedTarget> targets = group.getValue();
-                    ProduceLogRequest request = requests.get(group.getKey());
-                    Set<TableBucket> expected = expectedByNode.get(group.getKey());
-                    readers.incrementAndGet();
-                    unsubmitted.removeAll(targets);
-                    AtomicBoolean released = new AtomicBoolean();
-                    Runnable releasePayload =
-                            () -> {
-                                if (released.compareAndSet(false, true)) {
-                                    try {
-                                        IOUtils.closeAllQuietly(targets);
-                                    } finally {
-                                        releaseReader();
-                                    }
-                                }
-                            };
-                    CompletableFuture<ProduceLogResponse> response;
-                    try {
-                        response =
-                                forwarding.produceLog(
-                                        group.getKey(), request, deadlineNanos, releasePayload);
-                    } catch (Exception failure) {
-                        releasePayload.run();
-                        throw failure;
-                    }
-                    responses.add(
-                            response.handle(
-                                    (value, failure) ->
-                                            failure != null
-                                                    ? failedPartition(partitionId, failure)
-                                                    : validateResponse(
-                                                            partitionId,
-                                                            tableId,
-                                                            expected,
-                                                            value)));
-                }
-                FutureUtils.combineAll(responses)
-                        .whenComplete(
-                                (values, failure) -> {
-                                    if (failure != null) {
-                                        result.complete(failedPartition(partitionId, failure));
-                                    } else {
-                                        result.complete(aggregate(partitionId, values));
-                                    }
-                                });
+                routing.verifyTable(path, tableId);
+                dispatch(groups);
             } catch (Exception failure) {
                 result.complete(failedPartition(partitionId, failure));
             } finally {
-                try {
-                    IOUtils.closeAllQuietly(unsubmitted);
-                } finally {
-                    synchronized (executionLock) {
-                        // A deadline must never interrupt this worker after it starts another
-                        // task. Clear this task's interrupt before releasing the binding.
-                        Thread.interrupted();
-                        executingThread = null;
+                batch.forEach(Payload::release);
+                synchronized (executionLock) {
+                    // Never interrupt this worker after it has started the next task.
+                    Thread.interrupted();
+                    executingThread = null;
+                }
+                releasePreparation();
+            }
+        }
+
+        private void prepare(List<Payload> batch) throws Exception {
+            TableInfo table = routing.resolveTable(path);
+            ensureActive();
+            if (table.getTableId() != tableId
+                    || !KafkaTableSchema.isEnabled(table.toTableDescriptor())) {
+                throw new TableNotExistException("Kafka table identity or enablement changed.");
+            }
+            if (partitionId < 0 || partitionId >= table.getNumBuckets()) {
+                throw new UnknownTableOrBucketException(
+                        "Kafka partition is outside the table bucket range.");
+            }
+            List<EncodedTarget> encoded =
+                    encoder.encode(
+                            partitionId,
+                            records,
+                            table,
+                            names -> {
+                                Map<String, PartitionMetadata> partitions =
+                                        routing.resolvePartitions(path, names);
+                                try {
+                                    ensureActive();
+                                } catch (TimeoutException expired) {
+                                    throw new CompletionException(expired);
+                                }
+                                return partitions;
+                            },
+                            maxTargets,
+                            maxOutputBytes,
+                            maxDecodedBytes);
+            for (EncodedTarget target : encoded) {
+                batch.add(new Payload(target));
+            }
+            synchronized (this) {
+                ensureActive();
+                for (Payload payload : batch) {
+                    pending.put(payload.target.tableBucket(), payload.retain());
+                }
+            }
+        }
+
+        private Map<ServerNode, List<Payload>> groupByLeader(List<Payload> batch, boolean refresh) {
+            Map<String, PartitionMetadata> partitions = Collections.emptyMap();
+            if (refresh) {
+                List<String> names = new ArrayList<>(batch.size());
+                for (Payload payload : batch) {
+                    names.add(payload.target.partitionName());
+                }
+                partitions = routing.resolvePartitions(path, names);
+            }
+            Map<ServerNode, List<Payload>> groups = new LinkedHashMap<>();
+            for (Payload payload : batch) {
+                EncodedTarget target = payload.target;
+                OptionalInt leader =
+                        refresh
+                                ? target.refreshedLeader(partitions.get(target.partitionName()))
+                                : target.leaderId();
+                if (!leader.isPresent()) {
+                    throw new LeaderNotAvailableException("Partition bucket has no leader.");
+                }
+                ServerNode node = routing.resolveNode(leader.getAsInt());
+                groups.computeIfAbsent(node, ignored -> new ArrayList<>()).add(payload);
+            }
+            return groups;
+        }
+
+        private void dispatch(Map<ServerNode, List<Payload>> groups) throws TimeoutException {
+            Map<ServerNode, ProduceLogRequest> requests = new LinkedHashMap<>();
+            // Validate every frame before submitting any part of this attempt.
+            for (Map.Entry<ServerNode, List<Payload>> group : groups.entrySet()) {
+                ProduceLogRequest request =
+                        new ProduceLogRequest()
+                                .setTableId(tableId)
+                                .setAcks(acks)
+                                .setTimeoutMs(remainingMillis());
+                for (Payload payload : group.getValue()) {
+                    EncodedTarget target = payload.target;
+                    MemoryLogRecords encoded = target.encodedRecords().records();
+                    request.addBucketsReq()
+                            .setPartitionId(target.tableBucket().getPartitionId())
+                            .setBucketId(target.tableBucket().getBucket())
+                            .setRoutingBucketCount(target.routingBucketCount())
+                            .setRecordsBytesView(
+                                    new MemorySegmentBytesView(
+                                            encoded.getMemorySegment(),
+                                            encoded.getPosition(),
+                                            encoded.sizeInBytes()));
+                }
+                if ((long) request.totalSize() + 32 > maxRequestBytes) {
+                    throw new RecordTooLargeException(
+                            "Native forwarding frame exceeds the request limit.");
+                }
+                requests.put(group.getKey(), request);
+            }
+            synchronized (this) {
+                responsesRemaining = groups.size();
+            }
+            InternalLogWriteClient client = forwarding.get();
+            for (Map.Entry<ServerNode, List<Payload>> group : groups.entrySet()) {
+                send(client, group.getKey(), requests.get(group.getKey()), group.getValue());
+            }
+        }
+
+        private void send(
+                InternalLogWriteClient client,
+                ServerNode node,
+                ProduceLogRequest request,
+                List<Payload> targets)
+                throws TimeoutException {
+            ensureActive();
+            Set<TableBucket> expected = new HashSet<>();
+            for (Payload payload : targets) {
+                expected.add(payload.target.tableBucket());
+                payload.retain();
+            }
+            AtomicBoolean released = new AtomicBoolean();
+            Runnable releasePayload =
+                    () -> {
+                        if (released.compareAndSet(false, true)) {
+                            targets.forEach(Payload::release);
+                        }
+                    };
+            CompletableFuture<ProduceLogResponse> response;
+            try {
+                response = client.produceLog(node, request, deadlineNanos, releasePayload);
+            } catch (RuntimeException failure) {
+                releasePayload.run();
+                throw failure;
+            }
+            response.whenComplete(
+                    (value, failure) -> {
+                        if (failure != null) {
+                            result.complete(failedPartition(partitionId, failure));
+                            return;
+                        }
+                        try {
+                            onResponse(validateResponse(tableId, expected, value));
+                        } catch (RuntimeException invalid) {
+                            result.complete(failedPartition(partitionId, invalid));
+                        }
+                    });
+        }
+
+        private synchronized void onResponse(Map<TableBucket, PbProduceLogRespForBucket> outcomes) {
+            if (result.isDone()) {
+                return;
+            }
+            List<PartitionResult> terminal = new ArrayList<>();
+            for (Map.Entry<TableBucket, PbProduceLogRespForBucket> entry : outcomes.entrySet()) {
+                PbProduceLogRespForBucket bucket = entry.getValue();
+                PartitionResult outcome = partitionResult(partitionId, bucket);
+                if (outcome.error() == Errors.NONE) {
+                    pending.remove(entry.getKey()).release();
+                } else if ((outcome.error() == Errors.NOT_LEADER_OR_FOLLOWER
+                                || outcome.error() == Errors.LEADER_NOT_AVAILABLE)
+                        && definitelyUnwritten(bucket)) {
+                    lastRoutingError = outcome;
+                } else {
+                    terminal.add(outcome);
+                }
+            }
+            if (!terminal.isEmpty()) {
+                result.complete(aggregate(partitionId, terminal));
+            } else if (--responsesRemaining == 0) {
+                if (pending.isEmpty()) {
+                    result.complete(new PartitionResult(partitionId, Errors.NONE, -1L, null));
+                } else {
+                    retryOrFinish(lastRoutingError);
+                }
+            }
+        }
+
+        private boolean definitelyUnwritten(PbProduceLogRespForBucket bucket) {
+            // A leader can step down after append while waiting for acks=all. Older servers
+            // omit the offset on every error; only synchronous acknowledgments exclude that case.
+            return bucket.hasBaseOffset() ? bucket.getBaseOffset() == -1 : acks != -1;
+        }
+
+        private synchronized void retryOrFinish(PartitionResult routingError) {
+            if (result.isDone()) {
+                return;
+            }
+            if (retries == MAX_RETRIES) {
+                result.complete(routingError);
+                return;
+            }
+            long delayMs = INITIAL_BACKOFF_MS << retries++;
+            if (deadlineNanos - System.nanoTime() <= TimeUnit.MILLISECONDS.toNanos(delayMs)) {
+                result.complete(
+                        failedPartition(
+                                partitionId,
+                                new TimeoutException(
+                                        "Insufficient time for Kafka routing retry.")));
+                return;
+            }
+            retry =
+                    deadlines.schedule(
+                            () -> {
+                                try {
+                                    ensureActive();
+                                    worker.execute(this);
+                                } catch (Exception failure) {
+                                    result.complete(failedPartition(partitionId, failure));
+                                }
+                            },
+                            delayMs,
+                            TimeUnit.MILLISECONDS);
+        }
+
+        private synchronized void releasePending() {
+            if (retry != null) {
+                retry.cancel(false);
+            }
+            pending.values().forEach(Payload::release);
+            pending.clear();
+        }
+
+        private final class Payload {
+            private final EncodedTarget target;
+            private final AtomicInteger references = new AtomicInteger(1);
+
+            private Payload(EncodedTarget target) {
+                this.target = target;
+                readers.incrementAndGet();
+            }
+
+            private Payload retain() {
+                references.incrementAndGet();
+                return this;
+            }
+
+            private void release() {
+                if (references.decrementAndGet() == 0) {
+                    try {
+                        target.close();
+                    } finally {
+                        releaseReader();
                     }
-                    releasePreparation();
                 }
             }
         }
@@ -455,13 +724,12 @@ final class PartitionedKafkaProduceBackend implements AutoCloseable {
         }
 
         private void expire() {
-            if (!result.complete(
-                    failedPartition(
-                            partitionId,
-                            new TimeoutException("Kafka Produce deadline expired.")))) {
-                return;
-            }
-            if (workers.remove(this)) {
+            abort(new TimeoutException("Kafka Produce deadline expired."));
+        }
+
+        private void abort(Exception failure) {
+            result.complete(failedPartition(partitionId, failure));
+            if (worker.remove(this)) {
                 releasePreparation();
             } else {
                 synchronized (executionLock) {
@@ -495,40 +763,36 @@ final class PartitionedKafkaProduceBackend implements AutoCloseable {
         }
     }
 
-    static PartitionResult validateResponse(
-            int partitionId, long tableId, Set<TableBucket> expected, ProduceLogResponse response) {
-        Set<TableBucket> unseen = new HashSet<>(expected);
-        List<PartitionResult> values = new ArrayList<>();
+    static Map<TableBucket, PbProduceLogRespForBucket> validateResponse(
+            long tableId, Set<TableBucket> expected, ProduceLogResponse response) {
+        Map<TableBucket, PbProduceLogRespForBucket> values = new LinkedHashMap<>();
         for (PbProduceLogRespForBucket bucket : response.getBucketsRespsList()) {
             TableBucket identity =
                     new TableBucket(
                             tableId,
                             bucket.hasPartitionId() ? bucket.getPartitionId() : null,
                             bucket.getBucketId());
-            if (!unseen.remove(identity)) {
-                return failedPartition(
-                        partitionId,
-                        new IllegalStateException("Unexpected or duplicate ProduceLog bucket."));
+            if (!expected.contains(identity) || values.put(identity, bucket) != null) {
+                throw new IllegalStateException("Unexpected or duplicate ProduceLog bucket.");
             }
-            Errors error =
-                    bucket.hasErrorCode()
-                            ? KafkaErrorMapper.toKafkaError(
-                                    org.apache.fluss.rpc.protocol.Errors.forCode(
-                                            bucket.getErrorCode()))
-                            : Errors.NONE;
-            values.add(
-                    new PartitionResult(
-                            partitionId,
-                            error,
-                            -1L,
-                            bucket.hasErrorMessage() ? bucket.getErrorMessage() : null));
         }
-        if (!unseen.isEmpty()) {
-            return failedPartition(
-                    partitionId,
-                    new IllegalStateException("ProduceLog response omitted a bucket."));
+        if (values.size() != expected.size()) {
+            throw new IllegalStateException("ProduceLog response omitted a bucket.");
         }
-        return aggregate(partitionId, values);
+        return values;
+    }
+
+    static PartitionResult partitionResult(int partitionId, PbProduceLogRespForBucket bucket) {
+        Errors error =
+                bucket.hasErrorCode()
+                        ? KafkaErrorMapper.toKafkaError(
+                                org.apache.fluss.rpc.protocol.Errors.forCode(bucket.getErrorCode()))
+                        : Errors.NONE;
+        return new PartitionResult(
+                partitionId,
+                error,
+                -1L,
+                bucket.hasErrorMessage() ? bucket.getErrorMessage() : null);
     }
 
     static PartitionResult aggregate(int partitionId, Collection<PartitionResult> values) {

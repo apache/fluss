@@ -30,7 +30,6 @@ import org.apache.fluss.utils.PartitionUtils;
 
 import javax.annotation.concurrent.ThreadSafe;
 
-import java.math.BigDecimal;
 import java.util.function.Function;
 
 import static org.apache.fluss.utils.DateTimeUtils.timestampToMicros;
@@ -83,41 +82,23 @@ final class KafkaPartitionExtractor {
                             target);
                     return bytes;
                 };
+            case BOOLEAN:
             case TINYINT:
-                return value ->
-                        value instanceof Number
-                                ? decimal(value).byteValueExact()
-                                : parse(value, root);
             case SMALLINT:
-                return value ->
-                        value instanceof Number
-                                ? decimal(value).shortValueExact()
-                                : parse(value, root);
             case INTEGER:
-                return value -> {
-                    if (value instanceof Integer) {
-                        return value;
-                    }
-                    return value instanceof Number
-                            ? decimal(value).intValueExact()
-                            : parse(value, root);
-                };
-            case BIGINT:
-                return value -> {
-                    if (value instanceof Integer || value instanceof Long) {
-                        return ((Number) value).longValue();
-                    }
-                    return value instanceof Number
-                            ? decimal(value).longValueExact()
-                            : parse(value, root);
-                };
             case DATE:
-                return value -> value instanceof Integer ? value : parse(value, root);
+                return value -> value instanceof String ? parse(value, root) : value;
+            case BIGINT:
+                return value ->
+                        value instanceof Number ? ((Number) value).longValue() : parse(value, root);
             case TIME_WITHOUT_TIME_ZONE:
                 int millisPerUnit =
                         (int) Math.pow(10, Math.max(0, 3 - DataTypeChecks.getPrecision(target)));
                 return value -> {
-                    int time = (Integer) parse(value, root);
+                    int time =
+                            value instanceof Integer
+                                    ? (Integer) value
+                                    : (Integer) parse(value, root);
                     return time - time % millisPerUnit;
                 };
             case TIMESTAMP_WITHOUT_TIME_ZONE:
@@ -126,6 +107,9 @@ final class KafkaPartitionExtractor {
             case FLOAT:
             case DOUBLE:
                 return value -> {
+                    if (value instanceof Number) {
+                        return value;
+                    }
                     Number number = (Number) parse(value, root);
                     checkArgument(
                             Double.isFinite(number.doubleValue())
@@ -145,26 +129,26 @@ final class KafkaPartitionExtractor {
         return PartitionUtils.parseValueOfType(value.toString(), root);
     }
 
-    private static BigDecimal decimal(Object number) {
-        return number instanceof BigDecimal
-                ? (BigDecimal) number
-                : new BigDecimal(number.toString());
-    }
-
     private static Function<Object, Object> timestampConverter(DataTypeRoot root, int precision) {
         int nanosPerUnit = (int) Math.pow(10, 9 - precision);
         return value -> {
             long millis;
             int nanos;
             if (root == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE) {
-                TimestampNtz timestamp = (TimestampNtz) parse(value, root);
+                TimestampNtz timestamp =
+                        value instanceof TimestampNtz
+                                ? (TimestampNtz) value
+                                : (TimestampNtz) parse(value, root);
                 millis = timestamp.getMillisecond();
                 nanos = timestamp.getNanoOfMillisecond();
-            } else if (value instanceof Number) {
-                millis = value instanceof Long ? (Long) value : decimal(value).longValueExact();
+            } else if (value instanceof Long) {
+                millis = (Long) value;
                 nanos = 0;
             } else {
-                TimestampLtz timestamp = (TimestampLtz) parse(value, root);
+                TimestampLtz timestamp =
+                        value instanceof TimestampLtz
+                                ? (TimestampLtz) value
+                                : (TimestampLtz) parse(value, root);
                 millis = timestamp.getEpochMillisecond();
                 nanos = timestamp.getNanoOfMillisecond();
             }

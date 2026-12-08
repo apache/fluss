@@ -2537,22 +2537,11 @@ public class ConfigOptions {
                     .defaultValue(false)
                     .withDescription("Whether to expose this Arrow log table as a Kafka topic.");
 
-    public static final ConfigOption<String> TABLE_KAFKA_PARTITION_MAPPING =
-            key("table.kafka.partition.mapping")
-                    .stringType()
-                    .noDefaultValue()
-                    .withDescription(
-                            "Semicolon-separated column = expression mappings for Kafka partition columns. "
-                                    + "Flat JSON reads unmapped partition columns from top-level fields. "
-                                    + "Other conversions require an expression for every partition column.");
+    /** Partition expressions use {@code table.kafka.partition.<column>.value}. */
+    public static final String TABLE_KAFKA_PARTITION_PREFIX = "table.kafka.partition.";
 
-    public static final ConfigOption<Integer> TABLE_KAFKA_INGRESS_PARTITIONS =
-            key("table.kafka.ingress.partitions")
-                    .intType()
-                    .noDefaultValue()
-                    .withDescription(
-                            "Number of logical Kafka partitions for a partitioned table, from 1 to 4096. "
-                                    + "Defaults to the table bucket count when Kafka is first enabled and remains fixed.");
+    /** Suffix of the per-column Kafka partition expression property. */
+    public static final String TABLE_KAFKA_PARTITION_VALUE_SUFFIX = ".value";
 
     public static final ConfigOption<KafkaValueConversionType> TABLE_KAFKA_CONVERT_VALUE_TYPE =
             key("table.kafka.convert.value.type")

@@ -19,9 +19,8 @@ package org.apache.fluss.kafka.transcode;
 
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.Record;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.RecordHeader;
-import org.apache.fluss.kafka.format.json.JsonKafkaFieldDecoder;
 import org.apache.fluss.metadata.kafka.partition.KafkaRecordEvalContext;
-import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.databind.JsonNode;
+import org.apache.fluss.row.GenericRow;
 
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
@@ -37,18 +36,19 @@ final class KafkaPartitionRecordContext implements KafkaRecordEvalContext {
     private final Record record;
     private final int partition;
     private final long ingestionTime;
-    private final @Nullable JsonNode valueRoot;
-    private @Nullable JsonNode keyRoot;
-    private @Nullable String keyString;
-    private @Nullable String valueString;
-    private @Nullable byte[] keyBytes;
+    private final GenericRow row;
 
     KafkaPartitionRecordContext(
-            Record record, int partition, long ingestionTime, @Nullable JsonNode valueRoot) {
+            GenericRow row, Record record, int partitionId, long ingestionTime) {
+        this.row = row;
         this.record = record;
-        this.partition = partition;
+        this.partition = partitionId;
         this.ingestionTime = ingestionTime;
-        this.valueRoot = valueRoot;
+    }
+
+    @Override
+    public GenericRow row() {
+        return row;
     }
 
     @Override
@@ -67,83 +67,23 @@ final class KafkaPartitionRecordContext implements KafkaRecordEvalContext {
     }
 
     @Override
-    public @Nullable String valueString() {
-        if (valueString == null) {
-            valueString = decodeUtf8(record.value(), "value");
-        }
-        return valueString;
-    }
-
-    @Override
-    public @Nullable String keyString() {
-        if (keyString == null) {
-            keyString = decodeUtf8(record.key(), "key");
-        }
-        return keyString;
-    }
-
-    @Override
-    public @Nullable byte[] keyBytes() {
-        if (keyBytes == null) {
-            keyBytes = KafkaRowAssembler.copyBytes(record.key());
-        }
-        return keyBytes;
-    }
-
-    @Override
-    public @Nullable Object valueJson(List<String> path) {
-        return scalar(valueRoot, path);
-    }
-
-    @Override
-    public @Nullable Object keyJson(List<String> path) {
-        if (keyRoot == null) {
-            keyRoot = JsonKafkaFieldDecoder.parseKey(record.key());
-        }
-        return scalar(keyRoot, path);
-    }
-
-    @Override
     public @Nullable String header(String name) {
         List<RecordHeader> headers = record.headers();
         for (int i = headers.size() - 1; i >= 0; i--) {
             RecordHeader header = headers.get(i);
             if (name.equals(header.name())) {
                 byte[] bytes = header.value();
-                return bytes == null ? null : decodeUtf8(ByteBuffer.wrap(bytes), "header " + name);
+                return bytes == null ? null : decodeHeader(bytes, name);
             }
         }
         return null;
     }
 
-    private static @Nullable Object scalar(@Nullable JsonNode node, List<String> path) {
-        for (String field : path) {
-            if (node == null) {
-                return null;
-            }
-            node = node.get(field);
-        }
-        if (node == null || node.isNull()) {
-            return null;
-        } else if (node.isTextual()) {
-            return node.textValue();
-        } else if (node.isNumber()) {
-            return node.numberValue();
-        } else if (node.isBoolean()) {
-            return node.booleanValue();
-        }
-        throw new KafkaRecordEncodingException(
-                "Expected a JSON scalar at $." + String.join(".", path));
-    }
-
-    private static @Nullable String decodeUtf8(@Nullable ByteBuffer bytes, String source) {
-        if (bytes == null) {
-            return null;
-        }
+    private static String decodeHeader(byte[] bytes, String name) {
         try {
-            return StandardCharsets.UTF_8.newDecoder().decode(bytes).toString();
+            return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
         } catch (CharacterCodingException e) {
-            throw new KafkaRecordEncodingException("Malformed UTF-8 in Kafka record " + source, e);
+            throw new KafkaRecordEncodingException("Malformed UTF-8 in Kafka header " + name, e);
         }
     }
 }

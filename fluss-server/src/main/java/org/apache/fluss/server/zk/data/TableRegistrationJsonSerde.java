@@ -18,7 +18,6 @@
 package org.apache.fluss.server.zk.data;
 
 import org.apache.fluss.annotation.Internal;
-import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.metadata.TableDescriptor.TableDistribution;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.core.JsonGenerator;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.databind.JsonNode;
@@ -50,7 +49,6 @@ public class TableRegistrationJsonSerde
     static final String CREATED_TIME = "created_time";
     static final String MODIFIED_TIME = "modified_time";
     static final String BUCKET_COUNT_EPOCH = "bucket_count_epoch";
-    static final String KAFKA_ROUTING_INITIALIZED = "kafka_routing_initialized";
     private static final String VERSION_KEY = "version";
     private static final int VERSION = 2;
 
@@ -118,10 +116,6 @@ public class TableRegistrationJsonSerde
         // serialize bucketCountEpoch
         generator.writeNumberField(BUCKET_COUNT_EPOCH, tableReg.bucketCountEpoch);
 
-        if (tableReg.kafkaRoutingInitialized) {
-            generator.writeBooleanField(KAFKA_ROUTING_INITIALIZED, true);
-        }
-
         generator.writeEndObject();
     }
 
@@ -154,9 +148,6 @@ public class TableRegistrationJsonSerde
         TableDistribution distribution = new TableDistribution(bucketCount, bucketKeys);
 
         Map<String, String> properties = deserializeProperties(node.get(PROPERTIES_NAME));
-        // Older registrations could store the redundant routing mode. Drop it on read so
-        // subsequent ALTERs can validate the descriptor against the current table options.
-        properties.remove("table.kafka.write.mode");
         Map<String, String> customProperties =
                 deserializeProperties(node.get(CUSTOM_PROPERTIES_NAME));
 
@@ -174,11 +165,6 @@ public class TableRegistrationJsonSerde
         // read it as 0 (the table has never been ALTERed).
         long bucketCountEpoch =
                 node.has(BUCKET_COUNT_EPOCH) ? node.get(BUCKET_COUNT_EPOCH).asLong() : 0L;
-        boolean kafkaRoutingInitialized =
-                node.has(KAFKA_ROUTING_INITIALIZED)
-                        ? node.get(KAFKA_ROUTING_INITIALIZED).asBoolean()
-                        : Boolean.parseBoolean(
-                                properties.get(ConfigOptions.TABLE_KAFKA_ENABLED.key()));
 
         return new TableRegistration(
                 tableId,
@@ -190,8 +176,7 @@ public class TableRegistrationJsonSerde
                 remoteDataDir,
                 createdTime,
                 modifiedTime,
-                bucketCountEpoch,
-                kafkaRoutingInitialized);
+                bucketCountEpoch);
     }
 
     private Map<String, String> deserializeProperties(JsonNode node) {

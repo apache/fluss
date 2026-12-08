@@ -18,12 +18,11 @@
 package org.apache.fluss.metadata.kafka.partition;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.row.InternalRow;
 
 import javax.annotation.Nullable;
 
-import java.util.List;
-
-/** Record inputs supplied by a Kafka write plan. JSON paths contain pre-parsed field names. */
+/** Record inputs supplied by a Kafka write plan. */
 @Internal
 public interface KafkaRecordEvalContext {
 
@@ -37,25 +36,8 @@ public interface KafkaRecordEvalContext {
     /** Returns the ingestion time of the batch in milliseconds. */
     long ingestionTime();
 
-    /** Returns the UTF-8 decoded value. */
-    @Nullable
-    String valueString();
-
-    /** Returns the UTF-8 decoded key. */
-    @Nullable
-    String keyString();
-
-    /** Returns the raw key. */
-    @Nullable
-    byte[] keyBytes();
-
-    /** Returns a scalar from the parsed JSON value, or null for a missing or null field. */
-    @Nullable
-    Object valueJson(List<String> path);
-
-    /** Returns a scalar from the parsed JSON key, or null for a missing or null field. */
-    @Nullable
-    Object keyJson(List<String> path);
+    /** Returns the assembled table row containing the decoded value and system columns. */
+    InternalRow row();
 
     /** Returns the last header of this name decoded as UTF-8, or null when absent. */
     @Nullable

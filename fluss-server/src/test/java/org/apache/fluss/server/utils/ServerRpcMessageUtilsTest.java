@@ -604,6 +604,30 @@ class ServerRpcMessageUtilsTest {
     }
 
     @Test
+    void testRoutingErrorsPreserveWhetherRecordsWereAppended() {
+        TableBucket first = new TableBucket(42L, 101L, 0);
+        TableBucket second = new TableBucket(42L, 102L, 0);
+        ProduceLogResultForBucket rejected =
+                new ProduceLogResultForBucket(first, Errors.NOT_LEADER_OR_FOLLOWER.toApiError());
+        // DelayedWrite keeps the append offset when leadership changes while waiting for replicas.
+        ProduceLogResultForBucket lostLeadership =
+                new ProduceLogResultForBucket(second, 0L, 1L).copy(Errors.NOT_LEADER_OR_FOLLOWER);
+        ProduceLogResponse response =
+                ServerRpcMessageUtils.makeProduceLogResponse(
+                        Arrays.asList(rejected, lostLeadership));
+        assertThat(response.getBucketsRespsList())
+                .allSatisfy(
+                        bucket -> {
+                            assertThat(bucket.getErrorCode())
+                                    .isEqualTo((int) Errors.NOT_LEADER_OR_FOLLOWER.code());
+                            assertThat(bucket.hasBaseOffset()).isTrue();
+                        });
+        assertThat(response.getBucketsRespsList())
+                .extracting(PbProduceLogRespForBucket::getBaseOffset)
+                .containsExactly(-1L, 0L);
+    }
+
+    @Test
     void testHistoricalProduceLogRequestAndResponsePreserveOriginalPartitions() {
         long tableId = 1L;
         long partitionId = 2L;

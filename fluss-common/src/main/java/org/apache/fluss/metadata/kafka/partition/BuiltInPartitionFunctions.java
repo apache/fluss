@@ -20,10 +20,9 @@ package org.apache.fluss.metadata.kafka.partition;
 import org.apache.fluss.config.KafkaValueConversionType;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.metadata.kafka.partition.KafkaPartitionFunction.BoundCall;
-import org.apache.fluss.metadata.kafka.partition.KafkaPartitionFunction.Evaluator;
 import org.apache.fluss.metadata.kafka.partition.KafkaPartitionFunction.Type;
+import org.apache.fluss.row.TimestampLtz;
 
-import java.math.BigDecimal;
 import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -31,17 +30,13 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoField;
 import java.time.temporal.TemporalAccessor;
-import java.util.Arrays;
-import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.function.Consumer;
 import java.util.function.Function;
-import java.util.regex.Pattern;
 
 /** Built-in binders validate once and capture constants in the compiled call. */
 final class BuiltInPartitionFunctions implements KafkaPartitionFunction {
-    private static final Pattern JSON_FIELD = Pattern.compile("[\\p{L}_][\\p{L}\\p{N}_]*");
     private final String name;
     private final int minArgs;
     private final int maxArgs;
@@ -55,29 +50,6 @@ final class BuiltInPartitionFunctions implements KafkaPartitionFunction {
     }
 
     static void register(Consumer<KafkaPartitionFunction> registry) {
-        registry.accept(
-                new BuiltInPartitionFunctions(
-                        "value.json",
-                        1,
-                        1,
-                        (args, type, zone) -> {
-                            if (type != KafkaValueConversionType.PARSE_JSON) {
-                                throw invalid("value.json requires parse_json value conversion");
-                            }
-                            List<String> path = jsonPath(args.get(0));
-                            return new BoundCall(
-                                    Type.JSON, ignored -> record -> record.valueJson(path));
-                        }));
-        registry.accept(
-                new BuiltInPartitionFunctions(
-                        "key.json",
-                        1,
-                        1,
-                        (args, type, zone) -> {
-                            List<String> path = jsonPath(args.get(0));
-                            return new BoundCall(
-                                    Type.JSON, ignored -> record -> record.keyJson(path));
-                        }));
         registry.accept(
                 new BuiltInPartitionFunctions(
                         "header",
@@ -101,13 +73,13 @@ final class BuiltInPartitionFunctions implements KafkaPartitionFunction {
                         1,
                         2,
                         (args, type, zone) -> {
-                            requireType(args.get(0), Type.BIGINT);
+                            requireTimestamp(args.get(0));
                             ZoneId tz = zone(args, 1, zone);
                             return unary(
                                     Type.DATE,
                                     value ->
                                             Math.toIntExact(
-                                                    Instant.ofEpochMilli(integer(value))
+                                                    instant(value)
                                                             .atZone(tz)
                                                             .toLocalDate()
                                                             .toEpochDay()));
@@ -134,42 +106,8 @@ final class BuiltInPartitionFunctions implements KafkaPartitionFunction {
                                     });
                         }));
 
-        registry.accept(
-                new BuiltInPartitionFunctions(
-                        "coalesce", 2, Integer.MAX_VALUE, (args, type, zone) -> coalesce(args)));
         registry.accept(stringFunction("lower", s -> s.toLowerCase(Locale.ROOT)));
         registry.accept(stringFunction("upper", s -> s.toUpperCase(Locale.ROOT)));
-        registry.accept(stringFunction("trim", String::trim));
-        registry.accept(
-                new BuiltInPartitionFunctions(
-                        "substring", 2, 3, (args, type, zone) -> substring(args)));
-        registry.accept(
-                new BuiltInPartitionFunctions(
-                        "mod",
-                        2,
-                        2,
-                        (args, type, zone) -> {
-                            requireType(args.get(0), Type.BIGINT);
-                            int divisor = divisor(args.get(1));
-                            return unary(
-                                    Type.INT, v -> (int) Math.floorMod(integer(v), (long) divisor));
-                        }));
-        registry.accept(
-                new BuiltInPartitionFunctions(
-                        "hash_mod",
-                        2,
-                        2,
-                        (args, type, zone) -> {
-                            int divisor = divisor(args.get(1));
-                            return unary(
-                                    Type.INT,
-                                    v ->
-                                            Math.floorMod(
-                                                    v instanceof byte[]
-                                                            ? Arrays.hashCode((byte[]) v)
-                                                            : v.hashCode(),
-                                                    divisor));
-                        }));
     }
 
     @Override
@@ -217,15 +155,19 @@ final class BuiltInPartitionFunctions implements KafkaPartitionFunction {
 
     private static BoundCall format(
             List<KafkaPartitionExpression> args, ZoneId zone, boolean seconds) {
-        requireType(args.get(0), Type.BIGINT);
+        if (seconds) {
+            requireType(args.get(0), Type.BIGINT);
+        } else {
+            requireTimestamp(args.get(0));
+        }
         DateTimeFormatter format = formatter(args, zone);
         return unary(
                 Type.STRING,
                 v ->
                         format.format(
                                 seconds
-                                        ? Instant.ofEpochSecond(integer(v))
-                                        : Instant.ofEpochMilli(integer(v))));
+                                        ? Instant.ofEpochSecond(((Number) v).longValue())
+                                        : instant(v)));
     }
 
     private static DateTimeFormatter formatter(
@@ -239,115 +181,10 @@ final class BuiltInPartitionFunctions implements KafkaPartitionFunction {
         return args.size() == position ? defaultZone : ZoneId.of(stringLiteral(args.get(position)));
     }
 
-    private static BoundCall substring(List<KafkaPartitionExpression> args) {
-        requireType(args.get(0), Type.STRING);
-        for (int i = 1; i < args.size(); i++) {
-            requireType(args.get(i), Type.INT);
-        }
-        return new BoundCall(
-                Type.STRING,
-                compiled ->
-                        record -> {
-                            String s = (String) compiled.get(0).eval(record);
-                            Object start = compiled.get(1).eval(record);
-                            Object length =
-                                    compiled.size() == 3
-                                            ? compiled.get(2).eval(record)
-                                            : Integer.MAX_VALUE;
-                            if (s == null || start == null || length == null) {
-                                return null;
-                            }
-                            int count = s.codePointCount(0, s.length());
-                            int from = Math.min(count, Math.toIntExact(integer(start)));
-                            int len = Math.min(count - from, Math.toIntExact(integer(length)));
-                            int offset = s.offsetByCodePoints(0, from);
-                            return s.substring(offset, s.offsetByCodePoints(offset, len));
-                        });
-    }
-
-    private static BoundCall coalesce(List<KafkaPartitionExpression> args) {
-        Type common = Type.NULL;
-        for (KafkaPartitionExpression arg : args) {
-            Type next = arg.type();
-            if (next == Type.NULL || common == next) {
-                continue;
-            }
-            if (common == Type.NULL || common == Type.JSON) {
-                common = next;
-            } else if (next != Type.JSON) {
-                if ((common == Type.INT && next == Type.BIGINT)
-                        || (common == Type.BIGINT && next == Type.INT)) {
-                    common = Type.BIGINT;
-                } else {
-                    throw invalid("Incompatible coalesce types " + common + " and " + next);
-                }
-            }
-        }
-        Type result = common;
-        return new BoundCall(
-                result,
-                compiled ->
-                        record -> {
-                            for (Evaluator evaluator : compiled) {
-                                Object value = evaluator.eval(record);
-                                if (value != null) {
-                                    return asType(value, result);
-                                }
-                            }
-                            return null;
-                        });
-    }
-
-    private static Object asType(Object value, Type type) {
-        switch (type) {
-            case BIGINT:
-                return integer(value);
-            case INT:
-            case DATE:
-                return Math.toIntExact(integer(value));
-            case STRING:
-                return (String) value;
-            case BYTES:
-                return (byte[]) value;
-            default:
-                return value;
-        }
-    }
-
-    private static long integer(Object value) {
-        if (value instanceof Long
-                || value instanceof Integer
-                || value instanceof Short
-                || value instanceof Byte) {
-            return ((Number) value).longValue();
-        }
-        if (value instanceof Number) {
-            return new BigDecimal(value.toString()).longValueExact();
-        }
-        throw new IllegalArgumentException("Expected an integral Kafka partition value.");
-    }
-
-    private static List<String> jsonPath(KafkaPartitionExpression arg) {
-        String path = stringLiteral(arg);
-        String[] fields = path.split("\\.", -1);
-        if (fields.length < 2 || !fields[0].equals("$")) {
-            throw invalid("Invalid JSON path '" + path + "', expected $.field or $.field.subfield");
-        }
-        List<String> names = Arrays.asList(fields).subList(1, fields.length);
-        for (String name : names) {
-            if (!JSON_FIELD.matcher(name).matches()) {
-                throw invalid(
-                        "Invalid JSON path '" + path + "', expected a field name after each dot");
-            }
-        }
-        return Collections.unmodifiableList(names);
-    }
-
-    private static int divisor(KafkaPartitionExpression arg) {
-        if (!(arg.literal() instanceof Integer) || (int) arg.literal() == 0) {
-            throw invalid("Expected a non-zero INT literal divisor");
-        }
-        return (int) arg.literal();
+    private static Instant instant(Object value) {
+        return value instanceof TimestampLtz
+                ? ((TimestampLtz) value).toInstant()
+                : Instant.ofEpochMilli(((Number) value).longValue());
     }
 
     private static String stringLiteral(KafkaPartitionExpression arg) {
@@ -357,18 +194,24 @@ final class BuiltInPartitionFunctions implements KafkaPartitionFunction {
         return (String) arg.literal();
     }
 
+    private static void requireTimestamp(KafkaPartitionExpression arg) {
+        if (arg.type() != Type.TIMESTAMP_WITH_LOCAL_TIME_ZONE) {
+            requireType(arg, Type.BIGINT);
+        }
+    }
+
     private static void requireType(KafkaPartitionExpression arg, Type expected) {
         Type type = arg.type();
         if (type != expected
                 && type != Type.NULL
-                && type != Type.JSON
+                && !(expected == Type.STRING && type == Type.CHAR)
                 && !(expected == Type.BIGINT && type == Type.INT)) {
             throw invalid("Expected " + expected + " argument, found " + type);
         }
     }
 
     private static InvalidTableException invalid(String message) {
-        return new InvalidTableException(message + " in table.kafka.partition.mapping.");
+        return new InvalidTableException(message + " in Kafka partition expression.");
     }
 
     @FunctionalInterface
