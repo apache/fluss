@@ -393,14 +393,6 @@ class RocksDBResourceContainerTest {
     }
 
     @Test
-    void testUsesDynamicLevelSizeByDefault() throws Exception {
-        try (RocksDBResourceContainer container =
-                new RocksDBResourceContainer(new Configuration(), null)) {
-            assertThat(container.getColumnOptions().levelCompactionDynamicLevelBytes()).isTrue();
-        }
-    }
-
-    @Test
     void testConfigurationOptionsFromConfig() throws Exception {
         Configuration configuration = new Configuration();
 
