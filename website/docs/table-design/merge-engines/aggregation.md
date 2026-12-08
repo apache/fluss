@@ -49,12 +49,6 @@ CREATE TABLE product_stats (
 );
 ```
 
-Before planning an INSERT into an aggregation table, disable the Flink SQL sink upsert materializer in the session. Fluss rejects any other value, including the Flink default `AUTO`. Apply this setting before replanning existing SQL writes to aggregation tables.
-
-```sql
-SET 'table.exec.sink.upsert-materialize' = 'NONE';
-```
-
 Specify the aggregate function for each non-primary key field using connector options:
 
 ```sql
@@ -1532,7 +1526,13 @@ For example, an aggregation table can configure `fields.maximum.ignore-retract=t
 
 For an existing table written through its Fluss Catalog with retract enabled, use SQL `OPTIONS` to set job options such as `sink.enable-retract` and `sink.ignore-delete`. The sink uses the target table's persisted aggregation rules. A statement cannot change the effective value of `fields.<column>.ignore-retract`. Restating the same effective value is allowed.
 
-The Flink SQL requirement to [disable the sink upsert materializer](#configuration) applies to all aggregation writes, including writes with retract disabled. The materializer maintains an upsert view for each target primary key. It can suppress a contribution's retraction or re-emit an older row as another input contribution. For example, if two source keys contribute 10 and 20 to the same target key, deleting the second source row should leave a SUM of 10. If the materializer restores the earlier row as a new contribution, the result can be 40. The setting applies to SQL statements planned in the same session, including statements targeting other sinks.
+Flink SQL aggregation sinks with `sink.enable-retract=true` require the sink upsert materializer to be disabled. Set the following option in the session before planning the INSERT.
+
+```sql
+SET 'table.exec.sink.upsert-materialize' = 'NONE';
+```
+
+The materializer maintains an upsert view for each target primary key. It can suppress the original retraction and emit an older row as a new contribution. For example, if two source keys contribute 10 and 20 to the same target key, deleting the second source row should leave a SUM of 10. Restoring the earlier row as another contribution can produce 40. With retract disabled, the sink follows Flink's existing planning rules.
 
 For an aggregation sink with `sink.enable-retract=true`:
 

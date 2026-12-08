@@ -274,10 +274,6 @@ public class FlinkCatalog extends AbstractCatalog {
         return Optional.of(new FlinkTableFactory(lakeFlinkCatalog));
     }
 
-    static boolean hasAggregationMergeEngine(CatalogTable table) {
-        return table instanceof AggregateCatalogTable;
-    }
-
     @Nullable
     static TableInfo getAggregationTableSnapshot(TablePath tablePath, CatalogTable origin) {
         if (origin instanceof AggregateCatalogTable) {

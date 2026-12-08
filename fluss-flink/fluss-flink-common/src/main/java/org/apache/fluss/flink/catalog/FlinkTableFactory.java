@@ -264,15 +264,12 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
             }
         }
 
-        // SQL hints can change options, but they cannot change the stored merge engine.
-        boolean aggregationSink =
-                mergeEngineType == MergeEngineType.AGGREGATION
-                        || FlinkCatalog.hasAggregationMergeEngine(resolvedCatalogTable.getOrigin());
-        if (aggregationSink
+        if (enableRetract
+                && mergeEngineType == MergeEngineType.AGGREGATION
                 && context.getConfiguration().get(TABLE_EXEC_SINK_UPSERT_MATERIALIZE)
                         != UpsertMaterialize.NONE) {
             throw new ValidationException(
-                    "Flink SQL sinks using the aggregation merge engine require the upsert "
+                    "Flink SQL aggregation sinks with retract enabled require the upsert "
                             + "materializer to be disabled. Run SET '"
                             + TABLE_EXEC_SINK_UPSERT_MATERIALIZE.key()
                             + "' = 'NONE' before planning the INSERT.");
