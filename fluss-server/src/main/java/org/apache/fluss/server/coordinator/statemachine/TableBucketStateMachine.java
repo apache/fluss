@@ -267,37 +267,60 @@ public class TableBucketStateMachine {
 
     /**
      * Writes the LeaderAndIsr of each bucket to ZooKeeper and returns the buckets that were
-     * written. A batch spans several ZooKeeper transactions, so a failed batch may have committed
-     * some buckets; they are retried one by one, stopping once the coordinator is fenced.
+     * written. The update is split into batches of at most {@link ZooKeeperClient#MAX_BATCH_SIZE}
+     * buckets, one ZooKeeper transaction each, so the buckets of a committed batch are kept if a
+     * later one fails. A failed batch is retried one bucket at a time, and updates stop once the
+     * coordinator is fenced.
      */
     static Set<TableBucket> batchUpdateLeaderAndIsrWithFallback(
             ZooKeeperClient zooKeeperClient,
             CoordinatorContext coordinatorContext,
             Map<TableBucket, LeaderAndIsr> leaderAndIsrs) {
         Set<TableBucket> updatedBuckets = new HashSet<>();
-        if (leaderAndIsrs.isEmpty()) {
-            return updatedBuckets;
+        Map<TableBucket, LeaderAndIsr> batch = new HashMap<>();
+        for (Map.Entry<TableBucket, LeaderAndIsr> entry : leaderAndIsrs.entrySet()) {
+            batch.put(entry.getKey(), entry.getValue());
+            if (batch.size() == ZooKeeperClient.MAX_BATCH_SIZE) {
+                if (!updateBatchWithFallback(
+                        zooKeeperClient, coordinatorContext, batch, updatedBuckets)) {
+                    return updatedBuckets;
+                }
+                batch.clear();
+            }
+        }
+        updateBatchWithFallback(zooKeeperClient, coordinatorContext, batch, updatedBuckets);
+        return updatedBuckets;
+    }
+
+    /** Returns false if the coordinator was fenced. */
+    private static boolean updateBatchWithFallback(
+            ZooKeeperClient zooKeeperClient,
+            CoordinatorContext coordinatorContext,
+            Map<TableBucket, LeaderAndIsr> batch,
+            Set<TableBucket> updatedBuckets) {
+        if (batch.isEmpty()) {
+            return true;
         }
 
         try {
             zooKeeperClient.batchUpdateLeaderAndIsr(
-                    leaderAndIsrs, coordinatorContext.getCoordinatorZkVersion());
-            updatedBuckets.addAll(leaderAndIsrs.keySet());
-            return updatedBuckets;
+                    batch, coordinatorContext.getCoordinatorZkVersion());
+            updatedBuckets.addAll(batch.keySet());
+            return true;
         } catch (Exception e) {
             if (ExceptionUtils.findThrowable(e, KeeperException.BadVersionException.class)
                     .isPresent()) {
                 LOG.error(
                         "Aborted batch LeaderAndIsr update because the coordinator was fenced.", e);
-                return updatedBuckets;
+                return false;
             }
             LOG.warn(
                     "Failed to batch update LeaderAndIsr for {} buckets. Falling back to individual updates.",
-                    leaderAndIsrs.size(),
+                    batch.size(),
                     e);
         }
 
-        for (Map.Entry<TableBucket, LeaderAndIsr> entry : leaderAndIsrs.entrySet()) {
+        for (Map.Entry<TableBucket, LeaderAndIsr> entry : batch.entrySet()) {
             try {
                 zooKeeperClient.updateLeaderAndIsr(
                         entry.getKey(),
@@ -310,7 +333,7 @@ public class TableBucketStateMachine {
                     LOG.error(
                             "Stopped individual LeaderAndIsr updates because the coordinator was fenced.",
                             e);
-                    break;
+                    return false;
                 }
                 LOG.error(
                         "Failed to update bucket LeaderAndIsr for table bucket {}.",
@@ -318,7 +341,7 @@ public class TableBucketStateMachine {
                         e);
             }
         }
-        return updatedBuckets;
+        return true;
     }
 
     /**

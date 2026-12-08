@@ -87,9 +87,7 @@ class ReplicaStateMachineTest {
     public static final AllCallbackWrapper<ZooKeeperExtension> ZOO_KEEPER_EXTENSION_WRAPPER =
             new AllCallbackWrapper<>(new ZooKeeperExtension());
 
-    // ZooKeeperClient#batchUpdateLeaderAndIsr commits at most this many buckets per transaction.
-    private static final int MAX_BATCH_SIZE = 1024;
-    private static final int BUCKET_COUNT = MAX_BATCH_SIZE + 76;
+    private static final int BUCKET_COUNT = ZooKeeperClient.MAX_BATCH_SIZE + 76;
 
     private static ZooKeeperClient zookeeperClient;
     private static ZkEpoch zkEpoch;
@@ -358,18 +356,25 @@ class ReplicaStateMachineTest {
             replicas.add(new TableBucketReplica(tableBucket, 1));
         }
 
-        // The first ZooKeeper transaction commits and the second fails. The write of one bucket
-        // in the second transaction also fails when it is retried on its own.
+        // The first ZooKeeper transaction commits and the second fails. Retrying a bucket on its
+        // own fails for one bucket of each transaction.
+        Set<TableBucket> committed = new HashSet<>();
         AtomicReference<TableBucket> failedBucket = new AtomicReference<>();
+        AtomicReference<TableBucket> committedBucket = new AtomicReference<>();
         ZooKeeperClient failingClient =
                 failingAfterFirstTransaction(
+                        committed,
                         (rest, epochZkVersion) -> {
                             failedBucket.set(rest.keySet().iterator().next());
+                            committedBucket.set(committed.iterator().next());
                             throw new IOException("second transaction failed");
                         });
         doAnswer(
                         invocation ->
                                 invocation.getArgument(0).equals(failedBucket.get())
+                                                || invocation
+                                                        .getArgument(0)
+                                                        .equals(committedBucket.get())
                                         ? failWrite()
                                         : invocation.callRealMethod())
                 .when(failingClient)
@@ -393,21 +398,21 @@ class ReplicaStateMachineTest {
     }
 
     @Test
-    void testBucketsWrittenBeforeFencingAreSentByTheNextCoordinator() throws Exception {
+    void testIsrRemovalKeepsBucketsWrittenBeforeFencing() throws Exception {
         CoordinatorContext coordinatorContext = new CoordinatorContext(zkEpoch);
         Map<TableBucket, LeaderAndIsr> sentLeaderAndIsrs = new ConcurrentHashMap<>();
-        Set<TableBucket> buckets = new HashSet<>();
         Set<TableBucketReplica> replicas = new HashSet<>();
         for (int bucket = 0; bucket < BUCKET_COUNT; bucket++) {
             TableBucket tableBucket = new TableBucket(4, bucket);
             registerBucket(coordinatorContext, tableBucket, true);
-            buckets.add(tableBucket);
             replicas.add(new TableBucketReplica(tableBucket, 1));
         }
 
         // A new coordinator takes over after the first ZooKeeper transaction of the batch.
+        Set<TableBucket> committed = new HashSet<>();
         ZooKeeperClient fencedClient =
                 failingAfterFirstTransaction(
+                        committed,
                         (rest, epochZkVersion) -> {
                             zkEpoch = zookeeperClient.fenceBecomeCoordinatorLeader("2");
                             zookeeperClient.batchUpdateLeaderAndIsr(rest, epochZkVersion);
@@ -415,41 +420,25 @@ class ReplicaStateMachineTest {
         createRecordingReplicaStateMachine(coordinatorContext, sentLeaderAndIsrs, fencedClient)
                 .handleStateChanges(replicas, OfflineReplica);
 
-        // The fenced coordinator neither caches nor sends the buckets that were written.
-        assertThat(sentLeaderAndIsrs).isEmpty();
-        Set<TableBucket> written = new HashSet<>();
-        for (TableBucket tableBucket : buckets) {
+        assertThat(committed).hasSize(ZooKeeperClient.MAX_BATCH_SIZE);
+        assertThat(sentLeaderAndIsrs).containsOnlyKeys(committed);
+        for (TableBucketReplica replica : replicas) {
+            TableBucket tableBucket = replica.getTableBucket();
+            List<Integer> expectedIsr =
+                    committed.contains(tableBucket) ? Arrays.asList(0, 2) : Arrays.asList(0, 1, 2);
             assertThat(coordinatorContext.getBucketLeaderAndIsr(tableBucket).get().isr())
-                    .containsExactly(0, 1, 2);
-            if (zookeeperClient.getLeaderAndIsr(tableBucket).get().isr().size() == 2) {
-                written.add(tableBucket);
-            }
-        }
-        assertThat(written).hasSize(MAX_BATCH_SIZE);
-
-        // The next coordinator loads LeaderAndIsr from ZooKeeper and sends it when it starts.
-        CoordinatorContext nextContext = new CoordinatorContext(zkEpoch);
-        nextContext.setLiveTabletServers(createServers(new int[] {0, 1, 2}));
-        putTable(nextContext, 4);
-        Map<TableBucket, LeaderAndIsr> stored = zookeeperClient.getLeaderAndIsrs(buckets);
-        for (TableBucket tableBucket : buckets) {
-            nextContext.updateBucketReplicaAssignment(tableBucket, Arrays.asList(0, 1, 2));
-            nextContext.putBucketLeaderAndIsr(tableBucket, stored.get(tableBucket));
-        }
-        Map<TableBucket, LeaderAndIsr> sentByNextCoordinator = new ConcurrentHashMap<>();
-        createRecordingReplicaStateMachine(nextContext, sentByNextCoordinator).startup();
-
-        assertThat(sentByNextCoordinator).containsOnlyKeys(buckets);
-        for (TableBucket tableBucket : written) {
-            assertThat(sentByNextCoordinator.get(tableBucket).isr()).containsExactly(0, 2);
-            assertThat(sentByNextCoordinator.get(tableBucket).bucketEpoch())
-                    .isEqualTo(stored.get(tableBucket).bucketEpoch());
+                    .isEqualTo(expectedIsr);
+            assertThat(zookeeperClient.getLeaderAndIsr(tableBucket).get().isr())
+                    .isEqualTo(expectedIsr);
         }
     }
 
-    /** Runs the first ZooKeeper transaction of a batch update for real, then {@code second}. */
-    private ZooKeeperClient failingAfterFirstTransaction(SecondTransaction second)
-            throws Exception {
+    /**
+     * Lets the first {@link ZooKeeperClient#MAX_BATCH_SIZE} buckets of batch updates commit and
+     * records them in {@code committed}, then passes the remaining buckets to {@code second}.
+     */
+    private ZooKeeperClient failingAfterFirstTransaction(
+            Set<TableBucket> committed, SecondTransaction second) throws Exception {
         ZooKeeperClient client = spy(zookeeperClient);
         doAnswer(
                         invocation -> {
@@ -458,11 +447,17 @@ class ReplicaStateMachineTest {
                             Map<TableBucket, LeaderAndIsr> batch = invocation.getArgument(0);
                             batch.forEach(
                                     (tableBucket, leaderAndIsr) ->
-                                            (first.size() < MAX_BATCH_SIZE ? first : rest)
+                                            (committed.size() + first.size()
+                                                                    < ZooKeeperClient.MAX_BATCH_SIZE
+                                                            ? first
+                                                            : rest)
                                                     .put(tableBucket, leaderAndIsr));
                             int epochZkVersion = invocation.getArgument(1);
                             zookeeperClient.batchUpdateLeaderAndIsr(first, epochZkVersion);
-                            second.run(rest, epochZkVersion);
+                            committed.addAll(first.keySet());
+                            if (!rest.isEmpty()) {
+                                second.run(rest, epochZkVersion);
+                            }
                             return null;
                         })
                 .when(client)
@@ -518,7 +513,19 @@ class ReplicaStateMachineTest {
     private LeaderAndIsr registerBucket(
             CoordinatorContext coordinatorContext, TableBucket tableBucket, boolean inZooKeeper)
             throws Exception {
-        putTable(coordinatorContext, tableBucket.getTableId());
+        long tableId = tableBucket.getTableId();
+        if (coordinatorContext.getTablePathById(tableId) == null) {
+            coordinatorContext.putTableInfo(
+                    TableInfo.of(
+                            DATA1_TABLE_PATH,
+                            tableId,
+                            0,
+                            DATA1_TABLE_DESCRIPTOR,
+                            DEFAULT_REMOTE_DATA_DIR,
+                            System.currentTimeMillis(),
+                            System.currentTimeMillis()));
+            coordinatorContext.putTablePath(tableId, DATA1_TABLE_PATH);
+        }
         for (int i = 0; i < 3; i++) {
             coordinatorContext.putReplicaState(
                     new TableBucketReplica(tableBucket, i), OnlineReplica);
@@ -532,21 +539,6 @@ class ReplicaStateMachineTest {
         coordinatorContext.updateBucketReplicaAssignment(tableBucket, Arrays.asList(0, 1, 2));
         coordinatorContext.putBucketLeaderAndIsr(tableBucket, leaderAndIsr);
         return leaderAndIsr;
-    }
-
-    private void putTable(CoordinatorContext coordinatorContext, long tableId) {
-        if (coordinatorContext.getTablePathById(tableId) == null) {
-            coordinatorContext.putTableInfo(
-                    TableInfo.of(
-                            DATA1_TABLE_PATH,
-                            tableId,
-                            0,
-                            DATA1_TABLE_DESCRIPTOR,
-                            DEFAULT_REMOTE_DATA_DIR,
-                            System.currentTimeMillis(),
-                            System.currentTimeMillis()));
-            coordinatorContext.putTablePath(tableId, DATA1_TABLE_PATH);
-        }
     }
 
     private void toReplicaDeletionStartedState(
