@@ -94,7 +94,6 @@ public class CoordinatorContext {
     private final Map<PhysicalTablePath, Long> partitionIdByPath = new HashMap<>();
     private final Map<Long, PartitionInfo> partitionInfoById = new HashMap<>();
     private final Set<Long> frozenPartitions = new HashSet<>();
-    private final Set<Long> unverifiedPartitionFreezes = new HashSet<>();
 
     // a map from table_id to the table path
     private final Map<Long, TablePath> tablePathById = new HashMap<>();
@@ -447,18 +446,6 @@ public class CoordinatorContext {
 
     boolean isPartitionFrozen(long partitionId) {
         return frozenPartitions.contains(partitionId);
-    }
-
-    void setPartitionFreezePending(long partitionId, boolean pending) {
-        if (pending) {
-            unverifiedPartitionFreezes.add(partitionId);
-        } else {
-            unverifiedPartitionFreezes.remove(partitionId);
-        }
-    }
-
-    boolean isPartitionFreezePending(long partitionId) {
-        return unverifiedPartitionFreezes.contains(partitionId);
     }
 
     /** Stores a partition's logical count independently of its bucket locations. */
@@ -867,7 +854,6 @@ public class CoordinatorContext {
 
     public void removePartition(TablePartition tablePartition) {
         frozenPartitions.remove(tablePartition.getPartitionId());
-        unverifiedPartitionFreezes.remove(tablePartition.getPartitionId());
         partitionBucketCounts.remove(tablePartition);
         partitionsToBeDeleted.remove(tablePartition);
         Map<Integer, List<Integer>> assignment = partitionAssignments.remove(tablePartition);
@@ -922,7 +908,6 @@ public class CoordinatorContext {
         partitionAssignments.clear();
         partitionBucketCounts.clear();
         frozenPartitions.clear();
-        unverifiedPartitionFreezes.clear();
         bucketLeaderAndIsr.clear();
         unverifiedBulkLoadBuckets.clear();
         replicasOnOffline.clear();

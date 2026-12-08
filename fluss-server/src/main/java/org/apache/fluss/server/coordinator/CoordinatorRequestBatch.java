@@ -117,7 +117,7 @@ public class CoordinatorRequestBatch {
     private final Map<Integer, Map<TableBucket, PbNotifyLakeTableOffsetReqForBucket>>
             notifyLakeTableOffsetRequestMap = new HashMap<>();
 
-    private final Map<TableBucket, Long> partitionDropCheckIds = new HashMap<>();
+    private final Map<TableBucket, Long> partitionFreezeRequestIds = new HashMap<>();
 
     private final CoordinatorChannelManager coordinatorChannelManager;
     private final EventManager eventManager;
@@ -218,9 +218,9 @@ public class CoordinatorRequestBatch {
         }
     }
 
-    /** Adds a frozen-leader check to the existing control request batch. */
-    public void addPartitionDropCheck(
-            PhysicalTablePath path, TableBucket bucket, LeaderAndIsr role, long checkId) {
+    /** Adds a request to freeze the current leader to the control request batch. */
+    public void addPartitionFreezeRequest(
+            PhysicalTablePath path, TableBucket bucket, LeaderAndIsr role, long requestId) {
         PbNotifyLeaderAndIsrReqForBucket request =
                 makeNotifyBucketLeaderAndIsr(
                         new NotifyLeaderAndIsrData(
@@ -229,12 +229,12 @@ public class CoordinatorRequestBatch {
                                 coordinatorContext.getAssignment(bucket),
                                 role,
                                 getBucketCount(bucket),
-                                getBucketCountEpoch(bucket.getTableId())));
-        request.setFrozen(true);
+                                getBucketCountEpoch(bucket.getTableId()),
+                                true));
         notifyLeaderAndIsrRequestMap
                 .computeIfAbsent(role.leader(), ignored -> new HashMap<>())
                 .put(bucket, request);
-        partitionDropCheckIds.put(bucket, checkId);
+        partitionFreezeRequestIds.put(bucket, requestId);
     }
 
     public void addNotifyLeaderRequestForTabletServers(
@@ -246,19 +246,12 @@ public class CoordinatorRequestBatch {
         Integer bucketCount = getBucketCount(tableBucket);
         Long bucketCountEpoch = getBucketCountEpoch(tableBucket.getTableId());
         Long partitionId = tableBucket.getPartitionId();
-        Boolean frozen =
-                partitionId == null ? null : coordinatorContext.isPartitionFrozen(partitionId);
+        boolean frozen = partitionId != null && coordinatorContext.isPartitionFrozen(partitionId);
 
         tabletServers.stream()
                 .filter(s -> s >= 0 && !coordinatorContext.shuttingDownTabletServers().contains(s))
                 .forEach(
                         id -> {
-                            if (id == leaderAndIsr.leader()
-                                    && partitionId != null
-                                    && coordinatorContext.isPartitionFreezePending(partitionId)) {
-                                // Reconciliation will notify the leader after resolving the freeze.
-                                return;
-                            }
                             Map<TableBucket, PbNotifyLeaderAndIsrReqForBucket>
                                     notifyBucketLeaderAndIsr =
                                             notifyLeaderAndIsrRequestMap.computeIfAbsent(
@@ -272,7 +265,7 @@ public class CoordinatorRequestBatch {
                                                     leaderAndIsr,
                                                     bucketCount,
                                                     bucketCountEpoch,
-                                                    frozen));
+                                                    frozen && id == leaderAndIsr.leader()));
                             notifyBucketLeaderAndIsr.put(tableBucket, notifyLeaderAndIsrForBucket);
                         });
 
@@ -506,7 +499,7 @@ public class CoordinatorRequestBatch {
                                 request.getLeaderEpoch(),
                                 request.getBucketEpoch(),
                                 rebalanceExecutionKeyResolver.apply(entry.getKey()),
-                                partitionDropCheckIds.getOrDefault(entry.getKey(), 0L)));
+                                partitionFreezeRequestIds.get(entry.getKey())));
             }
 
             // Track exactly which buckets THIS request marked as pending leader activation. Only
@@ -515,7 +508,8 @@ public class CoordinatorRequestBatch {
             for (Map.Entry<TableBucket, PbNotifyLeaderAndIsrReqForBucket> entry :
                     notifyRequestEntry.getValue().entrySet()) {
                 int leader = entry.getValue().getLeader();
-                if (leader == serverId && !partitionDropCheckIds.containsKey(entry.getKey())) {
+                // The partition drop manager tracks freeze acknowledgements.
+                if (leader == serverId && !partitionFreezeRequestIds.containsKey(entry.getKey())) {
                     coordinatorContext.addPendingLeaderActivation(entry.getKey());
                     addedToPendingLeaderActivation.add(entry.getKey());
                 }
@@ -524,8 +518,6 @@ public class CoordinatorRequestBatch {
             coordinatorChannelManager.sendBucketLeaderAndIsrRequest(
                     serverId,
                     notifyLeaderAndIsrRequest,
-                    requestContexts.values().stream()
-                            .anyMatch(context -> context.getPartitionDropCheckId() != 0),
                     (response, throwable) -> {
                         if (throwable != null) {
                             LOG.warn(
@@ -567,7 +559,7 @@ public class CoordinatorRequestBatch {
                     });
         }
         notifyLeaderAndIsrRequestMap.clear();
-        partitionDropCheckIds.clear();
+        partitionFreezeRequestIds.clear();
     }
 
     private void sendStopRequest(int coordinatorEpoch) {

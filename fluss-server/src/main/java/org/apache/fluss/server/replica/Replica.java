@@ -231,9 +231,6 @@ public final class Replica {
     private volatile boolean isStandbyReplica = false;
 
     private volatile boolean frozen = false;
-    // A restored zero-offset base can contain data absent from the WAL. Offset coverage alone
-    // cannot prove that such a base has reached the lake.
-    private boolean hasUnloggedBase;
 
     // null if table without pk or haven't become leader
     private volatile @Nullable KvTablet kvTablet;
@@ -540,12 +537,6 @@ public final class Replica {
                                 // The write fence is monotonic and must never be cleared by a later
                                 // or duplicate leader notification.
                                 this.frozen |= data.isFrozen();
-                                if (recovery != null && recovery.snapshot.isPresent()) {
-                                    CompletedSnapshot base = recovery.snapshot.get();
-                                    hasUnloggedBase |=
-                                            base.getLogOffset() == 0
-                                                    && !Long.valueOf(0).equals(base.getRowCount());
-                                }
                                 onBecomeNewLeader(recovery);
                                 leaderReplicaIdOpt.set(localTabletServerId);
                                 // onBecomeNewLeader may recover a KV snapshot, so start the ISR lag
@@ -645,7 +636,6 @@ public final class Replica {
                         throw new FencedLeaderEpochException(errorMessage);
                     }
 
-                    this.frozen |= data.isFrozen();
                     leaderReplicaIdOpt.set(data.getLeader());
                     leaderEpoch = requestLeaderEpoch;
                     bucketEpoch = data.getBucketEpoch();
@@ -1535,18 +1525,9 @@ public final class Replica {
     NotifyLeaderAndIsrResultForBucket getFreezeResult() {
         return inReadLock(
                 leaderIsrUpdateLock,
-                () -> {
-                    if (!frozen
-                            || !isLeader()
-                            || tableBucket.getPartitionId() == null
-                            || isHistoricalPartition()) {
-                        return new NotifyLeaderAndIsrResultForBucket(tableBucket);
-                    }
-                    return new NotifyLeaderAndIsrResultForBucket(
-                            tableBucket,
-                            hasUnloggedBase ? null : logTablet.localLogEndOffset(),
-                            hasUnloggedBase);
-                });
+                () ->
+                        new NotifyLeaderAndIsrResultForBucket(
+                                tableBucket, frozen ? logTablet.localLogEndOffset() : null));
     }
 
     public LogReadInfo fetchRecords(FetchParams fetchParams) throws IOException {

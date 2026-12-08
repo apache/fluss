@@ -1545,7 +1545,7 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
                                 current.leaderEpoch(),
                                 current.bucketEpoch() - 1,
                                 null,
-                                0)));
+                                null)));
 
         retry(
                 Duration.ofMinutes(1),
@@ -2350,7 +2350,9 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
         }
 
         @Override
-        public void initAutoPartitionTables(List<TableInfo> tableInfos) {
+        public void initAutoPartitionTables(
+                List<TableInfo> tableInfos,
+                LakeEnabledPartitionDropManager lakeEnabledPartitionDropManager) {
             initializedTableIds =
                     tableInfos.stream().map(TableInfo::getTableId).collect(Collectors.toSet());
             observedKvLeaderReplicaCountAtInit =

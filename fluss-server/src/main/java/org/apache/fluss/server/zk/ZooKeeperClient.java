@@ -1017,67 +1017,33 @@ public class ZooKeeperClient implements AutoCloseable {
     }
 
     /**
-     * Atomically marks a partition as frozen if its identity still matches.
+     * Freezes the partition selected for retention before waiting for tiering.
      *
-     * <p>A concurrent metadata update is retried with its latest contents so that unrelated fields
-     * are not overwritten.
+     * <p>Checks the cluster-wide partition ID and uses the read version to avoid overwriting
+     * concurrent changes to the registration.
      */
     public Optional<PartitionRegistration> markPartitionFrozen(
-            TablePath tablePath,
-            String partitionName,
-            long expectedTableId,
-            long expectedPartitionId,
-            int expectedTableVersion,
-            int expectedCoordinatorZkVersion)
-            throws Exception {
-        String path = PartitionZNode.path(tablePath, partitionName);
-        while (true) {
-            Stat stat = new Stat();
-            final byte[] data;
-            try {
-                data = zkClient.getData().storingStatIn(stat).forPath(path);
-            } catch (KeeperException.NoNodeException e) {
-                return Optional.empty();
-            }
+            TablePath tablePath, String partitionName, long expectedPartitionId) throws Exception {
+        VersionedData<PartitionRegistration> partition =
+                getPartitionWithVersion(tablePath, partitionName).orElse(null);
+        if (partition == null || partition.data().getPartitionId() != expectedPartitionId) {
+            return Optional.empty();
+        }
+        PartitionRegistration registration = partition.data();
+        if (registration.isFrozen()) {
+            return Optional.of(registration);
+        }
 
-            PartitionRegistration registration = PartitionZNode.decode(data);
-            if (registration.getTableId() != expectedTableId
-                    || registration.getPartitionId() != expectedPartitionId) {
-                return Optional.empty();
-            }
-            if (registration.getRemoteDataDir() == null) {
-                registration = registration.newRemoteDataDir(defaultRemoteDataDir);
-            }
-            if (registration.isFrozen()) {
-                return Optional.of(registration);
-            }
-
-            PartitionRegistration frozenRegistration = registration.withFrozen();
-            try {
-                CuratorOp freeze =
-                        zkClient.transactionOp()
-                                .setData()
-                                .withVersion(stat.getVersion())
-                                .forPath(path, PartitionZNode.encode(frozenRegistration));
-                List<CuratorOp> ops =
-                        wrapRequestWithEpochCheck(freeze, expectedCoordinatorZkVersion);
-                ops.add(
-                        zkClient.transactionOp()
-                                .check()
-                                .withVersion(expectedTableVersion)
-                                .forPath(TableZNode.path(tablePath)));
-                zkClient.transaction().forOperations(ops);
-                return Optional.of(frozenRegistration);
-            } catch (KeeperException.BadVersionException e) {
-                if (getCurrentEpoch().getCoordinatorEpochZkVersion() != expectedCoordinatorZkVersion
-                        || !getTableWithVersion(tablePath)
-                                .filter(t -> t.zkVersion() == expectedTableVersion)
-                                .isPresent()) {
-                    throw e;
-                }
-            } catch (KeeperException.NoNodeException e) {
-                return Optional.empty();
-            }
+        PartitionRegistration frozenRegistration = registration.withFrozen();
+        try {
+            zkClient.setData()
+                    .withVersion(partition.zkVersion())
+                    .forPath(
+                            PartitionZNode.path(tablePath, partitionName),
+                            PartitionZNode.encode(frozenRegistration));
+            return Optional.of(frozenRegistration);
+        } catch (KeeperException.NoNodeException e) {
+            return Optional.empty();
         }
     }
 
@@ -1473,49 +1439,32 @@ public class ZooKeeperClient implements AutoCloseable {
         }
     }
 
-    /** Delete a partition only if its current registration still has the expected identity. */
+    /** Deletes the frozen partition selected by retention, recording a tombstone if required. */
     public boolean deleteFrozenPartitionIfMatches(
             TablePath tablePath,
             String partitionName,
-            long expectedTableId,
             long expectedPartitionId,
-            int expectedCoordinatorZkVersion)
+            boolean updateTombstone)
             throws Exception {
-        String path = PartitionZNode.path(tablePath, partitionName);
-        while (true) {
-            Stat stat = new Stat();
-            final byte[] data;
-            try {
-                data = zkClient.getData().storingStatIn(stat).forPath(path);
-            } catch (KeeperException.NoNodeException e) {
-                return false;
-            }
+        VersionedData<PartitionRegistration> partition =
+                getPartitionWithVersion(tablePath, partitionName).orElse(null);
+        if (partition == null
+                || partition.data().getPartitionId() != expectedPartitionId
+                || !partition.data().isFrozen()) {
+            return false;
+        }
+        if (updateTombstone) {
+            return deletePartitionWithTombstone(
+                    tablePath, partition.data().getTableId(), partitionName, expectedPartitionId);
+        }
 
-            PartitionRegistration registration = PartitionZNode.decode(data);
-            if (registration.getTableId() != expectedTableId
-                    || registration.getPartitionId() != expectedPartitionId
-                    || !registration.isFrozen()) {
-                return false;
-            }
-
-            try {
-                CuratorOp delete =
-                        zkClient.transactionOp()
-                                .delete()
-                                .withVersion(stat.getVersion())
-                                .forPath(path);
-                zkClient.transaction()
-                        .forOperations(
-                                wrapRequestWithEpochCheck(delete, expectedCoordinatorZkVersion));
-                return true;
-            } catch (KeeperException.BadVersionException e) {
-                if (getCurrentEpoch().getCoordinatorEpochZkVersion()
-                        != expectedCoordinatorZkVersion) {
-                    throw e;
-                }
-            } catch (KeeperException.NoNodeException e) {
-                return false;
-            }
+        try {
+            zkClient.delete()
+                    .withVersion(partition.zkVersion())
+                    .forPath(PartitionZNode.path(tablePath, partitionName));
+            return true;
+        } catch (KeeperException.NoNodeException e) {
+            return false;
         }
     }
 

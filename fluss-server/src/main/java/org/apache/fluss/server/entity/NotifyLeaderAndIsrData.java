@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.entity;
 
+import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.rpc.messages.NotifyLeaderAndIsrRequest;
@@ -35,8 +36,10 @@ public final class NotifyLeaderAndIsrData {
     // null when a legacy coordinator omits the fields
     private final @Nullable Integer bucketCount;
     private final @Nullable Long bucketCountEpoch;
-    private final @Nullable Boolean frozen;
+    private final boolean frozen;
 
+    /** Creates a notification with the bucket layout and freeze fields omitted. */
+    @VisibleForTesting
     public NotifyLeaderAndIsrData(
             PhysicalTablePath physicalTablePath,
             TableBucket tableBucket,
@@ -45,6 +48,8 @@ public final class NotifyLeaderAndIsrData {
         this(physicalTablePath, tableBucket, replicas, leaderAndIsr, null, null);
     }
 
+    /** Creates a notification with the freeze field omitted. */
+    @VisibleForTesting
     public NotifyLeaderAndIsrData(
             PhysicalTablePath physicalTablePath,
             TableBucket tableBucket,
@@ -59,7 +64,7 @@ public final class NotifyLeaderAndIsrData {
                 leaderAndIsr,
                 bucketCount,
                 bucketCountEpoch,
-                null);
+                false);
     }
 
     public NotifyLeaderAndIsrData(
@@ -69,7 +74,7 @@ public final class NotifyLeaderAndIsrData {
             LeaderAndIsr leaderAndIsr,
             @Nullable Integer bucketCount,
             @Nullable Long bucketCountEpoch,
-            @Nullable Boolean frozen) {
+            boolean frozen) {
         this.frozen = frozen;
         this.physicalTablePath = physicalTablePath;
         this.tableBucket = tableBucket;
@@ -81,11 +86,6 @@ public final class NotifyLeaderAndIsrData {
 
     /** Whether this notification requires a monotonic write fence. */
     public boolean isFrozen() {
-        return Boolean.TRUE.equals(frozen);
-    }
-
-    /** Returns the supplied partition freeze state, or null if omitted. */
-    public @Nullable Boolean getFrozen() {
         return frozen;
     }
 

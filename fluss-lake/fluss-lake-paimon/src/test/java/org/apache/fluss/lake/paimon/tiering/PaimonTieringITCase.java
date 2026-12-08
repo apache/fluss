@@ -18,11 +18,14 @@
 package org.apache.fluss.lake.paimon.tiering;
 
 import org.apache.fluss.client.metadata.LakeSnapshot;
+import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.getter.PartitionGetter;
+import org.apache.fluss.client.table.writer.AppendWriter;
 import org.apache.fluss.config.AutoPartitionTimeUnit;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
+import org.apache.fluss.exception.PartitionFrozenException;
 import org.apache.fluss.lake.paimon.testutils.FlinkPaimonTieringTestBase;
 import org.apache.fluss.lake.paimon.tiering.markdone.PartitionMarkDoneState;
 import org.apache.fluss.lake.paimon.tiering.markdone.PartitionMarkDoneStateJsonSerde;
@@ -34,13 +37,18 @@ import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.Decimal;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.TimestampLtz;
 import org.apache.fluss.row.TimestampNtz;
+import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
+import org.apache.fluss.server.zk.ZooKeeperClient;
+import org.apache.fluss.server.zk.data.PartitionRegistration;
 import org.apache.fluss.server.zk.data.lake.LakeTable;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.utils.types.Tuple2;
 
@@ -76,6 +84,7 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 import static org.apache.fluss.flink.source.testutils.FlinkRowAssertionsUtils.collectRowsUntilEndWithTimeout;
@@ -84,6 +93,8 @@ import static org.apache.fluss.lake.paimon.testutils.PaimonTestUtils.adjustToLeg
 import static org.apache.fluss.lake.paimon.tiering.markdone.PaimonPartitionMarkDone.MARK_DONE_STATE_PROPERTY;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
+import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
+import static org.apache.fluss.testutils.common.CommonTestUtils.waitValue;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -101,6 +112,7 @@ class PaimonTieringITCase extends FlinkPaimonTieringTestBase {
 
     private static StreamExecutionEnvironment execEnv;
     private static Catalog paimonCatalog;
+    private final TestTableNames tableNames = new TestTableNames();
 
     @BeforeAll
     protected static void beforeAll() {
@@ -200,6 +212,70 @@ class PaimonTieringITCase extends FlinkPaimonTieringTestBase {
                         0);
             }
             checkFlussOffsetsInSnapshot(partitionedTablePath, expectedOffsets);
+        } finally {
+            jobClient.cancel().get();
+        }
+    }
+
+    @Test
+    void testRetentionDeletesFrozenPartitionAfterTieringToPaimon() throws Exception {
+        TablePath tablePath = tableNames.tablePath(DEFAULT_DB, "retention_after_tiering");
+        long tableId =
+                createPartitionedTable(
+                                tablePath,
+                                Collections.singletonMap(
+                                        ConfigOptions.TABLE_AUTO_PARTITION_NUM_PRECREATE.key(),
+                                        "0"),
+                                Collections.emptyMap())
+                        .f0;
+        String partition = Integer.toString(LocalDate.now().getYear() - 2);
+        Map<String, String> partitionSpec = Collections.singletonMap("date", partition);
+        admin.createPartition(tablePath, new PartitionSpec(partitionSpec), false).get();
+        List<InternalRow> rows = Collections.singletonList(row(1, "v1", partition));
+        writeRows(tablePath, rows, true);
+
+        admin.alterTable(
+                        tablePath,
+                        Collections.singletonList(
+                                TableChange.set(
+                                        ConfigOptions.TABLE_AUTO_PARTITION_NUM_RETENTION.key(),
+                                        "0")),
+                        false)
+                .get();
+        ZooKeeperClient zk = FLUSS_CLUSTER_EXTENSION.getZooKeeperClient();
+        PartitionRegistration frozenPartition =
+                waitValue(
+                        () ->
+                                zk.getPartition(tablePath, partition)
+                                        .filter(PartitionRegistration::isFrozen),
+                        Duration.ofMinutes(2),
+                        "Retention did not freeze the untiered partition");
+        Replica leader =
+                getLeaderReplica(new TableBucket(tableId, frozenPartition.getPartitionId(), 0));
+        // Wait for the leader to apply the freeze without adding records to the partition.
+        retry(
+                Duration.ofSeconds(30),
+                () ->
+                        assertThatThrownBy(
+                                        () ->
+                                                leader.appendRecordsToLeader(
+                                                        MemoryLogRecords.EMPTY, 1))
+                                .isInstanceOf(PartitionFrozenException.class));
+        try (Table table = conn.getTable(tablePath)) {
+            AppendWriter writer = table.newAppend().createWriter();
+            assertThatThrownBy(
+                            () -> writer.append(row(2, "v2", partition)).get(30, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(PartitionFrozenException.class);
+        }
+        assertThat(zk.getPartition(tablePath, partition)).isPresent();
+
+        JobClient jobClient = buildTieringJob(execEnv);
+        try {
+            waitUntil(
+                    () -> !zk.getPartition(tablePath, partition).isPresent(),
+                    Duration.ofMinutes(3),
+                    "Retention did not delete the partition after tiering to Paimon");
+            checkDataInPaimonAppendOnlyPartitionedTable(tablePath, partitionSpec, rows, 0);
         } finally {
             jobClient.cancel().get();
         }

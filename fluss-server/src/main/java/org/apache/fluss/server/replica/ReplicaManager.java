@@ -155,6 +155,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -393,6 +394,7 @@ public class ReplicaManager implements ServerReconfigurable {
 
     public void startup() {
         historicalPartitionManager.startup(scheduler);
+
         // start up ISR expiration thread.
         // A follower can log behind leader for up tp configOptions#LOG_REPLICA_MAX_LAG_TIME x 1.5
         // before it is removed from ISR.
@@ -1507,10 +1509,10 @@ public class ReplicaManager implements ServerReconfigurable {
                 // register replica to remote log manager first.
                 remoteLogManager.registerReplica(replica);
 
-                // Frozen leaders must recover lake progress even if no new commits arrive.
-                // Historical KV recovery also requires its lake log end offset.
-                if (replica.isDataLakeEnabled()
-                        && replica.requiresLeaderActivation(data.getLeaderEpoch())) {
+                // Load the latest lake progress before leader activation. Historical KV recovery
+                // requires its lake log end offset, while failures remain best effort for normal
+                // replicas.
+                if (replica.isDataLakeEnabled()) {
                     updateWithLakeTableSnapshot(replica);
                 }
                 // An import always advances the leader epoch. Observe that publication before
@@ -1545,7 +1547,7 @@ public class ReplicaManager implements ServerReconfigurable {
         }
     }
 
-    // Restore the committed progress needed by historical recovery and frozen bucket lake tiering.
+    // NOTE: This method can be removed when fetchFromLake is deprecated
     private void updateWithLakeTableSnapshot(Replica replica) throws Exception {
         TableBucket tb = replica.getTableBucket();
         try {
@@ -1568,8 +1570,9 @@ public class ReplicaManager implements ServerReconfigurable {
             }
         } catch (Exception e) {
             if (replica.isHistoricalPartition()) {
-                // Frozen buckets may never receive another lake update; retry recovery rather
-                // than waiting indefinitely. Historical recovery also requires a durable base.
+                // Historical recovery uses the lake offset as its durable base and replays the
+                // retained WAL from that offset. Reject leader activation if the latest lake
+                // progress cannot be loaded, instead of rebuilding local KV from stale state.
                 throw e;
             }
             // Lake commit cleanup can race with this best-effort refresh and remove the

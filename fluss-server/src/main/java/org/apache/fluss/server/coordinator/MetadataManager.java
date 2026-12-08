@@ -109,8 +109,8 @@ public class MetadataManager {
     private final int maxBucketNum;
     private final LakeCatalogDynamicLoader lakeCatalogDynamicLoader;
 
-    // Auto partitioning and DDL share this manager. Keep table identity validation and
-    // partition registration atomic with table deletion, including cascading database drops.
+    // Auto partitioning and DDL share this manager. Keep identity checks and partition changes
+    // together so a concurrent drop and recreation cannot replace the checked registration.
     private final Lock partitionRegistrationLock = new ReentrantLock();
 
     public static final Set<String> SENSITIVE_TABLE_OPTIONS = new HashSet<>();
@@ -1437,13 +1437,25 @@ public class MetadataManager {
     /** Deletes a partition using already resolved table metadata. */
     public void dropPartition(
             TableInfo table, ResolvedPartitionSpec partition, boolean ignoreIfNotExists) {
-        inLock(
-                partitionRegistrationLock,
-                () -> dropPartitionLocked(table, partition, ignoreIfNotExists));
+        dropPartition(table, partition, ignoreIfNotExists, false);
     }
 
-    private void dropPartitionLocked(
-            TableInfo table, ResolvedPartitionSpec partition, boolean ignoreIfNotExists) {
+    /** Drops a partition and can leave frozen partitions for lake tiering to finish. */
+    boolean dropPartition(
+            TableInfo table,
+            ResolvedPartitionSpec partition,
+            boolean ignoreIfNotExists,
+            boolean skipFrozen) {
+        return inLock(
+                partitionRegistrationLock,
+                () -> dropPartitionLocked(table, partition, ignoreIfNotExists, skipFrozen));
+    }
+
+    private boolean dropPartitionLocked(
+            TableInfo table,
+            ResolvedPartitionSpec partition,
+            boolean ignoreIfNotExists,
+            boolean skipFrozen) {
         TablePath tablePath = table.getTablePath();
         long tableId = table.getTableId();
         String partitionName = partition.getPartitionName();
@@ -1453,14 +1465,17 @@ public class MetadataManager {
         KeeperException.NoNodeException missing = null;
         if (registration != null) {
             checkTableGeneration(tablePath, tableId, registration.getTableId());
+            if (skipFrozen && registration.isFrozen()) {
+                return false;
+            }
             try {
                 if (!indexed) {
                     zookeeperClient.deletePartition(tablePath, partitionName);
-                    return;
+                    return true;
                 }
                 if (zookeeperClient.deletePartitionWithTombstone(
                         tablePath, tableId, partitionName, registration.getPartitionId())) {
-                    return;
+                    return true;
                 }
             } catch (KeeperException.NoNodeException e) {
                 missing = e;
@@ -1482,6 +1497,7 @@ public class MetadataManager {
                             "Partition '%s' does not exist for table %s",
                             partition.getPartitionQualifiedName(), tablePath));
         }
+        return true;
     }
 
     /** Whether this table owns persistent deleted-partition metadata. */
@@ -1500,19 +1516,17 @@ public class MetadataManager {
         }
     }
 
-    boolean dropFrozenPartition(
-            TablePath tablePath,
-            String partitionName,
-            long expectedTableId,
-            long expectedPartitionId,
-            int expectedCoordinatorZkVersion) {
+    boolean dropFrozenPartition(TableInfo table, String partitionName, long expectedPartitionId) {
+        TablePath tablePath = table.getTablePath();
         try {
-            return zookeeperClient.deleteFrozenPartitionIfMatches(
-                    tablePath,
-                    partitionName,
-                    expectedTableId,
-                    expectedPartitionId,
-                    expectedCoordinatorZkVersion);
+            return inLock(
+                    partitionRegistrationLock,
+                    () ->
+                            zookeeperClient.deleteFrozenPartitionIfMatches(
+                                    tablePath,
+                                    partitionName,
+                                    expectedPartitionId,
+                                    maintainsPartitionTombstone(table)));
         } catch (Exception e) {
             throw new FlussRuntimeException(
                     String.format(
@@ -1536,20 +1550,13 @@ public class MetadataManager {
     }
 
     Optional<PartitionRegistration> markPartitionFrozen(
-            TablePath tablePath,
-            String partitionName,
-            long expectedTableId,
-            long expectedPartitionId,
-            int expectedTableVersion,
-            int expectedCoordinatorZkVersion) {
+            TablePath tablePath, String partitionName, long expectedPartitionId) {
         try {
-            return zookeeperClient.markPartitionFrozen(
-                    tablePath,
-                    partitionName,
-                    expectedTableId,
-                    expectedPartitionId,
-                    expectedTableVersion,
-                    expectedCoordinatorZkVersion);
+            return inLock(
+                    partitionRegistrationLock,
+                    () ->
+                            zookeeperClient.markPartitionFrozen(
+                                    tablePath, partitionName, expectedPartitionId));
         } catch (Exception e) {
             throw new FlussRuntimeException(
                     String.format(

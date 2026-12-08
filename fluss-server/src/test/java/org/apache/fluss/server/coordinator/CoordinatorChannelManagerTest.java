@@ -97,7 +97,7 @@ class CoordinatorChannelManagerTest {
     }
 
     @Test
-    void testFrozenCheckWithoutChannelCompletesExceptionally() throws Exception {
+    void testNotifyLeaderAndIsrWithoutGatewayCompletesExceptionally() throws Exception {
         try (RpcClient client =
                 RpcClient.create(new Configuration(), TestingClientMetricGroup.newInstance())) {
             CoordinatorChannelManager manager =
@@ -108,12 +108,10 @@ class CoordinatorChannelManagerTest {
                             TestingMetricGroups.COORDINATOR_METRICS);
             NotifyLeaderAndIsrRequest request =
                     new NotifyLeaderAndIsrRequest().setCoordinatorEpoch(0);
-            request.addNotifyBucketsLeaderReq().setFrozen(true);
             CompletableFuture<NotifyLeaderAndIsrResponse> result = new CompletableFuture<>();
             manager.sendBucketLeaderAndIsrRequest(
                     999,
                     request,
-                    true,
                     (response, failure) -> {
                         if (failure != null) {
                             result.completeExceptionally(failure);
