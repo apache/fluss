@@ -53,6 +53,7 @@ import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
 import org.apache.fluss.rpc.util.PredicateMessageUtils;
 import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.tablet.TestTabletServerGateway;
+import org.apache.fluss.shaded.netty4.io.netty.buffer.UnpooledByteBufAllocator;
 import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.IOUtils;
 import org.apache.fluss.utils.Projection;
@@ -60,6 +61,9 @@ import org.apache.fluss.utils.Projection;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.nio.file.Path;
@@ -93,6 +97,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** UT Test for {@link LogFetcher}. */
+@Isolated("Observes Netty's process-wide direct-memory metric.")
 public class LogFetcherTest {
     private final TableBucket tb1 = new TableBucket(DATA1_TABLE_ID, 0);
 
@@ -239,8 +244,9 @@ public class LogFetcherTest {
         assertThat(metadataUpdater.getBucketLocation(tb1)).isNotPresent();
     }
 
-    @Test
-    void testRefetchBucketAfterLeaderNotAvailable() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testRefetchBucketAfterLeaderNotAvailable(boolean useDirectMemory) throws Exception {
         IOUtils.closeQuietly(logFetcher);
         long fetchOffset = 5L;
         MemoryLogRecords records = genMemoryLogRecordsWithBaseOffset(fetchOffset, DATA1);
@@ -250,7 +256,12 @@ public class LogFetcherTest {
                                 Errors.LEADER_NOT_AVAILABLE_EXCEPTION,
                                 records,
                                 fetchOffset + DATA1.size()));
-        logFetcher = createLogFetcher(new Configuration());
+        Configuration conf = new Configuration();
+        if (useDirectMemory) {
+            conf.set(ConfigOptions.CLIENT_ARROW_USE_DIRECT_MEMORY, true);
+        }
+        logFetcher = createLogFetcher(conf);
+        long nettyMemoryBefore = UnpooledByteBufAllocator.DEFAULT.metric().usedDirectMemory();
         LogScannerStatus scannerStatus = logFetcher.getLogScannerStatus();
         scannerStatus.assignScanBuckets(Collections.singletonMap(tb1, fetchOffset));
 
@@ -270,6 +281,15 @@ public class LogFetcherTest {
 
         assertThat(logFetcher.collectFetch().records(tb1)).hasSize(DATA1.size());
         assertThat(scannerStatus.getBucketOffset(tb1)).isEqualTo(fetchOffset + DATA1.size());
+        long nettyMemoryAfter = UnpooledByteBufAllocator.DEFAULT.metric().usedDirectMemory();
+        if (useDirectMemory) {
+            assertThat(nettyMemoryAfter).isGreaterThan(nettyMemoryBefore);
+        } else {
+            assertThat(nettyMemoryAfter).isEqualTo(nettyMemoryBefore);
+        }
+        logFetcher.close();
+        assertThat(UnpooledByteBufAllocator.DEFAULT.metric().usedDirectMemory())
+                .isEqualTo(nettyMemoryBefore);
     }
 
     @Test

@@ -178,6 +178,7 @@ public class TableScan implements Scan {
                             tableInfo.getTablePath(), tableBucket));
         }
         return new LimitBatchScanner(
+                conn.getConfiguration(),
                 tableInfo,
                 tableBucket,
                 schemaGetter,
