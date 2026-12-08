@@ -24,7 +24,6 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.InsufficientKvLeaderReplicaCapacityException;
 import org.apache.fluss.exception.PartitionAlreadyExistsException;
-import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.exception.TooManyBucketsException;
 import org.apache.fluss.exception.TooManyPartitionsException;
@@ -73,7 +72,6 @@ import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.apache.fluss.utils.PartitionUtils.generateAutoPartition;
 import static org.apache.fluss.utils.PartitionUtils.generateAutoPartitionTime;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
-import static org.apache.fluss.utils.Preconditions.checkState;
 import static org.apache.fluss.utils.concurrent.LockUtils.inLock;
 
 /**
@@ -97,7 +95,7 @@ public class AutoPartitionManager implements AutoCloseable {
     private final RemoteDirDynamicLoader remoteDirDynamicLoader;
     private final ReplicaCapacityController replicaCapacityController;
     private final Clock clock;
-    private volatile @Nullable PartitionRetentionManager partitionRetentionManager;
+    private LakeEnabledPartitionDropManager lakeEnabledPartitionDropManager;
 
     private final long periodicInterval;
     private final AtomicBoolean isClosed = new AtomicBoolean(false);
@@ -154,7 +152,13 @@ public class AutoPartitionManager implements AutoCloseable {
         this.periodicInterval = conf.get(ConfigOptions.AUTO_PARTITION_CHECK_INTERVAL).toMillis();
     }
 
-    public void initAutoPartitionTables(List<TableInfo> tableInfos) {
+    /**
+     * Initializes auto-partition tables and their lake retention handler before scheduling work.
+     */
+    public void initAutoPartitionTables(
+            List<TableInfo> tableInfos,
+            LakeEnabledPartitionDropManager lakeEnabledPartitionDropManager) {
+        this.lakeEnabledPartitionDropManager = lakeEnabledPartitionDropManager;
         tableInfos.forEach(
                 tableInfo -> {
                     addAutoPartitionTable(tableInfo, false);
@@ -482,12 +486,7 @@ public class AutoPartitionManager implements AutoCloseable {
             }
 
             dropPartitions(
-                    tableInfo,
-                    tablePath,
-                    tableInfo.getPartitionKeys(),
-                    now,
-                    tableInfo.getTableConfig().getAutoPartitionStrategy(),
-                    currentPartitions);
+                    tableInfo, now, table.getTableConfig().isDataLakeEnabled(), currentPartitions);
             createPartitions(tableInfo, createPartitionInstant, currentPartitions);
         }
     }
@@ -610,11 +609,11 @@ public class AutoPartitionManager implements AutoCloseable {
 
     private void dropPartitions(
             TableInfo tableInfo,
-            TablePath tablePath,
-            List<String> partitionKeys,
             Instant currentInstant,
-            AutoPartitionStrategy autoPartitionStrategy,
+            boolean lakeEnabled,
             NavigableMap<String, Set<String>> currentPartitions) {
+        AutoPartitionStrategy autoPartitionStrategy =
+                tableInfo.getTableConfig().getAutoPartitionStrategy();
         int numToRetain = autoPartitionStrategy.numToRetain();
         // negative value means not to drop partitions
         if (numToRetain < 0) {
@@ -654,14 +653,13 @@ public class AutoPartitionManager implements AutoCloseable {
             if (HISTORICAL_PARTITION_VALUE.equals(entry.getKey())) {
                 continue;
             }
-            dropPartitions(tableInfo, tablePath, partitionKeys, iterator, entry);
+            dropPartitions(tableInfo, lakeEnabled, iterator, entry);
         }
     }
 
     private void dropPartitions(
             TableInfo tableInfo,
-            TablePath tablePath,
-            List<String> partitionKeys,
+            boolean lakeEnabled,
             Iterator<Map.Entry<String, Set<String>>> iterator,
             Map.Entry<String, Set<String>> entry) {
         Iterator<String> dropIterator;
@@ -671,27 +669,27 @@ public class AutoPartitionManager implements AutoCloseable {
             dropIterator = entry.getValue().iterator();
         }
 
-        if (partitionRetentionManager != null) {
+        TablePath tablePath = tableInfo.getTablePath();
+        long tableId = tableInfo.getTableId();
+        if (lakeEnabled) {
+            // Keep partitions cached until lake tiering catches up and the drop event arrives.
             dropIterator.forEachRemaining(
-                    name -> partitionRetentionManager.tryDrop(tableInfo, name));
+                    name -> lakeEnabledPartitionDropManager.requestDrop(tablePath, tableId, name));
             return;
         }
         boolean deletionFailed = false;
         while (dropIterator.hasNext()) {
             String partitionName = dropIterator.next();
             try {
-                checkState(
-                        !tableInfo.getTableConfig().isDataLakeEnabled(),
-                        "Partition retention requires a manager to wait for lake tiering.");
-                metadataManager.dropPartition(
+                if (!metadataManager.dropPartition(
                         tableInfo,
-                        ResolvedPartitionSpec.fromPartitionName(partitionKeys, partitionName),
-                        false);
-            } catch (PartitionNotExistException e) {
-                LOG.info(
-                        "Auto partitioning skip to delete partition {} for table [{}] as the partition is not exist.",
-                        partitionName,
-                        tablePath);
+                        ResolvedPartitionSpec.fromPartitionName(
+                                tableInfo.getPartitionKeys(), partitionName),
+                        /* ignoreIfNotExists= */ true,
+                        /* skipFrozen= */ true)) {
+                    deletionFailed = true;
+                    continue;
+                }
             } catch (Exception e) {
                 LOG.warn(
                         "Auto partitioning failed to delete partition {} for table [{}].",
@@ -741,28 +739,6 @@ public class AutoPartitionManager implements AutoCloseable {
                                                     : new HashSet<>(partitionSet)));
                     return snapshot;
                 });
-    }
-
-    void setPartitionRetentionManager(PartitionRetentionManager manager) {
-        this.partitionRetentionManager = manager;
-    }
-
-    boolean isExpired(TableInfo table, String partitionName) {
-        AutoPartitionStrategy strategy = table.getTableConfig().getAutoPartitionStrategy();
-        if (!table.isAutoPartitioned()
-                || strategy.numToRetain() < 0
-                || HISTORICAL_PARTITION_VALUE.equals(partitionName)) {
-            return false;
-        }
-        String earliest =
-                generateAutoPartitionTime(
-                        ZonedDateTime.ofInstant(
-                                Instant.ofEpochMilli(clock.milliseconds()),
-                                strategy.timeZone().toZoneId()),
-                        -strategy.numToRetain(),
-                        strategy.timeUnit(),
-                        strategy);
-        return extractAutoPartitionValue(table, partitionName).compareTo(earliest) < 0;
     }
 
     @Override

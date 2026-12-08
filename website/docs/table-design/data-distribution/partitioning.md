@@ -69,22 +69,6 @@ In this case, when automatic partitioning occurs (Fluss will periodically operat
 | table.auto-partition.num-retention | Integer | no       | 7                    | The number of history partitions to retain for auto created partitions in each check for auto partition. For example, if the current check time is 2024-11-11, time-unit is DAY, and the value is configured as 3, then the history partitions 20241108, 20241109, 20241110 will be retained. The partitions earlier than 20241108 will be deleted. The default value is 7. This option can be modified after table creation by `ALTER TABLE ... SET` or `ALTER TABLE ... RESET`.                                                                                                                                                                                                                                       |
 | table.auto-partition.time-zone     | String  | no       | the system time zone | The time zone for auto partitions, which is by default the same as the system time zone.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 
-### Partition Retention with Lake Tiering
-
-For tables with `table.datalake.enabled = true`, automatic retention freezes an expired partition
-before deleting it. Frozen partitions reject appends and upserts with `PartitionFrozenException`.
-BulkLoad callers must avoid partitions subject to deletion during the import. Each current bucket
-leader reports its frozen log end offset. The coordinator keeps the partition until committed
-lake offsets cover every reported boundary. The number of retained partitions can temporarily
-exceed the configured limit while tiering catches up. This protection applies to automatic
-retention; explicit partition drops keep their existing behavior.
-
-Once the freeze is persisted, increasing retention or disabling automatic partitioning does not
-cancel the deletion. The task resumes after coordinator or tablet server restarts and bucket
-leader changes. Disabling datalake also keeps the task's lake-coverage requirement: if coverage
-is incomplete, the partition stays frozen until the required tiering service is available again.
-Deleting the Fluss partition does not delete its committed lake data.
-
 ### Historical Partition Access
 
 Before using historical partition access, make sure the [Paimon server-side setup](../../streaming-lakehouse/datalake-formats/paimon.md#historical-partition-access-setup) is completed.

@@ -351,6 +351,7 @@ public class CoordinatorServer extends ServerBase {
                             remoteDirDynamicLoader,
                             conf,
                             replicaCapacityController);
+            autoPartitionManager.start();
 
             this.coordinatorEventProcessor =
                     new CoordinatorEventProcessor(
@@ -371,7 +372,6 @@ public class CoordinatorServer extends ServerBase {
             dynamicConfigManager.registerAndApplyCurrentConfig(
                     coordinatorEventProcessor.getRebalanceManager());
             coordinatorEventProcessor.startup();
-            autoPartitionManager.start();
 
             // As the active leader, this server is the sole writer of dynamic configs and holds the
             // latest values, so stop consuming change notifications to avoid rolling a value back.
@@ -392,20 +392,21 @@ public class CoordinatorServer extends ServerBase {
         synchronized (lock) {
             LOG.info("Cleaning up coordinator leader services.");
 
+            try {
+                // make sure the current coordinator leader node is unregistered.
+                // Different from ZK disconnection,
+                // when we actively release the Leader's election,
+                // we need to manually delete the node
+                unregisterCoordinatorLeader();
+            } catch (Throwable t) {
+                LOG.warn("Failed to unregister coordinator leader from Zookeeper", t);
+            }
+
             // Clean up leader-specific resources in reverse order of initialization
             try {
                 shutdownCoordinatorEventProcessor();
             } catch (Throwable t) {
                 LOG.warn("Failed to shutdown coordinator event processor", t);
-            }
-
-            try {
-                if (autoPartitionManager != null) {
-                    autoPartitionManager.close();
-                    autoPartitionManager = null;
-                }
-            } catch (Throwable t) {
-                LOG.warn("Failed to close auto partition manager", t);
             }
 
             try {
@@ -418,11 +419,12 @@ public class CoordinatorServer extends ServerBase {
             }
 
             try {
-                // Release leadership only after all leader-owned partition-drop work has stopped.
-                // Different from ZK disconnection, an active release must delete the node.
-                unregisterCoordinatorLeader();
+                if (autoPartitionManager != null) {
+                    autoPartitionManager.close();
+                    autoPartitionManager = null;
+                }
             } catch (Throwable t) {
-                LOG.warn("Failed to unregister coordinator leader from Zookeeper", t);
+                LOG.warn("Failed to close auto partition manager", t);
             }
 
             try {

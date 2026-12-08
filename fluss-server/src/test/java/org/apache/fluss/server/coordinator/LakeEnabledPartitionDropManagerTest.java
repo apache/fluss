@@ -37,11 +37,8 @@ import org.apache.fluss.rpc.messages.NotifyLeaderAndIsrResponse;
 import org.apache.fluss.rpc.messages.PbNotifyLeaderAndIsrReqForBucket;
 import org.apache.fluss.rpc.messages.PbNotifyLeaderAndIsrRespForBucket;
 import org.apache.fluss.server.coordinator.event.AccessContextEvent;
-import org.apache.fluss.server.coordinator.event.CheckPartitionDropTasksEvent;
 import org.apache.fluss.server.coordinator.event.CoordinatorEvent;
 import org.apache.fluss.server.coordinator.event.NotifyLeaderAndIsrResponseReceivedEvent;
-import org.apache.fluss.server.coordinator.remote.RemoteDirDynamicLoader;
-import org.apache.fluss.server.metadata.CoordinatorMetadataCache;
 import org.apache.fluss.server.metadata.ServerInfo;
 import org.apache.fluss.server.zk.NOPErrorHandler;
 import org.apache.fluss.server.zk.ZkEpoch;
@@ -77,15 +74,18 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Queue;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Exercises task recovery, aggregation and stale callbacks with real ZooKeeper metadata. */
-class PartitionRetentionManagerTest {
+class LakeEnabledPartitionDropManagerTest {
     @RegisterExtension
     public static final AllCallbackWrapper<ZooKeeperExtension> ZK =
             new AllCallbackWrapper<>(new ZooKeeperExtension());
@@ -103,16 +103,15 @@ class PartitionRetentionManagerTest {
     }
 
     @Test
-    void testLostFreezeReplyIsReconciledBeforeNotifyingLeader() throws Exception {
+    void testDropRequestCanBeRetriedAfterLostFreezeReply() throws Exception {
         try (Fixture f = new Fixture(1)) {
             f.loseFreezeReply = true;
             f.begin();
             assertThat(f.registration().isFrozen()).isTrue();
-            assertThat(f.context.isPartitionFreezePending(f.partitionId)).isTrue();
+            f.manager.processPendingPartitionDrops();
             assertThat(f.channel.requests).isEmpty();
 
-            f.manager.checkTasks();
-            assertThat(f.context.isPartitionFreezePending(f.partitionId)).isFalse();
+            f.begin();
             assertThat(f.context.isPartitionFrozen(f.partitionId)).isTrue();
             assertThat(f.channel.requests).hasSize(1);
             assertThat(f.channel.requests.get(0).getNotifyBucketsLeaderReqAt(0).isFrozen())
@@ -125,14 +124,22 @@ class PartitionRetentionManagerTest {
         try (Fixture f = new Fixture()) {
             f.begin();
             assertThat(f.registration().isFrozen()).isTrue();
+            assertThat(
+                            f.metadata.dropPartition(
+                                    f.table,
+                                    ResolvedPartitionSpec.fromPartitionName(
+                                            f.table.getPartitionKeys(), "2024091000"),
+                                    true,
+                                    true))
+                    .isFalse();
             assertThat(f.channel.requests).hasSize(1);
             f.clock.advanceTime(Duration.ofHours(1));
-            f.manager.checkTasks();
+            f.manager.processPendingPartitionDrops();
             assertThat(f.channel.requests).hasSize(1);
             f.reply(0, true, false);
             assertThat(f.exists()).isTrue();
             f.clock.advanceTime(Duration.ofMinutes(5));
-            f.manager.checkTasks();
+            f.manager.processPendingPartitionDrops();
             assertThat(f.channel.requests.get(1).getNotifyBucketsLeaderReqsCount()).isEqualTo(1);
             f.reply(1, true);
             assertThat(f.exists()).isFalse();
@@ -154,7 +161,7 @@ class PartitionRetentionManagerTest {
                 f.commitLakeOffset(119);
                 assertThat(f.exists()).isTrue();
                 f.clock.advanceTime(Duration.ofMinutes(5));
-                f.manager.checkTasks();
+                f.manager.processPendingPartitionDrops();
                 assertThat(f.channel.requests).hasSize(1);
                 f.commitLakeOffset(120);
             }
@@ -163,34 +170,77 @@ class PartitionRetentionManagerTest {
         }
     }
 
-    @Test
-    void testLakeProgressCannotUseBoundaryFromPreviousLeader() throws Exception {
-        try (Fixture f = new Fixture(1)) {
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testChecksLakeCoverageWhenCommitOverlapsRead(boolean alreadyTiered) throws Exception {
+        Queue<Runnable> reads = new ArrayDeque<>();
+        try (Fixture f = new Fixture(1, reads::add)) {
+            if (alreadyTiered) {
+                f.commitLakeOffset(120);
+            }
             f.begin();
             f.replyWithFrozenOffsets(0, 120L);
-            f.bumpLeader(0);
-            f.commitLakeOffset(120);
-            assertThat(f.exists()).isTrue();
+            // Finish the read before the commit, but leave its result pending on the event loop.
+            reads.remove().run();
+            f.commitLakeOffset(121);
+            assertThat(f.exists()).isEqualTo(!alreadyTiered);
 
-            f.manager.checkTasks();
-            f.replyWithFrozenOffsets(1, 125L);
-            assertThat(f.exists()).isTrue();
-            f.commitLakeOffset(125);
+            assertThat(reads).hasSize(1);
+            reads.remove().run();
+            f.drain();
             assertThat(f.exists()).isFalse();
-            assertThat(f.channel.requests).hasSize(2);
         }
     }
 
     @Test
-    void testUnloggedBaseBlocksDeletionWithoutRepeatingFreeze() throws Exception {
-        try (Fixture f = new Fixture(1)) {
+    void testFailedLakeReadWaitsForNextCommit() throws Exception {
+        AtomicBoolean rejectNextRead = new AtomicBoolean(true);
+        Queue<Runnable> reads = new ArrayDeque<>();
+        try (Fixture f =
+                new Fixture(
+                        1,
+                        read -> {
+                            if (rejectNextRead.getAndSet(false)) {
+                                throw new RejectedExecutionException("Lake read rejected");
+                            }
+                            reads.add(read);
+                        })) {
             f.begin();
-            f.replyWithUnloggedBase();
+            f.replyWithFrozenOffsets(0, 120L);
+            f.manager.processPendingPartitionDrops();
+            assertThat(reads).isEmpty();
+            assertThat(f.registration().isFrozen()).isTrue();
+
             f.commitLakeOffset(120);
-            f.clock.advanceTime(Duration.ofMinutes(5));
-            f.manager.checkTasks();
+            reads.remove().run();
+            f.drain();
+            assertThat(f.exists()).isFalse();
+        }
+    }
+
+    @Test
+    void testUsesCachedLakeProgressWithTheCurrentLeadersBoundary() throws Exception {
+        Queue<Runnable> reads = new ArrayDeque<>();
+        try (Fixture f = new Fixture(1, reads::add)) {
+            f.begin();
+            f.replyWithFrozenOffsets(0, 120L);
+            reads.remove().run();
+            f.drain();
+            f.bumpLeader(0);
+            f.commitLakeOffset(120);
+            reads.remove().run();
+            f.drain();
             assertThat(f.exists()).isTrue();
-            assertThat(f.channel.requests).hasSize(1);
+
+            f.manager.processPendingPartitionDrops();
+            f.replyWithFrozenOffsets(1, 125L);
+            assertThat(reads).isEmpty();
+            assertThat(f.exists()).isTrue();
+            f.commitLakeOffset(125);
+            reads.remove().run();
+            f.drain();
+            assertThat(f.exists()).isFalse();
+            assertThat(f.channel.requests).hasSize(2);
         }
     }
 
@@ -202,12 +252,12 @@ class PartitionRetentionManagerTest {
             f.reply(0, true, false);
             f.bumpLeader(0);
             f.clock.advanceTime(Duration.ofMinutes(5));
-            f.manager.checkTasks();
+            f.manager.processPendingPartitionDrops();
             assertThat(f.channel.requests).hasSize(2);
             // Re-deliver the first callback after the new epoch's request is pending.
             f.reply(0, true, true);
             assertThat(f.exists()).isTrue();
-            f.manager.checkTasks();
+            f.manager.processPendingPartitionDrops();
             assertThat(f.channel.requests).hasSize(2);
             f.reply(1, true, true);
             assertThat(f.exists()).isFalse();
@@ -219,11 +269,11 @@ class PartitionRetentionManagerTest {
         try (Fixture f = new Fixture(1)) {
             f.begin();
             f.reply(0, false);
-            f.manager.checkTasks();
+            f.manager.processPendingPartitionDrops();
             assertThat(f.channel.requests).hasSize(1);
 
             f.bumpLeader(0);
-            f.manager.checkTasks();
+            f.manager.processPendingPartitionDrops();
             assertThat(f.channel.requests).hasSize(2);
             f.reply(1, true);
             assertThat(f.exists()).isFalse();
@@ -231,7 +281,7 @@ class PartitionRetentionManagerTest {
     }
 
     @Test
-    void testRecoveryIgnoresRetentionAndLakeConfigChangesAndRejectsWrongServer() throws Exception {
+    void testRecoversFrozenPartitionAfterRetentionAndLakeConfigChange() throws Exception {
         try (Fixture f = new Fixture()) {
             f.begin();
             f.reply(0, true, false);
@@ -242,28 +292,23 @@ class PartitionRetentionManagerTest {
             properties.put(ConfigOptions.TABLE_DATALAKE_ENABLED.key(), "false");
             zk.updateTable(f.path, table.newProperties(properties, table.customProperties));
             f.manager = f.newManager();
-            f.manager.checkTasks();
+            f.manager.registerFrozenPartition(
+                    PhysicalTablePath.of(f.path, "2024091000"), f.registration());
+            f.manager.processPendingPartitionDrops();
             assertThat(f.channel.requests).hasSize(2);
-            NotifyLeaderAndIsrResponseReceivedEvent valid = f.responseEvent(1, true, true);
-            f.manager.onResponse(
-                    new NotifyLeaderAndIsrResponseReceivedEvent(
-                            valid.getNotifyLeaderAndIsrResultForBuckets(),
-                            99,
-                            valid.getRequestContexts()));
-            assertThat(f.exists()).isTrue();
-            f.manager.onResponse(valid);
+            f.reply(1, true, true);
             assertThat(f.exists()).isFalse();
         }
     }
 
     @Test
-    void testTerminalFailureAndMissingReadinessRetryWithoutLosingFreeze() throws Exception {
+    void testTimeoutAndMissingReadinessRetryWithoutLosingFreeze() throws Exception {
         try (Fixture f = new Fixture()) {
             f.begin();
-            f.channel.callbacks.get(0).accept(null, new IllegalArgumentException("failed"));
+            f.channel.callbacks.get(0).accept(null, new TimeoutException());
             f.drain();
             f.clock.advanceTime(Duration.ofMinutes(5));
-            f.manager.checkTasks();
+            f.manager.processPendingPartitionDrops();
             // An old TS omitting the optional field cannot authorize deletion.
             NotifyLeaderAndIsrResponse absent = new NotifyLeaderAndIsrResponse();
             f.channel
@@ -278,41 +323,23 @@ class PartitionRetentionManagerTest {
             f.drain();
             assertThat(f.registration().isFrozen()).isTrue();
             f.clock.advanceTime(Duration.ofMinutes(5));
-            f.manager.checkTasks();
+            f.manager.processPendingPartitionDrops();
             f.reply(2, true, true);
             assertThat(f.exists()).isFalse();
         }
     }
 
     @Test
-    void testCurrentRetentionIsRecheckedBeforeFreeze() throws Exception {
-        try (Fixture f = new Fixture()) {
+    void testQueuedFreezeSurvivesRetentionChange() throws Exception {
+        try (Fixture f = new Fixture(1)) {
+            f.manager.requestDrop(f.path, f.table.getTableId(), "2024091000");
             TableRegistration table = zk.getTable(f.path).get();
             Map<String, String> properties = new HashMap<>(table.properties);
-            properties.put(ConfigOptions.TABLE_AUTO_PARTITION_NUM_RETENTION.key(), "100000");
+            properties.put(ConfigOptions.TABLE_AUTO_PARTITION_NUM_RETENTION.key(), "-1");
             zk.updateTable(f.path, table.newProperties(properties, table.customProperties));
-            f.begin();
-            assertThat(f.registration().isFrozen()).isFalse();
-            assertThat(f.channel.requests).isEmpty();
-        }
-    }
-
-    @Test
-    void testCoordinatorEpochFencesFinalDeletion() throws Exception {
-        try (Fixture f = new Fixture()) {
-            f.begin();
-            zk.fenceBecomeCoordinatorLeader("replacement");
-            f.reply(0, true, true);
-            assertThat(f.exists()).isTrue();
-            assertThatThrownBy(
-                            () ->
-                                    zk.deleteFrozenPartitionIfMatches(
-                                            f.path,
-                                            "2024091000",
-                                            1,
-                                            f.partitionId,
-                                            f.context.getCoordinatorZkVersion()))
-                    .isInstanceOf(Exception.class);
+            f.drain();
+            assertThat(f.registration().isFrozen()).isTrue();
+            assertThat(f.channel.requests).hasSize(1);
         }
     }
 
@@ -334,29 +361,31 @@ class PartitionRetentionManagerTest {
     }
 
     @Test
-    void testInFlightLimitDoesNotDuplicateRequestsOrStarveRemainingBuckets() throws Exception {
-        try (Fixture f = new Fixture(40)) {
+    void testFreezeRequestsAreBatchedWithoutDuplicates() throws Exception {
+        try (Fixture f = new Fixture(140)) {
             f.begin();
-            assertThat(f.channel.requests.get(0).getNotifyBucketsLeaderReqsCount()).isEqualTo(32);
-            f.manager.checkTasks();
-            assertThat(f.channel.requests).hasSize(1);
-            f.reply(0, new boolean[32]);
-            f.manager.checkTasks();
-            assertThat(f.channel.requests.get(1).getNotifyBucketsLeaderReqsCount()).isEqualTo(8);
+            assertThat(f.channel.requests.get(0).getNotifyBucketsLeaderReqsCount()).isEqualTo(128);
+            f.manager.processPendingPartitionDrops();
+            assertThat(f.channel.requests.get(1).getNotifyBucketsLeaderReqsCount()).isEqualTo(12);
+            f.manager.processPendingPartitionDrops();
+            assertThat(f.channel.requests).hasSize(2);
         }
     }
 
     @Test
-    void testLateReadinessCannotDeleteAReplacementPartition() throws Exception {
+    void testStalePartitionIdCannotFreezeOrDeleteReplacement() throws Exception {
         try (Fixture f = new Fixture()) {
             f.begin();
+            long replacementId = f.partitionId + 100;
             zk.updatePartitionRegistration(
-                    f.path,
-                    "2024091000",
-                    new PartitionRegistration(1, f.partitionId + 100, "/dir", 2));
-            f.reply(0, true, true);
-            assertThat(f.registration().getPartitionId()).isEqualTo(f.partitionId + 100);
+                    f.path, "2024091000", new PartitionRegistration(1, replacementId, "/dir", 2));
+            assertThat(zk.markPartitionFrozen(f.path, "2024091000", f.partitionId)).isEmpty();
             assertThat(f.registration().isFrozen()).isFalse();
+
+            zk.markPartitionFrozen(f.path, "2024091000", replacementId);
+            assertThat(f.registration().isFrozen()).isTrue();
+            f.reply(0, true, true);
+            assertThat(f.registration().getPartitionId()).isEqualTo(replacementId);
         }
     }
 
@@ -369,7 +398,6 @@ class PartitionRetentionManagerTest {
         public void sendBucketLeaderAndIsrRequest(
                 int server,
                 NotifyLeaderAndIsrRequest request,
-                boolean partitionDropCheck,
                 BiConsumer<NotifyLeaderAndIsrResponse, ? super Throwable> callback) {
             requests.add(request);
             callbacks.add(callback);
@@ -385,11 +413,11 @@ class PartitionRetentionManagerTest {
         private final ManuallyTriggeredScheduledExecutorService periodic =
                 new ManuallyTriggeredScheduledExecutorService();
         private final MetadataManager metadata;
-        private final AutoPartitionManager auto;
         private final CoordinatorContext context;
         private final TableInfo table;
         private final long partitionId;
-        private PartitionRetentionManager manager;
+        private final Executor ioExecutor;
+        private LakeEnabledPartitionDropManager manager;
         private boolean loseFreezeReply;
 
         private Fixture() throws Exception {
@@ -397,6 +425,11 @@ class PartitionRetentionManagerTest {
         }
 
         private Fixture(int buckets) throws Exception {
+            this(buckets, Runnable::run);
+        }
+
+        private Fixture(int buckets, Executor ioExecutor) throws Exception {
+            this.ioExecutor = ioExecutor;
             ZkEpoch epoch = zk.fenceBecomeCoordinatorLeader("test");
             context = new CoordinatorContext(epoch);
             Configuration conf = new Configuration();
@@ -407,18 +440,10 @@ class PartitionRetentionManagerTest {
                         Optional<PartitionRegistration> markPartitionFrozen(
                                 TablePath tablePath,
                                 String partitionName,
-                                long expectedTableId,
-                                long expectedPartitionId,
-                                int expectedTableVersion,
-                                int expectedCoordinatorZkVersion) {
+                                long expectedPartitionId) {
                             Optional<PartitionRegistration> stored =
                                     super.markPartitionFrozen(
-                                            tablePath,
-                                            partitionName,
-                                            expectedTableId,
-                                            expectedPartitionId,
-                                            expectedTableVersion,
-                                            expectedCoordinatorZkVersion);
+                                            tablePath, partitionName, expectedPartitionId);
                             if (loseFreezeReply) {
                                 loseFreezeReply = false;
                                 throw new NetworkException("Lost freeze reply");
@@ -484,27 +509,16 @@ class PartitionRetentionManagerTest {
                                 epoch.getCoordinatorEpoch(),
                                 0));
             }
-            CoordinatorMetadataCache cache = new CoordinatorMetadataCache();
-            auto =
-                    new AutoPartitionManager(
-                            cache,
-                            metadata,
-                            new RemoteDirDynamicLoader(conf),
-                            conf,
-                            new ReplicaCapacityController(conf, cache),
-                            clock,
-                            new ManuallyTriggeredScheduledExecutorService());
             manager = newManager();
         }
 
-        private PartitionRetentionManager newManager() {
-            return new PartitionRetentionManager(
+        private LakeEnabledPartitionDropManager newManager() {
+            return new LakeEnabledPartitionDropManager(
                     metadata,
                     zk,
                     channel,
                     events::add,
                     context,
-                    auto,
                     new Scheduler() {
                         @Override
                         public void startup() {}
@@ -522,11 +536,11 @@ class PartitionRetentionManagerTest {
                         }
                     },
                     clock,
-                    Runnable::run);
+                    ioExecutor);
         }
 
         private void begin() {
-            manager.tryDrop(table, "2024091000");
+            manager.requestDrop(path, table.getTableId(), "2024091000");
             drain();
         }
 
@@ -535,20 +549,10 @@ class PartitionRetentionManagerTest {
             while ((event = events.poll()) != null) {
                 if (event instanceof AccessContextEvent) {
                     ((AccessContextEvent<?>) event).getAccessFunction().apply(context);
-                } else if (event instanceof CheckPartitionDropTasksEvent) {
-                    manager.checkTasks();
                 } else if (event instanceof NotifyLeaderAndIsrResponseReceivedEvent) {
                     manager.onResponse((NotifyLeaderAndIsrResponseReceivedEvent) event);
                 }
             }
-        }
-
-        private NotifyLeaderAndIsrResponseReceivedEvent responseEvent(
-                int request, boolean... ready) {
-            captureOnly = true;
-            reply(request, ready);
-            captureOnly = false;
-            return (NotifyLeaderAndIsrResponseReceivedEvent) events.remove();
         }
 
         private void reply(int index, boolean... ready) {
@@ -573,19 +577,6 @@ class PartitionRetentionManagerTest {
                 }
             }
             channel.callbacks.get(index).accept(response, null);
-            // responseEvent needs the unprocessed callback; normal callers drain below.
-            if (!captureOnly) {
-                drain();
-            }
-        }
-
-        private void replyWithUnloggedBase() {
-            NotifyLeaderAndIsrResponse response = new NotifyLeaderAndIsrResponse();
-            response.addNotifyBucketsLeaderResp()
-                    .setTableBucket(
-                            channel.requests.get(0).getNotifyBucketsLeaderReqAt(0).getTableBucket())
-                    .setUnloggedBase(true);
-            channel.callbacks.get(0).accept(response, null);
             drain();
         }
 
@@ -599,8 +590,6 @@ class PartitionRetentionManagerTest {
             manager.onLakeSnapshotCommit(Collections.singleton(table.getTableId()));
             drain();
         }
-
-        private boolean captureOnly;
 
         private void bumpLeader(int bucketId) {
             TableBucket bucket = new TableBucket(1, partitionId, bucketId);
@@ -627,7 +616,6 @@ class PartitionRetentionManagerTest {
         @Override
         public void close() throws Exception {
             manager.close();
-            auto.close();
             channel.close();
         }
     }

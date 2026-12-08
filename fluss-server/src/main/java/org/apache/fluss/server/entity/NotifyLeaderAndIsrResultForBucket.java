@@ -28,33 +28,26 @@ import javax.annotation.Nullable;
 public class NotifyLeaderAndIsrResultForBucket extends ResultForBucket {
 
     private final @Nullable Long frozenLogEndOffset;
-    private final boolean hasUnloggedBase;
 
+    /** Creates a successful result without a freeze acknowledgement. */
     public NotifyLeaderAndIsrResultForBucket(TableBucket tableBucket) {
-        this(tableBucket, null, false);
+        this(tableBucket, ApiError.NONE);
     }
 
-    /** Creates a result with the frozen leader's log boundary when its log covers all data. */
+    /** Creates a result with the optional frozen log end offset. */
     public NotifyLeaderAndIsrResultForBucket(
-            TableBucket tableBucket, @Nullable Long frozenLogEndOffset, boolean hasUnloggedBase) {
+            TableBucket tableBucket, @Nullable Long frozenLogEndOffset) {
         super(tableBucket);
         this.frozenLogEndOffset = frozenLogEndOffset;
-        this.hasUnloggedBase = hasUnloggedBase;
     }
 
     public NotifyLeaderAndIsrResultForBucket(TableBucket tableBucket, ApiError error) {
         super(tableBucket, error);
         this.frozenLogEndOffset = null;
-        this.hasUnloggedBase = false;
     }
 
-    /** Returns the exclusive frozen log boundary, or null if unavailable. */
+    /** Returns the frozen log end offset, or null when no freeze was acknowledged. */
     public @Nullable Long getFrozenLogEndOffset() {
         return frozenLogEndOffset;
-    }
-
-    /** Whether a base snapshot contains data that cannot be covered by the log boundary. */
-    public boolean hasUnloggedBase() {
-        return hasUnloggedBase;
     }
 }

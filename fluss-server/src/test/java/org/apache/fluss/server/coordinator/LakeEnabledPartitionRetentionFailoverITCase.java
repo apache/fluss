@@ -20,46 +20,46 @@ package org.apache.fluss.server.coordinator;
 import org.apache.fluss.config.AutoPartitionTimeUnit;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.PartitionFrozenException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.rpc.gateway.CoordinatorGateway;
 import org.apache.fluss.rpc.messages.CommitLakeTableSnapshotRequest;
-import org.apache.fluss.rpc.messages.PbLakeTableOffsetForBucket;
-import org.apache.fluss.rpc.messages.PbLakeTableSnapshotInfo;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.server.testutils.RpcMessageTestUtils;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
 import org.apache.fluss.server.zk.data.lake.LakeTableHelper;
-import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.utils.json.TableBucketOffsets;
 
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.time.Duration;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Collections;
-import java.util.Optional;
 
 import static org.apache.fluss.record.TestData.DATA1;
 import static org.apache.fluss.record.TestData.DATA1_SCHEMA;
 import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsByObject;
+import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitValue;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/**
- * Tests recovery of a frozen partition that is waiting to be deleted after Coordinator failover.
- */
-class PartitionRetentionCoordinatorFailoverITCase {
+/** Tests recovery of an expired partition across coordinator and bucket leader failover. */
+class LakeEnabledPartitionRetentionFailoverITCase {
 
     private static final DateTimeFormatter PARTITION_FORMAT =
             DateTimeFormatter.ofPattern("yyyyMMddHH");
@@ -67,19 +67,23 @@ class PartitionRetentionCoordinatorFailoverITCase {
     @RegisterExtension
     public static final FlussClusterExtension FLUSS_CLUSTER_EXTENSION =
             FlussClusterExtension.builder()
-                    .setNumOfTabletServers(1)
+                    .setNumOfTabletServers(2)
                     .setClusterConf(clusterConfiguration())
                     .build();
 
-    @Test
-    void testCoordinatorFailoverRestoresTaskAndFinishesDrop() throws Exception {
-        TablePath tablePath = TablePath.of("partition_retention_recovery", "log_table");
+    private final TestTableNames tableNames = new TestTableNames();
+
+    @ParameterizedTest(name = "{0} failover")
+    @EnumSource(FailoverTarget.class)
+    void testFrozenPartitionIsDeletedAfterFailoverAndTiering(FailoverTarget target)
+            throws Exception {
+        TablePath tablePath = tableNames.tablePath("partition_retention_recovery", "log_table");
         TableDescriptor tableDescriptor =
                 TableDescriptor.builder()
                         .schema(DATA1_SCHEMA)
                         .distributedBy(1)
                         .partitionedBy("b")
-                        .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 1)
+                        .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 2)
                         .property(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED, true)
                         .property(ConfigOptions.TABLE_AUTO_PARTITION_KEY, "b")
                         .property(
@@ -103,6 +107,16 @@ class PartitionRetentionCoordinatorFailoverITCase {
                         new PartitionSpec(Collections.singletonMap("b", expiredPartition)),
                         false);
         TableBucket tableBucket = new TableBucket(tableId, partitionId, 0);
+        ZooKeeperClient zooKeeperClient = FLUSS_CLUSTER_EXTENSION.getZooKeeperClient();
+        int oldLeader =
+                waitValue(
+                                () ->
+                                        zooKeeperClient
+                                                .getLeaderAndIsr(tableBucket)
+                                                .filter(role -> role.isr().size() == 2),
+                                Duration.ofMinutes(3),
+                                "Both replicas did not join the ISR")
+                        .leader();
         Replica leaderReplica = FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(tableBucket);
         leaderReplica.appendRecordsToLeader(genMemoryLogRecordsByObject(DATA1), 1);
         long frozenOffset = leaderReplica.getLogTablet().localLogEndOffset();
@@ -113,62 +127,51 @@ class PartitionRetentionCoordinatorFailoverITCase {
                 "Partition high watermark did not reach its log end offset");
 
         CoordinatorGateway coordinatorGateway = FLUSS_CLUSTER_EXTENSION.newCoordinatorClient();
-        coordinatorGateway
-                .alterTable(
-                        RpcMessageTestUtils.newAlterTableRequest(
-                                tablePath,
-                                Collections.singletonMap(
-                                        ConfigOptions.TABLE_AUTO_PARTITION_NUM_RETENTION.key(),
-                                        "0"),
-                                Collections.emptyList(),
-                                Collections.emptyList(),
-                                false))
-                .get();
+        setRetention(coordinatorGateway, tablePath, 0);
 
-        ZooKeeperClient zooKeeperClient = FLUSS_CLUSTER_EXTENSION.getZooKeeperClient();
         PartitionRegistration frozenRegistration =
                 waitValue(
-                        () -> {
-                            Optional<PartitionRegistration> registration =
-                                    zooKeeperClient.getPartition(tablePath, expiredPartition);
-                            return registration.isPresent() && registration.get().isFrozen()
-                                    ? registration
-                                    : Optional.empty();
-                        },
+                        () ->
+                                zooKeeperClient
+                                        .getPartition(tablePath, expiredPartition)
+                                        .filter(PartitionRegistration::isFrozen),
                         Duration.ofMinutes(3),
                         "Expired partition was not frozen");
         assertThat(frozenRegistration.getPartitionId()).isEqualTo(partitionId);
-        assertThat(zooKeeperClient.getLakeTableSnapshot(tableId, null)).isEmpty();
+        retry(
+                Duration.ofSeconds(30),
+                () ->
+                        assertThatThrownBy(
+                                        () ->
+                                                leaderReplica.appendRecordsToLeader(
+                                                        MemoryLogRecords.EMPTY, 1))
+                                .isInstanceOf(PartitionFrozenException.class));
+        commitLakeSnapshot(tablePath, tableBucket, 1L, frozenOffset - 1);
 
-        // An already frozen partition must finish even when retention stops selecting it.
-        coordinatorGateway
-                .alterTable(
-                        RpcMessageTestUtils.newAlterTableRequest(
-                                tablePath,
-                                Collections.singletonMap(
-                                        ConfigOptions.TABLE_AUTO_PARTITION_NUM_RETENTION.key(),
-                                        "-1"),
-                                Collections.emptyList(),
-                                Collections.emptyList(),
-                                false))
-                .get();
+        // Recovery must rely on the persisted freeze once retention stops selecting the partition.
+        setRetention(coordinatorGateway, tablePath, -1);
+        if (target == FailoverTarget.COORDINATOR) {
+            FLUSS_CLUSTER_EXTENSION.stopCoordinatorServer();
+            FLUSS_CLUSTER_EXTENSION.startCoordinatorServer();
+        } else {
+            FLUSS_CLUSTER_EXTENSION.stopTabletServer(oldLeader);
+        }
+        try {
+            Replica activeLeader = FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(tableBucket);
+            assertThatThrownBy(() -> activeLeader.appendRecordsToLeader(MemoryLogRecords.EMPTY, 1))
+                    .isInstanceOf(PartitionFrozenException.class);
+            assertThat(zooKeeperClient.getPartition(tablePath, expiredPartition)).isPresent();
 
-        FLUSS_CLUSTER_EXTENSION.stopCoordinatorServer();
-        FLUSS_CLUSTER_EXTENSION.startCoordinatorServer();
-
-        commitLakeSnapshot(tableId, tableBucket, 1L, frozenOffset - 1);
-        waitUntilLakeOffset(tableId, tableBucket, frozenOffset - 1);
-
-        // Committed progress below the acknowledged boundary cannot authorize deletion.
-        assertThat(zooKeeperClient.getPartition(tablePath, expiredPartition)).isPresent();
-
-        // V2 can commit only the snapshot metadata, with no inline bucket offsets.
-        commitLakeSnapshotV2(tablePath, tableBucket, frozenOffset);
-        waitUntilLakeOffset(tableId, tableBucket, frozenOffset);
-        waitUntil(
-                () -> !zooKeeperClient.getPartition(tablePath, expiredPartition).isPresent(),
-                Duration.ofMinutes(3),
-                "Retention did not delete the fully tiered partition after Coordinator failover");
+            commitLakeSnapshot(tablePath, tableBucket, 2L, frozenOffset);
+            waitUntil(
+                    () -> !zooKeeperClient.getPartition(tablePath, expiredPartition).isPresent(),
+                    Duration.ofMinutes(3),
+                    "Retention did not delete the fully tiered partition after failover");
+        } finally {
+            if (target == FailoverTarget.TABLET_SERVER) {
+                FLUSS_CLUSTER_EXTENSION.startTabletServer(oldLeader);
+            }
+        }
     }
 
     private static Configuration clusterConfiguration() {
@@ -178,40 +181,24 @@ class PartitionRetentionCoordinatorFailoverITCase {
         return configuration;
     }
 
+    private static void setRetention(
+            CoordinatorGateway coordinator, TablePath tablePath, int retention) throws Exception {
+        coordinator
+                .alterTable(
+                        RpcMessageTestUtils.newAlterTableRequest(
+                                tablePath,
+                                Collections.singletonMap(
+                                        ConfigOptions.TABLE_AUTO_PARTITION_NUM_RETENTION.key(),
+                                        Integer.toString(retention)),
+                                Collections.emptyList(),
+                                Collections.emptyList(),
+                                false))
+                .get();
+    }
+
     private static void commitLakeSnapshot(
-            long tableId, TableBucket tableBucket, long snapshotId, long logEndOffset)
+            TablePath tablePath, TableBucket bucket, long snapshotId, long logEndOffset)
             throws Exception {
-        CommitLakeTableSnapshotRequest request = new CommitLakeTableSnapshotRequest();
-        PbLakeTableSnapshotInfo tableSnapshot = request.addTablesReq();
-        tableSnapshot.setTableId(tableId).setSnapshotId(snapshotId);
-        PbLakeTableOffsetForBucket bucketOffset = tableSnapshot.addBucketsReq();
-        bucketOffset
-                .setPartitionId(tableBucket.getPartitionId())
-                .setBucketId(tableBucket.getBucket())
-                .setLogEndOffset(logEndOffset)
-                .setMaxTimestamp(0L);
-
-        CoordinatorGateway coordinatorGateway = FLUSS_CLUSTER_EXTENSION.newCoordinatorClient();
-        coordinatorGateway.commitLakeTableSnapshot(request).get();
-    }
-
-    private static void waitUntilLakeOffset(
-            long tableId, TableBucket tableBucket, long expectedOffset) {
-        ZooKeeperClient zooKeeperClient = FLUSS_CLUSTER_EXTENSION.getZooKeeperClient();
-        waitUntil(
-                () -> {
-                    Optional<LakeTableSnapshot> snapshot =
-                            zooKeeperClient.getLakeTableSnapshot(tableId, null);
-                    return snapshot.isPresent()
-                            && snapshot.get().getLogEndOffset(tableBucket).orElse(-1L)
-                                    == expectedOffset;
-                },
-                Duration.ofMinutes(3),
-                "Lake snapshot offset was not committed");
-    }
-
-    private static void commitLakeSnapshotV2(
-            TablePath tablePath, TableBucket bucket, long logEndOffset) throws Exception {
         long tableId = bucket.getTableId();
         ZooKeeperClient zk = FLUSS_CLUSTER_EXTENSION.getZooKeeperClient();
         FsPath offsetsFile =
@@ -224,8 +211,27 @@ class PartitionRetentionCoordinatorFailoverITCase {
         CommitLakeTableSnapshotRequest request = new CommitLakeTableSnapshotRequest();
         request.addLakeTableSnapshotMetadata()
                 .setTableId(tableId)
-                .setSnapshotId(2L)
+                .setSnapshotId(snapshotId)
                 .setTieredBucketOffsetsFilePath(offsetsFile.toString());
-        FLUSS_CLUSTER_EXTENSION.newCoordinatorClient().commitLakeTableSnapshot(request).get();
+        request.addTablesReq()
+                .setTableId(tableId)
+                .setSnapshotId(snapshotId)
+                .addBucketsReq()
+                .setPartitionId(bucket.getPartitionId())
+                .setBucketId(bucket.getBucket())
+                .setLogEndOffset(logEndOffset);
+        assertThat(
+                        FLUSS_CLUSTER_EXTENSION
+                                .newCoordinatorClient()
+                                .commitLakeTableSnapshot(request)
+                                .get()
+                                .getTableRespsList())
+                .singleElement()
+                .satisfies(response -> assertThat(response.hasErrorCode()).isFalse());
+    }
+
+    private enum FailoverTarget {
+        COORDINATOR,
+        TABLET_SERVER
     }
 }

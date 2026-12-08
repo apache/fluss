@@ -22,12 +22,12 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrResultForBucket;
-import org.apache.fluss.server.kv.snapshot.CompletedSnapshot;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
-import org.apache.fluss.utils.function.FunctionWithException;
 import org.apache.fluss.utils.types.Tuple2;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Collections;
 import java.util.List;
@@ -39,7 +39,6 @@ import static org.apache.fluss.record.TestData.DATA1_PHYSICAL_TABLE_PATH_PK_PA_2
 import static org.apache.fluss.record.TestData.DATA1_TABLE_ID_PK;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH_PK;
 import static org.apache.fluss.server.coordinator.CoordinatorContext.INITIAL_COORDINATOR_EPOCH;
-import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
 import static org.apache.fluss.server.zk.data.LeaderAndIsr.INITIAL_LEADER_EPOCH;
 import static org.apache.fluss.testutils.DataTestUtils.genKvRecordBatch;
 import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsByObject;
@@ -48,51 +47,33 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests write fencing and the frozen log boundary reported by a bucket leader. */
 class FrozenPartitionTest extends ReplicaTestBase {
-    @Test
-    void testEmptyBucketReportsZeroAndDuplicateRoleNotificationKeepsFence() throws Exception {
+    @ParameterizedTest(name = "withRecords = {0}")
+    @ValueSource(booleans = {false, true})
+    void testFreezeReportsLogOffsetAndRejectsAppends(boolean withRecords) throws Exception {
         TableBucket bucket = makeTableBucket(true);
         makeLogTableAsLeader(bucket, true);
         Replica replica = replicaManager.getReplicaOrException(bucket);
+        long expectedOffset = 0;
+        if (withRecords) {
+            replica.appendRecordsToLeader(genMemoryLogRecordsByObject(DATA1), 1);
+            expectedOffset = replica.getLocalLogEndOffset();
+            assertThat(expectedOffset).isPositive();
+            replica.getLogTablet().updateLakeLogEndOffset(expectedOffset - 1);
+        }
+
         assertThat(replica.getFreezeResult().getFrozenLogEndOffset()).isNull();
-        assertThat(check(bucket, true).getFrozenLogEndOffset()).isEqualTo(0L);
+        assertThat(notifyLeader(bucket, true)).isEqualTo(expectedOffset);
+        assertThat(notifyLeader(bucket, false)).isNull();
         assertThatThrownBy(
                         () -> replica.appendRecordsToLeader(genMemoryLogRecordsByObject(DATA1), 1))
                 .isInstanceOf(PartitionFrozenException.class);
-        assertThat(check(bucket, false).getFrozenLogEndOffset()).isNull();
-        assertThat(check(bucket, true).getFrozenLogEndOffset()).isEqualTo(0L);
-        assertThatThrownBy(
-                        () -> replica.appendRecordsToLeader(genMemoryLogRecordsByObject(DATA1), 1))
-                .isInstanceOf(PartitionFrozenException.class);
+
+        assertThat(notifyRole(bucket, LeaderAndIsr.NO_LEADER, INITIAL_LEADER_EPOCH + 1, false))
+                .isNull();
     }
 
     @Test
-    void testBoundaryIsIndependentOfLakeOffsetAndFollowerCannotReportIt() throws Exception {
-        TableBucket bucket = makeTableBucket(true);
-        makeLogTableAsLeader(bucket, true);
-        Replica replica = replicaManager.getReplicaOrException(bucket);
-        replica.appendRecordsToLeader(genMemoryLogRecordsByObject(DATA1), 1);
-        long end = replica.getLogTablet().localLogEndOffset();
-        assertThat(end).isPositive();
-        assertThat(check(bucket, true).getFrozenLogEndOffset()).isEqualTo(end);
-        replica.getLogTablet().updateLakeLogEndOffset(end - 1);
-        assertThat(check(bucket, true).getFrozenLogEndOffset()).isEqualTo(end);
-        replica.makeFollower(
-                new NotifyLeaderAndIsrData(
-                        DATA1_PHYSICAL_TABLE_PATH_PA_2024,
-                        bucket,
-                        Collections.singletonList(TABLET_SERVER_ID),
-                        new LeaderAndIsr(
-                                TABLET_SERVER_ID + 1,
-                                INITIAL_LEADER_EPOCH + 1,
-                                Collections.singletonList(TABLET_SERVER_ID),
-                                Collections.emptyList(),
-                                INITIAL_COORDINATOR_EPOCH,
-                                2)));
-        assertThat(replica.getFreezeResult().getFrozenLogEndOffset()).isNull();
-    }
-
-    @Test
-    void testPrimaryKeyWritesAreFencedAfterReportingBoundary() throws Exception {
+    void testFrozenPrimaryKeyPartitionRejectsUpserts() throws Exception {
         TableBucket bucket = makeTableBucket(true, true);
         makeKvTableAsLeader(bucket, DATA1_TABLE_PATH_PK, INITIAL_LEADER_EPOCH, true);
         Replica replica = replicaManager.getReplicaOrException(bucket);
@@ -103,7 +84,7 @@ class FrozenPartitionTest extends ReplicaTestBase {
                 1);
         long end = replica.getLocalLogEndOffset();
         assertThat(end).isPositive();
-        assertThat(check(bucket, true).getFrozenLogEndOffset()).isEqualTo(end);
+        assertThat(notifyLeader(bucket, true)).isEqualTo(end);
         assertThatThrownBy(
                         () ->
                                 replica.putRecordsToLeader(
@@ -114,103 +95,34 @@ class FrozenPartitionTest extends ReplicaTestBase {
                 .isInstanceOf(PartitionFrozenException.class);
     }
 
-    @Test
-    void testNonemptyBaseSnapshotAtZeroOffsetCannotBeTreatedAsEmpty() throws Exception {
-        TableBucket bucket = makeTableBucket(true, true);
-        TestSnapshotContext source = new TestSnapshotContext(tempDir + "/source");
-        Replica producer = makeKvReplica(DATA1_PHYSICAL_TABLE_PATH_PK_PA_2024, bucket, source);
-        producer.makeLeader(role(bucket, 0, false));
-        producer.putRecordsToLeader(
-                genKvRecordBatch(Tuple2.of("k", new Object[] {1, "a"})),
-                null,
-                MergeMode.DEFAULT,
-                1);
-        flushAndWait(producer.getKvTablet(), producer.getLocalLogEndOffset());
-        source.scheduledExecutorService.triggerAllNonPeriodicTasks();
-        CompletedSnapshot snapshot =
-                source.testKvSnapshotStore.waitUntilSnapshotComplete(bucket, 0);
-        CompletedSnapshot base =
-                new CompletedSnapshot(
-                        bucket,
-                        snapshot.getSnapshotID(),
-                        snapshot.getSnapshotLocation(),
-                        snapshot.getKvSnapshotHandle(),
-                        0L,
-                        snapshot.getRowCount(),
-                        snapshot.getAutoIncIDRanges());
-        producer.makeFollower(
+    private Long notifyLeader(TableBucket bucket, boolean frozen) {
+        return notifyRole(bucket, TABLET_SERVER_ID, INITIAL_LEADER_EPOCH, frozen);
+    }
+
+    private Long notifyRole(TableBucket bucket, int leader, int epoch, boolean frozen) {
+        NotifyLeaderAndIsrData data =
                 new NotifyLeaderAndIsrData(
-                        DATA1_PHYSICAL_TABLE_PATH_PK_PA_2024,
+                        bucket.getTableId() == DATA1_TABLE_ID_PK
+                                ? DATA1_PHYSICAL_TABLE_PATH_PK_PA_2024
+                                : DATA1_PHYSICAL_TABLE_PATH_PA_2024,
                         bucket,
                         Collections.singletonList(TABLET_SERVER_ID),
                         new LeaderAndIsr(
-                                TABLET_SERVER_ID + 1,
-                                1,
+                                leader,
+                                epoch,
                                 Collections.singletonList(TABLET_SERVER_ID),
                                 Collections.emptyList(),
                                 INITIAL_COORDINATOR_EPOCH,
-                                1)));
-        producer.truncateFullyAndStartAt(0);
-        TestSnapshotContext recovery =
-                new TestSnapshotContext(tempDir + "/recovery") {
-                    @Override
-                    public FunctionWithException<TableBucket, CompletedSnapshot, Exception>
-                            getLatestCompletedSnapshotProvider() {
-                        return ignored -> base;
-                    }
-                };
-        Replica recovered = makeKvReplica(DATA1_PHYSICAL_TABLE_PATH_PK_PA_2024, bucket, recovery);
-        recovered.makeLeader(role(bucket, 2, true));
-        assertThat(recovered.getLocalLogEndOffset()).isZero();
-        assertThat(recovered.getKvTablet().getRowCount()).isPositive();
-        assertThat(recovered.getFreezeResult().getFrozenLogEndOffset()).isNull();
-        assertThat(recovered.getFreezeResult().hasUnloggedBase()).isTrue();
-    }
-
-    private NotifyLeaderAndIsrData role(TableBucket bucket, int epoch, boolean frozen) {
-        return new NotifyLeaderAndIsrData(
-                bucket.getTableId() == DATA1_TABLE_ID_PK
-                        ? DATA1_PHYSICAL_TABLE_PATH_PK_PA_2024
-                        : DATA1_PHYSICAL_TABLE_PATH_PA_2024,
-                bucket,
-                Collections.singletonList(TABLET_SERVER_ID),
-                new LeaderAndIsr(
-                        TABLET_SERVER_ID,
-                        epoch,
-                        Collections.singletonList(TABLET_SERVER_ID),
-                        Collections.emptyList(),
-                        INITIAL_COORDINATOR_EPOCH,
-                        epoch),
-                3,
-                0L,
-                frozen);
-    }
-
-    private NotifyLeaderAndIsrResultForBucket check(TableBucket bucket, boolean frozen) {
+                                epoch),
+                        TEST_ROUTING_BUCKET_COUNT,
+                        0L,
+                        frozen);
         CompletableFuture<List<NotifyLeaderAndIsrResultForBucket>> response =
                 new CompletableFuture<>();
         replicaManager.becomeLeaderOrFollower(
-                INITIAL_COORDINATOR_EPOCH,
-                Collections.singletonList(
-                        new NotifyLeaderAndIsrData(
-                                bucket.getTableId() == DATA1_TABLE_ID_PK
-                                        ? DATA1_PHYSICAL_TABLE_PATH_PK_PA_2024
-                                        : DATA1_PHYSICAL_TABLE_PATH_PA_2024,
-                                bucket,
-                                Collections.singletonList(TABLET_SERVER_ID),
-                                new LeaderAndIsr(
-                                        TABLET_SERVER_ID,
-                                        INITIAL_LEADER_EPOCH,
-                                        Collections.singletonList(TABLET_SERVER_ID),
-                                        Collections.emptyList(),
-                                        INITIAL_COORDINATOR_EPOCH,
-                                        0),
-                                3,
-                                0L,
-                                frozen)),
-                response::complete);
+                INITIAL_COORDINATOR_EPOCH, Collections.singletonList(data), response::complete);
         NotifyLeaderAndIsrResultForBucket result = response.join().get(0);
         assertThat(result.failed()).isFalse();
-        return result;
+        return result.getFrozenLogEndOffset();
     }
 }
