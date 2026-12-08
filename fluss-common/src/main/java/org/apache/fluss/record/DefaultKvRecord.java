@@ -17,7 +17,9 @@
 
 package org.apache.fluss.record;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
+import org.apache.fluss.exception.InvalidKvMutationException;
 import org.apache.fluss.exception.InvalidRecordException;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.memory.OutputView;
@@ -98,6 +100,9 @@ public class DefaultKvRecord implements KvRecord {
         try {
             readKeyAndRow();
         } catch (IOException e) {
+            if (mutationType != null) {
+                throw new InvalidKvMutationException("Found invalid typed KV record structure.", e);
+            }
             throw new InvalidRecordException("Found invalid kv record structure.", e);
         }
     }
@@ -122,14 +127,20 @@ public class DefaultKvRecord implements KvRecord {
 
     public static int writeTo(OutputView outputView, byte[] key, @Nullable BinaryRow row)
             throws IOException {
+        // bytes for key length + bytes for key + bytes for row
         int sizeInBytes = sizeWithoutLength(key, row);
 
         // TODO using varint instead int to reduce storage size.
+        // write record total bytes size.
         outputView.writeInt(sizeInBytes);
+
+        // write key length, unsigned var int;
         VarLengthUtils.writeUnsignedVarInt(key.length, outputView);
+        // write the real key
         outputView.write(key);
 
         if (row != null) {
+            // write internal row, which is the value.
             serializeInternalRow(outputView, row);
         }
         return sizeInBytes + LENGTH_LENGTH;
@@ -162,7 +173,7 @@ public class DefaultKvRecord implements KvRecord {
      *   <li>Row => {@link BinaryRow} (absent when row is null)
      * </ul>
      */
-    public static int writeToWithMutationType(
+    static int writeToWithMutationType(
             OutputView outputView, MutationType mutationType, byte[] key, @Nullable BinaryRow row)
             throws IOException {
         int sizeInBytes = sizeWithoutLengthWithMutationType(key, row);
@@ -183,14 +194,14 @@ public class DefaultKvRecord implements KvRecord {
      * MutationType byte is read and stored explicitly. Must set mutationType BEFORE pointTo so that
      * readKeyAndRow knows to skip the extra byte.
      */
-    public static KvRecord readFromWithMutationType(
+    static KvRecord readFromWithMutationType(
             MemorySegment segment,
             int position,
             short schemaId,
             KvRecordBatch.ReadContext readContext) {
         int sizeInBytes = segment.getInt(position);
         if (sizeInBytes < MIN_RECORD_SIZE_WITH_MUTATION_TYPE) {
-            throw new InvalidRecordException(
+            throw new InvalidKvMutationException(
                     "Invalid KvRecord size with mutation type: "
                             + sizeInBytes
                             + " at position "
@@ -205,7 +216,7 @@ public class DefaultKvRecord implements KvRecord {
         try {
             kvRecord.mutationType = MutationType.fromValue(mutationByte);
         } catch (IllegalArgumentException e) {
-            throw new InvalidRecordException(
+            throw new InvalidKvMutationException(
                     "Invalid MutationType byte 0x"
                             + Integer.toHexString(mutationByte & 0xFF)
                             + " at position "
@@ -221,6 +232,7 @@ public class DefaultKvRecord implements KvRecord {
      * Calculate the size of a kv record carrying a mutation type, including {@link #LENGTH_LENGTH}.
      * This is {@link #sizeOf(byte[], BinaryRow)} + 1 byte for MutationType.
      */
+    @Internal
     public static int sizeOfWithMutationType(byte[] key, @Nullable BinaryRow row) {
         return sizeWithoutLengthWithMutationType(key, row) + LENGTH_LENGTH;
     }
@@ -271,6 +283,7 @@ public class DefaultKvRecord implements KvRecord {
         return value;
     }
 
+    @Internal
     @Override
     public MutationType getMutationType() {
         if (mutationType != null) {

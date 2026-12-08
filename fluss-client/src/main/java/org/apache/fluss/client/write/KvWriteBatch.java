@@ -102,6 +102,9 @@ public class KvWriteBatch extends WriteBatch {
                             Arrays.toString(writeRecord.getTargetColumns()),
                             Arrays.toString(targetColumns)));
         }
+
+        // Validate mergeMode consistency - records with different mergeMode cannot be batched
+        // together
         if (writeRecord.getMergeMode() != this.mergeMode) {
             throw new IllegalStateException(
                     String.format(
@@ -111,7 +114,7 @@ public class KvWriteBatch extends WriteBatch {
         }
 
         // RETRACT requires a batch with explicit mutation types.
-        if (!hasMutationType && writeRecord.getMutationType() == MutationType.RETRACT) {
+        if (!hasMutationType && writeRecord.isRetract()) {
             return false;
         }
 
@@ -125,7 +128,11 @@ public class KvWriteBatch extends WriteBatch {
         if (!recordsBuilder.hasRoomFor(key, row) || isClosed()) {
             return false;
         } else {
-            recordsBuilder.append(writeRecord.getMutationType(), key, row);
+            if (writeRecord.isRetract()) {
+                recordsBuilder.append(MutationType.RETRACT, key, row);
+            } else {
+                recordsBuilder.append(key, row);
+            }
             callbacks.add(callback);
             recordCount++;
             return true;
@@ -152,6 +159,11 @@ public class KvWriteBatch extends WriteBatch {
 
     /** Returns a batch view that resolves the writer sequence when the request reads its bytes. */
     public BytesView recordsForRequest() {
+        if (!hasMutationType) {
+            // Keep the ordinary batch checksum on the sender. A sequence reset still
+            // invalidates this build before the request first reads the bytes.
+            build();
+        }
         return recordsBuilder.recordsForRequest();
     }
 

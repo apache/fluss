@@ -17,6 +17,7 @@
 
 package org.apache.fluss.record;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.row.BinaryRow;
 
@@ -59,6 +60,7 @@ public interface KvRecord {
      * the row: {@link MutationType#UPSERT} for a non-null row, {@link MutationType#DELETE} for a
      * null row.
      */
+    @Internal
     default MutationType getMutationType() {
         return getRow() == null ? MutationType.DELETE : MutationType.UPSERT;
     }

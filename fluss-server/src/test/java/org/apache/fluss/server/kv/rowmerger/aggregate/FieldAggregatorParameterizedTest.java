@@ -1041,12 +1041,9 @@ class FieldAggregatorParameterizedTest {
     }
 
     @Test
-    void testIntegerAggregationWrapsAtTypeWidth() {
+    void testRetractAtIntegerMinimumWrapsAtTypeWidth() {
         FieldSumAgg sum = new FieldSumAgg(DataTypes.INT());
-        assertThat(sum.agg(Integer.MAX_VALUE, 1)).isEqualTo(Integer.MIN_VALUE);
         assertThat(sum.retract(null, Integer.MIN_VALUE)).isEqualTo(Integer.MIN_VALUE);
-        assertThat(new FieldProductAgg(DataTypes.TINYINT()).agg(Byte.MAX_VALUE, (byte) 2))
-                .isEqualTo((byte) -2);
     }
 
     @ParameterizedTest

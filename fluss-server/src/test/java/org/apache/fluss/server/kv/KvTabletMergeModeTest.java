@@ -234,7 +234,7 @@ class KvTabletMergeModeTest {
                 kvRecordBatchFactory.ofRecords(
                         kvRecordFactory.ofRecord(
                                 "k1".getBytes(), new Object[] {1, 10L, 100, "Alice"}));
-        kvTablet.putAsLeader(batch1, null);
+        kvTablet.putAsLeader(batch1, null, MergeMode.DEFAULT);
 
         long endOffset = logTablet.localLogEndOffset();
 
@@ -244,7 +244,7 @@ class KvTabletMergeModeTest {
                 kvRecordBatchFactory.ofRecords(
                         kvRecordFactory.ofRecord(
                                 "k1".getBytes(), new Object[] {1, 5L, 150, "Bob"}));
-        kvTablet.putAsLeader(batch2, null);
+        kvTablet.putAsLeader(batch2, null, MergeMode.DEFAULT);
 
         // Verify CDC log shows aggregated values
         LogRecords actualLogRecords = readLogRecords(endOffset);
@@ -544,6 +544,46 @@ class KvTabletMergeModeTest {
                                 new Object[] {1, 5L, 50, "Alice2"}, // k1 overwritten
                                 new Object[] {2, 20L, 200, "Bob"},
                                 new Object[] {2, 8L, 80, "Bob2"} // k2 overwritten
+                                ));
+
+        assertThatLogRecords(actualLogRecords)
+                .withSchema(AGG_ROW_TYPE)
+                .withSchemaGetter(schemaGetter)
+                .assertCheckSum(true)
+                .isEqualTo(expectedLogs);
+    }
+
+    // ==================== Default MergeMode Tests ====================
+
+    @Test
+    void testDefaultMergeModeIsDefault() throws Exception {
+        // Insert initial record using default (no mergeMode parameter)
+        KvRecordBatch batch1 =
+                kvRecordBatchFactory.ofRecords(
+                        kvRecordFactory.ofRecord(
+                                "k1".getBytes(), new Object[] {1, 10L, 100, "Alice"}));
+        kvTablet.putAsLeader(batch1, null); // Using overload without mergeMode
+
+        long endOffset = logTablet.localLogEndOffset();
+
+        // Update using default (should aggregate)
+        KvRecordBatch batch2 =
+                kvRecordBatchFactory.ofRecords(
+                        kvRecordFactory.ofRecord(
+                                "k1".getBytes(), new Object[] {1, 5L, 150, "Bob"}));
+        kvTablet.putAsLeader(batch2, null); // Using overload without mergeMode
+
+        // Verify aggregation happened (proving default is DEFAULT)
+        LogRecords actualLogRecords = readLogRecords(endOffset);
+        MemoryLogRecords expectedLogs =
+                logRecords(
+                        endOffset,
+                        Arrays.asList(ChangeType.UPDATE_BEFORE, ChangeType.UPDATE_AFTER),
+                        Arrays.asList(
+                                new Object[] {1, 10L, 100, "Alice"},
+                                new Object[] {
+                                    1, 15L, 150, "Bob"
+                                } // count=10+5=15, max=max(100,150)=150
                                 ));
 
         assertThatLogRecords(actualLogRecords)
@@ -889,19 +929,9 @@ class KvTabletMergeModeTest {
     private MemoryLogRecords logRecords(
             RowType rowType, long baseOffset, List<ChangeType> changeTypes, List<Object[]> rows)
             throws Exception {
-        return logRecords(rowType, SCHEMA_ID, baseOffset, changeTypes, rows);
-    }
-
-    private MemoryLogRecords logRecords(
-            RowType rowType,
-            short schemaId,
-            long baseOffset,
-            List<ChangeType> changeTypes,
-            List<Object[]> rows)
-            throws Exception {
         return createBasicMemoryLogRecords(
                 rowType,
-                schemaId,
+                SCHEMA_ID,
                 baseOffset,
                 -1L,
                 CURRENT_LOG_MAGIC_VALUE,

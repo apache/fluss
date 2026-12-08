@@ -40,7 +40,6 @@ import org.apache.fluss.server.kv.rowmerger.AggregateRowMerger;
 import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldAggregator;
 import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldCollectAgg;
 import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldLastNAgg;
-import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldMergeMapAgg;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.MapType;
@@ -67,18 +66,13 @@ import static org.assertj.core.api.Assertions.entry;
 class FieldCollectionAggregatorTest {
 
     @Test
-    void testCollectionRetractWithoutMatchesReturnsAccumulator() {
-        InternalMap map = GenericMap.of(1, 10, 2, 20);
-        assertThat(
-                        new FieldMergeMapAgg(DataTypes.MAP(DataTypes.INT(), DataTypes.INT()))
-                                .retract(map, GenericMap.of(3, 30)))
-                .isSameAs(map);
-
-        InternalArray array = GenericArray.of(1, 2);
-        assertThat(
+    void testCollectRetractMissingElementPreservesValues() {
+        InternalArray accumulated = GenericArray.of(1, 2);
+        InternalArray result =
+                (InternalArray)
                         new FieldCollectAgg(DataTypes.ARRAY(DataTypes.INT()), false)
-                                .retract(array, GenericArray.of(3)))
-                .isSameAs(array);
+                                .retract(accumulated, GenericArray.of(3));
+        assertThat(result.toIntArray()).containsExactly(1, 2);
     }
 
     @ParameterizedTest

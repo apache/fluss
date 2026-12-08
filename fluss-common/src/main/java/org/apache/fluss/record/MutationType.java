@@ -17,17 +17,15 @@
 
 package org.apache.fluss.record;
 
-import org.apache.fluss.annotation.PublicEvolving;
+import org.apache.fluss.annotation.Internal;
 
 /**
  * The explicit mutation type of a {@link KvRecord}.
  *
  * <p>This is a per-record field inside the KvRecord body, independent of the batch/request-level
  * {@link org.apache.fluss.rpc.protocol.MergeMode}.
- *
- * @since 1.1
  */
-@PublicEvolving
+@Internal
 public enum MutationType {
     /** Normal upsert record. Row must not be null. */
     UPSERT((byte) 0),

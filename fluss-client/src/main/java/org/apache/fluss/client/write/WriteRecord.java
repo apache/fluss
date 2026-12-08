@@ -23,7 +23,6 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.record.CompactedLogRecord;
 import org.apache.fluss.record.DefaultKvRecord;
 import org.apache.fluss.record.IndexedLogRecord;
-import org.apache.fluss.record.MutationType;
 import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.compacted.CompactedRow;
@@ -89,13 +88,12 @@ public final class WriteRecord {
                 writeFormat,
                 targetColumns,
                 estimatedSizeInBytes,
-                mergeMode,
-                MutationType.UPSERT);
+                mergeMode);
     }
 
     /**
-     * Create a write record for retract operation. Same shape as upsert but carries {@link
-     * MutationType#RETRACT} so the server knows to retract the old aggregation value.
+     * Create a write record for retract operation. It carries the row whose contribution is
+     * retracted.
      */
     public static WriteRecord forRetract(
             TableInfo tableInfo,
@@ -122,7 +120,7 @@ public final class WriteRecord {
                 targetColumns,
                 estimatedSizeInBytes,
                 mergeMode,
-                MutationType.RETRACT);
+                true);
     }
 
     /** Create a write record for delete operation and partial-delete update. */
@@ -153,7 +151,7 @@ public final class WriteRecord {
             @Nullable int[] targetColumns,
             MergeMode mergeMode) {
         checkNotNull(key, "key must not be null");
-        checkNotNull(bucketKey, "bucketKey must not be null");
+        checkNotNull(bucketKey, "key must not be null");
         checkArgument(writeFormat.isKv(), "writeFormat must be a KV format");
         int estimatedSizeInBytes = DefaultKvRecord.sizeOf(key, null) + RECORD_BATCH_HEADER_SIZE;
         return new WriteRecord(
@@ -165,8 +163,7 @@ public final class WriteRecord {
                 writeFormat,
                 targetColumns,
                 estimatedSizeInBytes,
-                mergeMode,
-                MutationType.DELETE);
+                mergeMode);
     }
 
     /** Create a write record for append operation for indexed format. */
@@ -187,8 +184,7 @@ public final class WriteRecord {
                 WriteFormat.INDEXED_LOG,
                 null,
                 estimatedSizeInBytes,
-                MergeMode.DEFAULT,
-                MutationType.UPSERT);
+                MergeMode.DEFAULT);
     }
 
     /** Creates a write record for append operation for Arrow format. */
@@ -210,8 +206,7 @@ public final class WriteRecord {
                 WriteFormat.ARROW_LOG,
                 null,
                 estimatedSizeInBytes,
-                MergeMode.DEFAULT,
-                MutationType.UPSERT);
+                MergeMode.DEFAULT);
     }
 
     /** Creates a write record for append operation for Compacted format. */
@@ -232,8 +227,7 @@ public final class WriteRecord {
                 WriteFormat.COMPACTED_LOG,
                 null,
                 estimatedSizeInBytes,
-                MergeMode.DEFAULT,
-                MutationType.UPSERT);
+                MergeMode.DEFAULT);
     }
 
     // ------------------------------------------------------------------------------------------
@@ -251,12 +245,39 @@ public final class WriteRecord {
     private final TableInfo tableInfo;
 
     /**
-     * The merge mode for this record: DEFAULT (normal merge) or OVERWRITE (bypass merge engine).
+     * The merge mode for this record. This controls how the server handles data merging.
+     *
+     * <ul>
+     *   <li>DEFAULT: Normal merge through server-side merge engine
+     *   <li>OVERWRITE: Bypass merge engine, directly replace values (for undo recovery)
+     * </ul>
      */
     private final MergeMode mergeMode;
 
-    /** The per-record mutation type: UPSERT, DELETE, or RETRACT. */
-    private final MutationType mutationType;
+    private final boolean retract;
+
+    private WriteRecord(
+            TableInfo tableInfo,
+            PhysicalTablePath physicalTablePath,
+            @Nullable byte[] key,
+            @Nullable byte[] bucketKey,
+            @Nullable InternalRow row,
+            WriteFormat writeFormat,
+            @Nullable int[] targetColumns,
+            int estimatedSizeInBytes,
+            MergeMode mergeMode) {
+        this(
+                tableInfo,
+                physicalTablePath,
+                key,
+                bucketKey,
+                row,
+                writeFormat,
+                targetColumns,
+                estimatedSizeInBytes,
+                mergeMode,
+                false);
+    }
 
     private WriteRecord(
             TableInfo tableInfo,
@@ -268,7 +289,7 @@ public final class WriteRecord {
             @Nullable int[] targetColumns,
             int estimatedSizeInBytes,
             MergeMode mergeMode,
-            MutationType mutationType) {
+            boolean retract) {
         this.tableInfo = tableInfo;
         this.physicalTablePath = physicalTablePath;
         this.key = key;
@@ -278,7 +299,7 @@ public final class WriteRecord {
         this.targetColumns = targetColumns;
         this.estimatedSizeInBytes = estimatedSizeInBytes;
         this.mergeMode = mergeMode;
-        this.mutationType = mutationType;
+        this.retract = retract;
     }
 
     public PhysicalTablePath getPhysicalTablePath() {
@@ -310,17 +331,27 @@ public final class WriteRecord {
         return writeFormat;
     }
 
-    /** Get the merge mode for this record. */
+    /**
+     * Get the merge mode for this record.
+     *
+     * @return the merge mode
+     */
     public MergeMode getMergeMode() {
         return mergeMode;
     }
 
-    /** Get the per-record mutation type (UPSERT, DELETE, or RETRACT). */
-    public MutationType getMutationType() {
-        return mutationType;
+    /** Returns whether this write retracts a contribution. */
+    public boolean isRetract() {
+        return retract;
     }
 
-    /** Returns the estimated size in bytes of the record with batch header. */
+    /**
+     * Get the estimated size in bytes of the record with batch header.
+     *
+     * @return the estimated size in bytes of the record with batch header
+     * @throws IllegalStateException if the estimated size in bytes is not supported for the write
+     *     format
+     */
     public int getEstimatedSizeInBytes() {
         if (estimatedSizeInBytes < 0) {
             throw new IllegalStateException(

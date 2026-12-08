@@ -20,7 +20,6 @@ package org.apache.fluss.flink.sink;
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.sink.serializer.RowDataSerializationSchema;
-import org.apache.fluss.flink.sink.serializer.SinkOperationMode;
 import org.apache.fluss.flink.sink.shuffle.DistributionMode;
 import org.apache.fluss.flink.sink.writer.FlinkSinkWriter;
 import org.apache.fluss.flink.utils.PushdownUtils;
@@ -88,9 +87,6 @@ public class FlinkTableSink
     private final DistributionMode distributionMode;
     private final @Nullable DataLakeFormat lakeFormat;
     @Nullable private final String producerId;
-
-    /** Whether the table needs aggregation undo recovery, independent of retract opt-in. */
-    private final boolean isAggregationTable;
 
     private final boolean enableRetract;
     @Nullable private final PlannedTableSchema plannedRetractSchema;
@@ -166,10 +162,9 @@ public class FlinkTableSink
         this.distributionMode = distributionMode;
         this.lakeFormat = lakeFormat;
         this.producerId = producerId;
-        this.isAggregationTable = mergeEngineType == MergeEngineType.AGGREGATION;
         this.enableRetract = enableRetract;
         this.plannedRetractSchema = plannedRetractSchema;
-        if (enableRetract && !isAggregationTable) {
+        if (enableRetract && mergeEngineType != MergeEngineType.AGGREGATION) {
             throw new ValidationException("sink.enable-retract requires an aggregation table.");
         }
     }
@@ -261,7 +256,8 @@ public class FlinkTableSink
 
     private FlinkSink<RowData> getFlinkSink(int[] targetColumnIndexes) {
         // Enable undo recovery for aggregation tables
-        boolean enableUndoRecovery = isAggregationTable;
+        boolean enableUndoRecovery = mergeEngineType == MergeEngineType.AGGREGATION;
+
         FlinkSink.SinkWriterBuilder<? extends FlinkSinkWriter, RowData> flinkSinkWriterBuilder =
                 (primaryKeyIndexes.length > 0)
                         ? new FlinkSink.UpsertSinkWriterBuilder<>(
@@ -274,10 +270,9 @@ public class FlinkTableSink
                                 partitionKeys,
                                 lakeFormat,
                                 distributionMode,
-                                new RowDataSerializationSchema(
-                                        enableRetract
-                                                ? SinkOperationMode.retract(sinkIgnoreDelete)
-                                                : SinkOperationMode.upsert(sinkIgnoreDelete)),
+                                enableRetract
+                                        ? RowDataSerializationSchema.forRetract(sinkIgnoreDelete)
+                                        : new RowDataSerializationSchema(false, sinkIgnoreDelete),
                                 enableUndoRecovery,
                                 producerId,
                                 enableRetract,
@@ -291,8 +286,7 @@ public class FlinkTableSink
                                 partitionKeys,
                                 lakeFormat,
                                 distributionMode,
-                                new RowDataSerializationSchema(
-                                        SinkOperationMode.appendOnly(sinkIgnoreDelete)));
+                                new RowDataSerializationSchema(true, sinkIgnoreDelete));
 
         return new FlinkSink<>(flinkSinkWriterBuilder, tablePath);
     }

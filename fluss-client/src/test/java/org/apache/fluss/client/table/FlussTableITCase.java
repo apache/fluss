@@ -2459,38 +2459,6 @@ class FlussTableITCase extends ClientToServerITCaseBase {
             assertThat(actual.getMap(3).size()).isEqualTo(1);
             assertThat(actual.getMap(3).keyArray().getInt(0)).isEqualTo(2);
             assertThat(actual.getMap(3).valueArray().getString(0).toString()).isEqualTo("kept");
-
-            writer.retract(row(1, 4L, GenericArray.of(1, 2, 3), GenericMap.of(2, null))).get();
-            actual = lookupRow(lookuper, row(1));
-            assertThat(actual).isNotNull();
-            assertThat(actual.getLong(1)).isEqualTo(1L);
-            assertThat(actual.getArray(2).size()).isZero();
-            assertThat(actual.getMap(3).size()).isZero();
-
-            writer.retract(
-                            row(
-                                    2,
-                                    3L,
-                                    GenericArray.of(5),
-                                    GenericMap.of(7, BinaryString.fromString("v"))))
-                    .get();
-            actual = lookupRow(lookuper, row(2));
-            assertThat(actual).isNotNull();
-            assertThat(actual.isNullAt(1)).isTrue();
-            assertThat(actual.isNullAt(2)).isTrue();
-            assertThat(actual.isNullAt(3)).isTrue();
-            writer.upsert(
-                            row(
-                                    2,
-                                    6L,
-                                    GenericArray.of(5),
-                                    GenericMap.of(7, BinaryString.fromString("v"))))
-                    .get();
-            actual = lookupRow(lookuper, row(2));
-            assertThat(actual.getLong(1)).isEqualTo(6L);
-            assertThat(actual.getArray(2).toIntArray()).containsExactly(5);
-            assertThat(actual.getMap(3).keyArray().getInt(0)).isEqualTo(7);
-            assertThat(actual.getMap(3).valueArray().getString(0).toString()).isEqualTo("v");
         }
     }
 

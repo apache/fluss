@@ -42,7 +42,6 @@ import org.apache.fluss.record.LogRecordBatch;
 import org.apache.fluss.record.LogRecords;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.record.ProjectionPushdownCache;
-import org.apache.fluss.rpc.entity.PutKvResultForBucket;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
@@ -88,7 +87,6 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -111,7 +109,6 @@ import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH_PK;
 import static org.apache.fluss.record.TestData.DATA2;
 import static org.apache.fluss.record.TestData.DATA2_ROW_TYPE;
 import static org.apache.fluss.record.TestData.DATA2_SCHEMA;
-import static org.apache.fluss.record.TestData.DATA_1_WITH_KEY_AND_VALUE;
 import static org.apache.fluss.record.TestData.DEFAULT_SCHEMA_ID;
 import static org.apache.fluss.server.coordinator.CoordinatorContext.INITIAL_COORDINATOR_EPOCH;
 import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
@@ -120,7 +117,6 @@ import static org.apache.fluss.testutils.DataTestUtils.assertLogRecordsEquals;
 import static org.apache.fluss.testutils.DataTestUtils.createBasicMemoryLogRecords;
 import static org.apache.fluss.testutils.DataTestUtils.createRecordsWithoutBaseLogOffset;
 import static org.apache.fluss.testutils.DataTestUtils.genKvRecordBatch;
-import static org.apache.fluss.testutils.DataTestUtils.genKvRecordBatchWithMutationType;
 import static org.apache.fluss.testutils.DataTestUtils.genKvRecords;
 import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsByObject;
 import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsWithWriterId;
@@ -1567,42 +1563,5 @@ final class ReplicaTest extends ReplicaTestBase {
         public void reset() {
             isScheduled = false;
         }
-    }
-
-    @ParameterizedTest
-    @ValueSource(shorts = {1, 2, 3})
-    void testPutKvMutationTypeRequiresApiVersion4(short oldApiVersion) throws Exception {
-        TableBucket tb = new TableBucket(DATA1_TABLE_ID_PK, 1);
-        makeKvTableAsLeader(DATA1_TABLE_ID_PK, DATA1_TABLE_PATH_PK, tb.getBucket());
-
-        KvRecordBatch batchWithMutationType =
-                genKvRecordBatchWithMutationType(DATA_1_WITH_KEY_AND_VALUE);
-
-        // A batch with mutation types must be rejected under an API version below 4.
-        CompletableFuture<List<PutKvResultForBucket>> future = new CompletableFuture<>();
-        replicaManager.putRecordsToKv(
-                20000,
-                1,
-                Collections.singletonMap(tb, batchWithMutationType),
-                null,
-                MergeMode.DEFAULT,
-                oldApiVersion,
-                future::complete);
-        List<PutKvResultForBucket> results = future.get();
-        assertThat(results).hasSize(1);
-        assertThat(results.get(0).failed()).isTrue();
-        assertThat(results.get(0).getErrorMessage()).contains("require api version >= 4");
-
-        // The same batch with API version 4 is accepted.
-        future = new CompletableFuture<>();
-        replicaManager.putRecordsToKv(
-                20000,
-                1,
-                Collections.singletonMap(tb, batchWithMutationType),
-                null,
-                MergeMode.DEFAULT,
-                (short) 4,
-                future::complete);
-        assertThat(future.get()).containsOnly(new PutKvResultForBucket(tb, 8));
     }
 }

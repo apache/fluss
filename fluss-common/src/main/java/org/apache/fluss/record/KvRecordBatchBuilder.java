@@ -96,6 +96,8 @@ public class KvRecordBatchBuilder implements AutoCloseable {
         return builder(schemaId, writeLimit, outputView, kvFormat, false);
     }
 
+    /** Creates a KV batch builder with an optional mutation type byte for each record. */
+    @Internal
     public static KvRecordBatchBuilder builder(
             int schemaId,
             int writeLimit,
@@ -133,35 +135,24 @@ public class KvRecordBatchBuilder implements AutoCloseable {
      *     KvRecord is for delete the corresponding key.
      */
     public void append(byte[] key, @Nullable BinaryRow row) throws IOException {
-        append(row == null ? MutationType.DELETE : MutationType.UPSERT, key, row);
+        MutationType mutationType =
+                hasMutationType ? (row == null ? MutationType.DELETE : MutationType.UPSERT) : null;
+        appendRecord(mutationType, key, row);
     }
 
-    /**
-     * Append a KvRecord with an explicit {@link MutationType} to the batch. The record is written
-     * according to the batch attributes. Builders with mutation types persist a per-record byte.
-     * Builders without mutation types infer the operation from row nullability and only accept
-     * {@link MutationType#UPSERT} and {@link MutationType#DELETE} consistent with the row.
-     *
-     * @param mutationType the mutation type of this record
-     * @param key the key in the KvRecord to be appended
-     * @param row the value in the KvRecord to be appended. Null for DELETE records.
-     */
+    /** Appends a record with an explicit operation to a batch with mutation types. */
+    @Internal
     public void append(MutationType mutationType, byte[] key, @Nullable BinaryRow row)
             throws IOException {
         if (!hasMutationType) {
-            if (mutationType == MutationType.RETRACT) {
-                throw new IllegalStateException(
-                        "RETRACT records require a builder with mutation types. "
-                                + "Use builder(..., hasMutationType=true).");
-            }
-            if ((mutationType == MutationType.DELETE) != (row == null)) {
-                throw new IllegalArgumentException(
-                        String.format(
-                                "Inconsistent mutation type %s for a %s row without an explicit mutation type, "
-                                        + "which encodes the mutation type via row nullability.",
-                                mutationType, row == null ? "null" : "non-null"));
-            }
+            throw new IllegalStateException("Batch does not carry explicit mutation types.");
         }
+        appendRecord(mutationType, key, row);
+    }
+
+    private void appendRecord(
+            @Nullable MutationType mutationType, byte[] key, @Nullable BinaryRow row)
+            throws IOException {
         if (aborted) {
             throw new IllegalStateException(
                     "Tried to append a record, but KvRecordBatchBuilder has already been aborted");

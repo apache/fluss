@@ -28,7 +28,6 @@ import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.flink.row.OperationType;
 import org.apache.fluss.flink.sink.PlannedTableSchema;
 import org.apache.fluss.flink.sink.serializer.RowDataSerializationSchema;
-import org.apache.fluss.flink.sink.serializer.SinkOperationMode;
 import org.apache.fluss.flink.utils.FlinkConversions;
 import org.apache.fluss.flink.utils.FlinkTestBase;
 import org.apache.fluss.metadata.AggFunctions;
@@ -231,7 +230,7 @@ public class FlinkSinkWriterTest extends FlinkTestBase {
                                 planType,
                                 newPlan ? null : new int[] {0, 1},
                                 context.getMailboxExecutor(),
-                                new RowDataSerializationSchema(SinkOperationMode.retract(false)),
+                                RowDataSerializationSchema.forRetract(false),
                                 null,
                                 true,
                                 new PlannedTableSchema(
@@ -414,7 +413,7 @@ public class FlinkSinkWriterTest extends FlinkTestBase {
                         new LogicalType[] {new IntType(), new CharType(10)},
                         new String[] {"id", "name"});
         RowDataSerializationSchema serializationSchema =
-                new RowDataSerializationSchema(SinkOperationMode.appendOnly(false));
+                new RowDataSerializationSchema(true, false);
         return new AppendSinkWriter<>(
                 sinkTablePath, configuration, tableRowType, mailboxExecutor, serializationSchema);
     }
