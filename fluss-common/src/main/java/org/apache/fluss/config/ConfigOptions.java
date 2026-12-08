@@ -1569,6 +1569,8 @@ public class ConfigOptions {
                             .defaultValue(0.9)
                             .withDescription(
                                     "Minimum dominant-type fraction among present, non-null values of a Variant object field, in [0, 1]. "
+                                            + "Combined windows are preferred. If their type consistency is below this threshold, "
+                                            + "the latest complete window can supply the type when both its field presence and type consistency meet their thresholds. "
                                             + "Null-only fields are not selected for shredding.");
 
     public static final ConfigOption<Integer> CLIENT_WRITER_VARIANT_SHREDDING_MAX_FIELDS =
@@ -1583,9 +1585,9 @@ public class ConfigOptions {
                     .intType()
                     .defaultValue(1000)
                     .withDescription(
-                            "Minimum number of accepted rows per table schema before inferring the next Variant layout. Must be positive. "
-                                    + "Samples accumulate across batches. At a new batch boundary, a complete sample window is consumed "
-                                    + "and reset even if the layout is unchanged; an incomplete window is retained.");
+                            "Minimum number of rows from closed batches per table schema to complete a sample window. Must be positive. "
+                                    + "Samples accumulate across closed batches. Layouts for new batches are inferred from the combined counts "
+                                    + "of up to four recent complete windows. An incomplete window retains its samples without changing the layout.");
 
     public static final ConfigOption<NoKeyAssigner> CLIENT_WRITER_BUCKET_NO_KEY_ASSIGNER =
             key("client.writer.bucket.no-key-assigner")

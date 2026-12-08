@@ -113,6 +113,18 @@ class VariantShreddingAccumulatorTest {
 
             append(accumulator, cluster, table, 9, BOOLEAN);
             batch = drain(accumulator, cluster);
+            assertBatch(batch, table, "x", BOOLEAN);
+            complete(accumulator, batch);
+
+            for (int id = 10; id < 13; id++) {
+                append(accumulator, cluster, table, id, BOOLEAN);
+            }
+            batch = drain(accumulator, cluster);
+            assertBatch(batch, table, "x", BOOLEAN, BOOLEAN, BOOLEAN);
+            complete(accumulator, batch);
+
+            append(accumulator, cluster, table, 13, BOOLEAN);
+            batch = drain(accumulator, cluster);
             assertBatch(batch, table, "y", BOOLEAN);
             complete(accumulator, batch);
         } finally {
@@ -121,7 +133,7 @@ class VariantShreddingAccumulatorTest {
         // Restarting the underlying client writer must discard both layouts and samples.
         accumulator = accumulator(4, 64 * 1024, true);
         try {
-            append(accumulator, cluster, table, 10, TEXT);
+            append(accumulator, cluster, table, 14, TEXT);
             ReadyWriteBatch batch = drain(accumulator, cluster);
             assertBatch(batch, table, null, TEXT);
             complete(accumulator, batch);
@@ -187,6 +199,38 @@ class VariantShreddingAccumulatorTest {
                 }
             } finally {
                 complete(accumulator, ready);
+            }
+        } finally {
+            close(accumulator);
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(ArrowCompressionType.class)
+    void testAbortedOpenBatchDoesNotContributeSamples(ArrowCompressionType compression)
+            throws Exception {
+        TableInfo table = tableInfo(compression);
+        Cluster cluster = cluster(table);
+        RecordAccumulator accumulator = accumulator(2, 64 * 1024, true);
+        RuntimeException failure = new RuntimeException("abort before closing the batch");
+        try {
+            for (int i = 0; i < 2; i++) {
+                accumulator.append(
+                        WriteRecord.forArrowAppend(
+                                table, PHYSICAL_PATH, GenericRow.of(i, TEXT), null),
+                        (bucket, offset, error) -> assertThat(error).isSameAs(failure),
+                        cluster);
+            }
+            accumulator.abortAllBatches(failure);
+
+            for (int i = 0; i < 3; i++) {
+                append(accumulator, cluster, table, i + 2, BOOLEAN);
+                ReadyWriteBatch batch = drain(accumulator, cluster);
+                try {
+                    assertBatch(batch, table, i == 2 ? "y" : null, BOOLEAN);
+                } finally {
+                    complete(accumulator, batch);
+                }
             }
         } finally {
             close(accumulator);

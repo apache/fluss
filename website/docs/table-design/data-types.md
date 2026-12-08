@@ -85,12 +85,34 @@ layouts are isolated by table ID, schema ID, and Variant column, and shared acro
 that table schema's buckets and partitions. No layout is persisted in table
 metadata or coordinated with other writers.
 
-Samples accumulate across batches and flushes. When a new batch is created, a
-complete sample window is used to select its layout, then reset even if the layout
-did not change. An incomplete window retains both its samples and the current
-layout. Existing batches keep their layout, including during retries. Restarting
-a client writer starts sampling again. A later window can add, remove, or change
-selected fields; full values remain readable throughout these transitions.
+Each batch collects statistics independently as rows are accepted and reports them
+once when it closes, before server acknowledgement. Aborting an open batch discards
+its samples; retries do not report samples again.
+
+Reported samples accumulate across batches and flushes until a window contains at
+least `client.writer.variant.shredding.min-sample-size` rows. The writer retains
+the latest four complete windows in reporting order; each window can contain one
+large batch or several small batches. New windows replace the oldest ones even
+when the layout is unchanged. Only bounded field and type counts are retained,
+not the original rows.
+
+When a new batch is created after a window completes, inference uses the combined
+counts of the retained windows. Larger windows therefore contribute proportionally
+more observations. Retaining four windows reduces layout oscillation for alternating
+field sets in similarly sized windows while allowing old statistics to expire.
+
+Field presence must meet its threshold in the combined sample. Types are also
+selected from that sample when their consistency meets the configured threshold.
+If a field's combined type consistency is too low, the latest complete window can
+supply its type instead, provided that window meets both the field presence and
+type consistency thresholds. Otherwise the field is not selected. This allows
+new batches to adapt to a type change before conflicting historical types expire;
+it does not predict the next batch's types.
+
+An incomplete window keeps collecting samples without changing the layout.
+Existing batches keep their layout, including during retries. Restarting a client
+writer discards this history. Later windows can add, remove, or change selected
+fields; full values remain readable throughout these transitions.
 
 The following client options control inference:
 
@@ -98,12 +120,13 @@ The following client options control inference:
 | --- | --- | --- |
 | `client.writer.variant.shredding.enabled` | `false` | Enable inference for top-level Variant columns in Arrow log writes. |
 | `client.writer.variant.shredding.presence-threshold` | `0.5` | Minimum fraction of sampled rows containing a field, in `[0, 1]`. SQL NULL and non-object rows count in the denominator; a JSON null field counts as present. |
-| `client.writer.variant.shredding.type-consistency-threshold` | `0.9` | Minimum dominant-type fraction among present, non-null field values, in `[0, 1]`. Null-only fields are not selected. |
+| `client.writer.variant.shredding.type-consistency-threshold` | `0.9` | Minimum dominant-type fraction among present, non-null field values, in `[0, 1]`. Combined windows are preferred; if they fail this threshold, the latest complete window may supply the type when it meets both the presence and consistency thresholds. Null-only fields are not selected. |
 | `client.writer.variant.shredding.max-fields` | `100` | Maximum selected fields per Variant column. Must be non-negative; `0` disables shredding. |
-| `client.writer.variant.shredding.min-sample-size` | `1000` | Minimum accepted rows in a sample window before inference at the next batch boundary. Must be positive. Lower values can help low-throughput tables start shredding sooner. |
+| `client.writer.variant.shredding.min-sample-size` | `1000` | Minimum rows reported by closed batches to complete a sample window. Must be positive. New layouts use the combined counts of up to four recent complete windows. Lower values can help low-throughput tables start shredding sooner. |
 
 Options are validated when the client writer is created; ratios must be finite.
-Selection ranks fields by their dominant-type count, with ties broken by name.
+Selection ranks all eligible fields by the count of their selected type in the
+combined sample, with ties broken by name, and applies one shared `max-fields` limit.
 The collector retains at most the 1,000 lexicographically smallest field names of
 up to 1,024 UTF-16 code units per column, so wider objects may have eligible fields
 that are not selected. Nested Variant columns, COMPACTED writes, and primary-key

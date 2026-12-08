@@ -38,10 +38,10 @@ import static org.apache.fluss.utils.Preconditions.checkArgument;
  * rows; type consistency is measured against present, non-null field values. Both thresholds are
  * inclusive. Null-only fields have no dominant type and are never selected.
  *
- * <p>Eligible fields rank by the number of values of their dominant type, descending, with ties
- * broken by {@link String#compareTo(String)} on literal field names. The selected layout is then
- * ordered by name so changes in ranking alone do not change the layout. Type-count ties use enum
- * names. Integer encoding widths and other numeric types are not coerced. DECIMAL and binary
+ * <p>Eligible fields rank by the number of values matching their selected type, descending, with
+ * ties broken by {@link String#compareTo(String)} on literal field names. The selected layout is
+ * then ordered by name so changes in ranking alone do not change the layout. Type-count ties use
+ * enum names. Integer encoding widths and other numeric types are not coerced. DECIMAL and binary
  * values, objects and arrays are not selected in this version but still count against type
  * consistency.
  *
@@ -99,27 +99,60 @@ public final class ShreddingSchemaInferrer {
     /** Infers a layout, returning an empty layout if the sample is too small. */
     public ShreddingSchema infer(
             String variantColumnName, Map<String, FieldStatistics> stats, long totalRecords) {
+        return inferWithRecentWindow(
+                variantColumnName, stats, totalRecords, Collections.emptyMap(), 0);
+    }
+
+    /**
+     * Infers from combined statistics, using the latest complete window's type only when combined
+     * type consistency is below the threshold. Field presence must pass in the combined sample and,
+     * when using the recent type, in that window too. The recent window must be included in the
+     * combined statistics. Candidates share one field limit and rank by matching counts in the
+     * combined sample.
+     */
+    public ShreddingSchema inferWithRecentWindow(
+            String variantColumnName,
+            Map<String, FieldStatistics> stats,
+            long totalRecords,
+            Map<String, FieldStatistics> recentStats,
+            long recentRecords) {
         checkArgument(totalRecords >= 0, "totalRecords must be non-negative");
+        checkArgument(
+                recentRecords >= 0 && recentRecords <= totalRecords,
+                "recentRecords must be between zero and totalRecords");
         if (totalRecords < minSampleSize || maxShreddedFields == 0) {
             return new ShreddingSchema(variantColumnName, Collections.emptyList());
         }
-        List<FieldStatistics> candidates = new ArrayList<>();
+        List<Candidate> candidates = new ArrayList<>();
         for (FieldStatistics field : stats.values()) {
-            if (field.presenceRatio(totalRecords) >= presenceThreshold
-                    && field.typeConsistency() >= typeConsistencyThreshold
-                    && mapToDataType(field.dominantType()) != null) {
-                candidates.add(field);
+            if (field.presenceRatio(totalRecords) < presenceThreshold) {
+                continue;
+            }
+            FieldStatistics typeStats = field;
+            if (field.typeConsistency() < typeConsistencyThreshold) {
+                typeStats = recentStats.get(field.getFieldName());
+                if (recentRecords < minSampleSize
+                        || typeStats == null
+                        || typeStats.presenceRatio(recentRecords) < presenceThreshold
+                        || typeStats.typeConsistency() < typeConsistencyThreshold) {
+                    continue;
+                }
+            }
+            DataTypeRoot typeRoot = typeStats.dominantType();
+            DataType type = mapToDataType(typeRoot);
+            if (type != null) {
+                candidates.add(
+                        new Candidate(field.getFieldName(), type, field.typeCount(typeRoot)));
             }
         }
         candidates.sort(
-                Comparator.comparingLong(FieldStatistics::dominantTypeCount)
+                Comparator.comparingLong((Candidate candidate) -> candidate.matchingCount)
                         .reversed()
-                        .thenComparing(FieldStatistics::getFieldName));
+                        .thenComparing(candidate -> candidate.name));
         List<ShreddedField> fields = new ArrayList<>();
         for (int i = 0; i < Math.min(candidates.size(), maxShreddedFields); i++) {
-            FieldStatistics field = candidates.get(i);
-            fields.add(
-                    new ShreddedField(field.getFieldName(), mapToDataType(field.dominantType())));
+            Candidate candidate = candidates.get(i);
+            fields.add(new ShreddedField(candidate.name, candidate.type));
         }
         return new ShreddingSchema(variantColumnName, fields);
     }
@@ -168,6 +201,18 @@ public final class ShreddingSchemaInferrer {
                 return DataTypes.TIMESTAMP_LTZ(6);
             default:
                 return null;
+        }
+    }
+
+    private static final class Candidate {
+        private final String name;
+        private final DataType type;
+        private final long matchingCount;
+
+        private Candidate(String name, DataType type, long matchingCount) {
+            this.name = name;
+            this.type = type;
+            this.matchingCount = matchingCount;
         }
     }
 }

@@ -29,10 +29,13 @@ import org.apache.fluss.types.variant.VariantStatisticsCollector;
 import org.apache.fluss.utils.types.Tuple2;
 
 import javax.annotation.Nullable;
+import javax.annotation.concurrent.NotThreadSafe;
 import javax.annotation.concurrent.ThreadSafe;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -111,14 +114,21 @@ final class VariantShreddingManager {
     }
 
     /**
-     * Lives across batches and pooled Arrow writers. Synchronization allows buckets of the same
-     * table schema to collect concurrently without sharing mutable statistics with inference.
+     * Lives across batches and pooled Arrow writers. Only merging closed batches and inferring
+     * layouts share this lock; each batch collects its own statistics independently.
      */
     @ThreadSafe
     static final class TableState {
+        // An even history balances alternating field sets in equally sized sample windows.
+        private static final int MAX_STATISTICS_WINDOWS = 4;
+
         private final ColumnState[] columns;
         private final ShreddingSchemaInferrer inferrer;
         private final int minSampleSize;
+        private final Deque<BatchStatistics> recentStatistics =
+                new ArrayDeque<>(MAX_STATISTICS_WINDOWS);
+        private BatchStatistics pendingStatistics;
+        private boolean statisticsChanged;
         private Map<String, ShreddingSchema> layouts = Collections.emptyMap();
 
         private TableState(
@@ -126,45 +136,96 @@ final class VariantShreddingManager {
             this.columns = columns;
             this.inferrer = inferrer;
             this.minSampleSize = minSampleSize;
+            this.pendingStatistics = newBatchStatistics();
         }
 
-        /** Observes an accepted row exactly once, never when a batch is retried. */
-        synchronized void observe(InternalRow row) {
-            for (ColumnState column : columns) {
-                column.collector.collect(
-                        row.isNullAt(column.index) ? null : row.getVariant(column.index));
+        BatchStatistics newBatchStatistics() {
+            return new BatchStatistics(columns);
+        }
+
+        /** Merges the statistics of a batch that no longer accepts rows. */
+        synchronized void merge(BatchStatistics batch) {
+            pendingStatistics.merge(batch);
+            if (pendingStatistics.getTotalRecords() < minSampleSize) {
+                return;
             }
+            // Small batches form one window together; retaining only four individual batches
+            // could otherwise prevent low-throughput writers from ever reaching minSampleSize.
+            recentStatistics.addLast(pendingStatistics);
+            if (recentStatistics.size() > MAX_STATISTICS_WINDOWS) {
+                recentStatistics.removeFirst();
+            }
+            pendingStatistics = newBatchStatistics();
+            statisticsChanged = true;
         }
 
-        /** Returns an immutable layout for a new batch, consuming only a complete sample window. */
+        /** Returns an immutable layout inferred from the most recent complete sample windows. */
         synchronized Map<String, ShreddingSchema> schemaForNextBatch() {
-            long sampleSize = columns[0].collector.getTotalRecords();
-            if (sampleSize < minSampleSize) {
+            if (!statisticsChanged) {
                 return layouts;
             }
+            BatchStatistics combined = newBatchStatistics();
+            for (BatchStatistics window : recentStatistics) {
+                combined.merge(window);
+            }
+            long sampleSize = combined.getTotalRecords();
+            BatchStatistics recent = recentStatistics.getLast();
             Map<String, ShreddingSchema> next = new HashMap<>();
-            for (ColumnState column : columns) {
+            for (int i = 0; i < columns.length; i++) {
                 ShreddingSchema schema =
-                        inferrer.infer(column.name, column.collector.getStatistics(), sampleSize);
+                        inferrer.inferWithRecentWindow(
+                                columns[i].name,
+                                combined.collectors[i].getStatistics(),
+                                sampleSize,
+                                recent.collectors[i].getStatistics(),
+                                recent.getTotalRecords());
                 if (!schema.getFields().isEmpty()) {
-                    next.put(column.name, schema);
+                    next.put(columns[i].name, schema);
                 }
             }
             if (!next.equals(layouts)) {
                 layouts = Collections.unmodifiableMap(next);
             }
-            // An unchanged layout still consumes the window, so old observations cannot mask drift.
-            for (ColumnState column : columns) {
-                column.collector.reset();
-            }
+            statisticsChanged = false;
             return layouts;
+        }
+    }
+
+    /** Collectors for a batch or an aggregate, with access serialized by their owner. */
+    @NotThreadSafe
+    static final class BatchStatistics {
+        private final ColumnState[] columns;
+        private final VariantStatisticsCollector[] collectors;
+
+        private BatchStatistics(ColumnState[] columns) {
+            this.columns = columns;
+            this.collectors = new VariantStatisticsCollector[columns.length];
+            for (int i = 0; i < collectors.length; i++) {
+                collectors[i] = new VariantStatisticsCollector();
+            }
+        }
+
+        void observe(InternalRow row) {
+            for (int i = 0; i < columns.length; i++) {
+                int index = columns[i].index;
+                collectors[i].collect(row.isNullAt(index) ? null : row.getVariant(index));
+            }
+        }
+
+        private void merge(BatchStatistics other) {
+            for (int i = 0; i < collectors.length; i++) {
+                collectors[i].merge(other.collectors[i]);
+            }
+        }
+
+        private long getTotalRecords() {
+            return collectors[0].getTotalRecords();
         }
     }
 
     private static final class ColumnState {
         private final int index;
         private final String name;
-        private final VariantStatisticsCollector collector = new VariantStatisticsCollector();
 
         private ColumnState(int index, String name) {
             this.index = index;

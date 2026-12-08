@@ -26,6 +26,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -198,6 +199,76 @@ class VariantStatisticsCollectorTest {
         ShreddingSchemaInferrer inferrer = new ShreddingSchemaInferrer().setMinSampleSize(1);
         assertThat(inferrer.infer("v", forward.getStatistics(), 100))
                 .isEqualTo(inferrer.infer("v", reverse.getStatistics(), 100));
+    }
+
+    @Test
+    void testMergePreservesCountsAndDoesNotShareState() {
+        VariantStatisticsCollector first = new VariantStatisticsCollector();
+        first.collect(null);
+        first.collect(Variant.fromJson("{\"a\":null}"));
+        first.collect(Variant.fromJson("{\"a\":1}"));
+        VariantStatisticsCollector second = new VariantStatisticsCollector();
+        second.collect(Variant.fromJson("[]"));
+        second.collect(Variant.fromJson("{\"a\":\"text\"}"));
+
+        VariantStatisticsCollector merged = new VariantStatisticsCollector();
+        merged.merge(first);
+        merged.merge(second);
+        assertThat(merged.getTotalRecords()).isEqualTo(5);
+        FieldStatistics field = merged.getStatistics().get("a");
+        assertThat(field.getPresenceCount()).isEqualTo(3);
+        assertThat(field.getNullCount()).isEqualTo(1);
+        assertThat(field.presenceRatio(merged.getTotalRecords())).isEqualTo(0.6);
+        assertThat(field.typeConsistency()).isEqualTo(0.5);
+
+        second.collect(Variant.fromJson("{\"a\":true}"));
+        first.reset();
+        assertThat(merged.getTotalRecords()).isEqualTo(5);
+        assertThat(merged.getStatistics().get("a")).usingRecursiveComparison().isEqualTo(field);
+        merged.reset();
+        assertThat(second.getTotalRecords()).isEqualTo(3);
+        assertThat(second.getStatistics().get("a").getPresenceCount()).isEqualTo(2);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testMergeBoundedStatisticsMatchesSequentialCollection(boolean reverse) {
+        VariantStatisticsCollector expected = new VariantStatisticsCollector(3, 3);
+        List<VariantStatisticsCollector> batches = new ArrayList<>();
+        for (int i = 0; i < 100; i++) {
+            if (i % 7 == 0) {
+                batches.add(new VariantStatisticsCollector(3, 3));
+            }
+            String value = i % 3 == 0 ? "null" : i % 3 == 1 ? "1" : "\"text\"";
+            Variant row = Variant.fromJson("{\"f" + i + "\":1,\"a\":" + value + ",\"too-long\":0}");
+            expected.collect(row);
+            batches.get(batches.size() - 1).collect(row);
+        }
+        if (reverse) {
+            Collections.reverse(batches);
+        }
+        VariantStatisticsCollector merged = new VariantStatisticsCollector(3, 3);
+        for (VariantStatisticsCollector batch : batches) {
+            merged.merge(batch);
+            assertThat(merged.getStatistics()).hasSizeLessThanOrEqualTo(3);
+        }
+        assertThat(merged.getTotalRecords()).isEqualTo(100);
+        assertThat(merged.getStatistics()).containsOnlyKeys("a", "f0", "f1");
+        assertThat(merged.getStatistics())
+                .usingRecursiveComparison()
+                .isEqualTo(expected.getStatistics());
+    }
+
+    @Test
+    void testMergeRejectsDifferentLimits() {
+        VariantStatisticsCollector collector = new VariantStatisticsCollector(3, 3);
+        assertThatThrownBy(() -> collector.merge(new VariantStatisticsCollector(2, 3)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("different limits");
+        assertThatThrownBy(() -> collector.merge(new VariantStatisticsCollector(3, 2)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("different limits");
+        assertThat(collector.getTotalRecords()).isZero();
     }
 
     @Test
