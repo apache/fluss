@@ -454,10 +454,7 @@ class ArrowKafkaRecordTranscoderTest {
             for (byte value = 1; value <= 2; value++) {
                 byte[] payload = {value};
                 encodes.add(
-                        executor.submit(
-                                () ->
-                                        transcodeBlocked(
-                                                transcoder, table, payload, entered, finish)));
+                        executor.submit(() -> transcodeBlocked(table, payload, entered, finish)));
             }
             assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
             assertThat(allocator.getAllocatedMemory()).isPositive();
@@ -600,12 +597,8 @@ class ArrowKafkaRecordTranscoderTest {
         return records;
     }
 
-    private static EncodedRecords transcodeBlocked(
-            ArrowKafkaRecordTranscoder converter,
-            TableInfo table,
-            byte[] value,
-            CountDownLatch entered,
-            CountDownLatch finish)
+    private EncodedRecords transcodeBlocked(
+            TableInfo table, byte[] value, CountDownLatch entered, CountDownLatch finish)
             throws Exception {
         List<Record> records =
                 new AbstractList<Record>() {
@@ -629,7 +622,7 @@ class ArrowKafkaRecordTranscoderTest {
                         return 2;
                     }
                 };
-        return converter.transcode(0, records, table);
+        return transcoder.transcode(0, records, table);
     }
 
     private static ArrowWriter idleWriter(ArrowKafkaRecordTranscoder transcoder) {

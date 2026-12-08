@@ -738,9 +738,6 @@ public class ReplicaManager implements ServerReconfigurable {
             MemoryLogRecords records,
             int requiredAcks,
             @Nullable UserContext userContext) {
-        if (isRequiredAcksInvalid(requiredAcks)) {
-            throw new InvalidRequiredAcksException("Invalid required acks: " + requiredAcks);
-        }
         localDiskManager.ensureWritable();
         return appendToLocalLog(bucket, records, requiredAcks, userContext);
     }

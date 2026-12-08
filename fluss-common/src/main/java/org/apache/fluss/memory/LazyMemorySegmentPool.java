@@ -364,11 +364,7 @@ public class LazyMemorySegmentPool implements MemorySegmentPool, Closeable {
             try {
                 prepareAllocation(required);
                 List<MemorySegment> allocated = drain(required);
-                if (required == 1) {
-                    pages.add(allocated.get(0));
-                } else {
-                    pages.addAll(allocated);
-                }
+                pages.addAll(allocated);
                 return allocated;
             } finally {
                 lock.unlock();

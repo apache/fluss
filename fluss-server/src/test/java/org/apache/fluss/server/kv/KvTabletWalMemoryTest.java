@@ -52,8 +52,6 @@ import org.apache.fluss.utils.CloseableIterator;
 import org.apache.fluss.utils.IOUtils;
 import org.apache.fluss.utils.clock.SystemClock;
 
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -99,17 +97,6 @@ class KvTabletWalMemoryTest {
 
     private final TestingSchemaGetter schemaGetter =
             new TestingSchemaGetter(new SchemaInfo(DATA1_SCHEMA_PK, schemaId));
-    private ExecutorService executor;
-
-    @BeforeEach
-    void beforeEach() {
-        executor = Executors.newFixedThreadPool(2);
-    }
-
-    @AfterEach
-    void afterEach() {
-        executor.shutdownNow();
-    }
 
     @ParameterizedTest
     @EnumSource(
@@ -240,6 +227,7 @@ class KvTabletWalMemoryTest {
                 updates.add(kvRecordFactory.ofRecord(key, new Object[] {1, value}));
             }
             KvRecordBatch batch = kvRecordBatchFactory.ofRecords(updates, 100L, 1);
+            ExecutorService executor = Executors.newFixedThreadPool(2);
             try {
                 for (int i = 0; i < 2; i++) {
                     PhysicalTablePath path =
