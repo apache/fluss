@@ -35,7 +35,7 @@ public final class NotifyLeaderAndIsrData {
     // null when a legacy coordinator omits the fields
     private final @Nullable Integer bucketCount;
     private final @Nullable Long bucketCountEpoch;
-    private final boolean frozen;
+    private final @Nullable Boolean frozen;
 
     public NotifyLeaderAndIsrData(
             PhysicalTablePath physicalTablePath,
@@ -59,7 +59,7 @@ public final class NotifyLeaderAndIsrData {
                 leaderAndIsr,
                 bucketCount,
                 bucketCountEpoch,
-                false);
+                null);
     }
 
     public NotifyLeaderAndIsrData(
@@ -69,7 +69,7 @@ public final class NotifyLeaderAndIsrData {
             LeaderAndIsr leaderAndIsr,
             @Nullable Integer bucketCount,
             @Nullable Long bucketCountEpoch,
-            boolean frozen) {
+            @Nullable Boolean frozen) {
         this.frozen = frozen;
         this.physicalTablePath = physicalTablePath;
         this.tableBucket = tableBucket;
@@ -81,6 +81,11 @@ public final class NotifyLeaderAndIsrData {
 
     /** Whether this notification requires a monotonic write fence. */
     public boolean isFrozen() {
+        return Boolean.TRUE.equals(frozen);
+    }
+
+    /** Returns the supplied partition freeze state, or null if omitted. */
+    public @Nullable Boolean getFrozen() {
         return frozen;
     }
 

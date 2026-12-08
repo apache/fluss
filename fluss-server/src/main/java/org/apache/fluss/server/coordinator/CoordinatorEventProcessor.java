@@ -220,7 +220,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
     private final String internalListenerName;
     private final CoordinatorMetricGroup coordinatorMetricGroup;
     private final RebalanceManager rebalanceManager;
-    private final LakeAwarePartitionDropManager lakeAwarePartitionDropManager;
+    private final PartitionRetentionManager partitionRetentionManager;
     private final Scheduler scheduler;
     private final long zkRetryDelayMs;
     private final long offlineLeaderRetryDelayMs;
@@ -270,8 +270,8 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         this.coordinatorContext = coordinatorContext;
         this.replicaCapacityController = replicaCapacityController;
         this.coordinatorEventManager = new CoordinatorEventManager(this, coordinatorMetricGroup);
-        this.lakeAwarePartitionDropManager =
-                new LakeAwarePartitionDropManager(
+        this.partitionRetentionManager =
+                new PartitionRetentionManager(
                         metadataManager,
                         zooKeeperClient,
                         coordinatorChannelManager,
@@ -279,8 +279,9 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                         coordinatorContext,
                         autoPartitionManager,
                         scheduler,
-                        clock);
-        autoPartitionManager.setLakeAwarePartitionDropManager(lakeAwarePartitionDropManager);
+                        clock,
+                        ioExecutor);
+        autoPartitionManager.setPartitionRetentionManager(partitionRetentionManager);
         this.rebalanceManager =
                 new RebalanceManager(
                         this, zooKeeperClient, coordinatorEventManager, clock, conf, scheduler);
@@ -397,8 +398,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         TablePartition tablePartition = new TablePartition(table.getTableId(), partitionId);
         Integer bucketCount = coordinatorContext.getPartitionBucketCount(tablePartition);
         if (bucketCount == null
-                || coordinatorContext.isPartitionQueuedForDeletion(tablePartition)
-                || lakeAwarePartitionDropManager.isFrozen(tablePartition)) {
+                || coordinatorContext.isPartitionQueuedForDeletion(tablePartition)) {
             return null;
         }
         PartitionInfo partition = coordinatorContext.getPartitionInfoById(partitionId);
@@ -452,8 +452,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
 
     private boolean isBulkLoadPartitionActive(TablePartition partition) {
         return coordinatorContext.containsPartitionId(partition.getPartitionId())
-                && !coordinatorContext.isPartitionQueuedForDeletion(partition)
-                && !lakeAwarePartitionDropManager.isFrozen(partition);
+                && !coordinatorContext.isPartitionQueuedForDeletion(partition);
     }
 
     private void processCommitBulkLoadBucket(CommitBulkLoadBucketEvent event) {
@@ -690,7 +689,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         // start the event manager which will then process the event
         coordinatorEventManager.start();
 
-        lakeAwarePartitionDropManager.startup();
+        partitionRetentionManager.startup();
         // start rebalance manager.
         rebalanceManager.startup();
         bulkLoadManager.startMetadataReclamation(
@@ -698,7 +697,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
     }
 
     public void shutdown() {
-        lakeAwarePartitionDropManager.close();
+        partitionRetentionManager.close();
         bulkLoadManager.stopMetadataReclamation();
         clearOfflineLeaderRetryTask();
         // Cancel periodic event producers before stopping the event loop.
@@ -838,6 +837,9 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                                 partitionId,
                                 PhysicalTablePath.of(tableInfo.getTablePath(), partition.getKey()),
                                 partitionInfo);
+                        if (partition.getValue().isFrozen()) {
+                            coordinatorContext.markPartitionFrozen(partitionId);
+                        }
                         // A path may be recreated between the table and partition reads. A legacy
                         // count cannot be inferred from another table identity's default.
                         if (partition.getValue().getBucketCount() == null
@@ -1130,7 +1132,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         } else if (event instanceof NotifyLakeTableOffsetEvent) {
             processNotifyLakeTableOffsetEvent((NotifyLakeTableOffsetEvent) event);
         } else if (event instanceof CheckPartitionDropTasksEvent) {
-            lakeAwarePartitionDropManager.checkTasks();
+            partitionRetentionManager.checkTasks();
         } else if (event instanceof CommitRemoteLogManifestEvent) {
             CommitRemoteLogManifestEvent commitRemoteLogManifestEvent =
                     (CommitRemoteLogManifestEvent) event;
@@ -1781,7 +1783,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
             onReplicaBecomeOffline(offlineReplicas);
         }
 
-        lakeAwarePartitionDropManager.onResponse(notifyLeaderAndIsrResponseReceivedEvent);
+        partitionRetentionManager.onResponse(notifyLeaderAndIsrResponseReceivedEvent);
 
         // Try to complete rebalance tasks for the buckets in the response.
         // This is essential for leader-only migrations to ensure they wait for the tablet
@@ -3000,6 +3002,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
     }
 
     private void processNotifyLakeTableOffsetEvent(NotifyLakeTableOffsetEvent event) {
+        partitionRetentionManager.onLakeSnapshotCommit(event.getSnapshotCommitTableIds());
         Map<Long, LakeTableSnapshot> lakeTableSnapshots = event.getLakeTableSnapshots();
         Map<Long, Map<TableBucket, Long>> tableMaxTieredTimestamps =
                 event.getTableMaxTieredTimestamps();
@@ -3143,6 +3146,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                         notifyLakeTableOffsets(
                                 commitLakeTableSnapshotsData.getLakeTableSnapshot(),
                                 commitLakeTableSnapshotsData.getTableMaxTieredTimestamps(),
+                                lakeTableSnapshots.keySet(),
                                 failedTableIds);
                         callback.complete(response);
                     } catch (Exception e) {
@@ -3154,13 +3158,16 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
     private void notifyLakeTableOffsets(
             Map<Long, LakeTableSnapshot> committedLakeTableSnapshots,
             Map<Long, Map<TableBucket, Long>> tableMaxTieredTimestamps,
+            Set<Long> snapshotCommitTableIds,
             Set<Long> failedTableIds) {
         committedLakeTableSnapshots.keySet().removeAll(failedTableIds);
         tableMaxTieredTimestamps.keySet().removeAll(failedTableIds);
-        if (!committedLakeTableSnapshots.isEmpty()) {
+        if (!snapshotCommitTableIds.isEmpty()) {
             coordinatorEventManager.put(
                     new NotifyLakeTableOffsetEvent(
-                            committedLakeTableSnapshots, tableMaxTieredTimestamps));
+                            committedLakeTableSnapshots,
+                            tableMaxTieredTimestamps,
+                            snapshotCommitTableIds));
         }
     }
 
@@ -3217,6 +3224,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                         notifyLakeTableOffsets(
                                 commitLakeTableSnapshotsData.getLakeTableSnapshot(),
                                 commitLakeTableSnapshotsData.getTableMaxTieredTimestamps(),
+                                commitLakeTableSnapshotByTableId.keySet(),
                                 failedTableIds);
                         callback.complete(response);
                     } catch (Exception e) {

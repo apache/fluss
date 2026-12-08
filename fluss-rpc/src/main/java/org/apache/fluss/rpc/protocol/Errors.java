@@ -349,7 +349,9 @@ public enum Errors {
     LOOKUP_LIMIT_EXCEEDED(
             88, "The lookup candidate limit was exceeded.", LookupLimitExceededException::new),
     PARTITION_FROZEN(
-            89, "The partition is frozen for retention deletion.", PartitionFrozenException::new);
+            89,
+            "The partition is frozen and no longer accepts writes.",
+            PartitionFrozenException::new);
 
     private static final Logger LOG = LoggerFactory.getLogger(Errors.class);
 

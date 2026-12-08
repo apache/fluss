@@ -245,11 +245,20 @@ public class CoordinatorRequestBatch {
             LeaderAndIsr leaderAndIsr) {
         Integer bucketCount = getBucketCount(tableBucket);
         Long bucketCountEpoch = getBucketCountEpoch(tableBucket.getTableId());
+        Long partitionId = tableBucket.getPartitionId();
+        Boolean frozen =
+                partitionId == null ? null : coordinatorContext.isPartitionFrozen(partitionId);
 
         tabletServers.stream()
                 .filter(s -> s >= 0 && !coordinatorContext.shuttingDownTabletServers().contains(s))
                 .forEach(
                         id -> {
+                            if (id == leaderAndIsr.leader()
+                                    && partitionId != null
+                                    && coordinatorContext.isPartitionFreezePending(partitionId)) {
+                                // Reconciliation will notify the leader after resolving the freeze.
+                                return;
+                            }
                             Map<TableBucket, PbNotifyLeaderAndIsrReqForBucket>
                                     notifyBucketLeaderAndIsr =
                                             notifyLeaderAndIsrRequestMap.computeIfAbsent(
@@ -262,7 +271,8 @@ public class CoordinatorRequestBatch {
                                                     bucketReplicas,
                                                     leaderAndIsr,
                                                     bucketCount,
-                                                    bucketCountEpoch));
+                                                    bucketCountEpoch,
+                                                    frozen));
                             notifyBucketLeaderAndIsr.put(tableBucket, notifyLeaderAndIsrForBucket);
                         });
 
@@ -514,6 +524,8 @@ public class CoordinatorRequestBatch {
             coordinatorChannelManager.sendBucketLeaderAndIsrRequest(
                     serverId,
                     notifyLeaderAndIsrRequest,
+                    requestContexts.values().stream()
+                            .anyMatch(context -> context.getPartitionDropCheckId() != 0),
                     (response, throwable) -> {
                         if (throwable != null) {
                             LOG.warn(

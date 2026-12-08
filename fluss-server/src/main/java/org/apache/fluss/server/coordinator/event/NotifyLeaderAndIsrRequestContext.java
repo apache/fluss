@@ -32,20 +32,6 @@ public final class NotifyLeaderAndIsrRequestContext {
     private final @Nullable RebalanceExecutionKey rebalanceExecutionKey;
 
     public NotifyLeaderAndIsrRequestContext(
-            int coordinatorEpoch, int leader, int leaderEpoch, int bucketEpoch) {
-        this(coordinatorEpoch, leader, leaderEpoch, bucketEpoch, null);
-    }
-
-    public NotifyLeaderAndIsrRequestContext(
-            int coordinatorEpoch,
-            int leader,
-            int leaderEpoch,
-            int bucketEpoch,
-            @Nullable RebalanceExecutionKey rebalanceExecutionKey) {
-        this(coordinatorEpoch, leader, leaderEpoch, bucketEpoch, rebalanceExecutionKey, 0);
-    }
-
-    public NotifyLeaderAndIsrRequestContext(
             int coordinatorEpoch,
             int leader,
             int leaderEpoch,

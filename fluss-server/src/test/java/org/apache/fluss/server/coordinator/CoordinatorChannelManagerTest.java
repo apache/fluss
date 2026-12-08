@@ -113,6 +113,7 @@ class CoordinatorChannelManagerTest {
             manager.sendBucketLeaderAndIsrRequest(
                     999,
                     request,
+                    true,
                     (response, failure) -> {
                         if (failure != null) {
                             result.completeExceptionally(failure);

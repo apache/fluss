@@ -177,6 +177,7 @@ class CoordinatorRequestBatchTest {
                     public void sendBucketLeaderAndIsrRequest(
                             int receiveServerId,
                             NotifyLeaderAndIsrRequest request,
+                            boolean partitionDropCheck,
                             BiConsumer<NotifyLeaderAndIsrResponse, ? super Throwable>
                                     responseConsumer) {
                         sentRequest.set(request);
@@ -335,6 +336,7 @@ class CoordinatorRequestBatchTest {
             public void sendBucketLeaderAndIsrRequest(
                     int receiveServerId,
                     NotifyLeaderAndIsrRequest notifyLeaderAndIsrRequest,
+                    boolean partitionDropCheck,
                     BiConsumer<NotifyLeaderAndIsrResponse, ? super Throwable> responseConsumer) {
                 responseConsumer.accept(
                         null, new NetworkException("simulated send failure for test"));

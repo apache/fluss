@@ -29,7 +29,6 @@ import org.apache.fluss.exception.InvalidBulkLoadSnapshotException;
 import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.exception.NotCoordinatorLeaderException;
-import org.apache.fluss.exception.PartitionFrozenException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.KvSnapshotFileMetadata;
@@ -1296,7 +1295,7 @@ class BulkLoadBucketCommitTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void testFrozenPartitionRejectsPreparedImportPublication(boolean afterValidation)
+    void testPartitionVersionFencesPreparedImportPublication(boolean afterValidation)
             throws Exception {
         start(partitionedDescriptor(), "p1");
         allocate();
@@ -1318,12 +1317,6 @@ class BulkLoadBucketCommitTest {
                                 client.getTableWithVersion(TABLE).get().zkVersion(),
                                 client.getCurrentEpoch().getCoordinatorEpochZkVersion()))
                 .isPresent();
-        assertThatThrownBy(
-                        () ->
-                                coordinator
-                                        .allocateBulkLoadBucketSnapshot(allocateRequest)
-                                        .get(30, TimeUnit.SECONDS))
-                .hasCauseInstanceOf(PartitionFrozenException.class);
         if (afterValidation) {
             cluster.getCoordinatorServer()
                     .getCoordinatorEventProcessor()
@@ -1331,15 +1324,12 @@ class BulkLoadBucketCommitTest {
                     .put(preparedEvent);
             assertThatThrownBy(() -> preparedCommit.get(30, TimeUnit.SECONDS))
                     .hasCauseInstanceOf(KeeperException.BadVersionException.class);
+            assertThat(client.getTableBucketSnapshot(bucket, snapshotId)).isEmpty();
         } else {
-            assertThatThrownBy(
-                            () ->
-                                    coordinator
-                                            .commitBulkLoadBucketSnapshot(commitRequest)
-                                            .get(30, TimeUnit.SECONDS))
-                    .hasCauseInstanceOf(PartitionFrozenException.class);
+            coordinator.allocateBulkLoadBucketSnapshot(allocateRequest).get(30, TimeUnit.SECONDS);
+            coordinator.commitBulkLoadBucketSnapshot(commitRequest).get(30, TimeUnit.SECONDS);
+            assertThat(client.getTableBucketSnapshot(bucket, snapshotId)).isPresent();
         }
-        assertThat(client.getTableBucketSnapshot(bucket, snapshotId)).isEmpty();
     }
 
     // Run the real publication handler with no online replicas when testing durable state

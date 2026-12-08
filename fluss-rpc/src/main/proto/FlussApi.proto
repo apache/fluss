@@ -1392,7 +1392,9 @@ message PbNotifyLeaderAndIsrRespForBucket {
   required PbTableBucket table_bucket = 1;
   optional int32 error_code = 2;
   optional string error_message = 3;
-  optional bool safe_to_drop = 4;
+  // Leave field 4 unused so a boolean readiness response cannot be read as an offset.
+  optional int64 frozen_log_end_offset = 5;
+  optional bool unlogged_base = 6;
 }
 
 message PbStopReplicaReqForBucket {

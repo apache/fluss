@@ -24,14 +24,11 @@ import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrResultForBucket;
 import org.apache.fluss.server.kv.snapshot.CompletedSnapshot;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
-import org.apache.fluss.server.zk.data.lake.LakeTableHelper;
-import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
 import org.apache.fluss.utils.function.FunctionWithException;
 import org.apache.fluss.utils.types.Tuple2;
 
 import org.junit.jupiter.api.Test;
 
-import java.time.Duration;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -46,41 +43,39 @@ import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
 import static org.apache.fluss.server.zk.data.LeaderAndIsr.INITIAL_LEADER_EPOCH;
 import static org.apache.fluss.testutils.DataTestUtils.genKvRecordBatch;
 import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsByObject;
-import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Tests write fencing, empty buckets, role epochs and recovery of a lost lake notification. */
+/** Tests write fencing and the frozen log boundary reported by a bucket leader. */
 class FrozenPartitionTest extends ReplicaTestBase {
     @Test
-    void testEmptyBucketIsSafeAndDuplicateRoleNotificationInstallsPermanentFence()
-            throws Exception {
+    void testEmptyBucketReportsZeroAndDuplicateRoleNotificationKeepsFence() throws Exception {
         TableBucket bucket = makeTableBucket(true);
         makeLogTableAsLeader(bucket, true);
         Replica replica = replicaManager.getReplicaOrException(bucket);
-        assertThat(replica.isSafeToDrop()).isFalse();
-        assertThat(check(bucket, true).isSafeToDrop()).isTrue();
+        assertThat(replica.getFreezeResult().getFrozenLogEndOffset()).isNull();
+        assertThat(check(bucket, true).getFrozenLogEndOffset()).isEqualTo(0L);
         assertThatThrownBy(
                         () -> replica.appendRecordsToLeader(genMemoryLogRecordsByObject(DATA1), 1))
                 .isInstanceOf(PartitionFrozenException.class);
-        assertThat(check(bucket, false).isSafeToDrop()).isTrue();
+        assertThat(check(bucket, false).getFrozenLogEndOffset()).isNull();
+        assertThat(check(bucket, true).getFrozenLogEndOffset()).isEqualTo(0L);
         assertThatThrownBy(
                         () -> replica.appendRecordsToLeader(genMemoryLogRecordsByObject(DATA1), 1))
                 .isInstanceOf(PartitionFrozenException.class);
     }
 
     @Test
-    void testCoverageMustReachLeoAndFollowerCannotConfirm() throws Exception {
+    void testBoundaryIsIndependentOfLakeOffsetAndFollowerCannotReportIt() throws Exception {
         TableBucket bucket = makeTableBucket(true);
         makeLogTableAsLeader(bucket, true);
         Replica replica = replicaManager.getReplicaOrException(bucket);
         replica.appendRecordsToLeader(genMemoryLogRecordsByObject(DATA1), 1);
         long end = replica.getLogTablet().localLogEndOffset();
-        assertThat(check(bucket, true).isSafeToDrop()).isFalse();
+        assertThat(end).isPositive();
+        assertThat(check(bucket, true).getFrozenLogEndOffset()).isEqualTo(end);
         replica.getLogTablet().updateLakeLogEndOffset(end - 1);
-        assertThat(check(bucket, true).isSafeToDrop()).isFalse();
-        replica.getLogTablet().updateLakeLogEndOffset(end);
-        assertThat(check(bucket, true).isSafeToDrop()).isTrue();
+        assertThat(check(bucket, true).getFrozenLogEndOffset()).isEqualTo(end);
         replica.makeFollower(
                 new NotifyLeaderAndIsrData(
                         DATA1_PHYSICAL_TABLE_PATH_PA_2024,
@@ -93,35 +88,11 @@ class FrozenPartitionTest extends ReplicaTestBase {
                                 Collections.emptyList(),
                                 INITIAL_COORDINATOR_EPOCH,
                                 2)));
-        assertThat(replica.isSafeToDrop()).isFalse();
-        assertThat(replica.applyFrozenLakeProgress(INITIAL_LEADER_EPOCH, 1, end)).isFalse();
+        assertThat(replica.getFreezeResult().getFrozenLogEndOffset()).isNull();
     }
 
     @Test
-    void testLostFinalNotificationIsRepairedWithoutAnotherCommit() throws Exception {
-        TableBucket bucket = makeTableBucket(true);
-        makeLogTableAsLeader(bucket, true);
-        Replica replica = replicaManager.getReplicaOrException(bucket);
-        replica.appendRecordsToLeader(genMemoryLogRecordsByObject(DATA1), 1);
-        long end = replica.getLogTablet().localLogEndOffset();
-        assertThat(check(bucket, true).isSafeToDrop()).isFalse();
-        // Persist the final committed progress without delivering NotifyLakeTableOffset.
-        new LakeTableHelper(zkClient)
-                .registerLakeTableSnapshotV1(
-                        bucket.getTableId(),
-                        new LakeTableSnapshot(900, Collections.singletonMap(bucket, end)));
-        waitUntil(
-                () -> {
-                    check(bucket, true);
-                    return replica.getLogTablet().getLakeLogEndOffset() == end;
-                },
-                Duration.ofSeconds(30),
-                "Frozen leader did not reload committed progress");
-        assertThat(check(bucket, true).isSafeToDrop()).isTrue();
-    }
-
-    @Test
-    void testPrimaryKeyWritesAreFencedUntilCommittedCoverage() throws Exception {
+    void testPrimaryKeyWritesAreFencedAfterReportingBoundary() throws Exception {
         TableBucket bucket = makeTableBucket(true, true);
         makeKvTableAsLeader(bucket, DATA1_TABLE_PATH_PK, INITIAL_LEADER_EPOCH, true);
         Replica replica = replicaManager.getReplicaOrException(bucket);
@@ -132,7 +103,7 @@ class FrozenPartitionTest extends ReplicaTestBase {
                 1);
         long end = replica.getLocalLogEndOffset();
         assertThat(end).isPositive();
-        assertThat(check(bucket, true).isSafeToDrop()).isFalse();
+        assertThat(check(bucket, true).getFrozenLogEndOffset()).isEqualTo(end);
         assertThatThrownBy(
                         () ->
                                 replica.putRecordsToLeader(
@@ -141,8 +112,6 @@ class FrozenPartitionTest extends ReplicaTestBase {
                                         MergeMode.DEFAULT,
                                         1))
                 .isInstanceOf(PartitionFrozenException.class);
-        replica.getLogTablet().updateLakeLogEndOffset(end);
-        assertThat(check(bucket, true).isSafeToDrop()).isTrue();
     }
 
     @Test
@@ -194,8 +163,8 @@ class FrozenPartitionTest extends ReplicaTestBase {
         recovered.makeLeader(role(bucket, 2, true));
         assertThat(recovered.getLocalLogEndOffset()).isZero();
         assertThat(recovered.getKvTablet().getRowCount()).isPositive();
-        recovered.getLogTablet().updateLakeLogEndOffset(0);
-        assertThat(recovered.isSafeToDrop()).isFalse();
+        assertThat(recovered.getFreezeResult().getFrozenLogEndOffset()).isNull();
+        assertThat(recovered.getFreezeResult().hasUnloggedBase()).isTrue();
     }
 
     private NotifyLeaderAndIsrData role(TableBucket bucket, int epoch, boolean frozen) {

@@ -870,8 +870,8 @@ public class ServerRpcMessageUtils {
             reqForBucket.setBucketCountEpoch(notifyLeaderAndIsrData.getBucketCountEpoch());
         }
 
-        if (notifyLeaderAndIsrData.isFrozen()) {
-            reqForBucket.setFrozen(true);
+        if (notifyLeaderAndIsrData.getFrozen() != null) {
+            reqForBucket.setFrozen(notifyLeaderAndIsrData.getFrozen());
         }
         return reqForBucket;
     }
@@ -913,7 +913,7 @@ public class ServerRpcMessageUtils {
                             reqForBucket.hasBucketCountEpoch()
                                     ? reqForBucket.getBucketCountEpoch()
                                     : null,
-                            reqForBucket.hasFrozen() && reqForBucket.isFrozen()));
+                            reqForBucket.hasFrozen() ? reqForBucket.isFrozen() : null));
         }
         return notifyLeaderAndIsrDataList;
     }
@@ -936,9 +936,10 @@ public class ServerRpcMessageUtils {
             }
             if (bucketResult.failed()) {
                 respForBucket.setError(bucketResult.getErrorCode(), bucketResult.getErrorMessage());
-            }
-            if (!bucketResult.failed()) {
-                respForBucket.setSafeToDrop(bucketResult.isSafeToDrop());
+            } else if (bucketResult.hasUnloggedBase()) {
+                respForBucket.setUnloggedBase(true);
+            } else if (bucketResult.getFrozenLogEndOffset() != null) {
+                respForBucket.setFrozenLogEndOffset(bucketResult.getFrozenLogEndOffset());
             }
             respForBuckets.add(respForBucket);
         }
@@ -962,8 +963,11 @@ public class ServerRpcMessageUtils {
                                     ApiError.fromErrorMessage(protoNotifyLeaderRespForBucket))
                             : new NotifyLeaderAndIsrResultForBucket(
                                     tableBucket,
-                                    protoNotifyLeaderRespForBucket.hasSafeToDrop()
-                                            && protoNotifyLeaderRespForBucket.isSafeToDrop());
+                                    protoNotifyLeaderRespForBucket.hasFrozenLogEndOffset()
+                                            ? protoNotifyLeaderRespForBucket.getFrozenLogEndOffset()
+                                            : null,
+                                    protoNotifyLeaderRespForBucket.hasUnloggedBase()
+                                            && protoNotifyLeaderRespForBucket.isUnloggedBase());
             notifyLeaderAndIsrResultForBuckets.add(notifyLeaderAndIsrResultForBucket);
         }
         return notifyLeaderAndIsrResultForBuckets;
