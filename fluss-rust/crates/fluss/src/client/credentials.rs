@@ -20,14 +20,13 @@ use crate::error::{Error, FlussError, Result};
 use crate::rpc::message::GetSecurityTokenRequest;
 use crate::rpc::{RpcClient, RpcError};
 use log::{debug, info, warn};
-use parking_lot::RwLock;
+use parking_lot::Mutex;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{oneshot, watch};
-use tokio::task::JoinHandle;
 
 /// Default renewal time ratio - refresh at 80% of token lifetime
 const DEFAULT_TOKEN_RENEWAL_RATIO: f64 = 0.8;
@@ -198,10 +197,8 @@ pub struct SecurityTokenManager {
     /// Watch channel receiver (kept to allow cloning for new subscribers)
     credentials_rx: watch::Receiver<Option<HashMap<String, String>>>,
     last_error: watch::Sender<Option<Arc<Error>>>,
-    /// Handle to the background refresh task
-    task_handle: RwLock<Option<JoinHandle<()>>>,
-    /// Sender to signal shutdown
-    shutdown_tx: RwLock<Option<oneshot::Sender<()>>>,
+    /// Signals the background refresh task to stop and detects when it has exited.
+    shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
 }
 
 impl SecurityTokenManager {
@@ -215,8 +212,7 @@ impl SecurityTokenManager {
             credentials_tx,
             credentials_rx,
             last_error: watch::Sender::new(None),
-            task_handle: RwLock::new(None),
-            shutdown_tx: RwLock::new(None),
+            shutdown_tx: Mutex::new(None),
         }
     }
 
@@ -240,16 +236,36 @@ impl SecurityTokenManager {
         }
     }
 
-    /// Start the background token refresh task.
-    /// This should be called once after creating the manager.
+    pub(super) fn credentials_for_download(&self) -> RemoteStorageCredentials {
+        self.start();
+        self.subscribe_for_download()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_credentials_for_test(&self, result: Result<HashMap<String, String>>) {
+        match result {
+            Ok(properties) => {
+                self.credentials_tx.send_replace(Some(properties));
+            }
+            Err(error) => {
+                self.last_error.send_replace(Some(Arc::new(error)));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_started(&self) -> bool {
+        self.shutdown_tx.lock().is_some()
+    }
+
+    /// Start the background token refresh task if it has not already started.
     pub fn start(&self) {
-        if self.task_handle.read().is_some() {
-            warn!("SecurityTokenManager is already started");
+        let mut shutdown = self.shutdown_tx.lock();
+        if shutdown.as_ref().is_some_and(|tx| !tx.is_closed()) {
             return;
         }
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        *self.shutdown_tx.write() = Some(shutdown_tx);
 
         let rpc_client = Arc::clone(&self.rpc_client);
         let metadata = Arc::clone(&self.metadata);
@@ -258,7 +274,7 @@ impl SecurityTokenManager {
         let credentials_tx = self.credentials_tx.clone();
         let last_error = self.last_error.clone();
 
-        let handle = tokio::spawn(async move {
+        tokio::spawn(async move {
             Self::token_refresh_loop(
                 rpc_client,
                 metadata,
@@ -271,18 +287,19 @@ impl SecurityTokenManager {
             .await;
         });
 
-        *self.task_handle.write() = Some(handle);
+        *shutdown = Some(shutdown_tx);
+        drop(shutdown);
         info!("SecurityTokenManager started");
     }
 
     /// Stop the background token refresh task.
     pub fn stop(&self) {
-        if let Some(tx) = self.shutdown_tx.write().take() {
+        let mut shutdown = self.shutdown_tx.lock();
+        if let Some(tx) = shutdown.take() {
             let _ = tx.send(());
+            drop(shutdown);
+            info!("SecurityTokenManager stopped");
         }
-        // Take and drop the task handle so the task can finish gracefully
-        let _ = self.task_handle.write().take();
-        info!("SecurityTokenManager stopped");
     }
 
     /// Background task that periodically refreshes tokens.
