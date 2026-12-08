@@ -18,6 +18,7 @@
 package org.apache.fluss.client.lookup;
 
 import org.apache.fluss.annotation.PublicEvolving;
+import org.apache.fluss.metadata.TableBucket;
 
 import java.util.Arrays;
 import java.util.List;
@@ -116,6 +117,35 @@ public interface Lookup {
      * @return the lookuper
      */
     Lookuper createLookuper();
+
+    /**
+     * Creates a read-only, full-primary-key lookuper bound to a physical bucket.
+     *
+     * <p>This method may block while verifying schemas and routing metadata. Keys must route to the
+     * supplied bucket. Missing targets fail instead of returning an empty result or falling back to
+     * historical partitions. Same-name replacements are never used. Schema verification requires
+     * GET_TABLE_SCHEMA version 1 when the verified schema is not already cached.
+     *
+     * <p>Prefix lookup, insert-if-not-exists, and system partitions are not supported.
+     *
+     * @param tableBucket the physical bucket to read
+     * @return a lookuper using the table's captured schema, without snapshot isolation
+     */
+    default Lookuper createLookuper(TableBucket tableBucket) {
+        throw new UnsupportedOperationException("Physical bucket lookup is not supported.");
+    }
+
+    /**
+     * Creates a typed variant of {@link #createLookuper(TableBucket)} with the same restrictions.
+     *
+     * @param pojoClass the lookup key class
+     * @param tableBucket the physical bucket to read
+     * @param <T> the lookup key type
+     * @return the typed lookuper
+     */
+    default <T> TypedLookuper<T> createTypedLookuper(Class<T> pojoClass, TableBucket tableBucket) {
+        throw new UnsupportedOperationException("Physical bucket lookup is not supported.");
+    }
 
     /**
      * Creates a {@link TypedLookuper} instance to lookup rows of a primary key table using POJOs.

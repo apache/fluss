@@ -41,6 +41,7 @@ impl GetTableSchemaRequestMsg {
                 table_name: table_path.table().to_owned(),
             },
             schema_id,
+            expected_table_id: None,
         };
         Self { inner_request }
     }

@@ -74,6 +74,7 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.metadata.TableStats;
 import org.apache.fluss.security.acl.AclBinding;
 import org.apache.fluss.security.acl.AclBindingFilter;
+import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import javax.annotation.Nullable;
 
@@ -125,6 +126,24 @@ public interface Admin extends AutoCloseable {
      * @param tablePath the table path of the table.
      */
     CompletableFuture<SchemaInfo> getTableSchema(TablePath tablePath, int schemaId);
+
+    /**
+     * Gets a schema belonging to the specified physical table instance.
+     *
+     * <p>A same-name replacement is never used. This operation requires server support for
+     * GET_TABLE_SCHEMA version 1; older servers cause the returned future to fail.
+     *
+     * @param tablePath the table path
+     * @param tableId the expected physical table ID
+     * @param schemaId the schema ID
+     * @return the schema, or an exceptional future if its identity cannot be verified
+     */
+    default CompletableFuture<SchemaInfo> getTableSchema(
+            TablePath tablePath, long tableId, int schemaId) {
+        return FutureUtils.completedExceptionally(
+                new UnsupportedOperationException(
+                        "Physical table schema queries are not supported."));
+    }
 
     /**
      * Create a new database asynchronously.
@@ -652,6 +671,32 @@ public interface Admin extends AutoCloseable {
             String partitionName,
             Collection<Integer> buckets,
             OffsetSpec offsetSpec);
+
+    /**
+     * Lists offsets for the specified buckets of a physical table or partition.
+     *
+     * <p>The supplied table and partition IDs are used for metadata routing and offset requests. If
+     * a table or partition is dropped and recreated with the same name, the new physical IDs are
+     * never substituted for the supplied IDs.
+     *
+     * <p>This method does not provide an atomic snapshot across multiple calls. Concurrent deletion
+     * may cause the lookup to fail, or an existing replica may still serve offsets for the original
+     * physical IDs while deletion propagates.
+     *
+     * @param tablePath the table path corresponding to the table ID
+     * @param tableId the physical table ID
+     * @param partitionId the physical partition ID, or null for a non-partitioned table
+     * @param buckets the buckets to fetch offsets for
+     * @param offsetSpec the offset specification
+     */
+    default ListOffsetsResult listOffsets(
+            TablePath tablePath,
+            long tableId,
+            @Nullable Long partitionId,
+            Collection<Integer> buckets,
+            OffsetSpec offsetSpec) {
+        throw new UnsupportedOperationException("Physical offset queries are not supported.");
+    }
 
     /**
      * Alters the committed offsets of a consumer group for the given table buckets.
