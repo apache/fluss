@@ -42,8 +42,9 @@ import java.util.function.Supplier;
  * Validates at startup that other servers will accept this server on an mTLS internal listener.
  *
  * <p>With an mTLS internal listener, a server connects to other servers with the certificate in
- * {@code client.security.ssl.keystore.*}. If the internal listener rejects that certificate, every
- * request between servers fails at runtime. The server fails to start instead.
+ * {@code client.security.ssl.keystore.*} or {@code client.security.ssl.certificate.path}. If the
+ * internal listener rejects that certificate, every request between servers fails at runtime. This
+ * check finds that misconfiguration at startup and stops the server with a clear error.
  */
 final class InternalListenerConfigValidator {
 
@@ -112,7 +113,9 @@ final class InternalListenerConfigValidator {
                                     + "with which this server connects to other servers: %s "
                                     + "Check '%s' and '%s'.",
                             internalListener,
-                            ConfigOptions.CLIENT_SSL_KEYSTORE_PATH.key(),
+                            conf.contains(ConfigOptions.CLIENT_SSL_CERTIFICATE_PATH)
+                                    ? ConfigOptions.CLIENT_SSL_CERTIFICATE_PATH.key()
+                                    : ConfigOptions.CLIENT_SSL_KEYSTORE_PATH.key(),
                             e.getMessage(),
                             ConfigOptions.SERVER_SSL_PRINCIPAL_MAPPING_RULES.key(),
                             ConfigOptions.SUPER_USERS.key()),

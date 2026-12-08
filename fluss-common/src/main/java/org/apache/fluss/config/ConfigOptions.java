@@ -730,7 +730,8 @@ public class ConfigOptions {
                     .noDefaultValue()
                     .withDescription(
                             "Listener names with TLS enabled, e.g. `CLIENT,INTERNAL`; others "
-                                    + "accept plaintext. Requires `security.ssl.keystore.path`. A "
+                                    + "accept plaintext. Requires `security.ssl.keystore.path`, or "
+                                    + "`security.ssl.certificate.path` and `security.ssl.key.path`. A "
                                     + "listener whose `security.protocol.map` entry is `mTLS` must "
                                     + "be listed here, since it authenticates by certificate. Names "
                                     + "match exactly: spell and case them as in `bind.listeners` "
@@ -760,7 +761,9 @@ public class ConfigOptions {
                     .noDefaultValue()
                     .withDescription(
                             "Keystore file with the server certificate and key. Required with "
-                                    + "`security.ssl.enabled.listeners`.");
+                                    + "`security.ssl.enabled.listeners`, unless "
+                                    + "`security.ssl.certificate.path` and "
+                                    + "`security.ssl.key.path` are set.");
 
     public static final ConfigOption<Password> SERVER_SSL_KEYSTORE_PASSWORD =
             key("security.ssl.keystore.password")
@@ -788,7 +791,8 @@ public class ConfigOptions {
                     .noDefaultValue()
                     .withDescription(
                             "Truststore file holding the certificates the server trusts. Required "
-                                    + "for `mTLS` listeners, to validate client certificates.");
+                                    + "for `mTLS` listeners, to validate client certificates, "
+                                    + "unless `security.ssl.ca.path` is set.");
 
     public static final ConfigOption<Password> SERVER_SSL_TRUSTSTORE_PASSWORD =
             key("security.ssl.truststore.password")
@@ -801,6 +805,27 @@ public class ConfigOptions {
                     .stringType()
                     .defaultValue("JKS")
                     .withDescription("Format of the server truststore: `JKS` or `PKCS12`.");
+
+    public static final ConfigOption<String> SERVER_SSL_CERTIFICATE_PATH =
+            key("security.ssl.certificate.path")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "PEM file with the server certificate chain. Set together with "
+                                    + "`security.ssl.key.path`.");
+
+    public static final ConfigOption<String> SERVER_SSL_KEY_PATH =
+            key("security.ssl.key.path")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "PEM file with the private key of `security.ssl.certificate.path`.");
+
+    public static final ConfigOption<String> SERVER_SSL_CA_PATH =
+            key("security.ssl.ca.path")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription("PEM file with the CA certificates the server trusts.");
 
     public static final ConfigOption<String> SERVER_SSL_PRINCIPAL_MAPPING_RULES =
             key("security.ssl.principal.mapping.rules")
@@ -816,7 +841,7 @@ public class ConfigOptions {
                     .durationType()
                     .defaultValue(Duration.ofMinutes(5))
                     .withDescription(
-                            "The interval to check the keystore and truststore files of the "
+                            "The interval to check the key and trust files of the "
                                     + "server for changes. A changed file is loaded for new "
                                     + "connections; open connections keep their session. `0 ms` "
                                     + "disables the periodic check.");
@@ -1742,7 +1767,7 @@ public class ConfigOptions {
                             "The authentication protocol used to authenticate the client. "
                                     + "The built-in protocols are `PLAINTEXT`, `SASL` and `mTLS`. "
                                     + "`mTLS` authenticates the client with the certificate in `client.security.ssl.keystore.path` "
-                                    + "and requires `client.security.ssl.enabled`.");
+                                    + "or `client.security.ssl.certificate.path`, and requires `client.security.ssl.enabled`.");
 
     public static final ConfigOption<Boolean> CLIENT_SECURITY_ENABLE_PLUGIN_DISCOVERY =
             key("client.security.enable-plugin-discovery")
@@ -1791,7 +1816,8 @@ public class ConfigOptions {
                     .noDefaultValue()
                     .withDescription(
                             "Truststore file holding the certificates the client trusts. If "
-                                    + "unset, the JVM default truststore is used.");
+                                    + "neither this nor `client.security.ssl.ca.path` is set, the "
+                                    + "JVM default truststore is used.");
 
     public static final ConfigOption<String> CLIENT_SSL_TRUSTSTORE_PASSWORD =
             key("client.security.ssl.truststore.password")
@@ -1831,6 +1857,28 @@ public class ConfigOptions {
                             "Password of the client private key. Defaults to "
                                     + "`client.security.ssl.keystore.password`.");
 
+    public static final ConfigOption<String> CLIENT_SSL_CERTIFICATE_PATH =
+            key("client.security.ssl.certificate.path")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "PEM file with the client certificate chain. Set together with "
+                                    + "`client.security.ssl.key.path`.");
+
+    public static final ConfigOption<String> CLIENT_SSL_KEY_PATH =
+            key("client.security.ssl.key.path")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "PEM file with the private key of "
+                                    + "`client.security.ssl.certificate.path`.");
+
+    public static final ConfigOption<String> CLIENT_SSL_CA_PATH =
+            key("client.security.ssl.ca.path")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription("PEM file with the CA certificates the client trusts.");
+
     public static final ConfigOption<String> CLIENT_SSL_ENDPOINT_IDENTIFICATION_ALGORITHM =
             key("client.security.ssl.endpoint.identification.algorithm")
                     .stringType()
@@ -1845,7 +1893,7 @@ public class ConfigOptions {
                     .durationType()
                     .defaultValue(Duration.ofMinutes(5))
                     .withDescription(
-                            "The interval to check the keystore and truststore files of the "
+                            "The interval to check the key and trust files of the "
                                     + "client for changes. A changed file is loaded for new "
                                     + "connections; open connections keep their session. `0 ms` "
                                     + "disables the periodic check.");
