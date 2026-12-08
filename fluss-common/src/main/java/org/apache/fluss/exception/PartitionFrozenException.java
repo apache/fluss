@@ -17,8 +17,13 @@
 
 package org.apache.fluss.exception;
 
-/** A partition has been durably frozen for lake-aware retention deletion. */
+import org.apache.fluss.annotation.PublicEvolving;
+
+/** Thrown when a write is rejected because the target partition is frozen. */
+@PublicEvolving
 public class PartitionFrozenException extends ApiException {
+
+    /** Creates an exception with the given detail message. */
     public PartitionFrozenException(String message) {
         super(message);
     }

@@ -22,6 +22,7 @@ import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.AutoPartitionTimeUnit;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
@@ -33,6 +34,8 @@ import org.apache.fluss.metadata.TablePartition;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.rpc.messages.NotifyLeaderAndIsrRequest;
 import org.apache.fluss.rpc.messages.NotifyLeaderAndIsrResponse;
+import org.apache.fluss.rpc.messages.PbNotifyLeaderAndIsrReqForBucket;
+import org.apache.fluss.rpc.messages.PbNotifyLeaderAndIsrRespForBucket;
 import org.apache.fluss.server.coordinator.event.AccessContextEvent;
 import org.apache.fluss.server.coordinator.event.CheckPartitionDropTasksEvent;
 import org.apache.fluss.server.coordinator.event.CoordinatorEvent;
@@ -49,6 +52,8 @@ import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
 import org.apache.fluss.server.zk.data.TableRegistration;
+import org.apache.fluss.server.zk.data.lake.LakeTableHelper;
+import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
 import org.apache.fluss.testutils.common.AllCallbackWrapper;
 import org.apache.fluss.testutils.common.ManuallyTriggeredScheduledExecutorService;
 import org.apache.fluss.types.DataTypes;
@@ -59,6 +64,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -68,6 +75,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Queue;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -77,7 +85,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Exercises task recovery, aggregation and stale callbacks with real ZooKeeper metadata. */
-class LakeAwarePartitionDropManagerTest {
+class PartitionRetentionManagerTest {
     @RegisterExtension
     public static final AllCallbackWrapper<ZooKeeperExtension> ZK =
             new AllCallbackWrapper<>(new ZooKeeperExtension());
@@ -92,6 +100,24 @@ class LakeAwarePartitionDropManagerTest {
     @AfterEach
     void cleanup() {
         ZK.getCustomExtension().cleanupRoot();
+    }
+
+    @Test
+    void testLostFreezeReplyIsReconciledBeforeNotifyingLeader() throws Exception {
+        try (Fixture f = new Fixture(1)) {
+            f.loseFreezeReply = true;
+            f.begin();
+            assertThat(f.registration().isFrozen()).isTrue();
+            assertThat(f.context.isPartitionFreezePending(f.partitionId)).isTrue();
+            assertThat(f.channel.requests).isEmpty();
+
+            f.manager.checkTasks();
+            assertThat(f.context.isPartitionFreezePending(f.partitionId)).isFalse();
+            assertThat(f.context.isPartitionFrozen(f.partitionId)).isTrue();
+            assertThat(f.channel.requests).hasSize(1);
+            assertThat(f.channel.requests.get(0).getNotifyBucketsLeaderReqAt(0).isFrozen())
+                    .isTrue();
+        }
     }
 
     @Test
@@ -113,6 +139,61 @@ class LakeAwarePartitionDropManagerTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testDeletesWhenLakeReachesFrozenBoundaryWithoutAnotherRpc(boolean commitBeforeAck)
+            throws Exception {
+        try (Fixture f = new Fixture(1)) {
+            f.begin();
+            if (commitBeforeAck) {
+                f.commitLakeOffset(120);
+            }
+            f.replyWithFrozenOffsets(0, 120L);
+
+            if (!commitBeforeAck) {
+                f.commitLakeOffset(119);
+                assertThat(f.exists()).isTrue();
+                f.clock.advanceTime(Duration.ofMinutes(5));
+                f.manager.checkTasks();
+                assertThat(f.channel.requests).hasSize(1);
+                f.commitLakeOffset(120);
+            }
+            assertThat(f.exists()).isFalse();
+            assertThat(f.channel.requests).hasSize(1);
+        }
+    }
+
+    @Test
+    void testLakeProgressCannotUseBoundaryFromPreviousLeader() throws Exception {
+        try (Fixture f = new Fixture(1)) {
+            f.begin();
+            f.replyWithFrozenOffsets(0, 120L);
+            f.bumpLeader(0);
+            f.commitLakeOffset(120);
+            assertThat(f.exists()).isTrue();
+
+            f.manager.checkTasks();
+            f.replyWithFrozenOffsets(1, 125L);
+            assertThat(f.exists()).isTrue();
+            f.commitLakeOffset(125);
+            assertThat(f.exists()).isFalse();
+            assertThat(f.channel.requests).hasSize(2);
+        }
+    }
+
+    @Test
+    void testUnloggedBaseBlocksDeletionWithoutRepeatingFreeze() throws Exception {
+        try (Fixture f = new Fixture(1)) {
+            f.begin();
+            f.replyWithUnloggedBase();
+            f.commitLakeOffset(120);
+            f.clock.advanceTime(Duration.ofMinutes(5));
+            f.manager.checkTasks();
+            assertThat(f.exists()).isTrue();
+            assertThat(f.channel.requests).hasSize(1);
+        }
+    }
+
     @Test
     void testLeaderChangeInvalidatesReadinessAndOldCallbacksCannotClearNewChecks()
             throws Exception {
@@ -129,6 +210,22 @@ class LakeAwarePartitionDropManagerTest {
             f.manager.checkTasks();
             assertThat(f.channel.requests).hasSize(2);
             f.reply(1, true, true);
+            assertThat(f.exists()).isFalse();
+        }
+    }
+
+    @Test
+    void testNewLeaderCanBeCheckedDuringPreviousLeadersBackoff() throws Exception {
+        try (Fixture f = new Fixture(1)) {
+            f.begin();
+            f.reply(0, false);
+            f.manager.checkTasks();
+            assertThat(f.channel.requests).hasSize(1);
+
+            f.bumpLeader(0);
+            f.manager.checkTasks();
+            assertThat(f.channel.requests).hasSize(2);
+            f.reply(1, true);
             assertThat(f.exists()).isFalse();
         }
     }
@@ -272,6 +369,7 @@ class LakeAwarePartitionDropManagerTest {
         public void sendBucketLeaderAndIsrRequest(
                 int server,
                 NotifyLeaderAndIsrRequest request,
+                boolean partitionDropCheck,
                 BiConsumer<NotifyLeaderAndIsrResponse, ? super Throwable> callback) {
             requests.add(request);
             callbacks.add(callback);
@@ -291,7 +389,8 @@ class LakeAwarePartitionDropManagerTest {
         private final CoordinatorContext context;
         private final TableInfo table;
         private final long partitionId;
-        private LakeAwarePartitionDropManager manager;
+        private PartitionRetentionManager manager;
+        private boolean loseFreezeReply;
 
         private Fixture() throws Exception {
             this(2);
@@ -303,7 +402,30 @@ class LakeAwarePartitionDropManagerTest {
             Configuration conf = new Configuration();
             conf.set(ConfigOptions.REMOTE_DATA_DIR, "/dir");
             metadata =
-                    new MetadataManager(zk, conf, new LakeCatalogDynamicLoader(conf, null, true));
+                    new MetadataManager(zk, conf, new LakeCatalogDynamicLoader(conf, null, true)) {
+                        @Override
+                        Optional<PartitionRegistration> markPartitionFrozen(
+                                TablePath tablePath,
+                                String partitionName,
+                                long expectedTableId,
+                                long expectedPartitionId,
+                                int expectedTableVersion,
+                                int expectedCoordinatorZkVersion) {
+                            Optional<PartitionRegistration> stored =
+                                    super.markPartitionFrozen(
+                                            tablePath,
+                                            partitionName,
+                                            expectedTableId,
+                                            expectedPartitionId,
+                                            expectedTableVersion,
+                                            expectedCoordinatorZkVersion);
+                            if (loseFreezeReply) {
+                                loseFreezeReply = false;
+                                throw new NetworkException("Lost freeze reply");
+                            }
+                            return stored;
+                        }
+                    };
             TableDescriptor descriptor =
                     TableDescriptor.builder()
                             .schema(
@@ -375,8 +497,8 @@ class LakeAwarePartitionDropManagerTest {
             manager = newManager();
         }
 
-        private LakeAwarePartitionDropManager newManager() {
-            return new LakeAwarePartitionDropManager(
+        private PartitionRetentionManager newManager() {
+            return new PartitionRetentionManager(
                     metadata,
                     zk,
                     channel,
@@ -399,7 +521,8 @@ class LakeAwarePartitionDropManagerTest {
                                     task, delay, period, TimeUnit.MILLISECONDS);
                         }
                     },
-                    clock);
+                    clock,
+                    Runnable::run);
         }
 
         private void begin() {
@@ -429,19 +552,52 @@ class LakeAwarePartitionDropManagerTest {
         }
 
         private void reply(int index, boolean... ready) {
+            Long[] offsets = new Long[ready.length];
+            for (int i = 0; i < ready.length; i++) {
+                offsets[i] = ready[i] ? 0L : null;
+            }
+            replyWithFrozenOffsets(index, offsets);
+        }
+
+        private void replyWithFrozenOffsets(int index, Long... offsets) {
             NotifyLeaderAndIsrResponse response = new NotifyLeaderAndIsrResponse();
             int i = 0;
-            for (org.apache.fluss.rpc.messages.PbNotifyLeaderAndIsrReqForBucket bucket :
+            for (PbNotifyLeaderAndIsrReqForBucket bucket :
                     channel.requests.get(index).getNotifyBucketsLeaderReqsList()) {
-                response.addNotifyBucketsLeaderResp()
-                        .setTableBucket(bucket.getTableBucket())
-                        .setSafeToDrop(ready[i++]);
+                PbNotifyLeaderAndIsrRespForBucket result =
+                        response.addNotifyBucketsLeaderResp()
+                                .setTableBucket(bucket.getTableBucket());
+                Long offset = offsets[i++];
+                if (offset != null) {
+                    result.setFrozenLogEndOffset(offset);
+                }
             }
             channel.callbacks.get(index).accept(response, null);
             // responseEvent needs the unprocessed callback; normal callers drain below.
             if (!captureOnly) {
                 drain();
             }
+        }
+
+        private void replyWithUnloggedBase() {
+            NotifyLeaderAndIsrResponse response = new NotifyLeaderAndIsrResponse();
+            response.addNotifyBucketsLeaderResp()
+                    .setTableBucket(
+                            channel.requests.get(0).getNotifyBucketsLeaderReqAt(0).getTableBucket())
+                    .setUnloggedBase(true);
+            channel.callbacks.get(0).accept(response, null);
+            drain();
+        }
+
+        private void commitLakeOffset(long offset) throws Exception {
+            TableBucket bucket = new TableBucket(table.getTableId(), partitionId, 0);
+            new LakeTableHelper(zk)
+                    .registerLakeTableSnapshotV1(
+                            table.getTableId(),
+                            new LakeTableSnapshot(
+                                    offset, Collections.singletonMap(bucket, offset)));
+            manager.onLakeSnapshotCommit(Collections.singleton(table.getTableId()));
+            drain();
         }
 
         private boolean captureOnly;

@@ -1607,7 +1607,9 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
                                 eventProcessor.getCoordinatorEpoch(),
                                 current.leader(),
                                 current.leaderEpoch(),
-                                current.bucketEpoch() - 1)));
+                                current.bucketEpoch() - 1,
+                                null,
+                                0)));
 
         retry(
                 Duration.ofMinutes(1),

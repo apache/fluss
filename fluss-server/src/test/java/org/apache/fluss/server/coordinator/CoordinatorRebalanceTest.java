@@ -507,7 +507,8 @@ class CoordinatorRebalanceTest extends CoordinatorEventProcessorTestBase {
                         oldBucketRequest.getLeader(),
                         oldBucketRequest.getLeaderEpoch(),
                         oldBucketRequest.getBucketEpoch(),
-                        executionKey);
+                        executionKey,
+                        0);
         // Also isolate the coordinator-epoch fence: after restart the rebalance id and
         // bucket are unchanged, so rejecting a different execution key is insufficient.
         NotifyLeaderAndIsrRequestContext oldEpochContext =
@@ -516,7 +517,8 @@ class CoordinatorRebalanceTest extends CoordinatorEventProcessorTestBase {
                         current.leader(),
                         current.leaderEpoch(),
                         current.bucketEpoch(),
-                        executionKey);
+                        executionKey,
+                        0);
         oldResponse.complete();
         for (NotifyLeaderAndIsrRequestContext staleContext :
                 Arrays.asList(oldContext, oldEpochContext)) {
@@ -1114,7 +1116,8 @@ class CoordinatorRebalanceTest extends CoordinatorEventProcessorTestBase {
                                                 current.leader(),
                                                 current.leaderEpoch(),
                                                 current.bucketEpoch(),
-                                                key))));
+                                                key,
+                                                0))));
         fromCtx(ctx -> null);
         assertThat(rebalanceStatus(bucket)).isEqualTo(RebalanceStatus.REBALANCING);
         timeoutRebalanceTask(key);
@@ -1256,7 +1259,8 @@ class CoordinatorRebalanceTest extends CoordinatorEventProcessorTestBase {
                         current.leader(),
                         current.leaderEpoch(),
                         current.bucketEpoch() - 1,
-                        rebalanceExecutionKey(tableBucket));
+                        rebalanceExecutionKey(tableBucket),
+                        0);
         notifyLeaderResponse(tableBucket, current.leader(), staleContext);
         assertThat(hasInProgressRebalance()).isTrue();
 
@@ -1266,7 +1270,8 @@ class CoordinatorRebalanceTest extends CoordinatorEventProcessorTestBase {
                         current.leader(),
                         current.leaderEpoch(),
                         current.bucketEpoch(),
-                        new RebalanceExecutionKey("old-rebalance", tableBucket));
+                        new RebalanceExecutionKey("old-rebalance", tableBucket),
+                        0);
         notifyLeaderResponse(tableBucket, current.leader(), oldAttemptContext);
         assertThat(hasInProgressRebalance()).isTrue();
 
@@ -1276,7 +1281,8 @@ class CoordinatorRebalanceTest extends CoordinatorEventProcessorTestBase {
                         current.leader(),
                         current.leaderEpoch(),
                         current.bucketEpoch(),
-                        rebalanceExecutionKey(tableBucket));
+                        rebalanceExecutionKey(tableBucket),
+                        0);
         notifyLeaderResponse(tableBucket, current.leader(), currentContext);
         retry(Duration.ofMinutes(1), () -> assertThat(hasInProgressRebalance()).isFalse());
         drainPendingNotifyTriggers(pendingResponses);

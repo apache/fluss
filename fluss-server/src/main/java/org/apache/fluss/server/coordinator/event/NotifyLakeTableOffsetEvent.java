@@ -21,18 +21,27 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
 
 import java.util.Map;
+import java.util.Set;
 
 /** An event for notify lake table offset to local tablet servers. */
 public class NotifyLakeTableOffsetEvent implements CoordinatorEvent {
 
     private final Map<Long, LakeTableSnapshot> lakeTableSnapshots;
     private final Map<Long, Map<TableBucket, Long>> tableMaxTieredTimestamps;
+    private final Set<Long> snapshotCommitTableIds;
 
     public NotifyLakeTableOffsetEvent(
             Map<Long, LakeTableSnapshot> lakeTableSnapshots,
-            Map<Long, Map<TableBucket, Long>> tableMaxTieredTimestamps) {
+            Map<Long, Map<TableBucket, Long>> tableMaxTieredTimestamps,
+            Set<Long> snapshotCommitTableIds) {
         this.lakeTableSnapshots = lakeTableSnapshots;
         this.tableMaxTieredTimestamps = tableMaxTieredTimestamps;
+        this.snapshotCommitTableIds = snapshotCommitTableIds;
+    }
+
+    /** Tables whose commit was attempted, including commits with an uncertain outcome. */
+    public Set<Long> getSnapshotCommitTableIds() {
+        return snapshotCommitTableIds;
     }
 
     public Map<Long, LakeTableSnapshot> getLakeTableSnapshots() {

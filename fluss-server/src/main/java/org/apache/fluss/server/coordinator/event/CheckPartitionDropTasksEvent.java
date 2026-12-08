@@ -17,5 +17,5 @@
 
 package org.apache.fluss.server.coordinator.event;
 
-/** Reconciles durable lake-aware partition deletion tasks on the coordinator event thread. */
+/** Checks whether frozen partitions can be deleted after their data has been tiered. */
 public final class CheckPartitionDropTasksEvent implements CoordinatorEvent {}

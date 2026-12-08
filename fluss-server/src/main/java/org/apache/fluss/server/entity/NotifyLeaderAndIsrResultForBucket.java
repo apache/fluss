@@ -22,30 +22,39 @@ import org.apache.fluss.rpc.entity.ResultForBucket;
 import org.apache.fluss.rpc.messages.NotifyLeaderAndIsrRequest;
 import org.apache.fluss.rpc.protocol.ApiError;
 
-/**
- * The result of notify bucket leader and lsr for a bucket in request {@link
- * NotifyLeaderAndIsrRequest} with delete = true.
- */
+import javax.annotation.Nullable;
+
+/** The result of {@link NotifyLeaderAndIsrRequest} for one bucket. */
 public class NotifyLeaderAndIsrResultForBucket extends ResultForBucket {
 
-    private final boolean safeToDrop;
+    private final @Nullable Long frozenLogEndOffset;
+    private final boolean hasUnloggedBase;
 
     public NotifyLeaderAndIsrResultForBucket(TableBucket tableBucket) {
-        this(tableBucket, false);
+        this(tableBucket, null, false);
     }
 
-    public NotifyLeaderAndIsrResultForBucket(TableBucket tableBucket, boolean safeToDrop) {
+    /** Creates a result with the frozen leader's log boundary when its log covers all data. */
+    public NotifyLeaderAndIsrResultForBucket(
+            TableBucket tableBucket, @Nullable Long frozenLogEndOffset, boolean hasUnloggedBase) {
         super(tableBucket);
-        this.safeToDrop = safeToDrop;
-    }
-
-    /** Whether the current frozen leader confirmed committed lake coverage. */
-    public boolean isSafeToDrop() {
-        return safeToDrop;
+        this.frozenLogEndOffset = frozenLogEndOffset;
+        this.hasUnloggedBase = hasUnloggedBase;
     }
 
     public NotifyLeaderAndIsrResultForBucket(TableBucket tableBucket, ApiError error) {
         super(tableBucket, error);
-        this.safeToDrop = false;
+        this.frozenLogEndOffset = null;
+        this.hasUnloggedBase = false;
+    }
+
+    /** Returns the exclusive frozen log boundary, or null if unavailable. */
+    public @Nullable Long getFrozenLogEndOffset() {
+        return frozenLogEndOffset;
+    }
+
+    /** Whether a base snapshot contains data that cannot be covered by the log boundary. */
+    public boolean hasUnloggedBase() {
+        return hasUnloggedBase;
     }
 }

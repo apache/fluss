@@ -64,6 +64,7 @@ import org.apache.fluss.server.SequenceIDCounter;
 import org.apache.fluss.server.TabletManagerBase.TabletType;
 import org.apache.fluss.server.coordinator.CoordinatorContext;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
+import org.apache.fluss.server.entity.NotifyLeaderAndIsrResultForBucket;
 import org.apache.fluss.server.kv.KvManager;
 import org.apache.fluss.server.kv.KvRecoverHelper;
 import org.apache.fluss.server.kv.KvStateLookupResult;
@@ -517,10 +518,6 @@ public final class Replica {
     }
 
     public void makeLeader(NotifyLeaderAndIsrData data) throws IOException {
-        makeLeader(data, false);
-    }
-
-    void makeLeader(NotifyLeaderAndIsrData data, boolean frozen) throws IOException {
         boolean leaderHWIncremented =
                 inWriteLock(
                         leaderIsrUpdateLock,
@@ -556,7 +553,7 @@ public final class Replica {
                                 leaderEpoch = requestLeaderEpoch;
                                 // The write fence is monotonic and must never be cleared by a later
                                 // or duplicate leader notification.
-                                this.frozen |= frozen || data.isFrozen();
+                                this.frozen |= data.isFrozen();
                                 if (recovery != null && recovery.snapshot.isPresent()) {
                                     CompletedSnapshot base = recovery.snapshot.get();
                                     hasUnloggedBase |=
@@ -584,7 +581,7 @@ public final class Replica {
                                         tableBucket);
                             } else if (requestLeaderEpoch == leaderEpoch) {
                                 // Also restore the fence when replaying the current leader state.
-                                this.frozen |= frozen || data.isFrozen();
+                                this.frozen |= data.isFrozen();
                                 LOG.info(
                                         "Skipped the become-leader state change for bucket {} since "
                                                 + "it's already the leader with leader epoch {}",
@@ -1559,35 +1556,21 @@ public final class Replica {
         }
     }
 
-    /** Returns whether this frozen leader's entire log is committed to the data lake. */
-    boolean isSafeToDrop() {
-        if (!frozen) {
-            return false;
-        }
+    /** Reports the boundary after freezing has stopped local writes. */
+    NotifyLeaderAndIsrResultForBucket getFreezeResult() {
         return inReadLock(
                 leaderIsrUpdateLock,
-                () ->
-                        frozen
-                                && isLeader()
-                                && tableBucket.getPartitionId() != null
-                                && !isHistoricalPartition()
-                                && !hasUnloggedBase
-                                && (logTablet.localLogEndOffset() == 0
-                                        || logTablet.getLakeLogEndOffset()
-                                                >= logTablet.localLogEndOffset()));
-    }
-
-    /** Applies repaired lake progress only while the captured frozen leader remains current. */
-    boolean applyFrozenLakeProgress(int expectedLeaderEpoch, long snapshotId, long offset) {
-        return inWriteLock(
-                leaderIsrUpdateLock,
                 () -> {
-                    if (!frozen || !isLeader() || leaderEpoch != expectedLeaderEpoch) {
-                        return false;
+                    if (!frozen
+                            || !isLeader()
+                            || tableBucket.getPartitionId() == null
+                            || isHistoricalPartition()) {
+                        return new NotifyLeaderAndIsrResultForBucket(tableBucket);
                     }
-                    logTablet.updateLakeTableSnapshotId(snapshotId);
-                    logTablet.updateLakeLogEndOffset(offset);
-                    return true;
+                    return new NotifyLeaderAndIsrResultForBucket(
+                            tableBucket,
+                            hasUnloggedBase ? null : logTablet.localLogEndOffset(),
+                            hasUnloggedBase);
                 });
     }
 

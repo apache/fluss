@@ -59,7 +59,7 @@ class FrozenPartitionLeaderRecoveryITCase {
                     .build();
 
     @Test
-    void testPromotedFollowerRestoresFrozenFenceFromPartitionRegistration() throws Exception {
+    void testCoordinatorRestoresFrozenFenceBeforePromotingFollower() throws Exception {
         TablePath tablePath = TablePath.of("frozen_partition_recovery", "log_table");
         TableDescriptor tableDescriptor =
                 TableDescriptor.builder()
@@ -94,6 +94,17 @@ class FrozenPartitionLeaderRecoveryITCase {
                         Duration.ofMinutes(3),
                         "Partition replicas did not join the ISR");
         int oldLeader = initialLeaderAndIsr.leader();
+        int follower =
+                initialLeaderAndIsr.isr().stream().filter(id -> id != oldLeader).findFirst().get();
+        Replica oldLeaderReplica = FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(tableBucket);
+        Replica followerReplica =
+                FLUSS_CLUSTER_EXTENSION.waitAndGetFollowerReplica(tableBucket, follower);
+        oldLeaderReplica.appendRecordsToLeader(genMemoryLogRecordsByObject(DATA1), 1);
+        long endOffset = oldLeaderReplica.getLocalLogEndOffset();
+        waitUntil(
+                () -> followerReplica.getLocalLogEndOffset() >= endOffset,
+                Duration.ofMinutes(1),
+                "Follower did not replicate the records before failover");
 
         assertThat(
                         zooKeeperClient.markPartitionFrozen(
@@ -105,7 +116,9 @@ class FrozenPartitionLeaderRecoveryITCase {
                                 zooKeeperClient.getCurrentEpoch().getCoordinatorEpochZkVersion()))
                 .hasValueSatisfying(registration -> assertThat(registration.isFrozen()).isTrue());
 
+        FLUSS_CLUSTER_EXTENSION.stopCoordinatorServer();
         FLUSS_CLUSTER_EXTENSION.stopTabletServer(oldLeader);
+        FLUSS_CLUSTER_EXTENSION.startCoordinatorServer();
         try {
             LeaderAndIsr promotedLeaderAndIsr =
                     waitValue(
@@ -134,7 +147,7 @@ class FrozenPartitionLeaderRecoveryITCase {
     }
 
     @Test
-    void testPromotedLeaderReportsAlreadyCommittedLakeDataWithoutAnotherCommit() throws Exception {
+    void testCoordinatorUsesAlreadyCommittedLakeProgressAfterLeaderChange() throws Exception {
         TablePath path = TablePath.of("frozen_partition_recovery", "lake_table");
         TableDescriptor descriptor =
                 TableDescriptor.builder()
@@ -175,7 +188,7 @@ class FrozenPartitionLeaderRecoveryITCase {
                 .setMaxTimestamp(0L);
         FLUSS_CLUSTER_EXTENSION.newCoordinatorClient().commitLakeTableSnapshot(commit).get();
         // Persist the fence without sending a freeze RPC to the current leader.
-        // Only the promoted follower can restore it and report readiness.
+        // The coordinator must compare the promoted leader's boundary with this snapshot.
         assertThat(
                         zk.markPartitionFrozen(
                                 path,
@@ -186,13 +199,13 @@ class FrozenPartitionLeaderRecoveryITCase {
                                 zk.getCurrentEpoch().getCoordinatorEpochZkVersion()))
                 .isPresent();
         FLUSS_CLUSTER_EXTENSION.stopCoordinatorServer();
-        FLUSS_CLUSTER_EXTENSION.startCoordinatorServer();
         FLUSS_CLUSTER_EXTENSION.stopTabletServer(initial.leader());
+        FLUSS_CLUSTER_EXTENSION.startCoordinatorServer();
         try {
             waitUntil(
                     () -> !zk.getPartition(path, "2024").isPresent(),
                     Duration.ofMinutes(3),
-                    "Promoted leader did not report the frozen bucket as fully tiered");
+                    "Coordinator did not delete the frozen partition using the existing snapshot");
         } finally {
             FLUSS_CLUSTER_EXTENSION.startTabletServer(initial.leader());
         }

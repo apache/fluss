@@ -20,6 +20,7 @@ package org.apache.fluss.server.coordinator;
 import org.apache.fluss.config.AutoPartitionTimeUnit;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.TableBucket;
@@ -34,7 +35,9 @@ import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.server.testutils.RpcMessageTestUtils;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
+import org.apache.fluss.server.zk.data.lake.LakeTableHelper;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
+import org.apache.fluss.utils.json.TableBucketOffsets;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
@@ -53,8 +56,10 @@ import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitValue;
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Tests recovery of an in-progress lake-aware partition drop after Coordinator failover. */
-class LakeAwarePartitionDropCoordinatorFailoverITCase {
+/**
+ * Tests recovery of a frozen partition that is waiting to be deleted after Coordinator failover.
+ */
+class PartitionRetentionCoordinatorFailoverITCase {
 
     private static final DateTimeFormatter PARTITION_FORMAT =
             DateTimeFormatter.ofPattern("yyyyMMddHH");
@@ -68,7 +73,7 @@ class LakeAwarePartitionDropCoordinatorFailoverITCase {
 
     @Test
     void testCoordinatorFailoverRestoresTaskAndFinishesDrop() throws Exception {
-        TablePath tablePath = TablePath.of("lake_aware_drop_recovery", "log_table");
+        TablePath tablePath = TablePath.of("partition_retention_recovery", "log_table");
         TableDescriptor tableDescriptor =
                 TableDescriptor.builder()
                         .schema(DATA1_SCHEMA)
@@ -154,21 +159,16 @@ class LakeAwarePartitionDropCoordinatorFailoverITCase {
         commitLakeSnapshot(tableId, tableBucket, 1L, frozenOffset - 1);
         waitUntilLakeOffset(tableId, tableBucket, frozenOffset - 1);
 
-        // Allow repeated TS reports after coordinator recovery. A lake offset below the frozen
-        // log end must never make the replica report completed lake tiering.
-        FLUSS_CLUSTER_EXTENSION
-                .getCoordinatorServer()
-                .getCoordinatorEventProcessor()
-                .getCoordinatorEventManager()
-                .put(new org.apache.fluss.server.coordinator.event.CheckPartitionDropTasksEvent());
+        // Committed progress below the acknowledged boundary cannot authorize deletion.
         assertThat(zooKeeperClient.getPartition(tablePath, expiredPartition)).isPresent();
 
-        commitLakeSnapshot(tableId, tableBucket, 2L, frozenOffset);
+        // V2 can commit only the snapshot metadata, with no inline bucket offsets.
+        commitLakeSnapshotV2(tablePath, tableBucket, frozenOffset);
         waitUntilLakeOffset(tableId, tableBucket, frozenOffset);
         waitUntil(
                 () -> !zooKeeperClient.getPartition(tablePath, expiredPartition).isPresent(),
                 Duration.ofMinutes(3),
-                "Recovered lake-aware drop did not delete the fully tiered partition");
+                "Retention did not delete the fully tiered partition after Coordinator failover");
     }
 
     private static Configuration clusterConfiguration() {
@@ -208,5 +208,24 @@ class LakeAwarePartitionDropCoordinatorFailoverITCase {
                 },
                 Duration.ofMinutes(3),
                 "Lake snapshot offset was not committed");
+    }
+
+    private static void commitLakeSnapshotV2(
+            TablePath tablePath, TableBucket bucket, long logEndOffset) throws Exception {
+        long tableId = bucket.getTableId();
+        ZooKeeperClient zk = FLUSS_CLUSTER_EXTENSION.getZooKeeperClient();
+        FsPath offsetsFile =
+                new LakeTableHelper(zk)
+                        .storeLakeTableOffsetsFile(
+                                zk.getTable(tablePath).get().remoteDataDir,
+                                tablePath,
+                                new TableBucketOffsets(
+                                        tableId, Collections.singletonMap(bucket, logEndOffset)));
+        CommitLakeTableSnapshotRequest request = new CommitLakeTableSnapshotRequest();
+        request.addLakeTableSnapshotMetadata()
+                .setTableId(tableId)
+                .setSnapshotId(2L)
+                .setTieredBucketOffsetsFilePath(offsetsFile.toString());
+        FLUSS_CLUSTER_EXTENSION.newCoordinatorClient().commitLakeTableSnapshot(request).get();
     }
 }

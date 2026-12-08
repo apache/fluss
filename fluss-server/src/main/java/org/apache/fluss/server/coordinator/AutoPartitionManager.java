@@ -97,7 +97,7 @@ public class AutoPartitionManager implements AutoCloseable {
     private final RemoteDirDynamicLoader remoteDirDynamicLoader;
     private final ReplicaCapacityController replicaCapacityController;
     private final Clock clock;
-    private volatile @Nullable LakeAwarePartitionDropManager lakeAwarePartitionDropManager;
+    private volatile @Nullable PartitionRetentionManager partitionRetentionManager;
 
     private final long periodicInterval;
     private final AtomicBoolean isClosed = new AtomicBoolean(false);
@@ -671,9 +671,9 @@ public class AutoPartitionManager implements AutoCloseable {
             dropIterator = entry.getValue().iterator();
         }
 
-        if (lakeAwarePartitionDropManager != null) {
+        if (partitionRetentionManager != null) {
             dropIterator.forEachRemaining(
-                    name -> lakeAwarePartitionDropManager.tryDrop(tableInfo, name));
+                    name -> partitionRetentionManager.tryDrop(tableInfo, name));
             return;
         }
         boolean deletionFailed = false;
@@ -682,7 +682,7 @@ public class AutoPartitionManager implements AutoCloseable {
             try {
                 checkState(
                         !tableInfo.getTableConfig().isDataLakeEnabled(),
-                        "Lake-aware partition drop manager is required for lake tables.");
+                        "Partition retention requires a manager to wait for lake tiering.");
                 metadataManager.dropPartition(
                         tableInfo,
                         ResolvedPartitionSpec.fromPartitionName(partitionKeys, partitionName),
@@ -743,8 +743,8 @@ public class AutoPartitionManager implements AutoCloseable {
                 });
     }
 
-    void setLakeAwarePartitionDropManager(LakeAwarePartitionDropManager manager) {
-        this.lakeAwarePartitionDropManager = manager;
+    void setPartitionRetentionManager(PartitionRetentionManager manager) {
+        this.partitionRetentionManager = manager;
     }
 
     boolean isExpired(TableInfo table, String partitionName) {

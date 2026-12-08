@@ -215,9 +215,9 @@ public class CoordinatorChannelManager {
     public void sendBucketLeaderAndIsrRequest(
             int receiveServerId,
             NotifyLeaderAndIsrRequest notifyLeaderAndIsrRequest,
+            boolean partitionDropCheck,
             BiConsumer<NotifyLeaderAndIsrResponse, ? super Throwable> responseConsumer) {
-        if (notifyLeaderAndIsrRequest.getNotifyBucketsLeaderReqsList().stream()
-                .anyMatch(bucket -> bucket.hasFrozen() && bucket.isFrozen())) {
+        if (partitionDropCheck) {
             boolean enqueued =
                     enqueueRequest(
                             receiveServerId,
