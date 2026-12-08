@@ -144,7 +144,7 @@ Separate target usernames with semicolons and service accounts with commas. The 
 Grants apply only to the configured listener and are validated at server startup. Dynamic updates to `security.sasl.plain.credentials` affect authentication on new connections. Use TLS to protect the service account password in transit.
 
 ## mTLS
-With mutual TLS (mTLS), the client presents an X.509 certificate during the TLS handshake. The server validates the certificate against its truststore and derives the principal from the distinguished name (DN) of the certificate subject. The client sends no password.
+With mutual TLS (mTLS), the client presents an X.509 certificate during the TLS handshake. The server validates the certificate against the certificates it trusts and derives the principal from the distinguished name (DN) of the certificate subject. The client sends no password.
 
 A listener uses mTLS when its `security.protocol.map` entry is `mTLS`. Such a listener must also be listed in `security.ssl.enabled.listeners`. The server then requires a client certificate on that listener and rejects a client without one.
 
@@ -155,10 +155,13 @@ A listener uses mTLS when its `security.protocol.map` entry is `mTLS`. Such a li
 | security.ssl.enabled.listeners        | List   | (none)        | Listener names with TLS enabled. Every `mTLS` listener must be in this list.                                                                  |
 | security.ssl.keystore.path            | String | (none)        | Keystore with the private key and certificate of the server.                                                                                  |
 | security.ssl.keystore.password        | String | (none)        | The password of the server keystore.                                                                                                          |
-| security.ssl.truststore.path          | String | (none)        | Truststore with the certificates the server trusts. Required for `mTLS` listeners. The server accepts only client certificates it can verify with this truststore. |
+| security.ssl.truststore.path          | String | (none)        | Truststore with the certificates the server trusts. Required for `mTLS` listeners, unless `security.ssl.ca.path` is set. The server accepts only client certificates it can verify with this truststore. |
 | security.ssl.truststore.password      | String | (none)        | The password of the server truststore.                                                                                                        |
+| security.ssl.certificate.path         | String | (none)        | PEM file with the certificate chain of the server. See [PEM Files](#pem-files).                                                               |
+| security.ssl.key.path                 | String | (none)        | PEM file with the unencrypted RSA or EC private key of the server, in PKCS#8 format. See [PEM Files](#pem-files).                             |
+| security.ssl.ca.path                  | String | (none)        | PEM file with the CA certificates the server trusts. See [PEM Files](#pem-files).                                                             |
 | security.ssl.principal.mapping.rules  | String | DEFAULT       | Rules that map the DN of a client certificate to a principal name. See [Principal Mapping Rules](#principal-mapping-rules).                    |
-| security.ssl.reload.interval          | Duration | 5 min       | The interval to check the keystore and truststore files of the server for changes. `0 ms` disables the periodic check. See [Certificate Rotation](#certificate-rotation). |
+| security.ssl.reload.interval          | Duration | 5 min       | The interval to check the key and trust files of the server for changes. `0 ms` disables the periodic check. See [Certificate Rotation](#certificate-rotation). |
 
 ### Principal Mapping Rules
 The server reads the DN in the RFC 2253 form, for example `CN=alice,OU=Engineering,O=Example`. It applies the rules in `security.ssl.principal.mapping.rules` in order and uses the first rule that matches. The principal type is always `User`.
@@ -187,11 +190,14 @@ A name may contain commas and colons, e.g. `User:spiffe://example.org/fluss`. A 
 |-----------------------------------------|---------|---------------|-----------------------------------------------------------------------------------------------------|
 | client.security.protocol                | String  | PLAINTEXT     | Set to `mTLS`.                                                                                      |
 | client.security.ssl.enabled             | Boolean | false         | Must be `true` for `mTLS`.                                                                          |
-| client.security.ssl.keystore.path       | String  | (none)        | Keystore with the private key and certificate of the client. Required for `mTLS`.                   |
+| client.security.ssl.keystore.path       | String  | (none)        | Keystore with the private key and certificate of the client. Required for `mTLS`, unless `client.security.ssl.certificate.path` is set. |
 | client.security.ssl.keystore.password   | String  | (none)        | The password of the client keystore.                                                                |
-| client.security.ssl.truststore.path     | String  | (none)        | Truststore with the certificates the client trusts. If unset, the JVM default truststore is used. |
+| client.security.ssl.truststore.path     | String  | (none)        | Truststore with the certificates the client trusts. If neither this nor `client.security.ssl.ca.path` is set, the JVM default truststore is used. |
 | client.security.ssl.truststore.password | String  | (none)        | The password of the client truststore.                                                              |
-| client.security.ssl.reload.interval     | Duration | 5 min        | The interval to check the keystore and truststore files of the client for changes. `0 ms` disables the periodic check. See [Certificate Rotation](#certificate-rotation). |
+| client.security.ssl.certificate.path    | String  | (none)        | PEM file with the certificate chain of the client. See [PEM Files](#pem-files).                     |
+| client.security.ssl.key.path            | String  | (none)        | PEM file with the unencrypted RSA or EC private key of the client, in PKCS#8 format. See [PEM Files](#pem-files). |
+| client.security.ssl.ca.path             | String  | (none)        | PEM file with the CA certificates the client trusts. See [PEM Files](#pem-files).                   |
+| client.security.ssl.reload.interval     | Duration | 5 min        | The interval to check the key and trust files of the client for changes. `0 ms` disables the periodic check. See [Certificate Rotation](#certificate-rotation). |
 
 The client certificate must allow TLS client authentication. If it has an extended key usage (EKU) extension, the extension must include `clientAuth`. Otherwise the server rejects the TLS handshake, and the client fails without a retry.
 
@@ -224,29 +230,71 @@ CREATE CATALOG fluss_catalog WITH (
 );
 ```
 
+### PEM Files
+Instead of a keystore and a truststore, servers and clients can read PEM files. These are the files that tools such as `openssl` and cert-manager write, and that a Kubernetes TLS Secret holds as `tls.crt`, `tls.key` and `ca.crt` files.
+
+| PEM file                        | Replaces                         | Content                                                                                |
+|---------------------------------|----------------------------------|----------------------------------------------------------------------------------------|
+| `security.ssl.certificate.path` | `security.ssl.keystore.path`     | The certificate, followed by the intermediate CA certificates, if any.                 |
+| `security.ssl.key.path`         | `security.ssl.keystore.path`     | The unencrypted RSA or EC private key of the certificate, in PKCS#8 format (`BEGIN PRIVATE KEY`). |
+| `security.ssl.ca.path`          | `security.ssl.truststore.path`   | The CA certificates to trust.                                                          |
+
+The client options are the same with the `client.` prefix.
+
+The certificate and the key file must be set together. Setting a PEM option together with the keystore or truststore options fails at startup. The certificate and the trusted CA certificates are configured separately, so you can combine a keystore with a PEM CA file, or PEM certificate and key files with a truststore.
+
+The key file must hold one unencrypted PKCS#8 key, and the key must be RSA or EC. Other key types, such as Ed25519, are not supported. The server or client fails at startup with a PKCS#1, SEC1 or encrypted key. Convert such a key with:
+
+```bash
+openssl pkcs8 -topk8 -nocrypt -in tls.key -out tls-pkcs8.key
+```
+
+For example, cert-manager writes PKCS#1 keys by default. Set `privateKey.encoding: PKCS8` on the Certificate to get a PKCS#8 key:
+
+```yaml title="cert-manager Certificate"
+spec:
+  secretName: fluss-server-tls
+  privateKey:
+    encoding: PKCS8
+```
+
+Then the server can use the mounted Secret as it is:
+
+```yaml title="conf/server.yaml"
+security.ssl.enabled.listeners: CLIENT
+security.protocol.map: CLIENT:mTLS
+security.ssl.certificate.path: /etc/fluss/tls/tls.crt
+security.ssl.key.path: /etc/fluss/tls/tls.key
+security.ssl.ca.path: /etc/fluss/tls/ca.crt
+```
+
 ### mTLS on the Internal Listener
-Servers connect to each other over the internal listener with the `client.security.*` options of their own `conf/server.yaml`. If the internal listener uses mTLS, each server needs `client.security.protocol: mTLS`, `client.security.ssl.enabled: true`, and a client keystore in `client.security.ssl.keystore.*`. The server truststore must accept the certificate in that keystore. A server fails to start if `client.security.protocol` differs from the authentication protocol of its internal listener.
+Servers connect to each other over the internal listener with the `client.security.*` options of their own `conf/server.yaml`. If the internal listener uses mTLS, each server needs `client.security.protocol: mTLS`, `client.security.ssl.enabled: true`, and a client certificate, in `client.security.ssl.keystore.*` or in `client.security.ssl.certificate.path` and `client.security.ssl.key.path`. The server must trust that certificate. A server fails to start if `client.security.protocol` differs from the authentication protocol of its internal listener.
 
 The server skips ACL checks for every request on the internal listener. An mTLS internal listener therefore accepts only principals listed in `super.users`. Add the principal that the mapping rules derive from the server certificate, e.g. `super.users: User:admin;User:fluss-server`. The server rejects every other certificate on the internal listener, including one that an mTLS client listener accepts. If clients and servers share one listener, only super users can connect to it. Configure a separate client listener for regular users.
 
 A certificate that a server uses both as server certificate and as client certificate needs `serverAuth` and `clientAuth` in its EKU extension, if it has one.
 
 ### Certificate Rotation
-Servers and clients load new certificates without a restart. Replace the keystore or truststore file at the configured path. New connections then use the new file, and open connections keep their TLS session.
+Servers and clients load new certificates without a restart. Replace the key or trust file at the configured path. New connections then use the new file, and open connections keep their TLS session.
 
-Every `security.ssl.reload.interval` (server) or `client.security.ssl.reload.interval` (client), 5 minutes by default, a background thread compares the content of both files with the files it loaded last. When either file changed, it builds a new TLS context from them. Reading a file follows symbolic links. This detects an in-place rewrite, a file renamed over the path, and the symbolic link swap with which Kubernetes updates a mounted secret.
+Every `security.ssl.reload.interval` (server) or `client.security.ssl.reload.interval` (client), 5 minutes by default, a background thread compares the content of the configured files with the files it loaded last. When any file changed, it builds a new TLS context from them. Reading a file follows symbolic links. This detects an in-place rewrite, a file renamed over the path, and the symbolic link swap with which Kubernetes updates a mounted secret.
+
+On Kubernetes, mount the Secret as a volume without `subPath`. Kubernetes never updates a file mounted with `subPath`, so reloads never see the renewed certificate.
 
 Two events also trigger the check, at most once every 10 seconds:
 * A failed TLS handshake. The peer may already use a certificate that only the new files trust.
-* A new connection while the certificate in the keystore is close to expiry. The certificate counts as close to expiry from 7 days before it expires, or from the last quarter of its validity period if that is shorter.
+* A new connection while the certificate is close to expiry. The certificate counts as close to expiry from 7 days before it expires, or from the last quarter of its validity period if that is shorter.
 
 These checks also run with a reload interval of `0 ms`, which only turns off the periodic check.
 
 If the new files cannot be loaded, for example while they are only partly written, the server or client logs a warning and keeps using the previous certificates. The next check tries again. Each successful reload logs the subject, the serial number, and the expiry of the old and the new certificate.
 
-Servers connect to each other with the `client.security.ssl.*` options of `conf/server.yaml`, so the same applies to the certificate in `client.security.ssl.keystore.path`. To replace a certificate that peers must trust, add the new certificate, or its certificate authority, to every truststore first. Replace the keystores once all servers and clients have loaded the new truststore, and remove the old certificate from the truststores last.
+With [PEM files](#pem-files), a check can read the new certificate file with the old key file, when it runs between the replacement of the two files. The key then does not belong to the certificate, so the server or client logs a warning, keeps the previous certificates, and loads both files at a later check.
 
-With an [mTLS internal listener](#mtls-on-the-internal-listener), the server checks new `security.ssl.*` files before it uses them: its internal listener must accept the certificate in `client.security.ssl.keystore.path`. If the new files fail this check, the server logs the warning with the reason and keeps using the previous certificates. Each later check tries the files again. The server loads them once the check passes, for example when the new truststore trusts the certificate in the client keystore. The order above avoids this state. The server does not run this check when only the `client.security.ssl.*` files change.
+Servers connect to each other with the `client.security.ssl.*` options of `conf/server.yaml`, so the same applies to the client certificate of a server. To replace a certificate that peers must trust, add the new certificate, or its certificate authority, to every truststore or CA file first. Replace the keystores, or the certificate and key files, once all servers and clients have loaded the new trusted certificates, and remove the old certificate from the truststores or CA files last.
+
+With an [mTLS internal listener](#mtls-on-the-internal-listener), the server checks new `security.ssl.*` files before it uses them: its internal listener must accept the client certificate of the server. If the new files fail this check, the server logs the warning with the reason and keeps using the previous certificates. Each later check tries the files again. The server loads them once the check passes, for example when the new truststore or CA file trusts the client certificate of the server. The order above avoids this state. The server does not run this check when only the `client.security.ssl.*` files change.
 
 Only the file contents are reloaded. A change to a password, a path, or any other option needs a restart.
 

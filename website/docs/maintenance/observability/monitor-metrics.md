@@ -309,7 +309,7 @@ The server reports these metrics for each listener in `security.ssl.enabled.list
     </tr>
     <tr>
       <td>certificateDaysToExpiry</td>
-      <td>The days until the server certificate that expires first in <code>security.ssl.keystore.path</code> expires, rounded up. A value of 0 or less means that the certificate has expired. The value follows a reloaded keystore.</td>
+      <td>The days until the server certificate expires, rounded up. The certificate comes from <code>security.ssl.keystore.path</code> or <code>security.ssl.certificate.path</code>. If the chain holds several certificates, the one that expires first counts. A value of 0 or less means that the certificate has expired. The value is updated when the server reloads its certificate.</td>
       <td>Gauge</td>
     </tr>
     <tr>
