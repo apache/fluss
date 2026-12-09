@@ -1,0 +1,128 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License. You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.fluss.metadata.kafka.partition;
+
+import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.metadata.kafka.partition.KafkaPartitionFunction.BoundCall;
+import org.apache.fluss.metadata.kafka.partition.KafkaPartitionFunction.Evaluator;
+import org.apache.fluss.metadata.kafka.partition.KafkaPartitionFunction.Type;
+import org.apache.fluss.types.DataType;
+import org.apache.fluss.types.DataTypeRoot;
+import org.apache.fluss.utils.PartitionUtils;
+
+import javax.annotation.Nullable;
+
+import java.time.ZoneId;
+import java.util.Collections;
+import java.util.List;
+import java.util.Objects;
+import java.util.stream.Collectors;
+
+/** A validated partition expression. Safe to retain and compile once per write plan. */
+@Internal
+public final class KafkaPartitionExpression {
+    private final @Nullable String name;
+    private final @Nullable Object literal;
+    private final List<KafkaPartitionExpression> args;
+    private final BoundCall call;
+    private final @Nullable ZoneId defaultZone;
+
+    KafkaPartitionExpression(
+            String name, List<KafkaPartitionExpression> args, BoundCall call, ZoneId defaultZone) {
+        this.name = name;
+        this.literal = null;
+        this.args = args;
+        this.call = call;
+        this.defaultZone = defaultZone;
+    }
+
+    KafkaPartitionExpression(@Nullable Object literal, Type type) {
+        this.name = null;
+        this.literal = literal;
+        this.args = Collections.emptyList();
+        this.call = new BoundCall(type, ignored -> record -> literal);
+        this.defaultZone = null;
+    }
+
+    /** Returns the inferred result type, independently of nullability. */
+    public Type type() {
+        return call.type;
+    }
+
+    /** Returns whether the argument was a literal, including the null literal. */
+    public boolean isLiteral() {
+        return name == null;
+    }
+
+    /** Returns the literal value, or null for a non-literal or the null literal. */
+    @Nullable
+    public Object literal() {
+        return literal;
+    }
+
+    /** Compiles this tree into a record evaluator. No parsing or reflection occurs per record. */
+    public Evaluator compile() {
+        return call.compile(
+                args.stream().map(KafkaPartitionExpression::compile).collect(Collectors.toList()));
+    }
+
+    boolean supports(DataType target) {
+        DataTypeRoot root = target.getTypeRoot();
+        switch (type()) {
+            case NULL:
+            case CHAR:
+            case STRING:
+                return PartitionUtils.PARTITION_KEY_SUPPORTED_TYPES.contains(root);
+            case BINARY:
+            case BYTES:
+                return root == DataTypeRoot.BYTES || root == DataTypeRoot.BINARY;
+            case INT:
+                return root == DataTypeRoot.INTEGER
+                        || root == DataTypeRoot.BIGINT
+                        || root == DataTypeRoot.STRING
+                        || root == DataTypeRoot.CHAR
+                        || root == DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE;
+            case BIGINT:
+                return root == DataTypeRoot.BIGINT
+                        || root == DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE;
+            case DATE:
+                return root == DataTypeRoot.DATE;
+            default:
+                return type().name().equals(root.name())
+                        && PartitionUtils.PARTITION_KEY_SUPPORTED_TYPES.contains(root);
+        }
+    }
+
+    @Override
+    public boolean equals(Object other) {
+        if (!(other instanceof KafkaPartitionExpression)) {
+            return false;
+        }
+        KafkaPartitionExpression that = (KafkaPartitionExpression) other;
+        return Objects.equals(name, that.name)
+                && Objects.equals(literal, that.literal)
+                && args.equals(that.args)
+                && type() == that.type()
+                && Objects.equals(defaultZone, that.defaultZone);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(name, literal, args, type(), defaultZone);
+    }
+}

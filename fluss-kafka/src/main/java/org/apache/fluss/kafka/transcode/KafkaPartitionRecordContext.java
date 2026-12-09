@@ -18,11 +18,17 @@
 package org.apache.fluss.kafka.transcode;
 
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.Record;
+import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.RecordHeader;
 import org.apache.fluss.metadata.kafka.partition.KafkaRecordEvalContext;
 import org.apache.fluss.row.GenericRow;
 
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
+
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
 
 /** Record-local inputs for the shared partition evaluators. */
 @NotThreadSafe
@@ -58,5 +64,26 @@ final class KafkaPartitionRecordContext implements KafkaRecordEvalContext {
     @Override
     public long ingestionTime() {
         return ingestionTime;
+    }
+
+    @Override
+    public @Nullable String header(String name) {
+        List<RecordHeader> headers = record.headers();
+        for (int i = headers.size() - 1; i >= 0; i--) {
+            RecordHeader header = headers.get(i);
+            if (name.equals(header.name())) {
+                byte[] bytes = header.value();
+                return bytes == null ? null : decodeHeader(bytes, name);
+            }
+        }
+        return null;
+    }
+
+    private static String decodeHeader(byte[] bytes, String name) {
+        try {
+            return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
+        } catch (CharacterCodingException e) {
+            throw new KafkaRecordEncodingException("Malformed UTF-8 in Kafka header " + name, e);
+        }
     }
 }

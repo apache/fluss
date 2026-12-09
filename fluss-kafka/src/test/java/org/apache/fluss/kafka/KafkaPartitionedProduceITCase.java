@@ -60,6 +60,8 @@ import org.apache.kafka.common.requests.ProduceResponse;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -69,6 +71,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -230,9 +233,10 @@ class KafkaPartitionedProduceITCase {
         }
     }
 
-    @Test
-    void testMappedPartitionAndValueReadback() throws Exception {
-        TablePath path = TablePath.of(DATABASE, "mapped_parse_json");
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testMappedPartitionAndValueReadback(boolean useFunctions) throws Exception {
+        TablePath path = TablePath.of(DATABASE, "mapped_parse_json_" + useFunctions);
         TableDescriptor descriptor =
                 TableDescriptor.builder()
                         .schema(
@@ -248,7 +252,12 @@ class KafkaPartitionedProduceITCase {
                                                                                 "region",
                                                                                 DataTypes
                                                                                         .STRING())))))
-                                        .column("dt", DataTypes.BIGINT().copy(false))
+                                        .column(
+                                                "dt",
+                                                (useFunctions
+                                                                ? DataTypes.STRING()
+                                                                : DataTypes.BIGINT())
+                                                        .copy(false))
                                         .column("region", DataTypes.STRING().copy(false))
                                         .column("_kafka_key", DataTypes.BYTES())
                                         .column("source_key", DataTypes.BYTES().copy(false))
@@ -262,8 +271,16 @@ class KafkaPartitionedProduceITCase {
                         .property(
                                 ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_LAYOUT,
                                 KafkaValueConversionLayout.NESTED)
-                        .property("table.kafka.partition.dt.value", "metadata.timestamp")
-                        .property("table.kafka.partition.region.value", "_kafka_value.meta.region")
+                        .property(
+                                "table.kafka.partition.dt.value",
+                                useFunctions
+                                        ? "date_format(metadata.timestamp, 'yyyyMMdd')"
+                                        : "metadata.timestamp")
+                        .property(
+                                "table.kafka.partition.region.value",
+                                useFunctions
+                                        ? "lower(_kafka_value.meta.region)"
+                                        : "_kafka_value.meta.region")
                         .property("table.kafka.partition.source_key.value", "_kafka_key")
                         .build();
         try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
@@ -272,19 +289,21 @@ class KafkaPartitionedProduceITCase {
             admin.createDatabase(DATABASE, DatabaseDescriptor.EMPTY, true).get();
             admin.createTable(path, descriptor, false).get();
             long timestamp = 1704067200000L;
+            String day = useFunctions ? "20240101" : Long.toString(timestamp);
             List<String> regions = Arrays.asList("east", "west");
             Map<String, PartitionInfo> partitions = new HashMap<>();
             List<Future<RecordMetadata>> writes = new ArrayList<>();
             for (String region : regions) {
                 Map<String, String> spec = new HashMap<>();
-                spec.put("dt", Long.toString(timestamp));
+                spec.put("dt", day);
                 spec.put("region", region);
                 spec.put("source_key", "01");
                 partitions.put(region, createPartition(admin, path, new PartitionSpec(spec)));
             }
             for (String region : regions) {
+                String rawRegion = useFunctions ? region.toUpperCase(Locale.ROOT) : region;
                 byte[] payload =
-                        ("{\"seq\":7,\"meta\":{\"region\":\"" + region + "\"}}")
+                        ("{\"seq\":7,\"meta\":{\"region\":\"" + rawRegion + "\"}}")
                                 .getBytes(StandardCharsets.UTF_8);
                 writes.add(
                         producer.send(
@@ -304,12 +323,19 @@ class KafkaPartitionedProduceITCase {
                                 1,
                                 1,
                                 row -> {
-                                    assertThat(row.getLong(1)).isEqualTo(timestamp);
+                                    if (useFunctions) {
+                                        assertThat(row.getString(1).toString()).isEqualTo(day);
+                                    } else {
+                                        assertThat(row.getLong(1)).isEqualTo(timestamp);
+                                    }
                                     assertThat(row.getBytes(4)).containsExactly((byte) 1);
                                     InternalRow value = row.getRow(0, 2);
                                     assertThat(value.getInt(0)).isEqualTo(7);
                                     assertThat(value.getRow(1, 1).getString(0).toString())
-                                            .isEqualTo(region);
+                                            .isEqualTo(
+                                                    useFunctions
+                                                            ? region.toUpperCase(Locale.ROOT)
+                                                            : region);
                                     return row.getString(2).toString();
                                 });
                 assertThat(storedRegions).containsExactly(region);

@@ -629,13 +629,6 @@ class KafkaTableSchemaTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"date_format(metadata.timestamp, 'yyyyMMdd')", "'west'", "12", "null"})
-    void testPartitionMappingRejectsFunctionsAndLiterals(String mapping) {
-        assertThatThrownBy(() -> KafkaTableSchema.resolve(partitionMappingTable(mapping)))
-                .isInstanceOf(InvalidTableException.class);
-    }
-
-    @ParameterizedTest
     @ValueSource(strings = {"missing", "source.missing", "p"})
     void testPartitionMappingRejectsInvalidFieldReferences(String mapping) {
         assertThatThrownBy(() -> KafkaTableSchema.resolve(partitionMappingTable(mapping)))

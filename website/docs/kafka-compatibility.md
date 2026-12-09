@@ -132,7 +132,7 @@ Set these table properties with CREATE or ALTER TABLE.
 | `table.kafka.enabled` | Boolean | `false` | Enable Kafka mapping for the table. |
 | `table.kafka.convert.value.type` | Enum | `parse_json` | Convert values as `binary`, `string`, or `parse_json`. |
 | `table.kafka.convert.value.layout` | Enum | `flat` | JSON layout: `flat` maps top-level columns; `nested` maps fields in `_kafka_value ROW<...>`. Ignored for binary and string. |
-| `table.kafka.partition.<column>.value` | String | None | Source field that supplies the named partition column. |
+| `table.kafka.partition.<column>.value` | String | None | Expression that supplies the named partition column. Each property contains one expression. |
 | `table.kafka.convert.key.type` | Enum | None | Optional `binary` key conversion; requires `_kafka_key BYTES`. |
 
 Declare `_kafka_key BYTES` to store Kafka keys as bytes; `table.kafka.convert.key.type` can be
@@ -152,13 +152,15 @@ fields. An explicitly mapped partition column is excluded from the flat JSON pro
 
 ### Partition mappings
 
-Use one property per explicitly mapped partition column. For example, these Flink SQL options
-populate a BIGINT `dt` with the Kafka record timestamp in epoch milliseconds and a STRING
-`region` with a field from a nested JSON value.
+Use one property per explicitly mapped partition column. A BIGINT partition column can take the
+Kafka timestamp directly with `'table.kafka.partition.dt.value' = 'metadata.timestamp'`.
+For a STRING partition column, the following Flink SQL options format the timestamp as a date
+and derive a region from a Kafka header. The doubled quotes escape string literals inside a SQL
+property value.
 
 ```sql
-'table.kafka.partition.dt.value' = 'metadata.timestamp',
-'table.kafka.partition.region.value' = '_kafka_value.address.region'
+'table.kafka.partition.dt.value' = 'date_format(metadata.timestamp, ''yyyyMMdd'')',
+'table.kafka.partition.region.value' = 'lower(header(''x-region''))'
 ```
 
 | Source | Value |
@@ -166,15 +168,27 @@ populate a BIGINT `dt` with the Kafka record timestamp in epoch milliseconds and
 | `column`, `column.field`, `column.field.child` | A declared scalar field from the assembled row. Each intermediate field must be a ROW. Only non-partition columns may be referenced. |
 | `metadata.timestamp`, `metadata.ingestion_time` | Epoch milliseconds from the Kafka record or the server's batch preparation time. An absent record timestamp yields null. |
 | `metadata.partition` | Logical Kafka partition ID. |
+| `header('name')` | Strict UTF-8 text from the last header with that name. A missing header or null header value yields null. |
 
-Kafka record metadata is available even when the metadata column is omitted. To reference the
+Metadata and headers are available even when their system columns are omitted. To reference the
 record key, declare `_kafka_key BYTES` and use `_kafka_key`. In string or binary mode,
 `_kafka_value` reads the decoded scalar. With nested JSON, a reference such as
 `_kafka_value.address.region` reads the declared ROW field. A null intermediate ROW yields null.
 
-DDL validates the source field path and its compatibility with the target partition column.
-String sources use the target type's Fluss partition text format. A `BINARY(n)` target requires
-exactly `n` bytes.
+| Function | Result |
+|---|---|
+| `date_format(ts, 'pattern' [, 'zone'])` | Formats epoch milliseconds or a `TIMESTAMP_LTZ` as a string. |
+| `from_unixtime(seconds, 'pattern' [, 'zone'])` | Formats epoch seconds as a string. |
+| `to_date(ts [, 'zone'])` | Converts epoch milliseconds or a `TIMESTAMP_LTZ` to a DATE. |
+| `parse_timestamp(text, 'pattern' [, 'zone'])` | Parses text into epoch milliseconds. |
+| `lower(text)`, `upper(text)` | Converts text to lower or upper case. |
+
+Patterns and time zones must be string literals. Omitting the zone uses
+`table.auto-partition.time-zone` when configured and UTC otherwise. Expressions can nest function
+calls and use single-quoted strings, signed integer literals, and `null`. DDL checks field paths,
+argument types, and the assignment to the partition column. String results use the target type's
+Fluss partition text format. For example, `header('x-shard')` can populate an INT from the
+text `42`. A `BINARY(n)` target requires exactly `n` bytes.
 
 Create the target Fluss partitions before producing records. A null or invalid partition value,
 including the reserved value `__historical__`, fails the logical Kafka partition batch with

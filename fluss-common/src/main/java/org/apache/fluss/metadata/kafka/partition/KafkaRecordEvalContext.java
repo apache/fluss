@@ -38,4 +38,8 @@ public interface KafkaRecordEvalContext {
 
     /** Returns the assembled table row containing the decoded value and system columns. */
     InternalRow row();
+
+    /** Returns the last header of this name decoded as UTF-8, or null when absent. */
+    @Nullable
+    String header(String name);
 }

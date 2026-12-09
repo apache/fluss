@@ -24,7 +24,8 @@ import org.apache.fluss.config.KafkaValueConversionLayout;
 import org.apache.fluss.config.KafkaValueConversionType;
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.exception.InvalidTableException;
-import org.apache.fluss.metadata.kafka.partition.KafkaPartitionSource;
+import org.apache.fluss.metadata.kafka.partition.KafkaPartitionExpression;
+import org.apache.fluss.metadata.kafka.partition.KafkaPartitionFunctionRegistry;
 import org.apache.fluss.types.ArrayType;
 import org.apache.fluss.types.DataField;
 import org.apache.fluss.types.DataType;
@@ -35,6 +36,8 @@ import org.apache.fluss.types.StringType;
 
 import javax.annotation.Nullable;
 
+import java.time.DateTimeException;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -90,7 +93,7 @@ public final class KafkaTableSchema {
 
     private final RowType rowType;
     private final boolean partitioned;
-    private final Map<String, KafkaPartitionSource> partitionMappings;
+    private final Map<String, KafkaPartitionExpression> partitionMappings;
     private final KafkaValueConversionType valueConversionType;
     private final @Nullable KafkaValueConversionLayout valueConversionLayout;
     private final KafkaFieldProjection valueProjection;
@@ -102,7 +105,7 @@ public final class KafkaTableSchema {
     private KafkaTableSchema(
             RowType rowType,
             boolean partitioned,
-            Map<String, KafkaPartitionSource> partitionMappings,
+            Map<String, KafkaPartitionExpression> partitionMappings,
             KafkaValueConversionType valueConversionType,
             @Nullable KafkaValueConversionLayout valueConversionLayout,
             List<Integer> valuePositions,
@@ -147,12 +150,12 @@ public final class KafkaTableSchema {
         if (isEnabled(table)) {
             resolve(table);
         } else {
-            partitionReferences(table);
+            partitionExpressions(table);
         }
     }
 
-    private static Map<String, String> partitionReferences(TableDescriptor table) {
-        Map<String, String> references = new LinkedHashMap<>();
+    private static Map<String, String> partitionExpressions(TableDescriptor table) {
+        Map<String, String> expressions = new LinkedHashMap<>();
         String prefix = ConfigOptions.TABLE_KAFKA_PARTITION_PREFIX;
         String suffix = ConfigOptions.TABLE_KAFKA_PARTITION_VALUE_SUFFIX;
         table.getProperties()
@@ -180,10 +183,10 @@ public final class KafkaTableSchema {
                                                     + column
                                                     + "'.");
                                 }
-                                references.put(column, value);
+                                expressions.put(column, value);
                             }
                         });
-        return references;
+        return expressions;
     }
 
     private static void validateBucketCount(TableDescriptor table) {
@@ -199,20 +202,29 @@ public final class KafkaTableSchema {
         }
     }
 
-    private static Map<String, KafkaPartitionSource> resolveMappings(TableDescriptor table) {
-        Map<String, KafkaPartitionSource> mappings = new LinkedHashMap<>();
-        RowType rowType = table.getSchema().getRowType();
-        partitionReferences(table)
-                .forEach(
-                        (column, reference) ->
-                                mappings.put(
-                                        column,
-                                        KafkaPartitionSource.resolve(
-                                                reference,
-                                                rowType,
-                                                table.getPartitionKeys(),
-                                                column)));
-        return Collections.unmodifiableMap(mappings);
+    private static Map<String, KafkaPartitionExpression> resolveMappings(
+            TableDescriptor table, Configuration options, KafkaValueConversionType valueType) {
+        Map<String, String> expressions = partitionExpressions(table);
+        if (expressions.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        ZoneId zone;
+        try {
+            zone =
+                    ZoneId.of(
+                            options.getOptional(ConfigOptions.TABLE_AUTO_PARTITION_TIMEZONE)
+                                    .orElse("UTC"));
+        } catch (DateTimeException e) {
+            throw new InvalidTableException(
+                    "Invalid table.auto-partition.time-zone for Kafka partition mapping.", e);
+        }
+        return new KafkaPartitionFunctionRegistry()
+                .resolve(
+                        expressions,
+                        table.getPartitionKeys(),
+                        table.getSchema().getRowType(),
+                        valueType,
+                        zone);
     }
 
     /** Checks whether the canonical topic name satisfies Fluss and Kafka name restrictions. */
@@ -264,7 +276,8 @@ public final class KafkaTableSchema {
         }
 
         RowType rowType = table.getSchema().getRowType();
-        Map<String, KafkaPartitionSource> mappings = resolveMappings(table);
+        Map<String, KafkaPartitionExpression> mappings =
+                resolveMappings(table, options, valueConversionType);
         if (valueConversionLayout != KafkaValueConversionLayout.FLAT) {
             for (String key : table.getPartitionKeys()) {
                 if (!mappings.containsKey(key)) {
@@ -478,7 +491,7 @@ public final class KafkaTableSchema {
     }
 
     /** Returns the explicit mappings by partition column. Flat JSON projects the remaining keys. */
-    public Map<String, KafkaPartitionSource> partitionMappings() {
+    public Map<String, KafkaPartitionExpression> partitionMappings() {
         return partitionMappings;
     }
 
