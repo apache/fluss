@@ -58,8 +58,6 @@ const DEFAULT_LOOKUP_RETRY_BACKOFF_MS: u64 = 100;
 const DEFAULT_LOOKUP_RETRY_MAX_BACKOFF_MS: u64 = 1000;
 const DEFAULT_SECURITY_PROTOCOL: &str = "PLAINTEXT";
 const DEFAULT_SASL_MECHANISM: &str = "PLAIN";
-// Same option as Java `client.filesystem.security.token.renewal.backoff` (default 1h there),
-// keeping the fixed 30-second retry delay the Rust client previously used.
 const DEFAULT_FILESYSTEM_SECURITY_TOKEN_RENEWAL_BACKOFF_MS: u64 = 30_000;
 
 /// Bucket assigner strategy for tables without bucket keys.
@@ -234,14 +232,10 @@ pub struct Config {
     #[arg(long, default_value_t = DEFAULT_CONNECTION_MAX_IDLE_TIME_MS)]
     pub connection_max_idle_time_ms: u64,
 
-    /// How long to wait before retrying to obtain a new security token for the
-    /// filesystem after a failure. Same option as Java
-    /// `client.filesystem.security.token.renewal.backoff`, but keeps the Rust
-    /// client's fixed 30-second default instead of Java's 1 hour. While the
-    /// first token has not yet arrived, retries of retriable failures still
-    /// happen at most 5 seconds apart. Must be greater than zero: a zero
-    /// backoff would turn a fast-failing token fetch into a busy retry loop.
-    /// Default: 30000 (30 seconds).
+    /// Time in milliseconds to wait before retrying to obtain a new security
+    /// token for the filesystem after a failure. Must be greater than zero.
+    /// Default: 30000 (30 seconds), same option as Java
+    /// `client.filesystem.security.token.renewal.backoff` (1 hour there).
     #[arg(
         long,
         default_value_t = DEFAULT_FILESYSTEM_SECURITY_TOKEN_RENEWAL_BACKOFF_MS
@@ -533,8 +527,6 @@ impl Config {
         if self.remote_file_download_thread_num == 0 {
             return Err("remote_file_download_thread_num must be > 0".to_string());
         }
-        // The security token manager shares the remote file download subsystem, so its
-        // retry backoff is validated here as well.
         if self.filesystem_security_token_renewal_backoff_ms == 0 {
             return Err("filesystem_security_token_renewal_backoff_ms must be > 0".to_string());
         }
@@ -784,8 +776,6 @@ mod tests {
                 .filesystem_security_token_renewal_backoff_ms,
             60_000
         );
-        // 0 parses but is rejected by validation: a zero backoff would busy-loop
-        // the token refresh on fast-failing fetches.
         let config = parse(&["--filesystem-security-token-renewal-backoff-ms=0"]);
         assert_eq!(
             config.validate_scanner(),

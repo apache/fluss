@@ -221,13 +221,7 @@ impl SecurityTokenManager {
         }
     }
 
-    /// Sets how long to wait before retrying a failed token fetch, replacing the
-    /// 30-second default. Callers pass the client configuration's
-    /// `filesystem_security_token_renewal_backoff_ms`, which is validated to be
-    /// greater than zero; a zero backoff would turn a fast-failing fetch (e.g. no
-    /// available tablet server) into a busy retry loop. While the first token has
-    /// not yet arrived, retries of retriable failures are additionally capped at
-    /// `INITIAL_TOKEN_RETRY_BACKOFF`.
+    /// Sets the retry backoff for failed token fetches, replacing the 30-second default.
     pub fn with_renewal_retry_backoff(mut self, backoff: Duration) -> Self {
         self.renewal_retry_backoff = backoff;
         self
