@@ -420,6 +420,12 @@ pub struct PrefixLookupRequest {
     pub table_id: i64,
     #[prost(message, repeated, tag = "2")]
     pub buckets_req: ::prost::alloc::vec::Vec<PbPrefixLookupReqForBucket>,
+    /// Per-prefix positive candidate limit (v2). An absent limit means unbounded.
+    /// If any prefix in a bucket batch exceeds the limit, the entire bucket batch
+    /// returns LOOKUP_LIMIT_EXCEEDED with no partial results. Other buckets are
+    /// handled independently.
+    #[prost(int32, optional, tag = "3")]
+    pub max_candidates: ::core::option::Option<i32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PrefixLookupResponse {

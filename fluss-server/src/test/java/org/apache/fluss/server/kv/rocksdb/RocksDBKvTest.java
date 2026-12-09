@@ -20,6 +20,7 @@ package org.apache.fluss.server.kv.rocksdb;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.LookupLimitExceededException;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
@@ -56,6 +57,33 @@ import static org.mockito.Mockito.spy;
 
 /** Test for {@link org.apache.fluss.server.kv.rocksdb.RocksDBKv}. */
 class RocksDBKvTest {
+
+    @Test
+    void testBoundedPrefixLookup(@TempDir Path tempDir) throws Exception {
+        try (RocksDBKv kv = buildRocksDBKv(tempDir.toFile())) {
+            kv.put(new byte[] {1, 0}, new byte[] {10});
+            kv.put(new byte[] {1, 1}, new byte[] {11});
+            kv.put(new byte[] {2, 0}, new byte[] {20});
+            try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(new byte[] {3})) {
+                assertThat(lookup.readAll(1)).isEmpty();
+                assertThatThrownBy(() -> lookup.readAll(-1))
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessage("maxCandidates must be nonnegative.");
+            }
+            assertThat(kv.getResourceGuard().getLeaseCount()).isZero();
+            try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(new byte[] {1})) {
+                assertThat(lookup.readAll(2)).containsExactly(new byte[] {10}, new byte[] {11});
+                assertThatThrownBy(() -> lookup.readAll(1))
+                        .isInstanceOf(LookupLimitExceededException.class);
+            }
+            assertThat(kv.getResourceGuard().getLeaseCount()).isZero();
+            kv.put(new byte[] {1, 2}, new byte[] {12});
+            try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(new byte[] {1})) {
+                assertThat(lookup.readAll())
+                        .containsExactly(new byte[] {10}, new byte[] {11}, new byte[] {12});
+            }
+        }
+    }
 
     @Test
     void testRocksDbKv(@TempDir Path tempDir) throws Exception {
@@ -209,6 +237,13 @@ class RocksDBKvTest {
                 kv.put(key1, new byte[] {5});
                 kv.delete(key2);
                 kv.put(key4, new byte[] {4});
+                try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(prefix)) {
+                    assertThat(lookup.readAll(3))
+                            .containsExactly(new byte[] {5}, new byte[] {3}, new byte[] {4});
+                    assertThatThrownBy(() -> lookup.readAll(2))
+                            .isInstanceOf(LookupLimitExceededException.class);
+                }
+                assertThat(kv.getResourceGuard().getLeaseCount()).isZero();
                 try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(prefix)) {
                     assertThat(lookup.readAll())
                             .containsExactly(new byte[] {5}, new byte[] {3}, new byte[] {4});

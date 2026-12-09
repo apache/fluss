@@ -70,6 +70,7 @@ import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
 import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.LogOffsetOutOfRangeException;
 import org.apache.fluss.exception.LogStorageException;
+import org.apache.fluss.exception.LookupLimitExceededException;
 import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.exception.NoRebalanceInProgressException;
 import org.apache.fluss.exception.NonPrimaryKeyTableException;
@@ -343,7 +344,9 @@ public enum Errors {
     BULK_LOAD_TARGET_WITHDRAWN(
             86, "BulkLoad target has been withdrawn.", BulkLoadTargetWithdrawnException::new),
     BULK_LOAD_INCOMPLETE(
-            87, "BulkLoad transaction is incomplete.", BulkLoadIncompleteException::new);
+            87, "BulkLoad transaction is incomplete.", BulkLoadIncompleteException::new),
+    LOOKUP_LIMIT_EXCEEDED(
+            88, "The lookup candidate limit was exceeded.", LookupLimitExceededException::new);
 
     private static final Logger LOG = LoggerFactory.getLogger(Errors.class);
 
