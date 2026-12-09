@@ -27,16 +27,167 @@ import org.apache.fluss.types.variant.VariantUtil;
 
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Tests the lenient scalar cast contract, independently of Arrow storage. */
 class VariantCastsTest {
+    @ParameterizedTest
+    @CsvSource(
+            value = {
+                "0000-01-01 00:00:00 | 0000-01-01T00:00:00 | 0000-01-01T00:00:00",
+                "9999-12-31 23:59:59.999999999 | 9999-12-31T23:59:59.999999999 | 9999-12-31T23:59:59.999999999",
+                "+999999999-12-31 23:59:59 | NULL | NULL",
+                "-999999999-01-01 00:00:00 | NULL | NULL",
+                "+10000-01-01 00:00:00 | NULL | +10000-01-01T00:00:00",
+                "-0001-12-31 23:59:59.999999999 | NULL | -0001-12-31T23:59:59.999999999",
+                "9999-12-31 23:59:59-01:00 | NULL | +10000-01-01T00:59:59",
+                "0000-01-01 00:00:00+01:00 | NULL | -0001-12-31T23:00:00",
+                "+10000-01-01 00:59:59+01:00 | 9999-12-31T23:59:59 | 9999-12-31T23:59:59",
+                "0000-01-01 00:00:00+14:59 | NULL | -0001-12-31T09:01:00",
+                "-0001-12-31 09:00:59.999999999Z | NULL | NULL",
+                "9999-12-31 23:59:59.999999999-14:59 | NULL | +10000-01-01T14:58:59.999999999",
+                "+10000-01-01 14:59:00Z | NULL | NULL"
+            },
+            delimiter = '|',
+            nullValues = "NULL")
+    void testTimestampStringBoundaries(String text, String expectedNtz, String expectedLtz) {
+        assertTimestampBoundaries(Variant.ofString(text), expectedNtz, expectedLtz);
+    }
+
+    @ParameterizedTest
+    @CsvSource(
+            value = {
+                "-9223372036854775808 | NULL | NULL",
+                "9223372036854775807 | NULL | NULL",
+                "-62167219200000001 | NULL | -0001-12-31T23:59:59.999999",
+                "-62167219200000000 | 0000-01-01T00:00:00 | 0000-01-01T00:00:00",
+                "253402300799999999 | 9999-12-31T23:59:59.999999 | 9999-12-31T23:59:59.999999",
+                "253402300800000000 | NULL | +10000-01-01T00:00:00",
+                "-62167273140000001 | NULL | NULL",
+                "-62167273140000000 | NULL | -0001-12-31T09:01:00",
+                "253402354739999999 | NULL | +10000-01-01T14:58:59.999999",
+                "253402354740000000 | NULL | NULL"
+            },
+            delimiter = '|',
+            nullValues = "NULL")
+    void testNativeTimestampBoundaries(long micros, String expectedNtz, String expectedLtz) {
+        assertTimestampBoundaries(
+                primitive(VariantUtil.encodeTimestamp(micros)), expectedNtz, expectedLtz);
+        assertTimestampBoundaries(
+                primitive(VariantUtil.encodeTimestampNtz(micros)), expectedNtz, expectedLtz);
+    }
+
+    @ParameterizedTest
+    @CsvSource(
+            value = {
+                "-2147483648 | NULL",
+                "2147483647 | NULL",
+                "-719528 | 0000-01-01T00:00:00",
+                "2932896 | 9999-12-31T00:00:00"
+            },
+            delimiter = '|',
+            nullValues = "NULL")
+    void testDateTimestampBoundaries(int epochDay, String expected) {
+        assertTimestampBoundaries(primitive(VariantUtil.encodeDate(epochDay)), expected, expected);
+    }
+
+    private static void assertTimestampBoundaries(
+            Variant value, String expectedNtz, String expectedLtz) {
+        ChronoUnit[] units = {
+            ChronoUnit.SECONDS, ChronoUnit.MILLIS, ChronoUnit.MICROS, ChronoUnit.NANOS
+        };
+        for (int i = 0; i < units.length; i++) {
+            int precision = i * 3;
+            assertThat(VariantCasts.cast(value, DataTypes.TIMESTAMP(precision)))
+                    .as("TIMESTAMP(%s) from %s", precision, value)
+                    .isEqualTo(
+                            expectedNtz == null
+                                    ? null
+                                    : TimestampNtz.fromLocalDateTime(
+                                            LocalDateTime.parse(expectedNtz)
+                                                    .truncatedTo(units[i])));
+            assertThat(VariantCasts.cast(value, DataTypes.TIMESTAMP_LTZ(precision)))
+                    .as("TIMESTAMP_LTZ(%s) from %s", precision, value)
+                    .isEqualTo(
+                            expectedLtz == null
+                                    ? null
+                                    : TimestampLtz.fromInstant(
+                                            Instant.parse(expectedLtz + "Z")
+                                                    .truncatedTo(units[i])));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource(
+            value = {
+                "1970-01-01 00:00:00.123456Z | 6 | 1970-01-01T00:00:00.123456",
+                "1970-01-01T08:00:00.123456789+08:00 | 9 | 1970-01-01T00:00:00.123456789",
+                "1969-12-31 16:00:00.123456-08:00 | 3 | 1970-01-01T00:00:00.123",
+                "1969-12-31 23:59:59.999999Z | 0 | 1969-12-31T23:59:59",
+                "2024-02-29 | 6 | 2024-02-29T00:00:00",
+                "2024-02-29 12:00:00 | 6 | 2024-02-29T12:00:00",
+                "2026-02-30 12:00:00 | 6 | NULL",
+                "2025-02-29 12:00:00 | 6 | NULL",
+                "1900-02-29 12:00:00 | 6 | NULL",
+                "2000-02-29 12:00:00 | 6 | 2000-02-29T12:00:00",
+                "2026-04-31 12:00:00 | 6 | NULL",
+                "2026-13-01 12:00:00 | 6 | NULL",
+                "2026-01-00 12:00:00 | 6 | NULL",
+                "2026-01-01 24:00:00 | 6 | NULL",
+                "2026-01-01 12:00:00+19:00 | 6 | NULL",
+                "2026-01-01 12:00:00.1234567890 | 6 | NULL"
+            },
+            delimiter = '|',
+            nullValues = "NULL")
+    void testTimestampStrings(String text, int precision, String expected) {
+        Variant value = Variant.ofString(text);
+        assertThat(VariantCasts.cast(value, DataTypes.TIMESTAMP_LTZ(precision)))
+                .isEqualTo(
+                        expected == null
+                                ? null
+                                : TimestampLtz.fromInstant(Instant.parse(expected + "Z")));
+        assertThat(VariantCasts.cast(value, DataTypes.TIMESTAMP(precision)))
+                .isEqualTo(
+                        expected == null
+                                ? null
+                                : TimestampNtz.fromLocalDateTime(LocalDateTime.parse(expected)));
+    }
+
+    @ParameterizedTest
+    @MethodSource("timestampRoundTrips")
+    void testTimestampStringRoundTrip(long micros, int precision) {
+        for (boolean local : new boolean[] {false, true}) {
+            Variant value =
+                    primitive(
+                            local
+                                    ? VariantUtil.encodeTimestamp(micros)
+                                    : VariantUtil.encodeTimestampNtz(micros));
+            DataType target =
+                    local ? DataTypes.TIMESTAMP_LTZ(precision) : DataTypes.TIMESTAMP(precision);
+            String text = (String) VariantCasts.cast(value, DataTypes.STRING());
+            assertThat(VariantCasts.cast(Variant.ofString(text), target))
+                    .isEqualTo(VariantCasts.cast(value, target));
+        }
+    }
+
+    static Stream<Arguments> timestampRoundTrips() {
+        return Stream.of(0L, 123456L, -1L, -123456L)
+                .flatMap(
+                        value ->
+                                Stream.of(0, 3, 6, 9)
+                                        .map(precision -> Arguments.of(value, precision)));
+    }
+
     static Stream<Arguments> casts() {
         return Stream.of(
                 Arguments.of("null", DataTypes.STRING(), null),

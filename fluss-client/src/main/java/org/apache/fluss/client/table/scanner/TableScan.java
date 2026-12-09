@@ -43,6 +43,7 @@ import org.apache.fluss.types.RowType;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.List;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -120,8 +121,31 @@ public class TableScan implements Scan {
             }
             columnIndexes[i] = index;
         }
+        return project(columnIndexes);
+    }
+
+    @Override
+    public Scan projectFields(ScanProjection... projections) {
+        VariantFieldProjection variant =
+                VariantFieldProjection.of(Arrays.asList(projections), tableInfo.getRowType());
+        if (variant == null) {
+            return project(
+                    Arrays.stream(projections)
+                            .mapToInt(
+                                    selection ->
+                                            tableInfo
+                                                    .getRowType()
+                                                    .getFieldIndex(selection.getColumnName()))
+                            .toArray());
+        }
         return new TableScan(
-                conn, tableInfo, schemaGetter, columnIndexes, limit, recordBatchFilter, null);
+                conn,
+                tableInfo,
+                schemaGetter,
+                variant.getColumns(),
+                limit,
+                recordBatchFilter,
+                variant);
     }
 
     @Override

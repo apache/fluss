@@ -21,6 +21,8 @@ import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.ClientToServerITCaseBase;
 import org.apache.fluss.client.table.Table;
+import org.apache.fluss.client.table.scanner.Scan;
+import org.apache.fluss.client.table.scanner.ScanProjection;
 import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.client.table.writer.AppendWriter;
 import org.apache.fluss.compression.ArrowCompressionType;
@@ -215,7 +217,24 @@ class VariantShreddingITCase extends ClientToServerITCaseBase {
                 fields.add("left");
             }
             List<ScanRecord> retained = new ArrayList<>();
-            try (LogScanner scanner = table.newScan().project(fields).createLogScanner()) {
+            Scan scan =
+                    includeWholeColumn
+                            ? table.newScan()
+                                    .projectFields(
+                                            ScanProjection.variantField(
+                                                    "right", "valid", DataTypes.BOOLEAN()),
+                                            ScanProjection.column("label"),
+                                            ScanProjection.variantField("left", "action"),
+                                            ScanProjection.column("id"),
+                                            ScanProjection.variantField(
+                                                    "left", "count", DataTypes.BIGINT()),
+                                            ScanProjection.variantField("left", "extra"),
+                                            ScanProjection.variantField("left", "missing"),
+                                            ScanProjection.variantField(
+                                                    "left", "action", DataTypes.STRING()),
+                                            ScanProjection.column("left"))
+                            : table.newScan().project(fields);
+            try (LogScanner scanner = scan.createLogScanner()) {
                 scanner.subscribeFromBeginning(0);
                 long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
                 while (retained.size() < expectedRows.size()) {

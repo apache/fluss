@@ -71,6 +71,19 @@ public interface Scan {
     }
 
     /**
+     * Returns a new Java row-based log scan with explicit column and Variant field selections.
+     * Unlike string expressions, these selections remain unambiguous when similarly named columns
+     * are added. Returned fields retain the requested order and duplicates.
+     *
+     * @param projections the complete column or top-level Variant field selections
+     * @throws UnsupportedOperationException if this implementation does not support explicit
+     *     selections
+     */
+    default Scan projectFields(ScanProjection... projections) {
+        throw new UnsupportedOperationException("Explicit scan projections are not supported.");
+    }
+
+    /**
      * Returns a new scan from this that will read the given limited row number.
      *
      * @param rowNumber the limited row number to read

@@ -32,14 +32,42 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 import java.time.DateTimeException;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.LocalTime;
-import java.util.TimeZone;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
+import java.time.format.ResolverStyle;
+import java.time.temporal.ChronoField;
+import java.time.temporal.TemporalAccessor;
 
 import static org.apache.fluss.types.DataTypeChecks.getPrecision;
 import static org.apache.fluss.types.DataTypeChecks.getScale;
 
 /** Lenient scalar conversions for Variant field projections. */
 final class VariantCasts {
+    private static final long MIN_TIMESTAMP_SECONDS =
+            LocalDate.of(0, 1, 1).atStartOfDay().toEpochSecond(ZoneOffset.UTC);
+    private static final long MAX_TIMESTAMP_SECONDS_EXCLUSIVE =
+            LocalDate.of(10000, 1, 1).atStartOfDay().toEpochSecond(ZoneOffset.UTC);
+    // The public TIMESTAMP_LTZ range includes the +14:59 and -14:59 boundary offsets.
+    private static final int LTZ_BOUNDARY_OFFSET_SECONDS =
+            ZoneOffset.ofHoursMinutes(14, 59).getTotalSeconds();
+
+    private static final DateTimeFormatter TIMESTAMP_FORMAT =
+            new DateTimeFormatterBuilder()
+                    .append(DateTimeFormatter.ISO_LOCAL_DATE)
+                    .optionalStart()
+                    .appendLiteral(' ')
+                    .appendPattern("HH:mm:ss")
+                    .appendFraction(ChronoField.NANO_OF_SECOND, 0, 9, true)
+                    .optionalStart()
+                    .appendOffsetId()
+                    .optionalEnd()
+                    .optionalEnd()
+                    .toFormatter()
+                    .withResolverStyle(ResolverStyle.STRICT);
 
     private VariantCasts() {}
 
@@ -291,28 +319,46 @@ final class VariantCasts {
     private static Object timestamp(Object value, DataTypeRoot source, DataType target) {
         int precision = getPrecision(target);
         boolean local = target.getTypeRoot() == DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE;
+        long seconds;
+        int nanos;
         if (value instanceof String) {
-            return local
-                    ? DateTimeUtils.parseTimestampData(
-                            (String) value, precision, TimeZone.getTimeZone("UTC"))
-                    : DateTimeUtils.parseTimestampData((String) value, precision);
-        }
-        long micros;
-        if (source == DataTypeRoot.DATE) {
-            micros = Math.multiplyExact(((Number) value).longValue(), 86_400_000_000L);
+            TemporalAccessor parsed = TIMESTAMP_FORMAT.parse(((String) value).replace('T', ' '));
+            LocalTime time =
+                    parsed.isSupported(ChronoField.HOUR_OF_DAY)
+                            ? LocalTime.from(parsed)
+                            : LocalTime.MIDNIGHT;
+            LocalDateTime dateTime = LocalDateTime.of(LocalDate.from(parsed), time);
+            ZoneOffset offset =
+                    parsed.isSupported(ChronoField.OFFSET_SECONDS)
+                            ? ZoneOffset.from(parsed)
+                            : ZoneOffset.UTC;
+            // Both timestamp targets use UTC; explicit offsets identify the same instant.
+            seconds = dateTime.toEpochSecond(offset);
+            nanos = time.getNano();
+        } else if (source == DataTypeRoot.DATE) {
+            seconds = Math.multiplyExact(((Number) value).longValue(), 86_400L);
+            nanos = 0;
         } else if (source == DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE
                 || source == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE) {
-            micros = (Long) value;
+            long micros = (Long) value;
+            seconds = Math.floorDiv(micros, 1_000_000L);
+            nanos = (int) Math.floorMod(micros, 1_000_000L) * 1000;
         } else {
             return null;
         }
-        if (precision < 6) {
-            long unit = (long) Math.pow(10, 6 - precision);
-            micros = Math.multiplyExact(Math.floorDiv(micros, unit), unit);
+
+        long extension = local ? LTZ_BOUNDARY_OFFSET_SECONDS : 0;
+        // Check before truncation and before materializing milliseconds, which could overflow.
+        if (seconds < MIN_TIMESTAMP_SECONDS - extension
+                || seconds >= MAX_TIMESTAMP_SECONDS_EXCLUSIVE + extension) {
+            return null;
         }
+        int unit = (int) Math.pow(10, 9 - precision);
+        nanos = nanos / unit * unit;
+        long millis = Math.addExact(Math.multiplyExact(seconds, 1000L), nanos / 1_000_000);
+        int nanosOfMillisecond = nanos % 1_000_000;
         return local
-                ? TimestampLtz.fromEpochMillis(
-                        Math.floorDiv(micros, 1000L), (int) Math.floorMod(micros, 1000L) * 1000)
-                : TimestampNtz.fromMicros(micros);
+                ? TimestampLtz.fromEpochMillis(millis, nanosOfMillisecond)
+                : TimestampNtz.fromMillis(millis, nanosOfMillisecond);
     }
 }

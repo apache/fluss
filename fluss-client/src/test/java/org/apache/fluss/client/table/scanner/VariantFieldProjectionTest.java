@@ -31,6 +31,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.lang.reflect.Field;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -45,6 +46,30 @@ class VariantFieldProjectionTest {
             DataTypes.ROW(
                     DataTypes.FIELD("id", DataTypes.INT()),
                     DataTypes.FIELD("v", DataTypes.VARIANT()));
+
+    @Test
+    void testRawFieldsDoNotRetainUnselectedPayload() throws Exception {
+        char[] padding = new char[1024 * 1024];
+        Arrays.fill(padding, 'a');
+        Variant parent =
+                Variant.fromJson(
+                        "{\"x\":7,\"object\":{\"a\":1},\"residual\":\""
+                                + new String(padding)
+                                + "\"}");
+        VariantFieldProjection projection =
+                VariantFieldProjection.parse(Arrays.asList("v:x", "v:object"), TYPE);
+        InternalRow row = projection.project(GenericRow.of(parent));
+        // Inspect the retained array, since value() itself copies a shared view's selected bytes.
+        Field backing = Variant.class.getDeclaredField("value");
+        backing.setAccessible(true);
+        for (int i = 0; i < 2; i++) {
+            Variant child = row.getVariant(i);
+            assertThat((byte[]) backing.get(child)).containsExactly(child.value());
+            assertThat(child).isEqualTo(parent.getFieldByName(i == 0 ? "x" : "object"));
+            assertThat(child.metadata()).isSameAs(parent.metadata());
+        }
+        assertThat((byte[]) backing.get(row.getVariant(0))).hasSize(2);
+    }
 
     @Test
     void testOrderedFieldsAndWholeColumnOverride() {
@@ -127,6 +152,60 @@ class VariantFieldProjectionTest {
                             () ->
                                     VariantFieldProjection.parse(
                                             Collections.singletonList(invalid), TYPE))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
+    void testExplicitFieldsAreNotShadowedByAddedColumns() {
+        ScanProjection field = ScanProjection.variantField("v", "x");
+        Variant value = Variant.fromJson("{\"x\":7}");
+        RowType evolved =
+                DataTypes.ROW(
+                        DataTypes.FIELD("id", DataTypes.INT()),
+                        DataTypes.FIELD("v", DataTypes.VARIANT()),
+                        DataTypes.FIELD("v:x", DataTypes.INT()));
+        for (RowType type : Arrays.asList(TYPE, evolved)) {
+            VariantFieldProjection projection =
+                    VariantFieldProjection.of(Collections.singletonList(field), type);
+            assertThat(projection.project(GenericRow.of(value)).getVariant(0).getInt())
+                    .isEqualTo(7);
+        }
+        VariantFieldProjection explicit =
+                VariantFieldProjection.of(
+                        Arrays.asList(
+                                ScanProjection.column("v:x"), field,
+                                ScanProjection.variantField(
+                                                "v", "x", DataTypes.BIGINT().copy(false)),
+                                        field),
+                        evolved);
+        assertThat(explicit.getColumns()).containsExactly(2, 1);
+        InternalRow row = explicit.project(GenericRow.of(99, value));
+        assertThat(row.getInt(0)).isEqualTo(99);
+        assertThat(row.getVariant(1).getInt()).isEqualTo(7);
+        assertThat(row.getLong(2)).isEqualTo(7L);
+        assertThat(row.getVariant(3)).isEqualTo(row.getVariant(1));
+        assertThat(
+                        VariantFieldProjection.of(
+                                Collections.singletonList(ScanProjection.column("v:x")), evolved))
+                .isNull();
+    }
+
+    @Test
+    void testExplicitProjectionValidation() {
+        for (String field : Arrays.asList("", "a.b", "items[0]", "x::INT")) {
+            assertThatThrownBy(() -> ScanProjection.variantField("v", field))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThatThrownBy(() -> ScanProjection.variantField("v", "x", DataTypes.CHAR(2)))
+                .isInstanceOf(IllegalArgumentException.class);
+        for (ScanProjection selection :
+                Arrays.asList(
+                        ScanProjection.column("unknown"), ScanProjection.variantField("id", "x"))) {
+            assertThatThrownBy(
+                            () ->
+                                    VariantFieldProjection.of(
+                                            Collections.singletonList(selection), TYPE))
                     .isInstanceOf(IllegalArgumentException.class);
         }
     }

@@ -69,12 +69,8 @@ public final class VariantFieldProjection {
         if (!hasFields) {
             return null;
         }
-        Map<Integer, Integer> positions = new LinkedHashMap<>();
-        Map<Integer, Set<String>> fields = new LinkedHashMap<>();
-        Set<Integer> wholeColumns = new LinkedHashSet<>();
-        InternalRow.FieldGetter[] getters = new InternalRow.FieldGetter[expressions.size()];
-        for (int i = 0; i < expressions.size(); i++) {
-            String expression = expressions.get(i);
+        List<ScanProjection> selections = new ArrayList<>();
+        for (String expression : expressions) {
             int column = rowType.getFieldIndex(expression);
             String field = null;
             DataType cast = null;
@@ -93,10 +89,6 @@ public final class VariantFieldProjection {
                         "Field '%s' not found in table schema. Available fields: %s",
                         expression,
                         rowType.getFieldNames());
-                checkArgument(
-                        rowType.getTypeAt(column) instanceof VariantType,
-                        "Column '%s' is not a VARIANT column.",
-                        rowType.getFieldNames().get(column));
                 field = expression.substring(prefixLength + 1);
                 int separator = field.indexOf("::");
                 if (separator >= 0) {
@@ -104,35 +96,59 @@ public final class VariantFieldProjection {
                     checkArgument(
                             !type.isEmpty(), "Missing cast type in projection '%s'.", expression);
                     try {
-                        cast = DataTypeParser.parse(type).copy(true);
+                        cast = DataTypeParser.parse(type);
                     } catch (ValidationException e) {
                         throw new IllegalArgumentException(
                                 String.format("Invalid cast type in projection '%s'.", expression),
                                 e);
                     }
-                    checkArgument(
-                            VariantCasts.supports(cast),
-                            "Unsupported Variant cast target: %s",
-                            type);
                     field = field.substring(0, separator);
                 }
-                checkArgument(
-                        !field.isEmpty()
-                                && field.indexOf('.') < 0
-                                && field.indexOf('[') < 0
-                                && field.indexOf(']') < 0,
-                        "Variant projection '%s' must select a single non-empty top-level field; "
-                                + "nested paths are not supported.",
-                        expression);
+                ScanProjection.validateFieldName(field, expression);
             }
+            String columnName = rowType.getFieldNames().get(column);
+            selections.add(
+                    field == null
+                            ? ScanProjection.column(columnName)
+                            : cast == null
+                                    ? ScanProjection.variantField(columnName, field)
+                                    : ScanProjection.variantField(columnName, field, cast));
+        }
+        return of(selections, rowType);
+    }
+
+    /** Resolves explicit selections without interpreting column names as expressions. */
+    @Nullable
+    public static VariantFieldProjection of(List<ScanProjection> selections, RowType rowType) {
+        Map<Integer, Integer> positions = new LinkedHashMap<>();
+        Map<Integer, Set<String>> fields = new LinkedHashMap<>();
+        Set<Integer> wholeColumns = new LinkedHashSet<>();
+        for (ScanProjection selection : selections) {
+            if (selection.getFieldName() == null) {
+                wholeColumns.add(rowType.getFieldIndex(selection.getColumnName()));
+            }
+        }
+        InternalRow.FieldGetter[] getters = new InternalRow.FieldGetter[selections.size()];
+        for (int i = 0; i < selections.size(); i++) {
+            ScanProjection selection = selections.get(i);
+            int column = rowType.getFieldIndex(selection.getColumnName());
+            checkArgument(
+                    column >= 0,
+                    "Field '%s' not found in table schema. Available fields: %s",
+                    selection.getColumnName(),
+                    rowType.getFieldNames());
+            String field = selection.getFieldName();
+            DataType cast = selection.getTargetType();
+            checkArgument(
+                    field == null || rowType.getTypeAt(column) instanceof VariantType,
+                    "Column '%s' is not a VARIANT column.",
+                    selection.getColumnName());
             int position = positions.computeIfAbsent(column, unused -> positions.size());
             if (field == null) {
-                wholeColumns.add(column);
                 getters[i] = InternalRow.createFieldGetter(rowType.getTypeAt(column), position);
             } else {
                 fields.computeIfAbsent(column, unused -> new LinkedHashSet<>()).add(field);
-                final String name = field;
-                final DataType target = cast;
+                boolean detach = !wholeColumns.contains(column);
                 getters[i] =
                         row -> {
                             Variant value =
@@ -140,28 +156,30 @@ public final class VariantFieldProjection {
                             Variant child =
                                     value == null || !value.isObject()
                                             ? null
-                                            : value.getFieldByName(name);
-                            if (target == null) {
-                                // JSON null is a Variant value; only missing fields/SQL NULL return
-                                // null.
-                                return child;
+                                            : value.getFieldByName(field);
+                            if (cast == null) {
+                                // Preserve JSON null and the shared dictionary, but release
+                                // unselected parent values.
+                                return child == null || !detach
+                                        ? child
+                                        : new Variant(child.metadata(), child.value());
                             }
-                            Object converted = VariantCasts.cast(child, target);
+                            Object converted = VariantCasts.cast(child, cast);
                             return converted instanceof String
                                     ? BinaryString.fromString((String) converted)
                                     : converted;
                         };
             }
         }
+        if (fields.isEmpty()) {
+            return null;
+        }
+        // Whole-column selections must retain every shredded field, irrespective of order.
+        fields.keySet().removeAll(wholeColumns);
         Map<Integer, List<String>> hints = new LinkedHashMap<>();
         fields.forEach(
-                (column, names) -> {
-                    // A whole-column projection must retain every shredded field, irrespective of
-                    // order.
-                    if (!wholeColumns.contains(column)) {
-                        hints.put(column, Collections.unmodifiableList(new ArrayList<>(names)));
-                    }
-                });
+                (column, names) ->
+                        hints.put(column, Collections.unmodifiableList(new ArrayList<>(names))));
         return new VariantFieldProjection(
                 positions.keySet().stream().mapToInt(Integer::intValue).toArray(),
                 Collections.unmodifiableMap(hints),
@@ -178,7 +196,7 @@ public final class VariantFieldProjection {
         return fieldNames;
     }
 
-    /** Projects an owned row without copying its already materialized values again. */
+    /** Projects an owned row, detaching raw fields from unselected parent values. */
     InternalRow project(InternalRow source) {
         GenericRow result = new GenericRow(getters.length);
         for (int i = 0; i < getters.length; i++) {
