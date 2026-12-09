@@ -26,20 +26,34 @@ import org.apache.fluss.remote.RemoteLogSegment;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.log.remote.RemoteLogStorage.IndexType;
 import org.apache.fluss.shaded.guava32.com.google.common.io.Files;
+import org.apache.fluss.testutils.common.ManuallyTriggeredScheduledExecutorService;
 import org.apache.fluss.utils.FlussPaths;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.io.InputStream;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
+import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -208,6 +222,109 @@ class DefaultRemoteLogStorageTest extends RemoteLogTestBase {
                                         IndexType.OFFSET))
                 .isInstanceOf(RemoteStorageException.class)
                 .hasMessageContaining("Failed to fetch index file type: OFFSET from path");
+    }
+
+    @ParameterizedTest
+    @EnumSource(UploadFailure.class)
+    void testCopyFailureCannotLeaveLateUploads(UploadFailure failure) throws Exception {
+        int accepted = failure == UploadFailure.SUBMISSION ? 2 : 4;
+        ControlledUploadExecutor executor = new ControlledUploadExecutor(accepted);
+        DefaultRemoteLogStorage storage = new DefaultRemoteLogStorage(conf, executor);
+        RemoteLogSegment segment =
+                createRemoteLogSegmentList(makeLogTabletAndAddSegments(false)).get(0);
+        LogSegmentFiles files = createUploadFiles(segment);
+        if (failure == UploadFailure.FILE_READ) {
+            java.nio.file.Files.delete(files.logSegment());
+        }
+        AtomicBoolean interrupted = new AtomicBoolean();
+        FutureTask<Void> copy =
+                new FutureTask<>(
+                        () -> {
+                            try {
+                                storage.copyLogSegmentFiles(
+                                        FlussPaths.remoteLogDir(conf), segment, files);
+                                return null;
+                            } finally {
+                                interrupted.set(Thread.currentThread().isInterrupted());
+                            }
+                        });
+        Thread caller = new Thread(copy);
+        try {
+            caller.start();
+            List<Runnable> uploads = executor.takeUploads(accepted);
+            if (failure == UploadFailure.FILE_READ) {
+                uploads.get(0).run();
+                assertThatThrownBy(() -> copy.get(100, TimeUnit.MILLISECONDS))
+                        .isInstanceOf(TimeoutException.class);
+                uploads.forEach(Runnable::run);
+            } else if (failure == UploadFailure.INTERRUPTION) {
+                caller.interrupt();
+            }
+            assertThatThrownBy(() -> copy.get(5, TimeUnit.SECONDS))
+                    .isInstanceOf(ExecutionException.class)
+                    .hasCauseInstanceOf(RemoteStorageException.class);
+            assertThat(interrupted.get()).isEqualTo(failure == UploadFailure.INTERRUPTION);
+            storage.deleteLogSegmentFiles(FlussPaths.remoteLogDir(conf), segment);
+            uploads.forEach(Runnable::run);
+            assertThat(getTestingRemoteLogSegmentDir(segment)).doesNotExist();
+        } finally {
+            executor.finish(caller);
+        }
+    }
+
+    private enum UploadFailure {
+        FILE_READ,
+        INTERRUPTION,
+        SUBMISSION
+    }
+
+    private LogSegmentFiles createUploadFiles(RemoteLogSegment segment) throws Exception {
+        Path directory = tempDir.toPath().resolve("upload-source");
+        java.nio.file.Files.createDirectories(directory);
+        String base = FlussPaths.filenamePrefixFromOffset(segment.remoteLogStartOffset());
+        String end = FlussPaths.filenamePrefixFromOffset(segment.remoteLogEndOffset());
+        Path log = directory.resolve(base + ".log");
+        Path index = directory.resolve(base + ".index");
+        Path time = directory.resolve(base + ".timeindex");
+        Path writer = directory.resolve(end + ".writer_snapshot");
+        for (Path file : java.util.Arrays.asList(log, index, time, writer)) {
+            java.nio.file.Files.write(file, new byte[] {1, 2, 3});
+        }
+        return new LogSegmentFiles(log, index, time, writer);
+    }
+
+    private static class ControlledUploadExecutor
+            extends ManuallyTriggeredScheduledExecutorService {
+        private final BlockingQueue<Runnable> tasks = new LinkedBlockingQueue<>();
+        private int remainingSubmissions;
+
+        private ControlledUploadExecutor(int accepted) {
+            this.remainingSubmissions = accepted;
+        }
+
+        @Override
+        public synchronized void execute(Runnable command) {
+            if (remainingSubmissions == 0) {
+                throw new RejectedExecutionException("Injected upload submission failure");
+            }
+            remainingSubmissions--;
+            tasks.add(command);
+        }
+
+        private List<Runnable> takeUploads(int count) throws Exception {
+            retry(Duration.ofSeconds(5), () -> assertThat(tasks).hasSize(count));
+            return new ArrayList<>(tasks);
+        }
+
+        private void finish(Thread caller) throws InterruptedException {
+            synchronized (this) {
+                remainingSubmissions = 0;
+            }
+            caller.interrupt();
+            tasks.forEach(Runnable::run);
+            caller.join(5000);
+            assertThat(caller.isAlive()).isFalse();
+        }
     }
 
     private File getTestingRemoteLogSegmentDir(RemoteLogSegment remoteLogSegment) {

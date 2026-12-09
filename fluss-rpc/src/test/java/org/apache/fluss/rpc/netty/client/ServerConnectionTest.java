@@ -40,6 +40,7 @@ import org.apache.fluss.rpc.messages.ApiMessage;
 import org.apache.fluss.rpc.messages.ApiVersionsRequest;
 import org.apache.fluss.rpc.messages.ApiVersionsResponse;
 import org.apache.fluss.rpc.messages.CommitKvSnapshotRequest;
+import org.apache.fluss.rpc.messages.CommitRemoteLogManifestRequest;
 import org.apache.fluss.rpc.messages.GetTableSchemaRequest;
 import org.apache.fluss.rpc.messages.ListDatabasesRequest;
 import org.apache.fluss.rpc.messages.LookupRequest;
@@ -117,7 +118,7 @@ import static org.mockito.Mockito.when;
 public class ServerConnectionTest {
 
     @Test
-    void testRecoveryAwareSnapshotSupportsLegacyProtocol() throws Exception {
+    void testSnapshotAndManifestVersionCompatibility() throws Exception {
         ServerConnection connection =
                 new ServerConnection(
                         bootstrap,
@@ -134,6 +135,21 @@ public class ServerConnectionTest {
             request.setPreviousRecoverySnapshotId(0L);
             connection.validateVersionCompatibility(ApiKeys.COMMIT_KV_SNAPSHOT, (short) 0, request);
             connection.validateVersionCompatibility(ApiKeys.COMMIT_KV_SNAPSHOT, (short) 1, request);
+            connection.validateVersionCompatibility(
+                    ApiKeys.COMMIT_REMOTE_LOG_MANIFEST,
+                    (short) 0,
+                    new CommitRemoteLogManifestRequest());
+            CommitRemoteLogManifestRequest manifestRequest =
+                    new CommitRemoteLogManifestRequest().setExpectedManifestPath("");
+            assertThatThrownBy(
+                            () ->
+                                    connection.validateVersionCompatibility(
+                                            ApiKeys.COMMIT_REMOTE_LOG_MANIFEST,
+                                            (short) 0,
+                                            manifestRequest))
+                    .isInstanceOf(UnsupportedVersionException.class);
+            connection.validateVersionCompatibility(
+                    ApiKeys.COMMIT_REMOTE_LOG_MANIFEST, (short) 1, manifestRequest);
         } finally {
             connection.close().get();
         }
