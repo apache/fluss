@@ -1751,6 +1751,9 @@ struct Configuration {
     // Close cached connections without reads or writes for this long (ms), failing the requests
     // still waiting on them with a retriable error. 0 disables closing idle connections
     uint64_t connection_max_idle_time_ms{600000};
+    // Delay (ms) before retrying to obtain a new filesystem security token after a failure.
+    // Same option as Java client.filesystem.security.token.renewal.backoff (1 hour there)
+    uint64_t filesystem_security_token_renewal_backoff_ms{30000};
     // Security protocol: "PLAINTEXT" (default, no auth) or "sasl" (SASL auth)
     std::string security_protocol{"PLAINTEXT"};
     // SASL mechanism (only "PLAIN" is supported)
