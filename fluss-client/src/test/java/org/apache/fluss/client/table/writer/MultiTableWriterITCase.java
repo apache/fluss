@@ -31,13 +31,10 @@ import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.scanner.log.MultiTableLogScanner;
 import org.apache.fluss.client.table.scanner.log.MultiTableRecords;
 import org.apache.fluss.client.table.scanner.log.ScanRecords;
-import org.apache.fluss.client.write.WriteCallback;
-import org.apache.fluss.client.write.WriteRecord;
 import org.apache.fluss.client.write.WriterClient;
 import org.apache.fluss.config.AutoPartitionTimeUnit;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
-import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
@@ -68,9 +65,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.doThrow;
-import static org.mockito.Mockito.mock;
 
 /** ITCase for {@link MultiTableWriter} / {@link MultiTableWriterImpl}. */
 class MultiTableWriterITCase extends ClientToServerITCaseBase {
@@ -327,30 +321,37 @@ class MultiTableWriterITCase extends ClientToServerITCaseBase {
     }
 
     @Test
-    void testSynchronousSendFailureCompletesWriteFutureExceptionally() throws Exception {
+    void testBucketMetadataTimeoutCompletesWriteFutureExceptionally() throws Exception {
         TablePath tp = tableNames.tablePath("test_db", "mt_w_send_timeout");
         long tableId =
                 createTable(
                         tp,
-                        TableDescriptor.builder().schema(LOG_SCHEMA).distributedBy(1).build(),
+                        TableDescriptor.builder()
+                                .schema(LOG_SCHEMA)
+                                .partitionedBy("name")
+                                .distributedBy(1)
+                                .build(),
                         false);
-        waitAllReplicasReady(tableId, 1);
+        admin.createPartition(tp, newPartitionSpec("name", "p"), false).get();
+        long partitionId = admin.listPartitionInfos(tp).get().get(0).getPartitionId();
+        FLUSS_CLUSTER_EXTENSION.waitUntilTablePartitionReady(tableId, partitionId);
         int sid = currentSchemaId(tp);
 
-        WriterClient writerClient = mock(WriterClient.class);
-        doThrow(new FlussRuntimeException("send failed", new TimeoutException("send timed out")))
-                .when(writerClient)
-                .send(any(WriteRecord.class), any(WriteCallback.class));
-        try (MultiTableWriter writer =
-                new MultiTableWriterImpl(
-                        ((FlussConnection) conn).getMetadataUpdater(), admin, writerClient)) {
+        Configuration writerConf = new Configuration(clientConf);
+        writerConf.set(ConfigOptions.CLIENT_REQUEST_TIMEOUT, Duration.ZERO);
+        try (Connection writerConn = ConnectionFactory.createConnection(writerConf);
+                MultiTableWriter writer =
+                        writerConn.getMultiTable().newMultiTableWrite().createWriter()) {
+            // Bucket 1 requires a layout refresh, but the metadata wait budget is already
+            // exhausted.
             CompletableFuture<WriteResult> result =
-                    writer.write(MultiTableWriteRecord.forAppend(tp, row(1, "value"), sid));
+                    writer.write(MultiTableWriteRecord.forAppend(tp, row(1, "p"), sid, 1));
+            assertThat(result).isCompletedExceptionally();
             assertThatThrownBy(result::get)
                     .isInstanceOf(ExecutionException.class)
                     .rootCause()
                     .isInstanceOf(TimeoutException.class)
-                    .hasMessageContaining("timed out");
+                    .hasMessageContaining("Could not resolve bucket metadata");
         }
     }
 

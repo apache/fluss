@@ -40,6 +40,7 @@ import org.apache.fluss.rpc.messages.PbTableMetadata;
 import org.apache.fluss.rpc.metrics.TestingClientMetricGroup;
 import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.server.coordinator.TestCoordinatorGateway;
+import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -57,11 +58,6 @@ import static org.apache.fluss.record.TestData.DEFAULT_REMOTE_DATA_DIR;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.buildMetadataResponse;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
 
 /** UT Test for update metadata of {@link MetadataUpdater}. */
 public class MetadataUpdaterTest {
@@ -76,10 +72,8 @@ public class MetadataUpdaterTest {
     @Test
     void testTargetMetadataRefreshReturnsItsSuccessfulSnapshot() {
         Cluster cached = clusterWithPartition(2);
-        RpcClient rpcClient = mock(RpcClient.class);
-        when(rpcClient.sendRequest(
-                        eq(TS_NODE), eq(ApiKeys.GET_METADATA), any(MetadataRequest.class)))
-                .thenReturn(CompletableFuture.completedFuture(partitionMetadata(4)));
+        TestingRpcClient rpcClient =
+                targetMetadataClient(CompletableFuture.completedFuture(partitionMetadata(4)));
         MetadataUpdater updater = new MetadataUpdater(rpcClient, new Configuration(), cached);
 
         Cluster refreshed =
@@ -87,8 +81,6 @@ public class MetadataUpdaterTest {
 
         assertThat(refreshed).isNotNull().isSameAs(updater.getCluster()).isNotSameAs(cached);
         assertThat(refreshed.getBucketCount(TableOrPartition.ofPartition(2L))).hasValue(4);
-        verify(rpcClient)
-                .sendRequest(eq(TS_NODE), eq(ApiKeys.GET_METADATA), any(MetadataRequest.class));
     }
 
     @Test
@@ -104,18 +96,15 @@ public class MetadataUpdaterTest {
 
     @Test
     void testBootstrapOnlyRefreshDoesNotReportTargetSuccess() {
-        RpcClient rpcClient = mock(RpcClient.class);
-        when(rpcClient.sendRequest(
-                        any(ServerNode.class),
-                        eq(ApiKeys.GET_METADATA),
-                        any(MetadataRequest.class)))
-                .thenReturn(
-                        CompletableFuture.completedFuture(
-                                buildMetadataResponse(
-                                        CS_NODE,
-                                        Collections.singleton(TS_NODE),
-                                        Collections.emptyList(),
-                                        Collections.emptyList())));
+        MetadataResponse bootstrap =
+                buildMetadataResponse(
+                        CS_NODE,
+                        Collections.singleton(TS_NODE),
+                        Collections.emptyList(),
+                        Collections.emptyList());
+        TestingRpcClient rpcClient =
+                new TestingRpcClient(
+                        (node, apiKey) -> CompletableFuture.completedFuture(bootstrap));
         Configuration configuration = new Configuration();
         configuration.set(
                 ConfigOptions.BOOTSTRAP_SERVERS, Collections.singletonList("localhost:8080"));
@@ -129,17 +118,22 @@ public class MetadataUpdaterTest {
 
     private static void assertFailedTargetRefreshKeepsCachedSnapshot(Exception failure) {
         Cluster cached = clusterWithPartition(2);
-        RpcClient rpcClient = mock(RpcClient.class);
-        CompletableFuture<ApiMessage> failed = new CompletableFuture<>();
-        failed.completeExceptionally(failure);
-        when(rpcClient.sendRequest(
-                        eq(TS_NODE), eq(ApiKeys.GET_METADATA), any(MetadataRequest.class)))
-                .thenReturn(failed);
+        TestingRpcClient rpcClient =
+                targetMetadataClient(FutureUtils.completedExceptionally(failure));
         MetadataUpdater updater = new MetadataUpdater(rpcClient, new Configuration(), cached);
 
         assertThat(updater.refreshPhysicalTableMetadata(Collections.singleton(PARTITION_PATH)))
                 .isNull();
         assertThat(updater.getCluster()).isSameAs(cached);
+    }
+
+    private static TestingRpcClient targetMetadataClient(CompletableFuture<ApiMessage> response) {
+        return new TestingRpcClient(
+                (node, apiKey) -> {
+                    assertThat(node).isEqualTo(TS_NODE);
+                    assertThat(apiKey).isEqualTo(ApiKeys.GET_METADATA);
+                    return response;
+                });
     }
 
     private static Cluster clusterWithPartition(int bucketCount) {

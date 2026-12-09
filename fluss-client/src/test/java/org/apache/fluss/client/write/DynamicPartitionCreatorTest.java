@@ -17,8 +17,12 @@
 
 package org.apache.fluss.client.write;
 
-import org.apache.fluss.client.admin.Admin;
+import org.apache.fluss.client.admin.FlussAdmin;
 import org.apache.fluss.client.metadata.MetadataUpdater;
+import org.apache.fluss.client.utils.TestingRpcClient;
+import org.apache.fluss.cluster.Cluster;
+import org.apache.fluss.cluster.ServerNode;
+import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.PhysicalTablePath;
@@ -26,21 +30,27 @@ import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.rpc.messages.ApiMessage;
+import org.apache.fluss.rpc.messages.CreatePartitionRequest;
+import org.apache.fluss.rpc.messages.CreatePartitionResponse;
+import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.types.DataTypes;
+import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Optional;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 
+import static org.apache.fluss.client.metadata.TestingMetadataUpdater.COORDINATOR;
+import static org.apache.fluss.client.metadata.TestingMetadataUpdater.NODE1;
+import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getPartitionSpec;
+import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toTablePath;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoInteractions;
-import static org.mockito.Mockito.when;
 
 /** Tests the partition creation result used by {@link WriterClient}. */
 class DynamicPartitionCreatorTest {
@@ -67,68 +77,100 @@ class DynamicPartitionCreatorTest {
                     0,
                     1);
 
+    private final List<CreatePartitionRequest> createRequests = new ArrayList<>();
+    private final CompletableFuture<ApiMessage> createResponse = new CompletableFuture<>();
+    private final TestingRpcClient rpcClient =
+            new TestingRpcClient(
+                    (node, apiKey) -> {
+                        assertThat(apiKey).isEqualTo(ApiKeys.GET_METADATA);
+                        return FutureUtils.completedExceptionally(
+                                new PartitionNotExistException("missing"));
+                    }) {
+                @Override
+                public CompletableFuture<ApiMessage> sendRequest(
+                        ServerNode node, ApiKeys apiKey, ApiMessage request) {
+                    if (apiKey == ApiKeys.CREATE_PARTITION) {
+                        createRequests.add((CreatePartitionRequest) request);
+                        return createResponse;
+                    }
+                    return super.sendRequest(node, apiKey, request);
+                }
+            };
+
     @Test
     void testCachedPartitionNeedsNoCreation() {
-        MetadataUpdater updater = mock(MetadataUpdater.class);
-        Admin admin = mock(Admin.class);
-        when(updater.getPartitionId(PARTITION_PATH)).thenReturn(Optional.of(2L));
-
-        for (boolean enabled : new boolean[] {false, true}) {
-            DynamicPartitionCreator creator =
-                    new DynamicPartitionCreator(updater, admin, enabled, ignored -> {});
-            assertThat(creator.checkAndCreatePartitionAsync(PARTITION_PATH, TABLE_INFO)).isFalse();
+        MetadataUpdater updater = updater(Collections.singletonMap(PARTITION_PATH, 2L));
+        try (FlussAdmin admin = new FlussAdmin(rpcClient, updater)) {
+            for (boolean enabled : new boolean[] {false, true}) {
+                DynamicPartitionCreator creator =
+                        new DynamicPartitionCreator(updater, admin, enabled, ignored -> {});
+                assertThat(creator.checkAndCreatePartitionAsync(PARTITION_PATH, TABLE_INFO))
+                        .isFalse();
+            }
+            assertThat(createRequests).isEmpty();
         }
-        verifyNoInteractions(admin);
-        verify(updater, never()).checkAndUpdatePartitionMetadata(PARTITION_PATH);
     }
 
     @Test
-    void testMissingPartitionWithCreationDisabledFails() throws Exception {
-        MetadataUpdater updater = mock(MetadataUpdater.class);
-        Admin admin = mock(Admin.class);
-        when(updater.getPartitionId(PARTITION_PATH)).thenReturn(Optional.empty());
-        when(updater.checkAndUpdatePartitionMetadata(PARTITION_PATH))
-                .thenThrow(new PartitionNotExistException("missing"));
-
-        DynamicPartitionCreator creator =
-                new DynamicPartitionCreator(updater, admin, false, ignored -> {});
-        assertThatThrownBy(() -> creator.checkAndCreatePartitionAsync(PARTITION_PATH, TABLE_INFO))
-                .isInstanceOf(PartitionNotExistException.class);
-        verifyNoInteractions(admin);
+    void testMissingPartitionWithCreationDisabledFails() {
+        MetadataUpdater updater = updater(Collections.emptyMap());
+        try (FlussAdmin admin = new FlussAdmin(rpcClient, updater)) {
+            DynamicPartitionCreator creator =
+                    new DynamicPartitionCreator(updater, admin, false, ignored -> {});
+            assertThatThrownBy(
+                            () -> creator.checkAndCreatePartitionAsync(PARTITION_PATH, TABLE_INFO))
+                    .isInstanceOf(PartitionNotExistException.class);
+            assertThat(createRequests).isEmpty();
+        }
     }
 
     @Test
-    void testCompletedCreationStillReportsCreation() throws Exception {
-        MetadataUpdater updater = missingPartitionUpdater();
-        Admin admin = mock(Admin.class);
-        when(admin.createPartition(TABLE_PATH, PARTITION_SPEC, true))
-                .thenReturn(CompletableFuture.completedFuture(null));
-        DynamicPartitionCreator creator =
-                new DynamicPartitionCreator(updater, admin, true, ignored -> {});
-
-        assertThat(creator.checkAndCreatePartitionAsync(PARTITION_PATH, TABLE_INFO)).isTrue();
-        verify(admin).createPartition(TABLE_PATH, PARTITION_SPEC, true);
+    void testCompletedCreationStillReportsCreation() {
+        createResponse.complete(new CreatePartitionResponse());
+        MetadataUpdater updater = updater(Collections.emptyMap());
+        try (FlussAdmin admin = new FlussAdmin(rpcClient, updater)) {
+            DynamicPartitionCreator creator =
+                    new DynamicPartitionCreator(updater, admin, true, ignored -> {});
+            assertThat(creator.checkAndCreatePartitionAsync(PARTITION_PATH, TABLE_INFO)).isTrue();
+            assertSingleCreateRequest();
+        }
     }
 
     @Test
-    void testPendingCreationIsObservedWithoutDuplicateCreate() throws Exception {
-        MetadataUpdater updater = missingPartitionUpdater();
-        Admin admin = mock(Admin.class);
-        CompletableFuture<Void> pending = new CompletableFuture<>();
-        when(admin.createPartition(TABLE_PATH, PARTITION_SPEC, true)).thenReturn(pending);
-        DynamicPartitionCreator creator =
-                new DynamicPartitionCreator(updater, admin, true, ignored -> {});
-
-        assertThat(creator.checkAndCreatePartitionAsync(PARTITION_PATH, TABLE_INFO)).isTrue();
-        assertThat(creator.checkAndCreatePartitionAsync(PARTITION_PATH, TABLE_INFO)).isTrue();
-        verify(admin).createPartition(TABLE_PATH, PARTITION_SPEC, true);
-        pending.complete(null);
+    void testPendingCreationIsObservedWithoutDuplicateCreate() {
+        MetadataUpdater updater = updater(Collections.emptyMap());
+        try (FlussAdmin admin = new FlussAdmin(rpcClient, updater)) {
+            DynamicPartitionCreator creator =
+                    new DynamicPartitionCreator(updater, admin, true, ignored -> {});
+            assertThat(creator.checkAndCreatePartitionAsync(PARTITION_PATH, TABLE_INFO)).isTrue();
+            assertThat(creator.checkAndCreatePartitionAsync(PARTITION_PATH, TABLE_INFO)).isTrue();
+            assertSingleCreateRequest();
+            createResponse.complete(new CreatePartitionResponse());
+        }
     }
 
-    private static MetadataUpdater missingPartitionUpdater() throws Exception {
-        MetadataUpdater updater = mock(MetadataUpdater.class);
-        when(updater.getPartitionId(PARTITION_PATH)).thenReturn(Optional.empty());
-        when(updater.checkAndUpdatePartitionMetadata(PARTITION_PATH)).thenReturn(false);
-        return updater;
+    private void assertSingleCreateRequest() {
+        assertThat(createRequests)
+                .singleElement()
+                .satisfies(
+                        request -> {
+                            assertThat(toTablePath(request.getTablePath())).isEqualTo(TABLE_PATH);
+                            assertThat(getPartitionSpec(request.getPartitionSpec()))
+                                    .isEqualTo(PARTITION_SPEC);
+                            assertThat(request.isIgnoreIfNotExists()).isTrue();
+                        });
+    }
+
+    private MetadataUpdater updater(Map<PhysicalTablePath, Long> partitions) {
+        Cluster cluster =
+                new Cluster(
+                        Collections.singletonMap(NODE1.id(), NODE1),
+                        COORDINATOR,
+                        Collections.emptyMap(),
+                        Collections.singletonMap(TABLE_PATH, TABLE_INFO.getTableId()),
+                        partitions,
+                        Collections.emptyMap(),
+                        Collections.emptyMap());
+        return new MetadataUpdater(rpcClient, new Configuration(), cluster);
     }
 }
