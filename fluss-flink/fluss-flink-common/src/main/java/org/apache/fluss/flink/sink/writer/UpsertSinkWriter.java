@@ -29,12 +29,11 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.row.OperationType;
 import org.apache.fluss.flink.sink.serializer.FlussSerializationSchema;
 import org.apache.fluss.flink.sink.undo.ProducerOffsetReporter;
-import org.apache.fluss.metadata.SchemaGetter;
+import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
-import org.apache.fluss.types.DataTypeChecks;
 
 import org.apache.flink.api.common.operators.MailboxExecutor;
 import org.apache.flink.metrics.groups.SinkWriterMetricGroup;
@@ -51,7 +50,6 @@ import static org.apache.fluss.flink.utils.FlinkConversions.toFlussRowType;
 public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
 
     private transient UpsertWriter upsertWriter;
-    private transient int writeSchemaId;
 
     /**
      * Optional context for reporting offsets to the upstream UndoRecoveryOperator.
@@ -65,26 +63,6 @@ public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
 
     /** Whether the sink opted in to RETRACT operations. */
     private final boolean retractEnabled;
-
-    /** Creates a writer with the existing upsert and delete behavior. */
-    public UpsertSinkWriter(
-            TablePath tablePath,
-            Configuration flussConfig,
-            RowType tableRowType,
-            @Nullable int[] targetColumnIndexes,
-            MailboxExecutor mailboxExecutor,
-            FlussSerializationSchema<InputT> flussSerializationSchema,
-            @Nullable ProducerOffsetReporter offsetReporter) {
-        this(
-                tablePath,
-                flussConfig,
-                tableRowType,
-                targetColumnIndexes,
-                mailboxExecutor,
-                flussSerializationSchema,
-                offsetReporter,
-                false);
-    }
 
     /** Creates a writer with the supplied retract capability. */
     @Internal
@@ -109,26 +87,15 @@ public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
     }
 
     @Override
-    protected org.apache.fluss.types.RowType prepareWriteSchema(TableInfo current) {
-        writeSchemaId = current.getSchemaId();
+    protected SchemaInfo prepareWriteSchema(TableInfo current) {
         if (retractEnabled && tableRowType.getFieldCount() < current.getRowType().getFieldCount()) {
             FlussTable targetTable = (FlussTable) table;
             // Flink's enclosing ROW nullability is independent of the physical columns.
             org.apache.fluss.types.RowType inputType =
                     toFlussRowType((RowType) tableRowType.copy(current.getRowType().isNullable()));
-            SchemaGetter schemas = targetTable.getSchemaGetter();
-            for (int id = current.getSchemaId() - 1; id > 0; id--) {
-                org.apache.fluss.types.RowType historical = schemas.getSchema(id).getRowType();
-                if (historical.getFieldCount() < inputType.getFieldCount()) {
-                    break;
-                }
-                if (DataTypeChecks.equalsIgnoreFieldDescriptionsAndIds(historical, inputType)) {
-                    writeSchemaId = id;
-                    return historical;
-                }
-            }
+            return targetTable.resolveWriteSchema(inputType);
         }
-        return current.getRowType();
+        return current.getSchemaInfo();
     }
 
     @Override
@@ -137,7 +104,8 @@ public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
         if (retractEnabled) {
             upsertWriter =
                     ((FlussTable) table)
-                            .createRetractableUpsertWriter(writeSchemaId, targetColumnIndexes);
+                            .createRetractableUpsertWriter(
+                                    writeSchemaInfo.getSchemaId(), targetColumnIndexes);
         } else {
             Upsert upsert = table.newUpsert();
             if (targetColumnIndexes != null) {

@@ -35,7 +35,7 @@ import java.util.Optional;
 import java.util.stream.Collectors;
 
 /**
- * Helper class for table properties, including field-level aggregation retract options.
+ * Helper class to get table configs (prefixed with "table.*" properties).
  *
  * @since 0.6
  */
@@ -196,11 +196,6 @@ public class TableConfig {
     /** Gets the delete behavior of the table. */
     public Optional<DeleteBehavior> getDeleteBehavior() {
         return config.getOptional(ConfigOptions.TABLE_DELETE_BEHAVIOR);
-    }
-
-    /** Whether the named field preserves its accumulator when processing a retract. */
-    public boolean isFieldIgnoreRetract(String fieldName) {
-        return config.get(FlussConfigUtils.fieldIgnoreRetractOption(fieldName));
     }
 
     /**

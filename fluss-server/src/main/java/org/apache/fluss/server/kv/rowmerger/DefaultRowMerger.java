@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.kv.rowmerger;
 
+import org.apache.fluss.exception.InvalidKvMutationException;
 import org.apache.fluss.metadata.DeleteBehavior;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.Schema;
@@ -54,6 +55,12 @@ public class DefaultRowMerger implements RowMerger {
     public BinaryValue merge(@Nullable BinaryValue oldValue, BinaryValue newValue) {
         // always retain the new row (latest row)
         return newValue;
+    }
+
+    @Override
+    public BinaryValue retract(@Nullable BinaryValue oldValue, BinaryValue retractValue) {
+        throw new InvalidKvMutationException(
+                "RETRACT records require an aggregation merge engine table in DEFAULT merge mode.");
     }
 
     @Nullable
@@ -106,6 +113,12 @@ public class DefaultRowMerger implements RowMerger {
         @Override
         public BinaryValue merge(@Nullable BinaryValue oldValue, BinaryValue newValue) {
             return partialUpdater.updateRow(oldValue, newValue);
+        }
+
+        @Override
+        public BinaryValue retract(@Nullable BinaryValue oldValue, BinaryValue retractValue) {
+            throw new InvalidKvMutationException(
+                    "RETRACT records require an aggregation merge engine table in DEFAULT merge mode.");
         }
 
         @Nullable

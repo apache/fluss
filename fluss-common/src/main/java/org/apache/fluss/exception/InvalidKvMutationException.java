@@ -17,10 +17,10 @@
 
 package org.apache.fluss.exception;
 
-import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.annotation.PublicEvolving;
 
 /** Invalid operation or payload in a KV batch carrying explicit mutation types. */
-@Internal
+@PublicEvolving
 public class InvalidKvMutationException extends InvalidRecordException {
 
     private static final long serialVersionUID = 1;

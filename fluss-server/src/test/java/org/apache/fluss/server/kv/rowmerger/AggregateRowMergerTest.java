@@ -174,7 +174,7 @@ class AggregateRowMergerTest {
         TestingSchemaGetter getter = new TestingSchemaGetter(new SchemaInfo(schema, 1));
         getter.updateLatestSchemaInfo(new SchemaInfo(schema, 2));
         TableConfig config = new TableConfig(new Configuration());
-        RetractRowMerger merger =
+        RowMerger merger =
                 new AggregateRowMerger(config, config.getKvFormat(), getter)
                         .configureTargetColumns(
                                 partial ? new int[] {0, 2} : null, (short) 2, schema);
@@ -1139,6 +1139,36 @@ class AggregateRowMergerTest {
 
     // ========== Retract Tests ==========
 
+    @Test
+    void testUnchangedRetractReturnsOldValueAcrossSchemaEvolution() {
+        Schema oldSchema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column(
+                                "maximum",
+                                DataTypes.INT(),
+                                AggFunctions.MAX().withIgnoreRetract(true))
+                        .primaryKey("id")
+                        .build();
+        Schema newSchema =
+                Schema.newBuilder().fromSchema(oldSchema).column("added", DataTypes.INT()).build();
+        TestingSchemaGetter schemas = new TestingSchemaGetter(new SchemaInfo(oldSchema, 1));
+        schemas.updateLatestSchemaInfo(new SchemaInfo(newSchema, 2));
+        TableConfig config = new TableConfig(new Configuration());
+        AggregateRowMerger merger = new AggregateRowMerger(config, config.getKvFormat(), schemas);
+        BinaryValue input =
+                new BinaryValue(
+                        (short) 1, compactedRow(oldSchema.getRowType(), new Object[] {1, 7}));
+        BinaryValue old =
+                new BinaryValue(
+                        (short) 1, compactedRow(oldSchema.getRowType(), new Object[] {1, 9}));
+
+        merger.configureTargetColumns(null, (short) 1, oldSchema);
+        assertThat(merger.retract(old, input)).isSameAs(old);
+        merger.configureTargetColumns(null, (short) 2, newSchema);
+        assertThat(merger.retract(old, input)).isSameAs(old);
+    }
+
     @ParameterizedTest
     @EnumSource(KvFormat.class)
     void testRetractNonNullableField(KvFormat format) {
@@ -1160,14 +1190,6 @@ class AggregateRowMergerTest {
                             format,
                             new TestingSchemaGetter(new SchemaInfo(schema, SCHEMA_ID)));
             merger.configureTargetColumns(null, SCHEMA_ID, schema);
-            if (!function.equals(AggFunctions.SUM())) {
-                assertThatThrownBy(() -> merger.validateRetract(SCHEMA_ID))
-                        .isInstanceOf(InvalidRecordException.class)
-                        .hasMessageContaining("amount")
-                        .hasMessageContaining("NOT NULL");
-                continue;
-            }
-            merger.validateRetract(SCHEMA_ID);
             RowEncoder encoder = RowEncoder.create(format, schema.getRowType());
             encoder.startNewRow();
             encoder.encodeField(0, 1);
@@ -1177,6 +1199,13 @@ class AggregateRowMergerTest {
             encoder.encodeField(0, 1);
             encoder.encodeField(1, 10);
             BinaryValue old = toBinaryValue(encoder.finishRow());
+            if (!function.equals(AggFunctions.SUM())) {
+                assertThatThrownBy(() -> merger.retract(old, input))
+                        .isInstanceOf(InvalidRecordException.class)
+                        .hasMessageContaining("amount")
+                        .hasMessageContaining("NOT NULL");
+                continue;
+            }
             assertThat(merger.retract(null, input).row.getInt(1)).isEqualTo(-3);
             assertThat(merger.retract(old, input).row.getInt(1)).isEqualTo(7);
         }
@@ -1202,12 +1231,17 @@ class AggregateRowMergerTest {
         TableConfig config = new TableConfig(new Configuration());
         AggregateRowMerger merger = new AggregateRowMerger(config, config.getKvFormat(), getter);
         merger.configureTargetColumns(null, (short) 2, newSchema);
-        merger.validateRetract((short) 1);
-        assertThatThrownBy(() -> merger.validateRetract((short) 2))
+        BinaryValue oldValue =
+                new BinaryValue(
+                        (short) 2, compactedRow(newSchema.getRowType(), new Object[] {1, 100L, 9}));
+        BinaryValue newInput =
+                new BinaryValue(
+                        (short) 2, compactedRow(newSchema.getRowType(), new Object[] {1, 30L, 9}));
+        assertThatThrownBy(() -> merger.retract(oldValue, newInput))
                 .isInstanceOf(InvalidRecordException.class)
                 .hasMessageContaining("Column 'maximum' does not support RETRACT.");
         merger.configureTargetColumns(new int[] {0, 1}, (short) 2, newSchema)
-                .validateRetract((short) 2);
+                .retract(oldValue, newInput);
         BinaryValue result =
                 merger.retract(
                         new BinaryValue(
@@ -1223,8 +1257,7 @@ class AggregateRowMergerTest {
     @Test
     void testPartialRetractFirstWrite() {
         AggregateRowMerger merger = createMerger(SCHEMA_SUM, new TableConfig(new Configuration()));
-        RetractRowMerger partial =
-                merger.configureTargetColumns(new int[] {0, 1}, SCHEMA_ID, SCHEMA_SUM);
+        RowMerger partial = merger.configureTargetColumns(new int[] {0, 1}, SCHEMA_ID, SCHEMA_SUM);
         BinaryValue value = toBinaryValue(compactedRow(ROW_TYPE_SUM, new Object[] {1, 30L, 10.5}));
 
         BinaryValue result = partial.retract(null, value);
@@ -1281,7 +1314,7 @@ class AggregateRowMergerTest {
                         .primaryKey("id", "tag")
                         .build();
         RowType type = schema.getRowType();
-        RetractRowMerger merger =
+        RowMerger merger =
                 createMerger(schema, new TableConfig(new Configuration()))
                         .configureTargetColumns(new int[] {0, 1, 2}, SCHEMA_ID, schema);
         BinaryValue result =
@@ -1305,7 +1338,7 @@ class AggregateRowMergerTest {
         AggregateRowMerger merger = createMerger(schema, tableConfig);
 
         // Partial update targeting id and val only
-        RetractRowMerger partialMerger =
+        RowMerger partialMerger =
                 merger.configureTargetColumns(new int[] {0, 1}, SCHEMA_ID, schema);
 
         // Existing row: id=1, val=42, other=null (non-target already null)

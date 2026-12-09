@@ -18,21 +18,18 @@
 package org.apache.fluss.server.kv.rowmerger;
 
 import org.apache.fluss.config.TableConfig;
-import org.apache.fluss.exception.InvalidKvMutationException;
 import org.apache.fluss.metadata.DeleteBehavior;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.record.BinaryValue;
 import org.apache.fluss.row.BinaryRow;
-import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.row.PaddingRow;
 import org.apache.fluss.row.encode.RowEncoder;
 import org.apache.fluss.server.kv.rowmerger.aggregate.AggregateFieldsProcessor;
 import org.apache.fluss.server.kv.rowmerger.aggregate.AggregationContext;
 import org.apache.fluss.server.kv.rowmerger.aggregate.AggregationContextCache;
 import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldAggregator;
-import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldLastNonNullValueAgg;
-import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldLastValueAgg;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
@@ -59,7 +56,7 @@ import java.util.Set;
  * <p>This class is thread-safe as it is guaranteed to be accessed by a single thread at a time
  * (protected by KvTablet's write lock).
  */
-public class AggregateRowMerger implements RetractRowMerger {
+public class AggregateRowMerger implements RowMerger {
 
     // Cache configuration constants
     private static final int PARTIAL_MERGER_CACHE_MAX_SIZE = 4;
@@ -74,13 +71,15 @@ public class AggregateRowMerger implements RetractRowMerger {
 
     // the current target schema id which is updated before merge() operation
     private short targetSchemaId = -1;
+    private short validatedInputSchemaId = -1;
+    private PaddingRow targetPaddingRow;
 
     public AggregateRowMerger(
             TableConfig tableConfig, KvFormat kvFormat, SchemaGetter schemaGetter) {
         this.schemaGetter = schemaGetter;
         // Extract configuration from TableConfig to ensure single source of truth
         this.deleteBehavior = tableConfig.getDeleteBehavior().orElse(DeleteBehavior.IGNORE);
-        this.contextCache = new AggregationContextCache(schemaGetter, kvFormat, tableConfig);
+        this.contextCache = new AggregationContextCache(schemaGetter, kvFormat);
         // Initialize cache with same settings as PartialUpdaterCache and AggregationContextCache
         this.partialMergerCache =
                 Caffeine.newBuilder()
@@ -134,7 +133,15 @@ public class AggregateRowMerger implements RetractRowMerger {
 
     @Override
     public BinaryValue retract(@Nullable BinaryValue oldValue, BinaryValue retractValue) {
-        return retractFields(contextCache, targetSchemaId, oldValue, retractValue, null);
+        if (validatedInputSchemaId != retractValue.schemaId) {
+            validateRetractFields(
+                    contextCache.getContext(targetSchemaId),
+                    contextCache.getContext(retractValue.schemaId),
+                    null);
+            validatedInputSchemaId = retractValue.schemaId;
+        }
+        return retractFields(
+                contextCache, targetSchemaId, oldValue, retractValue, null, targetPaddingRow);
     }
 
     private static BinaryValue retractFields(
@@ -142,7 +149,8 @@ public class AggregateRowMerger implements RetractRowMerger {
             short targetSchemaId,
             @Nullable BinaryValue oldValue,
             BinaryValue input,
-            @Nullable BitSet targetColumnIds) {
+            @Nullable BitSet targetColumnIds,
+            PaddingRow targetPaddingRow) {
         AggregationContext target = contextCache.getContext(targetSchemaId);
         AggregationContext inputContext = contextCache.getContext(input.schemaId);
         RowEncoder encoder = target.getRowEncoder();
@@ -161,7 +169,15 @@ public class AggregateRowMerger implements RetractRowMerger {
                     encoder);
         }
         // Aggregate nulls and zeros are values, not evidence that the key should be deleted.
-        return new BinaryValue(targetSchemaId, encoder.finishRow());
+        BinaryValue result = new BinaryValue(targetSchemaId, encoder.finishRow());
+        if (oldValue != null
+                && (oldValue.schemaId == targetSchemaId
+                        ? result.equals(oldValue)
+                        : target.rowsEqual(
+                                targetPaddingRow.replaceRow(oldValue.row), result.row))) {
+            return oldValue;
+        }
+        return result;
     }
 
     @Override
@@ -170,22 +186,13 @@ public class AggregateRowMerger implements RetractRowMerger {
     }
 
     @Override
-    public boolean targetRowsEqual(InternalRow before, InternalRow after) {
-        return contextCache.getContext(targetSchemaId).rowsEqual(before, after);
-    }
-
-    @Override
-    public void validateRetract(short inputSchemaId) {
-        validateRetractFields(
-                contextCache.getContext(targetSchemaId),
-                contextCache.getContext(inputSchemaId),
-                null);
-    }
-
-    @Override
-    public RetractRowMerger configureTargetColumns(
+    public RowMerger configureTargetColumns(
             @Nullable int[] targetColumns, short latestSchemaId, Schema latestSchema) {
         if (targetColumns == null) {
+            if (this.targetSchemaId != latestSchemaId) {
+                validatedInputSchemaId = -1;
+                targetPaddingRow = new PaddingRow(latestSchema.getRowType().getFieldCount());
+            }
             this.targetSchemaId = latestSchemaId;
             return this;
         }
@@ -244,24 +251,10 @@ public class AggregateRowMerger implements RetractRowMerger {
             if (inputIndex == null) {
                 continue;
             }
-            if (!aggregator.supportsRetract()) {
-                throw new InvalidKvMutationException(
-                        String.format("Column '%s' does not support RETRACT.", column.getName()));
-            }
-            if (!column.getDataType().isNullable()
-                    && (aggregator instanceof FieldLastValueAgg
-                            || (aggregator instanceof FieldLastNonNullValueAgg
-                                    && !inputContext
-                                            .getSchema()
-                                            .getColumns()
-                                            .get(inputIndex)
-                                            .getDataType()
-                                            .isNullable()))) {
-                throw new InvalidKvMutationException(
-                        "Cannot retract field '"
-                                + column.getName()
-                                + "': the result is NULL for a NOT NULL column.");
-            }
+            aggregator.validateRetract(
+                    column.getName(),
+                    column.getDataType(),
+                    inputContext.getSchema().getColumns().get(inputIndex).getDataType());
         }
     }
 
@@ -324,7 +317,7 @@ public class AggregateRowMerger implements RetractRowMerger {
      * <p>This class is thread-safe as it is guaranteed to be accessed by a single thread at a time
      * (protected by KvTablet's write lock).
      */
-    private static class PartialAggregateRowMerger implements RetractRowMerger {
+    private static class PartialAggregateRowMerger implements RowMerger {
         // Cache size and expiration configuration
         private static final int TARGET_POS_BITSET_CACHE_MAX_SIZE = 4;
         private static final Duration TARGET_POS_BITSET_CACHE_EXPIRE_DURATION =
@@ -344,6 +337,8 @@ public class AggregateRowMerger implements RetractRowMerger {
         private final BitSet targetPosBitSet;
 
         private final boolean targetRequiresAggOnFirstWrite;
+        private short validatedInputSchemaId = -1;
+        private final PaddingRow targetPaddingRow;
 
         // Cache target positions for other schemas used by first writes and delete operations
         private final Cache<Short, BitSet> targetPosBitSetCache;
@@ -360,6 +355,7 @@ public class AggregateRowMerger implements RetractRowMerger {
             this.schemaGetter = schemaGetter;
             this.contextCache = contextCache;
             this.targetSchemaId = schemaId;
+            this.targetPaddingRow = new PaddingRow(schema.getRowType().getFieldCount());
 
             // Perform sanity check using the provided schema
             AggregationContext context = contextCache.getOrCreateContext(schemaId, schema);
@@ -407,8 +403,20 @@ public class AggregateRowMerger implements RetractRowMerger {
 
         @Override
         public BinaryValue retract(@Nullable BinaryValue oldValue, BinaryValue retractValue) {
+            if (validatedInputSchemaId != retractValue.schemaId) {
+                validateRetractFields(
+                        contextCache.getContext(targetSchemaId),
+                        contextCache.getContext(retractValue.schemaId),
+                        targetColumnIdBitSet);
+                validatedInputSchemaId = retractValue.schemaId;
+            }
             return retractFields(
-                    contextCache, targetSchemaId, oldValue, retractValue, targetColumnIdBitSet);
+                    contextCache,
+                    targetSchemaId,
+                    oldValue,
+                    retractValue,
+                    targetColumnIdBitSet,
+                    targetPaddingRow);
         }
 
         @Override
@@ -467,20 +475,7 @@ public class AggregateRowMerger implements RetractRowMerger {
         }
 
         @Override
-        public boolean targetRowsEqual(InternalRow before, InternalRow after) {
-            return contextCache.getContext(targetSchemaId).rowsEqual(before, after);
-        }
-
-        @Override
-        public void validateRetract(short inputSchemaId) {
-            validateRetractFields(
-                    contextCache.getContext(targetSchemaId),
-                    contextCache.getContext(inputSchemaId),
-                    targetColumnIdBitSet);
-        }
-
-        @Override
-        public RetractRowMerger configureTargetColumns(
+        public RowMerger configureTargetColumns(
                 @Nullable int[] targetColumns, short latestSchemaId, Schema latestSchema) {
             throw new IllegalStateException(
                     "PartialAggregateRowMerger does not support reconfigure target merge columns.");

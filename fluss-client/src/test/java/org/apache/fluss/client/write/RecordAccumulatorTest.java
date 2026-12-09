@@ -45,6 +45,7 @@ import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.record.LogRecordBatch;
 import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.record.MemoryLogRecords;
+import org.apache.fluss.record.MutationType;
 import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.GenericRow;
@@ -828,6 +829,11 @@ class RecordAccumulatorTest {
                         null,
                         MergeMode.DEFAULT,
                         useMutationType);
+        assertThat(upsert.getMutationType())
+                .isEqualTo(useMutationType ? MutationType.UPSERT : null);
+        assertThat(retract.getMutationType()).isEqualTo(MutationType.RETRACT);
+        assertThat(delete.getMutationType())
+                .isEqualTo(useMutationType ? MutationType.DELETE : null);
         if (useMutationType) {
             assertThat(upsert.getEstimatedSizeInBytes())
                     .isEqualTo(

@@ -33,8 +33,11 @@ import org.apache.fluss.client.table.writer.TableUpsert;
 import org.apache.fluss.client.table.writer.Upsert;
 import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.metadata.SchemaGetter;
+import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.types.DataTypeChecks;
+import org.apache.fluss.types.RowType;
 
 import javax.annotation.Nullable;
 
@@ -47,6 +50,8 @@ import static org.apache.fluss.utils.Preconditions.checkState;
  */
 @PublicEvolving
 public class FlussTable implements Table {
+
+    private static final int INITIAL_SCHEMA_ID = 1;
 
     private final FlussConnection conn;
     private final TablePath tablePath;
@@ -68,10 +73,24 @@ public class FlussTable implements Table {
         return tableInfo;
     }
 
-    /** Returns the schema history for this table. */
+    /** Resolves the schema used by a previously planned input row. */
     @Internal
-    public SchemaGetter getSchemaGetter() {
-        return schemaGetter;
+    public SchemaInfo resolveWriteSchema(RowType inputRowType) {
+        SchemaInfo current = tableInfo.getSchemaInfo();
+        if (inputRowType.getFieldCount() >= current.getSchema().getRowType().getFieldCount()) {
+            return current;
+        }
+        for (int id = current.getSchemaId() - 1; id >= INITIAL_SCHEMA_ID; id--) {
+            org.apache.fluss.metadata.Schema historical = schemaGetter.getSchema(id);
+            if (historical.getRowType().getFieldCount() < inputRowType.getFieldCount()) {
+                break;
+            }
+            if (DataTypeChecks.equalsIgnoreFieldDescriptionsAndIds(
+                    historical.getRowType(), inputRowType)) {
+                return new SchemaInfo(historical, id);
+            }
+        }
+        return current;
     }
 
     @Override

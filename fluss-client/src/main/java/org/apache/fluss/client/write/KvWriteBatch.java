@@ -117,10 +117,6 @@ public class KvWriteBatch extends WriteBatch {
         if (!hasMutationType && writeRecord.useMutationType()) {
             return false;
         }
-        // RETRACT must never enter a legacy batch, even if its format hint is absent.
-        if (!hasMutationType && writeRecord.isRetract()) {
-            return false;
-        }
 
         byte[] key = writeRecord.getKey();
         checkNotNull(key, "key must be not null for kv record");
@@ -132,8 +128,14 @@ public class KvWriteBatch extends WriteBatch {
         if (!recordsBuilder.hasRoomFor(key, row) || isClosed()) {
             return false;
         } else {
-            if (writeRecord.isRetract()) {
-                recordsBuilder.append(MutationType.RETRACT, key, row);
+            if (hasMutationType) {
+                MutationType mutationType = writeRecord.getMutationType();
+                recordsBuilder.append(
+                        mutationType != null
+                                ? mutationType
+                                : row == null ? MutationType.DELETE : MutationType.UPSERT,
+                        key,
+                        row);
             } else {
                 recordsBuilder.append(key, row);
             }

@@ -23,6 +23,7 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.record.CompactedLogRecord;
 import org.apache.fluss.record.DefaultKvRecord;
 import org.apache.fluss.record.IndexedLogRecord;
+import org.apache.fluss.record.MutationType;
 import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.compacted.CompactedRow;
@@ -116,8 +117,7 @@ public final class WriteRecord {
                 targetColumns,
                 estimatedSizeInBytes,
                 mergeMode,
-                false,
-                useMutationType);
+                useMutationType ? MutationType.UPSERT : null);
     }
 
     /**
@@ -149,8 +149,7 @@ public final class WriteRecord {
                 targetColumns,
                 estimatedSizeInBytes,
                 mergeMode,
-                true,
-                true);
+                MutationType.RETRACT);
     }
 
     /** Create a write record for delete operation and partial-delete update. */
@@ -212,8 +211,7 @@ public final class WriteRecord {
                 targetColumns,
                 estimatedSizeInBytes,
                 mergeMode,
-                false,
-                useMutationType);
+                useMutationType ? MutationType.DELETE : null);
     }
 
     /** Create a write record for append operation for indexed format. */
@@ -304,8 +302,7 @@ public final class WriteRecord {
      */
     private final MergeMode mergeMode;
 
-    private final boolean retract;
-    private final boolean useMutationType;
+    private final @Nullable MutationType mutationType;
 
     private WriteRecord(
             TableInfo tableInfo,
@@ -327,8 +324,7 @@ public final class WriteRecord {
                 targetColumns,
                 estimatedSizeInBytes,
                 mergeMode,
-                false,
-                false);
+                null);
     }
 
     private WriteRecord(
@@ -341,8 +337,7 @@ public final class WriteRecord {
             @Nullable int[] targetColumns,
             int estimatedSizeInBytes,
             MergeMode mergeMode,
-            boolean retract,
-            boolean useMutationType) {
+            @Nullable MutationType mutationType) {
         this.tableInfo = tableInfo;
         this.physicalTablePath = physicalTablePath;
         this.key = key;
@@ -352,8 +347,7 @@ public final class WriteRecord {
         this.targetColumns = targetColumns;
         this.estimatedSizeInBytes = estimatedSizeInBytes;
         this.mergeMode = mergeMode;
-        this.retract = retract;
-        this.useMutationType = useMutationType;
+        this.mutationType = mutationType;
     }
 
     public PhysicalTablePath getPhysicalTablePath() {
@@ -394,14 +388,20 @@ public final class WriteRecord {
         return mergeMode;
     }
 
+    /** Returns the explicit mutation type, or null for a legacy KV or LOG record. */
+    @Nullable
+    public MutationType getMutationType() {
+        return mutationType;
+    }
+
     /** Returns whether this write retracts a contribution. */
     public boolean isRetract() {
-        return retract;
+        return mutationType == MutationType.RETRACT;
     }
 
     /** Returns whether this record starts a batch carrying mutation types. */
     public boolean useMutationType() {
-        return useMutationType;
+        return mutationType != null;
     }
 
     /**

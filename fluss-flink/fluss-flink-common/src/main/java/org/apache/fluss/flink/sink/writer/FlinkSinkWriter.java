@@ -29,6 +29,7 @@ import org.apache.fluss.flink.row.OperationType;
 import org.apache.fluss.flink.row.RowWithOp;
 import org.apache.fluss.flink.sink.serializer.FlussSerializationSchema;
 import org.apache.fluss.flink.sink.serializer.SerializerInitContextImpl;
+import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.metrics.Gauge;
@@ -66,6 +67,7 @@ public abstract class FlinkSinkWriter<InputT> implements SinkWriter<InputT> {
 
     private transient Connection connection;
     protected transient Table table;
+    protected transient SchemaInfo writeSchemaInfo;
     protected transient FlinkMetricRegistry flinkMetricRegistry;
 
     protected transient SinkWriterMetricGroup metricGroup;
@@ -117,9 +119,10 @@ public abstract class FlinkSinkWriter<InputT> implements SinkWriter<InputT> {
         sanityCheck(table.getTableInfo());
 
         try {
+            this.writeSchemaInfo = prepareWriteSchema(table.getTableInfo());
             this.serializationSchema.open(
                     new SerializerInitContextImpl(
-                            prepareWriteSchema(table.getTableInfo()), tableRowType, false));
+                            writeSchemaInfo.getSchema().getRowType(), tableRowType, false));
         } catch (Exception e) {
             throw new FlussRuntimeException(e);
         }
@@ -128,8 +131,8 @@ public abstract class FlinkSinkWriter<InputT> implements SinkWriter<InputT> {
     }
 
     /** Selects the writing schema used to initialize the serializer and writer. */
-    protected org.apache.fluss.types.RowType prepareWriteSchema(TableInfo currentTable) {
-        return currentTable.getRowType();
+    protected SchemaInfo prepareWriteSchema(TableInfo currentTable) {
+        return currentTable.getSchemaInfo();
     }
 
     protected void initMetrics() {

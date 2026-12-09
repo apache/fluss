@@ -81,6 +81,8 @@ public interface UpsertWriter extends TableWriter {
      *
      * @param row the input contribution to retract, including primary key fields
      * @return A {@link CompletableFuture} that returns retract result when complete normally.
+     * @throws org.apache.fluss.exception.InvalidKvMutationException if a participating field cannot
+     *     be retracted or the payload is invalid
      */
     CompletableFuture<RetractResult> retract(InternalRow row);
 

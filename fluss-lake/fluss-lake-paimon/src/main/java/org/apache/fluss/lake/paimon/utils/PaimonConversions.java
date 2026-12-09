@@ -1024,9 +1024,13 @@ public class PaimonConversions {
             return null;
         }
         String function = getPaimonAggregateFunction(options, fieldName);
-        return function == null
-                ? AggFunctions.LAST_VALUE_IGNORE_NULLS()
-                : toFlussAggregateFunction(function);
+        AggFunction flussFunction =
+                function == null
+                        ? AggFunctions.LAST_VALUE_IGNORE_NULLS()
+                        : toFlussAggregateFunction(function);
+        return flussFunction == null
+                ? null
+                : flussFunction.withIgnoreRetract(options.fieldAggIgnoreRetract(fieldName));
     }
 
     @Nullable

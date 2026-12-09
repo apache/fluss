@@ -51,7 +51,6 @@ import org.apache.fluss.server.kv.historical.LocalValueLookupResult;
 import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer;
 import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer.TruncateReason;
 import org.apache.fluss.server.kv.rowmerger.DefaultRowMerger;
-import org.apache.fluss.server.kv.rowmerger.RetractRowMerger;
 import org.apache.fluss.server.kv.rowmerger.RowMerger;
 import org.apache.fluss.server.kv.wal.ArrowWalBuilder;
 import org.apache.fluss.server.kv.wal.CompactedWalBuilder;
@@ -74,6 +73,8 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Optional;
 import java.util.Set;
+
+import static org.apache.fluss.record.LogRecordBatchFormat.NO_WRITER_ID;
 
 /**
  * Processes a KV record batch into local state mutations and the corresponding WAL records.
@@ -167,9 +168,9 @@ public final class KvWriteProcessor {
             @Nullable String originalPartitionName,
             @Nullable HistoricalValueLookup historicalValueLookup)
             throws Exception {
-        if (kvRecords.hasMutationType()) {
-            // Replaying an accepted retract can change state or fail (for example, division by
-            // zero after a later upsert). Resolve known duplicates before invoking aggregators.
+        if (kvRecords.writerId() != NO_WRITER_ID) {
+            // Resolve retained duplicates before invoking aggregators. Replaying a retract can
+            // change state or fail after later writes.
             Optional<LogAppendInfo> duplicate =
                     logTablet.findDuplicateBatch(kvRecords.writerId(), kvRecords.batchSequence());
             if (duplicate.isPresent()) {
@@ -331,76 +332,11 @@ public final class KvWriteProcessor {
             @Nullable String originalPartitionName,
             @Nullable HistoricalValueLookup historicalValueLookup)
             throws Exception {
-        if (kvRecords.hasMutationType()) {
-            processKvRecordsWithMutationType(
-                    kvRecords,
-                    schemaIdOfNewData,
-                    writeContext,
-                    walBuilder,
-                    latestSchemaRow,
-                    startLogOffset,
-                    stateAccessor,
-                    originalPartitionName,
-                    historicalValueLookup);
-            return;
-        }
-        long logOffset = startLogOffset;
-
-        // TODO: reuse the read context
-        KvRecordBatch.ReadContext readContext =
-                KvRecordReadContext.createReadContext(kvFormat, schemaGetter);
-
-        for (KvRecord kvRecord : kvRecords.records(readContext)) {
-            byte[] keyBytes = BytesUtils.toArray(kvRecord.getKey());
-            KvPreWriteBuffer.Key key = stateAccessor.encodeKey(keyBytes, originalPartitionName);
-            BinaryRow row = kvRecord.getRow();
-            BinaryValue currentValue = row == null ? null : new BinaryValue(schemaIdOfNewData, row);
-
-            if (currentValue == null) {
-                logOffset =
-                        processDeletion(
-                                key,
-                                writeContext.rowMerger,
-                                walBuilder,
-                                latestSchemaRow,
-                                logOffset,
-                                stateAccessor,
-                                keyBytes,
-                                historicalValueLookup);
-            } else {
-                logOffset =
-                        processUpsert(
-                                key,
-                                currentValue,
-                                writeContext.rowMerger,
-                                writeContext.autoIncrementUpdater,
-                                walBuilder,
-                                latestSchemaRow,
-                                logOffset,
-                                stateAccessor,
-                                keyBytes,
-                                historicalValueLookup);
-            }
-        }
-    }
-
-    private void processKvRecordsWithMutationType(
-            KvRecordBatch kvRecords,
-            short schemaIdOfNewData,
-            WriteContext writeContext,
-            WalBuilder walBuilder,
-            PaddingRow latestSchemaRow,
-            long startLogOffset,
-            KvStateAccessor stateAccessor,
-            @Nullable String originalPartitionName,
-            @Nullable HistoricalValueLookup historicalValueLookup)
-            throws Exception {
         long logOffset = startLogOffset;
         KvRecordBatch.ReadContext readContext =
                 KvRecordReadContext.createReadContext(kvFormat, schemaGetter);
-        RetractRowMerger retractMerger = null;
-        // Each mutation observes the previous mutation's state. Client batching does not establish
-        // a retract/upsert pair or suppress its intermediate CDC transition.
+
+        // Every mutation observes the previous mutation's state, including intermediate CDC.
         for (KvRecord kvRecord : kvRecords.records(readContext)) {
             byte[] primaryKey = BytesUtils.toArray(kvRecord.getKey());
             KvPreWriteBuffer.Key key = stateAccessor.encodeKey(primaryKey, originalPartitionName);
@@ -442,52 +378,21 @@ public final class KvWriteProcessor {
                                     historicalValueLookup);
                     break;
                 case RETRACT:
-                    if (retractMerger == null) {
-                        if (!(writeContext.rowMerger instanceof RetractRowMerger)) {
-                            throw new InvalidKvMutationException(
-                                    "RETRACT records require an aggregation merge engine table in DEFAULT merge mode.");
-                        }
-                        retractMerger = (RetractRowMerger) writeContext.rowMerger;
-                        retractMerger.validateRetract(schemaIdOfNewData);
-                    }
                     if (value == null) {
                         throw new InvalidKvMutationException(
                                 "RETRACT record must carry a non-null row value.");
                     }
-                    BinaryValue oldValue =
-                            getPreviousValue(key, primaryKey, stateAccessor, historicalValueLookup);
-                    BinaryValue newValue;
-                    try {
-                        newValue = retractMerger.retract(oldValue, value);
-                    } catch (InvalidRecordException e) {
-                        throw new InvalidKvMutationException(
-                                String.format(
-                                        "Cannot retract record in %s with encoded primary key %s: %s",
-                                        tableBucket, Arrays.toString(primaryKey), e.getMessage()),
-                                e);
-                    }
-                    if (oldValue == null) {
-                        logOffset =
-                                applyInsert(
-                                        key,
-                                        newValue,
-                                        walBuilder,
-                                        latestSchemaRow,
-                                        logOffset,
-                                        writeContext.autoIncrementUpdater,
-                                        stateAccessor);
-                    } else if (!sameRowAfterRetract(
-                            oldValue, newValue, latestSchemaRow, retractMerger)) {
-                        logOffset =
-                                applyUpdate(
-                                        key,
-                                        oldValue,
-                                        newValue,
-                                        walBuilder,
-                                        latestSchemaRow,
-                                        logOffset,
-                                        stateAccessor);
-                    }
+                    logOffset =
+                            processRetract(
+                                    key,
+                                    value,
+                                    writeContext,
+                                    walBuilder,
+                                    latestSchemaRow,
+                                    logOffset,
+                                    stateAccessor,
+                                    primaryKey,
+                                    historicalValueLookup);
                     break;
                 default:
                     throw new InvalidKvMutationException(
@@ -496,16 +401,46 @@ public final class KvWriteProcessor {
         }
     }
 
-    private static boolean sameRowAfterRetract(
-            BinaryValue oldValue,
-            BinaryValue newValue,
+    private long processRetract(
+            KvPreWriteBuffer.Key key,
+            BinaryValue value,
+            WriteContext writeContext,
+            WalBuilder walBuilder,
             PaddingRow latestSchemaRow,
-            RetractRowMerger merger) {
-        if (oldValue.schemaId == newValue.schemaId) {
-            return newValue.equals(oldValue);
+            long logOffset,
+            KvStateAccessor stateAccessor,
+            byte[] primaryKey,
+            @Nullable HistoricalValueLookup historicalValueLookup)
+            throws Exception {
+        BinaryValue oldValue =
+                getPreviousValue(key, primaryKey, stateAccessor, historicalValueLookup);
+        BinaryValue newValue;
+        try {
+            newValue = writeContext.rowMerger.retract(oldValue, value);
+        } catch (InvalidKvMutationException e) {
+            throw e;
+        } catch (InvalidRecordException e) {
+            throw new InvalidKvMutationException(
+                    String.format(
+                            "Cannot retract record in %s with encoded primary key %s: %s",
+                            tableBucket, Arrays.toString(primaryKey), e.getMessage()),
+                    e);
         }
-        // Compare the same row images a CDC reader would see after ADD COLUMN.
-        return merger.targetRowsEqual(latestSchemaRow.replaceRow(oldValue.row), newValue.row);
+        if (oldValue == null) {
+            return applyInsert(
+                    key,
+                    newValue,
+                    walBuilder,
+                    latestSchemaRow,
+                    logOffset,
+                    writeContext.autoIncrementUpdater,
+                    stateAccessor);
+        }
+        if (newValue != oldValue) {
+            return applyUpdate(
+                    key, oldValue, newValue, walBuilder, latestSchemaRow, logOffset, stateAccessor);
+        }
+        return logOffset;
     }
 
     private long processDeletion(
