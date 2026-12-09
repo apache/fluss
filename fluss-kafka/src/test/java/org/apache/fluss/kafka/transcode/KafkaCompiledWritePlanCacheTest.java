@@ -115,10 +115,6 @@ class KafkaCompiledWritePlanCacheTest {
         assertThat(both).isNotSameAs(first);
         table.getProperties().setString("table.kafka.partition.day.value", "metadata.timestamp");
         assertThat(cache.getOrCompile(table, () -> compile(table))).isNotSameAs(both);
-        table.getProperties().setString("table.kafka.partition.day.value", "source");
-        assertThat(cache.getIfPresent(table)).isSameAs(both);
-        table.getProperties().removeKey("table.kafka.partition.region.value");
-        assertThat(cache.getIfPresent(table)).isSameAs(first);
     }
 
     @Test

@@ -152,30 +152,22 @@ public class KafkaMetadataHandlerTest {
     @Test
     public void testPartitionedTablePublishesBucketCountWithoutPhysicalPartitions() {
         TestingMetadataGatewayService service = new TestingMetadataGatewayService();
-        service.putTable(
-                "kafka.ingest",
-                125L,
-                TableDescriptor.builder()
-                        .schema(Schema.newBuilder().column("dt", DataTypes.STRING()).build())
-                        .partitionedBy("dt")
-                        .distributedBy(7)
-                        .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
-                        .build());
+        service.putTable("kafka.ingest", 125L, partitionedDescriptor(2));
         MetadataRequest request = topicsRequest((short) 11, "kafka.ingest");
         MetadataResponseTopic first =
                 handle(service, request, (short) 11).data().topics().find("kafka.ingest");
         assertThat(first.errorCode()).isEqualTo(Errors.NONE.code());
         assertThat(first.partitions())
                 .extracting(MetadataResponsePartition::partitionIndex)
-                .containsExactly(0, 1, 2, 3, 4, 5, 6);
+                .containsExactly(0, 1);
         assertThat(first.partitions())
                 .allSatisfy(partition -> assertThat(partition.leaderId()).isIn(1, 2));
 
-        service.liveKafkaBrokers.clear();
+        service.hasBrokers = false;
         MetadataResponseTopic unavailable =
                 handle(service, request, (short) 11).data().topics().find("kafka.ingest");
         assertThat(unavailable.partitions())
-                .hasSize(7)
+                .hasSize(2)
                 .allSatisfy(
                         partition ->
                                 assertThat(partition.errorCode())
@@ -216,12 +208,7 @@ public class KafkaMetadataHandlerTest {
         service.putTable(
                 "kafka.oversized",
                 125L,
-                TableDescriptor.builder()
-                        .schema(Schema.newBuilder().column("dt", DataTypes.STRING()).build())
-                        .partitionedBy("dt")
-                        .distributedBy(KafkaTableSchema.MAX_INGRESS_PARTITIONS + 1)
-                        .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
-                        .build());
+                partitionedDescriptor(KafkaTableSchema.MAX_INGRESS_PARTITIONS + 1));
         MetadataResponseTopic topic =
                 handle(service, topicsRequest((short) 11, "kafka.oversized"), (short) 11)
                         .data()
@@ -833,6 +820,15 @@ public class KafkaMetadataHandlerTest {
                 version);
     }
 
+    private static TableDescriptor partitionedDescriptor(int bucketCount) {
+        return TableDescriptor.builder()
+                .schema(Schema.newBuilder().column("dt", DataTypes.STRING()).build())
+                .partitionedBy("dt")
+                .distributedBy(bucketCount)
+                .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
+                .build();
+    }
+
     private static TableDescriptor defaultDescriptor() {
         return TableDescriptor.builder()
                 .schema(Schema.newBuilder().column("_kafka_value", DataTypes.BYTES()).build())
@@ -915,7 +911,7 @@ public class KafkaMetadataHandlerTest {
         private int[] topicIsr = new int[] {1, 2};
         private Integer topicBucketEpoch = 7;
         private boolean failMetadata;
-        private final Set<Integer> liveKafkaBrokers = new HashSet<>(Arrays.asList(1, 2));
+        private boolean hasBrokers = true;
 
         private TestingMetadataGatewayService() {
             putTable("kafka.topic", 123L);
@@ -986,11 +982,14 @@ public class KafkaMetadataHandlerTest {
                                             Collections.singletonList(
                                                     new Endpoint("broker-2", 9093, "KAFKA")),
                                             ServerType.TABLET_SERVER)));
-            servers.removeIf(server -> !liveKafkaBrokers.contains(server.id()));
             // A real cache with no MetadataManager proves this path needs no schema lookup.
             TabletServerMetadataCache cache = new TabletServerMetadataCache(null);
             cache.updateClusterMetadata(
-                    new ClusterMetadata(null, servers, metadata, Collections.emptyList()));
+                    new ClusterMetadata(
+                            null,
+                            hasBrokers ? servers : Collections.emptySet(),
+                            metadata,
+                            Collections.emptyList()));
             return cache.getMetadataView(
                     session.getListenerName(),
                     path -> {

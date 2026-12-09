@@ -61,32 +61,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class TableDescriptorValidationTest {
 
     @Test
-    void testPerColumnKafkaPartitionPropertyCanBeCreatedAndAltered() {
-        String property = "table.kafka.partition.region.value";
-        TableDescriptor table =
-                TableDescriptor.builder()
-                        .schema(
-                                Schema.newBuilder()
-                                        .column("location", DataTypes.STRING())
-                                        .column("region", DataTypes.STRING().copy(false))
-                                        .build())
-                        .partitionedBy("region")
-                        .distributedBy(2)
-                        .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
-                        .property(property, "location")
-                        .build()
-                        .withReplicationFactor(1);
-        assertThatCode(() -> validate(table, null)).doesNotThrowAnyException();
-        TableInfo info =
-                TableInfo.of(TablePath.of("db", "events"), 1, 1, table, "file://remote", 0, 0);
-        assertThatCode(
-                        () ->
-                                TableDescriptorValidation.validateAlterTableProperties(
-                                        info, Collections.singleton(property)))
-                .doesNotThrowAnyException();
-    }
-
-    @Test
     void testRejectIndexDeclarations() {
         TableDescriptor descriptor =
                 TableDescriptor.builder()

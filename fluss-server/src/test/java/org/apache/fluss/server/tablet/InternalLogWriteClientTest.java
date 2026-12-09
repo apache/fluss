@@ -17,206 +17,174 @@
 
 package org.apache.fluss.server.tablet;
 
+import org.apache.fluss.cluster.Endpoint;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.ServerType;
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
-import org.apache.fluss.rpc.RpcClient;
+import org.apache.fluss.exception.NetworkException;
+import org.apache.fluss.memory.MemorySegment;
+import org.apache.fluss.metrics.groups.MetricGroup;
+import org.apache.fluss.metrics.util.NOPMetricsGroup;
+import org.apache.fluss.record.bytesview.MemorySegmentBytesView;
+import org.apache.fluss.rpc.TestingTabletGatewayService;
 import org.apache.fluss.rpc.messages.ApiMessage;
+import org.apache.fluss.rpc.messages.FetchLogRequest;
+import org.apache.fluss.rpc.messages.FetchLogResponse;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
 import org.apache.fluss.rpc.messages.ProduceLogResponse;
+import org.apache.fluss.rpc.metrics.TestingClientMetricGroup;
+import org.apache.fluss.rpc.netty.client.NettyClient;
+import org.apache.fluss.rpc.netty.server.NettyServer;
+import org.apache.fluss.rpc.netty.server.RequestsMetrics;
 import org.apache.fluss.rpc.protocol.ApiKeys;
-import org.apache.fluss.rpc.protocol.Errors;
-import org.apache.fluss.testutils.common.CommonTestUtils;
+import org.apache.fluss.utils.IOUtils;
 import org.apache.fluss.utils.clock.ManualClock;
 
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-import java.io.IOException;
 import java.time.Duration;
+import java.util.Collections;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.RunnableScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Contract tests for forwarding through a borrowed RPC client. */
+/** Tests forwarding and source-data ownership on the TabletServer's shared connection. */
 class InternalLogWriteClientTest {
 
-    private static final ServerNode FIRST =
-            new ServerNode(1, "localhost", 1001, ServerType.TABLET_SERVER);
-    private static final ServerNode SECOND =
-            new ServerNode(2, "localhost", 1002, ServerType.TABLET_SERVER);
-    private static final long SHORT_DEADLINE = TimeUnit.MINUTES.toNanos(1);
     private static final long LONG_DEADLINE = TimeUnit.MINUTES.toNanos(10);
 
-    @Test
-    void testCancellingBusinessFutureDoesNotCancelNativeOrReleaseSource() throws Exception {
-        TestingRpcClient rpc = new TestingRpcClient();
-        AtomicInteger released = new AtomicInteger();
-        try (InternalLogWriteClient client = client(rpc, new Configuration(), new ManualClock())) {
-            CompletableFuture<ProduceLogResponse> result =
-                    client.produceLog(FIRST, request(), LONG_DEADLINE, released::incrementAndGet);
-            CompletableFuture<ApiMessage> call = rpc.nextCall();
-            result.cancel(false);
-            assertThat(call).isNotDone();
-            assertThat(released).hasValue(0);
-            call.complete(new ProduceLogResponse());
-            client.checkTimeouts().get(10, TimeUnit.SECONDS);
-            assertThat(released).hasValue(1);
-            assertThat(call).isNotCancelled();
-        }
-    }
+    private final ControlledTabletGateway service = new ControlledTabletGateway();
+    private final ManualClock clock = new ManualClock();
+    private final ScheduledThreadPoolExecutor control = new ScheduledThreadPoolExecutor(1);
+    private NettyServer server;
+    private NettyClient rpcClient;
+    private ServerNode node;
+    private InternalLogWriteClient forwarding;
 
-    @Test
-    void testFailedAttemptsReleaseTheirNetworkBudgetAfterTtl() throws Exception {
-        Configuration configuration = new Configuration();
-        configuration.set(InternalLogWriteConfig.MAX_UNCONFIRMED_NETWORK_BYTES, new MemorySize(1));
-        configuration.set(InternalLogWriteConfig.UNCONFIRMED_NETWORK_BYTES_TTL, Duration.ofDays(1));
-        TestingRpcClient rpc = new TestingRpcClient();
-        ScheduledThreadPoolExecutor control = new ScheduledThreadPoolExecutor(1);
-        AtomicInteger released = new AtomicInteger();
-        try (InternalLogWriteClient client =
+    @BeforeEach
+    void setup() throws Exception {
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.NETTY_SERVER_NUM_WORKER_THREADS, 1);
+        conf.set(ConfigOptions.NETTY_SERVER_NUM_NETWORK_THREADS, 1);
+        conf.set(ConfigOptions.NETTY_CLIENT_NUM_NETWORK_THREADS, 1);
+        conf.set(InternalLogWriteConfig.MAX_REQUESTS, 2);
+        conf.set(InternalLogWriteConfig.MAX_UNCONFIRMED_NETWORK_BYTES, new MemorySize(1));
+        conf.set(InternalLogWriteConfig.UNCONFIRMED_NETWORK_BYTES_TTL, Duration.ofDays(1));
+        conf.set(InternalLogWriteConfig.CLOSE_TIMEOUT, Duration.ofSeconds(1));
+        MetricGroup metrics = NOPMetricsGroup.newInstance();
+        server =
+                new NettyServer(
+                        conf,
+                        Collections.singleton(new Endpoint("localhost", 0, "INTERNAL")),
+                        service,
+                        metrics,
+                        RequestsMetrics.createTabletServerRequestMetrics(metrics));
+        server.start();
+        Endpoint bound = server.getBindEndpoints().get(0);
+        node = new ServerNode(1, bound.getHost(), bound.getPort(), ServerType.TABLET_SERVER);
+        rpcClient = new NettyClient(conf, TestingClientMetricGroup.newInstance());
+        forwarding =
                 new InternalLogWriteClient(
-                        rpc, new InternalLogWriteConfig(configuration), () -> 0L, control)) {
-            CompletableFuture<ProduceLogResponse> first =
-                    client.produceLog(FIRST, request(), LONG_DEADLINE, released::incrementAndGet);
-            CompletableFuture<ApiMessage> firstCall = rpc.nextCall();
-            CompletableFuture<ProduceLogResponse> second =
-                    client.produceLog(SECOND, request(), LONG_DEADLINE, released::incrementAndGet);
-            CompletableFuture<ApiMessage> secondCall = rpc.nextCall();
-            firstCall.completeExceptionally(new IOException("first connection lost"));
-            assertThatThrownBy(() -> first.get(10, TimeUnit.SECONDS))
-                    .hasCauseInstanceOf(IOException.class);
-            long charge = client.retainedNetworkBytes();
-            assertThat(charge).isPositive();
-            secondCall.completeExceptionally(new IOException("second connection lost"));
-            assertThatThrownBy(() -> second.get(10, TimeUnit.SECONDS))
-                    .hasCauseInstanceOf(IOException.class);
-            assertThat(client.admittedRequests()).isZero();
-            assertThat(client.retainedNetworkBytes()).isEqualTo(2 * charge);
-            assertRejected(
-                    client.produceLog(SECOND, request(), LONG_DEADLINE, released::incrementAndGet));
+                        rpcClient, new InternalLogWriteConfig(conf), clock::nanoseconds, control);
+    }
 
-            triggerNextExpiration(control);
-            assertThat(client.retainedNetworkBytes()).isEqualTo(charge);
-            assertRejected(
-                    client.produceLog(SECOND, request(), LONG_DEADLINE, released::incrementAndGet));
-            assertThat(rpc.calls).isEmpty();
-            triggerNextExpiration(control);
-            assertThat(client.retainedNetworkBytes()).isZero();
-            CompletableFuture<ProduceLogResponse> next =
-                    client.produceLog(SECOND, request(), LONG_DEADLINE, released::incrementAndGet);
-            ProduceLogResponse response = new ProduceLogResponse();
-            response.addBucketsResp()
-                    .setBucketId(0)
-                    .setErrorCode(Errors.NOT_LEADER_OR_FOLLOWER.code());
-            rpc.nextCall().complete(response);
-            assertThat(next.get(10, TimeUnit.SECONDS)).isSameAs(response);
-            assertThat(client.retainedNetworkBytes()).isZero();
-            assertThat(released).hasValue(5);
-        }
-        rpc.assertNotClosedOrDisconnected();
+    @AfterEach
+    void cleanup() throws Exception {
+        IOUtils.closeAll(rpcClient, forwarding, server);
     }
 
     @Test
-    void testTimeoutKeepsRequestWindowUntilNativeCompletion() throws Exception {
-        Configuration configuration = new Configuration();
-        configuration.set(InternalLogWriteConfig.MAX_REQUESTS, 1);
-        TestingRpcClient rpc = new TestingRpcClient();
-        ManualClock clock = new ManualClock();
-        AtomicInteger released = new AtomicInteger();
-        try (InternalLogWriteClient client = client(rpc, configuration, clock)) {
-            CompletableFuture<ProduceLogResponse> first =
-                    client.produceLog(FIRST, request(), SHORT_DEADLINE, released::incrementAndGet);
-            CompletableFuture<ApiMessage> firstCall = rpc.nextCall();
-            clock.advanceTime(Duration.ofMinutes(1));
-            client.checkTimeouts().get(10, TimeUnit.SECONDS);
-            assertTimedOut(first);
-            assertRejected(
-                    client.produceLog(SECOND, request(), LONG_DEADLINE, released::incrementAndGet));
-            assertThat(released).hasValue(1);
-            assertThat(client.admittedRequests()).isEqualTo(1);
-            assertThat(rpc.calls).isEmpty();
-            firstCall.complete(new ProduceLogResponse());
-            client.checkTimeouts().get(10, TimeUnit.SECONDS);
-            CompletableFuture<ProduceLogResponse> next =
-                    client.produceLog(SECOND, request(), LONG_DEADLINE, released::incrementAndGet);
-            rpc.nextCall().complete(new ProduceLogResponse());
-            next.get(10, TimeUnit.SECONDS);
-            assertThat(released).hasValue(3);
-        }
-        rpc.assertNotClosedOrDisconnected();
+    void testTimeoutRetainsPayloadAndWindowWithoutInterruptingSharedConnection() throws Exception {
+        MemorySegment payload = MemorySegment.wrap(new byte[] {42});
+        CompletableFuture<ProduceLogResponse> expired =
+                produce(payload, TimeUnit.MINUTES.toNanos(1));
+        CompletableFuture<ProduceLogResponse> delayedResponse = service.nextProduce();
+        CompletableFuture<ProduceLogResponse> sibling = produce();
+        CompletableFuture<ProduceLogResponse> siblingResponse = service.nextProduce();
+        CompletableFuture<ApiMessage> fetch =
+                rpcClient.sendRequest(
+                        node,
+                        ApiKeys.FETCH_LOG,
+                        new FetchLogRequest().setFollowerServerId(0).setMaxBytes(1024));
+        service.fetchStarted.get(10, TimeUnit.SECONDS);
+
+        clock.advanceTime(Duration.ofMinutes(1));
+        forwarding.checkTimeouts().get(10, TimeUnit.SECONDS);
+        assertThatThrownBy(() -> expired.get(10, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(TimeoutException.class);
+        assertProduceRejected();
+
+        siblingResponse.complete(new ProduceLogResponse());
+        sibling.get(10, TimeUnit.SECONDS);
+        assertThatThrownBy(forwarding::close).isInstanceOf(TimeoutException.class);
+        assertThat(payload.isFreed()).isFalse();
+        service.fetchResponse.complete(new FetchLogResponse());
+        fetch.get(10, TimeUnit.SECONDS).getParsedByteBuf().release();
+
+        rpcClient.close();
+        forwarding.close();
+        assertThat(payload.isFreed()).isTrue();
+        delayedResponse.complete(new ProduceLogResponse());
     }
 
     @Test
-    void testExpiredBeforeSubmissionNeverReachesNativeClient() throws Exception {
-        TestingRpcClient rpc = new TestingRpcClient();
-        AtomicInteger released = new AtomicInteger();
-        try (InternalLogWriteClient client = client(rpc, new Configuration(), new ManualClock())) {
-            assertTimedOut(client.produceLog(FIRST, request(), 0, released::incrementAndGet));
-            assertThat(rpc.calls).isEmpty();
-            assertThat(released).hasValue(1);
-        }
+    void testDisconnectedWritesBlockNewRequestsUntilTheirChargesExpire() throws Exception {
+        CompletableFuture<ProduceLogResponse> first = produce();
+        CompletableFuture<ProduceLogResponse> firstResponse = service.nextProduce();
+        CompletableFuture<ProduceLogResponse> second = produce();
+        CompletableFuture<ProduceLogResponse> secondResponse = service.nextProduce();
+
+        rpcClient.disconnect(node).get(10, TimeUnit.SECONDS);
+        firstResponse.complete(new ProduceLogResponse());
+        secondResponse.complete(new ProduceLogResponse());
+        assertThatThrownBy(() -> first.get(10, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(NetworkException.class);
+        assertThatThrownBy(() -> second.get(10, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(NetworkException.class);
+
+        triggerNextExpiration();
+        assertProduceRejected();
+        triggerNextExpiration();
+        CompletableFuture<ProduceLogResponse> next = produce();
+        service.nextProduce().complete(new ProduceLogResponse());
+        next.get(10, TimeUnit.SECONDS);
     }
 
-    @Test
-    void testCloseTimeoutKeepsCallbacksAliveAndCanBeAwaitedAgain() throws Exception {
-        Configuration configuration = new Configuration();
-        configuration.set(InternalLogWriteConfig.CLOSE_TIMEOUT, Duration.ofMillis(10));
-        TestingRpcClient rpc = new TestingRpcClient();
-        AtomicInteger released = new AtomicInteger();
-        InternalLogWriteClient client = client(rpc, configuration, new ManualClock());
-        CompletableFuture<ProduceLogResponse> result =
-                client.produceLog(FIRST, request(), LONG_DEADLINE, released::incrementAndGet);
-        CompletableFuture<ApiMessage> call = rpc.nextCall();
-        try {
-            assertThatThrownBy(client::close).isInstanceOf(TimeoutException.class);
-            assertRejected(result);
-            assertThat(call).isNotDone();
-            assertThat(released).hasValue(0);
-            assertThat(client.arePayloadsReleased()).isFalse();
-            rpc.assertNotClosedOrDisconnected();
-        } finally {
-            call.complete(new ProduceLogResponse());
-            CommonTestUtils.retry(
-                    Duration.ofSeconds(10),
-                    () -> assertThatCode(client::close).doesNotThrowAnyException());
-        }
-        assertThat(released).hasValue(1);
-        assertThat(client.arePayloadsReleased()).isTrue();
-        assertThat(client.admittedRequests()).isZero();
-        rpc.assertNotClosedOrDisconnected();
+    private CompletableFuture<ProduceLogResponse> produce() {
+        return produce(MemorySegment.wrap(new byte[] {42}), LONG_DEADLINE);
     }
 
-    @Test
-    void testByteBudgetRejectsWithoutSubmitting() throws Exception {
-        Configuration configuration = new Configuration();
-        configuration.set(InternalLogWriteConfig.MAX_BYTES_PER_ENDPOINT, new MemorySize(1));
-        TestingRpcClient rpc = new TestingRpcClient();
-        AtomicInteger released = new AtomicInteger();
-        try (InternalLogWriteClient client = client(rpc, configuration, new ManualClock())) {
-            assertRejected(
-                    client.produceLog(FIRST, request(), LONG_DEADLINE, released::incrementAndGet));
-            assertThat(rpc.calls).isEmpty();
-            assertThat(client.admittedRequests()).isZero();
-            assertThat(released).hasValue(1);
-        }
-        rpc.assertNotClosedOrDisconnected();
+    private CompletableFuture<ProduceLogResponse> produce(MemorySegment payload, long deadline) {
+        ProduceLogRequest request =
+                new ProduceLogRequest().setTableId(42L).setAcks(-1).setTimeoutMs(1);
+        request.addBucketsReq()
+                .setPartitionId(101L)
+                .setBucketId(0)
+                .setRecordsBytesView(new MemorySegmentBytesView(payload, 0, payload.size()));
+        return forwarding.produceLog(node, request, deadline, payload::free);
     }
 
-    private static void triggerNextExpiration(ScheduledThreadPoolExecutor control)
-            throws Exception {
-        // The native requests have finished. Run the next one-day TTL task on the control thread.
+    private void assertProduceRejected() {
+        MemorySegment rejected = MemorySegment.wrap(new byte[] {42});
+        assertThatThrownBy(() -> produce(rejected, LONG_DEADLINE).get(10, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(RejectedExecutionException.class);
+        assertThat(rejected.isFreed()).isTrue();
+    }
+
+    private void triggerNextExpiration() throws Exception {
+        // The requests have finished. Only their independent one-day retention timers remain.
         RunnableScheduledFuture<?> expiration =
                 (RunnableScheduledFuture<?>) control.getQueue().element();
         assertThat(expiration.getDelay(TimeUnit.HOURS)).isBetween(23L, 24L);
@@ -225,78 +193,29 @@ class InternalLogWriteClientTest {
         expiration.get(10, TimeUnit.SECONDS);
     }
 
-    private static InternalLogWriteClient client(
-            TestingRpcClient rpc, Configuration configuration, ManualClock clock) {
-        return new InternalLogWriteClient(
-                rpc, new InternalLogWriteConfig(configuration), clock::nanoseconds);
-    }
-
-    private static ProduceLogRequest request() {
-        return new ProduceLogRequest().setTableId(42).setAcks(-1).setTimeoutMs(1);
-    }
-
-    private static void assertTimedOut(CompletableFuture<?> result) {
-        assertThatThrownBy(() -> result.get(10, TimeUnit.SECONDS))
-                .isInstanceOf(ExecutionException.class)
-                .hasCauseInstanceOf(TimeoutException.class);
-    }
-
-    private static void assertRejected(CompletableFuture<?> result) {
-        assertThatThrownBy(() -> result.get(10, TimeUnit.SECONDS))
-                .isInstanceOf(ExecutionException.class)
-                .hasCauseInstanceOf(RejectedExecutionException.class);
-    }
-
-    private static final class TestingRpcClient implements RpcClient {
-        private final BlockingQueue<CompletableFuture<ApiMessage>> calls =
+    private static final class ControlledTabletGateway extends TestingTabletGatewayService {
+        private final BlockingQueue<CompletableFuture<ProduceLogResponse>> produces =
                 new LinkedBlockingQueue<>();
-        private final AtomicInteger disconnectCount = new AtomicInteger();
-        private final AtomicInteger closeCount = new AtomicInteger();
+        private final CompletableFuture<Void> fetchStarted = new CompletableFuture<>();
+        private final CompletableFuture<FetchLogResponse> fetchResponse = new CompletableFuture<>();
 
         @Override
-        public boolean connect(ServerNode node) {
-            return true;
-        }
-
-        @Override
-        public CompletableFuture<Void> disconnect(ServerNode node) {
-            disconnectCount.incrementAndGet();
-            return CompletableFuture.completedFuture(null);
+        public CompletableFuture<ProduceLogResponse> produceLog(ProduceLogRequest request) {
+            CompletableFuture<ProduceLogResponse> response = new CompletableFuture<>();
+            produces.add(response);
+            return response;
         }
 
         @Override
-        public CompletableFuture<Void> disconnect(String serverUid) {
-            disconnectCount.incrementAndGet();
-            return CompletableFuture.completedFuture(null);
+        public CompletableFuture<FetchLogResponse> fetchLog(FetchLogRequest request) {
+            fetchStarted.complete(null);
+            return fetchResponse;
         }
 
-        @Override
-        public boolean isReady(ServerNode node) {
-            return true;
-        }
-
-        @Override
-        public CompletableFuture<ApiMessage> sendRequest(
-                ServerNode node, ApiKeys apiKey, ApiMessage request) {
-            CompletableFuture<ApiMessage> result = new CompletableFuture<>();
-            calls.add(result);
-            return result;
-        }
-
-        @Override
-        public void close() {
-            closeCount.incrementAndGet();
-        }
-
-        private CompletableFuture<ApiMessage> nextCall() throws InterruptedException {
-            CompletableFuture<ApiMessage> call = calls.poll(10, TimeUnit.SECONDS);
-            assertThat(call).isNotNull();
-            return call;
-        }
-
-        private void assertNotClosedOrDisconnected() {
-            assertThat(disconnectCount).hasValue(0);
-            assertThat(closeCount).hasValue(0);
+        private CompletableFuture<ProduceLogResponse> nextProduce() throws InterruptedException {
+            CompletableFuture<ProduceLogResponse> response = produces.poll(10, TimeUnit.SECONDS);
+            assertThat(response).as("Produce reached the server").isNotNull();
+            return response;
         }
     }
 }

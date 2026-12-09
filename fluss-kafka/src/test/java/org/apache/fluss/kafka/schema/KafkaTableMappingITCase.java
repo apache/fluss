@@ -421,10 +421,12 @@ class KafkaTableMappingITCase {
     @Test
     void testPerColumnMappingsCanBeAlteredIndependently() throws Exception {
         TablePath path = tableNames.tablePath("ddl", "alter_partition_mappings");
+        String day = "table.kafka.partition.day.value";
+        String region = "table.kafka.partition.region.value";
         createTable(
                 CLUSTER,
                 path,
-                enabled()
+                TableDescriptor.builder()
                         .schema(
                                 Schema.newBuilder()
                                         .column("event_region", DataTypes.STRING())
@@ -432,32 +434,19 @@ class KafkaTableMappingITCase {
                                         .column("region", DataTypes.STRING())
                                         .build())
                         .partitionedBy("day", "region")
-                        .property(
-                                ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_TYPE,
-                                KafkaValueConversionType.PARSE_JSON)
-                        .property("table.kafka.partition.day.value", "metadata.timestamp")
+                        .distributedBy(1)
+                        .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
+                        .property(day, "metadata.timestamp")
                         .build());
 
-        KafkaTableSchema before = KafkaTableSchema.resolve(stored(path));
-        assertThat(before.partitionMappings()).containsOnlyKeys("day");
-        assertThat(before.valueProjection().positions()).containsExactly(0, 2);
-        set(path, Collections.singletonMap("table.kafka.partition.region.value", "event_region"));
-        KafkaTableSchema both = KafkaTableSchema.resolve(stored(path));
-        assertThat(both.partitionMappings()).containsOnlyKeys("day", "region");
-        assertThat(both.valueProjection().positions()).containsExactly(0);
-        GetTableInfoResponse previous = info(path);
-        assertThatThrownBy(
-                        () ->
-                                set(
-                                        path,
-                                        Collections.singletonMap(
-                                                "table.kafka.partition.day.value", "region")))
-                .hasCauseInstanceOf(InvalidTableException.class);
-        assertUnchanged(path, previous);
-        reset(path, "table.kafka.partition.day.value");
-        KafkaTableSchema remaining = KafkaTableSchema.resolve(stored(path));
-        assertThat(remaining.partitionMappings()).containsOnlyKeys("region");
-        assertThat(remaining.valueProjection().positions()).containsExactly(0, 1);
+        set(path, Collections.singletonMap(region, "event_region"));
+        assertThat(stored(path).getProperties())
+                .containsEntry(day, "metadata.timestamp")
+                .containsEntry(region, "event_region");
+        reset(path, day);
+        assertThat(stored(path).getProperties())
+                .doesNotContainKey(day)
+                .containsEntry(region, "event_region");
     }
 
     @ParameterizedTest

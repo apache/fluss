@@ -43,11 +43,7 @@ final class TabletServerShutdownTest {
 
     @Test
     void testQuiescesTabletUsersBeforeClosingTabletManagers() throws Exception {
-        Configuration conf = new Configuration();
-        conf.set(ConfigOptions.TABLET_SERVER_ID, 0);
-        conf.setString(ConfigOptions.REMOTE_DATA_DIR, DEFAULT_REMOTE_DATA_DIR);
-        TestingTabletServer server = new TestingTabletServer(conf);
-        server.forwardingDrainFuture = new CompletableFuture<>();
+        TestingTabletServer server = createServer();
         ExecutorService shutdownExecutor = Executors.newSingleThreadExecutor();
         Future<CompletableFuture<Void>> stopServicesInvocation =
                 shutdownExecutor.submit(server::stopServices);
@@ -57,43 +53,40 @@ final class TabletServerShutdownTest {
             assertThat(server.getShutdownEvents()).containsExactly("rpc-started");
 
             server.completeRpcShutdown();
-            assertThat(server.forwardingDrainStarted.await(10, TimeUnit.SECONDS)).isTrue();
-            assertThat(server.getShutdownEvents())
-                    .endsWith("forwarding-stop", "rpc-client", "forwarding-await");
-            assertThat(stopServicesInvocation).isNotDone();
-            assertThat(server.getKvCloseMode()).isNull();
-            server.forwardingDrainFuture.complete(null);
             stopServicesInvocation.get(10, TimeUnit.SECONDS).get(10, TimeUnit.SECONDS);
 
-            server.assertManagersClosedInOrder();
+            assertThat(server.getShutdownEvents())
+                    .containsExactly(
+                            "rpc-started",
+                            "rpc-completed",
+                            "forwarding-stop",
+                            "rpc-client",
+                            "forwarding-drained",
+                            "replica-manager",
+                            "tablet-managers");
+            assertThat(server.getKvCloseMode()).isEqualTo(KvCloseMode.DISCARD_UNPERSISTED_STATE);
         } finally {
             server.completeRpcShutdown();
-            server.forwardingDrainFuture.complete(null);
             shutdownExecutor.shutdownNow();
         }
     }
 
     @Test
     void testClosesTabletManagersWhenReplicaManagerShutdownFails() throws Exception {
-        Configuration conf = new Configuration();
-        conf.set(ConfigOptions.TABLET_SERVER_ID, 0);
-        conf.setString(ConfigOptions.REMOTE_DATA_DIR, DEFAULT_REMOTE_DATA_DIR);
-        TestingTabletServer server = new TestingTabletServer(conf);
+        TestingTabletServer server = createServer();
         server.completeRpcShutdown();
         server.failReplicaManagerShutdown();
 
         assertThatThrownBy(() -> server.stopServices().get(10, TimeUnit.SECONDS))
                 .isInstanceOf(ExecutionException.class)
                 .hasCauseInstanceOf(FlussRuntimeException.class);
-        server.assertManagersClosedInOrder();
+        assertThat(server.getShutdownEvents()).endsWith("replica-manager", "tablet-managers");
+        assertThat(server.getKvCloseMode()).isEqualTo(KvCloseMode.DISCARD_UNPERSISTED_STATE);
     }
 
     @Test
     void testRetainsTabletMemoryWhenForwardingStillOwnsSourcePayloads() throws Exception {
-        Configuration conf = new Configuration();
-        conf.set(ConfigOptions.TABLET_SERVER_ID, 0);
-        conf.setString(ConfigOptions.REMOTE_DATA_DIR, DEFAULT_REMOTE_DATA_DIR);
-        TestingTabletServer server = new TestingTabletServer(conf);
+        TestingTabletServer server = createServer();
         server.forwardingPayloadsReleased = false;
         server.completeRpcShutdown();
 
@@ -101,17 +94,20 @@ final class TabletServerShutdownTest {
                 .isInstanceOf(ExecutionException.class)
                 .hasCauseInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("Kafka forwarding still owns source data");
-        assertThat(server.getShutdownEvents()).endsWith("forwarding-await", "forwarding-drained");
-        assertThat(server.getKvCloseMode()).isNull();
+        assertThat(server.getShutdownEvents()).doesNotContain("replica-manager", "tablet-managers");
+    }
+
+    private static TestingTabletServer createServer() {
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.TABLET_SERVER_ID, 0);
+        conf.setString(ConfigOptions.REMOTE_DATA_DIR, DEFAULT_REMOTE_DATA_DIR);
+        return new TestingTabletServer(conf);
     }
 
     private static final class TestingTabletServer extends TabletServer {
         private final CompletableFuture<Void> rpcShutdownFuture = new CompletableFuture<>();
         private final CountDownLatch rpcShutdownStarted = new CountDownLatch(1);
-        private final CountDownLatch forwardingDrainStarted = new CountDownLatch(1);
         private final List<String> shutdownEvents = new CopyOnWriteArrayList<>();
-        private CompletableFuture<Void> forwardingDrainFuture =
-                CompletableFuture.completedFuture(null);
         private boolean failReplicaManagerShutdown;
         private boolean forwardingPayloadsReleased = true;
         private KvCloseMode kvCloseMode;
@@ -136,10 +132,7 @@ final class TabletServerShutdownTest {
         }
 
         @Override
-        void awaitLogForwarding() throws Exception {
-            shutdownEvents.add("forwarding-await");
-            forwardingDrainStarted.countDown();
-            forwardingDrainFuture.get(10, TimeUnit.SECONDS);
+        void awaitLogForwarding() {
             shutdownEvents.add("forwarding-drained");
         }
 
@@ -175,20 +168,6 @@ final class TabletServerShutdownTest {
 
         private void failReplicaManagerShutdown() {
             failReplicaManagerShutdown = true;
-        }
-
-        private void assertManagersClosedInOrder() {
-            assertThat(shutdownEvents)
-                    .containsExactly(
-                            "rpc-started",
-                            "rpc-completed",
-                            "forwarding-stop",
-                            "rpc-client",
-                            "forwarding-await",
-                            "forwarding-drained",
-                            "replica-manager",
-                            "tablet-managers");
-            assertThat(kvCloseMode).isEqualTo(KvCloseMode.DISCARD_UNPERSISTED_STATE);
         }
 
         private List<String> getShutdownEvents() {

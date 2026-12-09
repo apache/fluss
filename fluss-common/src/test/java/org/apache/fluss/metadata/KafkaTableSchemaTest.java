@@ -28,6 +28,7 @@ import org.apache.fluss.types.RowType;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Arrays;
@@ -598,124 +599,79 @@ class KafkaTableSchemaTest {
                 enabled(valueSchema(), "binary").partitionedBy("_kafka_value").build(),
                 "reserved name");
         assertInvalid(
+                enabled(valueSchema(), "binary")
+                        .property("table.kafka.partition.p.value", "id")
+                        .build(),
+                "only supported on partitioned tables");
+        assertInvalid(
                 enabled(valueSchema(), "binary").logFormat(LogFormat.INDEXED).build(), "Arrow");
     }
 
     @Test
     void testFlatProjectionWithExplicitAndImplicitPartitionColumns() {
-        TableDescriptor.Builder builder =
-                enabled(
-                                Schema.newBuilder()
-                                        .column("id", DataTypes.BIGINT())
-                                        .column("dt", DataTypes.BIGINT().copy(false))
-                                        .column("region", DataTypes.STRING().copy(false))
-                                        .build(),
-                                "parse_json")
-                        .distributedBy(4)
-                        .partitionedBy("dt", "region");
-        KafkaTableSchema implicit = KafkaTableSchema.resolve(builder.build());
-        assertThat(implicit.isPartitioned()).isTrue();
-        assertThat(implicit.partitionMappings()).isEmpty();
-        assertThat(implicit.valueProjection().positions()).containsExactly(0, 1, 2);
+        KafkaTableSchema schema =
+                KafkaTableSchema.resolve(
+                        partitionedJsonTable()
+                                .distributedBy(1)
+                                .property("table.kafka.partition.day.value", "metadata.timestamp")
+                                .build());
+        assertThat(schema.partitionMappings()).containsOnlyKeys("day");
+        assertThat(schema.valueProjection().positions()).containsExactly(0, 2);
+    }
 
-        builder.property("table.kafka.partition.dt.value", "metadata.timestamp");
-        KafkaTableSchema explicit = KafkaTableSchema.resolve(builder.build());
-        assertThat(explicit.valueProjection().positions()).containsExactly(0, 2);
-        assertThat(explicit.partitionMappings()).containsOnlyKeys("dt");
+    @ParameterizedTest
+    @CsvSource({
+        "day, id, Expected table.kafka.partition.<column>.value",
+        "id.value, day, non-partition column",
+        "day.value, upper(id), Expected a Kafka partition field reference",
+        "day.value, missing, Unknown field",
+        "day.value, day, Cannot reference partition column",
+        "region.value, metadata.timestamp, Cannot assign"
+    })
+    void testInvalidPartitionMapping(String option, String source, String error) {
         assertInvalid(
-                builder.property("table.kafka.partition.region.value", "metadata.timestamp")
+                partitionedJsonTable()
+                        .distributedBy(1)
+                        .property("table.kafka.partition." + option, source)
                         .build(),
-                "Cannot assign");
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {"date_format(metadata.timestamp, 'yyyyMMdd')", "'west'", "12", "null"})
-    void testPartitionMappingRejectsFunctionsAndLiterals(String mapping) {
-        assertThatThrownBy(() -> KafkaTableSchema.resolve(partitionMappingTable(mapping)))
-                .isInstanceOf(InvalidTableException.class);
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {"missing", "source.missing", "p"})
-    void testPartitionMappingRejectsInvalidFieldReferences(String mapping) {
-        assertThatThrownBy(() -> KafkaTableSchema.resolve(partitionMappingTable(mapping)))
-                .isInstanceOf(InvalidTableException.class);
+                error);
     }
 
     @Test
-    void testExplicitPartitionColumnsOutsideValue() {
+    void testBinaryValueRequiresExplicitPartitionSource() {
         TableDescriptor.Builder table =
                 enabled(
                                 Schema.newBuilder()
-                                        .column("p", DataTypes.TIMESTAMP_LTZ(3).copy(false))
-                                        .column("_kafka_value", DataTypes.BYTES())
                                         .column("shard", DataTypes.INT())
+                                        .column("_kafka_value", DataTypes.BYTES())
                                         .build(),
                                 "binary")
-                        .partitionedBy("p", "shard")
-                        .distributedBy(5)
-                        .property(
-                                ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_LAYOUT,
-                                KafkaValueConversionLayout.NESTED);
+                        .partitionedBy("shard")
+                        .distributedBy(1);
         assertInvalid(table.build(), "requires an explicit");
         KafkaTableSchema schema =
                 KafkaTableSchema.resolve(
-                        table.property("table.kafka.partition.p.value", "metadata.timestamp")
-                                .property("table.kafka.partition.shard.value", "metadata.partition")
+                        table.property("table.kafka.partition.shard.value", "metadata.partition")
                                 .build());
-        assertThat(schema.partitionMappings()).containsOnlyKeys("p", "shard");
         assertThat(schema.valueProjection().positions()).containsExactly(1);
     }
 
     @Test
-    void testLogicalPartitionCountBoundsAndPartitionPropertyValidation() {
-        TableDescriptor.Builder partitioned =
-                enabled(
-                                Schema.newBuilder()
-                                        .column("p", DataTypes.INT())
-                                        .column("id", DataTypes.INT())
-                                        .build(),
-                                "parse_json")
-                        .partitionedBy("p");
-        assertInvalid(partitioned.build(), "1..4096");
-        assertInvalid(partitioned.distributedBy(4097).build(), "1..4096");
-        assertThat(KafkaTableSchema.resolve(partitioned.distributedBy(1).build()).isPartitioned())
-                .isTrue();
-
-        for (String invalidProperty :
-                new String[] {
-                    "table.kafka.partition.p",
-                    "table.kafka.partition.missing.value",
-                    "table.kafka.partition.id.value"
-                }) {
-            assertThatThrownBy(
-                            () ->
-                                    KafkaTableSchema.validate(
-                                            partitioned
-                                                    .distributedBy(1)
-                                                    .property(invalidProperty, "id")
-                                                    .build()))
-                    .isInstanceOf(InvalidTableException.class);
-        }
-        TableDescriptor nonPartitioned =
-                enabled(valueSchema(), "binary")
-                        .property("table.kafka.partition.p.value", "_kafka_value")
-                        .build();
-        assertThatThrownBy(() -> KafkaTableSchema.validate(nonPartitioned))
-                .isInstanceOf(InvalidTableException.class);
+    void testPartitionedTableRequiresBoundedBucketCount() {
+        TableDescriptor.Builder table = partitionedJsonTable();
+        assertInvalid(table.build(), "1..4096");
+        assertInvalid(table.distributedBy(4097).build(), "1..4096");
     }
 
-    private static TableDescriptor partitionMappingTable(String mapping) {
+    private static TableDescriptor.Builder partitionedJsonTable() {
         return enabled(
                         Schema.newBuilder()
-                                .column("source", DataTypes.STRING())
-                                .column("p", DataTypes.STRING())
+                                .column("id", DataTypes.INT())
+                                .column("day", DataTypes.BIGINT().copy(false))
+                                .column("region", DataTypes.STRING().copy(false))
                                 .build(),
                         "parse_json")
-                .partitionedBy("p")
-                .distributedBy(1)
-                .property("table.kafka.partition.p.value", mapping)
-                .build();
+                .partitionedBy("day", "region");
     }
 
     private static RowType metadataType() {

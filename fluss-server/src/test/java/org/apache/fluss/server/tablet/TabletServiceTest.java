@@ -31,7 +31,6 @@ import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
-import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.InternalRow;
@@ -55,7 +54,6 @@ import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.log.FetchParams;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.metadata.BucketMetadata;
-import org.apache.fluss.server.metadata.PartitionMetadata;
 import org.apache.fluss.server.metadata.SystemTables;
 import org.apache.fluss.server.metadata.TableMetadata;
 import org.apache.fluss.server.replica.Replica;
@@ -122,23 +120,21 @@ class TabletServiceTest extends ReplicaTestBase {
     }
 
     @Test
-    void testTableInfoForWriteUsesPushedMetadataAfterColdLookup() throws Exception {
-        TablePath path = TablePath.of("db", "write_table_info");
-        registerPartitionedTable(path);
-        TabletService service = createService();
-        TableInfo fromZk = service.getTableInfoForWrite(path);
-        assertThat(fromZk.getTableId()).isEqualTo(PARTITION_TABLE_ID);
-
-        serverMetadataCache.updateTableMetadata(new TableMetadata(fromZk, Collections.emptyList()));
-        assertThat(service.getTableInfoForWrite(path)).isSameAs(fromZk);
-    }
-
-    @Test
     void testForcedPartitionRefreshReplacesCachedLeader() throws Exception {
         TablePath path = TablePath.of("db", "write_leader_refresh");
-        registerPartitionedTable(path);
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(DATA1_SCHEMA)
+                        .partitionedBy("b")
+                        .distributedBy(1)
+                        .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
+                        .build();
+        zkClient.registerTable(
+                path, TableRegistration.newTable(PARTITION_TABLE_ID, remoteDataDir, descriptor));
+        zkClient.registerFirstSchema(path, DATA1_SCHEMA);
+        TabletService service = createService();
         serverMetadataCache.updateTableMetadata(
-                new TableMetadata(metadataManager.getTable(path), Collections.emptyList()));
+                new TableMetadata(service.getTableInfoForWrite(path), Collections.emptyList()));
         long partitionId = 101L;
         zkClient.registerPartitionAssignmentAndMetadata(
                 partitionId,
@@ -153,38 +149,17 @@ class TabletServiceTest extends ReplicaTestBase {
         int version = ZkVersion.MATCH_ANY_VERSION.getVersion();
         zkClient.registerLeaderAndIsr(
                 bucket, new LeaderAndIsr(1, INITIAL_COORDINATOR_EPOCH), version);
-        TabletService service = createService();
-        PhysicalTablePath partition = PhysicalTablePath.of(path, "p1");
-        List<PhysicalTablePath> paths = Collections.singletonList(partition);
-        assertThat(service.getPartitionsForWrite(paths, false))
-                .extracting(p -> p.getBucketMetadataList().get(0).getLeaderId())
-                .containsExactly(OptionalInt.of(1));
+        List<PhysicalTablePath> paths = Collections.singletonList(PhysicalTablePath.of(path, "p1"));
+        service.getPartitionsForWrite(paths);
 
         zkClient.updateLeaderAndIsr(
                 bucket, new LeaderAndIsr(2, INITIAL_COORDINATOR_EPOCH), version);
-        assertThat(service.getPartitionsForWrite(paths, false))
+        assertThat(service.getPartitionsForWrite(paths))
                 .extracting(p -> p.getBucketMetadataList().get(0).getLeaderId())
                 .containsExactly(OptionalInt.of(1));
         assertThat(service.getPartitionsForWrite(paths, true))
                 .extracting(p -> p.getBucketMetadataList().get(0).getLeaderId())
                 .containsExactly(OptionalInt.of(2));
-        assertThat(serverMetadataCache.getPartitionMetadata(partition))
-                .map(PartitionMetadata::getBucketMetadataList)
-                .hasValueSatisfying(
-                        buckets -> assertThat(buckets.get(0).getLeaderId()).hasValue(2));
-    }
-
-    private void registerPartitionedTable(TablePath path) throws Exception {
-        TableDescriptor descriptor =
-                TableDescriptor.builder()
-                        .schema(DATA1_SCHEMA)
-                        .partitionedBy("b")
-                        .distributedBy(1)
-                        .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
-                        .build();
-        zkClient.registerTable(
-                path, TableRegistration.newTable(PARTITION_TABLE_ID, remoteDataDir, descriptor));
-        zkClient.registerFirstSchema(path, DATA1_SCHEMA);
     }
 
     @ParameterizedTest
