@@ -24,6 +24,9 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableBucketReplica;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.rpc.RpcClient;
+import org.apache.fluss.rpc.gateway.TabletServerGateway;
+import org.apache.fluss.rpc.messages.NotifyLeaderAndIsrRequest;
+import org.apache.fluss.rpc.messages.NotifyLeaderAndIsrResponse;
 import org.apache.fluss.rpc.metrics.TestingClientMetricGroup;
 import org.apache.fluss.server.coordinator.CoordinatorChannelManager;
 import org.apache.fluss.server.coordinator.CoordinatorContext;
@@ -34,6 +37,7 @@ import org.apache.fluss.server.coordinator.event.DeleteReplicaResponseReceivedEv
 import org.apache.fluss.server.entity.DeleteReplicaResultForBucket;
 import org.apache.fluss.server.metadata.ServerInfo;
 import org.apache.fluss.server.metrics.group.TestingMetricGroups;
+import org.apache.fluss.server.tablet.TestTabletServerGateway;
 import org.apache.fluss.server.zk.NOPErrorHandler;
 import org.apache.fluss.server.zk.ZkEpoch;
 import org.apache.fluss.server.zk.ZooKeeperClient;
@@ -46,14 +50,20 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.apache.fluss.record.TestData.DATA1_TABLE_DESCRIPTOR;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH;
@@ -62,7 +72,13 @@ import static org.apache.fluss.server.coordinator.statemachine.ReplicaState.NewR
 import static org.apache.fluss.server.coordinator.statemachine.ReplicaState.OfflineReplica;
 import static org.apache.fluss.server.coordinator.statemachine.ReplicaState.OnlineReplica;
 import static org.apache.fluss.server.coordinator.statemachine.ReplicaState.ReplicaDeletionStarted;
+import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getNotifyLeaderAndIsrRequestData;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyMap;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.spy;
 
 /** Test for {@link ReplicaStateMachine} . */
 class ReplicaStateMachineTest {
@@ -70,6 +86,8 @@ class ReplicaStateMachineTest {
     @RegisterExtension
     public static final AllCallbackWrapper<ZooKeeperExtension> ZOO_KEEPER_EXTENSION_WRAPPER =
             new AllCallbackWrapper<>(new ZooKeeperExtension());
+
+    private static final int BUCKET_COUNT = ZooKeeperClient.MAX_BATCH_SIZE + 76;
 
     private static ZooKeeperClient zookeeperClient;
     private static ZkEpoch zkEpoch;
@@ -305,6 +323,224 @@ class ReplicaStateMachineTest {
                                 3));
     }
 
+    @Test
+    void testFencedIsrRemovalIsNotSentToTabletServers() throws Exception {
+        CoordinatorContext coordinatorContext = new CoordinatorContext(zkEpoch);
+        Map<TableBucket, LeaderAndIsr> sentLeaderAndIsrs = new ConcurrentHashMap<>();
+        ReplicaStateMachine replicaStateMachine =
+                createRecordingReplicaStateMachine(coordinatorContext, sentLeaderAndIsrs);
+        TableBucket tableBucket = new TableBucket(2, 0);
+        LeaderAndIsr leaderAndIsr = registerBucket(coordinatorContext, tableBucket, true);
+
+        // a new coordinator takes over and fences this one; later tests use the new epoch
+        zkEpoch = zookeeperClient.fenceBecomeCoordinatorLeader("2");
+
+        replicaStateMachine.handleStateChanges(
+                Collections.singleton(new TableBucketReplica(tableBucket, 1)), OfflineReplica);
+
+        assertThat(zookeeperClient.getLeaderAndIsr(tableBucket)).contains(leaderAndIsr);
+        assertThat(coordinatorContext.getBucketLeaderAndIsr(tableBucket)).contains(leaderAndIsr);
+        assertThat(sentLeaderAndIsrs).isEmpty();
+    }
+
+    @Test
+    void testIsrRemovalKeepsBucketsWrittenBeforeAFailure() throws Exception {
+        CoordinatorContext coordinatorContext = new CoordinatorContext(zkEpoch);
+        Map<TableBucket, LeaderAndIsr> sentLeaderAndIsrs = new ConcurrentHashMap<>();
+        Set<TableBucket> buckets = new HashSet<>();
+        Set<TableBucketReplica> replicas = new HashSet<>();
+        for (int bucket = 0; bucket < BUCKET_COUNT; bucket++) {
+            TableBucket tableBucket = new TableBucket(3, bucket);
+            registerBucket(coordinatorContext, tableBucket, true);
+            buckets.add(tableBucket);
+            replicas.add(new TableBucketReplica(tableBucket, 1));
+        }
+
+        // The first ZooKeeper transaction commits and the second fails. Retrying a bucket on its
+        // own fails for one bucket of each transaction.
+        Set<TableBucket> committed = new HashSet<>();
+        AtomicReference<TableBucket> failedBucket = new AtomicReference<>();
+        AtomicReference<TableBucket> committedBucket = new AtomicReference<>();
+        ZooKeeperClient failingClient =
+                failingAfterFirstTransaction(
+                        committed,
+                        (rest, epochZkVersion) -> {
+                            failedBucket.set(rest.keySet().iterator().next());
+                            committedBucket.set(committed.iterator().next());
+                            throw new IOException("second transaction failed");
+                        });
+        doAnswer(
+                        invocation ->
+                                invocation.getArgument(0).equals(failedBucket.get())
+                                                || invocation
+                                                        .getArgument(0)
+                                                        .equals(committedBucket.get())
+                                        ? failWrite()
+                                        : invocation.callRealMethod())
+                .when(failingClient)
+                .updateLeaderAndIsr(any(), any(), anyInt());
+        createRecordingReplicaStateMachine(coordinatorContext, sentLeaderAndIsrs, failingClient)
+                .handleStateChanges(replicas, OfflineReplica);
+
+        Set<TableBucket> written = new HashSet<>(buckets);
+        written.remove(failedBucket.get());
+        assertThat(sentLeaderAndIsrs).containsOnlyKeys(written);
+        for (TableBucket tableBucket : buckets) {
+            List<Integer> expectedIsr =
+                    written.contains(tableBucket) ? Arrays.asList(0, 2) : Arrays.asList(0, 1, 2);
+            assertThat(coordinatorContext.getBucketLeaderAndIsr(tableBucket).get().isr())
+                    .isEqualTo(expectedIsr);
+            assertThat(zookeeperClient.getLeaderAndIsr(tableBucket).get().isr())
+                    .isEqualTo(expectedIsr);
+        }
+        assertThat(sentLeaderAndIsrs.values())
+                .allMatch(sent -> sent.isr().equals(Arrays.asList(0, 2)));
+    }
+
+    @Test
+    void testIsrRemovalKeepsBucketsWrittenBeforeFencing() throws Exception {
+        CoordinatorContext coordinatorContext = new CoordinatorContext(zkEpoch);
+        Map<TableBucket, LeaderAndIsr> sentLeaderAndIsrs = new ConcurrentHashMap<>();
+        Set<TableBucketReplica> replicas = new HashSet<>();
+        for (int bucket = 0; bucket < BUCKET_COUNT; bucket++) {
+            TableBucket tableBucket = new TableBucket(4, bucket);
+            registerBucket(coordinatorContext, tableBucket, true);
+            replicas.add(new TableBucketReplica(tableBucket, 1));
+        }
+
+        // A new coordinator takes over after the first ZooKeeper transaction of the batch.
+        Set<TableBucket> committed = new HashSet<>();
+        ZooKeeperClient fencedClient =
+                failingAfterFirstTransaction(
+                        committed,
+                        (rest, epochZkVersion) -> {
+                            zkEpoch = zookeeperClient.fenceBecomeCoordinatorLeader("2");
+                            zookeeperClient.batchUpdateLeaderAndIsr(rest, epochZkVersion);
+                        });
+        createRecordingReplicaStateMachine(coordinatorContext, sentLeaderAndIsrs, fencedClient)
+                .handleStateChanges(replicas, OfflineReplica);
+
+        assertThat(committed).hasSize(ZooKeeperClient.MAX_BATCH_SIZE);
+        assertThat(sentLeaderAndIsrs).containsOnlyKeys(committed);
+        for (TableBucketReplica replica : replicas) {
+            TableBucket tableBucket = replica.getTableBucket();
+            List<Integer> expectedIsr =
+                    committed.contains(tableBucket) ? Arrays.asList(0, 2) : Arrays.asList(0, 1, 2);
+            assertThat(coordinatorContext.getBucketLeaderAndIsr(tableBucket).get().isr())
+                    .isEqualTo(expectedIsr);
+            assertThat(zookeeperClient.getLeaderAndIsr(tableBucket).get().isr())
+                    .isEqualTo(expectedIsr);
+        }
+    }
+
+    /**
+     * Lets the first {@link ZooKeeperClient#MAX_BATCH_SIZE} buckets of batch updates commit and
+     * records them in {@code committed}, then passes the remaining buckets to {@code second}.
+     */
+    private ZooKeeperClient failingAfterFirstTransaction(
+            Set<TableBucket> committed, SecondTransaction second) throws Exception {
+        ZooKeeperClient client = spy(zookeeperClient);
+        doAnswer(
+                        invocation -> {
+                            Map<TableBucket, LeaderAndIsr> first = new LinkedHashMap<>();
+                            Map<TableBucket, LeaderAndIsr> rest = new LinkedHashMap<>();
+                            Map<TableBucket, LeaderAndIsr> batch = invocation.getArgument(0);
+                            batch.forEach(
+                                    (tableBucket, leaderAndIsr) ->
+                                            (committed.size() + first.size()
+                                                                    < ZooKeeperClient.MAX_BATCH_SIZE
+                                                            ? first
+                                                            : rest)
+                                                    .put(tableBucket, leaderAndIsr));
+                            int epochZkVersion = invocation.getArgument(1);
+                            zookeeperClient.batchUpdateLeaderAndIsr(first, epochZkVersion);
+                            committed.addAll(first.keySet());
+                            if (!rest.isEmpty()) {
+                                second.run(rest, epochZkVersion);
+                            }
+                            return null;
+                        })
+                .when(client)
+                .batchUpdateLeaderAndIsr(anyMap(), anyInt());
+        return client;
+    }
+
+    private static Object failWrite() throws IOException {
+        throw new IOException("write failed");
+    }
+
+    private interface SecondTransaction {
+        void run(Map<TableBucket, LeaderAndIsr> rest, int epochZkVersion) throws Exception;
+    }
+
+    private ReplicaStateMachine createRecordingReplicaStateMachine(
+            CoordinatorContext coordinatorContext,
+            Map<TableBucket, LeaderAndIsr> sentLeaderAndIsrs) {
+        return createRecordingReplicaStateMachine(
+                coordinatorContext, sentLeaderAndIsrs, zookeeperClient);
+    }
+
+    private ReplicaStateMachine createRecordingReplicaStateMachine(
+            CoordinatorContext coordinatorContext,
+            Map<TableBucket, LeaderAndIsr> sentLeaderAndIsrs,
+            ZooKeeperClient zooKeeperClient) {
+        coordinatorContext.setLiveTabletServers(createServers(new int[] {0, 1, 2}));
+        Map<Integer, TabletServerGateway> gateways = new HashMap<>();
+        for (int i = 0; i < 3; i++) {
+            gateways.put(
+                    i,
+                    new TestTabletServerGateway(false, Collections.emptySet()) {
+                        @Override
+                        public CompletableFuture<NotifyLeaderAndIsrResponse> notifyLeaderAndIsr(
+                                NotifyLeaderAndIsrRequest request) {
+                            getNotifyLeaderAndIsrRequestData(request)
+                                    .forEach(
+                                            data ->
+                                                    sentLeaderAndIsrs.put(
+                                                            data.getTableBucket(),
+                                                            data.getLeaderAndIsr()));
+                            return super.notifyLeaderAndIsr(request);
+                        }
+                    });
+        }
+        return createReplicaStateMachine(
+                coordinatorContext,
+                new TestCoordinatorChannelManager(gateways),
+                new HashMap<>(),
+                zooKeeperClient);
+    }
+
+    private LeaderAndIsr registerBucket(
+            CoordinatorContext coordinatorContext, TableBucket tableBucket, boolean inZooKeeper)
+            throws Exception {
+        long tableId = tableBucket.getTableId();
+        if (coordinatorContext.getTablePathById(tableId) == null) {
+            coordinatorContext.putTableInfo(
+                    TableInfo.of(
+                            DATA1_TABLE_PATH,
+                            tableId,
+                            0,
+                            DATA1_TABLE_DESCRIPTOR,
+                            DEFAULT_REMOTE_DATA_DIR,
+                            System.currentTimeMillis(),
+                            System.currentTimeMillis()));
+            coordinatorContext.putTablePath(tableId, DATA1_TABLE_PATH);
+        }
+        for (int i = 0; i < 3; i++) {
+            coordinatorContext.putReplicaState(
+                    new TableBucketReplica(tableBucket, i), OnlineReplica);
+        }
+        LeaderAndIsr leaderAndIsr =
+                new LeaderAndIsr(0, 0, Arrays.asList(0, 1, 2), Collections.emptyList(), 0, 0);
+        if (inZooKeeper) {
+            zookeeperClient.registerLeaderAndIsr(
+                    tableBucket, leaderAndIsr, ZkVersion.MATCH_ANY_VERSION.getVersion());
+        }
+        coordinatorContext.updateBucketReplicaAssignment(tableBucket, Arrays.asList(0, 1, 2));
+        coordinatorContext.putBucketLeaderAndIsr(tableBucket, leaderAndIsr);
+        return leaderAndIsr;
+    }
+
     private void toReplicaDeletionStartedState(
             ReplicaStateMachine replicaStateMachine, Collection<TableBucketReplica> replicas) {
         replicaStateMachine.handleStateChanges(replicas, NewReplica);
@@ -335,6 +571,18 @@ class ReplicaStateMachineTest {
             CoordinatorContext coordinatorContext,
             TestCoordinatorChannelManager testCoordinatorChannelManager,
             Map<TableBucketReplica, Boolean> isReplicaDeleteSuccess) {
+        return createReplicaStateMachine(
+                coordinatorContext,
+                testCoordinatorChannelManager,
+                isReplicaDeleteSuccess,
+                zookeeperClient);
+    }
+
+    private ReplicaStateMachine createReplicaStateMachine(
+            CoordinatorContext coordinatorContext,
+            TestCoordinatorChannelManager testCoordinatorChannelManager,
+            Map<TableBucketReplica, Boolean> isReplicaDeleteSuccess,
+            ZooKeeperClient zooKeeperClient) {
         return new ReplicaStateMachine(
                 coordinatorContext,
                 new CoordinatorRequestBatch(
@@ -360,7 +608,7 @@ class ReplicaStateMachineTest {
                         },
                         coordinatorContext,
                         ignored -> null),
-                zookeeperClient);
+                zooKeeperClient);
     }
 
     private List<ServerInfo> createServers(int[] serverIds) {
