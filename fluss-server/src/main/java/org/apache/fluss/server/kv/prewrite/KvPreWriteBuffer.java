@@ -20,7 +20,6 @@ package org.apache.fluss.server.kv.prewrite;
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metrics.Counter;
-import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.server.metrics.group.TabletServerMetricGroup;
 import org.apache.fluss.utils.MurmurHashUtils;
 
@@ -133,7 +132,7 @@ public class KvPreWriteBuffer {
      * @param logSequenceNumber the log sequence number for the delete operation
      */
     public void delete(Key key, long logSequenceNumber) {
-        doPut(ChangeType.DELETE, key, Value.of(null), logSequenceNumber);
+        doPut(-1, key, Value.of(null), logSequenceNumber);
     }
 
     /**
@@ -142,7 +141,7 @@ public class KvPreWriteBuffer {
      * @param logSequenceNumber the log sequence number for the put operation
      */
     public void insert(Key key, byte[] value, long logSequenceNumber) {
-        doPut(ChangeType.INSERT, key, Value.of(value), logSequenceNumber);
+        doPut(1, key, Value.of(value), logSequenceNumber);
     }
 
     /**
@@ -151,10 +150,14 @@ public class KvPreWriteBuffer {
      * @param logSequenceNumber the log sequence number for the put operation
      */
     public void update(Key key, @Nullable byte[] value, long logSequenceNumber) {
-        doPut(ChangeType.UPDATE_AFTER, key, Value.of(value), logSequenceNumber);
+        doPut(0, key, Value.of(value), logSequenceNumber);
     }
 
-    private void doPut(ChangeType changeType, Key key, Value value, long lsn) {
+    public void putSystem(Key key, @Nullable byte[] value, long lsn) {
+        doPut(0, key, Value.of(value), lsn);
+    }
+
+    private void doPut(int rowCountDelta, Key key, Value value, long lsn) {
         if (maxLogSequenceNumber >= lsn) {
             throw new IllegalArgumentException(
                     "The log sequence number must be non-decreasing. "
@@ -170,8 +173,8 @@ public class KvPreWriteBuffer {
                         key,
                         (k, v) ->
                                 v == null
-                                        ? KvEntry.of(changeType, key, value, lsn)
-                                        : KvEntry.of(changeType, key, value, lsn, v));
+                                        ? KvEntry.of(rowCountDelta, key, value, lsn)
+                                        : KvEntry.of(rowCountDelta, key, value, lsn, v));
         // link the previous version forward to the new entry, so each version knows its
         // successor and completeFlush can detach it in constant time
         if (kvEntry.previousEntry != null) {
@@ -270,7 +273,7 @@ public class KvPreWriteBuffer {
             }
             entry.state = EntryState.PREPARED;
             entries.add(entry);
-            rowCountDiff += rowCountDelta(entry);
+            rowCountDiff += entry.rowCountDelta;
         }
         return new PreparedFlush(exclusiveUpToLogSequenceNumber, entries, rowCountDiff);
     }
@@ -326,16 +329,6 @@ public class KvPreWriteBuffer {
         return (long) key.key.length + (value.value != null ? value.value.length : 0L);
     }
 
-    /** Contribution of one entry to the table row count: +1 for INSERT, -1 for DELETE. */
-    private static int rowCountDelta(KvEntry entry) {
-        if (entry.getChangeType() == ChangeType.INSERT) {
-            return 1;
-        } else if (entry.getChangeType() == ChangeType.DELETE) {
-            return -1;
-        }
-        return 0;
-    }
-
     /**
      * Returns the given entry if it is still in the buffer, or null if it has been flushed.
      *
@@ -376,7 +369,7 @@ public class KvPreWriteBuffer {
      */
     public static class KvEntry {
 
-        private final ChangeType changeType;
+        private final int rowCountDelta;
         private final Key key;
         private final Value value;
         private final long logSequenceNumber;
@@ -392,34 +385,30 @@ public class KvPreWriteBuffer {
 
         private EntryState state = EntryState.ACTIVE;
 
-        public static KvEntry of(ChangeType changeType, Key key, Value value, long sequenceNumber) {
-            return new KvEntry(changeType, key, value, sequenceNumber, null);
+        public static KvEntry of(int rowCountDelta, Key key, Value value, long sequenceNumber) {
+            return new KvEntry(rowCountDelta, key, value, sequenceNumber, null);
         }
 
         public static KvEntry of(
-                ChangeType changeType,
+                int rowCountDelta,
                 Key key,
                 Value value,
                 long sequenceNumber,
                 KvEntry previousEntry) {
-            return new KvEntry(changeType, key, value, sequenceNumber, previousEntry);
+            return new KvEntry(rowCountDelta, key, value, sequenceNumber, previousEntry);
         }
 
         private KvEntry(
-                ChangeType changeType,
+                int rowCountDelta,
                 Key key,
                 Value value,
                 long logSequenceNumber,
                 @Nullable KvEntry previousEntry) {
-            this.changeType = changeType;
+            this.rowCountDelta = rowCountDelta;
             this.key = key;
             this.value = value;
             this.logSequenceNumber = logSequenceNumber;
             this.previousEntry = previousEntry;
-        }
-
-        public ChangeType getChangeType() {
-            return changeType;
         }
 
         public Key getKey() {
@@ -457,7 +446,7 @@ public class KvPreWriteBuffer {
             }
             KvEntry kvEntry = (KvEntry) o;
             return logSequenceNumber == kvEntry.logSequenceNumber
-                    && changeType == kvEntry.changeType
+                    && rowCountDelta == kvEntry.rowCountDelta
                     && Objects.equals(key, kvEntry.key)
                     && Objects.equals(value, kvEntry.value)
                     && Objects.equals(previousEntry, kvEntry.previousEntry);
@@ -471,8 +460,8 @@ public class KvPreWriteBuffer {
         @Override
         public String toString() {
             return "KvEntry{"
-                    + "changeType="
-                    + changeType
+                    + "rowCountDelta="
+                    + rowCountDelta
                     + ", key="
                     + key
                     + ", value="
@@ -531,7 +520,7 @@ public class KvPreWriteBuffer {
             for (int i = 0; i < entries.size(); i++) {
                 KvEntry entry = entries.get(i);
                 segmentBytes += entryBytes(entry.getKey(), entry.getValue());
-                segmentRowCountDiff += rowCountDelta(entry);
+                segmentRowCountDiff += entry.rowCountDelta;
                 if (entry.endOfWalBatch
                         && i + 1 < entries.size()
                         && (i + 1 - segmentStart >= targetEntriesPerSegment

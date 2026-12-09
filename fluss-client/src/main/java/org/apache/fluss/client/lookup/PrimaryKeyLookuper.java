@@ -29,6 +29,7 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.KeyEncoder;
+import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.types.RowType;
 
 import javax.annotation.Nullable;
@@ -227,7 +228,7 @@ class PrimaryKeyLookuper extends AbstractLookuper implements Lookuper {
                 .lookup(
                         tableInfo.getTablePath(),
                         tableBucket,
-                        keyBytes,
+                        historicalLookup ? keyBytes : keyLayout.encode(KvNamespace.DATA, keyBytes),
                         insertIfNotExists,
                         historicalLookup ? originalPartitionName : null,
                         bucketCount)

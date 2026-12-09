@@ -28,6 +28,7 @@ import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.LakeLookupMode;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.MergeEngineType;
+import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
 import org.apache.fluss.utils.ArrayUtils;
 
@@ -2271,6 +2272,13 @@ public class ConfigOptions {
                     .withDescription(
                             "The compression level of ZSTD for the log records if the log format is set to `ARROW` "
                                     + "and the compression type is set to `ZSTD`. The valid range is 1 to 22.");
+
+    @Internal
+    public static final ConfigOption<KvKeyLayout> TABLE_KV_KEY_LAYOUT =
+            key("table.kv.key-layout")
+                    .enumType(KvKeyLayout.class)
+                    .defaultValue(KvKeyLayout.PLAIN)
+                    .withDescription("Fixed internal layout for KV keys and WAL records.");
 
     public static final ConfigOption<KvFormat> TABLE_KV_FORMAT =
             key("table.kv.format")

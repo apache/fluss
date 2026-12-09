@@ -40,6 +40,7 @@ import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypeRoot;
@@ -125,6 +126,11 @@ public class TableDescriptorValidation {
                                 "'%s' is not a Fluss table property. Please use '.customProperty(..)' to set custom properties.",
                                 key));
             }
+        }
+
+        if (tableConf.get(ConfigOptions.TABLE_KV_KEY_LAYOUT) != KvKeyLayout.PLAIN) {
+            throw new InvalidTableException(
+                    "Namespaced KV layout is reserved for internal tables.");
         }
 
         KafkaTableSchema.validate(tableDescriptor);

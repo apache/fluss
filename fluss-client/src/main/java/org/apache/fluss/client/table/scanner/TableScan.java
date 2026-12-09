@@ -294,6 +294,7 @@ public class TableScan implements Scan {
                 snapshotMeta.getSnapshotFiles(),
                 projectedColumns,
                 scannerTmpDir,
+                tableInfo.getTableConfig().getKvKeyLayout(),
                 kvValueLayout,
                 tableInfo.getTableConfig().getKvFormat(),
                 conn.getOrCreateRemoteFileDownloader());

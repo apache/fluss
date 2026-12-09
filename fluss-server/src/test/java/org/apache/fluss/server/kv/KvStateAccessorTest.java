@@ -20,6 +20,7 @@ package org.apache.fluss.server.kv;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.record.BinaryValue;
 import org.apache.fluss.record.TestingSchemaGetter;
+import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.row.encode.ValueEncoder;
@@ -50,7 +51,8 @@ class KvStateAccessorTest {
             new KvStateAccessor(
                     new KvPreWriteBuffer(TestingMetricGroups.TABLET_SERVER_METRICS),
                     rocksDBKv,
-                    true);
+                    true,
+                    KvKeyLayout.PLAIN);
     private final ValueDecoder valueDecoder =
             new ValueDecoder(
                     new TestingSchemaGetter(DEFAULT_SCHEMA_ID, DATA1_SCHEMA),
@@ -100,6 +102,19 @@ class KvStateAccessorTest {
         assertThat(stateAccessor.lookupLocal(key)).isEqualTo(KvStateLookupResult.notFound());
         assertThat(stateAccessor.lookupLocal(key)).isEqualTo(KvStateLookupResult.deleted());
         assertThat(stateAccessor.lookup(key, valueDecoder, null)).isEqualTo(value);
+    }
+
+    @Test
+    void testSystemStateWritesDoNotChangeRowCount() throws Exception {
+        KvPreWriteBuffer buffer = new KvPreWriteBuffer(TestingMetricGroups.TABLET_SERVER_METRICS);
+        KvStateAccessor accessor =
+                new KvStateAccessor(buffer, rocksDBKv, false, KvKeyLayout.NAMESPACED);
+        Key systemKey = Key.of(new byte[] {1, 2});
+        accessor.putSystem(systemKey, new byte[] {3}, 0L);
+        assertThat(accessor.lookupLocal(systemKey).value()).containsExactly((byte) 3);
+        accessor.putSystem(systemKey, null, 1L);
+        assertThat(accessor.lookupLocal(systemKey).isDeleted()).isTrue();
+        assertThat(buffer.prepareFlush(2L).rowCountDiff()).isZero();
     }
 
     private static BinaryValue binaryValue(String value) {

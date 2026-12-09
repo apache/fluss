@@ -26,6 +26,7 @@ import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.utils.CloseableIterator;
 import org.apache.fluss.utils.CloseableRegistry;
@@ -84,6 +85,7 @@ public class KvSnapshotBatchScanner implements BatchScanner {
 
     private final Path snapshotLocalDirectory;
     private final RemoteFileDownloader remoteFileDownloader;
+    private final KvKeyLayout kvKeyLayout;
     private final KvValueLayout kvValueLayout;
     private final KvFormat kvFormat;
 
@@ -106,6 +108,7 @@ public class KvSnapshotBatchScanner implements BatchScanner {
             List<FsPathAndFileName> fsPathAndFileNames,
             @Nullable int[] projectedFields,
             String scannerTmpDir,
+            KvKeyLayout kvKeyLayout,
             KvValueLayout kvValueLayout,
             KvFormat kvFormat,
             RemoteFileDownloader remoteFileDownloader) {
@@ -115,6 +118,7 @@ public class KvSnapshotBatchScanner implements BatchScanner {
         this.tableBucket = tableBucket;
         this.fsPathAndFileNames = fsPathAndFileNames;
         this.projectedFields = projectedFields;
+        this.kvKeyLayout = kvKeyLayout;
         this.kvValueLayout = kvValueLayout;
         this.kvFormat = kvFormat;
         // create a directory to store the snapshot files
@@ -225,6 +229,7 @@ public class KvSnapshotBatchScanner implements BatchScanner {
                                                         targetSchemaId,
                                                         targetSchema,
                                                         schemaGetter,
+                                                        kvKeyLayout,
                                                         kvValueLayout);
                                         readerIsReady.signalAll();
                                     } catch (Throwable e) {

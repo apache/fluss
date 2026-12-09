@@ -27,6 +27,7 @@ import org.apache.fluss.rocksdb.RocksDBHandle;
 import org.apache.fluss.rocksdb.RocksIteratorWrapper;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.ProjectedRow;
+import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.utils.CloseableIterator;
@@ -39,6 +40,7 @@ import io.github.fluss_contrib.rocksdb.DBOptions;
 import io.github.fluss_contrib.rocksdb.ReadOptions;
 import io.github.fluss_contrib.rocksdb.RocksDB;
 import io.github.fluss_contrib.rocksdb.RocksIterator;
+import io.github.fluss_contrib.rocksdb.Slice;
 import io.github.fluss_contrib.rocksdb.Snapshot;
 
 import javax.annotation.Nullable;
@@ -82,6 +84,7 @@ class SnapshotFilesReader implements CloseableIterator<InternalRow> {
             int targetSchemaId,
             Schema targetSchema,
             SchemaGetter schemaGetter,
+            KvKeyLayout kvKeyLayout,
             KvValueLayout kvValueLayout)
             throws IOException {
         this.targetSchemaId = targetSchemaId;
@@ -92,7 +95,7 @@ class SnapshotFilesReader implements CloseableIterator<InternalRow> {
         closeableRegistry = new CloseableRegistry();
         try {
             initRocksDB(rocksDbPath);
-            initRocksIterator();
+            initRocksIterator(kvKeyLayout);
         } catch (Throwable t) {
             releaseSnapshot();
             // If anything goes wrong, clean up our stuff. If things went smoothly the
@@ -114,7 +117,7 @@ class SnapshotFilesReader implements CloseableIterator<InternalRow> {
         closeableRegistry.registerCloseable(rocksDBHandle::close);
     }
 
-    private void initRocksIterator() throws IOException {
+    private void initRocksIterator(KvKeyLayout kvKeyLayout) throws IOException {
         // open a db
         rocksDBHandle.openDB();
         // get the snapshot
@@ -123,9 +126,19 @@ class SnapshotFilesReader implements CloseableIterator<InternalRow> {
         closeableRegistry.registerCloseable(snapshot::close);
 
         // use the snapshot to read rocksdb
+        byte[] exclusiveUpperBound = kvKeyLayout.dataUpperBound();
+        Slice upperBound = null;
+        if (exclusiveUpperBound != null) {
+            upperBound = new Slice(exclusiveUpperBound);
+            // The bound must outlive the iterator and its read options.
+            closeableRegistry.registerCloseable(upperBound::close);
+        }
         ReadOptions readOptions = new ReadOptions();
         closeableRegistry.registerCloseable(readOptions::close);
         readOptions.setSnapshot(snapshot);
+        if (upperBound != null) {
+            readOptions.setTotalOrderSeek(true).setIterateUpperBound(upperBound);
+        }
 
         // get the iterator
         RocksIterator rocksIterator = db.newIterator(db.getDefaultColumnFamily(), readOptions);

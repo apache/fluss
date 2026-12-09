@@ -1160,19 +1160,19 @@ class KvTabletTest {
 
         KvEntry kv1 =
                 KvEntry.of(
-                        ChangeType.INSERT,
+                        1,
                         Key.of("k1".getBytes()),
                         valueOf(compactedRow(baseRowType, new Object[] {1, "v11"})),
                         0);
         KvEntry kv2 =
                 KvEntry.of(
-                        ChangeType.INSERT,
+                        1,
                         Key.of("k2".getBytes()),
                         valueOf(compactedRow(baseRowType, new Object[] {2, "v21"})),
                         1);
         KvEntry kv3 =
                 KvEntry.of(
-                        ChangeType.UPDATE_AFTER,
+                        0,
                         Key.of("k2".getBytes()),
                         valueOf(compactedRow(baseRowType, new Object[] {2, "v23"})),
                         3,

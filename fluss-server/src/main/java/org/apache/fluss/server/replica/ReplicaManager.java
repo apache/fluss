@@ -60,6 +60,7 @@ import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.record.ProjectionPushdownCache;
 import org.apache.fluss.remote.RemoteLogFetchInfo;
 import org.apache.fluss.remote.RemoteLogSegment;
+import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.rpc.RpcClient;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
 import org.apache.fluss.rpc.entity.LimitScanResultForBucket;
@@ -986,7 +987,15 @@ public class ReplicaManager implements ServerReconfigurable {
             if (!missingKeys.isEmpty()) {
                 TableInfo tableInfo = getReplicaOrException(tb).getTableInfo();
                 missingKeysContextMap.put(tb, new MissingKeysContext(missingIndexes, missingKeys));
-                kvRecordBatchMap.put(tb, KeyRecordBatch.create(missingKeys, tableInfo));
+                List<byte[]> logicalKeys = missingKeys;
+                KvKeyLayout layout = tableInfo.getTableConfig().getKvKeyLayout();
+                if (layout == KvKeyLayout.NAMESPACED) {
+                    logicalKeys = new ArrayList<>(missingKeys.size());
+                    for (byte[] key : missingKeys) {
+                        logicalKeys.add(layout.decodeDataKey(key));
+                    }
+                }
+                kvRecordBatchMap.put(tb, KeyRecordBatch.create(logicalKeys, tableInfo));
                 schema = tableInfo.getSchema();
             }
         }

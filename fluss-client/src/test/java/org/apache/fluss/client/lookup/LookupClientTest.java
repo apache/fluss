@@ -17,19 +17,129 @@
 
 package org.apache.fluss.client.lookup;
 
+import org.apache.fluss.bucketing.BucketingFunction;
+import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.metadata.TestingMetadataUpdater;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.metadata.KvFormat;
+import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.record.TestingSchemaGetter;
+import org.apache.fluss.row.GenericRow;
+import org.apache.fluss.row.encode.KvKeyLayout;
+import org.apache.fluss.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link LookupClient}. */
 class LookupClientTest {
+
+    @ParameterizedTest(name = "prefix={0}, composite bucket={1}")
+    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    void testPhysicalQueryBytesPreserveLogicalBucketRouting(boolean prefix, boolean composite)
+            throws Exception {
+        TablePath path = TablePath.of("test_db", "routing");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("a", DataTypes.TINYINT().copy(false))
+                        .column("b", DataTypes.TINYINT().copy(false))
+                        .column("c", DataTypes.TINYINT().copy(false))
+                        .primaryKey(prefix ? Arrays.asList("a", "b", "c") : Arrays.asList("a", "b"))
+                        .build();
+        List<String> buckets = composite ? Arrays.asList("a", "b") : Collections.singletonList("a");
+        for (KvKeyLayout layout : KvKeyLayout.values()) {
+            TableDescriptor descriptor =
+                    TableDescriptor.builder()
+                            .schema(schema)
+                            .distributedBy(3, buckets)
+                            .property(ConfigOptions.TABLE_KV_FORMAT, KvFormat.COMPACTED)
+                            .property(ConfigOptions.TABLE_KV_FORMAT_VERSION, 2)
+                            .property(ConfigOptions.TABLE_KV_KEY_LAYOUT, layout)
+                            .build();
+            TableInfo info = TableInfo.of(path, 1L, 1, descriptor, null, 0, 0);
+            TestingMetadataUpdater metadataUpdater =
+                    TestingMetadataUpdater.builder(Collections.singletonMap(path, info)).build();
+            RecordingLookupClient client = new RecordingLookupClient(metadataUpdater);
+            try {
+                TableLookup lookup =
+                        new TableLookup(
+                                info, new TestingSchemaGetter(1, schema), metadataUpdater, client);
+                Lookuper lookuper =
+                        prefix
+                                ? lookup.lookupBy(buckets).createLookuper()
+                                : lookup.createLookuper();
+                for (byte leading : new byte[] {0, 1}) {
+                    byte[] logical =
+                            prefix && !composite
+                                    ? new byte[] {leading}
+                                    : new byte[] {leading, (byte) 21};
+                    byte[] physical =
+                            layout == KvKeyLayout.PLAIN
+                                    ? logical
+                                    : prefix && !composite
+                                            ? new byte[] {0, leading}
+                                            : new byte[] {0, leading, 21};
+                    int bucket =
+                            BucketingFunction.of(null)
+                                    .bucketing(composite ? logical : new byte[] {leading}, 3);
+                    lookuper.lookup(
+                                    prefix && !composite
+                                            ? GenericRow.of(leading)
+                                            : GenericRow.of(leading, (byte) 21))
+                            .get();
+                    assertThat(client.lastBucket).isEqualTo(new TableBucket(1L, bucket));
+                    assertThat(client.lastKey).containsExactly(physical);
+                }
+            } finally {
+                client.close(Duration.ofSeconds(5));
+            }
+        }
+    }
+
+    private static final class RecordingLookupClient extends LookupClient {
+        private TableBucket lastBucket;
+        private byte[] lastKey;
+
+        RecordingLookupClient(MetadataUpdater metadataUpdater) {
+            super(new Configuration(), metadataUpdater);
+        }
+
+        @Override
+        public CompletableFuture<byte[]> lookup(
+                TablePath path,
+                TableBucket bucket,
+                byte[] key,
+                boolean insert,
+                String partitionName,
+                int count) {
+            lastBucket = bucket;
+            lastKey = key;
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public CompletableFuture<List<byte[]>> prefixLookup(
+                TablePath path, TableBucket bucket, byte[] key, int count) {
+            lastBucket = bucket;
+            lastKey = key;
+            return CompletableFuture.completedFuture(Collections.emptyList());
+        }
+    }
 
     @Test
     void testInvalidRetryBackoffConfiguration() {
