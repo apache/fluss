@@ -29,7 +29,7 @@ Currently, the supported dynamically updatable server configurations include:
 - `netty.server.max-queued-historical-requests`: Change the maximum number of in-flight historical partition operations, including lookups and writes, before throttling new operations.
 
 
-You can update the configuration of a cluster with [Java client](#using-java-client) or [Flink SQL](#using-flink-sql).
+You can update the configuration of a cluster with [Java client](#updating-cluster-configs) or [Flink SQL](#updating-cluster-configs).
 
 <Tabs>
 <TabItem value="java" label="Java Client" default>
