@@ -93,40 +93,6 @@ public class FlinkTableSink
     private boolean appliedUpdates = false;
     @Nullable private GenericRow deleteRow;
 
-    /** Creates a sink with the existing upsert changelog behavior. */
-    public FlinkTableSink(
-            TablePath tablePath,
-            Configuration flussConfig,
-            RowType tableRowType,
-            int[] primaryKeyIndexes,
-            List<String> partitionKeys,
-            boolean streaming,
-            @Nullable MergeEngineType mergeEngineType,
-            @Nullable DataLakeFormat lakeFormat,
-            boolean sinkIgnoreDelete,
-            DeleteBehavior tableDeleteBehavior,
-            int numBucket,
-            List<String> bucketKeys,
-            DistributionMode distributionMode,
-            @Nullable String producerId) {
-        this(
-                tablePath,
-                flussConfig,
-                tableRowType,
-                primaryKeyIndexes,
-                partitionKeys,
-                streaming,
-                mergeEngineType,
-                lakeFormat,
-                sinkIgnoreDelete,
-                tableDeleteBehavior,
-                numBucket,
-                bucketKeys,
-                distributionMode,
-                producerId,
-                false);
-    }
-
     /** Creates a sink with field retraction enabled when configured. */
     @Internal
     public FlinkTableSink(

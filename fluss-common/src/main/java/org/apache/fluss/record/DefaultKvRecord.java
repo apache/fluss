@@ -97,10 +97,6 @@ public class DefaultKvRecord implements KvRecord {
         this.segment = segment;
         this.offset = offset;
         this.sizeInBytes = sizeInBytes;
-        if (mutationType != null) {
-            readTypedKeyAndRow();
-            return;
-        }
         try {
             int keyOffset = offset + LENGTH_LENGTH;
             int keyLength = VarLengthUtils.readUnsignedVarInt(segment, keyOffset);
@@ -108,6 +104,15 @@ public class DefaultKvRecord implements KvRecord {
         } catch (IOException e) {
             throw new InvalidRecordException("Found invalid kv record structure.", e);
         }
+    }
+
+    private void pointToWithMutationType(
+            MemorySegment segment, int offset, int sizeInBytes, MutationType mutationType) {
+        this.segment = segment;
+        this.offset = offset;
+        this.sizeInBytes = sizeInBytes;
+        this.mutationType = mutationType;
+        readTypedKeyAndRow();
     }
 
     @Override
@@ -214,8 +219,9 @@ public class DefaultKvRecord implements KvRecord {
         }
         DefaultKvRecord kvRecord = new DefaultKvRecord(readContext.getRowDecoder(schemaId));
         byte mutationByte = segment.get(position + LENGTH_LENGTH);
+        MutationType mutationType;
         try {
-            kvRecord.mutationType = MutationType.fromValue(mutationByte);
+            mutationType = MutationType.fromValue(mutationByte);
         } catch (IllegalArgumentException e) {
             throw new InvalidKvMutationException(
                     "Invalid MutationType byte 0x"
@@ -225,7 +231,8 @@ public class DefaultKvRecord implements KvRecord {
                             + ".",
                     e);
         }
-        kvRecord.pointTo(segment, position, sizeInBytes + LENGTH_LENGTH);
+        kvRecord.pointToWithMutationType(
+                segment, position, sizeInBytes + LENGTH_LENGTH, mutationType);
         return kvRecord;
     }
 

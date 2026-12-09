@@ -22,6 +22,7 @@ package org.apache.fluss.server.kv.rowmerger.aggregate.functions;
  * Software Foundation (ASF) under the Apache License, Version 2.0. See the NOTICE file distributed with this work for
  * additional information regarding copyright ownership. */
 
+import org.apache.fluss.exception.InvalidKvMutationException;
 import org.apache.fluss.types.DataType;
 
 /**
@@ -44,6 +45,16 @@ public class FieldLastNonNullValueAgg extends FieldAggregator {
     @Override
     public boolean supportsRetract() {
         return true;
+    }
+
+    @Override
+    public void validateRetract(String columnName, DataType targetType, DataType inputType) {
+        if (!targetType.isNullable() && !inputType.isNullable()) {
+            throw new InvalidKvMutationException(
+                    "Cannot retract field '"
+                            + columnName
+                            + "': the result is NULL for a NOT NULL column.");
+        }
     }
 
     /**

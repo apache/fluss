@@ -17,7 +17,7 @@
 
 package org.apache.fluss.server.kv.rowmerger.aggregate;
 
-import org.apache.fluss.exception.InvalidKvMutationException;
+import org.apache.fluss.exception.InvalidRecordException;
 import org.apache.fluss.metadata.AggFunctions;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.row.BinaryRow;
@@ -549,7 +549,7 @@ public final class AggregateFieldsProcessor {
             result = aggregator.retract(accumulator, inputField);
         } catch (ArithmeticException e) {
             Schema.Column column = context.getSchema().getColumns().get(targetIdx);
-            throw new InvalidKvMutationException(
+            throw new InvalidRecordException(
                     String.format(
                             "Cannot retract field '%s' using %s: %s",
                             column.getName(),
@@ -568,7 +568,7 @@ public final class AggregateFieldsProcessor {
             int position, AggregationContext context, RowEncoder encoder) {
         Schema.Column column = context.getSchema().getColumns().get(position);
         if (!column.getDataType().isNullable()) {
-            throw new InvalidKvMutationException(
+            throw new InvalidRecordException(
                     "Cannot retract field '"
                             + column.getName()
                             + "': the result is NULL for a NOT NULL column.");

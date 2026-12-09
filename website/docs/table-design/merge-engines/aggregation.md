@@ -1524,7 +1524,7 @@ For example, an aggregation table can configure `fields.maximum.ignore-retract=t
 
 `sink.enable-retract` defaults to `false`. In this default mode, Flink keeps the existing upsert changelog negotiation: UPDATE_BEFORE is excluded, and DELETE follows the existing delete path. Existing jobs do not acquire field retract semantics automatically.
 
-Use SQL `OPTIONS` to set job options such as `sink.enable-retract` and `sink.ignore-delete`. The TabletServer uses the target table's persisted `fields.<column>.ignore-retract` rules even if a statement specifies a different value. With retract enabled, the planner rejects this option for an unknown column.
+Use SQL `OPTIONS` to set job options such as `sink.enable-retract` and `sink.ignore-delete`. Configure `fields.<column>.ignore-retract` in the table definition: it is stored with the column's aggregation function and is not a job option. A SQL hint may repeat its effective value, but a conflicting value is rejected during planning. The TabletServer applies the persisted field rules.
 
 Flink SQL aggregation sinks with `sink.enable-retract=true` require the sink upsert materializer to be disabled. Set the following option in the session before planning the INSERT.
 

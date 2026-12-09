@@ -217,7 +217,7 @@ public class FlussSinkBuilder<InputT> {
                 org.apache.flink.configuration.Configuration.fromMap(configOptions)
                         .get(org.apache.fluss.flink.FlinkConnectorOptions.SINK_ENABLE_RETRACT);
         checkArgument(
-                !enableRetract || enableUndoRecovery,
+                !enableRetract || mergeEngineType == MergeEngineType.AGGREGATION,
                 "sink.enable-retract requires an aggregation table.");
 
         if (isUpsert) {

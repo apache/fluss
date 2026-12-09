@@ -54,6 +54,19 @@ public class FlinkAggFunctionParser {
 
     private static final String AGG_PREFIX = "fields.";
     private static final String AGG_SUFFIX = ".agg";
+    private static final String IGNORE_RETRACT_SUFFIX = ".ignore-retract";
+
+    /** Whether an option configures field-level retract behavior. */
+    public static boolean isIgnoreRetractOption(String key) {
+        return key.startsWith(AGG_PREFIX)
+                && key.endsWith(IGNORE_RETRACT_SUFFIX)
+                && key.length() > AGG_PREFIX.length() + IGNORE_RETRACT_SUFFIX.length();
+    }
+
+    /** Returns the field named by an ignore-retract option. */
+    public static String ignoreRetractColumn(String key) {
+        return key.substring(AGG_PREFIX.length(), key.length() - IGNORE_RETRACT_SUFFIX.length());
+    }
 
     /**
      * Parse aggregation function for a column.
@@ -65,8 +78,26 @@ public class FlinkAggFunctionParser {
 
         // Check column-level configuration: fields.<column>.agg
         String columnFuncKey = AGG_PREFIX + columnName + AGG_SUFFIX;
-        if (!options.containsKey(columnFuncKey)) {
+        String ignoreRetractKey = AGG_PREFIX + columnName + IGNORE_RETRACT_SUFFIX;
+        boolean hasIgnoreRetract = options.containsKey(ignoreRetractKey);
+        if (!options.containsKey(columnFuncKey) && !hasIgnoreRetract) {
             return Optional.empty();
+        }
+
+        boolean ignoreRetract = false;
+        if (hasIgnoreRetract) {
+            String value = options.getString(ignoreRetractKey, null);
+            if (value == null
+                    || (!value.equalsIgnoreCase("true") && !value.equalsIgnoreCase("false"))) {
+                throw new IllegalArgumentException(
+                        "Option '" + ignoreRetractKey + "' must be 'true' or 'false'.");
+            }
+            ignoreRetract = Boolean.parseBoolean(value);
+        }
+        if (!options.containsKey(columnFuncKey)) {
+            return ignoreRetract
+                    ? Optional.of(AggFunctions.LAST_VALUE_IGNORE_NULLS().withIgnoreRetract(true))
+                    : Optional.empty();
         }
 
         // convert to lower case for consistent parameter option key
@@ -76,8 +107,14 @@ public class FlinkAggFunctionParser {
         // Collect column-level parameters: fields.<column>.<function_name>.*
         Map<String, String> params =
                 collectParameters(AGG_PREFIX + columnName + "." + funcName + ".", options);
+        if (params.containsKey(AggFunctions.PARAM_IGNORE_RETRACT)) {
+            throw new IllegalArgumentException(
+                    "Use '" + ignoreRetractKey + "' for the field retract rule.");
+        }
 
-        return Optional.of(createAggFunction(type, params, columnName, dataType));
+        return Optional.of(
+                createAggFunction(type, params, columnName, dataType)
+                        .withIgnoreRetract(ignoreRetract));
     }
 
     /**
@@ -102,7 +139,10 @@ public class FlinkAggFunctionParser {
 
         // Set parameters: fields.<column>.<function_name>.<param>
         for (Map.Entry<String, String> param : aggFunction.getParameters().entrySet()) {
-            String paramKey = AGG_PREFIX + columnName + "." + funcName + "." + param.getKey();
+            String paramKey =
+                    AggFunctions.PARAM_IGNORE_RETRACT.equals(param.getKey())
+                            ? AGG_PREFIX + columnName + IGNORE_RETRACT_SUFFIX
+                            : AGG_PREFIX + columnName + "." + funcName + "." + param.getKey();
             options.put(paramKey, param.getValue());
         }
     }

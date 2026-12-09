@@ -2408,7 +2408,10 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
                         .column("total", DataTypes.BIGINT(), AggFunctions.SUM())
-                        .column("maximum", DataTypes.INT(), AggFunctions.MAX())
+                        .column(
+                                "maximum",
+                                DataTypes.INT(),
+                                AggFunctions.MAX().withIgnoreRetract(true))
                         .primaryKey("id")
                         .build();
         createTable(
@@ -2416,7 +2419,6 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                 TableDescriptor.builder()
                         .schema(schema)
                         .property("table.merge-engine", "aggregation")
-                        .property("fields.maximum.ignore-retract", "true")
                         .build(),
                 false);
         try (Table table = conn.getTable(tablePath)) {

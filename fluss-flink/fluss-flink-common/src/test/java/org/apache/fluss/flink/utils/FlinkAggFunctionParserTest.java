@@ -38,6 +38,44 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class FlinkAggFunctionParserTest {
 
     @Test
+    void testIgnoreRetractRoundTripAndDefaultFunction() {
+        Configuration options = new Configuration();
+        options.setString("fields.maximum.agg", "max");
+        options.setString("fields.maximum.ignore-retract", "true");
+        AggFunction function =
+                FlinkAggFunctionParser.parseAggFunction("maximum", DataTypes.INT(), options).get();
+        assertThat(function.isIgnoreRetract()).isTrue();
+        Map<String, String> roundTrip = new HashMap<>();
+        FlinkAggFunctionParser.formatAggFunctionToOptions("maximum", function, roundTrip);
+        assertThat(roundTrip).isEqualTo(options.toMap());
+
+        Configuration onlyRule = new Configuration();
+        onlyRule.setString("fields.value.ignore-retract", "true");
+        assertThat(
+                        FlinkAggFunctionParser.parseAggFunction("value", DataTypes.INT(), onlyRule)
+                                .get()
+                                .getType())
+                .isEqualTo(AggFunctionType.LAST_VALUE_IGNORE_NULLS);
+        onlyRule.setString("fields.value.ignore-retract", "invalid");
+        assertThatThrownBy(
+                        () ->
+                                FlinkAggFunctionParser.parseAggFunction(
+                                        "value", DataTypes.INT(), onlyRule))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("fields.value.ignore-retract");
+
+        Configuration nested = new Configuration();
+        nested.setString("fields.value.agg", "sum");
+        nested.setString("fields.value.sum.ignore-retract", "true");
+        assertThatThrownBy(
+                        () ->
+                                FlinkAggFunctionParser.parseAggFunction(
+                                        "value", DataTypes.INT(), nested))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("fields.value.ignore-retract");
+    }
+
+    @Test
     void testParseNoAggFunction() {
         Configuration options = new Configuration();
         assertThat(FlinkAggFunctionParser.parseAggFunction("total", DataTypes.INT(), options))

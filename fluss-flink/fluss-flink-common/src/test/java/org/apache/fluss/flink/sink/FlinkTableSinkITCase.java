@@ -1920,24 +1920,45 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
 
     @Test
     @MultiVersionTest
-    void testRetractHintRejectsUnknownField() {
+    void testRetractHintUsesPersistedFieldRule() {
         tEnv.getConfig().set("table.exec.sink.upsert-materialize", "NONE");
         String target = tableNames.tableName("retract_hint_target");
         tEnv.executeSql(
                 "CREATE TABLE "
                         + target
                         + " (k INT PRIMARY KEY NOT ENFORCED, mx INT) WITH ("
-                        + "'table.merge-engine'='aggregation', 'fields.mx.agg'='max')");
+                        + "'table.merge-engine'='aggregation', 'fields.mx.agg'='max', "
+                        + "'fields.mx.ignore-retract'='true')");
+
         String insert =
-                "INSERT INTO "
-                        + target
-                        + " /*+ OPTIONS('sink.enable-retract'='true', 'fields.%s.ignore-retract'='true') */ SELECT 1, 10";
-        assertThat(tEnv.explainSql(String.format(insert, "mx"))).isNotEmpty();
-        assertThatThrownBy(() -> tEnv.explainSql(String.format(insert, "typo")))
+                "INSERT INTO %s /*+ OPTIONS('sink.enable-retract'='true', "
+                        + "'fields.%s.ignore-retract'='%s') */ SELECT 1, 10";
+        assertThat(tEnv.explainSql(String.format(insert, target, "mx", "true"))).contains(target);
+        assertThatThrownBy(() -> tEnv.explainSql(String.format(insert, target, "mx", "false")))
                 .rootCause()
                 .isInstanceOf(ValidationException.class)
-                .hasMessageContaining(target)
-                .hasMessageContaining("fields.typo.ignore-retract");
+                .hasMessageContaining("fields.mx.ignore-retract")
+                .hasMessageContaining(target);
+        assertThatThrownBy(() -> tEnv.explainSql(String.format(insert, target, "typo", "true")))
+                .rootCause()
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("fields.typo.ignore-retract")
+                .hasMessageContaining(target);
+
+        String defaultTarget = tableNames.tableName("retract_hint_default_target");
+        tEnv.executeSql(
+                "CREATE TABLE "
+                        + defaultTarget
+                        + " (k INT PRIMARY KEY NOT ENFORCED, mx INT) WITH ("
+                        + "'table.merge-engine'='aggregation', 'fields.mx.agg'='max')");
+        assertThat(tEnv.explainSql(String.format(insert, defaultTarget, "mx", "false")))
+                .contains(defaultTarget);
+        assertThatThrownBy(
+                        () -> tEnv.explainSql(String.format(insert, defaultTarget, "mx", "true")))
+                .rootCause()
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("fields.mx.ignore-retract")
+                .hasMessageContaining(defaultTarget);
     }
 
     @Test

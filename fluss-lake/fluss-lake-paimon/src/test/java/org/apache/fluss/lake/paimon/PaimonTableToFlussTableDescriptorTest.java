@@ -477,8 +477,10 @@ class PaimonTableToFlussTableDescriptorTest {
         assertThat(descriptor.getSchema().getAggFunction("payload"))
                 .get()
                 .satisfies(
-                        function ->
-                                assertThat(function.getType().toString()).isEqualTo(flussFunction));
+                        function -> {
+                            assertThat(function.getType().toString()).isEqualTo(flussFunction);
+                            assertThat(function.isIgnoreRetract()).isEqualTo(ignoreRetract);
+                        });
         assertThat(descriptor.getSchema().getAggFunction("version"))
                 .contains(AggFunctions.LAST_VALUE_IGNORE_NULLS());
         assertThat(descriptor.getSchema().getAggFunction("event_time"))
@@ -603,7 +605,8 @@ class PaimonTableToFlussTableDescriptorTest {
         options.put("fields.payload.ignore-retract", "true");
         TableDescriptor descriptor = convertPrimaryKeyTable(options);
         assertThat(descriptor.getSchema().getAggFunction("version")).contains(AggFunctions.SUM());
-        assertThat(descriptor.getSchema().getAggFunction("payload")).contains(AggFunctions.MAX());
+        assertThat(descriptor.getSchema().getAggFunction("payload"))
+                .contains(AggFunctions.MAX().withIgnoreRetract(true));
     }
 
     @ParameterizedTest

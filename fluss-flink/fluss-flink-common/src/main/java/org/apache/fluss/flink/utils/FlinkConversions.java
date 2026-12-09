@@ -62,10 +62,12 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.apache.flink.table.factories.FactoryUtil.CONNECTOR;
@@ -215,6 +217,20 @@ public class FlinkConversions {
 
         // Check if aggregation merge engine is enabled to optimize parsing
         boolean isAggregationEngine = isAggregationMergeEngine(flinkTableConf);
+
+        Set<String> physicalColumns = new HashSet<>();
+        resolvedSchema.getColumns().stream()
+                .filter(Column::isPhysical)
+                .forEach(column -> physicalColumns.add(column.getName()));
+        for (String key : flinkTableConf.keySet()) {
+            if (FlinkAggFunctionParser.isIgnoreRetractOption(key)) {
+                String column = FlinkAggFunctionParser.ignoreRetractColumn(key);
+                if (!isAggregationEngine || !physicalColumns.contains(column)) {
+                    throw new IllegalArgumentException(
+                            "Option '" + key + "' requires a known aggregation table column.");
+                }
+            }
+        }
 
         // Build schema with physical columns
         resolvedSchema.getColumns().stream()
@@ -802,6 +818,7 @@ public class FlinkConversions {
             Configuration allProperties, Map<String, String> flussTableProperties) {
         Map<String, String> customProperties = new HashMap<>(allProperties.toMap());
         customProperties.keySet().removeAll(flussTableProperties.keySet());
+        customProperties.keySet().removeIf(FlinkAggFunctionParser::isIgnoreRetractOption);
         // Remove bucket key and bucket num which is stored as table distribution rather than custom
         // properties.
         customProperties.remove(BUCKET_KEY.key());

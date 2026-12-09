@@ -107,6 +107,7 @@ public class FieldMergeMapAgg extends FieldAggregator {
         Predicate<Object> matches = retractKeyMatcher(input);
         InternalMap accumulated = (InternalMap) accumulator;
         InternalArray keys = accumulated.keyArray();
+        InternalArray values = accumulated.valueArray();
         Map<Object, Object> result = null;
         for (int i = 0; i < accumulated.size(); i++) {
             Object mapKey = readMapKey(keys, i);
@@ -114,13 +115,11 @@ public class FieldMergeMapAgg extends FieldAggregator {
                 if (result == null) {
                     result = new HashMap<>();
                     for (int j = 0; j < i; j++) {
-                        result.put(
-                                readMapKey(keys, j),
-                                valueGetter.getElementOrNull(accumulated.valueArray(), j));
+                        result.put(readMapKey(keys, j), valueGetter.getElementOrNull(values, j));
                     }
                 }
             } else if (result != null) {
-                result.put(mapKey, valueGetter.getElementOrNull(accumulated.valueArray(), i));
+                result.put(mapKey, valueGetter.getElementOrNull(values, i));
             }
         }
         return result == null ? accumulator : toInternalMap(result);
@@ -143,8 +142,9 @@ public class FieldMergeMapAgg extends FieldAggregator {
             };
         }
         Set<Object> keys = new HashSet<>();
+        InternalArray inputKeys = input.keyArray();
         for (int i = 0; i < input.size(); i++) {
-            keys.add(readMapKey(input.keyArray(), i));
+            keys.add(readMapKey(inputKeys, i));
         }
         return keys::contains;
     }
