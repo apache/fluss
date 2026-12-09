@@ -38,16 +38,21 @@ import org.apache.fluss.server.tablet.TestTabletServerGateway;
 
 import org.junit.jupiter.api.Test;
 
+import javax.annotation.Nullable;
+
 import java.time.Duration;
 import java.util.Collections;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.IntFunction;
 
 import static org.apache.fluss.record.TestData.DATA1_TABLE_INFO;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH;
@@ -56,13 +61,6 @@ import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.doThrow;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoMoreInteractions;
-import static org.mockito.Mockito.when;
 
 /** Tests for {@link WriterClient}. */
 class WriterClientTest {
@@ -74,22 +72,18 @@ class WriterClientTest {
     @Test
     void testPartitionCountResolvedByAnotherCallerDoesNotRefresh() throws Exception {
         Cluster cached = cluster(2);
-        MetadataUpdater updater = mock(MetadataUpdater.class);
-        when(updater.getCluster()).thenReturn(cached);
+        MetadataUpdater updater = withoutRefresh(cached);
 
         assertThat(
                         WriterClient.waitForBucketMetadata(
                                 null, PATH, updater, false, Duration.ZERO, () -> {}))
                 .isSameAs(cached);
-        verify(updater).getCluster();
-        verifyNoMoreInteractions(updater);
     }
 
     @Test
     void testUnknownPartitionResolvesAfterRefresh() throws Exception {
         Cluster resolved = cluster(4);
-        AtomicReference<Cluster> snapshot = new AtomicReference<>(Cluster.empty());
-        MetadataUpdater updater = updater(snapshot, resolved);
+        MetadataUpdater updater = updater(Cluster.empty(), attempt -> resolved);
 
         Cluster actual =
                 WriterClient.waitForBucketMetadata(
@@ -97,14 +91,12 @@ class WriterClientTest {
 
         assertThat(actual).isSameAs(resolved);
         assertThat(actual.getBucketCount(TableOrPartition.ofPartition(PARTITION_ID))).contains(4);
-        verify(updater).refreshPhysicalTableMetadata(Collections.singleton(PATH));
     }
 
     @Test
     void testCachedOutOfRangeBucketRefreshesLayout() throws Exception {
         Cluster resolved = cluster(4, PARTITION_ID + 1);
-        AtomicReference<Cluster> snapshot = new AtomicReference<>(cluster(2));
-        MetadataUpdater updater = updater(snapshot, resolved);
+        MetadataUpdater updater = updater(cluster(2), attempt -> resolved);
 
         Cluster actual =
                 WriterClient.waitForBucketMetadata(
@@ -113,38 +105,22 @@ class WriterClientTest {
         assertThat(actual).isSameAs(resolved);
         assertThat(actual.getBucketCount(TableOrPartition.ofPartition(PARTITION_ID + 1)))
                 .contains(4);
-        verify(updater).refreshPhysicalTableMetadata(Collections.singleton(PATH));
     }
 
     @Test
     void testFailedRefreshDoesNotAcceptCachedOutOfRangeLayout() throws Exception {
         Cluster resolved = cluster(4, PARTITION_ID + 1);
-        AtomicReference<Cluster> snapshot = new AtomicReference<>(cluster(2));
-        MetadataUpdater updater = mock(MetadataUpdater.class);
-        when(updater.getCluster()).thenAnswer(ignored -> snapshot.get());
-        AtomicInteger refreshes = new AtomicInteger();
-        doAnswer(
-                        ignored -> {
-                            if (refreshes.incrementAndGet() > 1) {
-                                snapshot.set(resolved);
-                                return resolved;
-                            }
-                            return null;
-                        })
-                .when(updater)
-                .refreshPhysicalTableMetadata(Collections.singleton(PATH));
+        MetadataUpdater updater = updater(cluster(2), attempt -> attempt == 1 ? null : resolved);
 
         assertThat(
                         WriterClient.waitForBucketMetadata(
                                 2, PATH, updater, false, Duration.ofSeconds(1), () -> {}))
                 .isSameAs(resolved);
-        assertThat(refreshes).hasValue(2);
     }
 
     @Test
     void testMissingMetadataTimesOut() {
-        MetadataUpdater updater = mock(MetadataUpdater.class);
-        when(updater.getCluster()).thenReturn(Cluster.empty());
+        MetadataUpdater updater = withoutRefresh(Cluster.empty());
 
         assertThatThrownBy(
                         () ->
@@ -152,13 +128,11 @@ class WriterClientTest {
                                         null, PATH, updater, false, Duration.ZERO, () -> {}))
                 .isInstanceOf(TimeoutException.class)
                 .hasMessageContaining(PATH.toString());
-        verify(updater, never()).refreshPhysicalTableMetadata(Collections.singleton(PATH));
     }
 
     @Test
     void testInterruptedWhileWaiting() {
-        MetadataUpdater updater = mock(MetadataUpdater.class);
-        when(updater.getCluster()).thenReturn(Cluster.empty());
+        MetadataUpdater updater = updater(Cluster.empty(), attempt -> null);
 
         Thread.currentThread().interrupt();
         try {
@@ -179,18 +153,18 @@ class WriterClientTest {
 
     @Test
     void testStopsWhenWriterClosesDuringMetadataWait() {
-        MetadataUpdater updater = mock(MetadataUpdater.class);
-        when(updater.getCluster()).thenReturn(Cluster.empty());
-        AtomicInteger refreshes = new AtomicInteger();
-        when(updater.refreshPhysicalTableMetadata(Collections.singleton(PATH)))
-                .thenAnswer(
-                        ignored -> {
-                            refreshes.incrementAndGet();
+        AtomicBoolean closed = new AtomicBoolean();
+        MetadataUpdater updater =
+                updater(
+                        Cluster.empty(),
+                        attempt -> {
+                            assertThat(closed).as("writer closed before refresh").isFalse();
+                            closed.set(true);
                             return null;
                         });
         Runnable checkWriterState =
                 () -> {
-                    if (refreshes.get() > 0) {
+                    if (closed.get()) {
                         throw new IllegalStateException("writer closed");
                     }
                 };
@@ -206,19 +180,18 @@ class WriterClientTest {
                                         checkWriterState))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessage("writer closed");
-        assertThat(refreshes).hasValue(1);
-        verify(updater).refreshPhysicalTableMetadata(Collections.singleton(PATH));
     }
 
     @Test
     void testWrappedMetadataInterruptionRestoresThreadFlag() {
-        MetadataUpdater updater = mock(MetadataUpdater.class);
-        when(updater.getCluster()).thenReturn(Cluster.empty());
         FlussRuntimeException interrupted =
                 new FlussRuntimeException("metadata", new InterruptedException());
-        doThrow(interrupted)
-                .when(updater)
-                .refreshPhysicalTableMetadata(Collections.singleton(PATH));
+        MetadataUpdater updater =
+                updater(
+                        Cluster.empty(),
+                        attempt -> {
+                            throw interrupted;
+                        });
 
         try {
             assertThatThrownBy(
@@ -240,20 +213,15 @@ class WriterClientTest {
     @Test
     void testPartitionAppearsAfterInitialMissingMetadata() throws Exception {
         Cluster resolved = cluster(4);
-        AtomicReference<Cluster> snapshot = new AtomicReference<>(Cluster.empty());
-        MetadataUpdater updater = mock(MetadataUpdater.class);
-        when(updater.getCluster()).thenAnswer(ignored -> snapshot.get());
-        AtomicInteger refreshes = new AtomicInteger();
-        doAnswer(
-                        ignored -> {
-                            if (refreshes.incrementAndGet() == 1) {
+        MetadataUpdater updater =
+                updater(
+                        Cluster.empty(),
+                        attempt -> {
+                            if (attempt == 1) {
                                 throw new PartitionNotExistException("not created yet");
                             }
-                            snapshot.set(resolved);
                             return resolved;
-                        })
-                .when(updater)
-                .refreshPhysicalTableMetadata(Collections.singleton(PATH));
+                        });
 
         Cluster actual =
                 WriterClient.waitForBucketMetadata(
@@ -261,29 +229,30 @@ class WriterClientTest {
 
         assertThat(actual).isSameAs(resolved);
         assertThat(actual.getBucketCount(TableOrPartition.ofPartition(PARTITION_ID))).contains(4);
-        assertThat(refreshes).hasValue(2);
     }
 
     @Test
     void testSuccessfulRefreshCanRejectOutOfRangeBucket() throws Exception {
         Cluster refreshed = cluster(2);
-        MetadataUpdater updater = updater(new AtomicReference<>(cluster(2)), refreshed);
+        MetadataUpdater updater = updater(cluster(2), attempt -> refreshed);
 
         assertThat(
                         WriterClient.waitForBucketMetadata(
                                 2, PATH, updater, false, Duration.ofSeconds(1), () -> {}))
                 .isSameAs(refreshed);
-        verify(updater).refreshPhysicalTableMetadata(Collections.singleton(PATH));
     }
 
     @Test
     void testMissingPartitionWithoutCreationFailsImmediately() {
         Cluster cached = cluster(2).invalidPhysicalTableBucketMeta(Collections.singleton(PATH));
         assertThat(cached.getPartitionId(PATH)).contains(PARTITION_ID);
-        MetadataUpdater updater = mock(MetadataUpdater.class);
-        when(updater.getCluster()).thenReturn(cached);
         PartitionNotExistException missing = new PartitionNotExistException("partition dropped");
-        when(updater.refreshPhysicalTableMetadata(Collections.singleton(PATH))).thenThrow(missing);
+        MetadataUpdater updater =
+                updater(
+                        cached,
+                        attempt -> {
+                            throw missing;
+                        });
 
         assertThatThrownBy(
                         () ->
@@ -295,24 +264,20 @@ class WriterClientTest {
                                         Duration.ofSeconds(1),
                                         () -> {}))
                 .isSameAs(missing);
-        verify(updater).refreshPhysicalTableMetadata(Collections.singleton(PATH));
     }
 
     @Test
     void testConcurrentWaitersReuseResolvedLayout() throws Exception {
         Cluster resolved = cluster(4);
-        AtomicReference<Cluster> snapshot = new AtomicReference<>(Cluster.empty());
-        MetadataUpdater updater = mock(MetadataUpdater.class);
-        when(updater.getCluster()).thenAnswer(ignored -> snapshot.get());
         CompletableFuture<Void> refreshing = new CompletableFuture<>();
-        CompletableFuture<Void> resumeRefresh = new CompletableFuture<>();
-        when(updater.refreshPhysicalTableMetadata(Collections.singleton(PATH)))
-                .thenAnswer(
-                        ignored -> {
+        CompletableFuture<Cluster> response = new CompletableFuture<>();
+        MetadataUpdater updater =
+                updater(
+                        Cluster.empty(),
+                        attempt -> {
+                            assertThat(attempt).as("shared metadata refresh").isOne();
                             refreshing.complete(null);
-                            resumeRefresh.get(10, TimeUnit.SECONDS);
-                            snapshot.set(resolved);
-                            return resolved;
+                            return response.join();
                         });
         ExecutorService executor = Executors.newFixedThreadPool(2);
         AtomicReference<Thread> waitingThread = new AtomicReference<>();
@@ -346,12 +311,11 @@ class WriterClientTest {
                         assertThat(waitingThread.get()).isNotNull();
                         assertThat(waitingThread.get().getState()).isEqualTo(Thread.State.BLOCKED);
                     });
-            resumeRefresh.complete(null);
+            response.complete(resolved);
             assertThat(first.get(10, TimeUnit.SECONDS)).isSameAs(resolved);
             assertThat(second.get(10, TimeUnit.SECONDS)).isSameAs(resolved);
-            verify(updater).refreshPhysicalTableMetadata(Collections.singleton(PATH));
         } finally {
-            resumeRefresh.complete(null);
+            response.complete(resolved);
             executor.shutdownNow();
             assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
         }
@@ -359,8 +323,7 @@ class WriterClientTest {
 
     @Test
     void testExpiredWaiterDoesNotRefreshAfterAcquiringLock() throws Exception {
-        MetadataUpdater updater = mock(MetadataUpdater.class);
-        when(updater.getCluster()).thenReturn(Cluster.empty());
+        MetadataUpdater updater = withoutRefresh(Cluster.empty());
         ExecutorService executor = Executors.newSingleThreadExecutor();
         AtomicReference<Thread> waitingThread = new AtomicReference<>();
         AtomicReference<Long> waitStarted = new AtomicReference<>();
@@ -395,7 +358,6 @@ class WriterClientTest {
             }
             assertThatThrownBy(() -> result.get(10, TimeUnit.SECONDS))
                     .hasCauseInstanceOf(TimeoutException.class);
-            verify(updater, never()).refreshPhysicalTableMetadata(Collections.singleton(PATH));
         } finally {
             executor.shutdownNow();
             assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
@@ -505,18 +467,29 @@ class WriterClientTest {
                 Collections.singletonList(new ProduceLogResultForBucket(bucket, 0, 1)));
     }
 
-    private static MetadataUpdater updater(
-            AtomicReference<Cluster> snapshot, Cluster afterRefresh) {
-        MetadataUpdater updater = mock(MetadataUpdater.class);
-        when(updater.getCluster()).thenAnswer(ignored -> snapshot.get());
-        doAnswer(
-                        ignored -> {
-                            snapshot.set(afterRefresh);
-                            return afterRefresh;
-                        })
-                .when(updater)
-                .refreshPhysicalTableMetadata(Collections.singleton(PATH));
-        return updater;
+    private static MetadataUpdater updater(Cluster initial, IntFunction<Cluster> refresh) {
+        return new MetadataUpdater(null, new Configuration(), initial) {
+            private int attempts;
+
+            @Override
+            @Nullable
+            public Cluster refreshPhysicalTableMetadata(Set<PhysicalTablePath> paths) {
+                assertThat(paths).containsExactly(PATH);
+                Cluster refreshed = refresh.apply(++attempts);
+                if (refreshed != null) {
+                    cluster = refreshed;
+                }
+                return refreshed;
+            }
+        };
+    }
+
+    private static MetadataUpdater withoutRefresh(Cluster cached) {
+        return updater(
+                cached,
+                attempt -> {
+                    throw new AssertionError("Unexpected metadata refresh");
+                });
     }
 
     private static Cluster cluster(int bucketCount) {
