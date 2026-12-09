@@ -847,11 +847,7 @@ mod tests {
         let nodes = server_metadata(&[1], listener.local_addr().unwrap().port());
         let cluster = Arc::new(Cluster::from_metadata_response(nodes, None).unwrap());
         let metadata = Arc::new(Metadata::new_for_test(cluster));
-        let manager = SecurityTokenManager::new(
-            metadata.connections.clone(),
-            metadata,
-            Duration::from_secs(30),
-        );
+        let manager = SecurityTokenManager::new(metadata.connections.clone(), metadata);
         let mut credentials = manager.subscribe_for_download();
         let server = tokio::spawn(async move {
             let mut stream =
@@ -878,8 +874,8 @@ mod tests {
         let nodes = server_metadata(&[1], listener.local_addr().unwrap().port());
         let cluster = Arc::new(Cluster::from_metadata_response(nodes, None).unwrap());
         let metadata = Arc::new(Metadata::new_for_test(cluster));
-        let manager =
-            SecurityTokenManager::new(metadata.connections.clone(), metadata, Duration::ZERO);
+        let manager = SecurityTokenManager::new(metadata.connections.clone(), metadata)
+            .with_renewal_retry_backoff(Duration::ZERO);
         let mut credentials = manager.subscribe_for_download();
         let mut last_error = credentials.last_error.clone();
         let (allow_success, observed_failure) = oneshot::channel();

@@ -31,6 +31,8 @@ use tokio::task::JoinHandle;
 
 /// Default renewal time ratio - refresh at 80% of token lifetime
 const DEFAULT_TOKEN_RENEWAL_RATIO: f64 = 0.8;
+/// Default retry backoff when token fetch fails
+const DEFAULT_RENEWAL_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 // Leave time for a retry within the initial wait even if the first RPC times out.
 const INITIAL_TOKEN_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -179,7 +181,8 @@ fn build_remote_fs_props(
 ///
 /// # Example
 /// ```ignore
-/// let manager = SecurityTokenManager::new(rpc_client, metadata, renewal_retry_backoff);
+/// let manager = SecurityTokenManager::new(rpc_client, metadata)
+///     .with_renewal_retry_backoff(renewal_retry_backoff);
 /// let credentials_rx = manager.subscribe();
 /// manager.start();
 ///
@@ -203,28 +206,31 @@ pub struct SecurityTokenManager {
 }
 
 impl SecurityTokenManager {
-    /// Creates a manager whose failed token fetches are retried after
-    /// `renewal_retry_backoff`. Callers pass the client configuration's
-    /// `filesystem_security_token_renewal_backoff_ms`. While the first token
-    /// has not yet arrived, retries of retriable failures are additionally
-    /// capped at `INITIAL_TOKEN_RETRY_BACKOFF`.
-    pub fn new(
-        rpc_client: Arc<RpcClient>,
-        metadata: Arc<Metadata>,
-        renewal_retry_backoff: Duration,
-    ) -> Self {
+    pub fn new(rpc_client: Arc<RpcClient>, metadata: Arc<Metadata>) -> Self {
         let (credentials_tx, credentials_rx) = watch::channel(None);
         Self {
             rpc_client,
             metadata,
             token_renewal_ratio: DEFAULT_TOKEN_RENEWAL_RATIO,
-            renewal_retry_backoff,
+            renewal_retry_backoff: DEFAULT_RENEWAL_RETRY_BACKOFF,
             credentials_tx,
             credentials_rx,
             last_error: watch::Sender::new(None),
             task_handle: RwLock::new(None),
             shutdown_tx: RwLock::new(None),
         }
+    }
+
+    /// Sets how long to wait before retrying a failed token fetch, replacing the
+    /// 30-second default. Callers pass the client configuration's
+    /// `filesystem_security_token_renewal_backoff_ms`, which is validated to be
+    /// greater than zero; a zero backoff would turn a fast-failing fetch (e.g. no
+    /// available tablet server) into a busy retry loop. While the first token has
+    /// not yet arrived, retries of retriable failures are additionally capped at
+    /// `INITIAL_TOKEN_RETRY_BACKOFF`.
+    pub fn with_renewal_retry_backoff(mut self, backoff: Duration) -> Self {
+        self.renewal_retry_backoff = backoff;
+        self
     }
 
     /// Subscribe to credential updates.

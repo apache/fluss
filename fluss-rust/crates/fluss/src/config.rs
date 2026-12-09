@@ -239,7 +239,8 @@ pub struct Config {
     /// `client.filesystem.security.token.renewal.backoff`, but keeps the Rust
     /// client's fixed 30-second default instead of Java's 1 hour. While the
     /// first token has not yet arrived, retries of retriable failures still
-    /// happen at most 5 seconds apart. 0 retries immediately.
+    /// happen at most 5 seconds apart. Must be greater than zero: a zero
+    /// backoff would turn a fast-failing token fetch into a busy retry loop.
     /// Default: 30000 (30 seconds).
     #[arg(
         long,
@@ -532,6 +533,11 @@ impl Config {
         if self.remote_file_download_thread_num == 0 {
             return Err("remote_file_download_thread_num must be > 0".to_string());
         }
+        // The security token manager shares the remote file download subsystem, so its
+        // retry backoff is validated here as well.
+        if self.filesystem_security_token_renewal_backoff_ms == 0 {
+            return Err("filesystem_security_token_renewal_backoff_ms must be > 0".to_string());
+        }
         #[cfg(feature = "kv-snapshot")]
         if self.remote_file_download_thread_num > tokio::sync::Semaphore::MAX_PERMITS {
             return Err(format!(
@@ -772,15 +778,18 @@ mod tests {
         let parse = |args: &[&str]| {
             Config::try_parse_from(std::iter::once("fluss").chain(args.iter().copied()))
                 .expect("parse")
-                .filesystem_security_token_renewal_backoff_ms
         };
         assert_eq!(
-            parse(&["--filesystem-security-token-renewal-backoff-ms", "60000"]),
+            parse(&["--filesystem-security-token-renewal-backoff-ms", "60000"])
+                .filesystem_security_token_renewal_backoff_ms,
             60_000
         );
+        // 0 parses but is rejected by validation: a zero backoff would busy-loop
+        // the token refresh on fast-failing fetches.
+        let config = parse(&["--filesystem-security-token-renewal-backoff-ms=0"]);
         assert_eq!(
-            parse(&["--filesystem-security-token-renewal-backoff-ms=0"]),
-            0
+            config.validate_scanner(),
+            Err("filesystem_security_token_renewal_backoff_ms must be > 0".to_string())
         );
     }
 
