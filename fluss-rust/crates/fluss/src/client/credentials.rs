@@ -16,6 +16,7 @@
 // under the License.
 
 use crate::client::metadata::Metadata;
+use crate::config::{Config, DEFAULT_FILESYSTEM_SECURITY_TOKEN_RENEWAL_BACKOFF_MS};
 use crate::error::{Error, FlussError, Result};
 use crate::rpc::message::GetSecurityTokenRequest;
 use crate::rpc::{RpcClient, RpcError};
@@ -31,8 +32,6 @@ use tokio::task::JoinHandle;
 
 /// Default renewal time ratio - refresh at 80% of token lifetime
 const DEFAULT_TOKEN_RENEWAL_RATIO: f64 = 0.8;
-/// Default retry backoff when token fetch fails
-const DEFAULT_RENEWAL_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 // Leave time for a retry within the initial wait even if the first RPC times out.
 const INITIAL_TOKEN_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -211,7 +210,9 @@ impl SecurityTokenManager {
             rpc_client,
             metadata,
             token_renewal_ratio: DEFAULT_TOKEN_RENEWAL_RATIO,
-            renewal_retry_backoff: DEFAULT_RENEWAL_RETRY_BACKOFF,
+            renewal_retry_backoff: Duration::from_millis(
+                DEFAULT_FILESYSTEM_SECURITY_TOKEN_RENEWAL_BACKOFF_MS,
+            ),
             credentials_tx,
             credentials_rx,
             last_error: watch::Sender::new(None),
@@ -227,9 +228,9 @@ impl SecurityTokenManager {
         self.credentials_rx.clone()
     }
 
-    #[cfg(test)]
-    pub(super) fn with_retry_backoff_for_test(mut self, backoff: Duration) -> Self {
-        self.renewal_retry_backoff = backoff;
+    pub(super) fn with_config(mut self, config: &Config) -> Self {
+        self.renewal_retry_backoff =
+            Duration::from_millis(config.filesystem_security_token_renewal_backoff_ms);
         self
     }
 
