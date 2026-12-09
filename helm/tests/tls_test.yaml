@@ -1,0 +1,810 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+
+suite: TLS server options
+templates:
+  - templates/configmap.yaml
+tests:
+  - it: V1 writes no TLS option by default
+    asserts:
+      - notMatchRegex:
+          path: data["server.yaml"]
+          pattern: 'ssl|### TLS|security\.protocol\.map|client\.security'
+
+  - it: V1 writes no TLS option with security.tls null and mtls null
+    set:
+      security.tls: null
+      security.internal.mtls: null
+      security.client.mtls: null
+    asserts:
+      - notMatchRegex:
+          path: data["server.yaml"]
+          pattern: 'ssl|### TLS|security\.protocol\.map|client\.security'
+
+  - it: V1 writes no TLS option with an empty security.tls
+    set:
+      security.tls: {}
+    asserts:
+      - notMatchRegex:
+          path: data["server.yaml"]
+          pattern: 'ssl|### TLS|security\.protocol\.map|client\.security'
+
+  - it: V2 encrypts both built-in listeners without authentication
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [INTERNAL, CLIENT]
+    asserts:
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: '### TLS\n\nsecurity\.ssl\.enabled\.listeners: INTERNAL,CLIENT\nsecurity\.ssl\.certificate\.path: /etc/fluss/tls/tls\.crt\nsecurity\.ssl\.key\.path: /etc/fluss/tls/tls\.key\nsecurity\.ssl\.ca\.path: /etc/fluss/tls/ca\.crt\nclient\.security\.ssl\.enabled: true\nclient\.security\.ssl\.ca\.path: /etc/fluss/tls/ca\.crt\n\n### Zookeeper'
+      - notMatchRegex:
+          path: data["server.yaml"]
+          pattern: 'security\.protocol\.map|client\.security\.protocol'
+
+  - it: V3 writes SASL for CLIENT and TLS on both listeners
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [INTERNAL, CLIENT]
+      security.client.sasl.mechanism: plain
+      security.client.sasl.plain.users:
+        - existingSecret:
+            name: fluss-client-sasl
+      coordinator.readinessProbe.healthCheckAuth: "client.security.protocol:SASL"
+      tablet.readinessProbe.healthCheckAuth: "client.security.protocol:SASL"
+    asserts:
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: '### Security\nsecurity\.protocol\.map: INTERNAL:PLAINTEXT,CLIENT:SASL\nsecurity\.sasl\.enabled\.mechanisms: PLAIN\n\n### TLS\n\nsecurity\.ssl\.enabled\.listeners: INTERNAL,CLIENT\nsecurity\.ssl\.certificate\.path: /etc/fluss/tls/tls\.crt\nsecurity\.ssl\.key\.path: /etc/fluss/tls/tls\.key\nsecurity\.ssl\.ca\.path: /etc/fluss/tls/ca\.crt\nclient\.security\.ssl\.enabled: true\nclient\.security\.ssl\.ca\.path: /etc/fluss/tls/ca\.crt\n\n### Zookeeper'
+
+  - it: V4 writes SASL between servers over TLS
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [INTERNAL, CLIENT]
+      security.internal.sasl.mechanism: plain
+      security.internal.sasl.plain.existingSecret.name: fluss-internal-sasl
+      security.client.sasl.mechanism: plain
+      security.client.sasl.plain.users:
+        - existingSecret:
+            name: fluss-client-sasl
+      coordinator.readinessProbe.healthCheckAuth: "client.security.protocol:SASL"
+      tablet.readinessProbe.healthCheckAuth: "client.security.protocol:SASL"
+    asserts:
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: '### Security\nsecurity\.protocol\.map: INTERNAL:SASL,CLIENT:SASL\nsecurity\.sasl\.enabled\.mechanisms: PLAIN\nclient\.security\.protocol: SASL\nclient\.security\.sasl\.mechanism: PLAIN\n\n### TLS\n\nsecurity\.ssl\.enabled\.listeners: INTERNAL,CLIENT\nsecurity\.ssl\.certificate\.path: /etc/fluss/tls/tls\.crt\nsecurity\.ssl\.key\.path: /etc/fluss/tls/tls\.key\nsecurity\.ssl\.ca\.path: /etc/fluss/tls/ca\.crt\nclient\.security\.ssl\.enabled: true\nclient\.security\.ssl\.ca\.path: /etc/fluss/tls/ca\.crt\n\n### Zookeeper'
+
+  - it: V5 writes mTLS between servers
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [INTERNAL, CLIENT]
+      security.internal.mtls.enabled: true
+      configurationOverrides:
+        super.users: User:CN=fluss-server
+    asserts:
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: '### Security\nsecurity\.protocol\.map: INTERNAL:mTLS,CLIENT:PLAINTEXT\n\n### TLS\n\nsecurity\.ssl\.enabled\.listeners: INTERNAL,CLIENT\nsecurity\.ssl\.certificate\.path: /etc/fluss/tls/tls\.crt\nsecurity\.ssl\.key\.path: /etc/fluss/tls/tls\.key\nsecurity\.ssl\.ca\.path: /etc/fluss/tls/ca\.crt\nclient\.security\.ssl\.enabled: true\nclient\.security\.ssl\.ca\.path: /etc/fluss/tls/ca\.crt\nclient\.security\.protocol: mTLS\nclient\.security\.ssl\.certificate\.path: /etc/fluss/tls/tls\.crt\nclient\.security\.ssl\.key\.path: /etc/fluss/tls/tls\.key\n\n### Zookeeper'
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: 'super\.users: User:CN=fluss-server'
+
+  - it: V6 writes mTLS between servers and for clients
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [INTERNAL, CLIENT]
+      security.internal.mtls.enabled: true
+      security.client.mtls.enabled: true
+      configurationOverrides:
+        super.users: User:CN=fluss-server
+    asserts:
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: 'security\.protocol\.map: INTERNAL:mTLS,CLIENT:mTLS\n'
+
+  - it: V7 writes mTLS between servers and SASL for clients
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [INTERNAL, CLIENT]
+      security.internal.mtls.enabled: true
+      security.client.sasl.mechanism: plain
+      security.client.sasl.plain.users:
+        - existingSecret:
+            name: fluss-client-sasl
+      configurationOverrides:
+        super.users: User:CN=fluss-server
+      coordinator.readinessProbe.healthCheckAuth: "client.security.protocol:SASL"
+      tablet.readinessProbe.healthCheckAuth: "client.security.protocol:SASL"
+    asserts:
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: '### Security\nsecurity\.protocol\.map: INTERNAL:mTLS,CLIENT:SASL\nsecurity\.sasl\.enabled\.mechanisms: PLAIN\n\n### TLS\n\nsecurity\.ssl\.enabled\.listeners: INTERNAL,CLIENT\nsecurity\.ssl\.certificate\.path: /etc/fluss/tls/tls\.crt\nsecurity\.ssl\.key\.path: /etc/fluss/tls/tls\.key\nsecurity\.ssl\.ca\.path: /etc/fluss/tls/ca\.crt\nclient\.security\.ssl\.enabled: true\nclient\.security\.ssl\.ca\.path: /etc/fluss/tls/ca\.crt\nclient\.security\.protocol: mTLS\nclient\.security\.ssl\.certificate\.path: /etc/fluss/tls/tls\.crt\nclient\.security\.ssl\.key\.path: /etc/fluss/tls/tls\.key\n\n### Zookeeper'
+
+  - it: V8 encrypts CLIENT only and leaves the server connections plaintext
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [CLIENT]
+    asserts:
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: '### TLS\n\nsecurity\.ssl\.enabled\.listeners: CLIENT\nsecurity\.ssl\.certificate\.path: /etc/fluss/tls/tls\.crt\nsecurity\.ssl\.key\.path: /etc/fluss/tls/tls\.key\nsecurity\.ssl\.ca\.path: /etc/fluss/tls/ca\.crt\n\n### Zookeeper'
+      - notMatchRegex:
+          path: data["server.yaml"]
+          pattern: 'client\.security|security\.protocol\.map'
+
+  - it: V9 writes TLS and SASL on an out-of-cluster listener only
+    set:
+      listeners.additional.EXTERNAL.port: 9125
+      listeners.additional.EXTERNAL.advertisedHost: fluss.example.com
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [EXTERNAL]
+      security.additional.EXTERNAL.sasl.mechanism: plain
+      security.additional.EXTERNAL.sasl.plain.users:
+        - existingSecret:
+            name: fluss-external-sasl
+    asserts:
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: 'security\.protocol\.map: INTERNAL:PLAINTEXT,CLIENT:PLAINTEXT,EXTERNAL:SASL\n'
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: '### TLS\n\nsecurity\.ssl\.enabled\.listeners: EXTERNAL\nsecurity\.ssl\.certificate\.path: /etc/fluss/tls/tls\.crt\nsecurity\.ssl\.key\.path: /etc/fluss/tls/tls\.key\nsecurity\.ssl\.ca\.path: /etc/fluss/tls/ca\.crt\n\n### Zookeeper'
+
+  - it: V10 writes a plugin protocol over TLS
+    set:
+      listeners.additional.EXTRA.port: 9126
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [INTERNAL, CLIENT, EXTRA]
+      security.additional.EXTRA.protocol: MY_PLUGIN
+    asserts:
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: 'security\.protocol\.map: INTERNAL:PLAINTEXT,CLIENT:PLAINTEXT,EXTRA:MY_PLUGIN\n'
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: 'security\.ssl\.enabled\.listeners: INTERNAL,CLIENT,EXTRA\n'
+
+  - it: V11 uses custom key names in every path
+    set:
+      security.tls.existingSecret.name: my-certs
+      security.tls.existingSecret.certificateKey: server.pem
+      security.tls.existingSecret.keyKey: server-key.pem
+      security.tls.existingSecret.caKey: ca-bundle.pem
+      security.tls.listeners: [INTERNAL, CLIENT]
+      security.internal.mtls.enabled: true
+      configurationOverrides:
+        super.users: User:CN=fluss-server
+    asserts:
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: '### TLS\n\nsecurity\.ssl\.enabled\.listeners: INTERNAL,CLIENT\nsecurity\.ssl\.certificate\.path: /etc/fluss/tls/server\.pem\nsecurity\.ssl\.key\.path: /etc/fluss/tls/server-key\.pem\nsecurity\.ssl\.ca\.path: /etc/fluss/tls/ca-bundle\.pem\nclient\.security\.ssl\.enabled: true\nclient\.security\.ssl\.ca\.path: /etc/fluss/tls/ca-bundle\.pem\nclient\.security\.protocol: mTLS\nclient\.security\.ssl\.certificate\.path: /etc/fluss/tls/server\.pem\nclient\.security\.ssl\.key\.path: /etc/fluss/tls/server-key\.pem\n\n### Zookeeper'
+
+  - it: V11 writes no CA path with an empty caKey
+    set:
+      security.tls.existingSecret.name: public-certs
+      security.tls.existingSecret.caKey: ""
+      security.tls.listeners: [INTERNAL, CLIENT]
+    asserts:
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: '### TLS\n\nsecurity\.ssl\.enabled\.listeners: INTERNAL,CLIENT\nsecurity\.ssl\.certificate\.path: /etc/fluss/tls/tls\.crt\nsecurity\.ssl\.key\.path: /etc/fluss/tls/tls\.key\nclient\.security\.ssl\.enabled: true\n\n### Zookeeper'
+
+  - it: V12 writes mTLS on an out-of-cluster listener only
+    set:
+      listeners.additional.EXTERNAL.port: 9125
+      listeners.additional.EXTERNAL.advertisedHost: fluss.example.com
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [EXTERNAL]
+      security.additional.EXTERNAL.mtls.enabled: true
+    asserts:
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: '### Security\nsecurity\.protocol\.map: INTERNAL:PLAINTEXT,CLIENT:PLAINTEXT,EXTERNAL:mTLS\n\n### TLS\n\nsecurity\.ssl\.enabled\.listeners: EXTERNAL\nsecurity\.ssl\.certificate\.path: /etc/fluss/tls/tls\.crt\nsecurity\.ssl\.key\.path: /etc/fluss/tls/tls\.key\nsecurity\.ssl\.ca\.path: /etc/fluss/tls/ca\.crt\n\n### Zookeeper'
+
+  - it: V13 writes a keystore and truststore with one password
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.existingSecret.keystoreKey: keystore.p12
+      security.tls.existingSecret.truststoreKey: truststore.p12
+      security.tls.existingSecret.keystorePassword:
+        name: fluss-tls-password
+        key: password
+      security.tls.listeners: [INTERNAL, CLIENT]
+      security.internal.mtls.enabled: true
+      configurationOverrides:
+        super.users: User:CN=fluss-server
+    asserts:
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: '### TLS\n\nsecurity\.ssl\.enabled\.listeners: INTERNAL,CLIENT\nsecurity\.ssl\.keystore\.path: /etc/fluss/tls/keystore\.p12\nsecurity\.ssl\.keystore\.type: PKCS12\nsecurity\.ssl\.keystore\.password: \$\{env:FLUSS_TLS_KEYSTORE_PASSWORD\}\nsecurity\.ssl\.truststore\.path: /etc/fluss/tls/truststore\.p12\nsecurity\.ssl\.truststore\.type: PKCS12\nsecurity\.ssl\.truststore\.password: \$\{env:FLUSS_TLS_KEYSTORE_PASSWORD\}\nclient\.security\.ssl\.enabled: true\nclient\.security\.ssl\.truststore\.path: /etc/fluss/tls/truststore\.p12\nclient\.security\.ssl\.truststore\.type: PKCS12\nclient\.security\.ssl\.truststore\.password: \$\{env:FLUSS_TLS_KEYSTORE_PASSWORD\}\nclient\.security\.protocol: mTLS\nclient\.security\.ssl\.keystore\.path: /etc/fluss/tls/keystore\.p12\nclient\.security\.ssl\.keystore\.type: PKCS12\nclient\.security\.ssl\.keystore\.password: \$\{env:FLUSS_TLS_KEYSTORE_PASSWORD\}\n\n### Zookeeper'
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: '(?m)### Secrets\nconfig\.providers: env\nconfig\.providers\.env\.param\.allowlist\.pattern: FLUSS_TLS_KEYSTORE_PASSWORD$'
+      - notMatchRegex:
+          path: data["server.yaml"]
+          pattern: 'certificate\.path|key\.path|ca\.path'
+
+  - it: V13 writes a JKS keystore with a PEM CA file
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.existingSecret.keystoreKey: server.jks
+      security.tls.existingSecret.storeType: jks
+      security.tls.existingSecret.keystorePassword.key: keystore-password
+      security.tls.listeners: [CLIENT]
+    asserts:
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: '### TLS\n\nsecurity\.ssl\.enabled\.listeners: CLIENT\nsecurity\.ssl\.keystore\.path: /etc/fluss/tls/server\.jks\nsecurity\.ssl\.keystore\.type: JKS\nsecurity\.ssl\.keystore\.password: \$\{env:FLUSS_TLS_KEYSTORE_PASSWORD\}\nsecurity\.ssl\.ca\.path: /etc/fluss/tls/ca\.crt\n\n### Zookeeper'
+
+  - it: V13 writes a separate truststore password
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.existingSecret.keystoreKey: server.keystore.jks
+      security.tls.existingSecret.truststoreKey: server.truststore.jks
+      security.tls.existingSecret.storeType: JKS
+      security.tls.existingSecret.keystorePassword: { name: fluss-tls-password, key: keystore }
+      security.tls.existingSecret.truststorePassword: { name: fluss-tls-password, key: truststore }
+      security.tls.listeners: [CLIENT]
+    asserts:
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: 'security\.ssl\.truststore\.password: \$\{env:FLUSS_TLS_TRUSTSTORE_PASSWORD\}\n'
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: '(?m)config\.providers\.env\.param\.allowlist\.pattern: FLUSS_TLS_KEYSTORE_PASSWORD\|FLUSS_TLS_TRUSTSTORE_PASSWORD$'
+
+  - it: V13 writes a truststore without a password next to PEM files
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.existingSecret.truststoreKey: truststore.p12
+      security.tls.listeners: [CLIENT]
+    asserts:
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: '### TLS\n\nsecurity\.ssl\.enabled\.listeners: CLIENT\nsecurity\.ssl\.certificate\.path: /etc/fluss/tls/tls\.crt\nsecurity\.ssl\.key\.path: /etc/fluss/tls/tls\.key\nsecurity\.ssl\.truststore\.path: /etc/fluss/tls/truststore\.p12\nsecurity\.ssl\.truststore\.type: PKCS12\n\n### Zookeeper'
+      - notMatchRegex:
+          path: data["server.yaml"]
+          pattern: 'password|config\.providers'
+
+  - it: V13 adds the TLS password to the env names of secrets.env
+    set:
+      secrets.env:
+        - name: PAIMON_S3_ACCESS_KEY
+          secretName: fluss-paimon-creds
+          key: access-key
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.existingSecret.keystoreKey: keystore.p12
+      security.tls.existingSecret.keystorePassword.key: password
+      security.tls.listeners: [CLIENT]
+    asserts:
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: '(?m)config\.providers: env\nconfig\.providers\.env\.param\.allowlist\.pattern: PAIMON_S3_ACCESS_KEY\|FLUSS_TLS_KEYSTORE_PASSWORD$'
+
+  - it: accepts the TLS tuning keys in configurationOverrides
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [CLIENT]
+      configurationOverrides:
+        security.ssl.enabled.protocols: TLSv1.3
+        security.ssl.cipher.suites: TLS_AES_128_GCM_SHA256
+        security.ssl.principal.mapping.rules: DEFAULT
+        security.ssl.reload.interval: 1min
+        client.security.ssl.enabled.protocols: TLSv1.3
+        client.security.ssl.cipher.suites: TLS_AES_128_GCM_SHA256
+        client.security.ssl.reload.interval: 1min
+        client.security.ssl.endpoint.identification.algorithm: HTTPS
+    asserts:
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: 'security\.ssl\.reload\.interval: 1min'
+
+---
+
+suite: TLS on the StatefulSets
+templates:
+  - templates/sts-coordinator.yaml
+  - templates/sts-tablet.yaml
+tests:
+  - it: V1 mounts no TLS Secret and adds no probe option
+    set:
+      security.tls: null
+      security.internal.mtls: null
+      security.client.mtls: null
+    asserts:
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: fluss-tls
+          any: true
+      - notMatchRegex:
+          path: spec.template.spec.readinessProbe.exec.command[2]
+          pattern: 'ssl'
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_INTERNAL
+            value: $(POD_IP):9123
+
+  - it: V2 mounts the Secret without subPath on both components
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [INTERNAL, CLIENT]
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: fluss-tls
+            secret:
+              secretName: fluss-server-tls
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: fluss-tls
+            mountPath: /etc/fluss/tls
+            readOnly: true
+
+  - it: V2 advertises INTERNAL by pod FQDN
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [INTERNAL, CLIENT]
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'ADVERTISED_LISTENERS="INTERNAL://\$\{FLUSS_ADVERTISED_LISTENER_INTERNAL\}, CLIENT://\$\{FLUSS_ADVERTISED_LISTENER_CLIENT\}"'
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_INTERNAL
+            value: $(POD_NAME).coordinator-server-hs.$(POD_NAMESPACE).svc.cluster.local:9123
+        template: templates/sts-coordinator.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_INTERNAL
+            value: $(POD_NAME).tablet-server-hs.$(POD_NAMESPACE).svc.cluster.local:9123
+        template: templates/sts-tablet.yaml
+
+  - it: V2 gives the probe the TLS options of CLIENT before the user's
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [INTERNAL, CLIENT]
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].readinessProbe.exec.command[2]
+          pattern: 'export READINESS_HEALTH_CHECK_AUTH="client\.security\.ssl\.enabled:true;client\.security\.ssl\.ca\.path:/etc/fluss/tls/ca\.crt\$\{READINESS_HEALTH_CHECK_AUTH:\+;\$\{READINESS_HEALTH_CHECK_AUTH\}\}"\n'
+
+  - it: V3 keeps the user's SASL probe options after the chart's TLS options
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [INTERNAL, CLIENT]
+      security.client.sasl.mechanism: plain
+      security.client.sasl.plain.users:
+        - existingSecret:
+            name: fluss-client-sasl
+      coordinator.readinessProbe.healthCheckAuth: "client.security.protocol:SASL"
+      tablet.readinessProbe.healthCheckAuth: "client.security.protocol:SASL"
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].readinessProbe.exec.command[2]
+          pattern: 'export READINESS_HEALTH_CHECK_AUTH="client\.security\.protocol:SASL"\n *# [^\n]*\n *# [^\n]*\n *export READINESS_HEALTH_CHECK_AUTH="client\.security\.ssl\.enabled:true;client\.security\.ssl\.ca\.path:/etc/fluss/tls/ca\.crt\$\{READINESS_HEALTH_CHECK_AUTH:\+;\$\{READINESS_HEALTH_CHECK_AUTH\}\}"\n'
+
+  - it: V6 gives the probe the mTLS options of CLIENT
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [INTERNAL, CLIENT]
+      security.internal.mtls.enabled: true
+      security.client.mtls.enabled: true
+      configurationOverrides:
+        super.users: User:CN=fluss-server
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].readinessProbe.exec.command[2]
+          pattern: 'export READINESS_HEALTH_CHECK_AUTH="client\.security\.ssl\.enabled:true;client\.security\.ssl\.ca\.path:/etc/fluss/tls/ca\.crt;client\.security\.protocol:mTLS;client\.security\.ssl\.certificate\.path:/etc/fluss/tls/tls\.crt;client\.security\.ssl\.key\.path:/etc/fluss/tls/tls\.key\$\{READINESS_HEALTH_CHECK_AUTH:\+;\$\{READINESS_HEALTH_CHECK_AUTH\}\}"\n'
+
+  - it: V8 keeps INTERNAL on the pod IP and out of advertised.listeners
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [CLIENT]
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_INTERNAL
+            value: $(POD_IP):9123
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'ADVERTISED_LISTENERS="CLIENT://\$\{FLUSS_ADVERTISED_LISTENER_CLIENT\}"'
+      - matchRegex:
+          path: spec.template.spec.containers[0].readinessProbe.exec.command[2]
+          pattern: 'export READINESS_HEALTH_CHECK_AUTH="client\.security\.ssl\.enabled:true;'
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: fluss-tls
+            secret:
+              secretName: fluss-server-tls
+
+  - it: V12 adds no probe option while CLIENT is plaintext
+    set:
+      listeners.additional.EXTERNAL.port: 9125
+      listeners.additional.EXTERNAL.advertisedHost: fluss.example.com
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [EXTERNAL]
+      security.additional.EXTERNAL.mtls.enabled: true
+    asserts:
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].readinessProbe.exec.command[2]
+          pattern: 'READINESS_HEALTH_CHECK_AUTH'
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: fluss-tls
+            secret:
+              secretName: fluss-server-tls
+
+  - it: V11 gives the probe no CA path with an empty caKey
+    set:
+      security.tls.existingSecret.name: public-certs
+      security.tls.existingSecret.caKey: ""
+      security.tls.listeners: [CLIENT]
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].readinessProbe.exec.command[2]
+          pattern: 'export READINESS_HEALTH_CHECK_AUTH="client\.security\.ssl\.enabled:true\$\{READINESS_HEALTH_CHECK_AUTH:\+'
+
+  - it: V13 passes the store passwords as env vars from their Secrets
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.existingSecret.keystoreKey: keystore.p12
+      security.tls.existingSecret.truststoreKey: truststore.p12
+      security.tls.existingSecret.keystorePassword.key: keystore
+      security.tls.existingSecret.truststorePassword: { name: fluss-truststore, key: password }
+      security.tls.listeners: [CLIENT]
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_TLS_KEYSTORE_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: fluss-server-tls
+                key: keystore
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_TLS_TRUSTSTORE_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: fluss-truststore
+                key: password
+
+  - it: V13 gives the probe the keystore options of CLIENT on mTLS
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.existingSecret.keystoreKey: keystore.p12
+      security.tls.existingSecret.truststoreKey: truststore.p12
+      security.tls.existingSecret.keystorePassword.key: password
+      security.tls.listeners: [CLIENT]
+      security.client.mtls.enabled: true
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].readinessProbe.exec.command[2]
+          pattern: 'export READINESS_HEALTH_CHECK_AUTH="client\.security\.ssl\.enabled:true;client\.security\.ssl\.truststore\.path:/etc/fluss/tls/truststore\.p12;client\.security\.ssl\.truststore\.type:PKCS12;client\.security\.ssl\.truststore\.password:\$\{FLUSS_TLS_KEYSTORE_PASSWORD\};client\.security\.protocol:mTLS;client\.security\.ssl\.keystore\.path:/etc/fluss/tls/keystore\.p12;client\.security\.ssl\.keystore\.type:PKCS12;client\.security\.ssl\.keystore\.password:\$\{FLUSS_TLS_KEYSTORE_PASSWORD\}\$\{READINESS_HEALTH_CHECK_AUTH:\+;\$\{READINESS_HEALTH_CHECK_AUTH\}\}"\n'
+
+  - it: the INTERNAL FQDN follows uniqueResourceNames and clusterDomain
+    release:
+      name: my-fluss
+    set:
+      uniqueResourceNames: true
+      clusterDomain: example.local
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [INTERNAL]
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_INTERNAL
+            value: $(POD_NAME).my-fluss-coordinator-server-hs.$(POD_NAMESPACE).svc.example.local:9123
+        template: templates/sts-coordinator.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_INTERNAL
+            value: $(POD_NAME).my-fluss-tablet-server-hs.$(POD_NAMESPACE).svc.example.local:9123
+        template: templates/sts-tablet.yaml
+
+---
+
+suite: TLS validation
+templates:
+  - templates/NOTES.txt
+tests:
+  - it: fails without a Secret name
+    set:
+      security.tls.listeners: [CLIENT]
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nsecurity.tls.existingSecret.name must be set when security.tls.listeners is not empty; name the Secret that holds the certificate, key and CA files"
+
+  - it: fails on a name that is not a listener
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [INTERNAL, client]
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nsecurity.tls.listeners contains client, which is not a listener; known listeners: INTERNAL, CLIENT"
+
+  - it: fails when listeners is not a list
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: CLIENT
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nsecurity.tls.listeners must be a list of listener names, for example [INTERNAL, CLIENT]"
+
+  - it: fails on mTLS for a listener without TLS
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [INTERNAL]
+      security.client.mtls.enabled: true
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nsecurity.client.mtls.enabled needs TLS on CLIENT; add CLIENT to security.tls.listeners"
+
+  - it: fails on mTLS for an additional listener without TLS
+    set:
+      listeners.additional.EXTRA.port: 9126
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [CLIENT]
+      security.additional.EXTRA.mtls.enabled: true
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nsecurity.additional.EXTRA.mtls.enabled needs TLS on EXTRA; add EXTRA to security.tls.listeners"
+
+  - it: fails on mTLS without a CA file
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.existingSecret.caKey: ""
+      security.tls.listeners: [CLIENT]
+      security.client.mtls.enabled: true
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nsecurity.tls.existingSecret.caKey or truststoreKey must be set while a listener uses mTLS; the servers check client certificates against these trusted certificates"
+
+  - it: accepts mTLS with a truststore and without a CA file
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.existingSecret.caKey: ""
+      security.tls.existingSecret.truststoreKey: truststore.p12
+      security.tls.listeners: [CLIENT]
+      security.client.mtls.enabled: true
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: fails on a keystore without a password
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.existingSecret.keystoreKey: keystore.p12
+      security.tls.listeners: [CLIENT]
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nsecurity.tls.existingSecret.keystorePassword must be set with keystoreKey, for example { name: fluss-tls-password, key: password }"
+
+  - it: fails on a password without a key
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.existingSecret.keystoreKey: keystore.p12
+      security.tls.existingSecret.keystorePassword.name: fluss-tls-password
+      security.tls.listeners: [CLIENT]
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nsecurity.tls.existingSecret.keystorePassword.key must be set; name the key of the password in the Secret security.tls.existingSecret.keystorePassword.name (default: security.tls.existingSecret.name)"
+
+  - it: fails on an unknown key in a password
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.existingSecret.keystoreKey: keystore.p12
+      security.tls.existingSecret.keystorePassword: { key: password, secretName: x }
+      security.tls.listeners: [CLIENT]
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nsecurity.tls.existingSecret.keystorePassword.secretName is not a known key; allowed: name, key"
+
+  - it: fails on a keystore together with a PEM certificate
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.existingSecret.keystoreKey: keystore.p12
+      security.tls.existingSecret.certificateKey: server.pem
+      security.tls.existingSecret.keystorePassword.key: password
+      security.tls.listeners: [CLIENT]
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nsecurity.tls.existingSecret sets keystoreKey together with certificateKey or keyKey; set the keystore or the PEM certificate and key"
+
+  - it: fails on a truststore together with a PEM CA file
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.existingSecret.truststoreKey: truststore.p12
+      security.tls.existingSecret.caKey: ca-bundle.pem
+      security.tls.listeners: [CLIENT]
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nsecurity.tls.existingSecret sets truststoreKey together with caKey; set the truststore or the PEM CA file"
+
+  - it: fails on an unknown storeType
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.existingSecret.storeType: PEM
+      security.tls.listeners: [CLIENT]
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nsecurity.tls.existingSecret.storeType must be JKS or PKCS12"
+
+  - it: fails on a keystore password without a store
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.existingSecret.keystorePassword.key: password
+      security.tls.listeners: [CLIENT]
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nsecurity.tls.existingSecret.keystorePassword is set, but keystoreKey and truststoreKey are empty; remove it or set a store"
+
+  - it: fails on a truststore password without a truststore
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.existingSecret.keystoreKey: keystore.p12
+      security.tls.existingSecret.keystorePassword.key: password
+      security.tls.existingSecret.truststorePassword.key: truststore
+      security.tls.listeners: [CLIENT]
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nsecurity.tls.existingSecret.truststorePassword is set, but truststoreKey is empty; remove it or set truststoreKey"
+
+  - it: fails on config.providers in configurationOverrides with a store password
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.existingSecret.keystoreKey: keystore.p12
+      security.tls.existingSecret.keystorePassword.key: password
+      security.tls.listeners: [CLIENT]
+      configurationOverrides:
+        config.providers: env
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nconfigurationOverrides cannot set config.providers while the chart writes it for the TLS store passwords; use secrets.mounts or secrets.env, which the chart adds to the same config.providers lines"
+
+  - it: fails on mTLS between servers without super.users
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [INTERNAL, CLIENT]
+      security.internal.mtls.enabled: true
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nsecurity.internal.mtls.enabled needs super.users in configurationOverrides, with the principal of the server certificate (for example User:CN=fluss-server with the default principal mapping rules); the servers authenticate to each other with it"
+
+  - it: fails on mTLS for clients with the authorizer and without super.users
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [CLIENT]
+      security.client.mtls.enabled: true
+      configurationOverrides:
+        authorizer.enabled: "true"
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nsecurity.client.mtls.enabled with authorizer.enabled needs super.users in configurationOverrides, with the principal of the server certificate (for example User:CN=fluss-server with the default principal mapping rules); the readiness probe presents the server certificate and needs DESCRIBE on the cluster"
+
+  - it: accepts mTLS for clients with the authorizer and super.users
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [CLIENT]
+      security.client.mtls.enabled: true
+      configurationOverrides:
+        authorizer.enabled: true
+        super.users: User:CN=fluss-server
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: accepts mTLS for clients without the authorizer and without super.users
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [CLIENT]
+      security.client.mtls.enabled: true
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: fails on SASL and mTLS on the same listener
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [CLIENT]
+      security.client.mtls.enabled: true
+      security.client.sasl.mechanism: plain
+      security.client.sasl.plain.users:
+        - username: alice
+          password: alice-pass
+      coordinator.readinessProbe.healthCheckAuth: "client.security.protocol:SASL"
+      tablet.readinessProbe.healthCheckAuth: "client.security.protocol:SASL"
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nsecurity.client sets both sasl.mechanism and mtls.enabled; set one of them"
+
+  - it: fails on mtls and protocol on the same additional listener
+    set:
+      listeners.additional.EXTRA.port: 9126
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [EXTRA]
+      security.additional.EXTRA.mtls.enabled: true
+      security.additional.EXTRA.protocol: MY_PLUGIN
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nsecurity.additional.EXTRA sets both mtls and protocol; set one of them"
+
+  - it: fails on protocol mTLS on an additional listener in any letter case
+    set:
+      listeners.additional.EXTRA.port: 9126
+      security.additional.EXTRA.protocol: MTLS
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nsecurity.additional.EXTRA.protocol cannot be mTLS; set security.additional.EXTRA.mtls.enabled so the chart renders the TLS options"
+
+  - it: fails on a TLS option in configurationOverrides that the chart writes
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [CLIENT]
+      configurationOverrides:
+        security.ssl.keystore.path: /etc/keystore.p12
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nconfigurationOverrides cannot set security.ssl.keystore.path while security.tls.listeners is not empty; the chart writes the TLS options from security.tls (allowed TLS keys: security.ssl.enabled.protocols, security.ssl.cipher.suites, security.ssl.principal.mapping.rules, security.ssl.reload.interval, client.security.ssl.enabled.protocols, client.security.ssl.cipher.suites, client.security.ssl.reload.interval, client.security.ssl.endpoint.identification.algorithm)"
+
+  - it: accepts TLS options in configurationOverrides without security.tls
+    set:
+      configurationOverrides:
+        security.ssl.enabled.listeners: CLIENT
+        security.ssl.keystore.path: /etc/keystore.p12
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: fails on client.security.protocol in configurationOverrides with mTLS between servers
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [INTERNAL]
+      security.internal.mtls.enabled: true
+      configurationOverrides:
+        super.users: User:CN=fluss-server
+        client.security.protocol: PLAINTEXT
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nconfigurationOverrides cannot set client.security.protocol while the chart writes it (security.internal.sasl.mechanism or security.internal.mtls.enabled)"
+
+  - it: fails on security.protocol.map in configurationOverrides with mTLS
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [CLIENT]
+      security.client.mtls.enabled: true
+      configurationOverrides:
+        security.protocol.map: CLIENT:mTLS
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nconfigurationOverrides cannot set security.protocol.map while the chart writes it (chart-managed SASL or mTLS, or listeners.additional); set each listener's protocol through security.* values instead"
+
+  - it: warns when a Secret is named but no listener uses TLS
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+    asserts:
+      - matchRegexRaw:
+          pattern: 'VALUES WARNING:\nsecurity\.tls\.existingSecret\.name is set, but security\.tls\.listeners is empty'

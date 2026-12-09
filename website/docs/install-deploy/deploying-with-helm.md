@@ -206,10 +206,23 @@ The following table lists the configurable parameters of the Fluss chart, and th
 | `security.additional.<NAME>.sasl.mechanism` | SASL mechanism of an additional listener (`""`, `plain`) | `""` |
 | `security.client.sasl.plain.users` | Client listener username and password pairs for PLAIN | `[]` |
 | `security.additional.<NAME>.sasl.plain.users` | Additional listener username and password pairs for PLAIN, same shape as `security.client.sasl.plain.users` | `[]` |
-| `security.additional.<NAME>.protocol` | Protocol of an additional listener, written to `security.protocol.map` as-is, for example one supplied by an authentication plugin. Set either this or `sasl` | `PLAINTEXT` |
+| `security.additional.<NAME>.protocol` | Protocol of an additional listener, written to `security.protocol.map` as-is, for example one supplied by an authentication plugin. Set either this, `sasl` or `mtls`. `SASL` and `mTLS` are rejected: use `sasl` or `mtls` | `PLAINTEXT` |
 | `security.internal.sasl.plain.username` | Internal listener PLAIN username | `""` |
 | `security.internal.sasl.plain.password` | Internal listener PLAIN password | `""` |
 | `security.internal.sasl.plain.existingSecret` | Reference to a pre-existing Secret for internal SASL credentials | `{}` |
+| `security.tls.listeners` | Listeners that use TLS, by name: `INTERNAL`, `CLIENT`, or a name from `listeners.additional`. Empty means no TLS. Written to `security.ssl.enabled.listeners`. See [Enabling Secure Connection](#enabling-secure-connection) | `[]` |
+| `security.tls.existingSecret.name` | Secret with the certificate, key and CA files, for example one that cert-manager creates. Required when `security.tls.listeners` is not empty | `""` |
+| `security.tls.existingSecret.certificateKey` | Key of the server certificate in the Secret | `tls.crt` |
+| `security.tls.existingSecret.keyKey` | Key of the private key in the Secret, an unencrypted PKCS#8 key (`BEGIN PRIVATE KEY`) | `tls.key` |
+| `security.tls.existingSecret.caKey` | Key of the CA certificates in the Secret. Empty, without `truststoreKey`, means the JVM default trust store, which rules out mTLS | `ca.crt` |
+| `security.tls.existingSecret.keystoreKey` | Key of a keystore with the server certificate and key, instead of `certificateKey` and `keyKey` | `""` |
+| `security.tls.existingSecret.truststoreKey` | Key of a truststore with the CA certificates, instead of `caKey` | `""` |
+| `security.tls.existingSecret.storeType` | Type of the keystore and the truststore: `JKS` or `PKCS12` | `PKCS12` |
+| `security.tls.existingSecret.keystorePassword` | Secret `name` and `key` of the keystore password, also used for the private key. Required with `keystoreKey`. `name` defaults to `security.tls.existingSecret.name` | `{}` |
+| `security.tls.existingSecret.truststorePassword` | Secret `name` and `key` of the truststore password. Defaults to `keystorePassword` | `{}` |
+| `security.internal.mtls.enabled` | Mutual TLS (mTLS) between the servers. Requires `INTERNAL` in `security.tls.listeners` and `super.users` in `configurationOverrides` | `false` |
+| `security.client.mtls.enabled` | mTLS for clients of the `CLIENT` listener. Requires `CLIENT` in `security.tls.listeners` | `false` |
+| `security.additional.<NAME>.mtls.enabled` | mTLS for clients of an additional listener. Requires the listener in `security.tls.listeners`. Set either this, `sasl` or `protocol` | `false` |
 
 Only `plain` mechanism is supported for now. An empty string disables SASL and maps to the `PLAINTEXT` protocol.
 
@@ -857,18 +870,20 @@ Bootstrap the client at `127.0.0.1:19127`, with SASL/PLAIN user `dev`.
 
 ### Enabling Secure Connection
 
-With the helm deployment, you can specify authentication mechanisms when connecting to the Fluss cluster.
+The chart configures authentication and Transport Layer Security (TLS) encryption for each listener. They are separate settings:
 
-The following table shows the supported mechanisms and security they provide:
+| Listener values | Without TLS | With TLS |
+|:---|:---|:---|
+| none | `PLAINTEXT`: no authentication, no encryption | encryption only |
+| `sasl.mechanism: plain` | SASL/PLAIN | SASL/PLAIN over TLS |
+| `mtls.enabled: true` | not possible | mutual TLS (mTLS): the client presents a certificate |
+| `protocol: <name>` (additional listeners only) | the protocol of a plugin | the protocol of a plugin over TLS |
 
-| Mechanism | Method      | Authentication | TLS Encryption     |
-|:---------:|:-----------:|:--------------:|:------------------:|
-| `""`      | `PLAINTEXT` | No             | No                 |
-| `plain`   | `SASL`      | Yes            | No                 |
+A listener uses TLS when `security.tls.listeners` contains its name. By default the list is empty, and every listener uses the `PLAINTEXT` protocol.
 
-By default, the `PLAINTEXT` protocol is used.
+#### SASL Authentication
 
-You can set the SASL authentication by enabling `plain` mechanism.
+You can set the SASL authentication by enabling the `plain` mechanism.
 
 ```yaml
 security:
@@ -886,6 +901,156 @@ security:
         username: internal-user
         password: internal-password
 ```
+
+#### TLS Certificates
+
+The servers read the certificate, the private key and the CA certificates from an existing Kubernetes Secret, named in `security.tls.existingSecret.name`. The Secret holds them as PEM files, or as a keystore and a truststore. The chart mounts the Secret at `/etc/fluss/tls` in every coordinator and tablet server pod. Every TLS listener presents the same server certificate.
+
+The following [cert-manager](https://cert-manager.io/) `Certificate` creates such a Secret for a release in namespace `fluss`. The issuer `fluss-ca-issuer` stands for a CA issuer of your cluster, which also writes `ca.crt` to the Secret:
+
+```yaml
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: fluss-server
+  namespace: fluss
+spec:
+  secretName: fluss-server-tls
+  commonName: fluss-server
+  privateKey:
+    algorithm: RSA
+    size: 2048
+    encoding: PKCS8
+  usages:
+    - server auth
+    - client auth
+  dnsNames:
+    - "*.coordinator-server-hs.fluss.svc.cluster.local"
+    - "*.tablet-server-hs.fluss.svc.cluster.local"
+  issuerRef:
+    name: fluss-ca-issuer
+    kind: Issuer
+```
+
+- `privateKey.encoding: PKCS8`: cert-manager writes PKCS#1 keys by default, and the servers reject them.
+- `usages`: `server auth` for the listeners. Keep `client auth` for mTLS between the servers: each server then presents the same certificate to the other servers as a client.
+- `dnsNames`: clients and servers connect to the pod FQDN on the headless Services, so the certificate must cover both of them. With `uniqueResourceNames: true`, the Service names start with a prefix, for example `my-fluss-tablet-server-hs` for release `my-fluss`. With a custom `clusterDomain`, replace `cluster.local`. For an additional listener with an `advertisedHost`, add that host name.
+
+The default key names in the Secret are the ones cert-manager writes: `tls.crt`, `tls.key` and `ca.crt`. Set `security.tls.existingSecret.certificateKey`, `keyKey` and `caKey` for other names. An empty `caKey` makes the servers check certificates against the default trust store of the JVM, for example for a certificate from a public certificate authority. mTLS needs a CA file, so it then fails the render.
+
+To use keystore and truststore files instead of PEM files, set `keystoreKey` and `truststoreKey`. A keystore replaces the certificate and key files, and a truststore replaces the CA file. You can also combine a keystore with a PEM CA file, or PEM certificate and key files with a truststore. `storeType` sets the type of both files, `JKS` or `PKCS12`, and is `PKCS12` by default.
+
+The servers read the store passwords from Secrets, as environment variables, so the passwords are not in the ConfigMap. `keystorePassword` is required with a keystore, and is also the password of the private key. `truststorePassword` defaults to `keystorePassword`. Without either, the servers read the truststore without a password. The Secret `name` of a password defaults to `security.tls.existingSecret.name`.
+
+cert-manager writes PKCS12 files to the Secret when the `Certificate` above also sets:
+
+```yaml
+spec:
+  keystores:
+    pkcs12:
+      create: true
+      passwordSecretRef:
+        name: fluss-tls-password
+        key: password
+```
+
+The chart then reads them with:
+
+```yaml
+security:
+  tls:
+    listeners: [INTERNAL, CLIENT]
+    existingSecret:
+      name: fluss-server-tls
+      keystoreKey: keystore.p12
+      truststoreKey: truststore.p12
+      keystorePassword:
+        name: fluss-tls-password
+        key: password
+```
+
+The readiness probe reads its configuration as `;`-separated pairs, so a store password must not contain `;`.
+
+#### Enabling TLS
+
+SASL over TLS for clients, encryption only between the servers:
+
+```yaml
+security:
+  tls:
+    listeners: [INTERNAL, CLIENT]
+    existingSecret:
+      name: fluss-server-tls
+  client:
+    sasl:
+      mechanism: plain
+      plain:
+        users:
+          - existingSecret:
+              name: fluss-client-sasl
+secrets:
+  env:
+    # SASL options of the readiness probe, for example
+    # client.security.protocol:SASL;client.security.sasl.mechanism:PLAIN;client.security.sasl.username:...;client.security.sasl.password:...
+    - name: READINESS_HEALTH_CHECK_AUTH
+      secretName: fluss-probe
+      key: auth
+```
+
+The chart adds the TLS options of the readiness probe itself, so `healthCheckAuth` or `READINESS_HEALTH_CHECK_AUTH` holds only the SASL options. The probe applies them after the TLS options of the chart, so they can also override them.
+
+mTLS between the servers, encryption only for clients:
+
+```yaml
+security:
+  tls:
+    listeners: [INTERNAL, CLIENT]
+    existingSecret:
+      name: fluss-server-tls
+  internal:
+    mtls:
+      enabled: true
+configurationOverrides:
+  super.users: User:CN=fluss-server
+```
+
+The servers skip access control list (ACL) checks on the internal listener, so an mTLS internal listener accepts only the principals in `super.users`. Add the principal of the server certificate. With the default [principal mapping rules](../security/authentication.md#principal-mapping-rules), the principal is the full distinguished name of the certificate subject, `User:CN=fluss-server` for the `Certificate` above. The render fails without `super.users`.
+
+With `security.client.mtls.enabled: true`, the readiness probe presents the server certificate on `CLIENT`. With `authorizer.enabled: true`, the probe then needs `DESCRIBE` on the cluster, so the render also requires `super.users`.
+
+TLS for clients only:
+
+```yaml
+security:
+  tls:
+    listeners: [CLIENT]
+    existingSecret:
+      name: fluss-server-tls
+```
+
+The servers then connect to each other without TLS, by pod IP.
+
+From these values, the chart writes the `security.ssl.*` options to `server.yaml`, the `client.security.ssl.*` options for the connections between the servers when `INTERNAL` uses TLS, and the TLS options of the readiness probe when `CLIENT` uses TLS. While `security.tls.listeners` is not empty, `configurationOverrides` cannot set any `security.ssl.*` or `client.security.ssl.*` option, except these tuning options: `security.ssl.enabled.protocols`, `security.ssl.cipher.suites`, `security.ssl.principal.mapping.rules`, `security.ssl.reload.interval`, `client.security.ssl.enabled.protocols`, `client.security.ssl.cipher.suites`, `client.security.ssl.reload.interval` and `client.security.ssl.endpoint.identification.algorithm`.
+
+#### Connecting Clients in the Cluster
+
+A client connects to `CLIENT` by the pod FQDN and checks the server certificate against the CA certificates, for example:
+
+```yaml
+bootstrap.servers: coordinator-server-0.coordinator-server-hs.fluss.svc.cluster.local:9124
+client.security.ssl.enabled: true
+client.security.ssl.ca.path: /etc/fluss-client/ca.crt
+```
+
+With SASL on `CLIENT`, add `client.security.protocol: SASL`, `client.security.sasl.mechanism: PLAIN` and the user. With mTLS on `CLIENT`, add `client.security.protocol: mTLS` and the certificate of the client, see [mTLS Client-Side Configuration](../security/authentication.md#mtls-client-side-configuration).
+
+#### Certificate Renewal
+
+The chart mounts the Secret without `subPath`, so Kubernetes updates the files in the pods when cert-manager renews the certificate. The servers check the files every `security.ssl.reload.interval`, 5 minutes by default, and load the new certificate without a restart. See [Certificate Rotation](../security/authentication.md#certificate-rotation).
+
+#### Limitations
+
+Turning TLS on or off for `INTERNAL` on a running cluster needs a full restart. During a rolling update, old and new pods cannot connect to each other.
 
 ### Enabling ZooKeeper SASL Authentication
 

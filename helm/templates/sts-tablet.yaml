@@ -109,6 +109,13 @@ spec:
             {{- if (include "fluss.secrets.enabled" .) }}
             {{- include "fluss.secrets.env" . | trim | nindent 12 }}
             {{- end }}
+            {{- range $model.tls.env }}
+            - name: {{ .name }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .secretName }}
+                  key: {{ .key }}
+            {{- end }}
             {{- with .Values.tablet.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -158,14 +165,19 @@ spec:
                   export FLUSS_SERVER_ID=${POD_NAME##*-}
                   export READINESS_TIMEOUT_MS={{ .Values.tablet.readinessProbe.rpcTimeoutMs | default 5000 }}
                   export READINESS_TCP_PORT={{ .Values.listeners.client.port }}
-                  # bind.listeners binds the tablet's CLIENT endpoint to ${POD_IP},
-                  # not 0.0.0.0, so we must probe the pod's own IP instead of
-                  # 127.0.0.1. The local tablet then forwards getClusterHealth
-                  # to coordinator via the internal listener.
-                  export READINESS_TCP_HOST=${POD_IP}
+                  # Probe the host name this pod advertises on CLIENT. It resolves to
+                  # the pod IP, where bind.listeners binds CLIENT (not 0.0.0.0), and a
+                  # server certificate with DNS names covers it. The local tablet then
+                  # forwards getClusterHealth to coordinator via the internal listener.
+                  export READINESS_TCP_HOST="${FLUSS_ADVERTISED_LISTENER_CLIENT%:*}"
                   export READINESS_HEALTH_CHECK_TIMEOUT_SECONDS={{ .Values.tablet.readinessProbe.healthCheckTimeoutSeconds | default 1200 }}
                   {{- with .Values.tablet.readinessProbe.healthCheckAuth }}
                   export READINESS_HEALTH_CHECK_AUTH={{ . | quote }}
+                  {{- end }}
+                  {{- with include "fluss.tls.probeAuth" $model }}
+                  # TLS options of CLIENT first: the probe keeps the last value of a
+                  # key, so the user's pairs, from healthCheckAuth or a Secret, win.
+                  export READINESS_HEALTH_CHECK_AUTH="{{ . }}${READINESS_HEALTH_CHECK_AUTH:+;${READINESS_HEALTH_CHECK_AUTH}}"
                   {{- end }}
                   exec $FLUSS_HOME/bin/readiness-check.sh
           resources:
@@ -185,6 +197,13 @@ spec:
             {{- if (include "fluss.secrets.enabled" .) }}
             {{- include "fluss.secrets.volumeMounts" . | trim | nindent 12 }}
             {{- end }}
+            {{- if $model.tls.listeners }}
+            # No subPath: kubelet updates the files of a renewed Secret, and the
+            # servers reload them.
+            - name: fluss-tls
+              mountPath: {{ $model.tls.mountPath }}
+              readOnly: true
+            {{- end }}
             {{- with .Values.tablet.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -203,6 +222,11 @@ spec:
         {{- end }}
         {{- if (include "fluss.secrets.enabled" .) }}
         {{- include "fluss.secrets.volumes" . | trim | nindent 8 }}
+        {{- end }}
+        {{- if $model.tls.listeners }}
+        - name: fluss-tls
+          secret:
+            secretName: {{ $model.tls.secretName }}
         {{- end }}
         {{- with .Values.tablet.extraVolumes }}
         {{- toYaml . | nindent 8 }}

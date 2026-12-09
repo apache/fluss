@@ -76,17 +76,26 @@ Usage:
 {{- end -}}
 
 {{/*
-server.yaml lines enabling the config providers for the configured secrets,
-restricted to the mounted subdirectories and declared env names.
+server.yaml lines enabling the config providers for the configured secrets and
+the TLS store passwords, restricted to the mounted subdirectories and declared
+env names.
 Usage:
   include "fluss.secrets.configLines" .
 */}}
 {{- define "fluss.secrets.configLines" -}}
+{{- $model := include "fluss.listeners.model" . | fromYaml -}}
+{{- $names := list -}}
+{{- range .Values.secrets.env }}
+{{- $names = append $names .name }}
+{{- end }}
+{{- range $model.tls.env }}
+{{- $names = append $names .name }}
+{{- end }}
 {{- $providers := list -}}
 {{- if .Values.secrets.mounts -}}
 {{- $providers = append $providers "directory" -}}
 {{- end -}}
-{{- if .Values.secrets.env -}}
+{{- if $names -}}
 {{- $providers = append $providers "env" -}}
 {{- end -}}
 config.providers: {{ join "," $providers }}
@@ -97,11 +106,7 @@ config.providers: {{ join "," $providers }}
 {{- end }}
 config.providers.directory.param.allowed.paths: {{ join "," $paths }}
 {{- end }}
-{{- if .Values.secrets.env }}
-{{- $names := list }}
-{{- range .Values.secrets.env }}
-{{- $names = append $names .name }}
-{{- end }}
+{{- if $names }}
 config.providers.env.param.allowlist.pattern: {{ join "|" $names }}
 {{- end }}
 {{- end -}}
