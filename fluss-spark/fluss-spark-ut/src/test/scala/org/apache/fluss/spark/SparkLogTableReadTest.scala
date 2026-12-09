@@ -565,9 +565,10 @@ class SparkLogTableReadTest extends FlussSparkTestBase {
         sql(s"SELECT id FROM $DEFAULT_DATABASE.$testTableName WHERE pt >= 2"),
         Row(20) :: Nil)
       val selected = sql(s"SELECT id FROM $DEFAULT_DATABASE.$testTableName WHERE pt < 2")
-      val scan = selected.queryExecution.optimizedPlan.collectFirst {
-        case DataSourceV2ScanRelation(_, scan: FlussAppendScan, _, _, _) => scan
-      }.get
+      val scan = selected.queryExecution.optimizedPlan
+        .collect { case relation: DataSourceV2ScanRelation => relation.scan }
+        .collectFirst { case scan: FlussAppendScan => scan }
+        .get
       val error = intercept[UnsupportedOperationException] {
         scan.toBatch.planInputPartitions()
       }
