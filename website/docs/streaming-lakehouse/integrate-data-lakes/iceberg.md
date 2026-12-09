@@ -154,10 +154,10 @@ Follow the dependency management guidelines below for the [Prepare required jars
   - For Flink 1.20: [fluss-flink-1.20-$FLUSS_VERSION$.jar](https://repo1.maven.org/maven2/org/apache/fluss/fluss-flink-1.20/$FLUSS_VERSION$/fluss-flink-1.20-$FLUSS_VERSION$.jar)
 
 ##### 2. Remote Storage Support
-If you are using remote storage, download the corresponding [Fluss filesystem jar](/downloads#filesystem-jars) and place it into `${FLINK_HOME}/lib`:
-- **Amazon S3**: [fluss-fs-s3 jar](/downloads#filesystem-jars)
-- **Aliyun OSS**: [fluss-fs-oss jar](/downloads#filesystem-jars)
-- **HDFS**: [fluss-fs-hdfs jar](/downloads#filesystem-jars)
+If you are using remote storage, download the corresponding [Fluss filesystem jar](../../maintenance/filesystems/overview.md) and place it into `${FLINK_HOME}/lib`:
+- **Amazon S3**: [fluss-fs-s3 jar](../../maintenance/filesystems/s3.md)
+- **Aliyun OSS**: [fluss-fs-oss jar](../../maintenance/filesystems/oss.md)
+- **HDFS**: [fluss-fs-hdfs jar](../../maintenance/filesystems/hdfs.md)
 
 ##### 3. Iceberg Lake Connector
 - **Fluss Lake Iceberg**: Put [fluss-lake-iceberg jar](https://repo1.maven.org/maven2/org/apache/fluss/fluss-lake-iceberg/$FLUSS_VERSION$/fluss-lake-iceberg-$FLUSS_VERSION$.jar) into `${FLINK_HOME}/lib`
