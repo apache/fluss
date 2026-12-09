@@ -18,6 +18,7 @@
 package org.apache.fluss.kafka;
 
 import org.apache.fluss.annotation.VisibleForTesting;
+import org.apache.fluss.config.Configuration;
 import org.apache.fluss.kafka.api.metadata.MetadataHandler;
 import org.apache.fluss.kafka.api.produce.ProduceHandler;
 import org.apache.fluss.kafka.api.sasl.SaslAuthenticateHandler;
@@ -46,11 +47,12 @@ public class KafkaRequestHandler implements RequestHandler<KafkaRequest> {
     private final KafkaProduceBackend produceBackend;
 
     /** Creates a Kafka request handler with the capabilities provided by a TabletServer. */
-    public KafkaRequestHandler(KafkaTopicMapper topicMapper, TabletService service) {
+    public KafkaRequestHandler(
+            KafkaTopicMapper topicMapper, TabletService service, Configuration conf) {
         this(
                 topicMapper,
                 new GatewayKafkaMetadataBackend(service, topicMapper),
-                new GatewayKafkaProduceBackend(service, topicMapper));
+                new GatewayKafkaProduceBackend(service, topicMapper, conf));
     }
 
     @VisibleForTesting

@@ -22,12 +22,14 @@ import org.apache.fluss.metadata.TableDescriptor.TableDistribution;
 import org.apache.fluss.record.TestData;
 import org.apache.fluss.shaded.guava32.com.google.common.collect.Maps;
 import org.apache.fluss.utils.json.JsonSerdeTestBase;
+import org.apache.fluss.utils.json.JsonSerdeUtils;
 
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
 import java.util.Collections;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link org.apache.fluss.server.zk.data.TableRegistrationJsonSerde}. */
@@ -65,6 +67,24 @@ class TableRegistrationJsonSerdeTest extends JsonSerdeTestBase<TableRegistration
                                                 .build()))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Table distribution is required for table registration.");
+    }
+
+    @Test
+    void testRescalingPreservesPropertiesAcrossRoundtrip() throws Exception {
+        TableRegistration registration =
+                createObjects()[0].newProperties(
+                        Collections.singletonMap("table.kafka.enabled", "true"),
+                        Collections.singletonMap("owner", "team"));
+        TableRegistration rescaled = registration.newBucketCount(32);
+        TableRegistration restored =
+                JsonSerdeUtils.readValue(
+                        JsonSerdeUtils.writeValueAsBytes(
+                                rescaled, TableRegistrationJsonSerde.INSTANCE),
+                        TableRegistrationJsonSerde.INSTANCE);
+        assertThat(restored).isEqualTo(rescaled);
+        assertThat(restored.bucketCount).isEqualTo(32);
+        assertThat(restored.properties).isEqualTo(registration.properties);
+        assertThat(restored.customProperties).isEqualTo(registration.customProperties);
     }
 
     @Override

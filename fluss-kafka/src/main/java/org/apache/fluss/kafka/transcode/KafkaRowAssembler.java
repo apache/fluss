@@ -22,6 +22,7 @@ import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.Record;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.RecordHeader;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.TimestampType;
 import org.apache.fluss.kafka.format.KafkaDecodedValue;
+import org.apache.fluss.kafka.format.KafkaFieldDecoder;
 import org.apache.fluss.metadata.KafkaFieldProjection;
 import org.apache.fluss.metadata.KafkaTableSchema;
 import org.apache.fluss.row.BinaryString;
@@ -42,13 +43,20 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
 /** Assembles decoded values and system columns using the shared fixed-column contract. */
 @Internal
 @ThreadSafe
-public final class KafkaRowAssembler {
+final class KafkaRowAssembler {
 
     private final KafkaTableSchema topicSchema;
+    private final KafkaFieldDecoder decoder;
+    private final List<KafkaPartitionExtractor> extractors;
 
     /** Creates an assembler for the resolved topic schema. */
-    public KafkaRowAssembler(KafkaTableSchema topicSchema) {
+    KafkaRowAssembler(
+            KafkaTableSchema topicSchema,
+            KafkaFieldDecoder decoder,
+            List<KafkaPartitionExtractor> extractors) {
         this.topicSchema = checkNotNull(topicSchema);
+        this.decoder = decoder;
+        this.extractors = extractors;
     }
 
     /**
@@ -59,8 +67,9 @@ public final class KafkaRowAssembler {
      * header value arrays for immediate encoding; consumers must not modify them or retain the row
      * after conversion.
      */
-    public GenericRow assemble(KafkaDecodedValue value, Record record, int partitionId) {
+    GenericRow assemble(Record record, int partitionId, long ingestionTime) {
         GenericRow row = new GenericRow(topicSchema.rowType().getFieldCount());
+        KafkaDecodedValue value = decoder.decode(record.value());
         setProjectedFields(row, topicSchema.valueProjection(), value.valueFields());
         if (topicSchema.rescuePosition() >= 0) {
             row.setField(
@@ -69,8 +78,7 @@ public final class KafkaRowAssembler {
         }
         if (topicSchema.keyPosition() >= 0) {
             int position = topicSchema.keyPosition();
-            ByteBuffer key = record.key();
-            row.setField(position, copyBytes(key));
+            row.setField(position, copyBytes(record.key()));
         }
         if (topicSchema.headersPosition() >= 0) {
             int position = topicSchema.headersPosition();
@@ -86,6 +94,13 @@ public final class KafkaRowAssembler {
                                     : null,
                             timestampTypeId(record.timestampType()),
                             partitionId));
+        }
+        if (!extractors.isEmpty()) {
+            KafkaPartitionRecordContext context =
+                    new KafkaPartitionRecordContext(row, record, partitionId, ingestionTime);
+            for (KafkaPartitionExtractor extractor : extractors) {
+                extractor.setField(row, context);
+            }
         }
         return row;
     }

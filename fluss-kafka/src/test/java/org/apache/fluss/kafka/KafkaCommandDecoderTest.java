@@ -64,7 +64,7 @@ public class KafkaCommandDecoderTest extends KafkaServerTestBase {
         KafkaRequest request = null;
         ByteBuf responseBuffer = null;
         try (KafkaRequestHandler handler =
-                new KafkaRequestHandler(new KafkaTopicMapper(conf), createTabletService())) {
+                new KafkaRequestHandler(new KafkaTopicMapper(conf), createTabletService(), conf)) {
             channel.writeInbound(requestBuffer);
             request = (KafkaRequest) requestChannel.pollRequest(1000);
             assertThat(request).isNotNull();

@@ -11,9 +11,9 @@ Kafka mapping with `table.kafka.enabled=true`.
 
 ## Supported tables
 
-Kafka mapping supports non-partitioned [Log Tables](table-design/table-types/log-table.md) with
+Kafka mapping supports [Log Tables](table-design/table-types/log-table.md) with
 the Arrow log format and no primary key. CREATE and ALTER validate the mapping before saving it.
-All declared columns and nested value fields must be nullable, including ROW fields, ARRAY
+Partition columns can be declared `NOT NULL`. Other columns and nested value fields must be nullable, including ROW fields, ARRAY
 elements, MAP values, and system columns. MAP keys retain Fluss's non-null constraint. The four
 system columns are optional and can be declared independently.
 
@@ -82,8 +82,13 @@ coordinator also creates the configured default database if it is missing, even 
 cluster. Create other databases and all tables through Fluss; Kafka CreateTopics and DeleteTopics
 are not supported.
 
-A Kafka partition maps to the Fluss bucket with the same number, so the topic partition count must
-match the table bucket count.
+For a non-partitioned table, each Kafka partition maps to the Fluss bucket with the same number.
+For a partitioned table, the table bucket count determines the number of Kafka partitions
+(1 to 4096). Metadata advertises IDs from zero through the bucket count minus one, even before the
+first Fluss partition exists. Rescaling the table changes this range. Rendezvous hashing assigns
+each Kafka partition to an ingress leader among the live brokers.
+Within each target Fluss partition, Kafka writes use bucket
+`kafkaPartitionId % partitionBucketCount`, including on tables with a bucket key.
 
 ## Create or enable a table
 
@@ -115,8 +120,8 @@ ALTER TABLE sales.orders SET (
 );
 ```
 
-Set the property to `false` to disable Kafka mapping. Disabled tables are not subject to Kafka
-schema validation.
+Set the property to `false` to disable Kafka mapping. Conversion-schema checks run when Kafka
+mapping is enabled. Per-column partition properties must always name a declared partition column.
 
 ## Conversion properties
 
@@ -127,6 +132,7 @@ Set these table properties with CREATE or ALTER TABLE.
 | `table.kafka.enabled` | Boolean | `false` | Enable Kafka mapping for the table. |
 | `table.kafka.convert.value.type` | Enum | `parse_json` | Convert values as `binary`, `string`, or `parse_json`. |
 | `table.kafka.convert.value.layout` | Enum | `flat` | JSON layout: `flat` maps top-level columns; `nested` maps fields in `_kafka_value ROW<...>`. Ignored for binary and string. |
+| `table.kafka.partition.<column>.value` | String | None | Source field that supplies the named partition column. |
 | `table.kafka.convert.key.type` | Enum | None | Optional `binary` key conversion; requires `_kafka_key BYTES`. |
 
 Declare `_kafka_key BYTES` to store Kafka keys as bytes; `table.kafka.convert.key.type` can be
@@ -139,8 +145,70 @@ omitted. To discard keys, omit both the column and the property.
 | `parse_json` with `flat` | Top-level business columns | Map JSON object members to columns by name. |
 | `parse_json` with `nested` | `_kafka_value ROW<...>` | Map JSON members to fields in the value ROW. |
 
-Binary, string, and nested JSON use `_kafka_value`; other top-level columns must be optional
-system columns. Flat JSON uses top-level business columns and cannot declare `_kafka_value`.
+Binary, string, and nested JSON use `_kafka_value`. Their other top-level columns may be system
+columns or explicitly mapped partition columns. Flat JSON uses top-level business columns and
+requires a schema without `_kafka_value`. Unmapped partition columns come from same-name JSON
+fields. An explicitly mapped partition column is excluded from the flat JSON projection.
+
+### Partition mappings
+
+Use one property per explicitly mapped partition column. For example, these Flink SQL options
+populate a BIGINT `dt` with the Kafka record timestamp in epoch milliseconds and a STRING
+`region` with a field from a nested JSON value.
+
+```sql
+'table.kafka.partition.dt.value' = 'metadata.timestamp',
+'table.kafka.partition.region.value' = '_kafka_value.address.region'
+```
+
+| Source | Value |
+|---|---|
+| `column`, `column.field`, `column.field.child` | A declared scalar field from the assembled row. Each intermediate field must be a ROW. Only non-partition columns may be referenced. |
+| `metadata.timestamp`, `metadata.ingestion_time` | Epoch milliseconds from the Kafka record or the server's batch preparation time. An absent record timestamp yields null. |
+| `metadata.partition` | Logical Kafka partition ID. |
+
+Kafka record metadata is available even when the metadata column is omitted. To reference the
+record key, declare `_kafka_key BYTES` and use `_kafka_key`. In string or binary mode,
+`_kafka_value` reads the decoded scalar. With nested JSON, a reference such as
+`_kafka_value.address.region` reads the declared ROW field. A null intermediate ROW yields null.
+
+DDL validates the source field path and its compatibility with the target partition column.
+String sources use the target type's Fluss partition text format. A `BINARY(n)` target requires
+exactly `n` bytes.
+
+Create the target Fluss partitions before producing records. A null or invalid partition value,
+including the reserved value `__historical__`, fails the logical Kafka partition batch with
+`INVALID_RECORD` before dispatch. A missing physical partition returns `UNKNOWN_TOPIC_OR_PARTITION`.
+
+### Partitioned Produce retries
+
+Each ingress broker prepares consecutive batches for a logical partition in FIFO order. If a
+physical bucket rejects the write before append with `NOT_LEADER_OR_FOLLOWER` or
+`LEADER_NOT_AVAILABLE`, the broker fetches the current leader from ZooKeeper and retries that
+bucket. It also refreshes from ZooKeeper if the cached bucket has no leader. It waits 50, 100,
+and 200 milliseconds before successive retries, within the original Produce timeout. A successful
+bucket is complete for that request. A timeout, disconnect, permanent error, or loss of leadership
+after append ends local retries. With `acks=all`, a routing error from an older server that omits
+the append offset also ends local retries because its write outcome is unknown.
+
+A producer that retries the whole batch after an error can duplicate records already appended to
+other physical buckets. Partitioned Produce returns a base offset of `-1` because a logical
+Kafka partition can write to several independent Fluss logs.
+
+### Partitioned Produce forwarding limits
+
+A TabletServer checks all destination frames before forwarding a batch. A frame that exceeds
+either `netty.server.max-request-size` or `kafka.forwarding.max-bytes-per-endpoint` (default
+64 MiB), including framing overhead, returns `MESSAGE_TOO_LARGE`. Concurrent requests share
+the endpoint byte budget.
+
+When a native forwarding request completes exceptionally, its estimated network bytes count
+against `kafka.forwarding.max-unconfirmed-network-bytes` (default 32 MiB). Reaching this
+threshold temporarily blocks new forwarding. Each charge expires independently after
+`kafka.forwarding.unconfirmed-network-bytes-ttl` (default 30 seconds).
+
+### JSON values
+
 JSON values must be objects. Nested ROW, ARRAY, and MAP schemas are supported. System names are
 reserved at the table's top level, but are ordinary names inside business ROWs.
 
