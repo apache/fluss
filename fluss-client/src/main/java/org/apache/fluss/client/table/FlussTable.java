@@ -17,7 +17,6 @@
 
 package org.apache.fluss.client.table;
 
-import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.client.FlussConnection;
 import org.apache.fluss.client.lookup.Lookup;
@@ -31,15 +30,9 @@ import org.apache.fluss.client.table.writer.TableAppend;
 import org.apache.fluss.client.table.writer.TableBulkLoad;
 import org.apache.fluss.client.table.writer.TableUpsert;
 import org.apache.fluss.client.table.writer.Upsert;
-import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.metadata.SchemaGetter;
-import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
-import org.apache.fluss.types.DataTypeChecks;
-import org.apache.fluss.types.RowType;
-
-import javax.annotation.Nullable;
 
 import static org.apache.fluss.utils.Preconditions.checkState;
 
@@ -50,8 +43,6 @@ import static org.apache.fluss.utils.Preconditions.checkState;
  */
 @PublicEvolving
 public class FlussTable implements Table {
-
-    private static final int INITIAL_SCHEMA_ID = 1;
 
     private final FlussConnection conn;
     private final TablePath tablePath;
@@ -71,26 +62,6 @@ public class FlussTable implements Table {
     @Override
     public TableInfo getTableInfo() {
         return tableInfo;
-    }
-
-    /** Resolves the schema used by a previously planned input row. */
-    @Internal
-    public SchemaInfo resolveWriteSchema(RowType inputRowType) {
-        SchemaInfo current = tableInfo.getSchemaInfo();
-        if (inputRowType.getFieldCount() >= current.getSchema().getRowType().getFieldCount()) {
-            return current;
-        }
-        for (int id = current.getSchemaId() - 1; id >= INITIAL_SCHEMA_ID; id--) {
-            org.apache.fluss.metadata.Schema historical = schemaGetter.getSchema(id);
-            if (historical.getRowType().getFieldCount() < inputRowType.getFieldCount()) {
-                break;
-            }
-            if (DataTypeChecks.equalsIgnoreFieldDescriptionsAndIds(
-                    historical.getRowType(), inputRowType)) {
-                return new SchemaInfo(historical, id);
-            }
-        }
-        return current;
     }
 
     @Override
@@ -119,19 +90,7 @@ public class FlussTable implements Table {
                 hasPrimaryKey,
                 "Table %s is not a Primary Key Table and doesn't support UpsertWriter.",
                 tablePath);
-        return new TableUpsert(tablePath, tableInfo, conn.getOrCreateWriterClient());
-    }
-
-    /** Creates a retractable writer using the selected encoding schema. */
-    @Internal
-    public UpsertWriter createRetractableUpsertWriter(int schemaId, @Nullable int[] targetColumns) {
-        checkState(hasPrimaryKey, "Table %s is not a Primary Key Table.", tablePath);
-        TableInfo writeTable =
-                schemaId == tableInfo.getSchemaId()
-                        ? tableInfo
-                        : tableInfo.withSchema(schemaId, schemaGetter.getSchema(schemaId));
-        return TableUpsert.createRetractableWriter(
-                tablePath, writeTable, conn.getOrCreateWriterClient(), targetColumns);
+        return new TableUpsert(tablePath, tableInfo, schemaGetter, conn.getOrCreateWriterClient());
     }
 
     @Override

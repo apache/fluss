@@ -39,6 +39,14 @@ public interface TypedUpsertWriter<T> extends TableWriter {
     CompletableFuture<UpsertResult> upsert(T record);
 
     /**
+     * Retract the record's contribution from an aggregation table.
+     *
+     * @param record the record whose contribution is retracted
+     * @return the retract result when the operation completes
+     */
+    CompletableFuture<RetractResult> retract(T record);
+
+    /**
      * Delete a certain record from the Fluss table. The input must contain the primary key fields.
      *
      * @param record the record to delete.

@@ -23,6 +23,7 @@ import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.flink.FlinkConnectorOptions;
 import org.apache.fluss.flink.sink.serializer.FlussSerializationSchema;
 import org.apache.fluss.flink.sink.shuffle.DistributionMode;
 import org.apache.fluss.flink.sink.writer.FlinkSinkWriter;
@@ -41,6 +42,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
 
+import static org.apache.flink.configuration.Configuration.fromMap;
 import static org.apache.fluss.flink.utils.FlinkConnectorOptionsUtils.validateDistributionModeForMergeEngine;
 import static org.apache.fluss.flink.utils.FlinkConversions.toFlinkRowType;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -156,6 +158,13 @@ public class FlussSinkBuilder<InputT> {
         return this;
     }
 
+    /** Enable or disable retraction for this sink's writer. */
+    public FlussSinkBuilder<InputT> setEnableRetract(boolean enableRetract) {
+        configOptions.put(
+                FlinkConnectorOptions.SINK_ENABLE_RETRACT.key(), Boolean.toString(enableRetract));
+        return this;
+    }
+
     /** Set a configuration option. */
     public FlussSinkBuilder<InputT> setOption(String key, String value) {
         configOptions.put(key, value);
@@ -214,8 +223,7 @@ public class FlussSinkBuilder<InputT> {
                 tableInfo.getTableConfig().getMergeEngineType().orElse(null);
         boolean enableUndoRecovery = mergeEngineType == MergeEngineType.AGGREGATION;
         boolean enableRetract =
-                org.apache.flink.configuration.Configuration.fromMap(configOptions)
-                        .get(org.apache.fluss.flink.FlinkConnectorOptions.SINK_ENABLE_RETRACT);
+                fromMap(configOptions).get(FlinkConnectorOptions.SINK_ENABLE_RETRACT);
         checkArgument(
                 !enableRetract || mergeEngineType == MergeEngineType.AGGREGATION,
                 "sink.enable-retract requires an aggregation table.");

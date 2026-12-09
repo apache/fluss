@@ -17,6 +17,7 @@
 
 package org.apache.fluss.utils.json;
 
+import org.apache.fluss.metadata.AggFunctionType;
 import org.apache.fluss.metadata.AggFunctions;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.types.DataTypes;
@@ -28,6 +29,7 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Collections;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -74,6 +76,25 @@ public class ColumnJsonSerdeTest extends JsonSerdeTestBase<Schema.Column> {
             "{\"name\":\"e\",\"data_type\":{\"type\":\"ROW\",\"fields\":[{\"name\":\"f\",\"field_type\":{\"type\":\"STRING\"},\"field_id\":-1},{\"name\":\"g\",\"field_type\":{\"type\":\"STRING\"},\"field_id\":1}]},\"comment\":\"hello c\",\"id\":2}",
             "{\"name\":\"maximum\",\"data_type\":{\"type\":\"INTEGER\"},\"agg_function\":{\"type\":\"max\",\"parameters\":{\"ignore-retract\":\"true\"}},\"id\":3}"
         };
+    }
+
+    @Test
+    void testExplicitFalseRetractRuleUsesDefaultEncoding() throws IOException {
+        Schema.Column defaultColumn =
+                new Schema.Column("amount", DataTypes.BIGINT(), null, 1, AggFunctions.SUM());
+        Schema.Column explicitFalse =
+                new Schema.Column(
+                        "amount",
+                        DataTypes.BIGINT(),
+                        null,
+                        1,
+                        AggFunctions.of(
+                                AggFunctionType.SUM,
+                                Collections.singletonMap(
+                                        AggFunctions.PARAM_IGNORE_RETRACT, "false")));
+        assertThat(JsonSerdeUtils.writeValueAsBytes(explicitFalse, ColumnJsonSerde.INSTANCE))
+                .isEqualTo(
+                        JsonSerdeUtils.writeValueAsBytes(defaultColumn, ColumnJsonSerde.INSTANCE));
     }
 
     @Test

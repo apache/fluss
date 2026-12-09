@@ -30,6 +30,7 @@ import org.apache.fluss.client.table.scanner.log.TypedScanRecords;
 import org.apache.fluss.client.table.writer.TypedAppendWriter;
 import org.apache.fluss.client.table.writer.TypedUpsertWriter;
 import org.apache.fluss.client.table.writer.Upsert;
+import org.apache.fluss.metadata.AggFunctions;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
@@ -63,6 +64,53 @@ import static org.assertj.core.api.Assertions.assertThat;
 public class FlussTypedClientITCase extends ClientToServerITCaseBase {
 
     private final TestTableNames tableNames = new TestTableNames();
+
+    /** POJO contribution for aggregation retraction. */
+    public static class ContributionPojo {
+        public Integer id;
+        public Long total;
+
+        public ContributionPojo() {}
+
+        public ContributionPojo(Integer id, Long total) {
+            this.id = id;
+            this.total = total;
+        }
+    }
+
+    @Test
+    void testTypedWriterRetractsPojoContribution() throws Exception {
+        TablePath path = tableNames.tablePath("pojo_db", "typed_retract");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("total", DataTypes.BIGINT(), AggFunctions.SUM())
+                        .primaryKey("id")
+                        .build();
+        createTable(
+                path,
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .property("table.merge-engine", "aggregation")
+                        .build(),
+                true);
+
+        try (Table table = conn.getTable(path)) {
+            TypedUpsertWriter<ContributionPojo> writer =
+                    table.newUpsert().enableRetract().createTypedWriter(ContributionPojo.class);
+            writer.upsert(new ContributionPojo(1, 10L)).get();
+            writer.retract(new ContributionPojo(1, 3L)).get();
+            writer.flush();
+            assertThat(
+                            table.newLookup()
+                                    .createLookuper()
+                                    .lookup(GenericRow.of(1))
+                                    .get()
+                                    .getSingletonRow()
+                                    .getLong(1))
+                    .isEqualTo(7L);
+        }
+    }
 
     /** Test POJO containing all supported field types used by converters. */
     public static class AllTypesPojo {

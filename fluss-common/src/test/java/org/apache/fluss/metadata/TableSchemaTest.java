@@ -46,6 +46,14 @@ class TableSchemaTest {
                         .build();
         assertThat(schema.getAggFunction("maximum").get().isIgnoreRetract()).isTrue();
         assertThat(function.withIgnoreRetract(false).getParameters()).isEmpty();
+        AggFunction explicitFalse =
+                AggFunctions.of(
+                        AggFunctionType.SUM,
+                        Collections.singletonMap(AggFunctions.PARAM_IGNORE_RETRACT, "FALSE"));
+        assertThat(explicitFalse)
+                .isEqualTo(AggFunctions.SUM())
+                .hasSameHashCodeAs(AggFunctions.SUM());
+        assertThat(explicitFalse.getParameters()).isEmpty();
         assertThat(
                         TableChange.addColumn(
                                         "another",
