@@ -1222,6 +1222,7 @@ public class ReplicaManager implements ServerReconfigurable {
      *
      * @param apiVersion the client API version for backward compatibility validation
      */
+    @VisibleForTesting
     public void prefixLookups(
             Map<TableBucket, List<byte[]>> entriesPerBucket,
             short apiVersion,

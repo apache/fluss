@@ -18,6 +18,7 @@
 package org.apache.fluss.client.lookup;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 
@@ -35,6 +36,7 @@ public class PrefixLookupQuery extends AbstractLookupQuery<List<byte[]>> {
     private final CompletableFuture<List<byte[]>> future;
     private final int maxCandidates;
 
+    @VisibleForTesting
     PrefixLookupQuery(
             TablePath tablePath, TableBucket tableBucket, byte[] prefixKey, int bucketCount) {
         this(tablePath, tableBucket, prefixKey, bucketCount, 0);
@@ -52,6 +54,7 @@ public class PrefixLookupQuery extends AbstractLookupQuery<List<byte[]>> {
         this.maxCandidates = maxCandidates;
     }
 
+    @VisibleForTesting
     PrefixLookupQuery(TablePath tablePath, TableBucket tableBucket, byte[] prefixKey) {
         this(tablePath, tableBucket, prefixKey, 0);
     }
