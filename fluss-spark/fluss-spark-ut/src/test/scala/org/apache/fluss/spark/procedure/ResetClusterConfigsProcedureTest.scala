@@ -45,7 +45,9 @@ class ResetClusterConfigsProcedureTest extends FlussSparkTestBase {
 
     assert(resetResult.length == 1)
     assert(resetResult.head.getString(0) == configKey)
-    assert(resetResult.head.getString(1).contains("Successfully"))
+    assert(
+      resetResult.head.getString(1) ==
+        s"Successfully deleted (reset to default) configuration '$configKey'.")
 
     // Verify it was reset (should no longer be DYNAMIC).
     // describeClusterConfigs only returns entries that exist as either static (initial)
@@ -75,8 +77,35 @@ class ResetClusterConfigsProcedureTest extends FlussSparkTestBase {
       .collect()
 
     assert(result.length == 2)
+    assert(result.head.schema.fieldNames.sameElements(Array("config_key", "result")))
     assert(result(0).getString(0) == key1)
+    assert(
+      result(0).getString(1) == s"Successfully deleted (reset to default) configuration '$key1'.")
     assert(result(1).getString(0) == key2)
+    assert(
+      result(1).getString(1) == s"Successfully deleted (reset to default) configuration '$key2'.")
+  }
+
+  test("reset_cluster_configs: null element should fail") {
+    // CALL has no NULL literal. nullif builds a null array element the procedure can reject.
+    val exception = intercept[RuntimeException] {
+      sql(
+        s"CALL $DEFAULT_CATALOG.sys.reset_cluster_configs(" +
+          "config_keys => array(nullif('a', 'a')))").collect()
+    }
+    assert(exception.getMessage.contains("null element at position 0"))
+  }
+
+  test("reset_cluster_configs: empty or blank key should fail") {
+    val emptyKey = intercept[RuntimeException] {
+      sql(s"CALL $DEFAULT_CATALOG.sys.reset_cluster_configs(config_keys => array(''))").collect()
+    }
+    assert(emptyKey.getMessage.contains("Config key cannot be null or empty"))
+
+    val blankKey = intercept[RuntimeException] {
+      sql(s"CALL $DEFAULT_CATALOG.sys.reset_cluster_configs(config_keys => array('   '))").collect()
+    }
+    assert(blankKey.getMessage.contains("Config key cannot be null or empty"))
   }
 
   test("reset_cluster_configs: empty config_keys should fail") {

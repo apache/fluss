@@ -24,8 +24,6 @@ import org.apache.spark.sql.connector.catalog.TableCatalog
 import org.apache.spark.sql.types.{DataTypes, Metadata, StructField, StructType}
 import org.apache.spark.unsafe.types.UTF8String
 
-import scala.collection.JavaConverters._
-
 /**
  * Procedure to set cluster configuration dynamically.
  *
@@ -44,6 +42,13 @@ import scala.collection.JavaConverters._
  * CALL sys.set_cluster_configs(config_pairs => array('key1', 'value1', 'key2', 'value2'))
  * }}}
  *
+ * `config_pairs` constraints, checked before any cluster change:
+ *   - the array is non-null and non-empty, with an even length of `(key, value)` pairs
+ *   - no element is null
+ *   - each key is trimmed and must be non-empty
+ *   - each value is non-null and is not trimmed; an empty value is sent to the server, which
+ *     rejects a value it cannot parse
+ *
  * Note: Not all configurations support dynamic changes. The server will validate the change and
  * reject it if the configuration cannot be modified dynamically or if the new value is invalid.
  */
@@ -58,67 +63,75 @@ class SetClusterConfigsProcedure(tableCatalog: TableCatalog) extends BaseProcedu
   }
 
   override def call(args: InternalRow): Array[InternalRow] = {
-    val configPairs = if (args.numFields > 0 && !args.isNullAt(0)) {
-      val pairsArray = args.getArray(0)
-      (0 until pairsArray.numElements()).map {
-        i =>
-          if (pairsArray.isNullAt(i)) {
-            throw new IllegalArgumentException(
-              s"config_pairs contains a null element at position $i. " +
-                "Please specify valid configuration key/value pairs.")
-          }
-          pairsArray.getUTF8String(i).toString
-      }.toArray
-    } else {
-      Array.empty[String]
-    }
-
-    setConfigs(configPairs)
+    setConfigs(parseConfigPairs(args))
   }
 
-  private def setConfigs(configPairs: Array[String]): Array[InternalRow] = {
-    if (configPairs.isEmpty) {
+  /**
+   * Reads `config_pairs` and rejects invalid arguments before any cluster change.
+   *
+   * Null elements, an odd length, and an empty key are all rejected here so `setConfigs` only
+   * applies pairs that already satisfy the constraints.
+   */
+  private def parseConfigPairs(args: InternalRow): Array[(String, String)] = {
+    if (args.numFields == 0 || args.isNullAt(0)) {
       throw new IllegalArgumentException(
         "config_pairs cannot be null or empty. " +
           "Please specify valid configuration pairs.")
     }
 
-    if (configPairs.length % 2 != 0) {
+    val pairsArray = args.getArray(0)
+    val numElements = pairsArray.numElements()
+    if (numElements == 0) {
+      throw new IllegalArgumentException(
+        "config_pairs cannot be null or empty. " +
+          "Please specify valid configuration pairs.")
+    }
+    if (numElements % 2 != 0) {
       throw new IllegalArgumentException(
         "config_pairs must be set in pairs (key, value). " +
           "Please specify valid configuration pairs.")
     }
 
-    try {
-      val configList = new java.util.ArrayList[AlterConfig]()
-      val results = scala.collection.mutable.ArrayBuffer[InternalRow]()
-
-      for (i <- configPairs.indices by 2) {
-        val configKey = configPairs(i).trim
+    (0 until numElements by 2).map {
+      i =>
+        if (pairsArray.isNullAt(i) || pairsArray.isNullAt(i + 1)) {
+          val position = if (pairsArray.isNullAt(i)) i else i + 1
+          throw new IllegalArgumentException(
+            s"config_pairs contains a null element at position $position. " +
+              "Please specify valid configuration key/value pairs.")
+        }
+        val configKey = pairsArray.getUTF8String(i).toString.trim
         if (configKey.isEmpty) {
           throw new IllegalArgumentException(
             "Config key cannot be null or empty. " +
               "Please specify a valid configuration key.")
         }
-        val configValue = configPairs(i + 1)
+        // Values are not trimmed. Empty is allowed here and checked by the server.
+        val configValue = pairsArray.getUTF8String(i + 1).toString
+        (configKey, configValue)
+    }.toArray
+  }
 
-        configList.add(new AlterConfig(configKey, configValue, AlterConfigOpType.SET))
-        results += newInternalRow(
-          UTF8String.fromString(configKey),
-          UTF8String.fromString(configValue),
-          UTF8String.fromString(s"Successfully set configuration '$configKey' to '$configValue'.")
-        )
-      }
+  private def setConfigs(configPairs: Array[(String, String)]): Array[InternalRow] = {
+    val configList = new java.util.ArrayList[AlterConfig]()
+    val results = scala.collection.mutable.ArrayBuffer[InternalRow]()
 
+    for ((configKey, configValue) <- configPairs) {
+      configList.add(new AlterConfig(configKey, configValue, AlterConfigOpType.SET))
+      results += newInternalRow(
+        UTF8String.fromString(configKey),
+        UTF8String.fromString(configValue),
+        UTF8String.fromString(s"Successfully set configuration '$configKey' to '$configValue'.")
+      )
+    }
+
+    try {
       admin.alterClusterConfigs(configList).get()
-
-      results.toArray
     } catch {
-      case e: IllegalArgumentException =>
-        throw e
       case e: Exception =>
         throw new RuntimeException(s"Failed to set cluster config: ${e.getMessage}", e)
     }
+    results.toArray
   }
 
   override def description(): String = {

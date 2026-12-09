@@ -24,8 +24,6 @@ import org.apache.spark.sql.connector.catalog.TableCatalog
 import org.apache.spark.sql.types.{DataTypes, Metadata, StructField, StructType}
 import org.apache.spark.unsafe.types.UTF8String
 
-import scala.collection.JavaConverters._
-
 /**
  * Procedure to reset cluster configurations to their default values.
  *
@@ -43,6 +41,11 @@ import scala.collection.JavaConverters._
  * -- Reset multiple configurations at once
  * CALL sys.reset_cluster_configs(config_keys => array('key1', 'key2'))
  * }}}
+ *
+ * `config_keys` constraints, checked before any cluster change:
+ *   - the array is non-null and non-empty
+ *   - no element is null
+ *   - each key is trimmed and must be non-empty
  */
 class ResetClusterConfigsProcedure(tableCatalog: TableCatalog) extends BaseProcedure(tableCatalog) {
 
@@ -55,60 +58,67 @@ class ResetClusterConfigsProcedure(tableCatalog: TableCatalog) extends BaseProce
   }
 
   override def call(args: InternalRow): Array[InternalRow] = {
-    val configKeys = if (args.numFields > 0 && !args.isNullAt(0)) {
-      val keysArray = args.getArray(0)
-      (0 until keysArray.numElements()).map {
-        i =>
-          if (keysArray.isNullAt(i)) {
-            throw new IllegalArgumentException(
-              s"config_keys contains a null element at position $i. " +
-                "Please specify valid configuration keys.")
-          }
-          keysArray.getUTF8String(i).toString
-      }.toArray
-    } else {
-      Array.empty[String]
-    }
-
-    resetConfigs(configKeys)
+    resetConfigs(parseConfigKeys(args))
   }
 
-  private def resetConfigs(configKeys: Array[String]): Array[InternalRow] = {
-    if (configKeys.isEmpty) {
+  /**
+   * Reads `config_keys` and rejects invalid arguments before any cluster change.
+   *
+   * Null elements and empty keys are rejected here so `resetConfigs` only deletes keys that already
+   * satisfy the constraints.
+   */
+  private def parseConfigKeys(args: InternalRow): Array[String] = {
+    if (args.numFields == 0 || args.isNullAt(0)) {
       throw new IllegalArgumentException(
         "config_keys cannot be null or empty. " +
           "Please specify valid configuration keys.")
     }
 
-    try {
-      val configList = new java.util.ArrayList[AlterConfig]()
-      val results = scala.collection.mutable.ArrayBuffer[InternalRow]()
+    val keysArray = args.getArray(0)
+    val numElements = keysArray.numElements()
+    if (numElements == 0) {
+      throw new IllegalArgumentException(
+        "config_keys cannot be null or empty. " +
+          "Please specify valid configuration keys.")
+    }
 
-      for (key <- configKeys) {
-        val configKey = key.trim
+    (0 until numElements).map {
+      i =>
+        if (keysArray.isNullAt(i)) {
+          throw new IllegalArgumentException(
+            s"config_keys contains a null element at position $i. " +
+              "Please specify valid configuration keys.")
+        }
+        val configKey = keysArray.getUTF8String(i).toString.trim
         if (configKey.isEmpty) {
           throw new IllegalArgumentException(
             "Config key cannot be null or empty. " +
               "Please specify a valid configuration key.")
         }
+        configKey
+    }.toArray
+  }
 
-        configList.add(new AlterConfig(configKey, null, AlterConfigOpType.DELETE))
-        results += newInternalRow(
-          UTF8String.fromString(configKey),
-          UTF8String.fromString(
-            s"Successfully deleted (reset to default) configuration '$configKey'.")
-        )
-      }
+  private def resetConfigs(configKeys: Array[String]): Array[InternalRow] = {
+    val configList = new java.util.ArrayList[AlterConfig]()
+    val results = scala.collection.mutable.ArrayBuffer[InternalRow]()
 
+    for (configKey <- configKeys) {
+      configList.add(new AlterConfig(configKey, null, AlterConfigOpType.DELETE))
+      results += newInternalRow(
+        UTF8String.fromString(configKey),
+        UTF8String.fromString(
+          s"Successfully deleted (reset to default) configuration '$configKey'.")
+      )
+    }
+
+    try {
       admin.alterClusterConfigs(configList).get()
-
-      results.toArray
     } catch {
-      case e: IllegalArgumentException =>
-        throw e
       case e: Exception =>
         throw new RuntimeException(s"Failed to reset cluster config: ${e.getMessage}", e)
     }
+    results.toArray
   }
 
   override def description(): String = {

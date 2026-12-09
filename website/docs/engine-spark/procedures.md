@@ -94,12 +94,12 @@ Set cluster configuration values dynamically. The changes are validated, persist
 **Syntax:**
 
 ```sql
-CALL [catalog_name.]sys.set_cluster_configs(config_pairs => ARRAY('key1', 'value1', 'key2', 'value2'))
+CALL [catalog_name.]sys.set_cluster_configs(config_pairs => ARRAY('key1', 'value1', 'key2', 'value2'));
 ```
 
 **Parameters:**
 
-- `config_pairs` (required): Array of configuration key-value pairs. Keys and values must alternate (key1, value1, key2, value2, ...).
+- `config_pairs` (required): Array of configuration key-value pairs. Keys and values must alternate (key1, value1, key2, value2, ...). The array must be non-null, non-empty, and even in length. Null elements are rejected. Each key is trimmed and must be non-empty. Each value must be non-null and is not trimmed; an empty value is sent to the server, which rejects a value it cannot parse. Each pair returns one result row.
 
 **Returns:** A table with columns:
 
@@ -128,12 +128,12 @@ Reset cluster configurations to their default values. The changes are validated,
 **Syntax:**
 
 ```sql
-CALL [catalog_name.]sys.reset_cluster_configs(config_keys => ARRAY('key1', 'key2'))
+CALL [catalog_name.]sys.reset_cluster_configs(config_keys => ARRAY('key1', 'key2'));
 ```
 
 **Parameters:**
 
-- `config_keys` (required): Array of configuration keys to reset to their default values.
+- `config_keys` (required): Array of configuration keys to reset to their default values. The array must be non-null and non-empty. Null elements are rejected. Each key is trimmed and must be non-empty. Each key returns one result row.
 
 **Returns:** A table with columns:
 
