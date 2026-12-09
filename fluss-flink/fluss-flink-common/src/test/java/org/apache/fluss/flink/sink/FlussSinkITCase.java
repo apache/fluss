@@ -336,7 +336,7 @@ public class FlussSinkITCase extends FlinkTestBase {
                         .setBootstrapServers(bootstrapServers)
                         .setDatabase(DEFAULT_DB)
                         .setTable(path.getTableName())
-                        .setOption("sink.enable-retract", "true")
+                        .setEnableRetract(true)
                         .setSerializationSchema(new ContributionSerializer());
         if (partial) {
             builder.setPartialUpdateColumns("id", "total");

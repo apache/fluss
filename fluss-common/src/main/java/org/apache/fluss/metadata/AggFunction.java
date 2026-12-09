@@ -60,10 +60,19 @@ public final class AggFunction implements Serializable {
      */
     AggFunction(AggFunctionType type, @Nullable Map<String, String> parameters) {
         this.type = Objects.requireNonNull(type, "Aggregation function type must not be null");
-        this.parameters =
-                parameters == null || parameters.isEmpty()
-                        ? Collections.emptyMap()
-                        : Collections.unmodifiableMap(new HashMap<>(parameters));
+        if (parameters == null || parameters.isEmpty()) {
+            this.parameters = Collections.emptyMap();
+        } else {
+            Map<String, String> normalized = new HashMap<>(parameters);
+            String ignoreRetract = normalized.get(AggFunctions.PARAM_IGNORE_RETRACT);
+            if ("false".equalsIgnoreCase(ignoreRetract)) {
+                normalized.remove(AggFunctions.PARAM_IGNORE_RETRACT);
+            }
+            this.parameters =
+                    normalized.isEmpty()
+                            ? Collections.emptyMap()
+                            : Collections.unmodifiableMap(normalized);
+        }
     }
 
     /**

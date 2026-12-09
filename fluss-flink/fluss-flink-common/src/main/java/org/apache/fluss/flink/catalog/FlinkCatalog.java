@@ -269,7 +269,7 @@ public class FlinkCatalog extends AbstractCatalog {
 
     @Override
     public Optional<Factory> getFactory() {
-        return Optional.of(new FlinkTableFactory(lakeFlinkCatalog, admin));
+        return Optional.of(new FlinkTableFactory(lakeFlinkCatalog));
     }
 
     @Override

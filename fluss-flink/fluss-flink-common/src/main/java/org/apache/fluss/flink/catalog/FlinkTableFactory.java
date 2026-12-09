@@ -17,7 +17,6 @@
 
 package org.apache.fluss.flink.catalog;
 
-import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
@@ -31,11 +30,9 @@ import org.apache.fluss.flink.source.BucketsFlinkTableSource;
 import org.apache.fluss.flink.source.ChangelogFlinkTableSource;
 import org.apache.fluss.flink.source.FlinkTableSource;
 import org.apache.fluss.flink.source.reader.LeaseContext;
-import org.apache.fluss.flink.utils.FlinkAggFunctionParser;
 import org.apache.fluss.flink.utils.FlinkConnectorOptionsUtils;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.MergeEngineType;
-import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 
 import org.apache.flink.api.common.RuntimeExecutionMode;
@@ -86,12 +83,10 @@ import static org.apache.fluss.flink.utils.FlinkConversions.toFlinkOption;
 public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTableSinkFactory {
 
     protected final LakeFlinkCatalog lakeFlinkCatalog;
-    private final Admin admin;
     private volatile LakeTableFactory lakeTableFactory;
 
-    public FlinkTableFactory(LakeFlinkCatalog lakeFlinkCatalog, Admin admin) {
+    public FlinkTableFactory(LakeFlinkCatalog lakeFlinkCatalog) {
         this.lakeFlinkCatalog = lakeFlinkCatalog;
-        this.admin = admin;
     }
 
     @Override
@@ -235,9 +230,6 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
         Configuration clientConfig =
                 toFlussClientConfig(resolvedCatalogTable.getOptions(), context.getConfiguration());
         boolean enableRetract = tableOptions.get(FlinkConnectorOptions.SINK_ENABLE_RETRACT);
-        if (enableRetract) {
-            validateFieldRetractOptions(tablePath, resolvedCatalogTable.getOptions());
-        }
         MergeEngineType mergeEngineType =
                 tableOptions.get(toFlinkOption(ConfigOptions.TABLE_MERGE_ENGINE));
         if (enableRetract
@@ -276,45 +268,6 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
                 distributionMode,
                 tableOptions.getOptional(FlinkConnectorOptions.SINK_PRODUCER_ID).orElse(null),
                 enableRetract);
-    }
-
-    private void validateFieldRetractOptions(TablePath tablePath, Map<String, String> options) {
-        if (options.keySet().stream().noneMatch(FlinkAggFunctionParser::isIgnoreRetractOption)) {
-            return;
-        }
-        TableInfo persisted;
-        try {
-            persisted = admin.getTableInfo(tablePath).get();
-        } catch (Exception e) {
-            throw new ValidationException(
-                    "Cannot read persisted aggregation rules for Fluss table " + tablePath, e);
-        }
-        for (Map.Entry<String, String> option : options.entrySet()) {
-            if (!FlinkAggFunctionParser.isIgnoreRetractOption(option.getKey())) {
-                continue;
-            }
-            String column = FlinkAggFunctionParser.ignoreRetractColumn(option.getKey());
-            String value = option.getValue();
-            if (!persisted.getSchema().getColumnNames().contains(column)
-                    || value == null
-                    || (!value.equalsIgnoreCase("true") && !value.equalsIgnoreCase("false"))) {
-                throw new ValidationException(
-                        "Invalid option '" + option.getKey() + "' for Fluss table " + tablePath);
-            }
-            boolean persistedValue =
-                    persisted
-                            .getSchema()
-                            .getAggFunction(column)
-                            .map(function -> function.isIgnoreRetract())
-                            .orElse(false);
-            boolean queryValue = Boolean.parseBoolean(value);
-            if (queryValue != persistedValue) {
-                throw new ValidationException(
-                        String.format(
-                                "Fluss table %s has persisted %s=%s, but the query specifies %s.",
-                                tablePath, option.getKey(), persistedValue, queryValue));
-            }
-        }
     }
 
     @Override

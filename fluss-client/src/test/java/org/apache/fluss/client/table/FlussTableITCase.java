@@ -2274,10 +2274,97 @@ class FlussTableITCase extends ClientToServerITCaseBase {
     }
 
     @Test
+    void testEnableRetractUsesTypedBatchFromFirstUpsert() throws Exception {
+        TablePath path = tableNames.tablePath("test_db_1", "retract_first_upsert_batch");
+        createTable(path, aggSumTableDescriptor(), false);
+        Configuration config = new Configuration(clientConf);
+        config.set(ConfigOptions.CLIENT_WRITER_BATCH_TIMEOUT, Duration.ofMinutes(1));
+
+        try (Connection connection = ConnectionFactory.createConnection(config);
+                Table table = connection.getTable(path)) {
+            UpsertWriter writer = table.newUpsert().enableRetract().createWriter();
+            CompletableFuture<UpsertResult> upsert = writer.upsert(row(1, 10L));
+            CompletableFuture<RetractResult> retract = writer.retract(row(1, 3L));
+            writer.flush();
+            assertThat(retract.get().getLogEndOffset()).isEqualTo(upsert.get().getLogEndOffset());
+            assertThat(lookupRow(table.newLookup().createLookuper(), row(1)).getLong(1))
+                    .isEqualTo(7L);
+        }
+    }
+
+    @Test
+    void testSchemaSelectionAndProjectionOrderForRetract() throws Exception {
+        TablePath path = tableNames.tablePath("test_db_1", "retract_selected_schema");
+        createTable(path, aggSumTableDescriptor(), false);
+        int oldSchemaId;
+        try (Table table = conn.getTable(path)) {
+            oldSchemaId = table.getTableInfo().getSchemaId();
+        }
+        admin.alterTable(
+                        path,
+                        Collections.singletonList(
+                                TableChange.addColumn(
+                                        "added",
+                                        DataTypes.INT(),
+                                        null,
+                                        TableChange.ColumnPosition.last(),
+                                        AggFunctions.LAST_VALUE())),
+                        false)
+                .get();
+
+        try (Table table = conn.getTable(path)) {
+            assertThat(table.getTableInfo().getSchemaId()).isGreaterThan(oldSchemaId);
+            UpsertWriter schemaFirst =
+                    table.newUpsert()
+                            .schemaId(oldSchemaId)
+                            .partialUpdate(new int[] {0, 1})
+                            .enableRetract()
+                            .createWriter();
+            UpsertWriter projectionFirst =
+                    table.newUpsert()
+                            .partialUpdate(new int[] {0, 1})
+                            .schemaId(oldSchemaId)
+                            .enableRetract()
+                            .createWriter();
+            schemaFirst.upsert(row(1, 10L)).get();
+            schemaFirst.retract(row(1, 3L)).get();
+            projectionFirst.upsert(row(2, 8L)).get();
+            projectionFirst.retract(row(2, 2L)).get();
+            Lookuper lookuper = table.newLookup().createLookuper();
+            assertThat(lookupRow(lookuper, row(1)).getLong(1)).isEqualTo(7L);
+            assertThat(lookupRow(lookuper, row(2)).getLong(1)).isEqualTo(6L);
+
+            assertThatThrownBy(
+                            () ->
+                                    table.newUpsert()
+                                            .schemaId(oldSchemaId)
+                                            .partialUpdate(new int[] {0, 2}))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Invalid target column index: 2");
+            assertThatThrownBy(
+                            () ->
+                                    table.newUpsert()
+                                            .partialUpdate(new int[] {0, 2})
+                                            .schemaId(oldSchemaId))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Invalid target column index: 2");
+        }
+    }
+
+    @Test
     void testOverwriteWriterRejectsRetractBeforeEnqueue() throws Exception {
         TablePath path = tableNames.tablePath("test_db_1", "overwrite_retract");
         createTable(path, aggSumTableDescriptor(), false);
         try (Table table = conn.getTable(path)) {
+            assertThatThrownBy(
+                            () ->
+                                    table.newUpsert()
+                                            .mergeMode(MergeMode.OVERWRITE)
+                                            .enableRetract()
+                                            .createWriter())
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("RETRACT")
+                    .hasMessageContaining("DEFAULT");
             UpsertWriter writer = table.newUpsert().mergeMode(MergeMode.OVERWRITE).createWriter();
             assertThatThrownBy(() -> writer.retract(row(1, 5L)))
                     .isInstanceOf(IllegalStateException.class)
@@ -2518,6 +2605,10 @@ class FlussTableITCase extends ClientToServerITCaseBase {
         createTable(tablePath, TableDescriptor.builder().schema(schema).build(), false);
 
         try (Table table = conn.getTable(tablePath)) {
+            assertThatThrownBy(() -> table.newUpsert().enableRetract().createWriter())
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("RETRACT")
+                    .hasMessageContaining("aggregation");
             UpsertWriter upsertWriter = table.newUpsert().createWriter();
             assertThatThrownBy(() -> upsertWriter.retract(row(1, 10L)))
                     .isInstanceOf(IllegalStateException.class)

@@ -18,7 +18,6 @@
 package org.apache.fluss.flink.sink.writer;
 
 import org.apache.fluss.annotation.Internal;
-import org.apache.fluss.client.table.FlussTable;
 import org.apache.fluss.client.table.writer.DeleteResult;
 import org.apache.fluss.client.table.writer.RetractResult;
 import org.apache.fluss.client.table.writer.TableWriter;
@@ -34,6 +33,7 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.types.DataTypeChecks;
 
 import org.apache.flink.api.common.operators.MailboxExecutor;
 import org.apache.flink.metrics.groups.SinkWriterMetricGroup;
@@ -89,11 +89,20 @@ public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
     @Override
     protected SchemaInfo prepareWriteSchema(TableInfo current) {
         if (retractEnabled && tableRowType.getFieldCount() < current.getRowType().getFieldCount()) {
-            FlussTable targetTable = (FlussTable) table;
             // Flink's enclosing ROW nullability is independent of the physical columns.
             org.apache.fluss.types.RowType inputType =
                     toFlussRowType((RowType) tableRowType.copy(current.getRowType().isNullable()));
-            return targetTable.resolveWriteSchema(inputType);
+            for (int id = current.getSchemaId() - 1; id >= 1; id--) {
+                SchemaInfo historical = connection.getAdmin().getTableSchema(tablePath, id).join();
+                if (historical.getSchema().getRowType().getFieldCount()
+                        < inputType.getFieldCount()) {
+                    break;
+                }
+                if (DataTypeChecks.equalsIgnoreFieldDescriptionsAndIds(
+                        historical.getSchema().getRowType(), inputType)) {
+                    return historical;
+                }
+            }
         }
         return current.getSchemaInfo();
     }
@@ -101,18 +110,17 @@ public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
     @Override
     public void initialize(SinkWriterMetricGroup metricGroup) {
         super.initialize(metricGroup);
-        if (retractEnabled) {
-            upsertWriter =
-                    ((FlussTable) table)
-                            .createRetractableUpsertWriter(
-                                    writeSchemaInfo.getSchemaId(), targetColumnIndexes);
-        } else {
-            Upsert upsert = table.newUpsert();
-            if (targetColumnIndexes != null) {
-                upsert = upsert.partialUpdate(targetColumnIndexes);
-            }
-            upsertWriter = upsert.createWriter();
+        Upsert upsert = table.newUpsert();
+        if (writeSchemaInfo.getSchemaId() != table.getTableInfo().getSchemaId()) {
+            upsert = upsert.schemaId(writeSchemaInfo.getSchemaId());
         }
+        if (targetColumnIndexes != null) {
+            upsert = upsert.partialUpdate(targetColumnIndexes);
+        }
+        if (retractEnabled) {
+            upsert = upsert.enableRetract();
+        }
+        upsertWriter = upsert.createWriter();
         LOG.info("Finished opening Fluss {}.", this.getClass().getSimpleName());
     }
 
