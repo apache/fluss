@@ -31,6 +31,8 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.tablet.TabletServer;
 
+import org.roaringbitmap.longlong.Roaring64Bitmap;
+
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.GuardedBy;
 
@@ -58,6 +60,9 @@ import static org.apache.fluss.utils.concurrent.LockUtils.inLock;
 public class TabletServerMetadataCache implements ServerMetadataCache {
 
     private final Lock metadataLock = new ReentrantLock();
+
+    @GuardedBy("metadataLock")
+    private final Roaring64Bitmap retiredTableIds = new Roaring64Bitmap();
 
     /**
      * Immutable routing snapshot, replaced under metadataLock. Routing-only readers capture this
@@ -295,6 +300,7 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                     Map<Long, PartitionTombstone> partitionTombstones =
                             new HashMap<>(currentSnapshot.getPartitionTombstones());
                     Set<TablePath> removedTablePaths = new HashSet<>();
+                    Set<Long> rejectedTableIds = new HashSet<>();
                     for (TableMetadata tableMetadata : clusterMetadata.getTableMetadataList()) {
                         TableInfo tableInfo = tableMetadata.getTableInfo();
                         TablePath tablePath = tableInfo.getTablePath();
@@ -302,6 +308,7 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
 
                         if (tableId == DELETED_TABLE_ID) {
                             Long removedTableId = tableIdByPath.remove(tablePath);
+                            retireTableId(removedTableId);
                             removedTablePaths.add(tablePath);
                             if (removedTableId != null) {
                                 bucketMetadataMapForTables.remove(removedTableId);
@@ -311,6 +318,7 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                                 partitionTombstones.remove(removedTableId);
                             }
                         } else if (tableMetadata.isDeleted()) {
+                            retireTableId(tableId);
                             TablePath deletedPath =
                                     DELETED_TABLE_PATH.equals(tablePath)
                                             ? currentSnapshot.getTablePath(tableId).orElse(null)
@@ -324,7 +332,8 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                             tableProperties.remove(tableId);
                             partitionTombstones.remove(tableId);
                         } else {
-                            if (tableId < tableIdByPath.getOrDefault(tablePath, tableId)) {
+                            if (isRejectedTable(tableId, tablePath, tableIdByPath)) {
+                                rejectedTableIds.add(tableId);
                                 continue;
                             }
                             if (tableMetadata.getPartitionTombstone() != null) {
@@ -350,6 +359,7 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
 
                             Long previousId = tableIdByPath.put(tablePath, tableId);
                             if (previousId != null && previousId != tableId) {
+                                retireTableId(previousId);
                                 tableProperties.remove(previousId);
                                 partitionTombstones.remove(previousId);
                                 bucketMetadataMapForTables.remove(previousId);
@@ -411,7 +421,8 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                             partitionBucketCounts
                                     .keySet()
                                     .removeIf(k -> k.getPartitionId() == partitionId);
-                        } else {
+                        } else if (!rejectedTableIds.contains(tableId)
+                                && !retiredTableIds.contains(tableId)) {
                             // Partition IDs increase on recreation. Uncached parents share a
                             // null path, so only compare IDs when the parent is known.
                             Long previousId =
@@ -481,6 +492,7 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                                     Collections.emptyMap(),
                                     Collections.emptyMap(),
                                     Collections.emptyMap());
+                    retiredTableIds.clear();
                     tablePropertyCache = ServerTablePropertyCache.empty();
                     serverMetadataSnapshot = newSnapshot;
                 });
@@ -517,8 +529,7 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
 
                     // Get current snapshot
                     ServerMetadataSnapshot currentSnapshot = serverMetadataSnapshot;
-                    if (tableId
-                            < currentSnapshot.getTableIdByPath().getOrDefault(tablePath, tableId)) {
+                    if (isRejectedTable(tableId, tablePath, currentSnapshot.getTableIdByPath())) {
                         return;
                     }
                     // Ignore an older UpdateMetadata for this table to prevent it from
@@ -546,6 +557,7 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                     Map<Long, PartitionTombstone> partitionTombstones =
                             currentSnapshot.getPartitionTombstones();
                     if (tableIdChanged) {
+                        retireTableId(previousId);
                         tableProperties.remove(previousId);
                         partitionTombstones = new HashMap<>(partitionTombstones);
                         partitionTombstones.remove(previousId);
@@ -704,6 +716,14 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                                     currentSnapshot.getPartitionTombstones());
                     serverMetadataSnapshot = newSnapshot;
                 });
+    }
+
+    private boolean isRejectedTable(long tableId, TablePath path, Map<TablePath, Long> tableIds) {
+        return retiredTableIds.contains(tableId) || tableId < tableIds.getOrDefault(path, tableId);
+    }
+
+    private void retireTableId(@Nullable Long tableId) {
+        Optional.ofNullable(tableId).filter(id -> id >= 0).ifPresent(retiredTableIds::addLong);
     }
 
     /**

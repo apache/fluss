@@ -722,6 +722,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
     }
 
     private void initCoordinatorContext() throws Exception {
+        clearPartitionTombstoneRetries();
         assignmentPersistenceByBucket.clear();
         long start = System.currentTimeMillis();
         // get all coordinator servers

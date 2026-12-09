@@ -139,6 +139,49 @@ public class TabletServerMetadataCacheTest {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testLateTombstonesCannotRestoreDeletedTable(boolean legacyDelete) {
+        TableInfo table = partitionTableInfo(10, 0);
+        List<BucketMetadata> noBuckets = Collections.emptyList();
+        pushTombstone(table, PartitionTombstone.EMPTY);
+        TableInfo deleted = legacyDelete ? partitionTableInfo(DELETED_TABLE_ID, 0) : table;
+        pushTable(new TableMetadata(deleted, noBuckets, true));
+
+        PartitionTombstone bitmap = PartitionTombstone.EMPTY.withDeletedPartition(1);
+        TableMetadata late = new TableMetadata(table, noBuckets, false, bitmap);
+        updateMetadata(
+                Collections.singletonList(late),
+                Collections.singletonList(
+                        new PartitionMetadata(10, DELETED_PARTITION_NAME, 1, noBuckets, null)));
+        pushTombstone(table, bitmap);
+        serverMetadataCache.updateTableMetadata(new TableMetadata(table, noBuckets));
+        assertThat(serverMetadataCache.getTableId(partitionedTablePath)).isEmpty();
+        assertThat(serverMetadataCache.getSnapshot().getPartitionTombstones())
+                .doesNotContainKey(10L);
+        assertThat(serverMetadataCache.getMetadataView("CLIENT", path -> true).getTable(10))
+                .isEmpty();
+    }
+
+    @Test
+    void testRejectedTableUpdatesDoNotCacheOrphanPartitions() {
+        pushTombstone(partitionTableInfo(11, 0), PartitionTombstone.EMPTY);
+        TableInfo old = partitionTableInfo(10, 0);
+        List<BucketMetadata> noBuckets = Collections.emptyList();
+        List<PartitionMetadata> partitions =
+                Collections.singletonList(
+                        new PartitionMetadata(
+                                10, "p1", 100, initialBucketMetadata.subList(0, 1), 1));
+        updateMetadata(Collections.singletonList(new TableMetadata(old, noBuckets)), partitions);
+        assertThat(serverMetadataCache.getTableId(partitionedTablePath)).hasValue(11);
+        assertThat(serverMetadataCache.getTablePath(10)).isEmpty();
+        assertPartitionsRemoved(100);
+
+        pushTable(new TableMetadata(old, noBuckets, true));
+        updateMetadata(Collections.emptyList(), partitions);
+        assertPartitionsRemoved(100);
+    }
+
+    @ParameterizedTest
     @CsvSource({"true, true", "true, false", "false, true", "false, false"})
     void testOlderMetadataPreservesCurrentGeneration(boolean fromProvider, boolean hasBaseline) {
         long replacementId = partitionTableId + 1;
@@ -1446,21 +1489,21 @@ public class TabletServerMetadataCacheTest {
         assertThat(cache.getMetadataView("CLIENT", path -> true).getTablePaths()).isEmpty();
 
         // Reusing the same path must discard the previous ID and its cached properties.
-        cache.updateTableMetadata(enabled);
+        cache.updateTableMetadata(kafkaTable(DATA1_TABLE_ID + 1, "true", initialBucketMetadata));
         cache.updateClusterMetadata(
                 new ClusterMetadata(
                         coordinatorServer,
                         aliveTableServers,
                         Collections.singletonList(
-                                kafkaTable(DATA1_TABLE_ID + 1, "false", initialBucketMetadata)),
+                                kafkaTable(DATA1_TABLE_ID + 2, "false", initialBucketMetadata)),
                         Collections.emptyList()));
-        assertThat(cache.getSnapshot().getTablePath(DATA1_TABLE_ID)).isEmpty();
+        assertThat(cache.getSnapshot().getTablePath(DATA1_TABLE_ID + 1)).isEmpty();
         MetadataView recreated = cache.getMetadataView("CLIENT", path -> true);
-        assertThat(recreated.getTable(DATA1_TABLE_ID)).isEmpty();
+        assertThat(recreated.getTable(DATA1_TABLE_ID + 1)).isEmpty();
         assertThat(recreated.getTable(DATA1_TABLE_PATH))
                 .hasValueSatisfying(
                         table -> {
-                            assertThat(table.getTableId()).isEqualTo(DATA1_TABLE_ID + 1);
+                            assertThat(table.getTableId()).isEqualTo(DATA1_TABLE_ID + 2);
                             assertThat(table.isKafkaEnabled()).isFalse();
                         });
         cache.clearTableMetadata();
