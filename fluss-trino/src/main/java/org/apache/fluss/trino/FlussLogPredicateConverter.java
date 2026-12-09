@@ -21,24 +21,18 @@ package org.apache.fluss.trino;
 
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.predicate.And;
-import org.apache.fluss.predicate.CompoundPredicate;
-import org.apache.fluss.predicate.Or;
 import org.apache.fluss.predicate.Predicate;
 import org.apache.fluss.predicate.PredicateBuilder;
 import org.apache.fluss.types.DataTypeRoot;
 import org.apache.fluss.types.RowType;
 
 import io.trino.spi.predicate.Domain;
-import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.TupleDomain;
-import io.trino.spi.predicate.ValueSet;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-
-import static org.apache.fluss.trino.FlussPredicateValues.toFlussValue;
 
 /** Converts Trino domains into conservative Arrow batch statistics predicates. */
 final class FlussLogPredicateConverter {
@@ -63,69 +57,13 @@ final class FlussLogPredicateConverter {
             DataTypeRoot root = rowType.getTypeAt(index).getTypeRoot();
             // The core BYTES comparator uses signed bytes, unlike Trino VARBINARY.
             if (root != DataTypeRoot.BYTES) {
-                convertColumn(builder, index, root, domain.simplify(threshold))
+                FlussDomainPredicateConverter.convert(
+                                builder, index, root, domain.simplify(threshold))
                         .ifPresent(conjuncts::add);
             }
         }
         return conjuncts.isEmpty()
                 ? Optional.empty()
-                : Optional.of(combine(And.INSTANCE, conjuncts));
-    }
-
-    private static Optional<Predicate> convertColumn(
-            PredicateBuilder builder, int index, DataTypeRoot root, Domain domain) {
-        ValueSet values = domain.getValues();
-        if (values.isAll() || values.isNone()) {
-            return Optional.empty();
-        }
-        if (values.isDiscreteSet()) {
-            List<Object> literals = new ArrayList<>();
-            for (Object value : values.getDiscreteSet()) {
-                Optional<Object> literal = toFlussValue(root, domain.getType(), value);
-                if (!literal.isPresent()) {
-                    return Optional.empty();
-                }
-                literals.add(literal.get());
-            }
-            return Optional.of(builder.in(index, literals));
-        }
-        if (!domain.getType().isOrderable()) {
-            return Optional.empty();
-        }
-
-        List<Predicate> disjuncts = new ArrayList<>();
-        for (Range range : values.getRanges().getOrderedRanges()) {
-            List<Predicate> bounds = new ArrayList<>(2);
-            if (!range.isLowUnbounded()) {
-                Optional<Object> low =
-                        toFlussValue(root, domain.getType(), range.getLowBoundedValue());
-                if (!low.isPresent()) {
-                    return Optional.empty();
-                }
-                bounds.add(
-                        range.isLowInclusive()
-                                ? builder.greaterOrEqual(index, low.get())
-                                : builder.greaterThan(index, low.get()));
-            }
-            if (!range.isHighUnbounded()) {
-                Optional<Object> high =
-                        toFlussValue(root, domain.getType(), range.getHighBoundedValue());
-                if (!high.isPresent()) {
-                    return Optional.empty();
-                }
-                bounds.add(
-                        range.isHighInclusive()
-                                ? builder.lessOrEqual(index, high.get())
-                                : builder.lessThan(index, high.get()));
-            }
-            disjuncts.add(PredicateBuilder.and(bounds));
-        }
-        return Optional.of(combine(Or.INSTANCE, disjuncts));
-    }
-
-    private static Predicate combine(
-            CompoundPredicate.Function function, List<Predicate> children) {
-        // Keep RPC serialization depth independent of the configured domain threshold.
-        return children.size() == 1 ? children.get(0) : new CompoundPredicate(function, children);
+                : Optional.of(FlussDomainPredicateConverter.combine(And.INSTANCE, conjuncts));
     }
 }
