@@ -99,13 +99,11 @@ CALL [catalog_name.]sys.set_cluster_configs(config_pairs => ARRAY('key1', 'value
 
 **Parameters:**
 
-- `config_pairs` (required): Array of configuration key-value pairs. Keys and values must alternate (key1, value1, key2, value2, ...). The array must be non-null, non-empty, and even in length. Null elements are rejected. Each key is trimmed and must be non-empty. Each value must be non-null and is not trimmed; an empty value is sent to the server, which rejects a value it cannot parse. Each pair returns one result row.
+- `config_pairs` (required): Array of configuration key-value pairs. Keys and values must alternate (key1, value1, key2, value2, ...). The array must be non-null, non-empty, and even in length. Null elements are rejected. Each key is trimmed and must be non-empty. Each value must be non-null and is not trimmed; an empty value is sent to the server, which rejects a value it cannot parse.
 
-**Returns:** A table with columns:
+**Returns:** One row with a single column:
 
-- `config_key`: The configuration key that was set
-- `config_value`: The value that was set
-- `result`: A message indicating the result of the operation
+- `result`: A summary of the whole call, for example `Successfully set 2 configurations: key1=value1, key2=value2.` One configuration uses the singular noun.
 
 **Example:**
 
@@ -133,12 +131,11 @@ CALL [catalog_name.]sys.reset_cluster_configs(config_keys => ARRAY('key1', 'key2
 
 **Parameters:**
 
-- `config_keys` (required): Array of configuration keys to reset to their default values. The array must be non-null and non-empty. Null elements are rejected. Each key is trimmed and must be non-empty. Each key returns one result row.
+- `config_keys` (required): Array of configuration keys to reset to their default values. The array must be non-null and non-empty. Null elements are rejected. Each key is trimmed and must be non-empty.
 
-**Returns:** A table with columns:
+**Returns:** One row with a single column:
 
-- `config_key`: The configuration key that was reset
-- `result`: A message indicating the result of the operation
+- `result`: A summary of the whole call, for example `Successfully reset 2 configurations: key1, key2.` One configuration uses the singular noun.
 
 **Example:**
 

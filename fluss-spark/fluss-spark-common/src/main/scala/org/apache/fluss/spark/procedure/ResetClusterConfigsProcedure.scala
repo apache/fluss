@@ -46,6 +46,9 @@ import org.apache.spark.unsafe.types.UTF8String
  *   - the array is non-null and non-empty
  *   - no element is null
  *   - each key is trimmed and must be non-empty
+ *
+ * The call returns one row. Its `result` column summarizes every key, for example
+ * `Successfully reset 2 configurations: key1, key2.`
  */
 class ResetClusterConfigsProcedure(tableCatalog: TableCatalog) extends BaseProcedure(tableCatalog) {
 
@@ -101,15 +104,8 @@ class ResetClusterConfigsProcedure(tableCatalog: TableCatalog) extends BaseProce
 
   private def resetConfigs(configKeys: Array[String]): Array[InternalRow] = {
     val configList = new java.util.ArrayList[AlterConfig]()
-    val results = scala.collection.mutable.ArrayBuffer[InternalRow]()
-
     for (configKey <- configKeys) {
       configList.add(new AlterConfig(configKey, null, AlterConfigOpType.DELETE))
-      results += newInternalRow(
-        UTF8String.fromString(configKey),
-        UTF8String.fromString(
-          s"Successfully deleted (reset to default) configuration '$configKey'.")
-      )
     }
 
     try {
@@ -118,7 +114,11 @@ class ResetClusterConfigsProcedure(tableCatalog: TableCatalog) extends BaseProce
       case e: Exception =>
         throw new RuntimeException(s"Failed to reset cluster config: ${e.getMessage}", e)
     }
-    results.toArray
+
+    val count = configKeys.length
+    val noun = if (count == 1) "configuration" else "configurations"
+    val keys = configKeys.mkString(", ")
+    Array(newInternalRow(UTF8String.fromString(s"Successfully reset $count $noun: $keys.")))
   }
 
   override def description(): String = {
@@ -133,10 +133,7 @@ object ResetClusterConfigsProcedure {
   )
 
   private val OUTPUT_TYPE: StructType = new StructType(
-    Array(
-      new StructField("config_key", DataTypes.StringType, nullable = false, Metadata.empty),
-      new StructField("result", DataTypes.StringType, nullable = false, Metadata.empty)
-    )
+    Array(new StructField("result", DataTypes.StringType, nullable = false, Metadata.empty))
   )
 
   def builder(): ProcedureBuilder = {

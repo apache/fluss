@@ -49,6 +49,9 @@ import org.apache.spark.unsafe.types.UTF8String
  *   - each value is non-null and is not trimmed; an empty value is sent to the server, which
  *     rejects a value it cannot parse
  *
+ * The call returns one row. Its `result` column summarizes every pair, for example
+ * `Successfully set 2 configurations: key1=value1, key2=value2.`
+ *
  * Note: Not all configurations support dynamic changes. The server will validate the change and
  * reject it if the configuration cannot be modified dynamically or if the new value is invalid.
  */
@@ -114,15 +117,8 @@ class SetClusterConfigsProcedure(tableCatalog: TableCatalog) extends BaseProcedu
 
   private def setConfigs(configPairs: Array[(String, String)]): Array[InternalRow] = {
     val configList = new java.util.ArrayList[AlterConfig]()
-    val results = scala.collection.mutable.ArrayBuffer[InternalRow]()
-
     for ((configKey, configValue) <- configPairs) {
       configList.add(new AlterConfig(configKey, configValue, AlterConfigOpType.SET))
-      results += newInternalRow(
-        UTF8String.fromString(configKey),
-        UTF8String.fromString(configValue),
-        UTF8String.fromString(s"Successfully set configuration '$configKey' to '$configValue'.")
-      )
     }
 
     try {
@@ -131,7 +127,11 @@ class SetClusterConfigsProcedure(tableCatalog: TableCatalog) extends BaseProcedu
       case e: Exception =>
         throw new RuntimeException(s"Failed to set cluster config: ${e.getMessage}", e)
     }
-    results.toArray
+
+    val count = configPairs.length
+    val noun = if (count == 1) "configuration" else "configurations"
+    val assignments = configPairs.map { case (key, value) => s"$key=$value" }.mkString(", ")
+    Array(newInternalRow(UTF8String.fromString(s"Successfully set $count $noun: $assignments.")))
   }
 
   override def description(): String = {
@@ -146,11 +146,7 @@ object SetClusterConfigsProcedure {
   )
 
   private val OUTPUT_TYPE: StructType = new StructType(
-    Array(
-      new StructField("config_key", DataTypes.StringType, nullable = false, Metadata.empty),
-      new StructField("config_value", DataTypes.StringType, nullable = false, Metadata.empty),
-      new StructField("result", DataTypes.StringType, nullable = false, Metadata.empty)
-    )
+    Array(new StructField("result", DataTypes.StringType, nullable = false, Metadata.empty))
   )
 
   def builder(): ProcedureBuilder = {

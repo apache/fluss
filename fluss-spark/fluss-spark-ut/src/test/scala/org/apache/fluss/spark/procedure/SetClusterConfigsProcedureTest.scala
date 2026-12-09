@@ -31,9 +31,9 @@ class SetClusterConfigsProcedureTest extends FlussSparkTestBase {
       .collect()
 
     assert(result.length == 1)
-    assert(result.head.getString(0) == configKey)
-    assert(result.head.getString(1) == configValue)
-    assert(result.head.getString(2).contains("Successfully"))
+    assert(result.head.schema.fieldNames.sameElements(Array("result")))
+    assert(
+      result.head.getString(0) == s"Successfully set 1 configuration: $configKey=$configValue.")
 
     // Verify the configuration was actually set
     val getResult =
@@ -56,15 +56,11 @@ class SetClusterConfigsProcedureTest extends FlussSparkTestBase {
       s"CALL $DEFAULT_CATALOG.sys.set_cluster_configs(config_pairs => array('$key1', '$value1', '$key2', '$value2'))")
       .collect()
 
-    assert(result.length == 2)
+    assert(result.length == 1)
+    assert(result.head.schema.fieldNames.sameElements(Array("result")))
     assert(
-      result.head.schema.fieldNames.sameElements(Array("config_key", "config_value", "result")))
-    assert(result(0).getString(0) == key1)
-    assert(result(0).getString(1) == value1)
-    assert(result(0).getString(2) == s"Successfully set configuration '$key1' to '$value1'.")
-    assert(result(1).getString(0) == key2)
-    assert(result(1).getString(1) == value2)
-    assert(result(1).getString(2) == s"Successfully set configuration '$key2' to '$value2'.")
+      result.head.getString(0) ==
+        s"Successfully set 2 configurations: $key1=$value1, $key2=$value2.")
   }
 
   test("set_cluster_configs: null element should fail") {
@@ -107,11 +103,8 @@ class SetClusterConfigsProcedureTest extends FlussSparkTestBase {
         s"config_pairs => array('  $configKey  ', '$configValue'))").collect()
 
     assert(trimmed.length == 1)
-    assert(trimmed.head.getString(0) == configKey)
-    assert(trimmed.head.getString(1) == configValue)
     assert(
-      trimmed.head.getString(
-        2) == s"Successfully set configuration '$configKey' to '$configValue'.")
+      trimmed.head.getString(0) == s"Successfully set 1 configuration: $configKey=$configValue.")
 
     val emptyValue = intercept[RuntimeException] {
       sql(s"CALL $DEFAULT_CATALOG.sys.set_cluster_configs(config_pairs => array('$configKey', ''))")

@@ -44,10 +44,8 @@ class ResetClusterConfigsProcedureTest extends FlussSparkTestBase {
         .collect()
 
     assert(resetResult.length == 1)
-    assert(resetResult.head.getString(0) == configKey)
-    assert(
-      resetResult.head.getString(1) ==
-        s"Successfully deleted (reset to default) configuration '$configKey'.")
+    assert(resetResult.head.schema.fieldNames.sameElements(Array("result")))
+    assert(resetResult.head.getString(0) == s"Successfully reset 1 configuration: $configKey.")
 
     // Verify it was reset (should no longer be DYNAMIC).
     // describeClusterConfigs only returns entries that exist as either static (initial)
@@ -76,14 +74,9 @@ class ResetClusterConfigsProcedureTest extends FlussSparkTestBase {
       s"CALL $DEFAULT_CATALOG.sys.reset_cluster_configs(config_keys => array('$key1', '$key2'))")
       .collect()
 
-    assert(result.length == 2)
-    assert(result.head.schema.fieldNames.sameElements(Array("config_key", "result")))
-    assert(result(0).getString(0) == key1)
-    assert(
-      result(0).getString(1) == s"Successfully deleted (reset to default) configuration '$key1'.")
-    assert(result(1).getString(0) == key2)
-    assert(
-      result(1).getString(1) == s"Successfully deleted (reset to default) configuration '$key2'.")
+    assert(result.length == 1)
+    assert(result.head.schema.fieldNames.sameElements(Array("result")))
+    assert(result.head.getString(0) == s"Successfully reset 2 configurations: $key1, $key2.")
   }
 
   test("reset_cluster_configs: null element should fail") {
