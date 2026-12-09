@@ -35,7 +35,6 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.metrics.Counter;
-import org.apache.fluss.record.BinaryValue;
 import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.record.KvRecordBatch;
 import org.apache.fluss.row.arrow.ArrowWriterPool;
@@ -113,7 +112,6 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
-import java.util.function.BiFunction;
 import java.util.function.Supplier;
 
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
@@ -236,7 +234,7 @@ public final class KvTablet {
             ChangelogImage changelogImage,
             KvKeyLayout keyLayout,
             KvValueLayout kvValueLayout,
-            ValueDecoder valueDecoder,
+            @Nullable ValueDecoder historicalLocalValueDecoder,
             AtomicLong historicalCleanupOffset,
             @Nullable RocksDBStatistics rocksDBStatistics,
             KvFlushScheduler kvFlushScheduler,
@@ -264,7 +262,7 @@ public final class KvTablet {
         this.kvStateAccessor =
                 new KvStateAccessor(kvPreWriteBuffer, rocksDBKv, historicalPartition, keyLayout);
         this.kvValueLayout = kvValueLayout;
-        BiFunction<byte[], byte[], BinaryValue> localValueDecoder;
+        KvStateValueDecoder localValueDecoder;
         if (projectedValueCodec == null) {
             ValueEncoder valueEncoder =
                     rowTtlTimestampProvider == null
@@ -272,7 +270,7 @@ public final class KvTablet {
                             : ValueEncoder.forLayout(kvValueLayout, rowTtlTimestampProvider);
             KvValueReader fullRowReader = KvValueReader.fullRow(kvValueLayout);
             this.valueReaderFactory = () -> fullRowReader;
-            localValueDecoder = (key, value) -> valueDecoder.decodeValue(value);
+            localValueDecoder = (key, value) -> historicalLocalValueDecoder.decodeValue(value);
             this.stateValueEncoder =
                     historicalPartition
                             ? valueEncoder::encodeValue
@@ -301,7 +299,7 @@ public final class KvTablet {
                         changelogImage,
                         autoIncrementManager,
                         stateValueEncoder,
-                        valueDecoder,
+                        historicalLocalValueDecoder,
                         localValueDecoder,
                         rowTtlTimestampProvider,
                         clock,
@@ -547,7 +545,10 @@ public final class KvTablet {
                         ? RowTtlTimestampProvider.create(
                                 tableConfig, schemaGetter, ZoneId.systemDefault())
                         : null;
-        ValueDecoder valueDecoder = new ValueDecoder(schemaGetter, kvFormat, kvValueLayout);
+        ValueDecoder historicalLocalValueDecoder =
+                projectedValueCodec == null
+                        ? new ValueDecoder(schemaGetter, kvFormat, kvValueLayout)
+                        : null;
         AtomicLong historicalCleanupOffset = new AtomicLong(0L);
         @Nullable
         AbstractCompactionFilterFactory<? extends AbstractCompactionFilter<?>>
@@ -602,7 +603,7 @@ public final class KvTablet {
                 changelogImage,
                 tableConfig.getKvKeyLayout(),
                 kvValueLayout,
-                valueDecoder,
+                historicalLocalValueDecoder,
                 historicalCleanupOffset,
                 rocksDBStatistics,
                 kvFlushScheduler,
@@ -1436,50 +1437,41 @@ public final class KvTablet {
     /** Returns the prefix matches subject to the candidate limit. */
     public List<ByteArraySlice> prefixLookup(byte[] prefixKey, int maxCandidates)
             throws IOException {
-        return scanPrefix(prefixKey, null, maxCandidates);
-    }
-
-    private List<ByteArraySlice> scanPrefix(
-            byte[] prefixKey, @Nullable Integer limit, int maxCandidates) throws IOException {
-        try (RocksDBKv.PrefixLookup lookup =
-                inReadLock(
-                        kvLock,
-                        () -> {
-                            if (isClosed) {
-                                throw new IOException("KV tablet is closing: " + tableBucket);
-                            }
-                            return rocksDBKv.openPrefixLookup(prefixKey);
-                        })) {
+        try (RocksDBKv.PrefixLookup lookup = openPrefixLookup(prefixKey)) {
             KvValueReader reader = valueReaderFactory.get();
             List<ByteArraySlice> results = new ArrayList<>();
             lookup.forEach(
-                    limit,
-                    maxCandidates,
-                    reader.requiresKey(),
-                    (key, value) -> results.add(reader.response(key, value)));
+                    maxCandidates, (key, value) -> results.add(reader.readValueBody(key, value)));
             return results;
         }
     }
 
     public List<ByteArraySlice> limitScan(int limit) throws IOException {
-        if (valueReaderFactory.get().requiresKey()) {
-            return scanPrefix(new byte[0], limit, 0);
+        try (RocksDBKv.PrefixLookup lookup = openPrefixLookup(new byte[0])) {
+            KvValueReader reader = valueReaderFactory.get();
+            List<ByteArraySlice> results = new ArrayList<>();
+            lookup.forEachUpTo(
+                    limit, (key, value) -> results.add(reader.readValueBody(key, value)));
+            return results;
         }
+    }
+
+    private RocksDBKv.PrefixLookup openPrefixLookup(byte[] prefixKey) throws IOException {
         return inReadLock(
                 kvLock,
                 () -> {
-                    rocksDBKv.checkIfRocksDBClosed();
-                    return toValueBodySlices(
-                            null, rocksDBKv.limitScan(limit, keyLayout.dataUpperBound()));
+                    if (isClosed) {
+                        throw new IOException("KV tablet is closing: " + tableBucket);
+                    }
+                    return rocksDBKv.openPrefixLookup(prefixKey);
                 });
     }
 
-    private List<ByteArraySlice> toValueBodySlices(
-            @Nullable List<byte[]> keys, List<byte[]> values) {
+    private List<ByteArraySlice> toValueBodySlices(List<byte[]> keys, List<byte[]> values) {
         KvValueReader reader = valueReaderFactory.get();
         List<ByteArraySlice> valueBodySlices = new ArrayList<>(values.size());
         for (int i = 0; i < values.size(); i++) {
-            valueBodySlices.add(reader.response(keys == null ? null : keys.get(i), values.get(i)));
+            valueBodySlices.add(reader.readValueBody(keys.get(i), values.get(i)));
         }
         return valueBodySlices;
     }

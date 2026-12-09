@@ -34,7 +34,6 @@ import org.apache.fluss.server.metrics.group.TestingMetricGroups;
 import org.junit.jupiter.api.Test;
 
 import java.nio.ByteBuffer;
-import java.util.function.BiFunction;
 import java.util.function.Supplier;
 
 import static org.apache.fluss.record.TestData.DATA1_ROW_TYPE;
@@ -61,7 +60,7 @@ class KvStateAccessorTest {
                     new TestingSchemaGetter(DEFAULT_SCHEMA_ID, DATA1_SCHEMA),
                     KvFormat.COMPACTED,
                     KvValueLayout.TAGGED);
-    private final BiFunction<byte[], byte[], BinaryValue> localValueDecoder =
+    private final KvStateValueDecoder localValueDecoder =
             (key, value) -> valueDecoder.decodeValue(value);
     private final Key key = stateAccessor.encodeKey(new byte[] {1}, "20240107");
 

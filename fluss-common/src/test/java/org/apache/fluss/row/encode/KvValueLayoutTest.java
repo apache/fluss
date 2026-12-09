@@ -17,7 +17,9 @@
 
 package org.apache.fluss.row.encode;
 
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.memory.MemorySegment;
+import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaInfo;
@@ -32,6 +34,7 @@ import org.apache.fluss.utils.ByteArraySlice;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Collections;
@@ -132,6 +135,39 @@ class KvValueLayoutTest {
                         (byte) 0x08,
                         (byte) 0x34,
                         (byte) 0x12);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "false, COMPACTED, false, primary key",
+        "true, INDEXED, false, COMPACTED",
+        "true, COMPACTED, true, lake"
+    })
+    void testKeyExcludedTableRequirements(
+            boolean primaryKey, KvFormat format, boolean lake, String message) {
+        TableDescriptor.Builder descriptor =
+                TableDescriptor.builder()
+                        .schema(primaryKey ? DATA1_SCHEMA_PK : DATA1_SCHEMA)
+                        .distributedBy(1)
+                        .property(ConfigOptions.TABLE_KV_FORMAT, format);
+        if (lake) {
+            descriptor.property(ConfigOptions.TABLE_DATALAKE_FORMAT, DataLakeFormat.PAIMON);
+        }
+        TableInfo info =
+                TableInfo.of(
+                        TablePath.of("db", "table"),
+                        1L,
+                        1,
+                        descriptor.build(),
+                        "/tmp/fluss",
+                        0L,
+                        0L);
+        assertThatThrownBy(
+                        () ->
+                                new KeyExcludedValueCodec(
+                                        info, new TestingSchemaGetter(1, info.getSchema())))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(message);
     }
 
     @ParameterizedTest

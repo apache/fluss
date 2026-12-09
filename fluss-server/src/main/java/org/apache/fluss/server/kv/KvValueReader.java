@@ -25,51 +25,52 @@ import org.apache.fluss.row.encode.ValueEncoder;
 import org.apache.fluss.utils.ByteArraySlice;
 
 import javax.annotation.Nullable;
+import javax.annotation.concurrent.NotThreadSafe;
+
+import java.util.function.Supplier;
 
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /** Converts stored KV entries to complete logical rows for one read session. */
 @Internal
-public interface KvValueReader {
-    /** Whether this reader needs the physical key to reconstruct a complete row. */
-    boolean requiresKey();
+@NotThreadSafe
+public final class KvValueReader {
+    private final KvValueLayout layout;
+    @Nullable private final KeyExcludedValueCodec.Decoder decoder;
 
-    /** Returns owned reconstructed response bytes or a slice of stored full-row bytes. */
-    @Nullable
-    ByteArraySlice response(@Nullable byte[] encodedPhysicalKey, @Nullable byte[] storedValue);
-
-    /** A stateless reader for values that already contain the complete row. */
-    static KvValueReader fullRow(KvValueLayout layout) {
-        return new KvValueReader() {
-            @Override
-            public boolean requiresKey() {
-                return false;
-            }
-
-            @Override
-            public ByteArraySlice response(@Nullable byte[] key, @Nullable byte[] value) {
-                return layout.toValueBodySlice(value);
-            }
-        };
+    private KvValueReader(KvValueLayout layout, @Nullable KeyExcludedValueCodec.Decoder decoder) {
+        this.layout = layout;
+        this.decoder = decoder;
     }
 
-    /** A session reader for values whose key fields must be restored. */
-    static KvValueReader keyExcluded(KeyExcludedValueCodec.Decoder decoder) {
-        return new KvValueReader() {
-            @Override
-            public boolean requiresKey() {
-                return true;
-            }
+    /** Creates a reader for values that already contain the complete row. */
+    public static KvValueReader fullRow(KvValueLayout layout) {
+        return new KvValueReader(layout, null);
+    }
 
-            @Override
-            public ByteArraySlice response(@Nullable byte[] key, @Nullable byte[] value) {
-                if (value == null) {
-                    return null;
-                }
-                BinaryValue restored = decoder.decode(checkNotNull(key), value);
-                return ByteArraySlice.wrap(
-                        ValueEncoder.encodeValue(restored.schemaId, restored.row));
-            }
-        };
+    /** Creates a session reader for values whose key fields must be restored. */
+    public static KvValueReader keyExcluded(KeyExcludedValueCodec.Decoder decoder) {
+        return new KvValueReader(KvValueLayout.PLAIN, decoder);
+    }
+
+    /** Reads owned reconstructed bytes or a slice of stored full-row bytes. */
+    @Nullable
+    public ByteArraySlice readValueBody(
+            @Nullable byte[] encodedPhysicalKey, @Nullable byte[] storedValue) {
+        if (storedValue == null) {
+            return null;
+        }
+        if (decoder == null) {
+            return layout.toValueBodySlice(storedValue);
+        }
+        BinaryValue restored = decoder.decode(checkNotNull(encodedPhysicalKey), storedValue);
+        return ByteArraySlice.wrap(ValueEncoder.encodeValue(restored.schemaId, restored.row));
+    }
+
+    /** Reads a value body, fetching its key only when reconstruction needs it. */
+    @Nullable
+    public ByteArraySlice readValueBody(
+            Supplier<byte[]> keySupplier, @Nullable byte[] storedValue) {
+        return readValueBody(decoder == null ? null : keySupplier.get(), storedValue);
     }
 }

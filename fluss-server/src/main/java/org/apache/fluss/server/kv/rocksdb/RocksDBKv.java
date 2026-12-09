@@ -52,6 +52,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
@@ -365,24 +366,23 @@ public class RocksDBKv implements AutoCloseable {
          */
         public List<byte[]> readAll(int maxCandidates) throws IOException {
             List<byte[]> values = new ArrayList<>();
-            forEach(null, maxCandidates, false, (key, value) -> values.add(value));
+            forEach(maxCandidates, (key, value) -> values.add(value));
             return values;
         }
 
-        /**
-         * Visits values and, when requested, keys from the fixed view.
-         *
-         * @param limit maximum rows to visit without advancing further, or null for the entire
-         *     prefix
-         * @param maxCandidates maximum candidates before reporting overflow, or 0 for no bound
-         */
-        public void forEach(
-                @Nullable Integer limit,
-                int maxCandidates,
-                boolean includeKey,
-                KeyValueConsumer consumer)
-                throws IOException {
+        /** Visits every matching entry, failing if a nonzero candidate limit is exceeded. */
+        public void forEach(int maxCandidates, EntryConsumer consumer) throws IOException {
             checkArgument(maxCandidates >= 0, "maxCandidates must be nonnegative.");
+            iterate(null, maxCandidates, consumer);
+        }
+
+        /** Visits at most the requested number of entries without advancing past them. */
+        public void forEachUpTo(int limit, EntryConsumer consumer) throws IOException {
+            iterate(limit, 0, consumer);
+        }
+
+        private void iterate(@Nullable Integer limit, int maxCandidates, EntryConsumer consumer)
+                throws IOException {
             if (closed) {
                 throw new IOException("Prefix lookup is closed.");
             }
@@ -392,6 +392,7 @@ public class RocksDBKv implements AutoCloseable {
             try {
                 iterator.seek(prefixKey);
                 int count = 0;
+                Supplier<byte[]> keySupplier = iterator::key;
                 while (iterator.isValid() && (limit == null || count < limit)) {
                     if (maxCandidates > 0 && count == maxCandidates) {
                         throw new LookupLimitExceededException(
@@ -399,7 +400,7 @@ public class RocksDBKv implements AutoCloseable {
                                         + maxCandidates
                                         + " was exceeded.");
                     }
-                    consumer.accept(includeKey ? iterator.key() : null, iterator.value());
+                    consumer.accept(keySupplier, iterator.value());
                     count++;
                     if (limit == null || count < limit) {
                         iterator.next();
@@ -415,9 +416,9 @@ public class RocksDBKv implements AutoCloseable {
 
         /** Consumes a stored key and value pair during a prefix lookup. */
         @FunctionalInterface
-        public interface KeyValueConsumer {
-            /** Processes the current stored key and value. */
-            void accept(@Nullable byte[] key, byte[] value) throws IOException;
+        public interface EntryConsumer {
+            /** Processes the current value; its key supplier is valid only during this callback. */
+            void accept(Supplier<byte[]> keySupplier, byte[] value) throws IOException;
         }
 
         @Override

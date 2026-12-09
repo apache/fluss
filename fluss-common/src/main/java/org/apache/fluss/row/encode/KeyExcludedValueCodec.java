@@ -19,6 +19,7 @@ package org.apache.fluss.row.encode;
 
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.memory.MemorySegment;
+import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.record.BinaryValue;
@@ -43,7 +44,7 @@ import java.util.function.ToLongFunction;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
-/** Schema plans shared by readers of a table whose stored values omit physical key fields. */
+/** Immutable per-schema plans shared by a table's key-excluded value encoders and decoders. */
 @Internal
 public final class KeyExcludedValueCodec {
     private final SchemaGetter schemaGetter;
@@ -56,6 +57,13 @@ public final class KeyExcludedValueCodec {
                 schemaGetter,
                 KvValueLayout.fromTableConfig(tableInfo.getTableConfig()),
                 tableInfo.getPhysicalPrimaryKeys());
+        checkArgument(tableInfo.hasPrimaryKey(), "KEY_EXCLUDED requires a primary key.");
+        checkArgument(
+                tableInfo.getTableConfig().getKvFormat() == KvFormat.COMPACTED,
+                "KEY_EXCLUDED requires COMPACTED values.");
+        checkArgument(
+                !tableInfo.getTableConfig().getDataLakeFormat().isPresent(),
+                "KEY_EXCLUDED does not support lake tables.");
     }
 
     public KeyExcludedValueCodec(

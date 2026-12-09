@@ -136,9 +136,7 @@ public class ScannerContext implements Closeable {
      * ensure {@link #isValid()} is {@code true}.
      */
     public void appendCurrentValue(DefaultValueRecordBatch.Builder builder) throws IOException {
-        ByteArraySlice slice =
-                valueReader.response(
-                        valueReader.requiresKey() ? iterator.key() : null, iterator.value());
+        ByteArraySlice slice = valueReader.readValueBody(iterator::key, iterator.value());
         builder.append(slice.array(), slice.offset(), slice.length());
     }
 

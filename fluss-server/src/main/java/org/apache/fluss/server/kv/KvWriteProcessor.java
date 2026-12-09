@@ -73,7 +73,8 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.function.BiFunction;
+
+import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
@@ -116,8 +117,8 @@ public final class KvWriteProcessor {
     private final ChangelogImage changelogImage;
     private final AutoIncrementManager autoIncrementManager;
     private final KvStateValueEncoder stateValueEncoder;
-    private final ValueDecoder valueDecoder;
-    private final BiFunction<byte[], byte[], BinaryValue> localValueDecoder;
+    @Nullable private final ValueDecoder historicalLocalValueDecoder;
+    private final KvStateValueDecoder localValueDecoder;
     private final ValueDecoder lakeValueDecoder;
     @Nullable private final RowTtlTimestampProvider rowTtlTimestampProvider;
     private final Clock clock;
@@ -137,8 +138,8 @@ public final class KvWriteProcessor {
             ChangelogImage changelogImage,
             AutoIncrementManager autoIncrementManager,
             KvStateValueEncoder stateValueEncoder,
-            ValueDecoder valueDecoder,
-            BiFunction<byte[], byte[], BinaryValue> localValueDecoder,
+            @Nullable ValueDecoder historicalLocalValueDecoder,
+            KvStateValueDecoder localValueDecoder,
             @Nullable RowTtlTimestampProvider rowTtlTimestampProvider,
             Clock clock,
             boolean skipUnchangedUpsert,
@@ -159,7 +160,7 @@ public final class KvWriteProcessor {
         this.changelogImage = changelogImage;
         this.autoIncrementManager = autoIncrementManager;
         this.stateValueEncoder = stateValueEncoder;
-        this.valueDecoder = valueDecoder;
+        this.historicalLocalValueDecoder = historicalLocalValueDecoder;
         this.localValueDecoder = localValueDecoder;
         this.lakeValueDecoder = new ValueDecoder(schemaGetter, kvFormat, KvValueLayout.PLAIN);
         this.rowTtlTimestampProvider = rowTtlTimestampProvider;
@@ -280,7 +281,8 @@ public final class KvWriteProcessor {
         WriteContext writeContext = createWriteContext(kvRecords, targetColumns, mergeMode);
 
         LocalValueLookupResult localLookupResult =
-                new LocalValueLookupResult(valueDecoder, lakeValueDecoder);
+                new LocalValueLookupResult(
+                        checkNotNull(historicalLocalValueDecoder), lakeValueDecoder);
         Set<ByteArrayWrapper> probedKeys = new HashSet<>();
         KvRecordBatch.ReadContext readContext =
                 KvRecordReadContext.createReadContext(kvFormat, schemaGetter);

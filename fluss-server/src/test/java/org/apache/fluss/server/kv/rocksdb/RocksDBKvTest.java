@@ -250,12 +250,12 @@ class RocksDBKvTest {
                     assertThat(lookup.readAll())
                             .containsExactly(new byte[] {5}, new byte[] {3}, new byte[] {4});
                     List<byte[]> keys = new ArrayList<>();
-                    lookup.forEach(4, 0, true, (key, value) -> keys.add(key));
+                    lookup.forEachUpTo(4, (key, value) -> keys.add(key.get()));
                     assertThat(keys).containsExactly(key1, key3, key4);
                 }
                 try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(new byte[0])) {
                     List<byte[]> values = new ArrayList<>();
-                    lookup.forEach(4, 0, true, (key, value) -> values.add(value));
+                    lookup.forEachUpTo(4, (key, value) -> values.add(value));
                     assertThat(values)
                             .containsExactly(
                                     new byte[] {5}, new byte[] {3}, new byte[] {4}, new byte[] {9});

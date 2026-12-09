@@ -28,7 +28,6 @@ import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.InvalidTableException;
-import org.apache.fluss.exception.LookupLimitExceededException;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PartitionInfo;
@@ -252,16 +251,12 @@ class TableKvScanITCase extends ClientToServerITCaseBase {
             KvTablet recoveredTablet = replica.getKvTablet();
             assertThat(recoveredTablet.prefixLookup(key).get(0).toByteArray())
                     .isEqualTo(expectedUpdated);
-            assertThatThrownBy(() -> recoveredTablet.prefixLookup(new byte[0], 1))
-                    .isInstanceOf(LookupLimitExceededException.class);
-            assertThat(recoveredTablet.prefixLookup(new byte[0], 2))
-                    .extracting(ByteArraySlice::toByteArray)
-                    .containsExactly(expectedUpdated, expectedRetained);
             assertThat(recoveredTablet.limitScan(2))
                     .extracting(ByteArraySlice::toByteArray)
                     .containsExactly(expectedUpdated, expectedRetained);
             try (BatchScanner scanner = table.newScan().createBatchScanner(bucket)) {
                 List<InternalRow> firstPage = drainOnePoll(scanner);
+                // Reading the next page must not overwrite rows from the previous decode buffer.
                 assertThat(drainOnePoll(scanner))
                         .singleElement()
                         .satisfies(

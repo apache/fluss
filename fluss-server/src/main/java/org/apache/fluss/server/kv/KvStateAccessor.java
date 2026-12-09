@@ -33,7 +33,6 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.util.function.BiFunction;
 import java.util.function.Supplier;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -119,7 +118,7 @@ public final class KvStateAccessor {
     @Nullable
     public BinaryValue lookup(
             Key storageKey,
-            BiFunction<byte[], byte[], BinaryValue> valueDecoder,
+            KvStateValueDecoder valueDecoder,
             @Nullable Supplier<BinaryValue> fallbackLookup)
             throws IOException {
         KvStateLookupResult localResult = lookupPreWriteBuffer(storageKey);
@@ -130,7 +129,7 @@ public final class KvStateAccessor {
             localResult = lookupRocksDB(storageKey);
         }
         return localResult.isPresent()
-                ? valueDecoder.apply(storageKey.get(), localResult.value())
+                ? valueDecoder.decode(storageKey.get(), localResult.value())
                 : null;
     }
 
