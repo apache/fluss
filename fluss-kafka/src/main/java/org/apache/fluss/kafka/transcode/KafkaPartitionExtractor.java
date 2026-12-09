@@ -17,21 +17,18 @@
 
 package org.apache.fluss.kafka.transcode;
 
-import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.Record;
-import org.apache.fluss.metadata.kafka.partition.KafkaPartitionSource;
-import org.apache.fluss.metadata.kafka.partition.KafkaPartitionSource.ConversionKind;
-import org.apache.fluss.metadata.kafka.partition.KafkaPartitionSource.SourceKind;
+import org.apache.fluss.metadata.kafka.partition.KafkaPartitionExpression;
+import org.apache.fluss.metadata.kafka.partition.KafkaPartitionExpression.ConversionKind;
+import org.apache.fluss.metadata.kafka.partition.KafkaPartitionFunction.Evaluator;
+import org.apache.fluss.metadata.kafka.partition.KafkaRecordEvalContext;
 import org.apache.fluss.row.GenericRow;
-import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.TimestampLtz;
 import org.apache.fluss.row.TimestampNtz;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypeChecks;
 import org.apache.fluss.types.DataTypeRoot;
-import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.PartitionUtils;
 
-import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
 
 import java.time.LocalDate;
@@ -50,59 +47,25 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
 final class KafkaPartitionExtractor {
     private final String column;
     private final int position;
-    private final SourceKind sourceKind;
-    private final InternalRow.FieldGetter[] getters;
+    private final Evaluator evaluator;
     private final Function<Object, Object> convert;
 
     KafkaPartitionExtractor(
-            String column, int position, KafkaPartitionSource source, RowType rowType) {
+            String column, int position, KafkaPartitionExpression expression, DataType target) {
         this.column = column;
         this.position = position;
-        this.sourceKind = source.kind();
-        int[] indices = source.fieldIndices();
-        this.getters = new InternalRow.FieldGetter[indices.length];
-        DataType type = rowType;
-        for (int i = 0; i < indices.length; i++) {
-            type = ((RowType) type).getTypeAt(indices[i]);
-            getters[i] = InternalRow.createFieldGetter(type, indices[i]);
-        }
-        this.convert = converter(source.conversion(), rowType.getTypeAt(position));
+        this.evaluator = expression.compile();
+        this.convert = converter(expression.conversion(column, target), target);
     }
 
-    void setField(GenericRow row, Record record, int kafkaPartitionId, long ingestionTime) {
+    void setField(GenericRow row, KafkaRecordEvalContext context) {
         try {
             Object value =
-                    checkNotNull(
-                            read(row, record, kafkaPartitionId, ingestionTime),
-                            "Partition source returned null.");
+                    checkNotNull(evaluator.eval(context), "Partition expression returned null.");
             row.setField(position, convert.apply(value));
         } catch (RuntimeException e) {
             throw new KafkaRecordEncodingException(
                     "Invalid Kafka partition column '" + column + "': " + e.getMessage(), e);
-        }
-    }
-
-    private @Nullable Object read(
-            GenericRow row, Record record, int kafkaPartitionId, long ingestionTime) {
-        switch (sourceKind) {
-            case METADATA_TIMESTAMP:
-                return record.hasTimestamp() ? record.timestamp() : null;
-            case METADATA_PARTITION:
-                return kafkaPartitionId;
-            case METADATA_INGESTION_TIME:
-                return ingestionTime;
-            case ROW_FIELD:
-                Object value = row;
-                for (InternalRow.FieldGetter getter : getters) {
-                    if (value == null) {
-                        return null;
-                    }
-                    value = getter.getFieldOrNull((InternalRow) value);
-                }
-                return value;
-            default:
-                throw new IllegalArgumentException(
-                        "Unsupported Kafka partition source: " + sourceKind);
         }
     }
 

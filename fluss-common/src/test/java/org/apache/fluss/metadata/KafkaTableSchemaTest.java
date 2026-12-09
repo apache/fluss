@@ -22,10 +22,10 @@ import org.apache.fluss.config.KafkaKeyConversionType;
 import org.apache.fluss.config.KafkaValueConversionLayout;
 import org.apache.fluss.config.KafkaValueConversionType;
 import org.apache.fluss.exception.InvalidTableException;
-import org.apache.fluss.metadata.kafka.partition.KafkaPartitionSource;
-import org.apache.fluss.metadata.kafka.partition.KafkaPartitionSource.ConversionKind;
+import org.apache.fluss.metadata.kafka.partition.KafkaPartitionExpression;
+import org.apache.fluss.metadata.kafka.partition.KafkaPartitionExpression.ConversionKind;
+import org.apache.fluss.metadata.kafka.partition.KafkaPartitionFunctionRegistry;
 import org.apache.fluss.types.DataType;
-import org.apache.fluss.types.DataTypeRoot;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
 
@@ -34,6 +34,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.Collections;
 
@@ -627,8 +628,9 @@ class KafkaTableSchemaTest {
     @CsvSource({
         "day, id, Expected table.kafka.partition.<column>.value",
         "id.value, day, non-partition column",
-        "day.value, upper(id), Expected a Kafka partition field reference",
+        "day.value, upper(id), Expected STRING argument",
         "day.value, missing, Unknown field",
+        "day.value, id.missing, Expected ROW",
         "day.value, day, Cannot reference partition column",
         "region.value, metadata.timestamp, Cannot assign"
     })
@@ -643,56 +645,45 @@ class KafkaTableSchemaTest {
 
     @Test
     void testNullPartitionSource() {
-        RowType rowType = DataTypes.ROW(DataTypes.FIELD("p", DataTypes.INT()));
-        assertThatThrownBy(
-                        () ->
-                                KafkaPartitionSource.resolve(
-                                        null, rowType, Collections.singletonList("p"), "p"))
+        assertThatThrownBy(() -> resolveConversion(null, DataTypes.INT()))
                 .isInstanceOf(InvalidTableException.class)
-                .hasMessageContaining("partition field reference");
+                .hasMessageContaining("partition expression");
     }
 
     @Test
     void testIntegerPartitionAssignments() {
+        assertThat(resolveConversion("i", DataTypes.BIGINT()))
+                .isEqualTo(ConversionKind.INTEGER_TO_BIGINT);
+        assertThat(resolveConversion("metadata.partition", DataTypes.STRING()))
+                .isEqualTo(ConversionKind.PARTITION_TEXT);
+        for (String source :
+                Arrays.asList("i", "l", "metadata.timestamp", "metadata.ingestion_time")) {
+            assertThat(resolveConversion(source, DataTypes.TIMESTAMP_LTZ(3)))
+                    .isEqualTo(ConversionKind.EPOCH_MILLIS_TO_TIMESTAMP_LTZ);
+        }
+        for (DataType target : Arrays.asList(DataTypes.INT(), DataTypes.STRING())) {
+            assertThatThrownBy(() -> resolveConversion("l", target))
+                    .isInstanceOf(InvalidTableException.class)
+                    .hasMessageContaining("Cannot assign");
+        }
+    }
+
+    private static ConversionKind resolveConversion(String source, DataType target) {
         RowType rowType =
                 DataTypes.ROW(
                         DataTypes.FIELD("i", DataTypes.INT()),
                         DataTypes.FIELD("l", DataTypes.BIGINT()),
-                        DataTypes.FIELD("s", DataTypes.STRING()),
-                        DataTypes.FIELD("ts", DataTypes.TIMESTAMP_LTZ(3)));
-        KafkaPartitionSource widened =
-                KafkaPartitionSource.resolve("i", rowType, Collections.singletonList("l"), "l");
-        assertThat(widened.fieldPath()).isEqualTo("i");
-        assertThat(widened.fieldIndices()).containsExactly(0);
-        assertThat(widened.sourceType()).isEqualTo(DataTypeRoot.INTEGER);
-        assertThat(widened.conversion()).isEqualTo(ConversionKind.INTEGER_TO_BIGINT);
-        assertThat(
-                        KafkaPartitionSource.resolve(
-                                        "metadata.partition",
-                                        rowType,
-                                        Collections.singletonList("s"),
-                                        "s")
-                                .conversion())
-                .isEqualTo(ConversionKind.PARTITION_TEXT);
-        for (String source :
-                Arrays.asList("i", "l", "metadata.timestamp", "metadata.ingestion_time")) {
-            assertThat(
-                            KafkaPartitionSource.resolve(
-                                            source, rowType, Collections.singletonList("ts"), "ts")
-                                    .conversion())
-                    .isEqualTo(ConversionKind.EPOCH_MILLIS_TO_TIMESTAMP_LTZ);
-        }
-        for (String column : Arrays.asList("i", "s")) {
-            assertThatThrownBy(
-                            () ->
-                                    KafkaPartitionSource.resolve(
-                                            "l",
-                                            rowType,
-                                            Collections.singletonList(column),
-                                            column))
-                    .isInstanceOf(InvalidTableException.class)
-                    .hasMessageContaining("Cannot assign");
-        }
+                        DataTypes.FIELD("p", target));
+        KafkaPartitionExpression expression =
+                new KafkaPartitionFunctionRegistry()
+                        .resolve(
+                                Collections.singletonMap("p", source),
+                                Collections.singletonList("p"),
+                                rowType,
+                                KafkaValueConversionType.PARSE_JSON,
+                                ZoneOffset.UTC)
+                        .get("p");
+        return expression.conversion("p", target);
     }
 
     @Test

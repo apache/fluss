@@ -43,11 +43,14 @@ final class KafkaTopicWritePlan {
         topicSchema
                 .partitionMappings()
                 .forEach(
-                        (column, source) -> {
+                        (column, expression) -> {
                             int position = topicSchema.rowType().getFieldIndex(column);
                             extractors.add(
                                     new KafkaPartitionExtractor(
-                                            column, position, source, topicSchema.rowType()));
+                                            column,
+                                            position,
+                                            expression,
+                                            topicSchema.rowType().getTypeAt(position)));
                         });
         this.rowAssembler = new KafkaRowAssembler(topicSchema, valueDecoder, extractors);
     }

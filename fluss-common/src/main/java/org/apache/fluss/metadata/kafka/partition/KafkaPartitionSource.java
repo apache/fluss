@@ -17,8 +17,9 @@
 
 package org.apache.fluss.metadata.kafka.partition;
 
-import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.exception.InvalidTableException;
+import org.apache.fluss.row.BinaryString;
+import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypeRoot;
 import org.apache.fluss.types.RowType;
@@ -26,218 +27,90 @@ import org.apache.fluss.utils.PartitionUtils;
 
 import javax.annotation.Nullable;
 
-import java.util.Arrays;
 import java.util.List;
-import java.util.Objects;
-import java.util.regex.Pattern;
+import java.util.function.Function;
 
 /** A scalar field bound to a Kafka record or an assembled table row at schema resolution time. */
-@Internal
-public final class KafkaPartitionSource {
-    private static final String IDENTIFIER = "[\\p{L}_][\\p{L}\\p{Nd}_]*";
-    private static final Pattern FIELD_PATH =
-            Pattern.compile(IDENTIFIER + "(?:\\s*\\.\\s*" + IDENTIFIER + ")*");
-
-    /** Location of the scalar value in the Kafka record or the assembled table row. */
-    public enum SourceKind {
-        /** Record timestamp in epoch milliseconds, when present. */
-        METADATA_TIMESTAMP,
-        /** Logical Kafka partition addressed by the producer. */
-        METADATA_PARTITION,
-        /** Ingress broker time in epoch milliseconds for this batch. */
-        METADATA_INGESTION_TIME,
-        /** Field selected by index from the assembled row. */
-        ROW_FIELD
-    }
-
-    /** Assignment to apply before enforcing the target's width or temporal precision. */
-    public enum ConversionKind {
-        /** Use the source's internal value directly. */
-        IDENTITY,
-        /** Parse the source's text using the target's partition format. */
-        PARTITION_TEXT,
-        /** Widen a signed 32-bit integer to a signed 64-bit integer. */
-        INTEGER_TO_BIGINT,
-        /** Interpret an integer value as an instant in epoch milliseconds. */
-        EPOCH_MILLIS_TO_TIMESTAMP_LTZ
-    }
-
-    private final String fieldPath;
-    private final SourceKind kind;
-    private final int[] fieldIndices;
-    private final DataTypeRoot sourceType;
-    private final ConversionKind conversion;
+final class KafkaPartitionSource {
+    final String name;
+    final DataTypeRoot type;
+    private final Function<KafkaRecordEvalContext, Object> reader;
 
     private KafkaPartitionSource(
-            String fieldPath,
-            SourceKind kind,
-            int[] fieldIndices,
-            DataTypeRoot sourceType,
-            ConversionKind conversion) {
-        this.fieldPath = fieldPath;
-        this.kind = kind;
-        this.fieldIndices = fieldIndices;
-        this.sourceType = sourceType;
-        this.conversion = conversion;
+            String name, DataTypeRoot type, Function<KafkaRecordEvalContext, Object> reader) {
+        this.name = name;
+        this.type = type;
+        this.reader = reader;
     }
 
-    /** Resolves a field reference and checks that it can populate the target partition column. */
-    public static KafkaPartitionSource resolve(
-            @Nullable String reference,
-            RowType rowType,
-            List<String> partitionKeys,
-            String column) {
-        if (reference == null || !FIELD_PATH.matcher(reference.trim()).matches()) {
-            throw new InvalidTableException(
-                    "Expected a Kafka partition field reference, found '" + reference + "'.");
-        }
-        String[] fields = reference.trim().split("\\s*\\.\\s*");
-        String path = String.join(".", fields);
-        SourceKind kind;
-        DataTypeRoot source;
-        int[] indices = new int[0];
-        switch (path) {
+    @Nullable
+    static KafkaPartitionSource metadataSource(String name) {
+        switch (name) {
             case "metadata.timestamp":
-                kind = SourceKind.METADATA_TIMESTAMP;
-                source = DataTypeRoot.BIGINT;
-                break;
+                return new KafkaPartitionSource(
+                        name, DataTypeRoot.BIGINT, KafkaRecordEvalContext::timestamp);
             case "metadata.partition":
-                kind = SourceKind.METADATA_PARTITION;
-                source = DataTypeRoot.INTEGER;
-                break;
+                return new KafkaPartitionSource(
+                        name, DataTypeRoot.INTEGER, KafkaRecordEvalContext::partition);
             case "metadata.ingestion_time":
-                kind = SourceKind.METADATA_INGESTION_TIME;
-                source = DataTypeRoot.BIGINT;
-                break;
-            default:
-                kind = SourceKind.ROW_FIELD;
-                indices = new int[fields.length];
-                source = resolveRowField(path, fields, rowType, partitionKeys, indices);
-        }
-        DataType target = rowType.getTypeAt(rowType.getFieldIndex(column));
-        ConversionKind conversion = assignment(source, target.getTypeRoot());
-        if (conversion == null) {
-            throw new InvalidTableException(
-                    "Cannot assign Kafka partition source '"
-                            + path
-                            + "' of type "
-                            + source
-                            + " to column '"
-                            + column
-                            + "' of type "
-                            + target
-                            + ".");
-        }
-        return new KafkaPartitionSource(path, kind, indices, source, conversion);
-    }
-
-    private static DataTypeRoot resolveRowField(
-            String name,
-            String[] fields,
-            RowType rowType,
-            List<String> partitionKeys,
-            int[] indices) {
-        if (partitionKeys.contains(fields[0])) {
-            throw new InvalidTableException(
-                    "Cannot reference partition column '"
-                            + fields[0]
-                            + "' in a partition mapping.");
-        }
-        DataType type = rowType;
-        for (int i = 0; i < fields.length; i++) {
-            if (!(type instanceof RowType)) {
-                throw new InvalidTableException(
-                        "Expected ROW before '" + fields[i] + "' in " + name + ".");
-            }
-            RowType parent = (RowType) type;
-            int index = parent.getFieldIndex(fields[i]);
-            if (index < 0) {
-                throw new InvalidTableException(
-                        "Unknown field '" + fields[i] + "' in " + name + ".");
-            }
-            type = parent.getTypeAt(index);
-            indices[i] = index;
-        }
-        if (!PartitionUtils.PARTITION_KEY_SUPPORTED_TYPES.contains(type.getTypeRoot())) {
-            throw new InvalidTableException(
-                    "Unsupported Kafka partition source type " + type + ".");
-        }
-        return type.getTypeRoot();
-    }
-
-    private static @Nullable ConversionKind assignment(DataTypeRoot source, DataTypeRoot target) {
-        if (source == target) {
-            return ConversionKind.IDENTITY;
-        }
-        switch (source) {
-            case CHAR:
-            case STRING:
-                return PartitionUtils.PARTITION_KEY_SUPPORTED_TYPES.contains(target)
-                        ? ConversionKind.PARTITION_TEXT
-                        : null;
-            case BINARY:
-            case BYTES:
-                return target == DataTypeRoot.BYTES || target == DataTypeRoot.BINARY
-                        ? ConversionKind.IDENTITY
-                        : null;
-            case INTEGER:
-                if (target == DataTypeRoot.BIGINT) {
-                    return ConversionKind.INTEGER_TO_BIGINT;
-                }
-                if (target == DataTypeRoot.STRING || target == DataTypeRoot.CHAR) {
-                    return ConversionKind.PARTITION_TEXT;
-                }
-                // Both integer widths can supply epoch milliseconds. BIGINT never narrows.
-                // fall through
-            case BIGINT:
-                return target == DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE
-                        ? ConversionKind.EPOCH_MILLIS_TO_TIMESTAMP_LTZ
-                        : null;
+                return new KafkaPartitionSource(
+                        name, DataTypeRoot.BIGINT, KafkaRecordEvalContext::ingestionTime);
             default:
                 return null;
         }
     }
 
-    /** Returns the location to read from the record. */
-    public SourceKind kind() {
-        return kind;
-    }
-
-    /** Returns the resolved dotted field or metadata reference. */
-    public String fieldPath() {
-        return fieldPath;
-    }
-
-    /** Returns the scalar source type before assignment to the partition column. */
-    public DataTypeRoot sourceType() {
-        return sourceType;
-    }
-
-    /** Returns the physical field positions from the table row to the source scalar. */
-    public int[] fieldIndices() {
-        return fieldIndices.clone();
-    }
-
-    /** Returns the validated assignment to the partition column. */
-    public ConversionKind conversion() {
-        return conversion;
-    }
-
-    @Override
-    public boolean equals(Object other) {
-        if (!(other instanceof KafkaPartitionSource)) {
-            return false;
+    static KafkaPartitionSource bind(
+            List<String> fields, RowType rowType, List<String> partitionKeys) {
+        String name = String.join(".", fields);
+        KafkaPartitionSource metadata = metadataSource(name);
+        if (metadata != null) {
+            return metadata;
         }
-        KafkaPartitionSource that = (KafkaPartitionSource) other;
-        return fieldPath.equals(that.fieldPath)
-                && kind == that.kind
-                && sourceType == that.sourceType
-                && Arrays.equals(fieldIndices, that.fieldIndices)
-                && conversion == that.conversion;
+        if (partitionKeys.contains(fields.get(0))) {
+            throw new InvalidTableException(
+                    "Cannot reference partition column '"
+                            + fields.get(0)
+                            + "' in a partition mapping.");
+        }
+        InternalRow.FieldGetter[] getters = new InternalRow.FieldGetter[fields.size()];
+        DataType type = rowType;
+        for (int i = 0; i < fields.size(); i++) {
+            if (!(type instanceof RowType)) {
+                throw new InvalidTableException(
+                        "Expected ROW before '" + fields.get(i) + "' in " + name + ".");
+            }
+            RowType parent = (RowType) type;
+            int index = parent.getFieldIndex(fields.get(i));
+            if (index < 0) {
+                throw new InvalidTableException(
+                        "Unknown field '" + fields.get(i) + "' in " + name + ".");
+            }
+            type = parent.getTypeAt(index);
+            getters[i] = InternalRow.createFieldGetter(type, index);
+        }
+        if (!PartitionUtils.PARTITION_KEY_SUPPORTED_TYPES.contains(type.getTypeRoot())) {
+            throw new InvalidTableException(
+                    "Unsupported Kafka partition source type " + type + ".");
+        }
+        return new KafkaPartitionSource(
+                name,
+                type.getTypeRoot(),
+                record -> {
+                    Object value = record.row();
+                    for (InternalRow.FieldGetter getter : getters) {
+                        if (value == null) {
+                            return null;
+                        }
+                        value = getter.getFieldOrNull((InternalRow) value);
+                    }
+                    return value instanceof BinaryString ? value.toString() : value;
+                });
     }
 
-    @Override
-    public int hashCode() {
-        return Objects.hash(fieldPath, kind, Arrays.hashCode(fieldIndices), sourceType, conversion);
+    /** Reads this source from the current record, returning null for an absent field. */
+    @Nullable
+    Object read(KafkaRecordEvalContext record) {
+        return reader.apply(record);
     }
 }

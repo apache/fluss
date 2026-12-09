@@ -60,6 +60,8 @@ import org.apache.kafka.common.requests.ProduceResponse;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -256,8 +258,9 @@ class KafkaPartitionedProduceITCase {
         }
     }
 
-    @Test
-    void testMappedPartitionAndValueReadback() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testMappedPartitionAndValueReadback(boolean useFunctions) throws Exception {
         TablePath path = tableNames.tablePath(DATABASE, "mapped_parse_json");
         TableDescriptor descriptor =
                 TableDescriptor.builder()
@@ -274,7 +277,12 @@ class KafkaPartitionedProduceITCase {
                                                                                 "region",
                                                                                 DataTypes
                                                                                         .STRING())))))
-                                        .column("dt", DataTypes.BIGINT().copy(false))
+                                        .column(
+                                                "dt",
+                                                (useFunctions
+                                                                ? DataTypes.STRING()
+                                                                : DataTypes.BIGINT())
+                                                        .copy(false))
                                         .column("region", DataTypes.STRING().copy(false))
                                         .column("_kafka_key", DataTypes.BYTES())
                                         .column("source_key", DataTypes.BYTES().copy(false))
@@ -288,8 +296,16 @@ class KafkaPartitionedProduceITCase {
                         .property(
                                 ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_LAYOUT,
                                 KafkaValueConversionLayout.NESTED)
-                        .property("table.kafka.partition.dt.value", "metadata.timestamp")
-                        .property("table.kafka.partition.region.value", "_kafka_value.meta.region")
+                        .property(
+                                "table.kafka.partition.dt.value",
+                                useFunctions
+                                        ? "date_format(metadata.timestamp, 'yyyyMMdd')"
+                                        : "metadata.timestamp")
+                        .property(
+                                "table.kafka.partition.region.value",
+                                useFunctions
+                                        ? "lower(_kafka_value.meta.region)"
+                                        : "_kafka_value.meta.region")
                         .property("table.kafka.partition.source_key.value", "_kafka_key")
                         .build();
         try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
@@ -298,14 +314,17 @@ class KafkaPartitionedProduceITCase {
             admin.createDatabase(DATABASE, DatabaseDescriptor.EMPTY, true).get();
             admin.createTable(path, descriptor, false).get();
             long timestamp = 1704067200000L;
+            String day = useFunctions ? "20240101" : Long.toString(timestamp);
+            String rawRegion = useFunctions ? "EAST" : "east";
             Map<String, String> spec = new HashMap<>();
-            spec.put("dt", Long.toString(timestamp));
+            spec.put("dt", day);
             spec.put("region", "east");
             spec.put("source_key", "01");
             PartitionInfo partition = createPartition(admin, path, new PartitionSpec(spec));
 
             byte[] value =
-                    "{\"seq\":7,\"meta\":{\"region\":\"east\"}}".getBytes(StandardCharsets.UTF_8);
+                    ("{\"seq\":7,\"meta\":{\"region\":\"" + rawRegion + "\"}}")
+                            .getBytes(StandardCharsets.UTF_8);
             RecordMetadata metadata =
                     producer.send(
                                     new ProducerRecord<>(
@@ -320,10 +339,17 @@ class KafkaPartitionedProduceITCase {
                                     1,
                                     1,
                                     row -> {
-                                        assertThat(row.getLong(1)).isEqualTo(timestamp);
+                                        if (useFunctions) {
+                                            assertThat(row.getString(1).toString()).isEqualTo(day);
+                                        } else {
+                                            assertThat(row.getLong(1)).isEqualTo(timestamp);
+                                        }
                                         assertThat(row.getString(2).toString()).isEqualTo("east");
                                         assertThat(row.getBytes(4)).containsExactly((byte) 1);
-                                        return row.getRow(0, 2).getInt(0);
+                                        InternalRow payload = row.getRow(0, 2);
+                                        assertThat(payload.getRow(1, 1).getString(0).toString())
+                                                .isEqualTo(rawRegion);
+                                        return payload.getInt(0);
                                     }))
                     .containsExactly(7);
         }

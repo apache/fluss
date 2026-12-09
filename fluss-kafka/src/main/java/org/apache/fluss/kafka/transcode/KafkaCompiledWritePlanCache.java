@@ -115,6 +115,7 @@ final class KafkaCompiledWritePlanCache {
                 properties.getValue(ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_TYPE),
                 properties.getValue(ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_LAYOUT),
                 mappings,
+                properties.getOptional(ConfigOptions.TABLE_AUTO_PARTITION_TIMEZONE).orElse("UTC"),
                 tableInfo.getNumBuckets());
     }
 }

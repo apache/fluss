@@ -17,10 +17,13 @@
 
 package org.apache.fluss.kafka.transcode;
 
+import org.apache.fluss.config.KafkaValueConversionType;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.Record;
+import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.RecordHeader;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.TimestampType;
 import org.apache.fluss.kafka.error.KafkaErrorMapper;
-import org.apache.fluss.metadata.kafka.partition.KafkaPartitionSource;
+import org.apache.fluss.metadata.kafka.partition.KafkaPartitionExpression;
+import org.apache.fluss.metadata.kafka.partition.KafkaPartitionFunctionRegistry;
 import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.TimestampLtz;
@@ -36,7 +39,11 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import java.nio.charset.StandardCharsets;
+import java.time.ZoneOffset;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -95,14 +102,43 @@ class KafkaPartitionedTextTest {
                 .isEqualTo(TimestampLtz.fromEpochMillis(Long.MAX_VALUE));
     }
 
+    @Test
+    void testFunctionResultUsesPartitionTextConversion() {
+        List<RecordHeader> headers =
+                Arrays.asList(
+                        new RecordHeader("dt", "invalid".getBytes(StandardCharsets.UTF_8)),
+                        new RecordHeader("dt", "2024-02-29".getBytes(StandardCharsets.UTF_8)));
+        assertThat(extract(DataTypes.DATE(), "header('dt')", "unused", headers))
+                .isEqualTo(extract(DataTypes.DATE(), "2024-02-29"));
+        Throwable failure =
+                catchThrowable(
+                        () -> extract(DataTypes.DATE(), "lower(source)", "2023-02-29", headers));
+        assertThat(failure).isInstanceOf(KafkaRecordEncodingException.class);
+        assertThat(KafkaErrorMapper.failedPartition(0, failure).error())
+                .isEqualTo(Errors.INVALID_RECORD);
+    }
+
     private static Object extract(DataType target, String value) {
+        return extract(target, "source", value, Collections.emptyList());
+    }
+
+    private static Object extract(
+            DataType target, String mapping, String value, List<RecordHeader> headers) {
         RowType type =
                 RowType.builder().field("source", DataTypes.STRING()).field("p", target).build();
-        KafkaPartitionSource source =
-                KafkaPartitionSource.resolve("source", type, Collections.singletonList("p"), "p");
+        KafkaPartitionExpression expression =
+                new KafkaPartitionFunctionRegistry()
+                        .resolve(
+                                Collections.singletonMap("p", mapping),
+                                Collections.singletonList("p"),
+                                type,
+                                KafkaValueConversionType.PARSE_JSON,
+                                ZoneOffset.UTC)
+                        .get("p");
         GenericRow row = GenericRow.of(BinaryString.fromString(value), null);
-        Record record = new Record(0L, TimestampType.UNKNOWN, null, null, Collections.emptyList());
-        new KafkaPartitionExtractor("p", 1, source, type).setField(row, record, 0, 0L);
+        Record record = new Record(0L, TimestampType.UNKNOWN, null, null, headers);
+        new KafkaPartitionExtractor("p", 1, expression, target)
+                .setField(row, new KafkaPartitionRecordContext(row, record, 0, 0L));
         return row.getField(1);
     }
 }
