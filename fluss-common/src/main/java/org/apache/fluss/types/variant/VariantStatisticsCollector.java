@@ -87,22 +87,30 @@ public final class VariantStatisticsCollector {
         for (int i = 0; i < numFields; i++) {
             int fieldId = VariantUtil.objectFieldId(value, 0, i);
             String name = VariantUtil.metadataFieldName(metadata, fieldId);
-            if (name.length() > maxFieldNameLength) {
-                continue;
-            }
-            FieldStatistics stats = fieldStats.get(name);
+            FieldStatistics stats = getOrCreateField(name);
             if (stats == null) {
-                if (fieldStats.size() == maxTrackedFields) {
-                    if (name.compareTo(fieldStats.lastKey()) >= 0) {
-                        continue;
-                    }
-                    fieldStats.pollLastEntry();
-                }
-                stats = new FieldStatistics(name);
-                fieldStats.put(name, stats);
+                continue;
             }
             int offset = VariantUtil.objectFieldValueOffset(value, 0, i);
             stats.record(mapToDataTypeRoot(value, offset, VariantUtil.basicType(value, offset)));
+        }
+    }
+
+    /**
+     * Adds another collector's counts without sharing mutable statistics. Both collectors must have
+     * identical limits so every field retained after merging has complete counts.
+     */
+    public void merge(VariantStatisticsCollector other) {
+        checkArgument(
+                maxTrackedFields == other.maxTrackedFields
+                        && maxFieldNameLength == other.maxFieldNameLength,
+                "Cannot merge Variant statistics collected with different limits.");
+        totalRecords += other.totalRecords;
+        for (FieldStatistics source : other.fieldStats.values()) {
+            FieldStatistics target = getOrCreateField(source.getFieldName());
+            if (target != null) {
+                target.merge(source);
+            }
         }
     }
 
@@ -125,6 +133,25 @@ public final class VariantStatisticsCollector {
     public void reset() {
         fieldStats.clear();
         totalRecords = 0;
+    }
+
+    @Nullable
+    private FieldStatistics getOrCreateField(String name) {
+        if (name.length() > maxFieldNameLength) {
+            return null;
+        }
+        FieldStatistics stats = fieldStats.get(name);
+        if (stats == null) {
+            if (fieldStats.size() == maxTrackedFields) {
+                if (name.compareTo(fieldStats.lastKey()) >= 0) {
+                    return null;
+                }
+                fieldStats.pollLastEntry();
+            }
+            stats = new FieldStatistics(name);
+            fieldStats.put(name, stats);
+        }
+        return stats;
     }
 
     @Nullable

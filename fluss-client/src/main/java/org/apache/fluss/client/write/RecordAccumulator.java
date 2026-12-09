@@ -122,6 +122,8 @@ public final class RecordAccumulator {
     /** The pool of lazily created arrow {@link ArrowWriter}s for arrow log write batch. */
     private final ArrowWriterPool arrowWriterPool;
 
+    private final VariantShreddingManager variantShreddingManager;
+
     private final ConcurrentMap<PhysicalTablePath, BucketAndWriteBatches> writeBatches =
             new CopyOnWriteMap<>();
 
@@ -222,6 +224,7 @@ public final class RecordAccumulator {
             ExponentialBackoff diskWriteBackoff,
             BucketAssignerFactory bucketAssignerFactory) {
         this.bucketAssignerFactory = checkNotNull(bucketAssignerFactory);
+        this.variantShreddingManager = new VariantShreddingManager(conf);
         this.closed = false;
         this.flushesInProgress = new AtomicInteger(0);
 
@@ -1135,13 +1138,23 @@ public final class RecordAccumulator {
                         clock.milliseconds());
 
             case ARROW_LOG:
+                VariantShreddingManager.TableState shreddingState =
+                        variantShreddingManager.forTable(tableInfo);
                 ArrowWriter arrowWriter =
-                        arrowWriterPool.getOrCreateWriter(
-                                tableInfo.getTableId(),
-                                schemaId,
-                                writeLimit,
-                                tableInfo.getRowType(),
-                                tableInfo.getTableConfig().getArrowCompressionInfo());
+                        shreddingState == null
+                                ? arrowWriterPool.getOrCreateWriter(
+                                        tableInfo.getTableId(),
+                                        schemaId,
+                                        writeLimit,
+                                        tableInfo.getRowType(),
+                                        tableInfo.getTableConfig().getArrowCompressionInfo())
+                                : arrowWriterPool.getOrCreateShreddedWriter(
+                                        tableInfo.getTableId(),
+                                        schemaId,
+                                        writeLimit,
+                                        tableInfo.getRowType(),
+                                        tableInfo.getTableConfig().getArrowCompressionInfo(),
+                                        shreddingState.schemaForNextBatch());
                 LogRecordBatchStatisticsCollector statisticsCollector = null;
                 if (tableInfo.isStatisticsEnabled()) {
                     statisticsCollector =
@@ -1158,7 +1171,8 @@ public final class RecordAccumulator {
                         outputView,
                         isHistoricalPartition,
                         clock.milliseconds(),
-                        statisticsCollector);
+                        statisticsCollector,
+                        shreddingState);
 
             case COMPACTED_LOG:
                 return new CompactedLogWriteBatch(
@@ -1668,6 +1682,7 @@ public final class RecordAccumulator {
             chunkedFactory.close();
         }
         throttle.clearBackoffs();
+        variantShreddingManager.clear();
     }
 
     /** Per table bucket and write batches. */

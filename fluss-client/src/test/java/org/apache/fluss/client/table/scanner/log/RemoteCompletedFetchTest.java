@@ -55,7 +55,6 @@ import javax.annotation.Nullable;
 
 import java.io.EOFException;
 import java.io.File;
-import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.channels.ClosedChannelException;
 import java.nio.file.Files;
@@ -251,7 +250,8 @@ class RemoteCompletedFetchTest {
                                     assertThat(e.getOffset()).isZero();
                                     assertThat(e.getNextOffset()).hasValue(DATA2.size());
                                 })
-                        .hasRootCauseInstanceOf(IOException.class);
+                        .hasRootCauseInstanceOf(IllegalArgumentException.class)
+                        .hasStackTraceContaining("Invalid Arrow metadata length");
             } finally {
                 fetch.drain();
             }

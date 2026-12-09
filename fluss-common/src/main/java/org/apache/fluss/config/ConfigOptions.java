@@ -1584,6 +1584,50 @@ public class ConfigOptions {
                                     + "however if we have fewer than this many bytes accumulated for this bucket we will delay"
                                     + " for the specified time waiting for more records to show up.");
 
+    public static final ConfigOption<Boolean> CLIENT_WRITER_VARIANT_SHREDDING_ENABLED =
+            key("client.writer.variant.shredding.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Enable writer-local inference of typed top-level fields in VARIANT columns for Arrow log writes. "
+                                    + "Disabled by default; evaluate write and full-value read overhead before enabling. "
+                                    + "Layouts change only for new batches. Requires servers and readers that support shredded Arrow batches.");
+
+    public static final ConfigOption<Double> CLIENT_WRITER_VARIANT_SHREDDING_PRESENCE_THRESHOLD =
+            key("client.writer.variant.shredding.presence-threshold")
+                    .doubleType()
+                    .defaultValue(0.5)
+                    .withDescription(
+                            "Minimum fraction of sampled rows containing a Variant object field, in [0, 1]. "
+                                    + "SQL NULL and non-object rows count in the denominator; JSON null fields count as present.");
+
+    public static final ConfigOption<Double>
+            CLIENT_WRITER_VARIANT_SHREDDING_TYPE_CONSISTENCY_THRESHOLD =
+                    key("client.writer.variant.shredding.type-consistency-threshold")
+                            .doubleType()
+                            .defaultValue(0.9)
+                            .withDescription(
+                                    "Minimum dominant-type fraction among present, non-null values of a Variant object field, in [0, 1]. "
+                                            + "Combined windows are preferred. If their type consistency is below this threshold, "
+                                            + "the latest complete window can supply the type when both its field presence and type consistency meet their thresholds. "
+                                            + "Null-only fields are not selected for shredding.");
+
+    public static final ConfigOption<Integer> CLIENT_WRITER_VARIANT_SHREDDING_MAX_FIELDS =
+            key("client.writer.variant.shredding.max-fields")
+                    .intType()
+                    .defaultValue(100)
+                    .withDescription(
+                            "Maximum number of typed fields selected per Variant column. Must be non-negative; zero disables shredding.");
+
+    public static final ConfigOption<Integer> CLIENT_WRITER_VARIANT_SHREDDING_MIN_SAMPLE_SIZE =
+            key("client.writer.variant.shredding.min-sample-size")
+                    .intType()
+                    .defaultValue(1000)
+                    .withDescription(
+                            "Minimum number of rows from closed batches per table schema to complete a sample window. Must be positive. "
+                                    + "Samples accumulate across closed batches. Layouts for new batches are inferred from the combined counts "
+                                    + "of up to four recent complete windows. An incomplete window retains its samples without changing the layout.");
+
     public static final ConfigOption<NoKeyAssigner> CLIENT_WRITER_BUCKET_NO_KEY_ASSIGNER =
             key("client.writer.bucket.no-key-assigner")
                     .enumType(NoKeyAssigner.class)

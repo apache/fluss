@@ -18,6 +18,7 @@
 package org.apache.fluss.types.variant;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.utils.ByteArraySlice;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -620,7 +621,7 @@ public final class VariantUtil {
     // --------------------------------------------------------------------------------------------
 
     /**
-     * Encodes an object value from field IDs and corresponding field value byte arrays. Fields are
+     * Encodes an object value from field IDs and corresponding encoded value slices. Fields are
      * sorted by UTF-8 field name in the output, retaining their original dictionary IDs.
      *
      * <p>Uses the smallest widths that can hold the largest field ID and the final data offset. The
@@ -632,7 +633,7 @@ public final class VariantUtil {
      * @return the encoded object value bytes
      */
     public static byte[] encodeObject(
-            byte[] metadata, List<Integer> fieldIds, List<byte[]> fieldValues) {
+            byte[] metadata, List<Integer> fieldIds, List<ByteArraySlice> fieldValues) {
         int n = fieldIds.size();
         checkArgument(n == fieldValues.size(), "Field IDs and values must have the same size.");
         checkComponentSize(3L + 2L * n);
@@ -642,7 +643,7 @@ public final class VariantUtil {
             int id = fieldIds.get(i);
             checkArgument(id >= 0 && id < metadataDictSize(metadata), "Invalid field ID: %s", id);
             maxId = Math.max(maxId, id);
-            dataSize = checkComponentSize((long) dataSize + fieldValues.get(i).length);
+            dataSize = checkComponentSize((long) dataSize + fieldValues.get(i).length());
         }
         int idWidth = unsignedWidth(maxId);
         int offsetWidth = unsignedWidth(dataSize);
@@ -672,9 +673,10 @@ public final class VariantUtil {
             int index = indices[i];
             writeUnsignedLE(result, idsStart + i * idWidth, fieldIds.get(index), idWidth);
             writeUnsignedLE(result, offsetsStart + i * offsetWidth, dataOffset, offsetWidth);
-            byte[] field = fieldValues.get(index);
-            System.arraycopy(field, 0, result, dataStart + dataOffset, field.length);
-            dataOffset += field.length;
+            ByteArraySlice field = fieldValues.get(index);
+            System.arraycopy(
+                    field.array(), field.offset(), result, dataStart + dataOffset, field.length());
+            dataOffset += field.length();
         }
         writeUnsignedLE(result, offsetsStart + n * offsetWidth, dataOffset, offsetWidth);
         return result;

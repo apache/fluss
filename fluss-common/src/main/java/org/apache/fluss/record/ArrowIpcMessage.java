@@ -35,15 +35,15 @@ import java.nio.channels.FileChannel;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
-/** Optional IPC schema preceding a record batch, bounded by the enclosing Fluss batch. */
+/** Decoded IPC metadata, bounded by the enclosing Fluss batch and reusable by its decoder. */
 @Internal
-public final class ArrowBatchSchema {
-    private static final ArrowBatchSchema ABSENT = new ArrowBatchSchema(null, 0);
-
+public final class ArrowIpcMessage {
+    final Message message;
     @Nullable final Schema schema;
     final int length;
 
-    private ArrowBatchSchema(@Nullable Schema schema, int length) {
+    private ArrowIpcMessage(Message message, @Nullable Schema schema, int length) {
+        this.message = message;
         this.schema = schema;
         this.length = length;
     }
@@ -54,13 +54,13 @@ public final class ArrowBatchSchema {
         return schema;
     }
 
-    /** Returns the size of the schema message, or zero if it is absent. */
+    /** Returns the size of the IPC prefix and metadata, excluding the message body. */
     public int getLength() {
         return length;
     }
 
-    /** Reads the optional schema without reading outside the supplied batch. */
-    public static ArrowBatchSchema read(MemorySegment segment, int offset, int length) {
+    /** Reads the first IPC message metadata without reading outside the supplied batch. */
+    public static ArrowIpcMessage read(MemorySegment segment, int offset, int length) {
         ByteBuffer input = segment.wrap(offset, length).slice().order(ByteOrder.LITTLE_ENDIAN);
         checkArgument(input.remaining() >= Integer.BYTES, "Truncated Arrow IPC prefix.");
         int metadataLength = input.getInt();
@@ -76,7 +76,7 @@ public final class ArrowBatchSchema {
     }
 
     /** Reads only IPC metadata, without changing the file channel position. */
-    public static ArrowBatchSchema read(FileChannel channel, long offset, int length) {
+    public static ArrowIpcMessage read(FileChannel channel, long offset, int length) {
         try {
             checkArgument(
                     offset >= 0 && length >= Integer.BYTES && offset <= channel.size() - length,
@@ -99,7 +99,7 @@ public final class ArrowBatchSchema {
             metadata.flip();
             return decode(metadata, prefixLength + metadataLength, length);
         } catch (IOException e) {
-            throw new FlussRuntimeException("Failed to read Arrow batch schema.", e);
+            throw new FlussRuntimeException("Failed to read Arrow IPC metadata.", e);
         }
     }
 
@@ -108,15 +108,15 @@ public final class ArrowBatchSchema {
                 length > 0 && length <= remaining, "Invalid Arrow metadata length: %s.", length);
     }
 
-    private static ArrowBatchSchema decode(ByteBuffer metadata, int consumed, int total) {
+    private static ArrowIpcMessage decode(ByteBuffer metadata, int consumed, int total) {
         Message message = Message.getRootAsMessage(metadata);
         if (message.headerType() == MessageHeader.RecordBatch) {
-            return ABSENT;
+            return new ArrowIpcMessage(message, null, consumed);
         }
         checkArgument(
                 message.headerType() == MessageHeader.Schema && message.bodyLength() == 0,
                 "Expected Arrow schema or record batch.");
         checkArgument(consumed < total, "Missing record batch after Arrow schema.");
-        return new ArrowBatchSchema(MessageSerializer.deserializeSchema(message), consumed);
+        return new ArrowIpcMessage(message, MessageSerializer.deserializeSchema(message), consumed);
     }
 }

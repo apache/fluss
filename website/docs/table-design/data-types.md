@@ -60,17 +60,81 @@ as an `arrow.parquet.variant` struct with binary `metadata` and `value` children
 SQL `NULL` is represented by the struct validity bitmap, while JSON `null`
 remains an encoded value in a valid struct.
 
-The internal Arrow storage layer also supports explicit shredding layouts for
-top-level Variant object fields. Matching primitive values are stored in typed
-children; other values remain in binary fallbacks or the residual object.
+Automatic shredding is disabled by default. Set
+`client.writer.variant.shredding.enabled = true` on the client to let Arrow log
+writers infer shredding layouts for top-level Variant object fields. Matching
+primitive values are stored in typed children; other values remain in binary
+fallbacks or the residual object.
+Inference preserves integer encoding widths as TINYINT, SMALLINT, INT, or BIGINT.
+Different widths count as distinct types when selecting the dominant type; values
+with another width remain in binary fallbacks to preserve their original encoding.
 Objects and strings whose original encoding cannot be reconstructed byte-for-byte
 remain in binary storage, preserving Variant equality and hashing. Readers
 reconstruct the complete Variant, preserving missing fields, SQL NULL, JSON null,
 and empty objects. Each shredded batch carries its own physical Arrow schema, so
 consecutive batches can use different layouts or remain unshredded.
 
-Shredding is not automatically enabled for table writes. Automatic layout selection
-and sub-field projection are separate work. Readers must support the embedded
-physical schema before any shredded batches are written; support for unshredded
-Variant alone is insufficient. Native Flink, Spark, and lake format mappings are
-not supported yet.
+Shredding adds statistics collection and field splitting on writes, and
+reconstruction when reading complete Variant values. Evaluate these costs against
+compression benefits for your workload before enabling it.
+
+Sampling is local to the underlying client writer. Ordinary `AppendWriter`
+instances on the same connection share that writer and its batches; separate
+connections and `MultiTableWriter` instances infer independently. Statistics and
+layouts are isolated by table ID, schema ID, and Variant column, and shared across
+that table schema's buckets and partitions. No layout is persisted in table
+metadata or coordinated with other writers.
+
+Each batch collects statistics independently as rows are accepted and reports them
+once when it closes, before server acknowledgement. Aborting an open batch discards
+its samples; retries do not report samples again.
+
+Reported samples accumulate across batches and flushes until a window contains at
+least `client.writer.variant.shredding.min-sample-size` rows. The writer retains
+the latest four complete windows in reporting order; each window can contain one
+large batch or several small batches. New windows replace the oldest ones even
+when the layout is unchanged. Only bounded field and type counts are retained,
+not the original rows.
+
+When a new batch is created after a window completes, inference uses the combined
+counts of the retained windows. Larger windows therefore contribute proportionally
+more observations. Retaining four windows reduces layout oscillation for alternating
+field sets in similarly sized windows while allowing old statistics to expire.
+
+Field presence must meet its threshold in the combined sample. Types are also
+selected from that sample when their consistency meets the configured threshold.
+If a field's combined type consistency is too low, the latest complete window can
+supply its type instead, provided that window meets both the field presence and
+type consistency thresholds. Otherwise the field is not selected. This allows
+new batches to adapt to a type change before conflicting historical types expire;
+it does not predict the next batch's types.
+
+An incomplete window keeps collecting samples without changing the layout.
+Existing batches keep their layout, including during retries. Restarting a client
+writer discards this history. Later windows can add, remove, or change selected
+fields; full values remain readable throughout these transitions.
+
+The following client options control inference:
+
+| Option | Default | Meaning and validation |
+| --- | --- | --- |
+| `client.writer.variant.shredding.enabled` | `false` | Enable inference for top-level Variant columns in Arrow log writes. |
+| `client.writer.variant.shredding.presence-threshold` | `0.5` | Minimum fraction of sampled rows containing a field, in `[0, 1]`. SQL NULL and non-object rows count in the denominator; a JSON null field counts as present. |
+| `client.writer.variant.shredding.type-consistency-threshold` | `0.9` | Minimum dominant-type fraction among present, non-null field values, in `[0, 1]`. Combined windows are preferred; if they fail this threshold, the latest complete window may supply the type when it meets both the presence and consistency thresholds. Null-only fields are not selected. |
+| `client.writer.variant.shredding.max-fields` | `100` | Maximum selected fields per Variant column. Must be non-negative; `0` disables shredding. |
+| `client.writer.variant.shredding.min-sample-size` | `1000` | Minimum rows reported by closed batches to complete a sample window. Must be positive. New layouts use the combined counts of up to four recent complete windows. Lower values can help low-throughput tables start shredding sooner. |
+
+Options are validated when the client writer is created; ratios must be finite.
+Selection ranks all eligible fields by the count of their selected type in the
+combined sample, with ties broken by name, and applies one shared `max-fields` limit.
+The collector retains at most the 1,000 lexicographically smallest field names of
+up to 1,024 UTF-16 code units per column, so wider objects may have eligible fields
+that are not selected. Nested Variant columns, COMPACTED writes, and primary-key
+writes do not use this inference.
+
+Before enabling shredding, upgrade all servers and readers of the table to support
+the embedded physical schema; support for unshredded Variant alone is insufficient.
+Leave shredding disabled until that upgrade is complete. Disabling it affects new
+writes only; existing shredded batches still require capable readers.
+Sub-field projection and native Flink, Spark, and lake
+format mappings are not supported yet.

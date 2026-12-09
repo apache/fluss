@@ -112,4 +112,14 @@ public final class FieldStatistics {
         long nonNullCount = presenceCount - nullCount;
         return nonNullCount == 0 ? 0 : (double) dominantTypeCount() / nonNullCount;
     }
+
+    long typeCount(DataTypeRoot type) {
+        return typeCounts.getOrDefault(type, 0L);
+    }
+
+    void merge(FieldStatistics other) {
+        presenceCount += other.presenceCount;
+        nullCount += other.nullCount;
+        other.typeCounts.forEach((type, count) -> typeCounts.merge(type, count, Long::sum));
+    }
 }

@@ -28,6 +28,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -35,6 +36,100 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link ShreddingSchemaInferrer}. */
 class ShreddingSchemaInferrerTest {
+    @Test
+    void testConsistentHistoryTakesPrecedenceOverRecentType() {
+        VariantStatisticsCollector history = collect("{\"x\":true}", 90);
+        VariantStatisticsCollector recent = collect("{\"x\":\"text\"}", 10);
+        history.merge(recent);
+        assertThat(inferWithRecentWindow(new ShreddingSchemaInferrer(), history, recent))
+                .containsExactly(new ShreddedField("x", DataTypes.BOOLEAN()));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"4,4,false", "5,5,true", "10,8,false", "10,9,true", "10,10,true"})
+    void testRecentWindowMustMeetPresenceAndConsistencyThresholds(
+            int present, int matching, boolean selected) {
+        VariantStatisticsCollector history = collect("{\"x\":true}", 30);
+        VariantStatisticsCollector recent = new VariantStatisticsCollector();
+        for (int i = 0; i < 10; i++) {
+            recent.collect(
+                    Variant.fromJson(
+                            i >= present
+                                    ? "{}"
+                                    : i < matching ? "{\"x\":\"text\"}" : "{\"x\":true}"));
+        }
+        history.merge(recent);
+        assertThat(inferWithRecentWindow(new ShreddingSchemaInferrer(), history, recent))
+                .containsExactlyElementsOf(
+                        selected
+                                ? Collections.singletonList(
+                                        new ShreddedField("x", DataTypes.STRING()))
+                                : Collections.emptyList());
+    }
+
+    @Test
+    void testRecentTypeCannotBypassCombinedPresenceThreshold() {
+        VariantStatisticsCollector history = collect("{}", 21);
+        history.merge(collect("{\"x\":true}", 9));
+        VariantStatisticsCollector recent = collect("{\"x\":\"text\"}", 10);
+        history.merge(recent);
+        assertThat(inferWithRecentWindow(new ShreddingSchemaInferrer(), history, recent)).isEmpty();
+    }
+
+    @Test
+    void testIncompleteRecentWindowCannotRecoverType() {
+        VariantStatisticsCollector history = collect("{\"x\":true}", 30);
+        VariantStatisticsCollector recent = collect("{\"x\":\"text\"}", 5);
+        history.merge(recent);
+        assertThat(inferWithRecentWindow(new ShreddingSchemaInferrer(), history, recent)).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"{}", "{\"x\":null}", "{\"x\":{}}", "{\"x\":[]}"})
+    void testRecentWindowWithoutSupportedTypeCannotRecoverField(String json) {
+        VariantStatisticsCollector history = collect("{\"x\":true}", 15);
+        history.merge(collect("{\"x\":\"text\"}", 15));
+        VariantStatisticsCollector recent = collect(json, 10);
+        history.merge(recent);
+        assertThat(inferWithRecentWindow(new ShreddingSchemaInferrer(), history, recent)).isEmpty();
+    }
+
+    @Test
+    void testConsistentUnsupportedHistoryDoesNotUseRecentType() {
+        VariantStatisticsCollector history = collect("{\"x\":{}}", 90);
+        VariantStatisticsCollector recent = collect("{\"x\":\"text\"}", 10);
+        history.merge(recent);
+        assertThat(inferWithRecentWindow(new ShreddingSchemaInferrer(), history, recent)).isEmpty();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"2,y", "10,x"})
+    void testRecentTypesShareLimitAndRankByCombinedMatchingCounts(
+            int previousStrings, String first) {
+        VariantStatisticsCollector history = new VariantStatisticsCollector();
+        for (int i = 0; i < 30; i++) {
+            String x = i < previousStrings ? "\"text\"" : "true";
+            String other = i < 5 ? "true" : "null";
+            history.collect(
+                    Variant.fromJson("{\"x\":" + x + ",\"y\":" + other + ",\"z\":" + other + "}"));
+        }
+        VariantStatisticsCollector recent = collect("{\"x\":\"text\",\"y\":true,\"z\":true}", 10);
+        history.merge(recent);
+        ShreddingSchemaInferrer inferrer = new ShreddingSchemaInferrer().setMaxShreddedFields(1);
+        assertThat(inferWithRecentWindow(inferrer, history, recent))
+                .containsExactly(
+                        new ShreddedField(
+                                first,
+                                first.equals("x") ? DataTypes.STRING() : DataTypes.BOOLEAN()));
+
+        assertThat(inferWithRecentWindow(inferrer.setMaxShreddedFields(2), history, recent))
+                .extracting(ShreddedField::getFieldName)
+                .containsExactlyElementsOf(
+                        first.equals("x") ? Arrays.asList("x", "y") : Arrays.asList("y", "z"));
+        assertThat(inferWithRecentWindow(inferrer.setMaxShreddedFields(0), history, recent))
+                .isEmpty();
+    }
+
     @Test
     void testContainersCountAgainstTypeConsistency() {
         VariantStatisticsCollector collector = new VariantStatisticsCollector();
@@ -295,10 +390,51 @@ class ShreddingSchemaInferrerTest {
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(
                         () ->
+                                inferrer.inferWithRecentWindow(
+                                        "v",
+                                        Collections.emptyMap(),
+                                        10,
+                                        Collections.emptyMap(),
+                                        -1))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(
+                        () ->
+                                inferrer.inferWithRecentWindow(
+                                        "v",
+                                        Collections.emptyMap(),
+                                        10,
+                                        Collections.emptyMap(),
+                                        11))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(
+                        () ->
                                 inferrer.update(
                                         new ShreddingSchema("v", Collections.emptyList()),
                                         Collections.emptyMap(),
                                         -1))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private static VariantStatisticsCollector collect(String json, int count) {
+        VariantStatisticsCollector collector = new VariantStatisticsCollector();
+        Variant value = Variant.fromJson(json);
+        for (int i = 0; i < count; i++) {
+            collector.collect(value);
+        }
+        return collector;
+    }
+
+    private static List<ShreddedField> inferWithRecentWindow(
+            ShreddingSchemaInferrer inferrer,
+            VariantStatisticsCollector history,
+            VariantStatisticsCollector recent) {
+        return inferrer.setMinSampleSize(10)
+                .inferWithRecentWindow(
+                        "v",
+                        history.getStatistics(),
+                        history.getTotalRecords(),
+                        recent.getStatistics(),
+                        recent.getTotalRecords())
+                .getFields();
     }
 }
