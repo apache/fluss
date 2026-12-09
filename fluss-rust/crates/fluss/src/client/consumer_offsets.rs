@@ -31,7 +31,8 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 /// Where to start when a subscribed bucket has no committed offset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum_macros::EnumString)]
+#[strum(ascii_case_insensitive)]
 pub enum ConsumerOffsetReset {
     /// Read from the earliest available record (default).
     Earliest,
@@ -39,21 +40,6 @@ pub enum ConsumerOffsetReset {
     Latest,
     /// Return a poll error identifying the missing bucket.
     None,
-}
-
-impl std::str::FromStr for ConsumerOffsetReset {
-    type Err = Error;
-
-    fn from_str(value: &str) -> Result<Self> {
-        match value {
-            "earliest" => Ok(Self::Earliest),
-            "latest" => Ok(Self::Latest),
-            "none" => Ok(Self::None),
-            _ => Err(invalid(
-                "auto_offset_reset must be earliest, latest or none",
-            )),
-        }
-    }
 }
 
 pub(crate) const DEFAULT_OFFSET_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -184,17 +170,10 @@ pub(crate) fn invalid(message: &str) -> Error {
     }
 }
 
-fn commit_timeout() -> Error {
+pub(super) fn offset_timeout(operation: &str) -> Error {
     FlussError::RequestTimeOut
-        .to_api_error(Some("Consumer offset commit deadline exceeded".into()))
+        .to_api_error(Some(format!("Consumer {operation} deadline exceeded")))
         .into()
-}
-
-fn timeout_error() -> Error {
-    Error::UnexpectedError {
-        message: "Consumer offset operation deadline exceeded".into(),
-        source: None,
-    }
 }
 
 fn routing_error(error: &Error) -> bool {
@@ -327,7 +306,7 @@ impl ConsumerGroup {
         }
         self.invoke_callbacks();
         if expired {
-            Err(commit_timeout())
+            Err(offset_timeout("offset commit"))
         } else {
             Ok(())
         }
@@ -337,25 +316,28 @@ impl ConsumerGroup {
         &self,
         buckets: &[TableBucket],
     ) -> Result<HashMap<TableBucket, i64>> {
-        self.client
-            .fetch(buckets)
-            .await?
-            .into_iter()
-            .map(|(bucket, saved)| {
-                let offset = match (saved, self.client.options.auto_offset_reset) {
-                    (Some(saved), _) => saved.offset,
-                    (None, ConsumerOffsetReset::Earliest) => crate::client::EARLIEST_OFFSET,
-                    (None, ConsumerOffsetReset::Latest) => crate::client::LATEST_OFFSET,
-                    (None, ConsumerOffsetReset::None) => {
-                        return Err(invalid(&format!(
-                            "No committed offset for group {} and bucket {bucket:?}",
-                            self.client.options.group_id
-                        )));
-                    }
-                };
-                Ok((bucket, offset))
-            })
-            .collect()
+        let mut positions = HashMap::with_capacity(buckets.len());
+        let mut missing = Vec::new();
+        for (bucket, saved) in self.client.fetch(buckets).await? {
+            let offset = match (saved, self.client.options.auto_offset_reset) {
+                (Some(saved), _) => saved.offset,
+                (None, ConsumerOffsetReset::Earliest) => crate::client::EARLIEST_OFFSET,
+                (None, ConsumerOffsetReset::Latest) => crate::client::LATEST_OFFSET,
+                (None, ConsumerOffsetReset::None) => {
+                    missing.push(bucket);
+                    continue;
+                }
+            };
+            positions.insert(bucket, offset);
+        }
+        if !missing.is_empty() {
+            missing.sort_unstable_by_key(|b| (b.table_id(), b.partition_id(), b.bucket_id()));
+            return Err(invalid(&format!(
+                "No committed offset for group {} and buckets {missing:?}",
+                self.client.options.group_id
+            )));
+        }
+        Ok(positions)
     }
 
     fn enqueue(
@@ -378,7 +360,9 @@ impl ConsumerGroup {
                     .await
                     .is_err()
                 {
-                    let _ = reply.send(Err(OffsetCommitError::Rejected(commit_timeout())));
+                    let _ = reply.send(Err(OffsetCommitError::Rejected(offset_timeout(
+                        "offset commit",
+                    ))));
                     drop(slot);
                     // Keep the chain intact for later submissions even after reporting this timeout.
                     let _ = previous.await;
@@ -386,7 +370,7 @@ impl ConsumerGroup {
                 }
             }
             let result = if tokio::time::Instant::now() >= deadline {
-                Err(OffsetCommitError::Rejected(commit_timeout()))
+                Err(OffsetCommitError::Rejected(offset_timeout("offset commit")))
             } else {
                 group.commit(offsets, deadline).await
             };
@@ -519,7 +503,7 @@ impl ConsumerGroup {
         let timed_out = result.is_err();
         let result = result.unwrap_or_else(|_| {
             self.client.invalidate_owner();
-            Err(commit_timeout())
+            Err(offset_timeout("offset commit"))
         });
         if let Err(error) = result {
             let uncertain = attempt.started || lost_reply;
@@ -728,7 +712,7 @@ impl ConsumerGroupClient {
         .await
         .map_err(|_| {
             self.invalidate_owner();
-            timeout_error()
+            offset_timeout("offset fetch")
         })?
     }
 
@@ -911,17 +895,27 @@ fn decode_commit(
     Ok(result)
 }
 
-/// Deletion outcomes for every requested bucket or consumer group.
-#[derive(Debug)]
-pub struct DeleteConsumerResult<K> {
-    /// Individual outcomes, including writes whose replication was not confirmed.
-    pub outcomes: HashMap<K, std::result::Result<(), OffsetCommitError>>,
+/// Outcomes for all requested buckets or groups, including successfully deleted items.
+pub type DeleteConsumerResult<K> = HashMap<K, std::result::Result<(), OffsetCommitError>>;
+
+/// A request failure or the individual outcomes of a partially successful deletion.
+#[derive(Debug, thiserror::Error)]
+pub enum DeleteConsumerError<K: std::fmt::Debug> {
+    /// The request failed before individual results could be obtained.
+    #[error(transparent)]
+    Request(#[from] OffsetCommitError),
+    /// At least one item was rejected or has an unknown outcome. Includes successful items.
+    #[error("Not all consumer items were deleted: {0:?}")]
+    ItemFailures(DeleteConsumerResult<K>),
 }
 
-impl<K> DeleteConsumerResult<K> {
-    /// Whether every requested item was deleted successfully (including absent items).
-    pub fn is_ok(&self) -> bool {
-        self.outcomes.values().all(std::result::Result::is_ok)
+pub(super) fn all_deleted<K: std::fmt::Debug>(
+    outcomes: DeleteConsumerResult<K>,
+) -> std::result::Result<DeleteConsumerResult<K>, DeleteConsumerError<K>> {
+    if outcomes.values().all(std::result::Result::is_ok) {
+        Ok(outcomes)
+    } else {
+        Err(DeleteConsumerError::ItemFailures(outcomes))
     }
 }
 
@@ -977,9 +971,9 @@ impl ConsumerGroupClient {
         .await;
         operation.unwrap_or_else(|_| {
             Err(if sent {
-                OffsetCommitError::Unknown(timeout_error())
+                OffsetCommitError::Unknown(offset_timeout("offset mutation"))
             } else {
-                OffsetCommitError::Rejected(timeout_error())
+                OffsetCommitError::Rejected(offset_timeout("offset mutation"))
             })
         })
     }
@@ -987,19 +981,18 @@ impl ConsumerGroupClient {
     pub(crate) async fn delete_offsets(
         &self,
         buckets: &[TableBucket],
-    ) -> std::result::Result<DeleteConsumerResult<TableBucket>, OffsetCommitError> {
+    ) -> std::result::Result<DeleteConsumerResult<TableBucket>, DeleteConsumerError<TableBucket>>
+    {
         if buckets.is_empty() {
-            return Ok(DeleteConsumerResult {
-                outcomes: HashMap::new(),
-            });
+            return Ok(HashMap::new());
         }
         let mut tables: HashMap<i64, Vec<proto::PbDeleteConsumerOffsetsRequestBucket>> =
             HashMap::new();
         let expected: HashSet<_> = buckets.iter().cloned().collect();
         if expected.len() != buckets.len() {
-            return Err(OffsetCommitError::Rejected(invalid(
-                "Duplicate consumer offset bucket",
-            )));
+            return Err(
+                OffsetCommitError::Rejected(invalid("Duplicate consumer offset bucket")).into(),
+            );
         }
         for bucket in buckets {
             validate_bucket(bucket).map_err(OffsetCommitError::Rejected)?;
@@ -1038,7 +1031,8 @@ impl ConsumerGroupClient {
                 if !expected.contains(&key) || result.contains_key(&key) {
                     return Err(OffsetCommitError::Unknown(invalid(
                         "Unexpected or duplicate delete response bucket",
-                    )));
+                    ))
+                    .into());
                 }
                 result.insert(
                     key,
@@ -1047,11 +1041,11 @@ impl ConsumerGroupClient {
             }
         }
         if result.len() != expected.len() {
-            return Err(OffsetCommitError::Unknown(invalid(
-                "Missing delete response bucket",
-            )));
+            return Err(
+                OffsetCommitError::Unknown(invalid("Missing delete response bucket")).into(),
+            );
         }
-        Ok(DeleteConsumerResult { outcomes: result })
+        all_deleted(result)
     }
 
     pub(crate) async fn delete_group(&self) -> std::result::Result<(), OffsetCommitError> {

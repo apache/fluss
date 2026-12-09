@@ -16,7 +16,10 @@
 // under the License.
 
 use super::*;
-use fcore::client::{OffsetAndMetadata, OffsetCommitError, OffsetCommitOutcome};
+use fcore::client::{
+    DeleteConsumerError, DeleteConsumerResult, OffsetAndMetadata, OffsetCommitError,
+    OffsetCommitOutcome,
+};
 use fcore::metadata::TableBucket;
 
 fn bucket(value: &ffi::FfiConsumerOffset) -> TableBucket {
@@ -170,7 +173,14 @@ impl ffi::FfiConsumerGroupOptions {
             timeout: Duration::from_millis(self.timeout_ms),
             auto_commit_enabled: self.auto_commit_enabled,
             auto_commit_interval: Duration::from_millis(self.auto_commit_ms),
-            auto_offset_reset: self.auto_offset_reset.parse()?,
+            auto_offset_reset: self.auto_offset_reset.parse().map_err(|_| {
+                fcore::error::Error::IllegalArgument {
+                    message: format!(
+                        "Invalid auto_offset_reset {:?}; expected earliest, latest or none",
+                        self.auto_offset_reset
+                    ),
+                }
+            })?,
         })
     }
 }
@@ -237,18 +247,16 @@ impl Admin {
         values: Vec<ffi::FfiConsumerOffset>,
     ) -> ffi::FfiConsumerOffsetsResult {
         let buckets: Vec<_> = values.iter().map(bucket).collect();
-        match RUNTIME.block_on(self.inner.delete_consumer_group_offsets(group_id, &buckets)) {
-            Ok(results) => ffi::FfiConsumerOffsetsResult::success(
-                results
-                    .outcomes
-                    .into_iter()
-                    .map(|(bucket, result)| {
-                        let (result, unknown) = deletion_status(result);
-                        entry(bucket, None, result, unknown)
-                    })
-                    .collect(),
-            ),
-            Err(error) => ffi::FfiConsumerOffsetsResult::failure(error),
+        let response =
+            RUNTIME.block_on(self.inner.delete_consumer_group_offsets(group_id, &buckets));
+        let (result, unknown, offsets) = delete_response(response, |bucket, result, unknown| {
+            entry(bucket, None, result, unknown)
+        });
+        ffi::FfiConsumerOffsetsResult {
+            result,
+            unknown,
+            offsets,
+            needs_recovery: false,
         }
     }
     pub(super) fn list_consumer_groups(&self) -> ffi::FfiConsumerGroupsResult {
@@ -274,28 +282,43 @@ impl Admin {
         &self,
         groups: Vec<String>,
     ) -> ffi::FfiConsumerGroupsResult {
-        match RUNTIME.block_on(self.inner.delete_consumer_groups(&groups)) {
-            Ok(groups) => ffi::FfiConsumerGroupsResult {
-                result: ok_result(),
-                groups: groups
-                    .outcomes
-                    .into_iter()
-                    .map(|(group_id, result)| {
-                        let (result, unknown) = deletion_status(result);
-                        ffi::FfiConsumerGroupResult {
-                            group_id,
-                            result,
-                            unknown,
-                        }
-                    })
-                    .collect(),
-            },
-            Err(error) => ffi::FfiConsumerGroupsResult {
-                result: err_from_core_error(&error),
-                groups: Vec::new(),
-            },
-        }
+        let response = RUNTIME.block_on(self.inner.delete_consumer_groups(&groups));
+        let (result, _, groups) = delete_response(response, |group_id, result, unknown| {
+            ffi::FfiConsumerGroupResult {
+                group_id,
+                result,
+                unknown,
+            }
+        });
+        ffi::FfiConsumerGroupsResult { result, groups }
     }
+}
+
+fn delete_response<K: std::fmt::Debug, T>(
+    response: Result<DeleteConsumerResult<K>, DeleteConsumerError<K>>,
+    entry: impl Fn(K, ffi::FfiResult, bool) -> T,
+) -> (ffi::FfiResult, bool, Vec<T>) {
+    let outcomes = match response {
+        Ok(outcomes) | Err(DeleteConsumerError::ItemFailures(outcomes)) => outcomes,
+        Err(DeleteConsumerError::Request(error)) => {
+            let (result, unknown) = deletion_status(Err(error));
+            return (result, unknown, Vec::new());
+        }
+    };
+    let mut result = ok_result();
+    let mut unknown = false;
+    let entries = outcomes
+        .into_iter()
+        .map(|(key, outcome)| {
+            let (item, item_unknown) = deletion_status(outcome);
+            if result.error_code == 0 && item.error_code != 0 {
+                result = err_result(item.error_code, item.error_message.clone());
+            }
+            unknown |= item_unknown;
+            entry(key, item, item_unknown)
+        })
+        .collect();
+    (result, unknown, entries)
 }
 
 fn deletion_status(result: std::result::Result<(), OffsetCommitError>) -> (ffi::FfiResult, bool) {
@@ -335,6 +358,23 @@ fn commit_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_delete_crosses_the_bridge_with_its_status_and_entries() {
+        let timeout = fcore::rpc::FlussError::RequestTimeOut.to_api_error(None);
+        let response = Err(DeleteConsumerError::ItemFailures(HashMap::from([
+            (0, Ok(())),
+            (1, Err(OffsetCommitError::Unknown(timeout.into()))),
+        ])));
+        let (status, unknown, mut entries) = delete_response(response, |id, status, unknown| {
+            (id, status.error_code, unknown)
+        });
+        let code = fcore::rpc::FlussError::RequestTimeOut.code();
+        assert_eq!(status.error_code, code);
+        assert!(unknown);
+        entries.sort_unstable();
+        assert_eq!(entries, [(0, 0, false), (1, code, true)]);
+    }
 
     #[test]
     fn rewind_guard_is_distinct_from_an_unknown_write() {

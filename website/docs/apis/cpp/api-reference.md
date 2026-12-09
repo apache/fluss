@@ -268,7 +268,7 @@ pending commits and submits a periodic commit only if due. Use `CommitSync` to c
 The group's `timeout_ms` bounds commits, committed-position recovery, and each latest lookup (default 30000). For Admin offset operations, use `connection.GetAdmin(request_timeout_ms, admin)` to set a separate deadline for that handle.
 
 For buckets with no saved position, `options.auto_offset_reset` accepts `"earliest"` (default),
-`"latest"`, or `"none"` to return an error. A lookup or authorization failure does not trigger this fallback.
+`"latest"`, or `"none"` to return an error. These values are case-insensitive. A lookup or authorization failure does not trigger this fallback.
 
 | Admin method | Use |
 | --- | --- |

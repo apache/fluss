@@ -159,10 +159,7 @@ impl FlussAdmin {
             Ok(groups)
         })
         .await
-        .map_err(|_| Error::UnexpectedError {
-            message: "Consumer group listing deadline exceeded".into(),
-            source: None,
-        })?
+        .map_err(|_| super::consumer_offsets::offset_timeout("group listing"))?
     }
 
     /// Sets explicit next offsets across tables, including rewinds. Quiesce consumers first:
@@ -182,7 +179,7 @@ impl FlussAdmin {
     }
 
     /// Deletes selected offsets; missing entries succeed. Requires group WRITE.
-    /// Check the returned aggregate or individual results. Stop writers first: a timeout after
+    /// A partial failure retains all bucket outcomes. Stop writers first: a timeout after
     /// dispatch may mean deletion took effect and must not be blindly retried.
     pub async fn delete_consumer_group_offsets(
         &self,
@@ -190,7 +187,7 @@ impl FlussAdmin {
         buckets: &[TableBucket],
     ) -> std::result::Result<
         crate::client::DeleteConsumerResult<TableBucket>,
-        crate::client::OffsetCommitError,
+        crate::client::DeleteConsumerError<TableBucket>,
     > {
         self.consumer_group(group_id)
             .map_err(crate::client::OffsetCommitError::Rejected)?
@@ -201,11 +198,14 @@ impl FlussAdmin {
     /// Deletes each group's metadata and all offsets, routing each group to its owner.
     /// Missing groups succeed. Requires group DROP. Quiesce writers to prevent recreation.
     /// All IDs are validated before dispatch and duplicates are deleted once.
-    /// Check the returned aggregate or individual group results; cancellation can leave a partially applied operation.
+    /// A partial failure retains all group outcomes; cancellation can leave some deletions applied.
     pub async fn delete_consumer_groups(
         &self,
         group_ids: &[String],
-    ) -> Result<crate::client::DeleteConsumerResult<String>> {
+    ) -> std::result::Result<
+        crate::client::DeleteConsumerResult<String>,
+        crate::client::DeleteConsumerError<String>,
+    > {
         let ids: HashSet<_> = group_ids.iter().collect();
         let groups = ids
             .into_iter()
@@ -217,9 +217,10 @@ impl FlussAdmin {
                 }
                 Ok((id, self.consumer_group(id)?))
             })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(crate::client::DeleteConsumerResult {
-            outcomes: futures::future::join_all(
+            .collect::<Result<Vec<_>>>()
+            .map_err(crate::client::OffsetCommitError::Rejected)?;
+        super::consumer_offsets::all_deleted(
+            futures::future::join_all(
                 groups
                     .into_iter()
                     .map(|(id, group)| async move { (id.clone(), group.delete_group().await) }),
@@ -227,7 +228,7 @@ impl FlussAdmin {
             .await
             .into_iter()
             .collect(),
-        })
+        )
     }
 
     pub async fn create_database(

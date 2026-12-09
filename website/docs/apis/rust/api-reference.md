@@ -296,7 +296,7 @@ that dispatch work to another thread should use explicit commits after that work
 
 Use `connection.get_admin_with_request_timeout(duration)?` to set the deadline for this handle's consumer group operations, including discovery and retries. The default Admin uses 30 seconds. This does not change scanner timeouts or unrelated Admin calls.
 
-For alter, `.await?` succeeds only when every bucket succeeds. On partial failure, `OffsetCommitError::BucketFailures` contains all bucket outcomes. For either delete operation, check `.await?.is_ok()` for aggregate success, or inspect `outcomes` by bucket or group.
+For alter and both delete operations, `.await?` succeeds only when every item succeeds. On partial failure, `OffsetCommitError::BucketFailures` (alter) or `DeleteConsumerError::ItemFailures` (delete) contains every outcome, including successes and unknown writes. A batch error does not roll back successful items.
 
 Stop consumers before resetting or deleting their offsets: these operations do not fence concurrent
 writers, and later commits can recreate deleted groups. Mutation failures distinguish rejection

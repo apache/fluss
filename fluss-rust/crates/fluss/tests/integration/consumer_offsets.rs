@@ -440,8 +440,7 @@ async fn admin_manages_offsets_across_tables() {
         .delete_consumer_group_offsets(&group, std::slice::from_ref(&a))
         .await
         .unwrap();
-    assert!(deleted.is_ok());
-    assert!(deleted.outcomes[&a].is_ok());
+    assert!(deleted[&a].is_ok());
     assert_eq!(
         admin.get_consumer_offsets(&group, &buckets).await.unwrap()[&a],
         None
@@ -465,8 +464,7 @@ async fn admin_manages_offsets_across_tables() {
             .delete_consumer_groups(&[group.clone(), group.clone()])
             .await
             .unwrap();
-        assert!(deleted.is_ok());
-        assert!(deleted.outcomes[&group].is_ok());
+        assert!(deleted[&group].is_ok());
     }
     assert!(
         admin
@@ -486,7 +484,9 @@ async fn reset_policy_only_applies_to_missing_commits() {
     use fluss::client::ConsumerOffsetReset;
     let conn = connection().await;
     let admin = conn.get_admin().unwrap();
-    let (first, a) = log_table(&conn).await;
+    let (first, mut buckets) = partitioned_table(&conn).await;
+    buckets.sort_unstable_by_key(TableBucket::partition_id);
+    let a = &buckets[0];
     let table = conn.get_table(&first).await.unwrap();
     let group = format!("reset-{}", a.table_id());
     for policy in [ConsumerOffsetReset::None, ConsumerOffsetReset::Latest] {
@@ -500,8 +500,13 @@ async fn reset_policy_only_applies_to_missing_commits() {
             .unwrap()
             .create_record_batch_log_scanner()
             .unwrap();
-        scanner.subscribe_from_committed(0).unwrap();
+        scanner
+            .subscribe_partition_from_committed(a.partition_id().unwrap(), 0)
+            .unwrap();
         if policy == ConsumerOffsetReset::None {
+            scanner
+                .subscribe_partition_from_committed(buckets[1].partition_id().unwrap(), 0)
+                .unwrap();
             assert!(
                 scanner
                     .poll(Duration::from_secs(5))
@@ -509,7 +514,7 @@ async fn reset_policy_only_applies_to_missing_commits() {
                     .err()
                     .unwrap()
                     .to_string()
-                    .contains(&format!("{a:?}"))
+                    .contains(&format!("{buckets:?}"))
             );
         } else {
             tokio::time::timeout(Duration::from_secs(10), async {
@@ -521,7 +526,7 @@ async fn reset_policy_only_applies_to_missing_commits() {
                             .unwrap()
                             .is_empty()
                     );
-                    if scanner.get_subscribed_buckets() == [(a.clone(), 8)] {
+                    if scanner.get_subscribed_buckets() == [(a.clone(), 12)] {
                         break;
                     }
                 }
@@ -530,8 +535,8 @@ async fn reset_policy_only_applies_to_missing_commits() {
             .unwrap();
             success(scanner.commit_sync().await.unwrap());
             assert_eq!(
-                admin.list_consumer_group_offsets(&group).await.unwrap()[&a].offset,
-                8
+                admin.list_consumer_group_offsets(&group).await.unwrap()[a].offset,
+                12
             );
         }
         scanner.close().await.unwrap();
@@ -798,7 +803,7 @@ async fn java_and_rust_resume_each_others_partition_offsets() {
 }
 
 #[tokio::test]
-async fn denied_group_restore_propagates_instead_of_reading_from_earliest() {
+async fn denied_group_restore_and_deletion_propagate_authorization_errors() {
     use fluss::metadata::{AclInfo, OperationType, PermissionType, ResourceType};
     use fluss_test_cluster::FlussTestingClusterBuilder;
 
@@ -879,5 +884,19 @@ async fn denied_group_restore_propagates_instead_of_reading_from_earliest() {
         error.api_error(),
         Some(fluss::rpc::FlussError::AuthorizationException),
         "{error}"
+    );
+
+    let denied = user
+        .get_admin()
+        .unwrap()
+        .delete_consumer_groups(std::slice::from_ref(&group))
+        .await
+        .unwrap_err();
+    let fluss::client::DeleteConsumerError::ItemFailures(items) = denied else {
+        panic!("expected the rejected group in the deletion report");
+    };
+    assert!(
+        matches!(&items[&group], Err(OffsetCommitError::Rejected(error))
+        if error.api_error() == Some(fluss::rpc::FlussError::AuthorizationException))
     );
 }

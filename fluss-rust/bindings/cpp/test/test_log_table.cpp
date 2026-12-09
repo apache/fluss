@@ -2703,6 +2703,7 @@ TEST_F(LogTableTest, RestoreExplicitOffset) {
     ASSERT_TRUE(saved[0].value);
     EXPECT_EQ(saved[0].value->offset, 2);
     fluss::ConsumerOffsetOptions options;
+    options.auto_offset_reset = "EaRliEst";
     options.auto_commit_enabled = true;
     options.auto_commit_interval_ms = 1;
     fluss::Admin offset_admin;

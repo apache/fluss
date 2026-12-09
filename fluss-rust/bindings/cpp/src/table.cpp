@@ -2503,14 +2503,11 @@ Result Admin::DeleteConsumerGroups(const std::vector<std::string>& groups,
     rust::Vec<rust::String> values;
     for (const auto& group : groups) values.push_back(rust::String(group));
     auto response = admin_->delete_consumer_groups(std::move(values));
-    auto result = utils::from_ffi_result(response.result);
-    if (result.Ok())
-        for (const auto& group : response.groups) {
-            auto item_result = utils::from_ffi_result(group.result);
-            if (result.Ok() && !item_result.Ok()) result = item_result;
-            out.push_back({std::string(group.group_id), std::move(item_result), group.unknown});
-        }
-    return result;
+    for (const auto& group : response.groups) {
+        out.push_back(
+            {std::string(group.group_id), utils::from_ffi_result(group.result), group.unknown});
+    }
+    return utils::from_ffi_result(response.result);
 }
 
 Result LogScanner::CommitAsync(OffsetCommitCallback callback) {

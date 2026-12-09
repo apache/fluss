@@ -1853,6 +1853,7 @@ class Admin {
     /// blindly.
     OffsetCommitResult AlterConsumerGroupOffsets(const std::string& group_id,
                                                  const std::vector<ConsumerOffset>& offsets);
+    /// Any bucket failure fails the aggregate result; buckets retains every individual outcome.
     OffsetCommitResult DeleteConsumerGroupOffsets(const std::string& group_id,
                                                   const std::vector<TableBucket>& buckets);
     Result ListConsumerGroups(std::vector<std::string>& out);
@@ -1860,7 +1861,7 @@ class Admin {
     Result DeleteConsumerGroups(const std::vector<std::string>& groups,
                                 std::vector<ConsumerGroupDeleteResult>& out);
     /// Queries saved next offsets across tables without moving a scanner. Missing commits
-    /// have no value. Any bucket error fails the query; deadline is 30 seconds including retries.
+    /// have no value. Any bucket error fails the query; the Admin timeout includes retries (default 30 seconds).
     Result GetConsumerOffsets(const std::string& group_id, const std::vector<TableBucket>& buckets,
                               std::vector<CommittedOffset>& out);
 

@@ -480,11 +480,54 @@ async fn expired_admin_write_is_not_dispatched_when_the_write_lock_becomes_ready
         .await;
     assert!(matches!(
         mutation.await,
-        Err(OffsetCommitError::Rejected(_))
+        Err(OffsetCommitError::Rejected(error)) if error.api_error() == Some(FlussError::RequestTimeOut)
     ));
     tokio::time::resume();
     peer.commit(9).await.unwrap();
     assert_eq!(*peer.received.lock(), [9]);
+}
+
+#[test]
+fn delete_error_retains_deleted_rejected_and_unconfirmed_items() {
+    let outcomes = HashMap::from([
+        ("deleted", deletion_result(None, None)),
+        (
+            "denied",
+            deletion_result(Some(FlussError::AuthorizationException.code()), None),
+        ),
+        (
+            "unknown",
+            deletion_result(Some(FlussError::RequestTimeOut.code()), None),
+        ),
+    ]);
+    let Err(DeleteConsumerError::ItemFailures(items)) = all_deleted(outcomes) else {
+        panic!("expected a partial deletion failure");
+    };
+    assert!(items["deleted"].is_ok());
+    assert!(matches!(
+        items["denied"],
+        Err(OffsetCommitError::Rejected(_))
+    ));
+    assert!(matches!(
+        items["unknown"],
+        Err(OffsetCommitError::Unknown(_))
+    ));
+}
+
+#[tokio::test]
+async fn dispatched_admin_write_timeout_has_a_code_and_an_unknown_outcome() {
+    let peer = CommitPeer::start([Reply::Withhold]).await;
+    let result = peer
+        .group
+        .client
+        .alter_offsets(HashMap::from([(
+            TableBucket::new(1, 0),
+            OffsetAndMetadata::new(10),
+        )]))
+        .await;
+    assert!(matches!(result, Err(OffsetCommitError::Unknown(error))
+        if error.api_error() == Some(FlussError::RequestTimeOut)));
+    assert_eq!(*peer.received.lock(), [10]);
 }
 
 #[tokio::test]
@@ -619,7 +662,7 @@ async fn empty_admin_selections_complete_without_a_server() {
             .delete_consumer_group_offsets("group", &[])
             .await
             .unwrap()
-            .is_ok()
+            .is_empty()
     );
 }
 
