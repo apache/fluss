@@ -15,22 +15,25 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Internal implementation of the stateless REST gateway for Apache Fluss.
+//! Stateless REST gateway for Apache Fluss.
 //!
-//! The library target keeps the executable entry point thin and lets integration tests exercise the production
-//! router and lifecycle in process. The package is not published as a reusable crate and makes no public API
-//! compatibility commitment.
+//! [`auth::Authenticator`] and [`GatewayBuilder`] provide compile-time extension points.
+//! Provider implementations and their registration belong in downstream executables;
+//! the community binary uses only built-in providers.
 //!
 //! # Statelessness contract
 //!
-//! The gateway keeps **no** request-spanning state. There is no session store, no cursor store, and no replay
-//! cache — deliberately, there is not even a `store` module for one to be added to. Every response is derivable
-//! from the request plus current cluster state, so any instance can serve any request and instances can be added
-//! or removed freely behind a plain load balancer.
+//! The gateway has no client session store, cursor store, or replay cache. Immutable credential stores,
+//! connection pools, and schema caches are process services, not per-client sessions. Requests carry their
+//! own credentials and operation context, so instances can be added or removed behind a load balancer.
 
+pub mod auth;
 pub mod backend;
+mod builder;
 pub mod config;
 pub mod error;
 pub mod lifecycle;
 pub mod observability;
 pub mod protocol;
+
+pub use builder::GatewayBuilder;

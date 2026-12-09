@@ -74,16 +74,15 @@ gateway.cluster.default.connect-timeout: 10s
 # Use plaintext or sasl. SASL requires both service account and service secret.
 gateway.cluster.default.connection.security.protocol: plaintext
 
-# Service mode shares one connection authenticated with the configured service
-# account. It is the only supported mode today; user mode is reserved for
-# per-caller identity propagation and is rejected at startup.
+# Service mode uses the service account; user mode forwards the verified HTTP
+# principal and requires SASL plus Fluss permission to act as that user.
 gateway.cluster.default.connection.identity-mode: service
 
 # Configure both values when the Fluss cluster requires SASL/PLAIN.
 # gateway.cluster.default.connection.service.account: gateway-service
 # gateway.cluster.default.connection.service.secret: change-me
 
-# Reserved for the unsupported connection.identity-mode: user.
+# Maximum per-user connections per cluster, including pending connections.
 # gateway.cluster.default.connection.max: 512
 # gateway.cluster.default.connection.idle-timeout: 10m
 
@@ -91,20 +90,17 @@ gateway.cluster.default.connection.identity-mode: service
 # HTTP Caller Authentication
 #==============================================================================
 
-# Only trust mode is implemented today. The password, token, and trusted-header
-# values are reserved for the caller-authentication follow-up and do not protect
-# requests in this release. Trust mode is suitable only for local development or
-# a deployment protected by a trusted network boundary.
+# Select trust, password, or a registered authenticator name.
+# Trust does not verify passwords; use it only within a trusted network boundary.
 gateway.security.authentication: trust
 
-# Reserved password-mode user table.
-# gateway.security.users: alice:change-me
+# Password entries are principal:password or principal:bcrypt:<hash>.
+# Commas separate entries. Quote bcrypt hashes in YAML; keep this file private.
+# gateway.security.users: "alice:bcrypt:<hash>"
 
-# Reserved token-mode token table.
-# gateway.security.tokens: change-me:alice
-
-# Reserved trusted-header-mode header name.
-# gateway.security.trusted-header.name: x-forwarded-user
+# Credential authentication on non-loopback HTTP requires this explicit opt-in.
+# Enable only for a trusted internal hop behind TLS termination.
+gateway.security.allow-insecure-transport: false
 
 #==============================================================================
 # Request Admission

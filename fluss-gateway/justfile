@@ -39,7 +39,7 @@ image-smoke:
 test:
     cargo test --all-targets
 
-# Run the full HTTP-to-Fluss integration test. Requires Docker and a locally available Fluss image;
+# Run the HTTP-to-Fluss tests. Requires Docker and an image supporting SASL proxy authorization;
 # FLUSS_IMAGE and FLUSS_VERSION select it (the client integration CI uses fluss:dev).
 test-e2e:
     cargo build --manifest-path ../fluss-rust/Cargo.toml -p fluss-test-cluster

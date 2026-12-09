@@ -146,21 +146,24 @@ impl NativeFlussBackend {
             Writer::Upsert(upsert.create_writer().map_err(writer_error)?)
         };
 
-        let (mut failures, pending) =
+        let submitted =
             tokio::task::spawn_blocking(move || submit_in_order(&writer, rows, change_types))
                 .await
                 .map_err(map_submit_join_error)?;
 
+        let mut failures = Vec::new();
         let deadline = ctx.deadline();
-        for (index, future) in pending {
-            let error = match tokio::time::timeout_at(deadline.into(), future).await {
-                Ok(Ok(())) => continue,
-                Ok(Err(error)) => classify_unknown(error),
-                Err(_) => GatewayError::new(ErrorKind::DeadlineExceeded, UNKNOWN_COMPLETION),
+        for (index, result) in submitted.into_iter().enumerate() {
+            let error = match result {
+                Err(error) => classify_rejected(error),
+                Ok(future) => match tokio::time::timeout_at(deadline.into(), future).await {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(error)) => classify_unknown(error),
+                    Err(_) => GatewayError::new(ErrorKind::DeadlineExceeded, UNKNOWN_COMPLETION),
+                },
             };
             failures.push(RowWriteError { index, error });
         }
-        failures.sort_by_key(|failure| failure.index);
 
         Ok(WriteResult {
             row_count,
@@ -310,7 +313,8 @@ impl FlussBackend for NativeFlussBackend {
         ctx: &RequestContext,
         request: WriteRequest,
     ) -> GatewayResult<WriteResult> {
-        let connection = ctx.run(self.cache_for(ctx)?.connection(ctx)).await?;
+        let cache = self.cache_for(ctx)?;
+        let connection = ctx.run(cache.connection(ctx)).await?;
         let row_count = request.rows().len() as u64;
         let table = request.table().clone();
         let current = connection
@@ -358,27 +362,18 @@ fn submit_in_order(
     writer: &Writer,
     rows: Vec<GenericRow<'static>>,
     change_types: Vec<ChangeType>,
-) -> (Vec<RowWriteError>, Vec<(usize, WriteResultFuture)>) {
-    let mut failures = Vec::new();
-    let mut pending = Vec::with_capacity(rows.len());
-    for (index, (row, change_type)) in rows.iter().zip(change_types).enumerate() {
-        let submitted = match (writer, change_type) {
+) -> Vec<Result<WriteResultFuture, FlussClientError>> {
+    rows.iter()
+        .zip(change_types)
+        .map(|(row, change_type)| match (writer, change_type) {
             (Writer::Append(writer), ChangeType::AppendOnly) => writer.append(row),
             (Writer::Upsert(writer), ChangeType::Insert) => writer.upsert(row),
             (Writer::Upsert(writer), ChangeType::Delete) => writer.delete(row),
             _ => unreachable!(
                 "WriteRequest::new rejects a mixed batch and any non-write change type"
             ),
-        };
-        match submitted {
-            Ok(future) => pending.push((index, future)),
-            Err(error) => failures.push(RowWriteError {
-                index,
-                error: classify_rejected(error),
-            }),
-        }
-    }
-    (failures, pending)
+        })
+        .collect()
 }
 
 fn classify_rejected(error: FlussClientError) -> GatewayError {
@@ -392,6 +387,7 @@ fn classify_unknown(error: FlussClientError) -> GatewayError {
         error.api_error(),
         Some(
             FlussError::StorageBackpressureException
+                | FlussError::AuthenticateException
                 | FlussError::AuthorizationException
                 | FlussError::TableNotExist
         )
@@ -468,6 +464,7 @@ mod tests {
     fn definite_server_rejections_remain_definite_after_submission() {
         for error in [
             FlussError::StorageBackpressureException,
+            FlussError::AuthenticateException,
             FlussError::AuthorizationException,
             FlussError::TableNotExist,
         ] {
@@ -476,6 +473,16 @@ mod tests {
                     .message()
                     .contains("unknown")
             );
+        }
+    }
+
+    #[test]
+    fn server_acl_failures_reach_the_caller_as_forbidden() {
+        let denied = || api_failure(FlussError::AuthorizationException);
+        for error in [classify_rejected(denied()), classify_unknown(denied())] {
+            assert_eq!(error.kind(), ErrorKind::Unauthorized);
+            assert_eq!(error.code(), "unauthorized");
+            assert_eq!(error.message(), "Fluss denied permission to write the row");
         }
     }
 
