@@ -23,7 +23,9 @@ import org.apache.spark.unsafe.types.{BinaryView, VariantVal}
 /** Version-specific getters required by Spark's row and array interfaces. */
 trait SparkRowGetters extends SpecializedGetters {
 
-  override def getBinaryView(ordinal: Int): BinaryView = BinaryView.fromBytes(getBinary(ordinal))
+  override def getBinaryView(ordinal: Int): BinaryView = {
+    if (isNullAt(ordinal)) null else BinaryView.fromBytes(getBinary(ordinal))
+  }
 
   override def getVariant(ordinal: Int): VariantVal = {
     throw new UnsupportedOperationException("Fluss does not support Spark VARIANT values")

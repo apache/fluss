@@ -65,6 +65,32 @@ class Spark4SqlExtensionTest extends FlussSparkTestBase {
     }
   }
 
+  test("EXPLAIN plans a Fluss procedure call in both parameter binding modes") {
+    inBothBindingModes {
+      val result = spark.sql(
+        s"EXPLAIN CALL $DEFAULT_CATALOG.sys.get_cluster_configs(array(:key))",
+        Map("key" -> ConfigOptions.KV_SNAPSHOT_INTERVAL.key()))
+      assertThat(result.head().getString(0)).contains("CallProcedure")
+    }
+  }
+
+  test("a SQL script executes a Fluss procedure in the selected branch") {
+    val key = ConfigOptions.KV_SNAPSHOT_INTERVAL.key()
+    inBothBindingModes {
+      val result = spark.sql(
+        s"""BEGIN
+           |  IF false THEN SELECT 'wrong branch';
+           |  ELSE
+           |    CALL $DEFAULT_CATALOG.sys.get_cluster_configs(array(:key));
+           |    SELECT 'after call';
+           |  END IF;
+           |END""".stripMargin,
+        Map("key" -> key)
+      )
+      checkAnswer(result, Row("after call") :: Nil)
+    }
+  }
+
   test("other catalogs retain native CALL parsing, binding and execution") {
     spark.conf.set("spark.sql.catalog.native_call", classOf[Spark4NativeCallTestCatalog].getName)
     val parser = spark.sessionState.sqlParser

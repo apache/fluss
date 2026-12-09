@@ -68,26 +68,6 @@
             <version>${spark.version}</version>
             <scope>provided</scope>
         </dependency>
-        <dependency>
-            <groupId>org.scala-lang</groupId>
-            <artifactId>scala-library</artifactId>
-            <version>${scala.version}</version>
-            <scope>provided</scope>
-        </dependency>
-        <dependency>
-            <groupId>org.scala-lang</groupId>
-            <artifactId>scala-reflect</artifactId>
-            <version>${scala.version}</version>
-            <scope>provided</scope>
-        </dependency>
-        <dependency>
-            <groupId>org.scala-lang</groupId>
-            <artifactId>scala-compiler</artifactId>
-            <version>${scala.version}</version>
-            <scope>provided</scope>
-        </dependency>
-
-
 
         <dependency>
             <groupId>org.apache.fluss</groupId>
@@ -266,6 +246,8 @@
                             <sources>
                                 <source>../fluss-spark-common/src/main/scala</source>
                                 <source>../fluss-spark-common/src/main/java</source>
+                                <!-- Spark 4 ships tiering in the connector jar. Submit it with
+                                     org.apache.fluss.spark.tiering.SparkLakeTiering as the spark-submit main class. -->
                                 <source>../fluss-spark-tiering/src/main/scala</source>
                             </sources>
                         </configuration>
@@ -293,6 +275,13 @@
                     <args combine.self="override">
                         <arg>-release:17</arg>
                     </args>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-javadoc-plugin</artifactId>
+                <configuration>
+                    <release>${target.java.version}</release>
                 </configuration>
             </plugin>
             <plugin>

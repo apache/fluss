@@ -40,5 +40,15 @@ COMMON_OPTIONS="-Prelease -DskipTests -DretryFailedDeploymentCount=10 "
 
 cd ..
 
+# Check the Spark 4 JDK before staging any artifacts.
+SPARK4_JAVA_HOME=${JAVA17_HOME:-${JAVA_HOME:-}}
+if [[ -z "$SPARK4_JAVA_HOME" || ! -x "$SPARK4_JAVA_HOME/bin/javac" ]] ||
+    ! "$SPARK4_JAVA_HOME/bin/javac" -version 2>&1 | grep -Eq '^javac 17([.]|$)'; then
+  echo "Set JAVA17_HOME to a JDK 17 installation for the Spark 4 release." >&2
+  exit 1
+fi
+
 echo "Deploying to repository.apache.org"
-$MVN clean deploy $COMMON_OPTIONS
+$MVN clean deploy $COMMON_OPTIONS -Pspark3.4,spark3.5
+JAVA_HOME="$SPARK4_JAVA_HOME" PATH="$SPARK4_JAVA_HOME/bin:$PATH" \
+  $MVN clean deploy $COMMON_OPTIONS -Pspark4 -pl fluss-spark/fluss-spark-4.2

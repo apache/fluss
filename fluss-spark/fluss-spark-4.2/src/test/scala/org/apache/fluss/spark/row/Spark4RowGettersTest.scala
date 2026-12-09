@@ -17,7 +17,8 @@
 
 package org.apache.fluss.spark.row
 
-import org.apache.fluss.row.{GenericArray, GenericRow}
+import org.apache.fluss.row.{BinaryArray, BinaryArrayWriter, GenericArray, GenericRow}
+import org.apache.fluss.row.array.PrimitiveBinaryArray
 import org.apache.fluss.spark.SparkConversions
 import org.apache.fluss.types.{DataTypes, RowType}
 
@@ -47,16 +48,31 @@ class Spark4RowGettersTest extends AnyFunSuite {
 
   test("Spark binary views preserve variable-length bytes, empty values and null array elements") {
     val rowType = RowType.builder().field("values", DataTypes.ARRAY(DataTypes.BYTES)).build()
-    val values = new GenericArray(Array[Object](Array.empty[Byte], Array[Byte](1, 2, 3), null))
+    val values = new PrimitiveBinaryArray()
+    val writer =
+      new BinaryArrayWriter(values, 3, BinaryArray.calculateFixLengthPartSize(DataTypes.BYTES))
+    writer.writeBytes(0, Array.empty[Byte])
+    writer.writeBytes(1, Array[Byte](1, 2, 3))
+    writer.setNullAt(2)
+    writer.complete()
     val row = new FlussAsSparkRow(rowType).replace(GenericRow.of(values))
-    val array = row.getArray(0)
+    val array = new FlussAsSparkArray(DataTypes.BYTES).replace(values)
     assertThat(array.getBinaryView(0).numBytes()).isZero()
     assertThat(array.getBinaryView(1).getBytes).containsExactly(1.toByte, 2.toByte, 3.toByte)
+    assertThat(array.getBinaryView(2)).isNull()
     val projected =
       UnsafeProjection.create(SparkConversions.toSparkDataType(rowType))(row).getArray(0)
     assertThat(projected.getBinary(0)).isEmpty()
     assertThat(projected.getBinary(1)).containsExactly(1.toByte, 2.toByte, 3.toByte)
     assertThat(projected.isNullAt(2)).isTrue()
+  }
+
+  test("binary getters reject unsupported Fluss array types") {
+    val array = new FlussAsSparkArray(DataTypes.INT)
+      .replace(new GenericArray(Array[Object](Integer.valueOf(1))))
+    assertThatThrownBy(() => array.getBinary(0))
+      .isInstanceOf(classOf[UnsupportedOperationException])
+      .hasMessageContaining("INT")
   }
 
   test("Fluss rows and arrays reject Spark VARIANT getters explicitly") {

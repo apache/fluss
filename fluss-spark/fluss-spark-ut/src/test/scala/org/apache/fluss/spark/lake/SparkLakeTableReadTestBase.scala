@@ -32,7 +32,7 @@ import org.assertj.core.api.IntegerAssert
 
 import java.time.Duration
 
-import scala.jdk.CollectionConverters._
+import scala.collection.JavaConverters._
 
 /**
  * Base class for lake-enabled table read tests. Subclasses provide the lake format config and lake

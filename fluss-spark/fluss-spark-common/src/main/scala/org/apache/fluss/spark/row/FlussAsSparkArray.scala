@@ -96,6 +96,7 @@ class FlussAsSparkArray(elementType: FlussDataType) extends SparkArrayData with 
     elementType match {
       case binaryType: FlussBinaryType => flussArray.getBinary(ordinal, binaryType.getLength)
       case _: FlussBytesType => flussArray.getBytes(ordinal)
+      case _ => throw new UnsupportedOperationException("Unsupported type: " + elementType)
     }
   }
 

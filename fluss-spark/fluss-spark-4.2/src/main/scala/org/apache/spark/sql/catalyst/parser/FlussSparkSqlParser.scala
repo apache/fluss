@@ -24,7 +24,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.{FunctionIdentifier, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.{BindParameters, GeneralParameterizedQuery, NameParameterizedQuery, PosParameterizedQuery, UnresolvedProcedure}
 import org.apache.spark.sql.catalyst.expressions.{Expression, NamedArgumentExpression}
-import org.apache.spark.sql.catalyst.plans.logical.{Call, LogicalPlan}
+import org.apache.spark.sql.catalyst.plans.logical.{Call, CompoundBody, CompoundPlanStatement, ExceptionHandler, IfElseStatement, LogicalPlan, SearchedCaseStatement, SimpleCaseStatement, SingleStatement, SupervisingCommand}
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin => SparkCurrentOrigin}
 import org.apache.spark.sql.connector.catalog.CatalogNotFoundException
 import org.apache.spark.sql.types.{DataType, StructType}
@@ -38,16 +38,10 @@ class FlussSparkSqlParser(delegate: ParserInterface, spark: SparkSession) extend
       sqlText: String,
       parameterContext: ParameterContext): LogicalPlan = {
     val parsed = delegate.parsePlanWithParameters(sqlText, parameterContext)
-    val bound = parsed match {
-      case call @ Call(UnresolvedProcedure(name), _, _)
-          if spark.sessionState.conf.legacyParameterSubstitutionConstantsOnly &&
-            isFlussCatalog(name) =>
-        // Fluss argument wrappers are not Catalyst expressions. Bind native CALL arguments
-        // before wrapping them so legacy analyzer binding can still see every marker.
-        bindCallParameters(call, parameterContext)
-      case other => other
-    }
-    routeCall(bound)
+    val legacyParams =
+      Option.when(spark.sessionState.conf.legacyParameterSubstitutionConstantsOnly)(
+        parameterContext)
+    routeCall(parsed, legacyParams)
   }
 
   override def parseQuery(sqlText: String): LogicalPlan = delegate.parseQuery(sqlText)
@@ -69,16 +63,52 @@ class FlussSparkSqlParser(delegate: ParserInterface, spark: SparkSession) extend
 
   override def parseDataType(sqlText: String): DataType = delegate.parseDataType(sqlText)
 
-  private def routeCall(plan: LogicalPlan): LogicalPlan = plan match {
-    case call @ Call(UnresolvedProcedure(name), args, _) if isFlussCatalog(name) =>
-      SparkCurrentOrigin.withOrigin(call.origin) {
-        val arguments = args.map {
-          case NamedArgumentExpression(key, value) => FlussNamedArgument(key, value)
-          case expression => FlussPositionalArgument(expression)
-        }
-        FlussCallStatement(name, arguments)
+  private def routeCall(
+      plan: LogicalPlan,
+      legacyParams: Option[ParameterContext] = None): LogicalPlan = {
+    def route(node: LogicalPlan): LogicalPlan = SparkCurrentOrigin.withOrigin(node.origin) {
+      node match {
+        case call @ Call(UnresolvedProcedure(name), _, _) if isFlussCatalog(name) =>
+          // Bind native arguments before hiding their markers inside Fluss argument wrappers.
+          legacyParams.fold[LogicalPlan](call)(bindCallParameters(call, _)) match {
+            case Call(_, args, _) =>
+              val arguments = args.map {
+                case NamedArgumentExpression(key, value) => FlussNamedArgument(key, value)
+                case expression => FlussPositionalArgument(expression)
+              }
+              FlussCallStatement(name, arguments)
+            case other => other
+          }
+        case command: SupervisingCommand => command.withTransformedSupervisedPlan(route)
+        case statement: SingleStatement => statement.copy(parsedPlan = route(statement.parsedPlan))
+        case body: CompoundBody => routeBody(body)
+        // Spark 4.2's withNewChildren does not preserve ELSE in these scripting nodes.
+        case stmt: IfElseStatement =>
+          stmt.copy(
+            conditionalBodies = stmt.conditionalBodies.map(routeBody),
+            elseBody = stmt.elseBody.map(routeBody))
+        case stmt: SearchedCaseStatement =>
+          stmt.copy(
+            conditionalBodies = stmt.conditionalBodies.map(routeBody),
+            elseBody = stmt.elseBody.map(routeBody))
+        case stmt: SimpleCaseStatement =>
+          stmt.copy(
+            conditionalBodies = stmt.conditionalBodies.map(routeBody),
+            elseBody = stmt.elseBody.map(routeBody))
+        case stmt: CompoundPlanStatement => stmt.mapChildren(route)
+        case other => other
       }
-    case other => other
+    }
+
+    // Handlers and declared conditions are omitted by CompoundBody.withNewChildren in Spark 4.2.
+    def routeBody(body: CompoundBody): CompoundBody = SparkCurrentOrigin.withOrigin(body.origin) {
+      body.copy(
+        collection = body.collection.map(stmt => route(stmt).asInstanceOf[CompoundPlanStatement]),
+        handlers = body.handlers.map(handler => route(handler).asInstanceOf[ExceptionHandler])
+      )
+    }
+
+    route(plan)
   }
 
   private def bindCallParameters(call: Call, context: ParameterContext): LogicalPlan = {

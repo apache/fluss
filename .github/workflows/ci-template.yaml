@@ -81,7 +81,7 @@ jobs:
           echo "MAVEN_TOOLCHAIN_ARGS=-t ${{ runner.temp }}/toolchains.xml -Dtoolchain.jdk.discover=false" >> "$GITHUB_ENV"
       - name: Build
         run: |
-          mvn -T 1C -B clean install -DskipTests $MAVEN_TOOLCHAIN_ARGS ${{ startsWith(matrix.module, 'spark3') && '-Pspark3.4,spark3.5' || '' }} ${{ matrix.module == 'spark3-scala213' && '-Pscala-2.13' || '' }} ${{ inputs.maven-parameters }}
+          mvn -T 1C -B clean install -DskipTests $MAVEN_TOOLCHAIN_ARGS ${{ startsWith(matrix.module, 'spark3') && '-Pspark3.4,spark3.5' || startsWith(matrix.module, 'spark4') && '-Pspark4' || '' }} ${{ matrix.module == 'spark3-scala213' && '-Pscala-2.13' || '' }} ${{ inputs.maven-parameters }}
       - name: Test
         timeout-minutes: 60
         run: |
@@ -102,6 +102,7 @@ jobs:
         uses: actions/upload-artifact@v6
         if: ${{ always() && startsWith(matrix.module, 'spark4') }}
         with:
+          if-no-files-found: ignore
           name: test-results-${{ matrix.module }}-${{ github.run_number}}#${{ github.run_attempt }}
           path: ${{ github.workspace }}/fluss-spark/fluss-spark-4.2/target/surefire-reports/*.xml
       - name: Upload build logs

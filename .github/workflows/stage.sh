@@ -42,21 +42,15 @@ fluss-flink/fluss-flink-2.2,\
 fluss-flink/fluss-flink-2.3\
 "
 
-MODULES_COMMON_SPARK="\
+MODULES_DEFAULT_SPARK="\
 fluss-spark,\
 fluss-spark/fluss-spark-common,\
 fluss-spark/fluss-spark-ut,\
 fluss-spark/fluss-spark-tiering,\
+fluss-spark/fluss-spark-3.5\
 "
 
-MODULES_SPARK3="\
-fluss-spark,\
-fluss-spark/fluss-spark-common,\
-fluss-spark/fluss-spark-ut,\
-fluss-spark/fluss-spark-tiering,\
-fluss-spark/fluss-spark-3.5,\
-fluss-spark/fluss-spark-3.4,\
-"
+MODULES_SPARK3="$MODULES_DEFAULT_SPARK,fluss-spark/fluss-spark-3.4"
 
 MODULES_SPARK4="\
 fluss-spark,\
@@ -83,7 +77,7 @@ function get_test_modules_for_stage() {
     local modules_lake=$MODULES_LAKE
     local negated_flink1=\!${MODULES_FLINK1//,/,\!}
     local negated_flink2=\!${MODULES_FLINK2//,/,\!}
-    local negated_spark=\!${MODULES_COMMON_SPARK//,/,\!}
+    local negated_spark=\!${MODULES_DEFAULT_SPARK//,/,\!}
     local negated_lake=\!${MODULES_LAKE//,/,\!}
     local modules_core="$negated_flink1,$negated_flink2,$negated_spark,$negated_lake"
 

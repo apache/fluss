@@ -62,6 +62,17 @@ class Spark4CollationTest extends FlussSparkTestBase {
     }
   }
 
+  test("incremental TVF accepts collated timestamp arguments") {
+    val table = scopedTableName("collated_window")
+    withTable(table) {
+      sql(s"CREATE TABLE $table (id INT)")
+      val result = sql(s"""SELECT * FROM fluss_incremental_between_timestamp(
+                          |  '$table', '1000' COLLATE UTF8_LCASE, '2000' COLLATE UTF8_LCASE)
+                          |""".stripMargin)
+      checkAnswer(result, Nil)
+    }
+  }
+
   test("collated V2 predicate literals cannot become bytewise Fluss pushdowns") {
     val rowType =
       RowType.of(Array[org.apache.fluss.types.DataType](DataTypes.STRING()), Array("value"))
