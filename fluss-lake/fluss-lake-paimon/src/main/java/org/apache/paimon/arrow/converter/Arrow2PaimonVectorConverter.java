@@ -18,6 +18,8 @@
 
 package org.apache.paimon.arrow.converter;
 
+import org.apache.fluss.lake.paimon.utils.ArrowVariantColumnVector;
+
 import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.BitVector;
 import org.apache.arrow.vector.DateDayVector;
@@ -70,6 +72,7 @@ import org.apache.paimon.types.CharType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeVisitor;
+import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.DateType;
 import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.DoubleType;
@@ -109,12 +112,13 @@ import java.util.List;
  *   <li>{@code TimeType}: handle all Arrow time vector types ({@code TimeMilliVector}, {@code
  *       TimeMicroVector}, {@code TimeNanoVector}, {@code TimeSecVector}) instead of hardcoding
  *       {@code TimeMilliVector}.
+ *   <li>{@code VariantType}: map binary children by name and reconstruct shredded Fluss values.
  *   <li>{@code BinaryType}: use {@code FixedSizeBinaryVector} instead of {@code VarBinaryVector} to
  *       match the fixed-length binary Arrow type.
  * </ul>
  *
- * <p>TODO: remove this class once https://github.com/apache/paimon/issues/8134 is fixed in upstream
- * Paimon.
+ * <p>TODO: replace the copied conversions once https://github.com/apache/paimon/issues/8134 is
+ * fixed in upstream Paimon, retaining the Fluss-specific Variant adaptation.
  */
 public interface Arrow2PaimonVectorConverter {
 
@@ -477,7 +481,16 @@ public interface Arrow2PaimonVectorConverter {
 
         @Override
         public Arrow2PaimonVectorConverter visit(VariantType variantType) {
-            throw new UnsupportedOperationException();
+            Arrow2PaimonVectorConverter binaryConverter =
+                    visit(
+                            RowType.builder()
+                                    .field("value", DataTypes.BYTES())
+                                    .field("metadata", DataTypes.BYTES())
+                                    .build());
+            return vector ->
+                    ((StructVector) vector).getChild("typed_value") == null
+                            ? binaryConverter.convertVector(vector)
+                            : new ArrowVariantColumnVector((StructVector) vector);
         }
 
         @Override
