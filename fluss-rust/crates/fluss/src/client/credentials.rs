@@ -31,8 +31,6 @@ use tokio::task::JoinHandle;
 
 /// Default renewal time ratio - refresh at 80% of token lifetime
 const DEFAULT_TOKEN_RENEWAL_RATIO: f64 = 0.8;
-/// Default retry backoff when token fetch fails
-const DEFAULT_RENEWAL_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 // Leave time for a retry within the initial wait even if the first RPC times out.
 const INITIAL_TOKEN_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -181,7 +179,7 @@ fn build_remote_fs_props(
 ///
 /// # Example
 /// ```ignore
-/// let manager = SecurityTokenManager::new(rpc_client, metadata);
+/// let manager = SecurityTokenManager::new(rpc_client, metadata, renewal_retry_backoff);
 /// let credentials_rx = manager.subscribe();
 /// manager.start();
 ///
@@ -205,13 +203,22 @@ pub struct SecurityTokenManager {
 }
 
 impl SecurityTokenManager {
-    pub fn new(rpc_client: Arc<RpcClient>, metadata: Arc<Metadata>) -> Self {
+    /// Creates a manager whose failed token fetches are retried after
+    /// `renewal_retry_backoff`. Callers pass the client configuration's
+    /// `filesystem_security_token_renewal_backoff_ms`. While the first token
+    /// has not yet arrived, retries of retriable failures are additionally
+    /// capped at `INITIAL_TOKEN_RETRY_BACKOFF`.
+    pub fn new(
+        rpc_client: Arc<RpcClient>,
+        metadata: Arc<Metadata>,
+        renewal_retry_backoff: Duration,
+    ) -> Self {
         let (credentials_tx, credentials_rx) = watch::channel(None);
         Self {
             rpc_client,
             metadata,
             token_renewal_ratio: DEFAULT_TOKEN_RENEWAL_RATIO,
-            renewal_retry_backoff: DEFAULT_RENEWAL_RETRY_BACKOFF,
+            renewal_retry_backoff,
             credentials_tx,
             credentials_rx,
             last_error: watch::Sender::new(None),
@@ -225,12 +232,6 @@ impl SecurityTokenManager {
     /// Consumers can call `receiver.borrow()` to get the current value.
     pub fn subscribe(&self) -> CredentialsReceiver {
         self.credentials_rx.clone()
-    }
-
-    #[cfg(test)]
-    pub(super) fn with_retry_backoff_for_test(mut self, backoff: Duration) -> Self {
-        self.renewal_retry_backoff = backoff;
-        self
     }
 
     pub(crate) fn subscribe_for_download(&self) -> RemoteStorageCredentials {
