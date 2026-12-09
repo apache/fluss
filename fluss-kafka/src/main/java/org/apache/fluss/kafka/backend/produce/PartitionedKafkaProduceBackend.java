@@ -28,8 +28,11 @@ import org.apache.fluss.exception.UnknownTableOrBucketException;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.PartitionWrite;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.Record;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.RecordHeader;
+import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.TopicWrite;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceResult.PartitionResult;
+import org.apache.fluss.kafka.backend.produce.KafkaProduceResult.TopicResult;
 import org.apache.fluss.kafka.error.KafkaErrorMapper;
+import org.apache.fluss.kafka.mapping.KafkaTopicMapper;
 import org.apache.fluss.kafka.transcode.KafkaPartitionedLogEncoder;
 import org.apache.fluss.kafka.transcode.KafkaPartitionedLogEncoder.EncodedTarget;
 import org.apache.fluss.metadata.KafkaTableSchema;
@@ -42,11 +45,13 @@ import org.apache.fluss.record.bytesview.MemorySegmentBytesView;
 import org.apache.fluss.rpc.messages.PbProduceLogRespForBucket;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
 import org.apache.fluss.rpc.messages.ProduceLogResponse;
+import org.apache.fluss.rpc.netty.server.Session;
 import org.apache.fluss.server.metadata.MetadataView;
 import org.apache.fluss.server.metadata.PartitionMetadata;
 import org.apache.fluss.server.tablet.InternalLogWriteClient;
 import org.apache.fluss.server.tablet.TabletService;
 import org.apache.fluss.utils.concurrent.ExecutorThreadFactory;
+import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import org.apache.kafka.common.errors.RecordTooLargeException;
 import org.apache.kafka.common.errors.RetriableException;
@@ -81,11 +86,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
-import static org.apache.fluss.kafka.backend.produce.GatewayKafkaProduceBackend.failedPartition;
+import static org.apache.fluss.kafka.error.KafkaErrorMapper.failedPartition;
+import static org.apache.fluss.security.acl.OperationType.WRITE;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /** Owns asynchronous preparation and fanout for partitioned Kafka inputs. */
-final class PartitionedKafkaProduceBackend implements AutoCloseable {
+final class PartitionedKafkaProduceBackend implements KafkaProduceBackend {
 
     private static final int MAX_RETRIES = 3;
     private static final long INITIAL_BACKOFF_MS = 50;
@@ -112,13 +118,14 @@ final class PartitionedKafkaProduceBackend implements AutoCloseable {
     private long reservedBytes;
     private boolean closed;
 
-    PartitionedKafkaProduceBackend(TabletService service, Configuration conf) {
+    PartitionedKafkaProduceBackend(
+            TabletService service, KafkaTopicMapper topicMapper, Configuration conf) {
         this(
                 conf,
                 new KafkaPartitionedLogEncoder(
                         service.getReplicaManager().getArrowBufferAllocator(),
                         service.getReplicaManager().getMemorySegmentPool()),
-                new TabletRouting(service),
+                new TabletRouting(service, topicMapper),
                 service::getInternalLogWriteClient);
     }
 
@@ -165,7 +172,62 @@ final class PartitionedKafkaProduceBackend implements AutoCloseable {
         deadlines.setRemoveOnCancelPolicy(true);
     }
 
-    CompletableFuture<PartitionResult> write(
+    @Override
+    public CompletableFuture<KafkaProduceResult> write(KafkaProduceCommand command) {
+        long deadlineNanos = command.deadlineNanos();
+        Session session = command.session();
+        List<CompletableFuture<TopicResult>> topics = new ArrayList<>();
+        for (TopicWrite topic : command.topics()) {
+            String name = topic.topicName();
+            List<CompletableFuture<PartitionResult>> partitions = new ArrayList<>();
+            MetadataView.Table table;
+            try {
+                table = topic.partitionedTable();
+                if (table == null) {
+                    table = routing.resolvePartitionedTable(name, session.getListenerName());
+                }
+                if (!table.isKafkaEnabled()) {
+                    throw new TableNotExistException(
+                            "Table " + table.getTablePath() + " is not enabled for Kafka.");
+                }
+                routing.authorizeWrite(table.getTablePath(), session);
+            } catch (Exception failure) {
+                List<PartitionResult> errors = new ArrayList<>();
+                for (PartitionWrite partition : topic.partitions()) {
+                    errors.add(failedPartition(partition.partitionId(), failure));
+                }
+                topics.add(CompletableFuture.completedFuture(new TopicResult(name, errors)));
+                continue;
+            }
+            for (PartitionWrite partition : topic.partitions()) {
+                int id = partition.partitionId();
+                if (id < 0 || id >= table.getPartitionedBucketCount()) {
+                    partitions.add(
+                            CompletableFuture.completedFuture(
+                                    new PartitionResult(
+                                            id,
+                                            Errors.UNKNOWN_TOPIC_OR_PARTITION,
+                                            -1L,
+                                            "Unknown Kafka ingress partition.")));
+                } else {
+                    partitions.add(
+                            writePartition(
+                                    table.getTablePath(),
+                                    table.getTableId(),
+                                    partition,
+                                    command.acks(),
+                                    deadlineNanos));
+                }
+            }
+            topics.add(
+                    FutureUtils.combineAll(partitions)
+                            .thenApply(results -> new TopicResult(name, new ArrayList<>(results))));
+        }
+        return FutureUtils.combineAll(topics)
+                .thenApply(results -> new KafkaProduceResult(new ArrayList<>(results)));
+    }
+
+    private CompletableFuture<PartitionResult> writePartition(
             TablePath path, long tableId, PartitionWrite input, short acks, long deadlineNanos) {
         WriteTask task = null;
         try {
@@ -240,8 +302,14 @@ final class PartitionedKafkaProduceBackend implements AutoCloseable {
         // payload readers before closing Arrow/memory pools. This handler does not own the client.
     }
 
-    /** Metadata lookups performed on the preparation stripe, including during a retry. */
+    /** Resolves and authorizes write destinations on the ingress and preparation threads. */
     interface Routing {
+        /** Resolves a topic from the local cache when the caller has not already routed it. */
+        MetadataView.Table resolvePartitionedTable(String topicName, String listenerName);
+
+        /** Checks the Kafka request principal's write access before admitting a topic. */
+        void authorizeWrite(TablePath path, Session session);
+
         /** Loads the table descriptor used to validate and encode this batch. */
         TableInfo resolveTable(TablePath path);
 
@@ -259,8 +327,30 @@ final class PartitionedKafkaProduceBackend implements AutoCloseable {
     private static final class TabletRouting implements Routing {
         private final TabletService service;
 
-        private TabletRouting(TabletService service) {
+        private final KafkaTopicMapper topicMapper;
+
+        private TabletRouting(TabletService service, KafkaTopicMapper topicMapper) {
             this.service = service;
+            this.topicMapper = topicMapper;
+        }
+
+        @Override
+        public MetadataView.Table resolvePartitionedTable(String topicName, String listenerName) {
+            TablePath path = topicMapper.toTablePath(topicName);
+            return service.getMetadataCache()
+                    .getMetadataView(listenerName, ignored -> true)
+                    .getTable(path)
+                    .filter(MetadataView.Table::isPartitioned)
+                    .orElseThrow(
+                            () ->
+                                    new TableNotExistException(
+                                            "Unknown Kafka partitioned table: " + path));
+        }
+
+        @Override
+        public void authorizeWrite(TablePath path, Session session) {
+            service.setCurrentSession(session);
+            service.authorizeTable(WRITE, path);
         }
 
         @Override

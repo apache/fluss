@@ -128,6 +128,7 @@ public final class KafkaPartitionedLogEncoder implements AutoCloseable {
             GenericRow row = plan.rowAssembler().assemble(record, kafkaPartitionId, ingestionTime);
             String name = partitionName(row, tableInfo, partitionGetter);
             partitionRows.computeIfAbsent(name, ignored -> new ArrayList<>()).add(row);
+            // Each partition needs at least one target. Bound the metadata lookup as well.
             checkTargetCount(partitionRows.size(), maxTargets);
         }
         Map<String, PartitionMetadata> partitions =
@@ -144,21 +145,22 @@ public final class KafkaPartitionedLogEncoder implements AutoCloseable {
             long outputBytes = 0;
             for (Map.Entry<String, List<GenericRow>> entry : partitionRows.entrySet()) {
                 PartitionMetadata partition = partitions.get(entry.getKey());
-                int bucketCount = partition.getBucketCount();
-                int bucket = kafkaPartitionId % bucketCount;
-                TableBucket target =
-                        new TableBucket(tableInfo.getTableId(), partition.getPartitionId(), bucket);
-                OptionalInt leader = leaderId(partition, bucket);
-                EncodedRecords encoded = arrowEncoder.encodeRows(entry.getValue(), tableInfo);
-                targets.add(
-                        new EncodedTarget(entry.getKey(), target, bucketCount, leader, encoded));
-                entry.getValue().clear();
-                int encodedBytes = encoded.records().sizeInBytes();
-                if (encodedBytes > maxOutputBytes - outputBytes) {
-                    throw new RecordTooLargeException(
-                            "Partitioned Kafka output exceeds " + maxOutputBytes + " bytes.");
+                Map<Integer, List<GenericRow>> rowsByBucket =
+                        groupRowsByBucket(
+                                entry.getValue(), kafkaPartitionId, partition.getBucketCount());
+                checkTargetCount((long) targets.size() + rowsByBucket.size(), maxTargets);
+                for (Map.Entry<Integer, List<GenericRow>> bucket : rowsByBucket.entrySet()) {
+                    EncodedTarget target =
+                            encodeBucket(tableInfo, partition, bucket.getKey(), bucket.getValue());
+                    targets.add(target);
+                    int encodedBytes = target.encodedRecords().records().sizeInBytes();
+                    if (encodedBytes > maxOutputBytes - outputBytes) {
+                        throw new RecordTooLargeException(
+                                "Partitioned Kafka output exceeds " + maxOutputBytes + " bytes.");
+                    }
+                    outputBytes += encodedBytes;
                 }
-                outputBytes += encodedBytes;
+                entry.getValue().clear();
             }
             ownershipTransferred = true;
             return targets;
@@ -173,6 +175,25 @@ public final class KafkaPartitionedLogEncoder implements AutoCloseable {
     @Override
     public void close() {
         arrowEncoder.close();
+    }
+
+    private static Map<Integer, List<GenericRow>> groupRowsByBucket(
+            List<GenericRow> rows, int kafkaPartitionId, int partitionBucketCount) {
+        return Collections.singletonMap(kafkaPartitionId % partitionBucketCount, rows);
+    }
+
+    private EncodedTarget encodeBucket(
+            TableInfo table, PartitionMetadata partition, int bucketId, List<GenericRow> rows)
+            throws Exception {
+        TableBucket target =
+                new TableBucket(table.getTableId(), partition.getPartitionId(), bucketId);
+        OptionalInt leader = leaderId(partition, bucketId);
+        return new EncodedTarget(
+                partition.getPartitionName(),
+                target,
+                partition.getBucketCount(),
+                leader,
+                arrowEncoder.encodeRows(rows, table));
     }
 
     private static String partitionName(
@@ -224,7 +245,7 @@ public final class KafkaPartitionedLogEncoder implements AutoCloseable {
         return OptionalInt.empty();
     }
 
-    private static void checkTargetCount(int actual, int limit) {
+    private static void checkTargetCount(long actual, int limit) {
         if (actual > limit) {
             throw new RecordTooLargeException(
                     "Partitioned Kafka input exceeds " + limit + " physical write targets.");

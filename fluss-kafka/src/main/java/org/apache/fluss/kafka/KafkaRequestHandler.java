@@ -26,8 +26,8 @@ import org.apache.fluss.kafka.api.sasl.SaslHandshakeHandler;
 import org.apache.fluss.kafka.api.versions.ApiVersionsHandler;
 import org.apache.fluss.kafka.backend.metadata.GatewayKafkaMetadataBackend;
 import org.apache.fluss.kafka.backend.metadata.KafkaMetadataBackend;
-import org.apache.fluss.kafka.backend.produce.GatewayKafkaProduceBackend;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceBackend;
+import org.apache.fluss.kafka.backend.produce.RoutingKafkaProduceBackend;
 import org.apache.fluss.kafka.dispatcher.KafkaApiRegistry;
 import org.apache.fluss.kafka.dispatcher.KafkaRequestDispatcher;
 import org.apache.fluss.kafka.error.KafkaErrorMapper;
@@ -52,7 +52,7 @@ public class KafkaRequestHandler implements RequestHandler<KafkaRequest> {
         this(
                 topicMapper,
                 new GatewayKafkaMetadataBackend(service, topicMapper),
-                new GatewayKafkaProduceBackend(service, topicMapper, conf));
+                new RoutingKafkaProduceBackend(service, topicMapper, conf));
     }
 
     @VisibleForTesting

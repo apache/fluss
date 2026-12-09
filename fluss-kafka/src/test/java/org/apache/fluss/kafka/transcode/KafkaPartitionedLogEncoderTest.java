@@ -25,6 +25,7 @@ import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.TimestampType;
 import org.apache.fluss.kafka.transcode.KafkaPartitionedLogEncoder.EncodedTarget;
 import org.apache.fluss.memory.LazyMemorySegmentPool;
 import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
@@ -77,6 +78,20 @@ class KafkaPartitionedLogEncoderTest {
     @AfterEach
     void closeEncoder() throws Exception {
         IOUtils.closeAll(encoder, allocator, memoryPool);
+    }
+
+    @Test
+    void testTargetLimitCountsDistinctTableBuckets() throws Exception {
+        List<EncodedTarget> targets =
+                encode(2, Long.MAX_VALUE, Long.MAX_VALUE, record("a"), record("b"), record("a"));
+        try {
+            assertThat(targets)
+                    .extracting(EncodedTarget::tableBucket)
+                    .containsExactlyInAnyOrder(
+                            new TableBucket(42, 101L, 0), new TableBucket(42, 102L, 0));
+        } finally {
+            IOUtils.closeAll(targets);
+        }
     }
 
     @Test

@@ -155,7 +155,7 @@ class GatewayKafkaProduceBackendTest extends KafkaServerTestBase {
                     }
                 };
         GatewayKafkaProduceBackend backend =
-                new GatewayKafkaProduceBackend(createTabletService(authorizer), mapper(), conf);
+                new GatewayKafkaProduceBackend(createTabletService(authorizer), mapper());
         backends.add(backend);
         try {
             KafkaProduceCommand command =
@@ -274,7 +274,7 @@ class GatewayKafkaProduceBackendTest extends KafkaServerTestBase {
 
     private GatewayKafkaProduceBackend backend() {
         GatewayKafkaProduceBackend backend =
-                new GatewayKafkaProduceBackend(createTabletService(), mapper(), conf);
+                new GatewayKafkaProduceBackend(createTabletService(), mapper());
         backends.add(backend);
         return backend;
     }

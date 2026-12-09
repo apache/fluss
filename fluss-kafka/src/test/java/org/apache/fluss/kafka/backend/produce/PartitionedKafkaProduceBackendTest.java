@@ -25,6 +25,7 @@ import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.PartitionWrite;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.Record;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.RecordHeader;
+import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.TopicWrite;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceResult.PartitionResult;
 import org.apache.fluss.kafka.transcode.KafkaPartitionedLogEncoder;
 import org.apache.fluss.memory.LazyMemorySegmentPool;
@@ -38,9 +39,14 @@ import org.apache.fluss.rpc.messages.PbProduceLogReqForBucket;
 import org.apache.fluss.rpc.messages.PbProduceLogRespForBucket;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
 import org.apache.fluss.rpc.messages.ProduceLogResponse;
+import org.apache.fluss.rpc.netty.server.Session;
 import org.apache.fluss.rpc.protocol.ApiKeys;
+import org.apache.fluss.security.acl.FlussPrincipal;
 import org.apache.fluss.server.metadata.BucketMetadata;
+import org.apache.fluss.server.metadata.MetadataView;
 import org.apache.fluss.server.metadata.PartitionMetadata;
+import org.apache.fluss.server.metadata.TableMetadata;
+import org.apache.fluss.server.metadata.TabletServerMetadataCache;
 import org.apache.fluss.server.tablet.InternalLogWriteClient;
 import org.apache.fluss.server.tablet.InternalLogWriteConfig;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocator;
@@ -100,6 +106,45 @@ class PartitionedKafkaProduceBackendTest {
         assertThat(owned.key().get()).isEqualTo((byte) 1);
         assertThat(owned.value().get()).isEqualTo((byte) 1);
         assertThat(owned.headers().get(0).value()).containsExactly((byte) 2);
+    }
+
+    @Test
+    void testRoutedWriteRejectsRecreatedTable() throws Exception {
+        try (WriteFixture fixture = new WriteFixture()) {
+            KafkaProduceCommand command = fixture.command("101");
+            TopicWrite topic = command.topics().get(0);
+            TopicWrite routed =
+                    new TopicWrite(
+                            topic,
+                            fixture.resolvePartitionedTable(
+                                    topic.topicName(), command.listenerName()));
+            fixture.table =
+                    TableInfo.of(
+                            fixture.path, 43, 1, fixture.table.toTableDescriptor(), null, 1L, 1L);
+            fixture.metadata.updateTableMetadata(
+                    new TableMetadata(fixture.table, Collections.emptyList()));
+
+            PartitionResult result =
+                    fixture.write(
+                                    command.withTopics(
+                                            Collections.singletonList(routed),
+                                            command.deadlineNanos()))
+                            .get(10, TimeUnit.SECONDS);
+            assertThat(result.error()).isEqualTo(Errors.UNKNOWN_TOPIC_OR_PARTITION);
+            assertThat(fixture.history).isEmpty();
+        }
+    }
+
+    @Test
+    void testRoutedWriteHonorsOriginalDeadline() throws Exception {
+        try (WriteFixture fixture = new WriteFixture()) {
+            KafkaProduceCommand command = fixture.command("101");
+            KafkaProduceCommand expired =
+                    command.withTopics(command.topics(), System.nanoTime() - 1);
+            assertThat(fixture.write(expired).get(10, TimeUnit.SECONDS).error())
+                    .isEqualTo(Errors.REQUEST_TIMED_OUT);
+            assertThat(fixture.history).isEmpty();
+        }
     }
 
     @Test
@@ -205,7 +250,8 @@ class PartitionedKafkaProduceBackendTest {
     private static final class WriteFixture
             implements RpcClient, PartitionedKafkaProduceBackend.Routing {
         private final TablePath path = TablePath.of("db", "partitioned");
-        private final TableInfo table;
+        private TableInfo table;
+        private final TabletServerMetadataCache metadata = new TabletServerMetadataCache(null);
         private final BufferAllocator allocator = BufferAllocatorUtil.createBufferAllocator(null);
         private final LazyMemorySegmentPool pool;
         private final InternalLogWriteClient forwarding;
@@ -224,6 +270,7 @@ class PartitionedKafkaProduceBackendTest {
                             .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
                             .build();
             table = TableInfo.of(path, 42, 1, descriptor, null, 1L, 1L);
+            metadata.updateTableMetadata(new TableMetadata(table, Collections.emptyList()));
             forwarding = new InternalLogWriteClient(this, new InternalLogWriteConfig(conf));
             backend =
                     new PartitionedKafkaProduceBackend(
@@ -234,6 +281,10 @@ class PartitionedKafkaProduceBackendTest {
         }
 
         private CompletableFuture<PartitionResult> write(String... partitions) {
+            return write(command(partitions));
+        }
+
+        private KafkaProduceCommand command(String... partitions) {
             List<Record> records = new ArrayList<>();
             for (String partition : partitions) {
                 String json = "{\"p\":\"" + partition + "\"}";
@@ -244,12 +295,33 @@ class PartitionedKafkaProduceBackendTest {
                                 ByteBuffer.wrap(json.getBytes(StandardCharsets.UTF_8)),
                                 Collections.emptyList()));
             }
-            return backend.write(
-                    path,
-                    table.getTableId(),
-                    new PartitionWrite(0, records),
+            return new KafkaProduceCommand(
                     (short) -1,
-                    System.nanoTime() + TimeUnit.SECONDS.toNanos(30));
+                    30000,
+                    Collections.singletonList(
+                            new TopicWrite(
+                                    path.toString(),
+                                    Collections.singletonList(new PartitionWrite(0, records)))),
+                    "KAFKA",
+                    null,
+                    FlussPrincipal.ANONYMOUS);
+        }
+
+        private CompletableFuture<PartitionResult> write(KafkaProduceCommand command) {
+            return backend.write(command)
+                    .thenApply(result -> result.topics().get(0).partitions().get(0));
+        }
+
+        @Override
+        public MetadataView.Table resolvePartitionedTable(String topicName, String listenerName) {
+            assertThat(topicName).isEqualTo(path.toString());
+            return metadata.getMetadataView(listenerName, ignored -> true).getTable(path).get();
+        }
+
+        @Override
+        public void authorizeWrite(TablePath requested, Session session) {
+            assertThat(requested).isEqualTo(path);
+            assertThat(session.getPrincipal()).isEqualTo(FlussPrincipal.ANONYMOUS);
         }
 
         private NativeWrite nextRequest() throws InterruptedException {

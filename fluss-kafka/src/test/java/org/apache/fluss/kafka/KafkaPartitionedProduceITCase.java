@@ -39,6 +39,7 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
 
 import org.apache.kafka.clients.producer.KafkaProducer;
@@ -50,6 +51,7 @@ import org.apache.kafka.common.message.ProduceRequestData;
 import org.apache.kafka.common.message.ProduceRequestData.PartitionProduceData;
 import org.apache.kafka.common.message.ProduceRequestData.TopicProduceData;
 import org.apache.kafka.common.message.ProduceResponseData.PartitionProduceResponse;
+import org.apache.kafka.common.message.ProduceResponseData.TopicProduceResponse;
 import org.apache.kafka.common.protocol.Errors;
 import org.apache.kafka.common.record.MemoryRecords;
 import org.apache.kafka.common.record.SimpleRecord;
@@ -75,6 +77,7 @@ import static org.apache.fluss.kafka.KafkaSocketTestUtils.connect;
 import static org.apache.fluss.kafka.KafkaSocketTestUtils.sendRequest;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.tuple;
 
 /** Real Kafka ingress, cross-server partition fanout, and native partitioned log readback. */
 class KafkaPartitionedProduceITCase {
@@ -87,6 +90,74 @@ class KafkaPartitionedProduceITCase {
                     .setClusterConf(clusterConfig())
                     .setTabletServerListeners("FLUSS://localhost:0,KAFKA://localhost:0")
                     .build();
+
+    private final TestTableNames tableNames = new TestTableNames();
+
+    @Test
+    void testMixedProduceRoutesEachTableAndIsolatesMissingTopic() throws Exception {
+        TablePath partitioned = tableNames.tablePath(DATABASE, "partitioned");
+        TablePath direct = tableNames.tablePath(DATABASE, "direct");
+        TablePath missing = tableNames.tablePath(DATABASE, "missing");
+        try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
+                Admin admin = connection.getAdmin()) {
+            createTable(admin, partitioned);
+            PartitionInfo partition = createPartition(admin, partitioned, "A");
+            admin.createTable(
+                            direct,
+                            TableDescriptor.builder()
+                                    .schema(
+                                            Schema.newBuilder()
+                                                    .column("seq", DataTypes.INT())
+                                                    .build())
+                                    .distributedBy(1)
+                                    .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
+                                    .build(),
+                            false)
+                    .get();
+            TableBucket directBucket =
+                    new TableBucket(admin.getTableInfo(direct).get().getTableId(), 0);
+            CLUSTER.waitUntilAllReplicaReady(directBucket);
+            int leader = CLUSTER.waitAndGetLeader(directBucket);
+            ServerNode entry =
+                    CLUSTER.getTabletServerNodes("KAFKA").stream()
+                            .filter(node -> node.id() == leader)
+                            .findFirst()
+                            .get();
+            retry(
+                    Duration.ofSeconds(30),
+                    () ->
+                            assertThat(
+                                            CLUSTER.getTabletServerById(leader)
+                                                    .getMetadataCache()
+                                                    .getKafkaPartitionedTableInfo(partitioned))
+                                    .isPresent());
+            try (Socket socket = connect(entry, 15000)) {
+                ProduceResponse response =
+                        produce(
+                                socket,
+                                topicData(partitioned, 0, json(7, "A")),
+                                topicData(missing, 0, "{}"),
+                                topicData(direct, 0, "{\"seq\":8}"));
+                assertThat(response.data().responses())
+                        .extracting(TopicProduceResponse::name)
+                        .containsExactly(
+                                partitioned.toString(), missing.toString(), direct.toString());
+                assertThat(response.data().responses())
+                        .flatExtracting(TopicProduceResponse::partitionResponses)
+                        .extracting(
+                                PartitionProduceResponse::errorCode,
+                                PartitionProduceResponse::baseOffset)
+                        .containsExactly(
+                                tuple(Errors.NONE.code(), -1L),
+                                tuple(Errors.UNKNOWN_TOPIC_OR_PARTITION.code(), -1L),
+                                tuple(Errors.NONE.code(), 0L));
+            }
+            assertThat(read(connection, partitioned, partition, 0, 1, row -> row.getInt(0)))
+                    .containsExactly(7);
+            assertThat(CLUSTER.waitAndGetLeaderReplica(directBucket).getLocalLogEndOffset())
+                    .isEqualTo(1L);
+        }
+    }
 
     @Test
     void testBatchRoutesToDifferentPartitionLeadersAfterRescaling() throws Exception {
@@ -283,6 +354,15 @@ class KafkaPartitionedProduceITCase {
     private static void assertProduceResult(
             Socket socket, TablePath path, int ingress, Errors expected, String... values)
             throws Exception {
+        ProduceResponse response = produce(socket, topicData(path, ingress, values));
+        PartitionProduceResponse result =
+                response.data().responses().find(path.toString()).partitionResponses().get(0);
+        assertThat(result.index()).isEqualTo(ingress);
+        assertThat(result.errorCode()).as("%s", result.errorMessage()).isEqualTo(expected.code());
+        assertThat(result.baseOffset()).isEqualTo(-1L);
+    }
+
+    private static TopicProduceData topicData(TablePath path, int ingress, String... values) {
         SimpleRecord[] records =
                 Arrays.stream(values)
                         .map(value -> new SimpleRecord(value.getBytes(StandardCharsets.UTF_8)))
@@ -291,20 +371,17 @@ class KafkaPartitionedProduceITCase {
                 new PartitionProduceData()
                         .setIndex(ingress)
                         .setRecords(MemoryRecords.withRecords(Compression.NONE, records));
-        TopicProduceData topic =
-                new TopicProduceData()
-                        .setName(path.toString())
-                        .setPartitionData(Collections.singletonList(partition));
+        return new TopicProduceData()
+                .setName(path.toString())
+                .setPartitionData(Collections.singletonList(partition));
+    }
+
+    private static ProduceResponse produce(Socket socket, TopicProduceData... topics)
+            throws Exception {
         ProduceRequestData request =
                 new ProduceRequestData().setAcks((short) 1).setTimeoutMs(10000);
-        request.topicData().add(topic);
-        ProduceResponse response =
-                (ProduceResponse) sendRequest(socket, new ProduceRequest(request, (short) 9));
-        PartitionProduceResponse result =
-                response.data().responses().find(path.toString()).partitionResponses().get(0);
-        assertThat(result.index()).isEqualTo(ingress);
-        assertThat(result.errorCode()).as("%s", result.errorMessage()).isEqualTo(expected.code());
-        assertThat(result.baseOffset()).isEqualTo(-1L);
+        Collections.addAll(request.topicData(), topics);
+        return (ProduceResponse) sendRequest(socket, new ProduceRequest(request, (short) 9));
     }
 
     private static <T> List<T> read(
