@@ -30,7 +30,7 @@ Currently, the supported dynamically updatable server configurations include:
 - `coordinator.rebalance.max-inflight-tasks`: Control the maximum number of bucket-level rebalance tasks that can run concurrently. The value must be at least `1`.
 
 
-You can update the configuration of a cluster with [Java client](#using-java-client) or [Flink SQL](#using-flink-sql).
+You can update the configuration of a cluster with [Java client](#updating-cluster-configs) or [Flink SQL](#updating-cluster-configs).
 
 <Tabs>
 <TabItem value="java" label="Java Client" default>
