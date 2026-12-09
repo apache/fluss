@@ -36,36 +36,92 @@ import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /** Reconstructs complete Variant values using the physical layout carried by the batch. */
 @Internal
-public final class ShreddedVariantColumnVector implements VariantColumnVector {
-    private final StructVector variantVector;
-    private final VarBinaryVector metadataVector;
-    private final VarBinaryVector residualVector;
-    private final StructVector typedVector;
-    private final StructVector[] fields;
-    private final VarBinaryVector[] fallbacks;
-    private final FieldVector[] scalars;
+public final class ShreddedVariantColumnVector<V> implements VariantColumnVector {
+    private final VectorAccess<V> access;
+    private final V variantVector;
+    private final V metadataVector;
+    private final V residualVector;
+    private final V typedVector;
+    private final List<V> fields;
+    private final List<V> fallbacks = new ArrayList<>();
+    private final List<V> scalars = new ArrayList<>();
 
-    /** Creates a reader from the batch's physical Variant layout. */
-    public ShreddedVariantColumnVector(StructVector vector) {
-        ArrowVariantShredding.validateVariantField(vector.getField());
+    /** Creates a reader from a validated physical Variant layout. */
+    public ShreddedVariantColumnVector(V vector, VectorAccess<V> access) {
+        this.access = access;
         variantVector = vector;
-        metadataVector = vector.getChild("metadata", VarBinaryVector.class);
-        residualVector = vector.getChild("value", VarBinaryVector.class);
-        typedVector = vector.getChild("typed_value", StructVector.class);
-        List<FieldVector> children = typedVector.getChildrenFromFields();
-        fields = new StructVector[children.size()];
-        fallbacks = new VarBinaryVector[children.size()];
-        scalars = new FieldVector[children.size()];
-        for (int i = 0; i < children.size(); i++) {
-            fields[i] = (StructVector) children.get(i);
-            fallbacks[i] = fields[i].getChild("value", VarBinaryVector.class);
-            scalars[i] = fields[i].getChild("typed_value");
+        metadataVector = access.child(vector, "metadata");
+        residualVector = access.child(vector, "value");
+        typedVector = access.child(vector, "typed_value");
+        fields = access.children(typedVector);
+        for (V field : fields) {
+            fallbacks.add(access.child(field, "value"));
+            scalars.add(access.child(field, "typed_value"));
         }
+    }
+
+    /** Creates a reader for shaded Arrow vectors. */
+    public static ShreddedVariantColumnVector<FieldVector> create(StructVector vector) {
+        ArrowVariantShredding.validateVariantField(vector.getField());
+        return new ShreddedVariantColumnVector<>(
+                vector,
+                new VectorAccess<FieldVector>() {
+                    @Override
+                    public FieldVector child(FieldVector parent, String name) {
+                        return ((StructVector) parent).getChild(name);
+                    }
+
+                    @Override
+                    public List<FieldVector> children(FieldVector parent) {
+                        return parent.getChildrenFromFields();
+                    }
+
+                    @Override
+                    public String name(FieldVector child) {
+                        return child.getName();
+                    }
+
+                    @Override
+                    public boolean isNull(FieldVector child, int row) {
+                        return child.isNull(row);
+                    }
+
+                    @Override
+                    public byte[] binary(FieldVector child, int row) {
+                        return ((VarBinaryVector) child).get(row);
+                    }
+
+                    @Override
+                    public byte[] scalar(FieldVector child, int row) {
+                        return ArrowVariantShredding.readTyped(child, row);
+                    }
+                });
+    }
+
+    /** Access to shaded or unshaded Arrow vectors without duplicating reconstruction rules. */
+    public interface VectorAccess<V> {
+        /** Returns a named struct child. */
+        V child(V parent, String name);
+
+        /** Returns struct children in physical order. */
+        List<V> children(V parent);
+
+        /** Returns a child's field name. */
+        String name(V vector);
+
+        /** Returns whether the row is null. */
+        boolean isNull(V vector, int row);
+
+        /** Copies a binary value out of the vector. */
+        byte[] binary(V vector, int row);
+
+        /** Encodes a typed scalar using its original Variant primitive width. */
+        byte[] scalar(V vector, int row);
     }
 
     @Override
     public boolean isNullAt(int index) {
-        return variantVector.isNull(index);
+        return access.isNull(variantVector, index);
     }
 
     @Override
@@ -74,10 +130,10 @@ public final class ShreddedVariantColumnVector implements VariantColumnVector {
             return null;
         }
         // Binary getters copy Arrow buffers; reconstructed values outlive the current batch.
-        byte[] metadata = metadataVector.get(index);
-        byte[] residual = residualVector.get(index);
+        byte[] metadata = access.binary(metadataVector, index);
+        byte[] residual = access.binary(residualVector, index);
         checkArgument(metadata != null, "Missing Variant metadata.");
-        if (typedVector.isNull(index)) {
+        if (access.isNull(typedVector, index)) {
             checkArgument(residual != null, "Missing Variant value.");
             return new Variant(metadata, residual);
         }
@@ -99,15 +155,15 @@ public final class ShreddedVariantColumnVector implements VariantColumnVector {
             }
         }
         List<String> dictionary = null;
-        for (int i = 0; i < fields.length; i++) {
-            checkArgument(!fields[i].isNull(index), "Missing shredded field struct.");
-            boolean hasTyped = !scalars[i].isNull(index);
-            boolean hasFallback = !fallbacks[i].isNull(index);
+        for (int i = 0; i < fields.size(); i++) {
+            checkArgument(!access.isNull(fields.get(i), index), "Missing shredded field struct.");
+            boolean hasTyped = !access.isNull(scalars.get(i), index);
+            boolean hasFallback = !access.isNull(fallbacks.get(i), index);
             checkArgument(!hasTyped || !hasFallback, "Ambiguous shredded field value.");
             if (!hasTyped && !hasFallback) {
                 continue;
             }
-            String name = fields[i].getName();
+            String name = access.name(fields.get(i));
             int id = VariantUtil.findFieldId(metadata, name);
             if (id < 0) {
                 // External writers may omit names stored only in the physical schema. Append
@@ -127,8 +183,8 @@ public final class ShreddedVariantColumnVector implements VariantColumnVector {
             values.add(
                     ByteArraySlice.wrap(
                             hasTyped
-                                    ? ArrowVariantShredding.readTyped(scalars[i], index)
-                                    : fallbacks[i].get(index)));
+                                    ? access.scalar(scalars.get(i), index)
+                                    : access.binary(fallbacks.get(i), index)));
         }
         if (dictionary != null) {
             metadata = VariantUtil.buildMetadata(dictionary);

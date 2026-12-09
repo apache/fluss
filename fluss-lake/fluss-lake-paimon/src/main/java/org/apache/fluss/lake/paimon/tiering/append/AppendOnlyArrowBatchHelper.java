@@ -188,7 +188,11 @@ class AppendOnlyArrowBatchHelper implements AutoCloseable {
             timestampVector = new TimeStampMilliVector(TIMESTAMP_FIELD, systemColumnAllocator);
         }
 
-        if (enrichedSchema == null) {
+        if (enrichedSchema == null
+                || !enrichedSchema
+                        .getFields()
+                        .subList(0, currentFieldCount)
+                        .equals(originalFields)) {
             List<Field> enrichedFields = new ArrayList<>(originalFields);
             enrichedFields.add(BUCKET_FIELD);
             enrichedFields.add(OFFSET_FIELD);
