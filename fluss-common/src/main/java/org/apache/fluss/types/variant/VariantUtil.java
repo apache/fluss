@@ -377,7 +377,25 @@ public final class VariantUtil {
         byte[] nameBytes = encodeUtf8(fieldName);
 
         if (sorted) {
-            return binarySearchFieldName(metadata, dictSize, nameBytes);
+            int id = binarySearchFieldName(metadata, dictSize, nameBytes);
+            if (id >= 0) {
+                return id;
+            }
+            // Some external producers mark UTF-16-ordered dictionaries as sorted.
+            int low = 0;
+            int high = dictSize - 1;
+            while (low <= high) {
+                int mid = (low + high) >>> 1;
+                int comparison = metadataFieldName(metadata, mid).compareTo(fieldName);
+                if (comparison < 0) {
+                    low = mid + 1;
+                } else if (comparison > 0) {
+                    high = mid - 1;
+                } else {
+                    return mid;
+                }
+            }
+            return -1;
         } else {
             return linearSearchFieldName(metadata, dictSize, nameBytes);
         }
@@ -403,20 +421,28 @@ public final class VariantUtil {
         int offsetStart = idStart + numFields * idSize;
         int dataStart = containerDataStart(value, offset, true);
 
-        // Objects are ordered by UTF-8 field names, independently of dictionary ID order.
-        int lo = 0, hi = numFields - 1;
-        while (lo <= hi) {
-            int mid = (lo + hi) >>> 1;
-            int midId = readUnsignedLE(value, idStart + mid * idSize, idSize);
-            int comparison = compareFieldIds(metadata, midId, fieldId);
-            if (comparison < 0) {
-                lo = mid + 1;
-            } else if (comparison > 0) {
-                hi = mid - 1;
-            } else {
-                int fieldOffset = readUnsignedLE(value, offsetStart + mid * offsetSize, offsetSize);
-                int dataSize = readUnsignedLE(value, dataStart - offsetSize, offsetSize);
-                return childOffset(value, dataStart, dataSize, fieldOffset);
+        // Keep the Parquet UTF-8 lookup first; Flink 2.2/2.3 object indexes use UTF-16.
+        for (int attempt = 0; attempt < 2; attempt++) {
+            boolean utf16 = attempt == 1;
+            String fieldName = utf16 ? metadataFieldName(metadata, fieldId) : null;
+            int lo = 0, hi = numFields - 1;
+            while (lo <= hi) {
+                int mid = (lo + hi) >>> 1;
+                int midId = readUnsignedLE(value, idStart + mid * idSize, idSize);
+                int comparison =
+                        utf16
+                                ? metadataFieldName(metadata, midId).compareTo(fieldName)
+                                : compareFieldIds(metadata, midId, fieldId);
+                if (comparison < 0) {
+                    lo = mid + 1;
+                } else if (comparison > 0) {
+                    hi = mid - 1;
+                } else {
+                    int fieldOffset =
+                            readUnsignedLE(value, offsetStart + mid * offsetSize, offsetSize);
+                    int dataSize = readUnsignedLE(value, dataStart - offsetSize, offsetSize);
+                    return childOffset(value, dataStart, dataSize, fieldOffset);
+                }
             }
         }
         return -1;

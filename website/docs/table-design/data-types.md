@@ -136,7 +136,60 @@ Before enabling shredding, upgrade all servers and readers of the table to suppo
 the embedded physical schema; support for unshredded Variant alone is insufficient.
 Leave shredding disabled until that upgrade is complete. Disabling it affects new
 writes only; existing shredded batches still require capable readers.
-Native Flink, Spark, and lake format mappings are not supported yet.
+Native Flink support is available in the 2.2 and 2.3 connectors as described below.
+Native Spark and lake format mappings are not supported yet.
+
+#### Native Variant in Flink 2.2 and 2.3
+
+The Flink 2.2 and 2.3 connectors map Flink's native `VARIANT` type to Fluss
+`VARIANT`, including nullable fields and Variant values inside ROW, ARRAY, and MAP.
+Both ARROW and COMPACTED logs are supported; primary-key tables require COMPACTED
+KV storage. Earlier Flink connectors cannot read or write native Variant columns.
+
+In a Fluss catalog, for example:
+
+```sql
+CREATE TABLE events (
+    id INT,
+    payload VARIANT
+) WITH (
+    'bucket.num' = '1',
+    'table.log.format' = 'ARROW'
+);
+
+INSERT INTO events
+SELECT id, PARSE_JSON(json_text)
+FROM (VALUES
+    (1, '{"action":"click","count":1}'),
+    (2, 'null'),
+    (3, CAST(NULL AS STRING))
+) AS input(id, json_text);
+
+SELECT id, payload FROM events;
+```
+
+The second row contains JSON null; only the third row has SQL NULL. Sources return
+native Flink Variant values, preserving objects, arrays, and scalar types without
+converting through JSON. Flink SQL expressions are evaluated by Flink; Variant
+expression pushdown is not supported by the connector yet.
+
+To enable writer-side shredding, add `'client.writer.variant.shredding.enabled' =
+'true'` to the table options. The source reads both shredded and unshredded Arrow
+batches. Each Flink sink writer uses its own client sampling history; parallel
+sink writers may therefore choose different layouts.
+
+When converting Flink values to Fluss, the connector normalizes the root object's
+header, field index, and payload order so objects can be shredded regardless of
+JSON field order. It preserves the dictionary and each child's encoded bytes,
+including scalar encodings and nested values, without modifying input buffers.
+
+Fluss writes new object indexes in unsigned UTF-8 order. Reads also accept the
+UTF-16 ordering used by Flink 2.2 and 2.3, including nested objects and external
+sorted dictionaries. When returning values to Flink, the connector adapts object
+indexes where needed so Unicode field lookup works in Flink. This changes only
+the field ID/offset order in the returned value, preserving scalar bytes and the
+stored value. These conversions preserve a value's contents and scalar encodings,
+but can change its object binary layout.
 
 #### Projecting Variant fields in Java log scans
 

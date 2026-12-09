@@ -17,6 +17,7 @@
 
 package org.apache.fluss.flink.utils;
 
+import org.apache.fluss.flink.adapter.VariantAdapter;
 import org.apache.fluss.flink.row.FlinkAsFlussArray;
 import org.apache.fluss.flink.row.FlinkAsFlussMap;
 import org.apache.fluss.flink.row.FlinkAsFlussRow;
@@ -187,6 +188,9 @@ public class FlinkRowToFlussRowConverter implements AutoCloseable {
             case ROW:
                 return flinkField -> new FlinkAsFlussRow((RowData) flinkField);
             default:
+                if ("VARIANT".equals(flinkDataType.getTypeRoot().name())) {
+                    return VariantAdapter::toFluss;
+                }
                 throw new UnsupportedOperationException(
                         "Fluss Unsupported data type: " + flinkDataType);
         }

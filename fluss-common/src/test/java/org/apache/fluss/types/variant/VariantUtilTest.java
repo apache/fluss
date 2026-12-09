@@ -39,6 +39,25 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class VariantUtilTest {
 
     @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testUtf16OrderedExternalObject(boolean sortedDictionary) {
+        byte[] metadata = VariantUtil.buildMetadata(Arrays.asList("a", "😀", "\uE000"));
+        if (sortedDictionary) {
+            metadata[0] |= VariantUtil.METADATA_SORTED_STRINGS_BIT;
+        }
+        // UTF-16 field order: a, supplementary character, private-use BMP character.
+        byte[] value = {2, 3, 0, 1, 2, 0, 2, 3, 5, 12, 7, 0, 12, 9};
+        Variant object = new Variant(metadata, value);
+        assertThat(object.getFieldByName("a").getLong()).isEqualTo(7);
+        assertThat(object.getFieldByName("😀").isNull()).isTrue();
+        assertThat(object.getFieldByName("\uE000").getLong()).isEqualTo(9);
+        assertThat(object.getFieldByName("missing")).isNull();
+        Variant nested =
+                new Variant(metadata, VariantUtil.encodeArray(Collections.singletonList(value)));
+        assertThat(nested.getElementAt(0).getFieldByName("\uE000").getLong()).isEqualTo(9);
+    }
+
+    @ParameterizedTest
     @ValueSource(ints = {-1, Integer.MIN_VALUE, Integer.MAX_VALUE, 2, 33554432})
     void testRejectInvalidBinaryLengthBeforeCopy(int length) {
         byte[] value = {60, 0, 0, 0, 0, 42};
