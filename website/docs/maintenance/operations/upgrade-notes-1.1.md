@@ -5,6 +5,10 @@ sidebar_position: 4
 
 # Upgrade Notes from v1.0 to v1.1
 
+## Rust SDK: consumer group offsets
+
+Rust log scanners configured with a consumer group now enable automatic commits by default. After five seconds, the next poll queues the current positions without waiting for acknowledgment. If you use explicit commits to track completed work, set `ConsumerGroupOptions::auto_commit_enabled = false` before creating the scanner. In particular, do this if another worker is still processing records when you poll again. Scanners without a group and the existing C++ group scanner factories keep their previous behavior.
+
 ## Server Configuration Changes
 
 ### Active Segment Retention Rolling Enabled by Default

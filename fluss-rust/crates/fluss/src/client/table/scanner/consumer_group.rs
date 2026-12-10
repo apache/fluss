@@ -24,6 +24,49 @@ use futures::FutureExt;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+pub(super) struct AutoCommit {
+    interval: std::time::Duration,
+    next: parking_lot::Mutex<tokio::time::Instant>,
+}
+
+impl AutoCommit {
+    pub(super) fn from_options(options: &crate::client::ConsumerGroupOptions) -> Option<Self> {
+        options.auto_commit_enabled.then(|| Self {
+            interval: options.auto_commit_interval,
+            next: parking_lot::Mutex::new(
+                tokio::time::Instant::now() + options.auto_commit_interval,
+            ),
+        })
+    }
+
+    pub(super) fn before_poll(&self, group: &Arc<ConsumerGroup>) {
+        let now = tokio::time::Instant::now();
+        let mut next = self.next.lock();
+        if now < *next {
+            return;
+        }
+        *next = now + self.interval;
+        let offsets = group.delivered.lock();
+        if offsets.is_empty() {
+            return;
+        }
+        if let Err(error) = group.enqueue_callback(offsets.clone(), |result| {
+            if let Err(error) = result {
+                log::warn!("Periodic offset commit failed: {error}");
+            }
+        }) {
+            log::warn!("Periodic offset commit not queued: {error}");
+        }
+    }
+
+    pub(super) async fn finish(auto: Option<&Self>, group: &Arc<ConsumerGroup>) -> Result<()> {
+        if let Some(auto) = auto {
+            auto.before_poll(group);
+        }
+        group.await_pending_commits().await
+    }
+}
+
 /// A committed-offset lookup can span several polls. Seeking or unsubscribing a
 /// bucket invalidates the lookup so its reply cannot overwrite the new position.
 #[derive(Default)]
@@ -43,6 +86,12 @@ impl PendingOffsetRestore {
 }
 
 impl LogScannerInner {
+    pub(super) fn maybe_auto_commit(&self) {
+        if let (Some(auto), Some(group)) = (&self.auto_commit, &self.consumer_group) {
+            auto.before_poll(group);
+        }
+    }
+
     pub(super) fn subscribe_from_committed(&self, buckets: &[TableBucket]) -> Result<()> {
         self.check_no_active_reader()?;
         self.validate_group_buckets(buckets)?;
@@ -86,17 +135,7 @@ impl LogScannerInner {
                 let group = self.consumer_group.as_ref().unwrap().clone();
                 let scanner = Arc::downgrade(self);
                 pending.lookup = Some(tokio::spawn(async move {
-                    let offsets = group
-                        .fetch_committed_offsets(&ids)
-                        .await?
-                        .into_iter()
-                        .map(|(bucket, saved)| {
-                            (
-                                bucket,
-                                saved.map_or(crate::client::EARLIEST_OFFSET, |v| v.offset),
-                            )
-                        })
-                        .collect();
+                    let offsets = group.restore_positions(&ids).await?;
                     let scanner = scanner.upgrade().ok_or_else(|| invalid("Scanner closed"))?;
                     scanner.prepare_bucket_metadata(&offsets).await?;
                     Ok(offsets)
@@ -174,12 +213,12 @@ macro_rules! group_methods {
             }
 
             /// Registers buckets now; poll looks up this group's committed offsets before reading.
-            /// A missing commit starts at earliest. A lookup error is returned by poll.
+            /// Missing commits use the configured offset reset policy. A lookup error is returned by poll.
             pub fn subscribe_buckets_from_committed(&self, buckets: &[TableBucket]) -> Result<()> {
                 self.inner.subscribe_from_committed(buckets)
             }
 
-            /// Commits explicit nonnegative start positions or progress from completed polls, including filtered ranges.
+            /// Commits current positions, including seeks and ranges skipped by the filter.
             /// Process all returned records first; use `commit_offsets_async` for partial batches.
             /// Call from a Tokio runtime. Drive subscriptions, seeks and polls from one consumer task.
             /// Ready callbacks run on subsequent polls, commits or explicit close, in submission order.
@@ -216,16 +255,18 @@ macro_rules! group_methods {
                 group.enqueue_callback(offsets, callback)
             }
 
-            /// Waits up to the group timeout and delivers outstanding callbacks before closing.
+            /// Submits an automatic commit if due, then waits up to the group timeout for pending commits.
+            /// To confirm the final position, call `commit_sync` and inspect its result before close.
+            /// Dropping the scanner without closing it does not commit.
             pub async fn close(self) -> Result<()> {
                 self.inner.cancel_committed_offset_lookup().await;
                 if let Some(group) = &self.inner.consumer_group {
-                    group.await_pending_commits().await?;
+                    AutoCommit::finish(self.inner.auto_commit.as_ref(), group).await?;
                 }
                 Ok(())
             }
 
-            /// Awaits persistence of the current positions, including explicitly assigned offsets.
+            /// Awaits persistence of the current scanner positions.
             /// On success, callbacks for earlier commits on this scanner have run.
             /// Check those callbacks for their individual outcomes.
             pub async fn commit_sync(
@@ -271,13 +312,31 @@ mod poll_tests {
     fn group_scanner() -> Result<Arc<LogScannerInner>> {
         let (mut scanner, _, _) = super::super::tests::scanner_fixture(false)?;
         let group = ConsumerGroup::new(
-            scanner.table_id,
             ConsumerGroupOptions::new("restore"),
             scanner.log_fetcher.conns.clone(),
             scanner.metadata.clone(),
         );
         Arc::get_mut(&mut scanner).unwrap().consumer_group = Some(Arc::new(group));
         Ok(scanner)
+    }
+
+    #[tokio::test]
+    async fn single_table_rejects_foreign_commit() -> Result<()> {
+        let scanner = LogScanner {
+            inner: group_scanner()?,
+        };
+        let offsets = HashMap::from([(
+            TableBucket::new(scanner.inner.table_id + 1, 0),
+            OffsetAndMetadata::new(42),
+        )]);
+        let err = scanner
+            .commit_offsets_async(offsets.clone(), |_| panic!("rejected before enqueue"))
+            .unwrap_err();
+        assert!(err.to_string().contains("does not belong"));
+        assert!(
+            matches!(scanner.commit_offsets_sync(offsets).await, Err(OffsetCommitError::Rejected(e)) if e.to_string().contains("does not belong"))
+        );
+        Ok(())
     }
 
     #[tokio::test]
