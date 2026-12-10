@@ -104,7 +104,11 @@ public class RemoteDirDynamicLoader implements ServerReconfigurable, AutoCloseab
                 || weightsChanged(newConfig)) {
             // Create a new container with the merged configuration
             Configuration mergedConfig = mergeConfigurations(currentConfiguration, newConfig);
-            this.remoteDirSelector = createRemoteDirSelector(mergedConfig);
+            try {
+                this.remoteDirSelector = createRemoteDirSelector(mergedConfig);
+            } catch (IllegalConfigurationException e) {
+                throw new ConfigException(e.getMessage(), e);
+            }
             this.currentConfiguration = mergedConfig;
         }
     }

@@ -20,6 +20,7 @@ package org.apache.fluss.server.coordinator.remote;
 import java.util.Collections;
 import java.util.List;
 
+import static org.apache.fluss.config.FlussConfigUtils.validateAndSumRemoteDataDirWeights;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /**
@@ -67,14 +68,8 @@ public class WeightedRoundRobinRemoteDirSelector implements RemoteDirSelector {
         this.remoteDataDir = remoteDataDir;
         this.remoteDataDirs = Collections.unmodifiableList(remoteDataDirs);
 
-        // Convert weights list to array for better performance
-        this.weights = new int[weights.size()];
-        int sum = 0;
-        for (int i = 0; i < weights.size(); i++) {
-            this.weights[i] = weights.get(i);
-            sum += this.weights[i];
-        }
-        this.totalWeight = sum;
+        this.totalWeight = validateAndSumRemoteDataDirWeights(weights);
+        this.weights = weights.stream().mapToInt(Integer::intValue).toArray();
 
         // Initialize current weights to 0
         this.currentWeights = new int[remoteDataDirs.size()];

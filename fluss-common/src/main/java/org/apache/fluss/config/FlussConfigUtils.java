@@ -180,27 +180,42 @@ public class FlussConfigUtils {
                                     weights.size()));
                 }
 
-                // Verify that each weight is non-negative and that the total weight is greater than
-                // 0.
-                int totalWeight = 0;
-                for (int i = 0; i < weights.size(); i++) {
-                    int weight = weights.get(i);
-                    if (weight < 0) {
-                        throw new IllegalConfigurationException(
-                                String.format(
-                                        "All weights in '%s' must be no less than 0, but found %d at index %d.",
-                                        ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS.key(), weight, i));
-                    }
-                    totalWeight += weight;
-                }
-                if (totalWeight <= 0) {
-                    throw new IllegalConfigurationException(
-                            String.format(
-                                    "The sum of all weights in '%s' must be greater than 0, but the current sum is %d.",
-                                    ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS.key(), totalWeight));
-                }
+                validateAndSumRemoteDataDirWeights(weights);
             }
         }
+    }
+
+    /** Returns the validated total for smooth weighted round-robin, or zero for an empty list. */
+    public static int validateAndSumRemoteDataDirWeights(List<Integer> weights) {
+        if (weights.isEmpty()) {
+            return 0;
+        }
+        String key = ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS.key();
+        long totalWeight = 0;
+        for (int i = 0; i < weights.size(); i++) {
+            int weight = weights.get(i);
+            if (weight < 0) {
+                throw new IllegalConfigurationException(
+                        "All weights in '%s' must be no less than 0, but found %d at index %d.",
+                        key, weight, i);
+            }
+            totalWeight += weight;
+        }
+        if (totalWeight == 0) {
+            throw new IllegalConfigurationException(
+                    "The sum of all weights in '%s' must be greater than 0, but the current sum is %d.",
+                    key, totalWeight);
+        }
+        // Before selection the scores sum to totalWeight and each stays above -totalWeight.
+        // A single score can therefore reach at most the directory count times totalWeight.
+        int maxTotalWeight = Integer.MAX_VALUE / weights.size();
+        if (totalWeight > maxTotalWeight) {
+            throw new IllegalConfigurationException(
+                    "The sum of all weights in '%s' is %d, exceeding the limit of %d for %d directories. "
+                            + "Use smaller proportional weights.",
+                    key, totalWeight, maxTotalWeight, weights.size());
+        }
+        return (int) totalWeight;
     }
 
     /** Validate common server configs. */

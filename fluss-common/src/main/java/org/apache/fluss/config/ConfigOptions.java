@@ -160,16 +160,14 @@ public class ConfigOptions {
                     .asList()
                     .defaultValues()
                     .withDescription(
-                            "The weights of the remote data directories. "
-                                    + "This is a list of weights corresponding to the `"
-                                    + REMOTE_DATA_DIRS.key()
-                                    + "` in the same order. When `"
+                            "Used when `"
                                     + REMOTE_DATA_DIRS_STRATEGY.key()
                                     + "` is set to `"
                                     + RemoteDataDirStrategy.WEIGHTED_ROUND_ROBIN
-                                    + "`, this must be configured, and its size must be equal to `"
+                                    + "`. Supply one non-negative integer per entry in `"
                                     + REMOTE_DATA_DIRS.key()
-                                    + "`; otherwise, it will be ignored.");
+                                    + "`, in the same order. A weight of 0 excludes that directory from new assignments. "
+                                    + "For N configured directories, the sum must be positive and at most 2,147,483,647 divided by N.");
 
     public static final ConfigOption<MemorySize> REMOTE_FS_WRITE_BUFFER_SIZE =
             key("remote.fs.write-buffer-size")
