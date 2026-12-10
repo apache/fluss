@@ -29,6 +29,7 @@ import javax.annotation.Nullable;
 
 import java.util.BitSet;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * Utility class for processing aggregated fields from old and new rows.
@@ -448,7 +449,7 @@ public final class AggregateFieldsProcessor {
      * Retracts participating fields against the target schema. Primary key and non-target values
      * are kept, as are values whose fields are absent from the retract input schema.
      */
-    public static void retractFieldsWithTargetSchema(
+    public static boolean retractFieldsWithTargetSchema(
             BinaryRow oldRow,
             BinaryRow inputRow,
             AggregationContext oldContext,
@@ -457,9 +458,10 @@ public final class AggregateFieldsProcessor {
             @Nullable BitSet targetColumnIds,
             RowEncoder encoder) {
         if (targetContext == oldContext && targetContext == inputContext) {
-            retractFieldsWithSameSchema(oldRow, inputRow, targetContext, targetColumnIds, encoder);
+            return retractFieldsWithSameSchema(
+                    oldRow, inputRow, targetContext, targetColumnIds, encoder);
         } else {
-            retractFieldsByColumnId(
+            return retractFieldsByColumnId(
                     oldRow,
                     inputRow,
                     oldContext,
@@ -470,7 +472,7 @@ public final class AggregateFieldsProcessor {
         }
     }
 
-    private static void retractFieldsWithSameSchema(
+    private static boolean retractFieldsWithSameSchema(
             BinaryRow oldRow,
             BinaryRow inputRow,
             AggregationContext context,
@@ -480,24 +482,28 @@ public final class AggregateFieldsProcessor {
         FieldAggregator[] aggregators = context.getAggregators();
         List<Schema.Column> columns = context.getSchema().getColumns();
         BitSet primaryKeyPositions = context.getPrimaryKeyColsBitSet();
+        boolean changed = false;
         for (int position = 0; position < context.getFieldCount(); position++) {
             if (primaryKeyPositions.get(position)
                     || (targetColumnIds != null
                             && !targetColumnIds.get(columns.get(position).getColumnId()))) {
                 copyOldValueAndEncode(fieldGetters[position], oldRow, position, encoder);
             } else {
-                retractAndEncode(
+                if (retractAndEncode(
                         fieldGetters[position].getFieldOrNull(oldRow),
                         fieldGetters[position].getFieldOrNull(inputRow),
                         aggregators[position],
                         position,
                         encoder,
-                        context);
+                        context)) {
+                    changed = true;
+                }
             }
         }
+        return changed;
     }
 
-    private static void retractFieldsByColumnId(
+    private static boolean retractFieldsByColumnId(
             BinaryRow oldRow,
             BinaryRow inputRow,
             AggregationContext oldContext,
@@ -510,6 +516,7 @@ public final class AggregateFieldsProcessor {
         FieldAggregator[] aggregators = targetContext.getAggregators();
         List<Schema.Column> columns = targetContext.getSchema().getColumns();
         BitSet primaryKeyPositions = targetContext.getPrimaryKeyColsBitSet();
+        boolean changed = false;
         for (int position = 0; position < columns.size(); position++) {
             int columnId = columns.get(position).getColumnId();
             Integer oldPosition = oldContext.getFieldIndex(columnId);
@@ -527,17 +534,20 @@ public final class AggregateFieldsProcessor {
                 copyOldValueAndEncode(oldGetter, oldRow, position, encoder);
                 continue;
             }
-            retractAndEncode(
+            if (retractAndEncode(
                     oldGetter.getFieldOrNull(oldRow),
                     inputGetters[inputPosition].getFieldOrNull(inputRow),
                     aggregators[position],
                     position,
                     encoder,
-                    targetContext);
+                    targetContext)) {
+                changed = true;
+            }
         }
+        return changed;
     }
 
-    private static void retractAndEncode(
+    private static boolean retractAndEncode(
             Object accumulator,
             Object inputField,
             FieldAggregator aggregator,
@@ -562,6 +572,7 @@ public final class AggregateFieldsProcessor {
         } else {
             encoder.encodeField(targetIdx, result);
         }
+        return accumulator != result && !Objects.equals(accumulator, result);
     }
 
     private static void encodeRetractNull(

@@ -20,6 +20,8 @@ package org.apache.fluss.flink.sink.writer;
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.Admin;
+import org.apache.fluss.client.table.Table;
+import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.NetworkException;
@@ -27,11 +29,13 @@ import org.apache.fluss.flink.row.OperationType;
 import org.apache.fluss.flink.sink.serializer.RowDataSerializationSchema;
 import org.apache.fluss.flink.utils.FlinkConversions;
 import org.apache.fluss.flink.utils.FlinkTestBase;
+import org.apache.fluss.metadata.AggFunctions;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.types.DataTypes;
 
@@ -49,11 +53,13 @@ import org.apache.flink.table.types.logical.CharType;
 import org.apache.flink.table.types.logical.IntType;
 import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.RowType;
+import org.apache.flink.types.RowKind;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.BiConsumer;
@@ -161,6 +167,72 @@ public class FlinkSinkWriterTest extends FlinkTestBase {
                                             .contains(
                                                     "class org.apache.flink.table.data.binary.BinaryStringData cannot be cast to class java.lang.Integer"));
             writer.flush(false);
+        }
+    }
+
+    @Test
+    void testRetractAfterAddColumnKeepsNewFields() throws Exception {
+        Schema planned =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("total", DataTypes.BIGINT(), AggFunctions.SUM())
+                        .primaryKey("id")
+                        .build();
+        admin.createDatabase(sinkTablePath.getDatabaseName(), DatabaseDescriptor.EMPTY, true).get();
+        createTable(
+                sinkTablePath,
+                TableDescriptor.builder()
+                        .schema(planned)
+                        .property("table.merge-engine", "aggregation")
+                        .build());
+        admin.alterTable(
+                        sinkTablePath,
+                        Arrays.asList(
+                                TableChange.addColumn(
+                                        "last",
+                                        DataTypes.INT(),
+                                        null,
+                                        TableChange.ColumnPosition.last(),
+                                        AggFunctions.LAST_VALUE()),
+                                TableChange.addColumn(
+                                        "mx",
+                                        DataTypes.INT(),
+                                        null,
+                                        TableChange.ColumnPosition.last(),
+                                        AggFunctions.MAX())),
+                        false)
+                .get();
+        try (Table table = conn.getTable(sinkTablePath)) {
+            UpsertWriter seed = table.newUpsert().createWriter();
+            seed.upsert(GenericRow.of(1, 10L, 7, 9));
+            seed.flush();
+            MockWriterInitContext context =
+                    new MockWriterInitContext(new InterceptingOperatorMetricGroup());
+            try (UpsertSinkWriter<RowData> writer =
+                    new UpsertSinkWriter<>(
+                            sinkTablePath,
+                            FLUSS_CLUSTER_EXTENSION.getClientConfig(),
+                            FlinkConversions.toFlinkRowType(planned.getRowType()),
+                            null,
+                            context.getMailboxExecutor(),
+                            RowDataSerializationSchema.forRetract(false),
+                            null,
+                            true)) {
+                writer.initialize(context.metricGroup());
+                writer.write(
+                        GenericRowData.ofKind(RowKind.UPDATE_BEFORE, 1, 3L),
+                        new MockSinkWriterContext());
+                writer.flush(false);
+            }
+            org.apache.fluss.row.InternalRow result =
+                    table.newLookup()
+                            .createLookuper()
+                            .lookup(GenericRow.of(1))
+                            .get()
+                            .getSingletonRow();
+            assertThat(result.getLong(1)).isEqualTo(7L);
+            assertThat(result.getInt(2)).isEqualTo(7);
+            assertThat(result.getInt(3)).isEqualTo(9);
         }
     }
 

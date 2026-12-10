@@ -42,6 +42,8 @@ import org.apache.fluss.record.LogRecords;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.record.MutationType;
 import org.apache.fluss.record.TestingSchemaGetter;
+import org.apache.fluss.row.Decimal;
+import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.server.kv.autoinc.AutoIncrementManager;
 import org.apache.fluss.server.kv.autoinc.TestingSequenceGeneratorFactory;
@@ -67,6 +69,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
+import java.math.BigDecimal;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -658,6 +661,46 @@ class KvTabletMergeModeTest {
                 .hasMessageContaining("Column 'max_val' does not support RETRACT.");
         assertThat(logTablet.localLogEndOffset()).isEqualTo(endOffset);
         assertThat(kvTablet.getKvPreWriteBuffer().get(Key.of("k2".getBytes()))).isNull();
+    }
+
+    @Test
+    void testCommittedProductRetractReplayDoesNotDivideAgain() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("factor", DataTypes.DECIMAL(10, 2), AggFunctions.PRODUCT())
+                        .primaryKey("id")
+                        .build();
+        initTablets(schema);
+        KvRecordTestUtils.KvRecordFactory factory =
+                KvRecordTestUtils.KvRecordFactory.of(schema.getRowType());
+        Decimal three = Decimal.fromBigDecimal(new BigDecimal("3.00"), 10, 2);
+        byte[] key = "k1".getBytes();
+        kvTablet.putAsLeader(
+                kvRecordBatchFactory.ofRecords(factory.ofRecord(key, new Object[] {1, three})),
+                null,
+                MergeMode.DEFAULT);
+        KvRecordBatch retract =
+                kvRecordBatchFactory.ofRecordsWithMutationType(
+                        Collections.singletonList(
+                                MutationRecordEntry.of(
+                                        MutationType.RETRACT,
+                                        factory.ofRecord(key, new Object[] {1, three}))),
+                        17L,
+                        0);
+        long committedOffset = kvTablet.putAsLeader(retract, null, MergeMode.DEFAULT).lastOffset();
+        long afterRetract = logTablet.localLogEndOffset();
+
+        assertThat(kvTablet.putAsLeader(retract, null, MergeMode.DEFAULT).duplicated()).isTrue();
+        assertThat(committedOffset).isEqualTo(afterRetract - 1);
+        assertThat(logTablet.localLogEndOffset()).isEqualTo(afterRetract);
+        byte[] value = kvTablet.getKvPreWriteBuffer().get(Key.of(key)).get();
+        assertThat(
+                        new ValueDecoder(schemaGetter, KvFormat.COMPACTED)
+                                .decodeValue(value)
+                                .row
+                                .getDecimal(1, 10, 2))
+                .isEqualTo(Decimal.fromBigDecimal(new BigDecimal("1.00"), 10, 2));
     }
 
     @Test
