@@ -38,11 +38,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assumptions.assumeThat;
 
 /** Shared contracts exercised against each supported Flink Variant implementation. */
 @MultiVersionTest
@@ -213,6 +216,9 @@ public abstract class FlinkVariantTestBase {
     @ParameterizedTest
     @ValueSource(ints = {32, 300})
     void testUnicodeLookupInBothDirections(int fields) throws Exception {
+        assumeThat(Charset.defaultCharset())
+                .as("Flink 2.2/2.3 require UTF-8 for Variant field lookup (FLINK-40305)")
+                .isEqualTo(StandardCharsets.UTF_8);
         String json = unicodeObject(fields);
         Object nativeValue = parseNative(json);
         Variant flinkEncoded = VariantAdapter.toFluss(nativeValue);
