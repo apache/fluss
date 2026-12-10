@@ -1521,6 +1521,11 @@ pub struct PbTableMetadata {
     /// Version 0 uses a sentinel table_id or table_path instead.
     #[prost(bool, optional, tag = "11")]
     pub deleted: ::core::option::Option<bool>,
+    /// Internal deleted-partition baseline; serialized empty bitmap differs from absent.
+    #[prost(bytes = "vec", optional, tag = "12")]
+    pub deleted_partition_ids_bitmap: ::core::option::Option<
+        ::prost::alloc::vec::Vec<u8>,
+    >,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PbPartitionMetadata {

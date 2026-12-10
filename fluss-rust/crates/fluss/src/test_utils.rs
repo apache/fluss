@@ -360,6 +360,7 @@ pub(crate) fn pb_table_metadata(
         bucket_count_epoch: None,
         bucket_count: None,
         deleted: None,
+        deleted_partition_ids_bitmap: None,
     }
 }
 

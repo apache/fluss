@@ -18,12 +18,15 @@
 package org.apache.fluss.server.coordinator;
 
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.PartitionAlreadyExistsException;
+import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.server.zk.NOPErrorHandler;
 import org.apache.fluss.server.zk.ZooKeeperClient;
@@ -32,6 +35,7 @@ import org.apache.fluss.server.zk.data.BucketAssignment;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
 import org.apache.fluss.server.zk.data.ZkData.PartitionIdsZNode;
+import org.apache.fluss.server.zk.data.ZkData.PartitionTombstoneZNode;
 import org.apache.fluss.testutils.common.AllCallbackWrapper;
 import org.apache.fluss.testutils.common.CheckedThread;
 import org.apache.fluss.testutils.common.OneShotLatch;
@@ -52,6 +56,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
+import static org.apache.fluss.server.coordinator.CoordinatorTestUtils.indexedPartitionedTable;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -106,6 +111,10 @@ class MetadataManagerTest {
     @Test
     void testCreateFirstPartitionAndIgnoreExistingPartition() throws Exception {
         assertThat(zookeeperClient.getPartitions(TABLE_PATH)).isEmpty();
+        assertThat(
+                        zookeeperClient.getPartitionTombstones(
+                                Collections.singletonMap(tableId, TABLE_PATH)))
+                .isEmpty();
         createPartition(metadataManager, tableId, "p1", false);
         PartitionRegistration partition = zookeeperClient.getPartition(TABLE_PATH, "p1").get();
         assertThat(partition.getTableId()).isEqualTo(tableId);
@@ -120,6 +129,50 @@ class MetadataManagerTest {
         assertThat(zookeeperClient.getPartition(TABLE_PATH, "p1")).contains(partition);
         assertThatThrownBy(() -> createPartition(metadataManager, tableId, "p1", false))
                 .isInstanceOf(PartitionAlreadyExistsException.class);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testConcurrentIndexedPartitionDeletionKeepsMissingPartitionSemantics(boolean ignore)
+            throws Exception {
+        TableInfo table = createIndexedTableWithPartition();
+        MetadataManager manager =
+                new MetadataManager(
+                        zookeeperClient,
+                        new Configuration(),
+                        new LakeCatalogDynamicLoader(new Configuration(), null, true)) {
+                    @Override
+                    Optional<PartitionRegistration> getOptionalPartitionRegistration(
+                            TablePath path, String name) {
+                        Optional<PartitionRegistration> registered =
+                                super.getOptionalPartitionRegistration(path, name);
+                        metadataManager.dropPartition(table, p1(), false);
+                        return registered;
+                    }
+                };
+        if (ignore) {
+            manager.dropPartition(table, p1(), true);
+        } else {
+            assertThatThrownBy(() -> manager.dropPartition(table, p1(), false))
+                    .isInstanceOf(PartitionNotExistException.class);
+        }
+    }
+
+    @Test
+    void testIndexedDeletionRequiresBaselineAndCurrentTable() throws Exception {
+        TableInfo previous = createIndexedTableWithPartition();
+        String path = PartitionTombstoneZNode.path(TABLE_PATH, previous.getTableId());
+        zookeeperClient.getCuratorClient().delete().forPath(path);
+        assertThatThrownBy(() -> metadataManager.dropPartition(previous, p1(), true))
+                .isInstanceOf(FlussRuntimeException.class)
+                .hasMessageContaining(path);
+        assertThat(zookeeperClient.getPartition(TABLE_PATH, "p1")).isPresent();
+
+        TableInfo replacement = createIndexedTableWithPartition();
+        assertThatThrownBy(() -> metadataManager.dropPartition(previous, p1(), true))
+                .isInstanceOf(TableNotExistException.class);
+        assertThat(zookeeperClient.getPartition(TABLE_PATH, "p1").get().getTableId())
+                .isEqualTo(replacement.getTableId());
     }
 
     @ParameterizedTest
@@ -231,6 +284,19 @@ class MetadataManagerTest {
     private long createTable() {
         return metadataManager.createTable(
                 TABLE_PATH, remoteDataDir, TABLE_DESCRIPTOR, null, false);
+    }
+
+    private static ResolvedPartitionSpec p1() {
+        return ResolvedPartitionSpec.fromPartitionName(Collections.singletonList("dt"), "p1");
+    }
+
+    private TableInfo createIndexedTableWithPartition() {
+        metadataManager.dropTable(TABLE_PATH, false);
+        long indexedTableId =
+                metadataManager.createTable(
+                        TABLE_PATH, remoteDataDir, indexedPartitionedTable("dt"), null, false);
+        createPartition(metadataManager, indexedTableId, "p1", false);
+        return metadataManager.getTable(TABLE_PATH);
     }
 
     private void createPartition(

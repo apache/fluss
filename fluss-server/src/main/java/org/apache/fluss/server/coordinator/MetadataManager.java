@@ -61,6 +61,7 @@ import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
 import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.server.zk.data.TableRegistration;
+import org.apache.fluss.server.zk.data.ZkData.PartitionTombstoneZNode;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
 import org.apache.fluss.shaded.zookeeper3.org.apache.zookeeper.KeeperException;
 import org.apache.fluss.types.RowType;
@@ -504,11 +505,15 @@ public class MetadataManager {
                         // register table assignment
                         zookeeperClient.registerTableAssignment(tableId, tableAssignment);
                     }
-                    // register the table
-                    zookeeperClient.registerTable(
-                            tablePath,
-                            TableRegistration.newTable(tableId, remoteDataDir, tableToCreate),
-                            false);
+                    TableRegistration registration =
+                            TableRegistration.newTable(tableId, remoteDataDir, tableToCreate);
+                    if (maintainsPartitionTombstone(
+                            tableToCreate.isPartitioned(), tableToCreate.getSchema())) {
+                        zookeeperClient.registerTableWithPartitionTombstone(
+                                tablePath, registration);
+                    } else {
+                        zookeeperClient.registerTable(tablePath, registration, false);
+                    }
                     return tableId;
                 },
                 "Fail to create table " + tablePath);
@@ -1353,10 +1358,7 @@ public class MetadataManager {
             int bucketCount) {
         // A delayed task must not register partitions under a replacement table, even if
         // ignoreIfExists is true and the new table already has a partition with this name.
-        if (getTableRegistration(tablePath).tableId != tableId) {
-            throw new TableNotExistException(
-                    String.format("Table '%s' with id %s does not exist.", tablePath, tableId));
-        }
+        checkTableGeneration(tablePath, tableId, getTableRegistration(tablePath).tableId);
 
         String partitionName = partition.getPartitionName();
         Optional<PartitionRegistration> optionalPartitionRegistration =
@@ -1429,30 +1431,69 @@ public class MetadataManager {
         }
     }
 
+    /** Deletes a partition using already resolved table metadata. */
     public void dropPartition(
-            TablePath tablePath, ResolvedPartitionSpec partition, boolean ignoreIfNotExists) {
-        String partitionName = partition.getPartitionName();
-        Optional<PartitionRegistration> optionalPartitionRegistration =
-                getOptionalPartitionRegistration(tablePath, partitionName);
-        if (!optionalPartitionRegistration.isPresent()) {
-            if (ignoreIfNotExists) {
-                return;
-            }
+            TableInfo table, ResolvedPartitionSpec partition, boolean ignoreIfNotExists) {
+        inLock(
+                partitionRegistrationLock,
+                () -> dropPartitionLocked(table, partition, ignoreIfNotExists));
+    }
 
+    private void dropPartitionLocked(
+            TableInfo table, ResolvedPartitionSpec partition, boolean ignoreIfNotExists) {
+        TablePath tablePath = table.getTablePath();
+        long tableId = table.getTableId();
+        String partitionName = partition.getPartitionName();
+        PartitionRegistration registration =
+                getOptionalPartitionRegistration(tablePath, partitionName).orElse(null);
+        boolean indexed = maintainsPartitionTombstone(table);
+        KeeperException.NoNodeException missing = null;
+        if (registration != null) {
+            checkTableGeneration(tablePath, tableId, registration.getTableId());
+            try {
+                if (!indexed) {
+                    zookeeperClient.deletePartition(tablePath, partitionName);
+                    return;
+                }
+                if (zookeeperClient.deletePartitionWithTombstone(
+                        tablePath, tableId, partitionName, registration.getPartitionId())) {
+                    return;
+                }
+            } catch (KeeperException.NoNodeException e) {
+                missing = e;
+            } catch (Exception e) {
+                throw new FlussRuntimeException(
+                        "Failed to delete partition " + partitionName + " of " + tablePath, e);
+            }
+        }
+        checkTableGeneration(tablePath, tableId, getTableRegistration(tablePath).tableId);
+        if (indexed && missing != null) {
+            throw new FlussRuntimeException(
+                    "Missing partition tombstone "
+                            + PartitionTombstoneZNode.path(tablePath, tableId),
+                    missing);
+        }
+        if (!ignoreIfNotExists) {
             throw new PartitionNotExistException(
                     String.format(
                             "Partition '%s' does not exist for table %s",
                             partition.getPartitionQualifiedName(), tablePath));
         }
+    }
 
-        try {
-            zookeeperClient.deletePartition(tablePath, partitionName);
-        } catch (Exception e) {
-            throw new FlussRuntimeException(
-                    String.format(
-                            "Fail to delete partition '%s' from zookeeper for table %s.",
-                            partitionName, tablePath),
-                    e);
+    /** Whether this table owns persistent deleted-partition metadata. */
+    public static boolean maintainsPartitionTombstone(TableInfo table) {
+        return maintainsPartitionTombstone(table.isPartitioned(), table.getSchema());
+    }
+
+    private static boolean maintainsPartitionTombstone(boolean partitioned, Schema schema) {
+        return partitioned && !schema.getIndexes().isEmpty();
+    }
+
+    private static void checkTableGeneration(TablePath tablePath, long tableId, long registeredId) {
+        if (registeredId != tableId) {
+            throw new TableNotExistException(
+                    String.format("Table '%s' with id %s does not exist.", tablePath, tableId));
         }
     }
 

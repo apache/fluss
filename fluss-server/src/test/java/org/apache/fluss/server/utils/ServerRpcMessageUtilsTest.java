@@ -93,6 +93,7 @@ import org.apache.fluss.server.entity.PutKvDataForBucket;
 import org.apache.fluss.server.metadata.BucketMetadata;
 import org.apache.fluss.server.metadata.ClusterMetadata;
 import org.apache.fluss.server.metadata.PartitionMetadata;
+import org.apache.fluss.server.metadata.PartitionTombstone;
 import org.apache.fluss.server.metadata.TableMetadata;
 import org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetAndMetadata;
 import org.apache.fluss.utils.FlussPaths;
@@ -122,6 +123,43 @@ import static org.assertj.core.api.Assertions.entry;
 
 /** Tests for {@link ServerRpcMessageUtils}. */
 class ServerRpcMessageUtilsTest {
+
+    @Test
+    void testPartitionTombstonesRemainInternalMetadata() {
+        PartitionTombstone[] snapshots = {
+            null, PartitionTombstone.EMPTY, PartitionTombstone.EMPTY.withDeletedPartition(1L << 40)
+        };
+        for (PartitionTombstone snapshot : snapshots) {
+            TableMetadata table =
+                    new TableMetadata(DATA1_TABLE_INFO, Collections.emptyList(), false, snapshot);
+            PbTableMetadata publicMetadata =
+                    ServerRpcMessageUtils.buildMetadataResponse(
+                                    null,
+                                    Collections.emptySet(),
+                                    Collections.singletonList(table),
+                                    Collections.emptyList())
+                            .getTableMetadatasList()
+                            .get(0);
+            PbTableMetadata internalMetadata =
+                    makeUpdateMetadataRequest(
+                                    null,
+                                    null,
+                                    Collections.emptySet(),
+                                    Collections.singletonList(table),
+                                    Collections.emptyList())
+                            .getTableMetadatasList()
+                            .get(0);
+            assertThat(publicMetadata.hasDeletedPartitionIdsBitmap()).isFalse();
+            assertThat(internalMetadata.hasDeletedPartitionIdsBitmap()).isEqualTo(snapshot != null);
+            assertThat(publicMetadata.getTableJson()).isEqualTo(internalMetadata.getTableJson());
+            if (snapshot != null) {
+                assertThat(
+                                PartitionTombstone.fromBitmapBytes(
+                                        internalMetadata.getDeletedPartitionIdsBitmap()))
+                        .isEqualTo(snapshot);
+            }
+        }
+    }
 
     @Test
     void testUnknownPartitionCountRemainsAbsentOnWire() {
