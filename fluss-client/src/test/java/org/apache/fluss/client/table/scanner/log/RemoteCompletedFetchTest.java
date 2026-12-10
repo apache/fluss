@@ -117,25 +117,6 @@ class RemoteCompletedFetchTest {
         }
     }
 
-    @ParameterizedTest
-    @EnumSource(
-            value = LogFormat.class,
-            names = {"ARROW", "COMPACTED"})
-    void testV3SystemOffsetsAreSkipped(LogFormat format) throws Exception {
-        TableBucket bucket = new TableBucket(DATA2_TABLE_ID, 0);
-        DefaultCompletedFetchTest.assertV3SystemOffsetsSkipped(
-                format,
-                (info, records, start) -> {
-                    tableInfo = info;
-                    File file = new File(tempDir, UUID.randomUUID() + ".log");
-                    try (FileLogRecords output = FileLogRecords.open(file)) {
-                        output.append(records);
-                    }
-                    return makeCompletedFetch(
-                            bucket, FileLogRecords.open(file, false), start, null);
-                });
-    }
-
     @Test
     void testSimple() throws Exception {
         long fetchOffset = 0L;

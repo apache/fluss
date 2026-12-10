@@ -19,7 +19,10 @@ package org.apache.fluss.server.kv;
 
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.SchemaGetter;
+import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.record.ChangeType;
+import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.compacted.CompactedRow;
 import org.apache.fluss.row.compacted.CompactedRowDeserializer;
@@ -36,27 +39,22 @@ import org.apache.fluss.types.RowType;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
-/**
- * Fixed-schema system-state codecs owned by one writer or recovery helper.
- *
- * <p>The trailer starts with a version byte and a little-endian int32 count, followed by entries
- * containing changeType (byte), namespace (byte), payload length (int32), and payload. Each payload
- * starts with a system schema ID (int16) followed by the compacted row. An entry needs at least six
- * header bytes and two schema ID bytes.
- */
+/** Fixed-schema system-state codecs owned by one writer or recovery helper. */
 @NotThreadSafe
 final class SystemKvCodec {
-    static final byte SYSTEM_STATE_VERSION = 1;
+    private static final int SYS_NAMESPACE_COLUMN_ID = -2;
+    private static final int SYS_PAYLOAD_COLUMN_ID = -3;
 
     static final short INDEX_PROGRESS_SCHEMA_ID = 0;
     // Source bucket's applied exclusive end offset, not a target bucket WAL offset.
@@ -118,63 +116,108 @@ final class SystemKvCodec {
         return result;
     }
 
-    byte[] serializeSystemState(List<EncodedSystemRecord> records) {
-        int length = Byte.BYTES + Integer.BYTES;
-        for (EncodedSystemRecord record : records) {
-            length = Math.addExact(length, Math.addExact(6, record.walPayload.length));
+    static Schema walSchema(Schema dataSchema) {
+        List<Schema.Column> columns = new ArrayList<>();
+        Set<String> names = new HashSet<>();
+        for (Schema.Column column : dataSchema.getColumns()) {
+            names.add(column.getName());
+            columns.add(
+                    new Schema.Column(
+                            column.getName(),
+                            column.getDataType().copy(true),
+                            column.getComment().orElse(null),
+                            column.getColumnId(),
+                            column.getAggFunction().orElse(null)));
         }
-        ByteBuffer buffer = ByteBuffer.allocate(length).order(ByteOrder.LITTLE_ENDIAN);
-        buffer.put(SYSTEM_STATE_VERSION).putInt(records.size());
-        for (EncodedSystemRecord record : records) {
-            buffer.put(record.changeType.toByteValue())
-                    .put(record.namespace.id())
-                    .putInt(record.walPayload.length)
-                    .put(record.walPayload);
-        }
-        return buffer.array();
+        columns.add(
+                new Schema.Column(
+                        uniqueColumnName(names, "__ns"),
+                        DataTypes.TINYINT(),
+                        null,
+                        SYS_NAMESPACE_COLUMN_ID));
+        columns.add(
+                new Schema.Column(
+                        uniqueColumnName(names, "__sys_payload"),
+                        DataTypes.BYTES(),
+                        null,
+                        SYS_PAYLOAD_COLUMN_ID));
+        return Schema.newBuilder()
+                .fromColumns(columns)
+                .highestFieldId(dataSchema.getHighestFieldId())
+                .build();
     }
 
-    List<EncodedSystemRecord> decodeSystemState(byte[] bytes) {
-        checkArgument(bytes.length >= Byte.BYTES + Integer.BYTES, "Truncated system state header");
-        ByteBuffer buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
-        byte version = buffer.get();
-        checkArgument(
-                version == SYSTEM_STATE_VERSION, "Unsupported system state version: %s", version);
-        int count = buffer.getInt();
-        checkArgument(count > 0 && count <= buffer.remaining() / 8, "Invalid system record count");
-        List<EncodedSystemRecord> result = new ArrayList<>(count);
-        for (int i = 0; i < count; i++) {
-            checkArgument(buffer.remaining() >= 6, "Truncated system record header");
-            ChangeType type = ChangeType.fromByteValue(buffer.get());
-            checkArgument(
-                    type == ChangeType.UPDATE_AFTER || type == ChangeType.DELETE,
-                    "Invalid system change type: %s",
-                    type);
-            KvNamespace namespace = KvNamespace.fromId(buffer.get());
-            int length = buffer.getInt();
-            checkArgument(
-                    length >= Short.BYTES && length <= buffer.remaining(),
-                    "Invalid system payload length");
-            byte[] payload = new byte[length];
-            buffer.get(payload);
-            Encoding encoding =
-                    encoding(
-                            namespace,
-                            KvValueLayout.PLAIN.readSchemaId(MemorySegment.wrap(payload)));
-            CompactedRow row = new CompactedRow(encoding.types.length, encoding.deserializer);
-            row.pointTo(MemorySegment.wrap(payload), Short.BYTES, length - Short.BYTES);
-            validate(encoding, row, type == ChangeType.DELETE);
-            byte[] key = KvKeyLayout.NAMESPACED.encode(namespace, encoding.keys.encodeKey(row));
-            result.add(
-                    new EncodedSystemRecord(
-                            namespace,
-                            type,
-                            key,
-                            payload,
-                            type == ChangeType.DELETE ? null : payload));
+    private static String uniqueColumnName(Set<String> names, String name) {
+        while (names.contains(name)) {
+            name += "_";
         }
-        checkArgument(!buffer.hasRemaining(), "Trailing system state bytes");
-        return result;
+        return name;
+    }
+
+    static SchemaGetter walSchemaGetter(SchemaGetter delegate) {
+        return new SchemaGetter() {
+            private final Map<Integer, Schema> schemas = new HashMap<>();
+
+            @Override
+            public Schema getSchema(int schemaId) {
+                return schemas.computeIfAbsent(
+                        schemaId,
+                        id -> {
+                            Schema schema = delegate.getSchema(id);
+                            return schema == null ? null : walSchema(schema);
+                        });
+            }
+
+            @Override
+            public CompletableFuture<SchemaInfo> getSchemaInfoAsync(int schemaId) {
+                return delegate.getSchemaInfoAsync(schemaId)
+                        .thenApply(
+                                info ->
+                                        new SchemaInfo(
+                                                walSchema(info.getSchema()), info.getSchemaId()));
+            }
+
+            @Override
+            public SchemaInfo getLatestSchemaInfo() {
+                SchemaInfo info = delegate.getLatestSchemaInfo();
+                return new SchemaInfo(walSchema(info.getSchema()), info.getSchemaId());
+            }
+
+            @Override
+            public SchemaInfo refreshLatestSchemaInfo() {
+                SchemaInfo info = delegate.refreshLatestSchemaInfo();
+                return new SchemaInfo(walSchema(info.getSchema()), info.getSchemaId());
+            }
+
+            @Override
+            public void release() {
+                schemas.clear();
+            }
+        };
+    }
+
+    static InternalRow toSystemWalRow(int walFieldCount, EncodedSystemRecord record) {
+        GenericRow row = new GenericRow(walFieldCount);
+        row.setField(walFieldCount - 2, record.namespace.id());
+        row.setField(walFieldCount - 1, record.walPayload);
+        return row;
+    }
+
+    EncodedSystemRecord decodeSystemRecord(
+            KvNamespace namespace, ChangeType type, @Nullable byte[] payload) {
+        checkArgument(
+                type == ChangeType.UPDATE_AFTER || type == ChangeType.DELETE,
+                "Invalid system change type: %s",
+                type);
+        checkArgument(payload != null && payload.length >= Short.BYTES, "Invalid system payload");
+        short schemaId = KvValueLayout.PLAIN.readSchemaId(MemorySegment.wrap(payload));
+        Encoding encoding = encoding(namespace, schemaId);
+        CompactedRow row = new CompactedRow(encoding.types.length, encoding.deserializer);
+        row.pointTo(MemorySegment.wrap(payload), Short.BYTES, payload.length - Short.BYTES);
+        validate(encoding, row, type == ChangeType.DELETE);
+        byte[] key = KvKeyLayout.NAMESPACED.encode(namespace, encoding.keys.encodeKey(row));
+        return new EncodedSystemRecord(
+                namespace, type, key, payload, type == ChangeType.DELETE ? null : payload);
     }
 
     private static void validate(Encoding encoding, InternalRow row, boolean delete) {

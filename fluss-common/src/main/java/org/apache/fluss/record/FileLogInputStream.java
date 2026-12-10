@@ -134,30 +134,6 @@ public class FileLogInputStream
         }
 
         @Override
-        public int getSystemStateLength() {
-            return magic < LogRecordBatchFormat.LOG_MAGIC_VALUE_V3
-                    ? 0
-                    : loadBatchHeader().getSystemStateLength();
-        }
-
-        @Override
-        public byte[] systemStateBytes() {
-            if (fullBatch != null) {
-                return fullBatch.systemStateBytes();
-            }
-            int length = getSystemStateLength();
-            if (length == 0) {
-                return null;
-            }
-            checkArgument(
-                    length > 0 && length <= sizeInBytes() - headerSize(),
-                    "Invalid system state length: %s",
-                    length);
-            return loadByteBufferWithSize(length, position + sizeInBytes() - length, "system state")
-                    .array();
-        }
-
-        @Override
         public long baseLogOffset() {
             return offset;
         }
@@ -232,20 +208,13 @@ public class FileLogInputStream
                     statisticsLength >= 0 && statisticsLength <= sizeInBytes() - headerSize(),
                     "Invalid statistics length: %s.",
                     statisticsLength);
-            int systemStateLength = getSystemStateLength();
-            checkArgument(
-                    systemStateLength >= 0
-                            && systemStateLength <= sizeInBytes() - headerSize() - statisticsLength,
-                    "Invalid system state length: %s.",
-                    systemStateLength);
-            int recordsEnd = sizeInBytes() - systemStateLength;
             int recordsOffset = headerSize() + statisticsLength;
             int recordCount = header.getRecordCount();
             checkArgument(recordCount >= 0, "Invalid record count: %s.", recordCount);
             ChangeTypeVector changeTypes = null;
             if (!header.isAppendOnly()) {
                 checkArgument(
-                        recordCount <= recordsEnd - recordsOffset,
+                        recordCount <= sizeInBytes() - recordsOffset,
                         "Change type vector exceeds batch size.");
                 ByteBuffer buffer =
                         loadByteBufferWithSize(
@@ -258,7 +227,7 @@ public class FileLogInputStream
                     plan.load(
                             fileRecords.channel(),
                             (long) position + recordsOffset,
-                            recordsEnd - recordsOffset);
+                            sizeInBytes() - recordsOffset);
             return header.columnRecordIterator(plan, reader, changeTypes);
         }
 

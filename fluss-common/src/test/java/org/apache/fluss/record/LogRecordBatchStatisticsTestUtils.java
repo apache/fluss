@@ -61,18 +61,7 @@ public class LogRecordBatchStatisticsTestUtils {
      */
     public static MemoryLogRecords createLogRecordsWithStatistics(
             List<Object[]> data, RowType rowType, long baseOffset, int schemaId) throws Exception {
-        return createLogRecordsWithStatistics(data, rowType, baseOffset, schemaId, 0, null);
-    }
 
-    /** Creates a statistics-bearing batch with an optional V3 system trailer. */
-    public static MemoryLogRecords createLogRecordsWithStatistics(
-            List<Object[]> data,
-            RowType rowType,
-            long baseOffset,
-            int schemaId,
-            int systemRecordCount,
-            byte[] systemState)
-            throws Exception {
         try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);
                 ArrowWriterPool writerPool = new ArrowWriterPool(allocator)) {
 
@@ -88,9 +77,7 @@ public class LogRecordBatchStatisticsTestUtils {
             MemoryLogRecordsArrowBuilder builder =
                     MemoryLogRecordsArrowBuilder.builder(
                             baseOffset,
-                            systemState == null
-                                    ? LOG_MAGIC_VALUE_V2
-                                    : LogRecordBatchFormat.LOG_MAGIC_VALUE_V3,
+                            LOG_MAGIC_VALUE_V2,
                             schemaId,
                             writer,
                             new ManagedPagedOutputView(new TestingMemorySegmentPool(10 * 1024)),
@@ -105,9 +92,6 @@ public class LogRecordBatchStatisticsTestUtils {
                 builder.append(ChangeType.APPEND_ONLY, row);
             }
 
-            if (systemState != null) {
-                builder.setSystemState(systemRecordCount, systemState);
-            }
             builder.setWriterState(1L, 0);
             builder.close();
 

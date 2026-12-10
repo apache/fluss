@@ -46,7 +46,6 @@ import static org.apache.fluss.record.LogRecordBatchFormat.COMMIT_TIMESTAMP_OFFS
 import static org.apache.fluss.record.LogRecordBatchFormat.LENGTH_OFFSET;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V1;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V2;
-import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V3;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_OVERHEAD;
 import static org.apache.fluss.record.LogRecordBatchFormat.MAGIC_OFFSET;
 import static org.apache.fluss.record.LogRecordBatchFormat.NO_LEADER_EPOCH;
@@ -60,7 +59,6 @@ import static org.apache.fluss.record.LogRecordBatchFormat.recordsCountOffset;
 import static org.apache.fluss.record.LogRecordBatchFormat.schemaIdOffset;
 import static org.apache.fluss.record.LogRecordBatchFormat.statisticsDataOffset;
 import static org.apache.fluss.record.LogRecordBatchFormat.statisticsLengthOffset;
-import static org.apache.fluss.record.LogRecordBatchFormat.systemStateLengthOffset;
 import static org.apache.fluss.record.LogRecordBatchFormat.writeClientIdOffset;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
@@ -78,7 +76,6 @@ import static org.apache.fluss.utils.Preconditions.checkArgument;
  *   <li>V0 => {@link LogRecordBatchFormat#LOG_MAGIC_VALUE_V0}
  *   <li>V1 => {@link LogRecordBatchFormat#LOG_MAGIC_VALUE_V1}
  *   <li>V2 => {@link LogRecordBatchFormat#LOG_MAGIC_VALUE_V2}
- *   <li>V3 => {@link LogRecordBatchFormat#LOG_MAGIC_VALUE_V3}
  * </ul>
  *
  * @since 0.1
@@ -166,21 +163,6 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
                             + ")");
         }
 
-        if (magic >= LOG_MAGIC_VALUE_V3) {
-            int systemLength = getSystemStateLength();
-            int statisticsLength = getStatisticsLength();
-            if (systemLength < 0
-                    || statisticsLength < 0
-                    || systemLength > sizeInBytes - headerSize
-                    || statisticsLength > sizeInBytes - headerSize - systemLength) {
-                throw new CorruptMessageException("Invalid system state or statistics length.");
-            }
-            if (getRecordCount() < 0
-                    || lastOffsetDelta() < 0
-                    || (long) getRecordCount() > (long) lastOffsetDelta() + 1) {
-                throw new CorruptMessageException("Invalid log batch record count or offset span.");
-            }
-        }
         long storedCrc = checksum();
         long computedCrc = computeChecksum();
         if (storedCrc != computedCrc) {
@@ -256,37 +238,10 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
     }
 
     @Override
-    public int getSystemStateLength() {
-        return magic < LOG_MAGIC_VALUE_V3
-                ? 0
-                : segment.getInt(position + systemStateLengthOffset(magic));
-    }
-
-    @Nullable
-    @Override
-    public byte[] systemStateBytes() {
-        int length = getSystemStateLength();
-        if (length == 0) {
-            return null;
-        }
-        checkArgument(
-                length > 0 && length <= sizeInBytes() - recordsDataOffset(),
-                "Invalid system state length: %s",
-                length);
-        byte[] bytes = new byte[length];
-        segment.get(position + sizeInBytes() - length, bytes);
-        return bytes;
-    }
-
-    private int recordsDataEnd() {
-        return sizeInBytes() - getSystemStateLength();
-    }
-
-    @Override
     public CloseableIterator<LogRecord> records(ReadContext context) {
         if (getRecordCount() == 0) {
             checkArgument(
-                    recordsDataOffset() == recordsDataEnd(),
+                    recordsDataOffset() == sizeInBytes(),
                     "Invalid payload length for a log batch with zero record count.");
             return CloseableIterator.emptyIterator();
         }
@@ -333,7 +288,7 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
         try {
             int recordsDataOffset = recordsDataOffset();
             int arrowOffset = position + recordsDataOffset;
-            int arrowLength = recordsDataEnd() - recordsDataOffset;
+            int arrowLength = sizeInBytes() - recordsDataOffset;
             batchAccess.loadArrowBatch(segment, arrowOffset, arrowLength);
             ArrowBatchData arrowBatchData =
                     batchAccess.createArrowBatchData(baseLogOffset(), commitTimestamp(), schemaId);
@@ -448,7 +403,7 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
             // append only batch, no change type vector,
             // the start of the arrow data is the beginning of the batch records
             int arrowOffset = position + recordsDataOffset;
-            int arrowLength = recordsDataEnd() - recordsDataOffset;
+            int arrowLength = sizeInBytes() - recordsDataOffset;
             ArrowReader reader = plan.load(segment, arrowOffset, arrowLength);
             return columnRecordIterator(plan, reader, null);
         } else {
@@ -458,7 +413,7 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
             ChangeTypeVector changeTypeVector =
                     new ChangeTypeVector(segment, changeTypeOffset, getRecordCount());
             int arrowOffset = changeTypeOffset + changeTypeVector.sizeInBytes();
-            int arrowLength = recordsDataEnd() - recordsDataOffset - changeTypeVector.sizeInBytes();
+            int arrowLength = sizeInBytes() - recordsDataOffset - changeTypeVector.sizeInBytes();
             ArrowReader reader = plan.load(segment, arrowOffset, arrowLength);
             return columnRecordIterator(plan, reader, changeTypeVector);
         }

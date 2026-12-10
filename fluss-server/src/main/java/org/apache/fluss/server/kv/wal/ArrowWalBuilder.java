@@ -28,8 +28,6 @@ import org.apache.fluss.row.arrow.ArrowWriter;
 
 import java.io.IOException;
 
-import static org.apache.fluss.record.LogRecordBatch.CURRENT_LOG_MAGIC_VALUE;
-
 /** A {@link WalBuilder} implementation that builds WAL logs in Arrow format. */
 public class ArrowWalBuilder implements WalBuilder {
 
@@ -44,22 +42,11 @@ public class ArrowWalBuilder implements WalBuilder {
             MemorySegmentPool memorySegmentPool,
             boolean appendOnly)
             throws IOException {
-        this(schemaId, writer, memorySegmentPool, appendOnly, CURRENT_LOG_MAGIC_VALUE);
-    }
-
-    /** Creates a WAL batch with an explicit format version. */
-    public ArrowWalBuilder(
-            int schemaId,
-            ArrowWriter writer,
-            MemorySegmentPool memorySegmentPool,
-            boolean appendOnly,
-            byte magic)
-            throws IOException {
         this.memorySegmentPool = memorySegmentPool;
         this.outputView = new ManagedPagedOutputView(memorySegmentPool);
         this.recordsBuilder =
                 MemoryLogRecordsArrowBuilder.builder(
-                        schemaId, writer, outputView, appendOnly, null, magic);
+                        schemaId, writer, outputView, appendOnly, null);
     }
 
     @Override
@@ -80,11 +67,6 @@ public class ArrowWalBuilder implements WalBuilder {
     @Override
     public void setWriterState(long writerId, int batchSequence) {
         recordsBuilder.setWriterState(writerId, batchSequence);
-    }
-
-    @Override
-    public void setSystemState(int systemRecordCount, byte[] systemStateBytes) {
-        recordsBuilder.setSystemState(systemRecordCount, systemStateBytes);
     }
 
     @Override

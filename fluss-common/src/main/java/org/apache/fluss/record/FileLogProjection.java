@@ -68,19 +68,16 @@ import static org.apache.fluss.record.LogRecordBatchFormat.LENGTH_OFFSET;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V0;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V1;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V2;
-import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V3;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_OVERHEAD;
 import static org.apache.fluss.record.LogRecordBatchFormat.MAGIC_OFFSET;
 import static org.apache.fluss.record.LogRecordBatchFormat.V0_RECORD_BATCH_HEADER_SIZE;
 import static org.apache.fluss.record.LogRecordBatchFormat.V1_RECORD_BATCH_HEADER_SIZE;
 import static org.apache.fluss.record.LogRecordBatchFormat.V2_RECORD_BATCH_HEADER_SIZE;
-import static org.apache.fluss.record.LogRecordBatchFormat.V3_RECORD_BATCH_HEADER_SIZE;
 import static org.apache.fluss.record.LogRecordBatchFormat.attributeOffset;
 import static org.apache.fluss.record.LogRecordBatchFormat.recordBatchHeaderSize;
 import static org.apache.fluss.record.LogRecordBatchFormat.recordsCountOffset;
 import static org.apache.fluss.record.LogRecordBatchFormat.schemaIdOffset;
 import static org.apache.fluss.record.LogRecordBatchFormat.statisticsLengthOffset;
-import static org.apache.fluss.record.LogRecordBatchFormat.systemStateLengthOffset;
 import static org.apache.fluss.utils.FileUtils.readFully;
 import static org.apache.fluss.utils.FileUtils.readFullyOrFail;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -108,7 +105,7 @@ public class FileLogProjection {
      * Buffer to read log records batch header. V1 is larger than V0, so use V1 head buffer can read
      * V0 header even if there is no enough bytes in log file.
      */
-    private final ByteBuffer logHeaderBuffer = ByteBuffer.allocate(V3_RECORD_BATCH_HEADER_SIZE);
+    private final ByteBuffer logHeaderBuffer = ByteBuffer.allocate(V2_RECORD_BATCH_HEADER_SIZE);
 
     private final ByteBuffer arrowHeaderBuffer = ByteBuffer.allocate(ARROW_HEADER_SIZE);
     private ByteBuffer arrowMetadataBuffer;
@@ -187,12 +184,10 @@ public class FileLogProjection {
         int batchSizeInBytes = LOG_OVERHEAD + logHeaderBuffer.getInt(LENGTH_OFFSET);
         short schemaId = logHeaderBuffer.getShort(schemaIdOffset(magic));
 
-        MultiBytesView.Builder builder = MultiBytesView.builder();
-        if (batch.getRecordCount() == 0) {
-            return builder.build();
-        }
         ProjectionInfo currentProjection = getOrCreateProjectionInfo(schemaId);
         checkNotNull(currentProjection, "There is no projection registered yet.");
+
+        MultiBytesView.Builder builder = MultiBytesView.builder();
 
         // Empty batches (header-only) can occur for CDC log batches with no changes;
         // return empty projection to preserve offset advancement.
@@ -237,35 +232,25 @@ public class FileLogProjection {
             int batchSizeInBytes = LOG_OVERHEAD + logHeaderBuffer.getInt(LENGTH_OFFSET);
             short schemaId = logHeaderBuffer.getShort(schemaIdOffset(magic));
 
+            // reuse projection in the current log file
+            if (currentProjection == null || prevSchemaId != schemaId) {
+                prevSchemaId = schemaId;
+                currentProjection = getOrCreateProjectionInfo(schemaId);
+            }
+
             if (position > end - batchSizeInBytes) {
+                // the remaining bytes in the file are not enough to read a full batch
                 return new BytesViewLogRecords(builder.build());
             }
+
+            // Return empty batch to push forward log offset. The empty batch was generated when
+            // build cdc log batch when there
+            // is no cdc log generated for this kv batch. See the comments about the field
+            // 'lastOffsetDelta' in DefaultLogRecordBatch.
             if (batchSizeInBytes == recordBatchHeaderSize) {
                 builder.addBytes(channel, position, batchSizeInBytes);
                 position += batchSizeInBytes;
                 continue;
-            }
-            // A V3 system-only batch carries offsets but has no Arrow payload to project.
-            if (magic >= LOG_MAGIC_VALUE_V3
-                    && logHeaderBuffer.getInt(recordsCountOffset(magic)) == 0) {
-                if (recordBatchHeaderSize > maxBytes) {
-                    return new BytesViewLogRecords(builder.build());
-                }
-                logHeaderBuffer.putInt(LENGTH_OFFSET, recordBatchHeaderSize - LOG_OVERHEAD);
-                LogRecordBatchFormat.clearStatisticsFromHeader(logHeaderBuffer, magic);
-                LogRecordBatchFormat.clearSystemStateFromHeader(logHeaderBuffer, magic);
-                byte[] header = new byte[recordBatchHeaderSize];
-                logHeaderBuffer.rewind();
-                logHeaderBuffer.get(header);
-                builder.addBytes(header);
-                maxBytes -= recordBatchHeaderSize;
-                position += batchSizeInBytes;
-                continue;
-            }
-            // Reuse the business-schema projection only for batches with DATA.
-            if (currentProjection == null || prevSchemaId != schemaId) {
-                prevSchemaId = schemaId;
-                currentProjection = getOrCreateProjectionInfo(schemaId);
             }
 
             int newBatchSizeInBytes =
@@ -327,19 +312,7 @@ public class FileLogProjection {
         }
 
         int batchSize = LOG_OVERHEAD + logHeaderBuffer.getInt(LENGTH_OFFSET);
-        int systemStateLength =
-                magic >= LOG_MAGIC_VALUE_V3
-                        ? logHeaderBuffer.getInt(systemStateLengthOffset(magic))
-                        : 0;
-        if (magic >= LOG_MAGIC_VALUE_V3) {
-            checkArgument(
-                    systemStateLength >= 0
-                            && systemStateLength <= (long) position + batchSize - arrowHeaderOffset,
-                    "Invalid system state length: %s",
-                    systemStateLength);
-        }
-        int arrowLength =
-                (int) ((long) position + batchSize - systemStateLength - arrowHeaderOffset);
+        int arrowLength = (int) ((long) position + batchSize - arrowHeaderOffset);
         byte[] schemaMessage = new byte[0];
         ArrowIpcMessage batchMetadata = null;
         if (currentProjection.hasVariant) {
@@ -429,7 +402,6 @@ public class FileLogProjection {
 
         // For V1+ format, clear statistics information since projection removes statistics
         LogRecordBatchFormat.clearStatisticsFromHeader(logHeaderBuffer, magic);
-        LogRecordBatchFormat.clearSystemStateFromHeader(logHeaderBuffer, magic);
 
         logHeaderBuffer.rewind();
         byte[] logHeader = new byte[recordBatchHeaderSize];
@@ -600,8 +572,6 @@ public class FileLogProjection {
                                         + " read %d bytes, but reached end of file after reading %d"
                                         + " bytes. Started read from position %d.",
                                 channel, V2_RECORD_BATCH_HEADER_SIZE, size, position));
-            } else if (magic == LOG_MAGIC_VALUE_V3 && size < V3_RECORD_BATCH_HEADER_SIZE) {
-                throw new EOFException("Truncated V3 log header at position " + position);
             }
         }
     }

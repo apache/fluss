@@ -45,20 +45,25 @@ import org.apache.fluss.record.LogRecordBatch;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.BinaryRow;
+import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.CompactedKeyEncoder;
 import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.rpc.entity.LookupResultForBucket;
+import org.apache.fluss.rpc.protocol.Errors;
+import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
 import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.server.TabletManagerBase;
+import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.kv.scan.ScannerContext;
 import org.apache.fluss.server.kv.snapshot.CompletedSnapshot;
 import org.apache.fluss.server.kv.snapshot.TestingCompletedKvSnapshotCommitter;
 import org.apache.fluss.server.kv.wal.CompactedWalBuilder;
 import org.apache.fluss.server.log.FetchIsolation;
+import org.apache.fluss.server.log.FetchParams;
 import org.apache.fluss.server.log.LogAppendInfo;
 import org.apache.fluss.server.log.LogOffsetMetadata;
 import org.apache.fluss.server.log.LogTablet;
@@ -213,23 +218,15 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
     private static void assertLookupValue(
             Replica replica, KvNamespace namespace, int schemaId, byte[] key, InternalRow expected)
             throws IOException {
-        assertNamespacedValue(
-                replica,
-                namespace,
-                schemaId,
-                replica.getKvTablet().lookupPhysicalKey(key).value(),
-                expected);
+        byte[] value = replica.getKvTablet().lookupPhysicalKey(key).value();
+        assertNamespacedValue(replica, namespace, schemaId, value, expected);
     }
 
     private static void assertRocksDbValue(
             Replica replica, KvNamespace namespace, int schemaId, byte[] key, InternalRow expected)
             throws IOException {
-        assertNamespacedValue(
-                replica,
-                namespace,
-                schemaId,
-                replica.getKvTablet().getRocksDBKv().get(key),
-                expected);
+        byte[] value = replica.getKvTablet().getRocksDBKv().get(key);
+        assertNamespacedValue(replica, namespace, schemaId, value, expected);
     }
 
     private static void assertNamespacedValue(
@@ -303,7 +300,7 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
                 .containsExactly((short) 1, (short) 2, (short) 2, (short) 2, (short) 2);
         assertThat(batches)
                 .extracting(LogRecordBatch::getRecordCount)
-                .containsExactly(1, 1, 2, 1, 1);
+                .containsExactly(2, 2, 2, 1, 1);
         replica.makeFollower(role(replica, 1));
         replica.truncateTo(committedEnd);
         replica.makeLeader(role(replica, 2));
@@ -330,13 +327,10 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
                 2,
                 KvKeyLayout.NAMESPACED.encode(KvNamespace.DATA, keys.encodeKey(row("ordinary", 2))),
                 row(2, "ordinary", 100L));
-        assertThat(
-                        tablet.lookupPhysicalKey(
-                                        KvKeyLayout.NAMESPACED.encode(
-                                                KvNamespace.DATA,
-                                                keys.encodeKey(row("old-schema", 3))))
-                                .value())
-                .isNull();
+        byte[] truncatedKey =
+                KvKeyLayout.NAMESPACED.encode(
+                        KvNamespace.DATA, keys.encodeKey(row("old-schema", 3)));
+        assertThat(tablet.lookupPhysicalKey(truncatedKey).value()).isNull();
         assertLookupValue(replica, KvNamespace.INDEX_PROGRESS, 0, new byte[] {1, 1}, row(1, 20L));
         assertThat(tablet.getRowCount()).isEqualTo(3);
         assertThat(replica.getLocalLogEndOffset()).isEqualTo(committedEnd);
@@ -403,10 +397,8 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
         remoteLogManager.startLogTiering(replica);
         log.roll(Optional.empty());
         remoteLogTaskScheduler.triggerPeriodicScheduledTasks();
-        assertThat(
-                        remoteLogManager
-                                .remoteLogTablet(replica.getTableBucket())
-                                .getRemoteLogEndOffset())
+        TableBucket bucket = replica.getTableBucket();
+        assertThat(remoteLogManager.remoteLogTablet(bucket).getRemoteLogEndOffset())
                 .hasValue(remoteEnd);
         int remoteReads = remoteLogStorage.fetchLogDataInvocationCount();
         put(
@@ -466,57 +458,43 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
     @CsvSource({
         "0,INSERT_CHANGE",
         "1,UNKNOWN_SCHEMA",
-        "0,BAD_LENGTH",
         "0,BAD_CHANGE",
         "0,DATA_NAMESPACE",
-        "0,BAD_VERSION",
-        "0,OFFSET_MISMATCH"
+        "0,NULL_PAYLOAD",
+        "0,TRUNCATED_PAYLOAD"
     })
     void testNamespacedSystemSchemaRecovery(int systemSchemaId, String corruption)
             throws Exception {
         Replica replica = makeNamespacedReplica(DATA1_SCHEMA_PK, null);
-        Schema schema = SystemKvCodec.INDEX_PROGRESS_SCHEMA;
-        assertThat(SystemKvCodec.INDEX_PROGRESS_SCHEMA_ID).isZero();
-        assertThat(schema.getRowType().getFieldNames())
-                .containsExactly("source_bucket_id", "source_offset");
-        assertThat(schema.getRowType().getChildren())
-                .containsExactly(DataTypes.INT().copy(false), DataTypes.BIGINT().copy(false));
-        assertThat(schema.getPrimaryKeyColumnNames()).containsExactly("source_bucket_id");
         SystemKvCodec codec = new SystemKvCodec();
-        byte[] state =
-                codec.serializeSystemState(
-                        codec.encodeSystemRecords(
-                                Collections.singletonList(
-                                        progress(ChangeType.UPDATE_AFTER, 1, 10L))));
-        MemorySegment.wrap(state).putShort(11, (short) systemSchemaId);
-        String expectedError = systemSchemaId == 1 ? "Unknown INDEX_PROGRESS schema id: 1" : null;
+        List<KvSystemRecord> records =
+                Collections.singletonList(progress(ChangeType.UPDATE_AFTER, 1, 10L));
+        byte[] payload = codec.encodeSystemRecords(records).get(0).walPayload;
+        MemorySegment.wrap(payload).putShort(0, (short) systemSchemaId);
+        ChangeType type = ChangeType.UPDATE_AFTER;
+        KvNamespace namespace = KvNamespace.INDEX_PROGRESS;
+        String expectedError = "Unknown INDEX_PROGRESS schema id: 1";
         if (corruption.equals("INSERT_CHANGE")) {
-            state[5] = ChangeType.INSERT.toByteValue();
+            type = ChangeType.INSERT;
             expectedError = "Invalid system change type: INSERT";
-        } else if (corruption.equals("BAD_LENGTH")) {
-            MemorySegment.wrap(state).putInt(7, Integer.MAX_VALUE);
-            expectedError = "Invalid system payload length";
         } else if (corruption.equals("BAD_CHANGE")) {
-            state[5] = ChangeType.APPEND_ONLY.toByteValue();
+            type = ChangeType.APPEND_ONLY;
             expectedError = "Invalid system change type: APPEND_ONLY";
         } else if (corruption.equals("DATA_NAMESPACE")) {
-            state[6] = KvNamespace.DATA.id();
+            namespace = KvNamespace.DATA;
             expectedError = "DATA uses the batch schema";
+        } else if (corruption.equals("NULL_PAYLOAD") || corruption.equals("TRUNCATED_PAYLOAD")) {
+            payload = corruption.equals("NULL_PAYLOAD") ? null : new byte[] {1};
+            expectedError = "Invalid system payload";
         }
-        if (corruption.equals("BAD_VERSION")) {
-            state[0] = 2;
-            expectedError = "Unsupported system state version: 2";
-        } else if (corruption.equals("OFFSET_MISMATCH")) {
-            expectedError = "System state record count does not match batch offsets";
-        }
+        RowType walType = SystemKvCodec.walSchema(DATA1_SCHEMA_PK).getRowType();
+        GenericRow row = new GenericRow(walType.getFieldCount());
+        row.setField(walType.getFieldCount() - 2, namespace.id());
+        row.setField(walType.getFieldCount() - 1, payload);
         CompactedWalBuilder wal =
-                new CompactedWalBuilder(
-                        1,
-                        DATA1_SCHEMA_PK.getRowType(),
-                        new TestingMemorySegmentPool(1024),
-                        org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V3);
+                new CompactedWalBuilder(1, walType, new TestingMemorySegmentPool(1024));
         try {
-            wal.setSystemState(corruption.equals("OFFSET_MISMATCH") ? 2 : 1, state);
+            wal.append(type, row);
             replica.getLogTablet().appendAsLeader(wal.build());
         } finally {
             wal.deallocate();
@@ -653,11 +631,7 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
                 .isInstanceOf(StorageBackpressureException.class);
         assertThat(replica.getLocalLogEndOffset()).isZero();
         assertThat(kvTablet.lookupPhysicalKey(new byte[] {0, 1}).isPresent()).isFalse();
-        kvTablet.putAsLeader(
-                data(replica, 1),
-                null,
-                MergeMode.DEFAULT,
-                Collections.singletonList(progress(ChangeType.DELETE, 1, null)));
+        put(replica, data(replica, 1), progress(ChangeType.DELETE, 1, null));
         assertThat(replica.getLocalLogEndOffset()).isEqualTo(1);
         assertThat(kvTablet.lookupPhysicalKey(new byte[] {1, 1}).isDeleted()).isTrue();
     }
@@ -733,13 +707,15 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
                         .primaryKey("a", "b")
                         .build();
         registerNamespacedTable(schema, KvFormat.COMPACTED, "a");
-        makeKvTableAsLeader(DATA1_TABLE_ID_PK, DATA1_TABLE_PATH_PK, 1);
-        Replica replica =
-                replicaManager.getReplicaOrException(new TableBucket(DATA1_TABLE_ID_PK, 1));
+        TableBucket bucket = new TableBucket(DATA1_TABLE_ID_PK, 1);
+        List<Integer> replicas = Arrays.asList(TABLET_SERVER_ID, 2);
+        List<Integer> isr = Collections.singletonList(TABLET_SERVER_ID);
+        makeKvTableAsLeader(
+                bucket, DATA1_TABLE_PATH_PK, replicas, isr, INITIAL_LEADER_EPOCH, false);
+        Replica replica = replicaManager.getReplicaOrException(bucket);
         assertThat(replica.getTableInfo().getBucketKeys()).containsExactly("a");
         KvTablet tablet = replica.getKvTablet();
         holdableKvFlushScheduler.holdFlushes();
-        TableBucket bucket = replica.getTableBucket();
         List<byte[]> keys = Arrays.asList(new byte[] {0, 0, 2}, new byte[] {0, 1, 2});
         assertThat(replica.lookupsFromBufferOrKv(keys)).containsOnlyNulls();
         CompletableFuture<Map<TableBucket, LookupResultForBucket>> future =
@@ -761,6 +737,28 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
         assertThat(tablet.lookupPhysicalKey(new byte[] {0, 0, 0, 2}).isPresent()).isFalse();
         flushNamespaced(replica);
         assertThat(replica.lookups(keys)).doesNotContainNull();
+        remoteLogManager.registerReplica(replica);
+        remoteLogManager.startLogTiering(replica);
+        replica.getLogTablet().roll(Optional.empty());
+        remoteLogTaskScheduler.triggerPeriodicScheduledTasks();
+        assertThat(replica.getLogTablet().canFetchFromRemoteLog(0)).isTrue();
+        FetchReqInfo request = new FetchReqInfo(bucket.getTableId(), 0, Integer.MAX_VALUE);
+        for (FetchLogReadPreference preference : FetchLogReadPreference.values()) {
+            for (int replicaId : new int[] {-1, 2}) {
+                FetchParams params =
+                        new FetchParams(
+                                replicaId, true, Integer.MAX_VALUE, -1, -1L, null, preference);
+                Errors error =
+                        replicaManager
+                                .readFromLog(
+                                        params, Collections.singletonMap(bucket, request), null)
+                                .get(bucket)
+                                .getFetchLogResultForBucket()
+                                .getError()
+                                .error();
+                assertThat(error).isEqualTo(replicaId < 0 ? Errors.INVALID_REQUEST : Errors.NONE);
+            }
+        }
         assertThat(tablet.getRocksDBKv().get(new byte[] {1, 2})).isNull();
         assertThat(tablet.getRocksDBKv().get(new byte[] {0, 1, 2})).isNotNull();
         assertThat(replica.prefixLookup(new byte[] {0, 0})).hasSize(1);

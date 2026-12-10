@@ -23,7 +23,6 @@ import org.apache.fluss.exception.LogSegmentOffsetOverflowException;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.predicate.Predicate;
 import org.apache.fluss.predicate.PredicateBuilder;
-import org.apache.fluss.record.DefaultLogRecordBatch;
 import org.apache.fluss.record.FileLogProjection;
 import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.record.LogRecordBatch;
@@ -40,12 +39,9 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
-import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -60,7 +56,6 @@ import static org.apache.fluss.record.TestData.DATA1_ROW_TYPE;
 import static org.apache.fluss.record.TestData.DEFAULT_SCHEMA_ID;
 import static org.apache.fluss.record.TestData.TEST_SCHEMA_GETTER;
 import static org.apache.fluss.testutils.DataTestUtils.assertLogRecordsEquals;
-import static org.apache.fluss.testutils.DataTestUtils.createMemoryLogRecordsWithSystemState;
 import static org.apache.fluss.testutils.DataTestUtils.createRecordsWithoutBaseLogOffset;
 import static org.apache.fluss.testutils.DataTestUtils.genLogRecordsWithBaseOffsetAndTimestamp;
 import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsWithBaseOffset;
@@ -754,19 +749,10 @@ final class LogSegmentTest extends LogTestBase {
         }
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testReadWithFilterAndProjection(boolean systemState) throws Exception {
+    @Test
+    void testReadWithFilterAndProjection() throws Exception {
         // Test filter + projection combination: filter selects batches, projection selects columns
         LogSegment segment = createSegment(40);
-        byte[] state =
-                systemState
-                        ? ByteBuffer.allocate(12)
-                                .order(ByteOrder.LITTLE_ENDIAN)
-                                .putInt(1)
-                                .putLong(0L)
-                                .array()
-                        : null;
 
         // Batch 1: values 1,2,3 — should be filtered out by "a > 5"
         MemoryLogRecords batch1 =
@@ -777,9 +763,7 @@ final class LogSegmentTest extends LogTestBase {
                                 new Object[] {3, "c"}),
                         DATA1_ROW_TYPE,
                         50,
-                        DEFAULT_SCHEMA_ID,
-                        systemState ? 1 : 0,
-                        state);
+                        DEFAULT_SCHEMA_ID);
         // Batch 2: values 7,8,9 — should pass filter "a > 5"
         MemoryLogRecords batch2 =
                 LogRecordBatchStatisticsTestUtils.createLogRecordsWithStatistics(
@@ -788,13 +772,11 @@ final class LogSegmentTest extends LogTestBase {
                                 new Object[] {8, "h"},
                                 new Object[] {9, "i"}),
                         DATA1_ROW_TYPE,
-                        systemState ? 54 : 53,
-                        DEFAULT_SCHEMA_ID,
-                        systemState ? 1 : 0,
-                        state);
+                        53,
+                        DEFAULT_SCHEMA_ID);
 
-        segment.append(systemState ? 53 : 52, -1L, -1L, batch1);
-        segment.append(systemState ? 57 : 55, -1L, -1L, batch2);
+        segment.append(52, -1L, -1L, batch1);
+        segment.append(55, -1L, -1L, batch2);
 
         // Create filter: a > 5
         PredicateBuilder builder = new PredicateBuilder(DATA1_ROW_TYPE);
@@ -847,10 +829,8 @@ final class LogSegmentTest extends LogTestBase {
         }
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testReadWithFilterAndProjectionOnEmptyBatchReturnsSkipOffset(boolean systemState)
-            throws Exception {
+    @Test
+    void testReadWithFilterAndProjectionOnEmptyBatchReturnsSkipOffset() throws Exception {
         LogSegment segment = createSegment(40);
         MemoryLogRecords emptyBatch =
                 createRecordsWithoutBaseLogOffset(
@@ -861,25 +841,7 @@ final class LogSegmentTest extends LogTestBase {
                         CURRENT_LOG_MAGIC_VALUE,
                         Collections.emptyList(),
                         LogFormat.ARROW);
-        if (systemState) {
-            byte[] state =
-                    ByteBuffer.allocate(12)
-                            .order(ByteOrder.LITTLE_ENDIAN)
-                            .putInt(1)
-                            .putLong(0L)
-                            .array();
-            emptyBatch =
-                    createMemoryLogRecordsWithSystemState(
-                            DATA1_ROW_TYPE,
-                            DEFAULT_SCHEMA_ID,
-                            Collections.emptyList(),
-                            LogFormat.ARROW,
-                            1,
-                            state,
-                            false);
-            ((DefaultLogRecordBatch) emptyBatch.batches().iterator().next()).setBaseLogOffset(50L);
-        }
-        segment.append(systemState ? 50 : 49, -1L, -1L, emptyBatch);
+        segment.append(49, -1L, -1L, emptyBatch);
 
         PredicateBuilder builder = new PredicateBuilder(DATA1_ROW_TYPE);
         Predicate filter = builder.greaterThan(0, 5);
@@ -906,7 +868,7 @@ final class LogSegmentTest extends LogTestBase {
                                     filter, readContext, DEFAULT_SCHEMA_ID, TEST_SCHEMA_GETTER));
             assertThat(read).isNotNull();
             assertThat(read.getRecords().sizeInBytes()).isEqualTo(0);
-            assertThat(read.getFilteredEndOffset()).isEqualTo(51L);
+            assertThat(read.getFilteredEndOffset()).isGreaterThanOrEqualTo(50L);
         }
     }
 

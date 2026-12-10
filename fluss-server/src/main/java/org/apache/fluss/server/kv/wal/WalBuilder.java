@@ -30,7 +30,5 @@ public interface WalBuilder {
 
     void setWriterState(long writerId, int batchSequence);
 
-    void setSystemState(int systemRecordCount, byte[] systemStateBytes);
-
     void deallocate();
 }

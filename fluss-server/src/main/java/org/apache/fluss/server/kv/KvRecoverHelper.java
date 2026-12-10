@@ -58,11 +58,9 @@ import javax.annotation.Nullable;
 
 import java.util.List;
 
-import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V3;
 import static org.apache.fluss.server.TabletManagerBase.getTableInfo;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
-import static org.apache.fluss.utils.Preconditions.checkState;
 
 /** A helper for recovering Kv from log. */
 public class KvRecoverHelper {
@@ -285,9 +283,6 @@ public class KvRecoverHelper {
             AutoIncIDRangeUpdater autoIncIdRangeUpdater,
             ThrowingConsumer<KeyValueAndLogOffset, Exception> resumeRecordConsumer)
             throws Exception {
-        if (logRecordBatch.magic() >= LOG_MAGIC_VALUE_V3) {
-            logRecordBatch.ensureValid();
-        }
         if (rowTtlTimestampProvider != null) {
             rowTtlTimestampProvider.prepareForBatch(logRecordBatch.commitTimestamp());
         }
@@ -295,10 +290,28 @@ public class KvRecoverHelper {
             while (logRecordIter.hasNext()) {
                 LogRecord logRecord = logRecordIter.next();
                 ChangeType changeType = logRecord.getChangeType();
+                InternalRow logRow = logRecord.getRow();
+                int systemNsIndex = currentRowType.getFieldCount();
+                if (systemCodec != null && !logRow.isNullAt(systemNsIndex)) {
+                    KvNamespace namespace = KvNamespace.fromId(logRow.getByte(systemNsIndex));
+                    byte[] payload =
+                            logRow.isNullAt(systemNsIndex + 1)
+                                    ? null
+                                    : logRow.getBytes(systemNsIndex + 1);
+                    SystemKvCodec.EncodedSystemRecord sys =
+                            systemCodec.decodeSystemRecord(namespace, changeType, payload);
+                    resumeRecordConsumer.accept(
+                            new KeyValueAndLogOffset(
+                                    sys.namespace,
+                                    sys.changeType,
+                                    sys.key,
+                                    sys.value,
+                                    logRecord.logOffset()));
+                    continue;
+                }
                 rowCountUpdater.applyChange(changeType);
 
                 if (changeType != ChangeType.UPDATE_BEFORE) {
-                    InternalRow logRow = logRecord.getRow();
                     byte[] key = keyEncoder.encodeKey(logRow);
                     if (historicalPartition) {
                         key =
@@ -332,29 +345,22 @@ public class KvRecoverHelper {
                 }
             }
         }
-        if (logRecordBatch.getSystemStateLength() > 0) {
-            checkState(systemCodec != null, "Unexpected system state for PLAIN layout");
-            long sysOffset = logRecordBatch.baseLogOffset() + logRecordBatch.getRecordCount();
-            for (SystemKvCodec.EncodedSystemRecord sys :
-                    systemCodec.decodeSystemState(logRecordBatch.systemStateBytes())) {
-                resumeRecordConsumer.accept(
-                        new KeyValueAndLogOffset(
-                                sys.namespace, sys.changeType, sys.key, sys.value, sysOffset++));
-            }
-            checkState(
-                    sysOffset == logRecordBatch.nextLogOffset(),
-                    "System state record count does not match batch offsets");
-        }
         return logRecordBatch.nextLogOffset();
     }
 
     private LogRecordReadContext createLogRecordReadContext() {
+        SchemaGetter walSchemas =
+                systemCodec == null ? schemaGetter : SystemKvCodec.walSchemaGetter(schemaGetter);
+        RowType walRowType =
+                systemCodec == null
+                        ? currentRowType
+                        : walSchemas.getSchema(currentSchemaId).getRowType();
         if (logFormat == LogFormat.ARROW) {
             return LogRecordReadContext.createArrowReadContext(
-                    currentRowType, currentSchemaId, schemaGetter);
+                    walRowType, currentSchemaId, walSchemas);
         } else if (logFormat == LogFormat.COMPACTED) {
             return LogRecordReadContext.createCompactedRowReadContext(
-                    currentRowType, currentSchemaId, schemaGetter);
+                    walRowType, currentSchemaId, walSchemas);
         } else {
             throw new UnsupportedOperationException("Unsupported log format: " + logFormat);
         }

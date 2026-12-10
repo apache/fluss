@@ -73,8 +73,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
-import static org.apache.fluss.record.LogRecordBatch.CURRENT_LOG_MAGIC_VALUE;
-import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V3;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
@@ -179,14 +177,15 @@ public final class KvWriteProcessor {
                         ? null
                         : checkNotNull(systemCodec, "System records require NAMESPACED layout");
         WriteContext writeContext = createWriteContext(kvRecords, targetColumns, mergeMode);
-        RowType latestRowType = writeContext.latestSchema.getRowType();
-        WalBuilder walBuilder =
-                createWalBuilder(
-                        writeContext.latestSchemaId, latestRowType, !systemRecords.isEmpty());
+        RowType walRowType =
+                systemCodec != null
+                        ? SystemKvCodec.walSchema(writeContext.latestSchema).getRowType()
+                        : writeContext.latestSchema.getRowType();
+        WalBuilder walBuilder = createWalBuilder(writeContext.latestSchemaId, walRowType);
         // we only support ADD COLUMN LAST, so the BinaryRow after RowMerger is
         // only has fewer ending columns than latest schema, so we pad nulls to
         // the end of the BinaryRow to get the latest schema row.
-        PaddingRow latestSchemaRow = new PaddingRow(latestRowType.getFieldCount());
+        PaddingRow latestSchemaRow = new PaddingRow(walRowType.getFieldCount());
         // get offset to track the offset corresponded to the kv record
         long logEndOffsetOfPrevBatch = logTablet.localLogEndOffset();
 
@@ -208,9 +207,10 @@ public final class KvWriteProcessor {
                             originalPartitionName,
                             historicalValueLookup);
             if (codec != null) {
-                walBuilder.setSystemState(
-                        systemRecords.size(), codec.serializeSystemState(systemRecords));
+                int walFieldCount = walRowType.getFieldCount();
                 for (SystemKvCodec.EncodedSystemRecord record : systemRecords) {
+                    walBuilder.append(
+                            record.changeType, SystemKvCodec.toSystemWalRow(walFieldCount, record));
                     stateAccessor.putSystemRecord(
                             KvPreWriteBuffer.Key.of(record.key), record.value, nextLogOffset++);
                 }
@@ -585,8 +585,7 @@ public final class KvWriteProcessor {
         return false;
     }
 
-    private WalBuilder createWalBuilder(int schemaId, RowType rowType, boolean useV3)
-            throws Exception {
+    private WalBuilder createWalBuilder(int schemaId, RowType rowType) throws Exception {
         switch (logFormat) {
             case INDEXED:
                 if (kvFormat == KvFormat.COMPACTED) {
@@ -599,11 +598,7 @@ public final class KvWriteProcessor {
                 }
                 return new IndexWalBuilder(schemaId, memorySegmentPool);
             case COMPACTED:
-                return new CompactedWalBuilder(
-                        schemaId,
-                        rowType,
-                        memorySegmentPool,
-                        useV3 ? LOG_MAGIC_VALUE_V3 : CURRENT_LOG_MAGIC_VALUE);
+                return new CompactedWalBuilder(schemaId, rowType, memorySegmentPool);
             case ARROW:
                 return new ArrowWalBuilder(
                         schemaId,
@@ -616,8 +611,7 @@ public final class KvWriteProcessor {
                                 rowType,
                                 arrowCompressionInfo),
                         memorySegmentPool,
-                        false,
-                        useV3 ? LOG_MAGIC_VALUE_V3 : CURRENT_LOG_MAGIC_VALUE);
+                        false);
             default:
                 throw new IllegalArgumentException("Unsupported log format: " + logFormat);
         }

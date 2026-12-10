@@ -39,7 +39,6 @@ import static org.apache.fluss.record.LogRecordBatchFormat.LENGTH_LENGTH;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V0;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V1;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V2;
-import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V3;
 import static org.apache.fluss.record.LogRecordBatchFormat.NO_BATCH_SEQUENCE;
 import static org.apache.fluss.record.LogRecordBatchFormat.NO_LEADER_EPOCH;
 import static org.apache.fluss.record.LogRecordBatchFormat.NO_WRITER_ID;
@@ -69,9 +68,6 @@ public class MemoryLogRecordsArrowBuilder implements AutoCloseable {
 
     private long writerId;
     private int batchSequence;
-    private int systemRecordCount;
-    private int systemStateBytesLength;
-    @Nullable private byte[] systemStateBytes;
     private int estimatedSizeInBytes;
     private int recordCount;
     private volatile boolean isClosed;
@@ -177,24 +173,6 @@ public class MemoryLogRecordsArrowBuilder implements AutoCloseable {
                 statisticsCollector);
     }
 
-    /** Creates an Arrow batch with an explicit log format version. */
-    public static MemoryLogRecordsArrowBuilder builder(
-            int schemaId,
-            ArrowWriter arrowWriter,
-            AbstractPagedOutputView outputView,
-            boolean appendOnly,
-            @Nullable LogRecordBatchStatisticsCollector statisticsCollector,
-            byte magic) {
-        return new MemoryLogRecordsArrowBuilder(
-                BUILDER_DEFAULT_OFFSET,
-                schemaId,
-                magic,
-                arrowWriter,
-                outputView,
-                appendOnly,
-                statisticsCollector);
-    }
-
     public MultiBytesView build() throws IOException {
         if (aborted) {
             throw new IllegalStateException("Attempting to build an aborted record batch");
@@ -234,11 +212,6 @@ public class MemoryLogRecordsArrowBuilder implements AutoCloseable {
 
         // Use the no-position overload since pages may have advanced.
         arrowWriter.serializeToOutputView(pagedOutputView);
-
-        if (systemStateBytes != null) {
-            pagedOutputView.write(systemStateBytes);
-            systemStateBytesLength = systemStateBytes.length;
-        }
 
         // Reset the statistics collector for reuse
         if (statisticsCollector != null) {
@@ -301,20 +274,6 @@ public class MemoryLogRecordsArrowBuilder implements AutoCloseable {
         return batchSequence;
     }
 
-    /** Sets the system-state trailer, consumed when this batch is built. */
-    public void setSystemState(int systemRecordCount, byte[] systemStateBytes) {
-        checkArgument(magic >= LOG_MAGIC_VALUE_V3, "System state requires V3.");
-        checkArgument(
-                !isClosed && !aborted && bytesView == null && systemStateBytesLength == 0,
-                "Batch has already been built or closed.");
-        checkArgument(
-                systemRecordCount > 0 && systemStateBytes != null && systemStateBytes.length > 0,
-                "Invalid system state.");
-        this.systemRecordCount = systemRecordCount;
-        this.systemStateBytes = systemStateBytes;
-        reCalculateSizeInBytes = true;
-    }
-
     public void setWriterState(long writerId, int batchBaseSequence) {
         // trigger to rewrite batch header when next build.
         this.resetBatchHeader = true;
@@ -371,7 +330,7 @@ public class MemoryLogRecordsArrowBuilder implements AutoCloseable {
         }
 
         reCalculateSizeInBytes = false;
-        return estimatedSizeInBytes + (systemStateBytes == null ? 0 : systemStateBytes.length);
+        return estimatedSizeInBytes;
     }
 
     // ----------------------- internal methods -------------------------------
@@ -407,9 +366,8 @@ public class MemoryLogRecordsArrowBuilder implements AutoCloseable {
         outputView.writeByte(attributes);
 
         // write lastOffsetDelta
-        int totalOffsets = Math.addExact(recordCount, systemRecordCount);
-        if (totalOffsets > 0) {
-            outputView.writeInt(totalOffsets - 1);
+        if (recordCount > 0) {
+            outputView.writeInt(recordCount - 1);
         } else {
             // If there is no record, we write 0 for field lastOffsetDelta, see the comments about
             // the field 'lastOffsetDelta' in DefaultLogRecordBatch.
@@ -422,10 +380,6 @@ public class MemoryLogRecordsArrowBuilder implements AutoCloseable {
         // For V1+, write statistics length
         if (magic >= LOG_MAGIC_VALUE_V1) {
             outputView.writeInt(statisticsBytesLength);
-        }
-
-        if (magic >= LOG_MAGIC_VALUE_V3) {
-            outputView.writeInt(systemStateBytesLength);
         }
 
         // Update crc - CRC covers from schemaId to end of the batch.

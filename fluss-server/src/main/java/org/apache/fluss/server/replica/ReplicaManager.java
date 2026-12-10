@@ -29,6 +29,7 @@ import org.apache.fluss.exception.InvalidBucketRoutingException;
 import org.apache.fluss.exception.InvalidColumnProjectionException;
 import org.apache.fluss.exception.InvalidCoordinatorException;
 import org.apache.fluss.exception.InvalidPartitionException;
+import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.exception.InvalidRequiredAcksException;
 import org.apache.fluss.exception.KvStorageException;
 import org.apache.fluss.exception.LeaderNotAvailableException;
@@ -1875,6 +1876,12 @@ public class ReplicaManager implements ServerReconfigurable {
             int adjustedMaxBytes = Math.min(limitBytes, fetchReqInfo.getMaxBytes());
             try {
                 replica = getReplicaOrException(tb);
+                if (!isFromFollower
+                        && replica.getTableInfo().getTableConfig().getKvKeyLayout()
+                                == KvKeyLayout.NAMESPACED) {
+                    throw new InvalidRequestException(
+                            "Client log fetch is not supported for namespaced KV tables.");
+                }
                 tableMetrics = replica.tableMetrics();
                 tableMetrics.totalFetchLogRequests().inc();
                 LOG.trace(

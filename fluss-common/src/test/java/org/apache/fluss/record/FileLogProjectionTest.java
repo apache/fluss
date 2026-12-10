@@ -63,7 +63,6 @@ import static org.apache.fluss.record.LogRecordBatchFormat.V1_RECORD_BATCH_HEADE
 import static org.apache.fluss.record.LogRecordReadContext.createArrowReadContext;
 import static org.apache.fluss.record.TestData.DEFAULT_SCHEMA_ID;
 import static org.apache.fluss.testutils.DataTestUtils.createBasicMemoryLogRecords;
-import static org.apache.fluss.testutils.DataTestUtils.createMemoryLogRecordsWithSystemState;
 import static org.apache.fluss.testutils.DataTestUtils.createRecordsWithoutBaseLogOffset;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -79,130 +78,6 @@ class FileLogProjectionTest {
     void beforeEach() {
         testingSchemaGetter = new TestingSchemaGetter(new SchemaInfo(TestData.DATA1_SCHEMA, 1));
         testingSchemaGetter.updateLatestSchemaInfo(new SchemaInfo(TestData.DATA2_SCHEMA, 2));
-    }
-
-    @ParameterizedTest
-    @ValueSource(ints = {-1, 0})
-    void testV3EmptyProjectionRespectsBudget(int budgetDelta) throws Exception {
-        byte[] state = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN).putInt(1).array();
-        MemoryLogRecords records =
-                createMemoryLogRecordsWithSystemState(
-                        TestData.DATA1_ROW_TYPE,
-                        1,
-                        Collections.emptyList(),
-                        LogFormat.ARROW,
-                        1,
-                        state,
-                        false);
-        try (FileLogRecords file = FileLogRecords.open(new File(tempDir, "budget.log"))) {
-            file.append(records);
-            FileLogProjection projection = new FileLogProjection(new ProjectionPushdownCache());
-            int headerSize = LogRecordBatchFormat.V3_RECORD_BATCH_HEADER_SIZE;
-            LogRecords result =
-                    projection.project(
-                            file.channel(), 0, file.sizeInBytes(), headerSize + budgetDelta);
-            assertThat(result.sizeInBytes()).isEqualTo(budgetDelta < 0 ? 0 : headerSize);
-            if (budgetDelta == 0) {
-                assertThat(result.batches().iterator().next().nextLogOffset()).isEqualTo(1L);
-            }
-        }
-    }
-
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testV3ProjectionOmitsTrailerAndPreservesOffsetSpan(boolean empty) throws Exception {
-        byte[] state =
-                ByteBuffer.allocate(12)
-                        .order(ByteOrder.LITTLE_ENDIAN)
-                        .putInt(1)
-                        .putLong(0L)
-                        .array();
-        MemoryLogRecords records =
-                createMemoryLogRecordsWithSystemState(
-                        TestData.DATA1_ROW_TYPE,
-                        1,
-                        empty
-                                ? Collections.emptyList()
-                                : Collections.singletonList(new Object[] {1, "a"}),
-                        LogFormat.ARROW,
-                        1,
-                        state,
-                        false);
-        try (FileLogRecords file = FileLogRecords.open(new File(tempDir, "v3.log"))) {
-            file.append(records);
-            FileLogProjection projection = new FileLogProjection(new ProjectionPushdownCache());
-            projection.setCurrentProjection(
-                    1L, testingSchemaGetter, DEFAULT_COMPRESSION, new int[] {0});
-            LogRecordBatch original = file.batches().iterator().next();
-            assertThat(original.systemStateBytes()).isEqualTo(state);
-            LogRecordBatch projected =
-                    projection
-                            .project(file.channel(), 0, file.sizeInBytes(), Integer.MAX_VALUE)
-                            .batches()
-                            .iterator()
-                            .next();
-            assertThat(projected.getRecordCount()).isEqualTo(empty ? 0 : 1);
-            assertThat(projected.nextLogOffset()).isEqualTo(empty ? 1L : 2L);
-            assertThat(projected.getSystemStateLength()).isZero();
-            assertThat(projected.systemStateBytes()).isNull();
-            RowType projectedType =
-                    Projection.of(new int[] {0}).projectInOrder(TestData.DATA1_ROW_TYPE);
-            try (LogRecordReadContext context =
-                            createArrowReadContext(projectedType, 1, testingSchemaGetter, true);
-                    CloseableIterator<LogRecord> rows = projected.records(context)) {
-                if (!empty) {
-                    assertThat(rows.next().getRow().getInt(0)).isEqualTo(1);
-                }
-                assertThat(rows.hasNext()).isFalse();
-            }
-            TableInfo tableInfo =
-                    TableInfo.of(
-                            TablePath.of("db", "v3"),
-                            1L,
-                            1,
-                            TableDescriptor.builder()
-                                    .schema(TestData.DATA1_SCHEMA)
-                                    .distributedBy(1)
-                                    .logFormat(LogFormat.ARROW)
-                                    .build(),
-                            "file:///unused",
-                            0L,
-                            0L);
-            try (LogRecordReadContext context =
-                            LogRecordReadContext.createReadContext(
-                                    tableInfo,
-                                    true,
-                                    LogRecordReadContext.SchemaResolution.TARGET,
-                                    Projection.of(new int[] {0}),
-                                    testingSchemaGetter,
-                                    null);
-                    CloseableIterator<LogRecord> rows = original.records(context)) {
-                if (!empty) {
-                    assertThat(rows.next().getRow().getInt(0)).isEqualTo(1);
-                }
-                assertThat(rows.hasNext()).isFalse();
-            }
-            if (empty) {
-                assertThat(
-                                projection
-                                        .projectRecordBatch(
-                                                (FileLogInputStream.FileChannelLogRecordBatch)
-                                                        original)
-                                        .getBytesLength())
-                        .isZero();
-            } else {
-                BytesView bytes =
-                        projection.projectRecordBatch(
-                                (FileLogInputStream.FileChannelLogRecordBatch) original);
-                assertThat(
-                                new BytesViewLogRecords(bytes)
-                                        .batches()
-                                        .iterator()
-                                        .next()
-                                        .getSystemStateLength())
-                        .isZero();
-            }
-        }
     }
 
     @Test

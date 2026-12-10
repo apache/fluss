@@ -57,7 +57,6 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
-import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -98,7 +97,6 @@ import static org.apache.fluss.record.TestData.DEFAULT_REMOTE_DATA_DIR;
 import static org.apache.fluss.record.TestData.DEFAULT_SCHEMA_ID;
 import static org.apache.fluss.row.BinaryString.fromString;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.toByteBuffer;
-import static org.apache.fluss.testutils.DataTestUtils.createMemoryLogRecordsWithSystemState;
 import static org.apache.fluss.testutils.DataTestUtils.createRecordsWithoutBaseLogOffset;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -139,103 +137,6 @@ public class DefaultCompletedFetchTest {
             }
         } finally {
             chunkedFactory.close();
-        }
-    }
-
-    @ParameterizedTest
-    @EnumSource(
-            value = LogFormat.class,
-            names = {"ARROW", "COMPACTED"})
-    void testV3SystemOffsetsAreSkipped(LogFormat format) throws Exception {
-        TableBucket bucket = new TableBucket(DATA2_TABLE_ID, 0);
-        assertV3SystemOffsetsSkipped(
-                format,
-                (info, records, start) -> {
-                    tableInfo = info;
-                    long end = records.batches().iterator().next().nextLogOffset();
-                    FetchLogResultForBucket result =
-                            FetchLogResultForBucket.records(bucket, records, end, -1L, -1L);
-                    DefaultCompletedFetch fetch = makeCompletedFetch(bucket, result, start);
-                    fetches.remove(fetch);
-                    return fetch;
-                });
-    }
-
-    interface V3FetchFactory {
-        CompletedFetch create(TableInfo info, MemoryLogRecords records, long start)
-                throws Exception;
-    }
-
-    static void assertV3SystemOffsetsSkipped(LogFormat format, V3FetchFactory factory)
-            throws Exception {
-        TableInfo info =
-                TableInfo.of(
-                        DATA2_TABLE_PATH,
-                        DATA2_TABLE_ID,
-                        DEFAULT_SCHEMA_ID,
-                        TableDescriptor.builder()
-                                .schema(DATA2_TABLE_INFO.getSchema())
-                                .distributedBy(3)
-                                .logFormat(format)
-                                .build(),
-                        DEFAULT_REMOTE_DATA_DIR,
-                        0L,
-                        0L);
-        for (boolean empty : new boolean[] {false, true}) {
-            int count = empty ? 0 : 1;
-            for (long start : new long[] {0L, count, count + 1L}) {
-                for (boolean vector : new boolean[] {false, true}) {
-                    if (vector && format != LogFormat.ARROW) {
-                        continue;
-                    }
-                    MemoryLogRecords records =
-                            createMemoryLogRecordsWithSystemState(
-                                    DATA2_ROW_TYPE,
-                                    DEFAULT_SCHEMA_ID,
-                                    empty
-                                            ? Collections.emptyList()
-                                            : Collections.singletonList(DATA2.get(0)),
-                                    format,
-                                    2,
-                                    new byte[] {99},
-                                    vector);
-                    CompletedFetch fetch = factory.create(info, records, start);
-                    try {
-                        assertV3Records(fetch, vector, start == 0 ? count : 0);
-                        assertThat(fetch.nextFetchOffset()).isEqualTo(count + 2L);
-                    } finally {
-                        fetch.drain();
-                        fetch.readContext.close();
-                    }
-                }
-            }
-        }
-    }
-
-    private static void assertV3Records(CompletedFetch fetch, boolean vector, int expected) {
-        if (vector) {
-            List<ArrowBatchData> batches = fetch.fetchArrowBatches(100);
-            try {
-                assertThat(batches).hasSize(expected);
-                if (expected > 0) {
-                    ArrowBatchData batch = batches.get(0);
-                    assertThat(batch.getRecordCount()).isEqualTo(1);
-                    assertThat(batch.getVectorSchemaRoot().getVector(0).getObject(0)).isEqualTo(1);
-                    assertThat(batch.getVectorSchemaRoot().getVector(1).getObject(0).toString())
-                            .isEqualTo("a");
-                }
-            } finally {
-                batches.forEach(ArrowBatchData::close);
-            }
-        } else {
-            List<ScanRecord> rows = fetch.fetchRecords(100);
-            assertThat(rows).hasSize(expected);
-            if (expected > 0) {
-                ScanRecord record = rows.get(0);
-                assertThat(record.getChangeType()).isEqualTo(ChangeType.INSERT);
-                assertThat(record.getRow().getInt(0)).isEqualTo(1);
-                assertThat(record.getRow().getString(1).toString()).isEqualTo("a");
-            }
         }
     }
 
@@ -339,8 +240,6 @@ public class DefaultCompletedFetchTest {
         "2, RECORDS_WITH_VALID_CRC, true, false, 10, false, 10, 20, 20",
         "2, ARROW_ROW_COUNT, true, false, 10, false, 10, 20, 20",
         "2, ZERO_RECORD_COUNT, true, false, 10, false, 10, 20, 20",
-        "3, ZERO_RECORD_COUNT, true, false, 10, false, 10, 20, 20",
-        "3, ZERO_RECORD_COUNT, false, false, 10, false, 10, 20, 20",
         "2, RECORDS_WITH_VALID_CRC, true, false, 10, false, 10, 19, ",
         "2, RECORDS, true, false, 10, false, 10, 20, 20",
         "2, RECORDS, true, false, 10, false, 10, 30, ",

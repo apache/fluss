@@ -24,15 +24,11 @@ import org.apache.fluss.record.bytesview.BytesView;
 import org.apache.fluss.record.bytesview.MultiBytesView;
 import org.apache.fluss.utils.crc.Crc32C;
 
-import javax.annotation.Nullable;
-
 import java.io.IOException;
 
 import static org.apache.fluss.record.LogRecordBatchFormat.BASE_OFFSET_LENGTH;
 import static org.apache.fluss.record.LogRecordBatchFormat.LENGTH_LENGTH;
-import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V1;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V2;
-import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V3;
 import static org.apache.fluss.record.LogRecordBatchFormat.NO_BATCH_SEQUENCE;
 import static org.apache.fluss.record.LogRecordBatchFormat.NO_LEADER_EPOCH;
 import static org.apache.fluss.record.LogRecordBatchFormat.NO_WRITER_ID;
@@ -58,9 +54,6 @@ public abstract class MemoryLogRecordsRowBuilder<T> implements AutoCloseable {
     private BytesView builtBuffer = null;
     private long writerId;
     private int batchSequence;
-    private int systemRecordCount;
-    private int systemStateBytesLength;
-    @Nullable private byte[] systemStateBytes;
     private int currentRecordNumber;
     private int sizeInBytes;
     private volatile boolean isClosed;
@@ -101,7 +94,7 @@ public abstract class MemoryLogRecordsRowBuilder<T> implements AutoCloseable {
     protected abstract int writeRecord(ChangeType changeType, T row) throws IOException;
 
     public boolean hasRoomFor(T row) {
-        return getSizeInBytes() + sizeOf(row) <= writeLimit;
+        return sizeInBytes + sizeOf(row) <= writeLimit;
     }
 
     public void append(ChangeType changeType, T row) throws Exception {
@@ -137,30 +130,12 @@ public abstract class MemoryLogRecordsRowBuilder<T> implements AutoCloseable {
         if (builtBuffer != null) {
             return builtBuffer;
         }
-        if (systemStateBytes != null && systemStateBytesLength == 0) {
-            pagedOutputView.write(systemStateBytes);
-            systemStateBytesLength = systemStateBytes.length;
-            sizeInBytes += systemStateBytesLength;
-        }
         writeBatchHeader();
         builtBuffer =
                 MultiBytesView.builder()
                         .addMemorySegmentByteViewList(pagedOutputView.getWrittenSegments())
                         .build();
         return builtBuffer;
-    }
-
-    /** Sets the system-state trailer, consumed when this batch is built. */
-    public void setSystemState(int systemRecordCount, byte[] systemStateBytes) {
-        checkArgument(magic >= LOG_MAGIC_VALUE_V3, "System state requires V3.");
-        checkArgument(
-                !isClosed && !aborted && builtBuffer == null && systemStateBytesLength == 0,
-                "Batch has already been built or closed.");
-        checkArgument(
-                systemRecordCount > 0 && systemStateBytes != null && systemStateBytes.length > 0,
-                "Invalid system state.");
-        this.systemRecordCount = systemRecordCount;
-        this.systemStateBytes = systemStateBytes;
     }
 
     public void setWriterState(long writerId, int batchBaseSequence) {
@@ -203,10 +178,7 @@ public abstract class MemoryLogRecordsRowBuilder<T> implements AutoCloseable {
     }
 
     public int getSizeInBytes() {
-        return sizeInBytes
-                + (systemStateBytesLength == 0 && systemStateBytes != null
-                        ? systemStateBytes.length
-                        : 0);
+        return sizeInBytes;
     }
 
     // ----------------------- internal methods -------------------------------
@@ -236,9 +208,8 @@ public abstract class MemoryLogRecordsRowBuilder<T> implements AutoCloseable {
         outputView.writeBoolean(appendOnly);
         // skip write attribute byte for now.
         outputView.setPosition(lastOffsetDeltaOffset(magic));
-        int totalOffsets = Math.addExact(currentRecordNumber, systemRecordCount);
-        if (totalOffsets > 0) {
-            outputView.writeInt(totalOffsets - 1);
+        if (currentRecordNumber > 0) {
+            outputView.writeInt(currentRecordNumber - 1);
         } else {
             // If there is no record, we write 0 for field lastOffsetDelta, see the comments about
             // the field 'lastOffsetDelta' in DefaultLogRecordBatch.
@@ -247,12 +218,6 @@ public abstract class MemoryLogRecordsRowBuilder<T> implements AutoCloseable {
         outputView.writeLong(writerId);
         outputView.writeInt(batchSequence);
         outputView.writeInt(currentRecordNumber);
-        if (magic >= LOG_MAGIC_VALUE_V1) {
-            outputView.writeInt(0);
-        }
-        if (magic >= LOG_MAGIC_VALUE_V3) {
-            outputView.writeInt(systemStateBytesLength);
-        }
 
         // Update crc.
         long crc = Crc32C.compute(pagedOutputView.getWrittenSegments(), schemaIdOffset(magic));

@@ -32,8 +32,6 @@ import org.apache.fluss.types.RowType;
 
 import java.io.IOException;
 
-import static org.apache.fluss.record.LogRecordBatch.CURRENT_LOG_MAGIC_VALUE;
-
 /** A {@link WalBuilder} that builds a {@link MemoryLogRecords} with Compacted log format. */
 public class CompactedWalBuilder implements WalBuilder {
 
@@ -47,19 +45,12 @@ public class CompactedWalBuilder implements WalBuilder {
 
     public CompactedWalBuilder(int schemaId, RowType rowType, MemorySegmentPool memorySegmentPool)
             throws IOException {
-        this(schemaId, rowType, memorySegmentPool, CURRENT_LOG_MAGIC_VALUE);
-    }
-
-    /** Creates a WAL batch with an explicit format version. */
-    public CompactedWalBuilder(
-            int schemaId, RowType rowType, MemorySegmentPool memorySegmentPool, byte magic)
-            throws IOException {
         this.memorySegmentPool = memorySegmentPool;
         this.outputView = new ManagedPagedOutputView(memorySegmentPool);
         // unlimited write size as we don't know the WAL size in advance
         this.recordsBuilder =
                 MemoryLogRecordsCompactedBuilder.builder(
-                        schemaId, Integer.MAX_VALUE, outputView, /*appendOnly*/ false, magic);
+                        schemaId, Integer.MAX_VALUE, outputView, /*appendOnly*/ false);
         DataType[] fieldTypes = rowType.getChildren().toArray(new DataType[0]);
         this.rowEncoder = new CompactedRowEncoder(fieldTypes);
         this.fieldGetters = InternalRow.createFieldGetters(rowType);
@@ -92,11 +83,6 @@ public class CompactedWalBuilder implements WalBuilder {
     @Override
     public void setWriterState(long writerId, int batchSequence) {
         recordsBuilder.setWriterState(writerId, batchSequence);
-    }
-
-    @Override
-    public void setSystemState(int systemRecordCount, byte[] systemStateBytes) {
-        recordsBuilder.setSystemState(systemRecordCount, systemStateBytes);
     }
 
     @Override
