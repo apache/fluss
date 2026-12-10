@@ -461,7 +461,8 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
         "0,BAD_CHANGE",
         "0,DATA_NAMESPACE",
         "0,NULL_PAYLOAD",
-        "0,TRUNCATED_PAYLOAD"
+        "0,TRUNCATED_PAYLOAD",
+        "0,DATA_WITH_PAYLOAD"
     })
     void testNamespacedSystemSchemaRecovery(int systemSchemaId, String corruption)
             throws Exception {
@@ -469,7 +470,7 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
         SystemKvCodec codec = new SystemKvCodec();
         List<KvSystemRecord> records =
                 Collections.singletonList(progress(ChangeType.UPDATE_AFTER, 1, 10L));
-        byte[] payload = codec.encodeSystemRecords(records).get(0).walPayload;
+        byte[] payload = codec.encodeSystemRecords(records).get(0).payload;
         MemorySegment.wrap(payload).putShort(0, (short) systemSchemaId);
         ChangeType type = ChangeType.UPDATE_AFTER;
         KvNamespace namespace = KvNamespace.INDEX_PROGRESS;
@@ -491,6 +492,10 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
         GenericRow row = new GenericRow(walType.getFieldCount());
         row.setField(walType.getFieldCount() - 2, namespace.id());
         row.setField(walType.getFieldCount() - 1, payload);
+        if (corruption.equals("DATA_WITH_PAYLOAD")) {
+            row.setField(walType.getFieldCount() - 2, null);
+            expectedError = "DATA record must not carry system payload";
+        }
         CompactedWalBuilder wal =
                 new CompactedWalBuilder(1, walType, new TestingMemorySegmentPool(1024));
         try {

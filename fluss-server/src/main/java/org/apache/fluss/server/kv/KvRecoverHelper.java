@@ -286,32 +286,33 @@ public class KvRecoverHelper {
         if (rowTtlTimestampProvider != null) {
             rowTtlTimestampProvider.prepareForBatch(logRecordBatch.commitTimestamp());
         }
+        int dataFieldCount = currentRowType.getFieldCount();
         try (CloseableIterator<LogRecord> logRecordIter = logRecordBatch.records(readContext)) {
             while (logRecordIter.hasNext()) {
                 LogRecord logRecord = logRecordIter.next();
                 ChangeType changeType = logRecord.getChangeType();
-                InternalRow logRow = logRecord.getRow();
-                int systemNsIndex = currentRowType.getFieldCount();
-                if (systemCodec != null && !logRow.isNullAt(systemNsIndex)) {
-                    KvNamespace namespace = KvNamespace.fromId(logRow.getByte(systemNsIndex));
-                    byte[] payload =
-                            logRow.isNullAt(systemNsIndex + 1)
-                                    ? null
-                                    : logRow.getBytes(systemNsIndex + 1);
+                InternalRow logRow = null;
+                if (systemCodec != null) {
+                    logRow = logRecord.getRow();
                     SystemKvCodec.EncodedSystemRecord sys =
-                            systemCodec.decodeSystemRecord(namespace, changeType, payload);
-                    resumeRecordConsumer.accept(
-                            new KeyValueAndLogOffset(
-                                    sys.namespace,
-                                    sys.changeType,
-                                    sys.key,
-                                    sys.value,
-                                    logRecord.logOffset()));
-                    continue;
+                            systemCodec.tryDecodeSystemWalRow(logRow, changeType, dataFieldCount);
+                    if (sys != null) {
+                        resumeRecordConsumer.accept(
+                                new KeyValueAndLogOffset(
+                                        sys.namespace,
+                                        sys.changeType,
+                                        sys.key,
+                                        sys.kvValue(),
+                                        logRecord.logOffset()));
+                        continue;
+                    }
                 }
                 rowCountUpdater.applyChange(changeType);
 
                 if (changeType != ChangeType.UPDATE_BEFORE) {
+                    if (logRow == null) {
+                        logRow = logRecord.getRow();
+                    }
                     byte[] key = keyEncoder.encodeKey(logRow);
                     if (historicalPartition) {
                         key =

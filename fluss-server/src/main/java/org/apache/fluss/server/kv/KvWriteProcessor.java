@@ -212,7 +212,7 @@ public final class KvWriteProcessor {
                     walBuilder.append(
                             record.changeType, SystemKvCodec.toSystemWalRow(walFieldCount, record));
                     stateAccessor.putSystemRecord(
-                            KvPreWriteBuffer.Key.of(record.key), record.value, nextLogOffset++);
+                            KvPreWriteBuffer.Key.of(record.key), record.kvValue(), nextLogOffset++);
                 }
             }
 
