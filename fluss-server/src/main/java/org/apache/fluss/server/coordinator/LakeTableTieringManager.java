@@ -254,8 +254,8 @@ public class LakeTableTieringManager implements AutoCloseable, ServerReconfigura
     @Override
     public void reconfigure(Configuration newConfig) {
         setClusterDataLakeEnabled(
-                LakeCatalogDynamicLoader.LakeCatalogContainer
-                        .isClusterDataLakeTableEnabled(newConfig));
+                LakeCatalogDynamicLoader.LakeCatalogContainer.isClusterDataLakeTableEnabled(
+                        newConfig));
     }
 
     @VisibleForTesting
@@ -272,8 +272,9 @@ public class LakeTableTieringManager implements AutoCloseable, ServerReconfigura
                         pendingTieringTables.clear();
                         delayedTieringByTableId.values().forEach(DelayedTiering::cancel);
                         delayedTieringByTableId.clear();
-                        tablePaths.keySet().forEach(
-                                tieringMetricGroup::removeTableLakeTieringMetricGroup);
+                        tablePaths
+                                .keySet()
+                                .forEach(tieringMetricGroup::removeTableLakeTieringMetricGroup);
                         tableFailureCounters.clear();
                         LOG.info(
                                 "Lakehouse tiering is disabled at the cluster level; "

@@ -242,6 +242,7 @@ public class ReplicaManager implements ServerReconfigurable {
 
     /** The minimum number of in-sync replicas required for writes with acks=-1. */
     private volatile int minInSyncReplicas;
+
     private volatile boolean clusterDataLakeEnabled;
 
     // remote log manager for remote log storage.
@@ -331,8 +332,7 @@ public class ReplicaManager implements ServerReconfigurable {
             throws IOException {
         this.conf = conf;
         this.clusterDataLakeEnabled =
-                LakeCatalogDynamicLoader.LakeCatalogContainer
-                        .isClusterDataLakeTableEnabled(conf);
+                LakeCatalogDynamicLoader.LakeCatalogContainer.isClusterDataLakeTableEnabled(conf);
         this.zkClient = zkClient;
         this.scheduler = scheduler;
         this.localDiskManager = localDiskManager;
@@ -479,8 +479,8 @@ public class ReplicaManager implements ServerReconfigurable {
     public void reconfigure(Configuration newConfig) {
         historicalPartitionManager.reconfigure(newConfig);
         boolean newClusterDataLakeEnabled =
-                LakeCatalogDynamicLoader.LakeCatalogContainer
-                        .isClusterDataLakeTableEnabled(newConfig);
+                LakeCatalogDynamicLoader.LakeCatalogContainer.isClusterDataLakeTableEnabled(
+                        newConfig);
         inLock(
                 replicaStateChangeLock,
                 () -> {
