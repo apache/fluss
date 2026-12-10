@@ -148,7 +148,10 @@ class LakeEnabledPartitionRetentionFailoverITCase {
                                 .isInstanceOf(PartitionFrozenException.class));
         commitLakeSnapshot(tablePath, tableBucket, 1L, frozenOffset - 1);
 
-        // Recovery must rely on the persisted freeze once retention stops selecting the partition.
+        // Disable retention for this table so a later scan cannot resubmit the expired partition.
+        // After a coordinator restart, a scan could create a new drop task and make the test pass
+        // even if startup failed to recover the frozen partition from ZooKeeper. After a tablet
+        // server failover, the running coordinator must finish the drop it already tracks.
         setRetention(coordinatorGateway, tablePath, -1);
         if (target == FailoverTarget.COORDINATOR) {
             FLUSS_CLUSTER_EXTENSION.stopCoordinatorServer();
