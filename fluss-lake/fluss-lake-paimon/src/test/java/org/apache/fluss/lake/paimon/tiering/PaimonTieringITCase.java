@@ -43,7 +43,6 @@ import org.apache.fluss.row.Decimal;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.TimestampLtz;
 import org.apache.fluss.row.TimestampNtz;
-import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
@@ -218,7 +217,7 @@ class PaimonTieringITCase extends FlinkPaimonTieringTestBase {
     }
 
     @Test
-    void testRetentionDeletesFrozenPartitionAfterTieringToPaimon() throws Exception {
+    void testDropExpiredPartitionOnlyAfterTiering() throws Exception {
         TablePath tablePath = tableNames.tablePath(DEFAULT_DB, "retention_after_tiering");
         long tableId =
                 createPartitionedTable(
@@ -250,16 +249,16 @@ class PaimonTieringITCase extends FlinkPaimonTieringTestBase {
                                         .filter(PartitionRegistration::isFrozen),
                         Duration.ofMinutes(2),
                         "Retention did not freeze the untiered partition");
-        Replica leader =
-                getLeaderReplica(new TableBucket(tableId, frozenPartition.getPartitionId(), 0));
-        // Wait for the leader to apply the freeze without adding records to the partition.
+        TableBucket bucket = new TableBucket(tableId, frozenPartition.getPartitionId(), 0);
+        // The freeze is persisted before the leader starts rejecting writes.
         retry(
                 Duration.ofSeconds(30),
                 () ->
                         assertThatThrownBy(
                                         () ->
-                                                leader.appendRecordsToLeader(
-                                                        MemoryLogRecords.EMPTY, 1))
+                                                getLeaderReplica(bucket)
+                                                        .appendRecordsToLeader(
+                                                                MemoryLogRecords.EMPTY, 1))
                                 .isInstanceOf(PartitionFrozenException.class));
         try (Table table = conn.getTable(tablePath)) {
             AppendWriter writer = table.newAppend().createWriter();

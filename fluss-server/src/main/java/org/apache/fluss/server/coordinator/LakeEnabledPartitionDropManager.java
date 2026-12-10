@@ -57,7 +57,33 @@ import static java.util.concurrent.CompletableFuture.completedFuture;
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.apache.fluss.utils.function.FunctionUtils.uncheckedFunction;
 
-/** Drops expired Fluss partitions after freezing writes and confirming lake tiering is complete. */
+/**
+ * Drops expired lake-enabled partitions after their logs have been tiered.
+ *
+ * <pre>
+ * Retention selects an expired partition
+ *     |
+ *     v
+ * Persist the freeze in ZooKeeper
+ *     |
+ *     v
+ * Freeze writes on each bucket leader and record its log end offset
+ *     |
+ *     v
+ * Wait until committed lake offsets cover every positive frozen log end offset
+ *     |
+ *     v
+ * Drop the partition
+ * </pre>
+ *
+ * <p>The coordinator tracks acknowledgements for the current leader and ISR state of each bucket. A
+ * change in that state requires a new acknowledgement.
+ *
+ * <p>On restart, the coordinator resumes pending drops from the persisted freezes.
+ *
+ * <p>Lake offsets are read asynchronously on demand and on commit notifications, with periodic
+ * checks as a fallback.
+ */
 @NotThreadSafe
 public class LakeEnabledPartitionDropManager implements AutoCloseable {
     private static final Logger LOG =

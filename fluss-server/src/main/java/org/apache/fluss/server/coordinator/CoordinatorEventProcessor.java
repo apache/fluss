@@ -1757,7 +1757,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
             NotifyLeaderAndIsrRequestContext sent =
                     notifyLeaderAndIsrResponseReceivedEvent.getRequestContext(tableBucket);
             // The partition drop manager handles replies to dedicated freeze requests.
-            if (sent != null && sent.getPartitionFreezeRequestId() != null) {
+            if (isPartitionFreezeRequest(sent)) {
                 continue;
             }
             LeaderAndIsr current =
@@ -1783,7 +1783,11 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
             onReplicaBecomeOffline(offlineReplicas);
         }
 
-        lakeEnabledPartitionDropManager.onResponse(notifyLeaderAndIsrResponseReceivedEvent);
+        // Failed freeze RPCs still have request contexts even when the result list is empty.
+        if (notifyLeaderAndIsrResponseReceivedEvent.getRequestContexts().values().stream()
+                .anyMatch(CoordinatorEventProcessor::isPartitionFreezeRequest)) {
+            lakeEnabledPartitionDropManager.onResponse(notifyLeaderAndIsrResponseReceivedEvent);
+        }
 
         // Try to complete rebalance tasks for the buckets in the response.
         // This is essential for leader-only migrations to ensure they wait for the tablet
@@ -1798,6 +1802,11 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                     notifyLeaderAndIsrResponseReceivedEvent.getRequestContext(
                             notifyLeaderAndIsrResultForBucket.getTableBucket()));
         }
+    }
+
+    private static boolean isPartitionFreezeRequest(
+            @Nullable NotifyLeaderAndIsrRequestContext requestContext) {
+        return requestContext != null && requestContext.getPartitionFreezeRequestId() != null;
     }
 
     private void onReplicaBecomeOffline(Set<TableBucketReplica> offlineReplicas) {
@@ -2268,7 +2277,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
             NotifyLeaderAndIsrResultForBucket notifyLeaderAndIsrResultForBucket,
             int responseServerId,
             @Nullable NotifyLeaderAndIsrRequestContext requestContext) {
-        if (requestContext != null && requestContext.getPartitionFreezeRequestId() != null) {
+        if (isPartitionFreezeRequest(requestContext)) {
             return;
         }
         TableBucket tableBucket = notifyLeaderAndIsrResultForBucket.getTableBucket();
