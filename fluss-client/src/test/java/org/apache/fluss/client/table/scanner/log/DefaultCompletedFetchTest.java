@@ -938,7 +938,8 @@ public class DefaultCompletedFetchTest {
                 DATA2_TABLE_ID,
                 testingSchemaGetter,
                 DEFAULT_COMPRESSION,
-                projection.getProjectionInOrder());
+                projection.getProjectionInOrder(),
+                Collections.emptyMap());
         ByteBuffer buffer =
                 toByteBuffer(
                         fileLogProjection

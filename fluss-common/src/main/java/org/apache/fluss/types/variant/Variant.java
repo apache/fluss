@@ -17,6 +17,7 @@
 
 package org.apache.fluss.types.variant;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 
 import java.io.Serializable;
@@ -226,7 +227,12 @@ public class Variant implements Serializable {
         return basicType() == VariantUtil.BASIC_TYPE_ARRAY;
     }
 
-    private int primitiveType() {
+    /**
+     * Returns the encoded primitive type ID, or -1 for a non-primitive value, without copying a
+     * view.
+     */
+    @Internal
+    public int primitiveType() {
         return isPrimitive() ? VariantUtil.primitiveTypeId(valueBuffer(), valueOffset) : -1;
     }
 

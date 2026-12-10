@@ -136,5 +136,92 @@ Before enabling shredding, upgrade all servers and readers of the table to suppo
 the embedded physical schema; support for unshredded Variant alone is insufficient.
 Leave shredding disabled until that upgrade is complete. Disabling it affects new
 writes only; existing shredded batches still require capable readers.
-Sub-field projection and native Flink, Spark, and lake
-format mappings are not supported yet.
+Native Flink, Spark, and lake format mappings are not supported yet.
+
+#### Projecting Variant fields in Java log scans
+
+Use explicit selections to distinguish complete columns from Variant fields:
+
+```java
+LogScanner scanner = table.newScan()
+    .projectFields(
+        ScanProjection.column("id"),
+        ScanProjection.variantField("payload", "action", DataTypes.STRING()),
+        ScanProjection.variantField("payload", "count", DataTypes.BIGINT()),
+        ScanProjection.variantField("payload", "details"))
+    .createLogScanner();
+```
+
+`ScanProjection` is in `org.apache.fluss.client.table.scanner`. These selections
+remain unambiguous when new columns are added: `variantField("payload", "action")`
+always selects a field inside `payload`, even if the table also has a column named
+`payload:action`. Use `column("payload:action")` to select that complete column.
+
+As a convenience, use `project("payload:action")` to read a top-level field as a
+Variant, or append `::TYPE` for a lenient scalar cast:
+
+```java
+LogScanner scanner = table.newScan()
+    .project("id", "payload:action::STRING", "payload:count::BIGINT", "payload:details")
+    .createLogScanner();
+```
+
+Returned rows follow the requested order, including repeated expressions. Missing
+fields, non-object parents, and SQL NULL parents yield SQL NULL. A raw field
+containing JSON null remains a non-null Variant; casting it yields SQL NULL.
+Objects and arrays can be projected as whole Variant values, but cannot be cast
+to scalars. Cast errors and numeric overflow yield SQL NULL. Numeric-to-integer
+casts truncate toward zero; strings must contain a valid integer. Supported
+cast targets are BOOLEAN, TINYINT, SMALLINT, INT, BIGINT, FLOAT, DOUBLE, DECIMAL,
+STRING, BYTES, DATE, TIME, TIMESTAMP, and TIMESTAMP_LTZ. Timestamp conversions use
+UTC and honor the target precision. Fixed-length CHAR/BINARY casts are not supported.
+
+Timestamp strings accept an ISO date (`yyyy-MM-dd`), optionally followed by a space
+or `T` and `HH:mm:ss`, with up to nine fractional second digits. A time may end in
+`Z` or an offset such as `+08:00`. Inputs without an offset use UTC; explicit
+offsets are converted to UTC for both TIMESTAMP and TIMESTAMP_LTZ. Date-only inputs
+use midnight. Excess fractional digits within the supported nine digits are
+truncated to the target precision. Invalid dates, times, offsets, and formats yield
+SQL NULL. Timestamp-to-string casts use a space separator and append `Z` for
+TIMESTAMP_LTZ; these strings can be cast back to timestamps.
+
+Timestamp range checks apply after timezone conversion and before precision
+truncation. TIMESTAMP supports `0000-01-01 00:00:00` through
+`9999-12-31 23:59:59.999999999` in UTC. TIMESTAMP_LTZ follows its public type range,
+from `0000-01-01 00:00:00 +14:59` through
+`9999-12-31 23:59:59.999999999 -14:59`, expressed as instants. Out-of-range inputs
+yield SQL NULL, including native Variant timestamps and dates cast to either type.
+
+Literal table column names take precedence over string expression syntax. Adding
+a column whose name matches an expression can therefore change how that expression
+resolves in a newly created scan. Use `projectFields` for stable, explicit selection.
+The field
+portion after `:` must be a single non-empty top-level field name. Names containing
+`.`, `[` or `]` are rejected to reserve nested object and array paths for future
+support; `::` is reserved for casts. Explicit Variant field selections have the same
+field-name restrictions. To read literal JSON keys containing these
+characters or an empty key, project the whole Variant column and use
+`Variant.getFieldByName()`. Batch scanners, POJO scans, and internal Arrow batch
+polling do not support these field expressions.
+
+When a raw Variant field is selected without its complete parent column, the result
+owns the selected value bytes and shares the read-only metadata dictionary. It does
+not retain the parent's unselected value bytes. The complete dictionary is preserved
+for encoding equality, so a large dictionary can still contribute to retained heap.
+When the complete parent is also requested, fields may share its value buffer.
+This differs from calling `Variant.getFieldByName()` directly, which returns a view
+of the parent's arrays.
+
+These APIs apply to explicit Java row-based log scans. The Flink Source does not
+currently translate SQL Variant field extractions into scan projections; that
+integration is tracked in [#5568](https://github.com/apache/fluss/issues/5568).
+
+For Arrow logs, the client negotiates FetchLog v1 field hints. The server uses each
+batch's physical schema to omit unrelated shredded children while retaining the
+metadata dictionary, complete residual value, and requested field fallbacks. A
+whole-column request alongside a field request keeps the entire column. This does
+not prune fields inside the residual binary value. COMPACTED logs and unshredded
+batches use client extraction. A server supporting Variant storage but only
+FetchLog v0 receives ordinary column projection without field hints, and the
+client extracts the same fields locally. This fallback does not make Variant
+storage readable by peers that lack support for its physical format.

@@ -40,10 +40,13 @@ import org.apache.fluss.rpc.messages.ApiMessage;
 import org.apache.fluss.rpc.messages.ApiVersionsRequest;
 import org.apache.fluss.rpc.messages.ApiVersionsResponse;
 import org.apache.fluss.rpc.messages.CommitKvSnapshotRequest;
+import org.apache.fluss.rpc.messages.FetchLogRequest;
+import org.apache.fluss.rpc.messages.FetchLogResponse;
 import org.apache.fluss.rpc.messages.GetTableSchemaRequest;
 import org.apache.fluss.rpc.messages.ListDatabasesRequest;
 import org.apache.fluss.rpc.messages.LookupRequest;
 import org.apache.fluss.rpc.messages.PbApiVersion;
+import org.apache.fluss.rpc.messages.PbFetchLogReqForTable;
 import org.apache.fluss.rpc.messages.PbLookupReqForBucket;
 import org.apache.fluss.rpc.messages.PbTableMetadata;
 import org.apache.fluss.rpc.messages.PbTablePath;
@@ -599,6 +602,68 @@ public class ServerConnectionTest {
             assertThat(table.getTableId())
                     .isEqualTo(supportedVersion == 0 ? DELETED_TABLE_ID : 10L);
             assertThat(table.hasDeleted()).isEqualTo(supportedVersion == 1);
+        } finally {
+            connection.close().get();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(shorts = {0, 1})
+    void testVariantProjectionUsesNegotiatedFetchVersion(short supportedVersion) throws Exception {
+        CompletableFuture<FetchLogRequest> received = new CompletableFuture<>();
+        nettyServer.close();
+        buildNettyServer(
+                new TestingTabletGatewayService() {
+                    @Override
+                    public CompletableFuture<ApiVersionsResponse> apiVersions(
+                            ApiVersionsRequest request) {
+                        return super.apiVersions(request)
+                                .thenApply(
+                                        response -> {
+                                            for (PbApiVersion api : response.getApiVersionsList()) {
+                                                if (api.getApiKey() == ApiKeys.FETCH_LOG.id) {
+                                                    api.setMaxVersion(supportedVersion);
+                                                }
+                                            }
+                                            return response;
+                                        });
+                    }
+
+                    @Override
+                    public CompletableFuture<FetchLogResponse> fetchLog(FetchLogRequest request) {
+                        received.complete(new FetchLogRequest().copyFrom(request));
+                        return CompletableFuture.completedFuture(new FetchLogResponse());
+                    }
+                });
+        ServerConnection connection =
+                new ServerConnection(
+                        bootstrap,
+                        serverNode,
+                        TestingClientMetricGroup.newInstance(),
+                        clientAuthenticator,
+                        null,
+                        null,
+                        null,
+                        (con, ignored) -> {});
+        try {
+            FetchLogRequest request =
+                    new FetchLogRequest().setFollowerServerId(-1).setMaxBytes(4096);
+            PbFetchLogReqForTable table =
+                    request.addTablesReq()
+                            .setTableId(5)
+                            .setProjectionPushdownEnabled(true)
+                            .setProjectedFields(new int[] {0, 2});
+            table.addVariantFieldProjection().setColumnIndex(2).addFieldName("name");
+            table.addBucketsReq().setBucketId(0).setFetchOffset(12).setMaxFetchBytes(4096);
+            connection.send(ApiKeys.FETCH_LOG, request).get();
+            PbFetchLogReqForTable actual = received.get().getTablesReqAt(0);
+            assertThat(actual.getVariantFieldProjectionsCount()).isEqualTo(supportedVersion);
+            assertThat(actual.isProjectionPushdownEnabled()).isTrue();
+            assertThat(actual.getProjectedFields()).containsExactly(0, 2);
+            assertThat(actual.getBucketsReqAt(0).getFetchOffset()).isEqualTo(12);
+            assertThat(table.getVariantFieldProjectionsCount()).isEqualTo(1);
+            assertThat(table.getVariantFieldProjectionAt(0).getFieldNamesList())
+                    .containsExactly("name");
         } finally {
             connection.close().get();
         }

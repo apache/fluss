@@ -21,6 +21,8 @@ import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.ClientToServerITCaseBase;
 import org.apache.fluss.client.table.Table;
+import org.apache.fluss.client.table.scanner.Scan;
+import org.apache.fluss.client.table.scanner.ScanProjection;
 import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.client.table.writer.AppendWriter;
 import org.apache.fluss.compression.ArrowCompressionType;
@@ -43,6 +45,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.stream.Collectors;
@@ -131,6 +134,7 @@ class VariantShreddingITCase extends ClientToServerITCaseBase {
             assertRows(table, new int[] {2, 0, 1});
             assertRows(table, new int[] {3, 0});
             assertPhysicalLayouts(table);
+            assertFieldProjections(table);
         }
     }
 
@@ -155,6 +159,7 @@ class VariantShreddingITCase extends ClientToServerITCaseBase {
                 writer.flush();
             }
             assertRows(table, new int[] {0, 1, 2, 3});
+            assertFieldProjections(table);
         }
     }
 
@@ -193,6 +198,85 @@ class VariantShreddingITCase extends ClientToServerITCaseBase {
                 }
             }
         }
+    }
+
+    private void assertFieldProjections(Table table) throws Exception {
+        for (boolean includeWholeColumn : new boolean[] {false, true}) {
+            List<String> fields =
+                    new ArrayList<>(
+                            Arrays.asList(
+                                    "right:valid::BOOLEAN",
+                                    "label",
+                                    "left:action",
+                                    "id",
+                                    "left:count::BIGINT",
+                                    "left:extra",
+                                    "left:missing",
+                                    "left:action::STRING"));
+            if (includeWholeColumn) {
+                fields.add("left");
+            }
+            List<ScanRecord> retained = new ArrayList<>();
+            Scan scan =
+                    includeWholeColumn
+                            ? table.newScan()
+                                    .projectFields(
+                                            ScanProjection.variantField(
+                                                    "right", "valid", DataTypes.BOOLEAN()),
+                                            ScanProjection.column("label"),
+                                            ScanProjection.variantField("left", "action"),
+                                            ScanProjection.column("id"),
+                                            ScanProjection.variantField(
+                                                    "left", "count", DataTypes.BIGINT()),
+                                            ScanProjection.variantField("left", "extra"),
+                                            ScanProjection.variantField("left", "missing"),
+                                            ScanProjection.variantField(
+                                                    "left", "action", DataTypes.STRING()),
+                                            ScanProjection.column("left"))
+                            : table.newScan().project(fields);
+            try (LogScanner scanner = scan.createLogScanner()) {
+                scanner.subscribeFromBeginning(0);
+                long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+                while (retained.size() < expectedRows.size()) {
+                    assertThat(System.nanoTime())
+                            .as("Timed out reading Variant fields")
+                            .isLessThan(deadline);
+                    scanner.poll(Duration.ofSeconds(1)).forEach(retained::add);
+                }
+            }
+            // Values must survive both subsequent polls and closing the scanner/Arrow buffers.
+            assertThat(retained).hasSize(expectedRows.size());
+            for (int i = 0; i < retained.size(); i++) {
+                InternalRow actual = retained.get(i).getRow();
+                GenericRow expected = expectedRows.get(i);
+                Variant left = expected.getVariant(1);
+                Variant right = expected.getVariant(2);
+                assertThat(actual.isNullAt(0)).isEqualTo(!BOOLEAN.equals(right));
+                if (BOOLEAN.equals(right)) {
+                    assertThat(actual.getBoolean(0)).isTrue();
+                }
+                assertThat(actual.getString(1)).isEqualTo(expected.getString(3));
+                assertThat(actual.getVariant(2)).isEqualTo(field(left, "action"));
+                assertThat(actual.getInt(3)).isEqualTo(i);
+                assertThat(actual.isNullAt(4)).isEqualTo(!NUMBER.equals(left));
+                if (NUMBER.equals(left)) {
+                    assertThat(actual.getLong(4)).isEqualTo(9000000000L);
+                }
+                assertThat(actual.getVariant(5)).isEqualTo(field(left, "extra"));
+                assertThat(actual.isNullAt(6)).isTrue();
+                assertThat(actual.isNullAt(7)).isEqualTo(!TEXT.equals(left));
+                if (TEXT.equals(left)) {
+                    assertThat(actual.getString(7).toString()).isEqualTo("click");
+                }
+                if (includeWholeColumn) {
+                    assertThat(actual.getVariant(8)).isEqualTo(left);
+                }
+            }
+        }
+    }
+
+    private static Variant field(Variant parent, String name) {
+        return parent != null && parent.isObject() ? parent.getFieldByName(name) : null;
     }
 
     private void assertPhysicalLayouts(Table table) throws Exception {
