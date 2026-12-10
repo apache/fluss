@@ -29,6 +29,7 @@ import org.apache.fluss.exception.InvalidBulkLoadSnapshotException;
 import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.exception.NotCoordinatorLeaderException;
+import org.apache.fluss.exception.PartitionFrozenException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.KvSnapshotFileMetadata;
@@ -40,6 +41,7 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableBucketReplica;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.metadata.TablePartition;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.KvRecord;
 import org.apache.fluss.rpc.gateway.CoordinatorGateway;
@@ -585,6 +587,22 @@ class BulkLoadBucketCommitTest {
         retry(
                 Duration.ofSeconds(15),
                 () -> assertThat(client.getStat(BulkLoadTableZNode.path(tableId))).isEmpty());
+    }
+
+    @Test
+    void testCommitRejectsFrozenPartition() throws Exception {
+        start(partitionedDescriptor(), "p1");
+        allocate();
+        uploadSnapshot(snapshotId, offset);
+        assertThat(
+                        client.markPartitionFrozen(
+                                TABLE,
+                                "p1",
+                                new TablePartition(bucket.getTableId(), bucket.getPartitionId())))
+                .isPresent();
+
+        assertThatThrownBy(this::commit).hasCauseInstanceOf(PartitionFrozenException.class);
+        assertBucketNotCommitted();
     }
 
     @Test

@@ -64,6 +64,8 @@ public class LakeEnabledPartitionDropManager implements AutoCloseable {
             LoggerFactory.getLogger(LakeEnabledPartitionDropManager.class);
     // How often to revisit pending drops and how long to wait after a failed freeze request.
     private static final long PARTITION_DROP_RETRY_INTERVAL_MS = 30_000;
+    // Wait this long after a lake offset read request before polling ZooKeeper again.
+    private static final long LAKE_OFFSET_POLL_INTERVAL_MS = 600_000;
     // Count freeze requests by bucket across all tablet servers in the batch.
     private static final int MAX_BUCKETS_PER_FREEZE_BATCH = 128;
 
@@ -145,7 +147,7 @@ public class LakeEnabledPartitionDropManager implements AutoCloseable {
         try {
             stored =
                     metadataManager.markPartitionFrozen(
-                            path.getTablePath(), path.getPartitionName(), partitionId);
+                            path.getTablePath(), path.getPartitionName(), partition);
         } catch (Exception e) {
             LOG.warn("Failed to freeze partition {} for retention.", path, e);
             return;
@@ -211,6 +213,14 @@ public class LakeEnabledPartitionDropManager implements AutoCloseable {
                     // A leader or epoch change needs a new freeze request. Otherwise, wait for the
                     // in-flight request or its retry deadline, and keep any acknowledged freeze.
                     if (attempt != null && attempt.shouldSkipFreezeRequest(leaderAndIsr, now)) {
+                        // Recheck durable lake progress even if no tiering notification arrives.
+                        if (attempt.frozenLogEndOffset != null
+                                && now >= table.nextLakeOffsetPollAt
+                                && table.lakeOffsetsRead.isDone()
+                                && !attempt.isCoveredBy(
+                                        leaderAndIsr, table.getLakeOffset(bucket))) {
+                            requestLakeOffsets(tableId, table);
+                        }
                         continue;
                     }
                     // Validate the batch only when there is a bucket to add.
@@ -282,7 +292,6 @@ public class LakeEnabledPartitionDropManager implements AutoCloseable {
 
     /** Refreshes the durable lake progress of tables with partitions pending deletion. */
     void onLakeSnapshotCommit(Set<Long> tableIds) {
-        // TODO: Refresh lake offsets even when no further tiering commit arrives.
         if (closed) {
             return;
         }
@@ -295,6 +304,7 @@ public class LakeEnabledPartitionDropManager implements AutoCloseable {
     }
 
     private void requestLakeOffsets(long tableId, PendingPartitionDrops table) {
+        table.nextLakeOffsetPollAt = clock.milliseconds() + LAKE_OFFSET_POLL_INTERVAL_MS;
         // Apply reads in order so an older snapshot cannot replace newer offsets.
         table.lakeOffsetsRead =
                 table.lakeOffsetsRead
@@ -343,13 +353,12 @@ public class LakeEnabledPartitionDropManager implements AutoCloseable {
             return false;
         }
         long tableId = partition.getTableId();
-        Map<TableBucket, Long> lakeOffsets =
-                table.lakeOffsets == null ? Collections.emptyMap() : table.lakeOffsets;
         for (Integer bucketId : buckets) {
             TableBucket bucket = new TableBucket(tableId, partition.getPartitionId(), bucketId);
             FreezeAttempt attempt = pendingDrop.freezeAttempts.get(bucketId);
             LeaderAndIsr leaderAndIsr = context.getBucketLeaderAndIsr(bucket).orElse(null);
-            if (attempt == null || !attempt.isCoveredBy(leaderAndIsr, lakeOffsets.get(bucket))) {
+            if (attempt == null
+                    || !attempt.isCoveredBy(leaderAndIsr, table.getLakeOffset(bucket))) {
                 return false;
             }
         }
@@ -405,6 +414,12 @@ public class LakeEnabledPartitionDropManager implements AutoCloseable {
         // An empty map is a successful read with no committed offsets.
         private @Nullable Map<TableBucket, Long> lakeOffsets;
         private CompletableFuture<Map<TableBucket, Long>> lakeOffsetsRead = completedFuture(null);
+        // Earliest polling time in milliseconds. Commit notifications can request a read sooner.
+        private long nextLakeOffsetPollAt;
+
+        private @Nullable Long getLakeOffset(TableBucket bucket) {
+            return lakeOffsets == null ? null : lakeOffsets.get(bucket);
+        }
 
         private boolean needsLakeOffsets() {
             return lakeOffsets == null

@@ -1792,6 +1792,10 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
             TableBucket tableBucket = notifyLeaderAndIsrResultForBucket.getTableBucket();
             NotifyLeaderAndIsrRequestContext sent =
                     notifyLeaderAndIsrResponseReceivedEvent.getRequestContext(tableBucket);
+            // The partition drop manager handles replies to dedicated freeze requests.
+            if (sent != null && sent.getPartitionFreezeRequestId() != null) {
+                continue;
+            }
             LeaderAndIsr current =
                     coordinatorContext.getBucketLeaderAndIsr(tableBucket).orElse(null);
             if (sent != null && current != null && sent.getLeaderEpoch() < current.leaderEpoch()) {
@@ -2300,6 +2304,9 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
             NotifyLeaderAndIsrResultForBucket notifyLeaderAndIsrResultForBucket,
             int responseServerId,
             @Nullable NotifyLeaderAndIsrRequestContext requestContext) {
+        if (requestContext != null && requestContext.getPartitionFreezeRequestId() != null) {
+            return;
+        }
         TableBucket tableBucket = notifyLeaderAndIsrResultForBucket.getTableBucket();
         if (requestContext != null && !isCurrentRequestContext(tableBucket, requestContext)) {
             LOG.debug(
