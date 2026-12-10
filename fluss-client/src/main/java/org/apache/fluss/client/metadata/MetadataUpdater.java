@@ -237,15 +237,6 @@ public class MetadataUpdater {
 
     /** Update the table or partition metadata info. */
     public void updatePhysicalTableMetadata(Set<PhysicalTablePath> physicalTablePaths) {
-        refreshPhysicalTableMetadata(physicalTablePaths);
-    }
-
-    /**
-     * Returns the snapshot produced by the target metadata request, or null after a retriable
-     * failure or a bootstrap-only refresh.
-     */
-    @Nullable
-    public Cluster refreshPhysicalTableMetadata(Set<PhysicalTablePath> physicalTablePaths) {
         Set<TablePath> updateTablePaths = new HashSet<>();
         Set<PhysicalTablePath> updatePartitionPath = new HashSet<>();
         for (PhysicalTablePath physicalTablePath : physicalTablePaths) {
@@ -255,7 +246,7 @@ public class MetadataUpdater {
                 updatePartitionPath.add(physicalTablePath);
             }
         }
-        return updateMetadataWithResult(updateTablePaths, updatePartitionPath, null);
+        updateMetadata(updateTablePaths, updatePartitionPath, null);
     }
 
     @VisibleForTesting
@@ -264,32 +255,24 @@ public class MetadataUpdater {
             @Nullable Collection<PhysicalTablePath> tablePartitionNames,
             @Nullable Collection<Long> tablePartitionIds)
             throws PartitionNotExistException {
-        updateMetadataWithResult(tablePaths, tablePartitionNames, tablePartitionIds);
-    }
-
-    @Nullable
-    private synchronized Cluster updateMetadataWithResult(
-            @Nullable Set<TablePath> tablePaths,
-            @Nullable Collection<PhysicalTablePath> tablePartitionNames,
-            @Nullable Collection<Long> tablePartitionIds) {
         ServerNode serverNode =
                 getOneAvailableTabletServerNode(cluster, unavailableTabletServerIds);
         try {
-            Cluster refreshed = null;
-            if (serverNode == null) {
-                LOG.info(
-                        "No available tablet server to update metadata, try to re-initialize cluster using bootstrap server.");
-                cluster = initializeCluster(conf, rpcClient);
-            } else {
-                refreshed =
-                        sendMetadataRequestAndRebuildCluster(
-                                cluster,
-                                rpcClient,
-                                tablePaths,
-                                tablePartitionNames,
-                                tablePartitionIds,
-                                serverNode);
-                cluster = refreshed;
+            synchronized (this) {
+                if (serverNode == null) {
+                    LOG.info(
+                            "No available tablet server to update metadata, try to re-initialize cluster using bootstrap server.");
+                    cluster = initializeCluster(conf, rpcClient);
+                } else {
+                    cluster =
+                            sendMetadataRequestAndRebuildCluster(
+                                    cluster,
+                                    rpcClient,
+                                    tablePaths,
+                                    tablePartitionNames,
+                                    tablePartitionIds,
+                                    serverNode);
+                }
             }
 
             Map<Integer, ServerNode> aliveTabletServers = cluster.getAliveTabletServers();
@@ -299,7 +282,6 @@ public class MetadataUpdater {
                         "After update metadata, unavailable tabletServer set: {}",
                         unavailableTabletServerIds);
             }
-            return refreshed;
         } catch (Exception e) {
             Throwable t = stripExecutionException(e);
             if (t instanceof RetriableException || t instanceof TimeoutException) {
@@ -318,7 +300,6 @@ public class MetadataUpdater {
                 throw new FlussRuntimeException("Failed to update metadata", t);
             }
         }
-        return null;
     }
 
     /**

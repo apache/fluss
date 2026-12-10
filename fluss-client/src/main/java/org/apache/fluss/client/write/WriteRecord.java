@@ -28,7 +28,6 @@ import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.compacted.CompactedRow;
 import org.apache.fluss.row.indexed.IndexedRow;
 import org.apache.fluss.rpc.protocol.MergeMode;
-import org.apache.fluss.utils.InternalRowUtils;
 
 import javax.annotation.Nullable;
 
@@ -273,17 +272,6 @@ public final class WriteRecord {
     /** Returns a copy of this record with an explicit target bucket. */
     public WriteRecord withBucket(int bucketId) {
         checkArgument(bucketId >= 0, "Bucket id must be non-negative, but was %s.", bucketId);
-        return copy(row, bucketId);
-    }
-
-    /** Detaches the row from its writer before a callback can reuse the encoder. */
-    WriteRecord copyRow() {
-        return row == null
-                ? this
-                : copy(InternalRowUtils.copyRow(row, tableInfo.getRowType()), bucketId);
-    }
-
-    private WriteRecord copy(@Nullable InternalRow row, @Nullable Integer bucketId) {
         return new WriteRecord(
                 tableInfo,
                 physicalTablePath,

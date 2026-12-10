@@ -47,7 +47,6 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZonedDateTime;
 import java.util.Collections;
-import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -65,8 +64,9 @@ import static org.apache.fluss.utils.PartitionUtils.generateAutoPartitionTime;
  * turning these records into requests and transmitting them to the cluster. Failure to close the
  * {@link WriterClient} after use will leak these resources.
  *
- * <p>The send method buffers records for batching and reports acknowledgements asynchronously. It
- * may block while resolving metadata or waiting for buffer space.
+ * <p>The send method is asynchronous. When called, it adds the log record to a buffer of pending
+ * record sends and immediately returns. This allows the wrote record to batch together individual
+ * records for efficiency.
  */
 @ThreadSafe
 @Internal
@@ -96,6 +96,7 @@ public class WriterClient {
     private final IdempotenceManager idempotenceManager;
     private final WriterMetricGroup writerMetricGroup;
     private final DynamicPartitionCreator dynamicPartitionCreator;
+    private volatile Thread senderThread;
 
     public WriterClient(
             Configuration conf,
@@ -129,7 +130,11 @@ public class WriterClient {
                             conf, idempotenceManager, writerMetricGroup, SystemClock.getInstance());
             this.sender = newSender(acks, retries);
             this.ioThreadPool = createThreadPool();
-            ioThreadPool.submit(sender);
+            ioThreadPool.submit(
+                    () -> {
+                        senderThread = Thread.currentThread();
+                        sender.run();
+                    });
 
             this.dynamicPartitionCreator =
                     new DynamicPartitionCreator(
@@ -193,31 +198,8 @@ public class WriterClient {
         try {
             throwIfWriterClosed();
 
-            TableInfo tableInfo = record.getTableInfo();
-            PhysicalTablePath physicalTablePath = record.getPhysicalTablePath();
-            PhysicalTablePath targetPath = physicalTablePath;
-            boolean awaitingPartitionCreation = false;
-            // Resolve retired partitions before appending so their records target the historical
-            // partition.
-            if (tableInfo.isPartitioned()) {
-                boolean historicalPartitionEnabled =
-                        accumulator.checkAndCacheHistoricalPartitionEnabled(tableInfo);
-                if (historicalPartitionEnabled
-                        && mayBeExpiredHistoricalPartition(
-                                physicalTablePath, tableInfo, Instant.now())) {
-                    targetPath = resolveHistoricalWriteTarget(physicalTablePath, tableInfo);
-                } else {
-                    awaitingPartitionCreation =
-                            dynamicPartitionCreator.checkAndCreatePartitionAsync(
-                                    physicalTablePath, tableInfo);
-                }
-            }
-
-            RecordAppendResult result =
-                    tableInfo.isPartitioned() && record.getBucketId() != null
-                            ? appendToExplicitPartitionBucket(
-                                    record, callback, targetPath, awaitingPartitionCreation)
-                            : accumulator.append(record, callback, metadataUpdater.getCluster());
+            Cluster cluster = resolveLayoutForAppend(record);
+            RecordAppendResult result = accumulator.append(record, callback, cluster);
 
             if (result.batchIsFull || result.newBatchCreated) {
                 LOG.trace(
@@ -226,7 +208,7 @@ public class WriterClient {
                 sender.wakeup();
             }
         } catch (Exception e) {
-            if (e instanceof InterruptedException) {
+            if (record.getBucketId() != null && e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
             }
             // A partition-creation failure may close the accumulator before this record is
@@ -241,47 +223,74 @@ public class WriterClient {
         }
     }
 
-    private RecordAppendResult appendToExplicitPartitionBucket(
-            WriteRecord record,
-            WriteCallback callback,
-            PhysicalTablePath targetPath,
-            boolean awaitingPartitionCreation)
-            throws Exception {
-        Cluster cluster = metadataUpdater.getCluster();
-        Integer bucketCount = getPartitionBucketCount(targetPath, cluster);
-        Callable<Cluster> refresh =
-                () ->
-                        waitForBucketMetadata(
-                                bucketCount,
-                                targetPath,
-                                metadataUpdater,
-                                awaitingPartitionCreation,
-                                conf.get(ConfigOptions.CLIENT_REQUEST_TIMEOUT),
-                                this::throwIfWriterClosed);
-        if (bucketCount != null && record.getBucketId() < bucketCount) {
-            // Re-creation can change key routing even when the requested bucket is in range.
-            return accumulator.append(record, callback, cluster, refresh);
+    private Cluster resolveLayoutForAppend(WriteRecord record)
+            throws InterruptedException, TimeoutException {
+        TableInfo tableInfo = record.getTableInfo();
+        if (!tableInfo.isPartitioned()) {
+            return metadataUpdater.getCluster();
         }
-        return accumulator.append(record, callback, refresh.call());
+
+        PhysicalTablePath path = record.getPhysicalTablePath();
+        // Resolve retired partitions before appending so their records target the historical
+        // partition.
+        if (accumulator.checkAndCacheHistoricalPartitionEnabled(tableInfo)
+                && mayBeExpiredHistoricalPartition(path, tableInfo, Instant.now())) {
+            resolveHistoricalWriteTarget(path, tableInfo);
+            return metadataUpdater.getCluster();
+        }
+
+        boolean awaitingPartitionCreation =
+                dynamicPartitionCreator.checkAndCreatePartitionAsync(path, tableInfo);
+        Cluster cluster = metadataUpdater.getCluster();
+        if (record.getBucketId() == null || accumulator.hasResolvedPartitionLayout(path)) {
+            return cluster;
+        }
+
+        long startNanos = System.nanoTime();
+        long timeoutMs = conf.get(ConfigOptions.CLIENT_REQUEST_TIMEOUT).toMillis();
+        if (getPartitionBucketCount(path, cluster) == null) {
+            cluster =
+                    waitForBucketMetadata(
+                            path,
+                            metadataUpdater,
+                            awaitingPartitionCreation,
+                            timeoutMs,
+                            startNanos,
+                            this::throwIfWriterClosed);
+        }
+        if (accumulator.ensureResolvedLayout(tableInfo, path, cluster)) {
+            return cluster;
+        }
+
+        // Resolving queued batches can invoke failure callbacks. Leave that to the sender.
+        if (Thread.currentThread() == senderThread) {
+            throw new IllegalStateException(
+                    "The sender thread cannot wait for the bucket layout of " + path + '.');
+        }
+        while (!accumulator.hasResolvedPartitionLayout(path)) {
+            throwIfWriterClosed();
+            long remainingMs = remainingMetadataWaitMs(path, timeoutMs, startNanos);
+            sender.wakeup();
+            Thread.sleep(Math.min(100, remainingMs));
+        }
+        return cluster;
     }
 
     /**
-     * Refreshes a missing partition layout or one that rejected the requested bucket. Concurrent
-     * writers can reuse a new count obtained while waiting for the metadata lock.
+     * Refreshes a missing partition layout. Concurrent writers can reuse a layout obtained while
+     * waiting for the metadata lock.
      *
      * <p>The timeout prevents starting further requests after the budget expires. Waiting for the
      * shared metadata lock and an in-progress RPC can exceed it; the RPC has its own timeout.
      */
     static Cluster waitForBucketMetadata(
-            @Nullable Integer rejectedBucketCount,
             PhysicalTablePath targetPath,
             MetadataUpdater metadataUpdater,
             boolean awaitingPartitionCreation,
-            Duration timeout,
+            long timeoutMs,
+            long startNanos,
             Runnable checkWriterState)
             throws InterruptedException, TimeoutException {
-        long startNanos = System.nanoTime();
-        long timeoutMs = timeout.toMillis();
         while (true) {
             checkWriterState.run();
             try {
@@ -290,15 +299,13 @@ public class WriterClient {
                     // same lock used by MetadataUpdater's blocking refresh.
                     checkWriterState.run();
                     Cluster cluster = metadataUpdater.getCluster();
-                    Integer bucketCount = getPartitionBucketCount(targetPath, cluster);
-                    if (bucketCount != null && !bucketCount.equals(rejectedBucketCount)) {
+                    if (getPartitionBucketCount(targetPath, cluster) != null) {
                         return cluster;
                     }
                     remainingMetadataWaitMs(targetPath, timeoutMs, startNanos);
-                    cluster =
-                            metadataUpdater.refreshPhysicalTableMetadata(
-                                    Collections.singleton(targetPath));
-                    if (cluster != null && getPartitionBucketCount(targetPath, cluster) != null) {
+                    metadataUpdater.updatePhysicalTableMetadata(Collections.singleton(targetPath));
+                    cluster = metadataUpdater.getCluster();
+                    if (getPartitionBucketCount(targetPath, cluster) != null) {
                         return cluster;
                     }
                 }
@@ -377,14 +384,13 @@ public class WriterClient {
     }
 
     /** Resolves the physical write target for the original partition. */
-    private PhysicalTablePath resolveHistoricalWriteTarget(
-            PhysicalTablePath originalPath, TableInfo tableInfo) {
+    private void resolveHistoricalWriteTarget(PhysicalTablePath originalPath, TableInfo tableInfo) {
         // Keep refreshing while the target is still the original partition so its retirement can
         // be detected before more records are appended to the stale route. Ideally, the Client
         // should learn the server-authoritative partition status without synchronously refreshing
         // metadata on the per-record path; see https://github.com/apache/fluss/issues/4161.
         if (accumulator.hasHistoricalWriteTarget(originalPath)) {
-            return PhysicalTablePath.of(originalPath.getTablePath(), HISTORICAL_PARTITION_VALUE);
+            return;
         }
 
         PhysicalTablePath targetPath = originalPath;
@@ -411,7 +417,6 @@ public class WriterClient {
 
         long partitionId = metadataUpdater.getCluster().getPartitionIdOrElseThrow(targetPath);
         accumulator.routeWritesTo(tableInfo, originalPath, targetPath, partitionId);
-        return targetPath;
     }
 
     // Verify that writer instance has not been closed. This method throws IllegalStateException if

@@ -24,7 +24,6 @@ import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
-import org.apache.fluss.exception.InvalidBucketRoutingException;
 import org.apache.fluss.exception.StaleMetadataException;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableInfo;
@@ -32,7 +31,6 @@ import org.apache.fluss.metadata.TableOrPartition;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.rpc.RpcClient;
 import org.apache.fluss.rpc.gateway.AdminReadOnlyGateway;
-import org.apache.fluss.rpc.messages.ApiMessage;
 import org.apache.fluss.rpc.messages.MetadataRequest;
 import org.apache.fluss.rpc.messages.MetadataResponse;
 import org.apache.fluss.rpc.messages.PbPartitionMetadata;
@@ -40,7 +38,6 @@ import org.apache.fluss.rpc.messages.PbTableMetadata;
 import org.apache.fluss.rpc.metrics.TestingClientMetricGroup;
 import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.server.coordinator.TestCoordinatorGateway;
-import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -50,7 +47,6 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.TimeoutException;
 
 import static org.apache.fluss.record.TestData.DATA1_PARTITIONED_TABLE_DESCRIPTOR;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_DESCRIPTOR;
@@ -66,100 +62,6 @@ public class MetadataUpdaterTest {
             new ServerNode(1, "localhost", 8080, ServerType.COORDINATOR);
     private static final ServerNode TS_NODE =
             new ServerNode(1, "localhost", 8080, ServerType.TABLET_SERVER);
-    private static final TablePath TABLE_PATH = TablePath.of("db", "table");
-    private static final PhysicalTablePath PARTITION_PATH = PhysicalTablePath.of(TABLE_PATH, "p");
-
-    @Test
-    void testTargetMetadataRefreshReturnsItsSuccessfulSnapshot() {
-        Cluster cached = clusterWithPartition(2);
-        TestingRpcClient rpcClient =
-                targetMetadataClient(CompletableFuture.completedFuture(partitionMetadata(4)));
-        MetadataUpdater updater = new MetadataUpdater(rpcClient, new Configuration(), cached);
-
-        Cluster refreshed =
-                updater.refreshPhysicalTableMetadata(Collections.singleton(PARTITION_PATH));
-
-        assertThat(refreshed).isNotNull().isSameAs(updater.getCluster()).isNotSameAs(cached);
-        assertThat(refreshed.getBucketCount(TableOrPartition.ofPartition(2L))).hasValue(4);
-    }
-
-    @Test
-    void testTargetMetadataRefreshReturnsNullOnRetriableFailure() {
-        assertFailedTargetRefreshKeepsCachedSnapshot(
-                new StaleMetadataException("tablet server metadata is stale"));
-    }
-
-    @Test
-    void testTargetMetadataRefreshReturnsNullOnTimeout() {
-        assertFailedTargetRefreshKeepsCachedSnapshot(new TimeoutException("metadata timed out"));
-    }
-
-    @Test
-    void testBootstrapOnlyRefreshDoesNotReportTargetSuccess() {
-        MetadataResponse bootstrap =
-                buildMetadataResponse(
-                        CS_NODE,
-                        Collections.singleton(TS_NODE),
-                        Collections.emptyList(),
-                        Collections.emptyList());
-        TestingRpcClient rpcClient =
-                new TestingRpcClient(
-                        (node, apiKey) -> CompletableFuture.completedFuture(bootstrap));
-        Configuration configuration = new Configuration();
-        configuration.set(
-                ConfigOptions.BOOTSTRAP_SERVERS, Collections.singletonList("localhost:8080"));
-        MetadataUpdater updater = new MetadataUpdater(rpcClient, configuration, Cluster.empty());
-
-        assertThat(updater.refreshPhysicalTableMetadata(Collections.singleton(PARTITION_PATH)))
-                .isNull();
-        assertThat(updater.getCluster().getAliveTabletServerList()).containsExactly(TS_NODE);
-        assertThat(updater.getCluster().getPartitionId(PARTITION_PATH)).isEmpty();
-    }
-
-    private static void assertFailedTargetRefreshKeepsCachedSnapshot(Exception failure) {
-        Cluster cached = clusterWithPartition(2);
-        TestingRpcClient rpcClient =
-                targetMetadataClient(FutureUtils.completedExceptionally(failure));
-        MetadataUpdater updater = new MetadataUpdater(rpcClient, new Configuration(), cached);
-
-        assertThat(updater.refreshPhysicalTableMetadata(Collections.singleton(PARTITION_PATH)))
-                .isNull();
-        assertThat(updater.getCluster()).isSameAs(cached);
-    }
-
-    private static TestingRpcClient targetMetadataClient(CompletableFuture<ApiMessage> response) {
-        return new TestingRpcClient(
-                (node, apiKey) -> {
-                    assertThat(node).isEqualTo(TS_NODE);
-                    assertThat(apiKey).isEqualTo(ApiKeys.GET_METADATA);
-                    return response;
-                });
-    }
-
-    private static Cluster clusterWithPartition(int bucketCount) {
-        return new Cluster(
-                Collections.singletonMap(TS_NODE.id(), TS_NODE),
-                CS_NODE,
-                Collections.emptyMap(),
-                Collections.singletonMap(TABLE_PATH, 1L),
-                Collections.singletonMap(PARTITION_PATH, 2L),
-                Collections.singletonMap(TableOrPartition.ofPartition(2L), bucketCount),
-                Collections.emptyMap());
-    }
-
-    private static MetadataResponse partitionMetadata(int bucketCount) {
-        MetadataResponse response = new MetadataResponse();
-        response.addTabletServer()
-                .setNodeId(TS_NODE.id())
-                .setHost(TS_NODE.host())
-                .setPort(TS_NODE.port());
-        response.addPartitionMetadata()
-                .setTableId(1L)
-                .setPartitionId(2L)
-                .setPartitionName(PARTITION_PATH.getPartitionName())
-                .setBucketCount(bucketCount);
-        return response;
-    }
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
@@ -523,7 +425,7 @@ public class MetadataUpdaterTest {
         TableInfo stale =
                 TableInfo.of(path, 1, 0, DATA1_TABLE_DESCRIPTOR, DEFAULT_REMOTE_DATA_DIR, 0, 0);
         assertThatThrownBy(() -> cluster.getBucketCountOrFallback(stale, null))
-                .isInstanceOf(InvalidBucketRoutingException.class);
+                .isInstanceOf(org.apache.fluss.exception.InvalidBucketRoutingException.class);
         assertThat(cluster.getBucketCountEpoch(1)).hasValue(1);
     }
 
