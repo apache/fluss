@@ -254,7 +254,9 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -1416,7 +1418,7 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         authorizeTable(OperationType.WRITE, tablePath);
 
         DropPartitionResponse response = new DropPartitionResponse();
-        TableInfo table = metadataManager.getTable(tablePath);
+        TableRegistration table = metadataManager.getTableRegistration(tablePath);
         if (!table.isPartitioned()) {
             throw new TableNotPartitionedException(
                     "Only partitioned table support drop partition.");
@@ -1424,9 +1426,9 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
 
         // first, validate the partition spec.
         PartitionSpec partitionSpec = getPartitionSpec(request.getPartitionSpec());
-        validatePartitionSpec(tablePath, table.getPartitionKeys(), partitionSpec, false);
+        validatePartitionSpec(tablePath, table.partitionKeys, partitionSpec, false);
         ResolvedPartitionSpec partitionToDrop =
-                ResolvedPartitionSpec.fromPartitionSpec(table.getPartitionKeys(), partitionSpec);
+                ResolvedPartitionSpec.fromPartitionSpec(table.partitionKeys, partitionSpec);
         if (table.getTableConfig().isHistoricalPartitionEnabled()
                 && HISTORICAL_PARTITION_VALUE.equals(partitionToDrop.getPartitionName())) {
             throw new InvalidPartitionException(
@@ -1434,8 +1436,35 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
                             + "dropped manually.");
         }
 
-        metadataManager.dropPartition(table, partitionToDrop, request.isIgnoreIfNotExists());
+        metadataManager.dropPartition(
+                resolveTableInfoForDropPartition(tablePath, table),
+                partitionToDrop,
+                request.isIgnoreIfNotExists());
         return CompletableFuture.completedFuture(response);
+    }
+
+    private TableInfo resolveTableInfoForDropPartition(TablePath path, TableRegistration table) {
+        AccessContextEvent<TableInfo> lookup =
+                new AccessContextEvent<>(ctx -> ctx.getTableInfoById(table.tableId));
+        eventManagerSupplier.get().put(lookup);
+        try {
+            long timeoutMs = ConfigOptions.CLIENT_REQUEST_TIMEOUT.defaultValue().toMillis();
+            TableInfo cached = lookup.getResultFuture().get(timeoutMs, TimeUnit.MILLISECONDS);
+            return cached != null
+                    ? cached
+                    : table.toTableInfo(path, metadataManager.getLatestSchema(path));
+        } catch (java.util.concurrent.TimeoutException e) {
+            throw new TimeoutException("Timed out resolving table " + path, e);
+        } catch (InterruptedException | ExecutionException e) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            Throwable cause = ExceptionUtils.stripExecutionException(e);
+            if (cause instanceof ApiException) {
+                throw (ApiException) cause;
+            }
+            throw new UnknownServerException("Failed to resolve table " + path, cause);
+        }
     }
 
     @Override

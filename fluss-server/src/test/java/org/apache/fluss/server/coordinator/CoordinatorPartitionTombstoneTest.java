@@ -20,14 +20,13 @@ package org.apache.fluss.server.coordinator;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
-import org.apache.fluss.rpc.messages.PbTableMetadata;
 import org.apache.fluss.rpc.messages.UpdateMetadataRequest;
-import org.apache.fluss.rpc.messages.UpdateMetadataResponse;
 import org.apache.fluss.server.metadata.PartitionTombstone;
-import org.apache.fluss.server.metadata.TabletServerMetadataCache;
+import org.apache.fluss.server.tablet.TestTabletServerGateway;
 import org.apache.fluss.server.zk.data.BucketAssignment;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
-import org.apache.fluss.server.zk.data.ZkData;
+import org.apache.fluss.server.zk.data.ZkData.PartitionTombstoneZNode;
+import org.apache.fluss.server.zk.data.ZkData.ServerIdZNode;
 import org.apache.fluss.testutils.common.ManuallyTriggeredScheduledExecutorService;
 import org.apache.fluss.utils.concurrent.FlussScheduler;
 
@@ -36,76 +35,63 @@ import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.util.Collections;
-import java.util.HashSet;
-import java.util.Map;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.function.BiConsumer;
+import java.util.stream.IntStream;
 
+import static java.util.stream.Collectors.toSet;
 import static org.apache.fluss.server.coordinator.CoordinatorTestUtils.indexedPartitionedTable;
-import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getUpdateMetadataRequestData;
+import static org.apache.fluss.server.coordinator.CoordinatorTestUtils.makeSendLeaderAndStopRequestAlwaysSuccess;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class CoordinatorPartitionTombstoneTest extends CoordinatorEventProcessorTestBase {
     private static final int NEW_SERVER = 3;
-    private final Map<Integer, UpdateMetadataRequest> baselines = new ConcurrentHashMap<>();
+    private static final String NEW_SERVER_NODE = ServerIdZNode.path(NEW_SERVER);
     private final ManuallyTriggeredScheduledExecutorService retries =
             new ManuallyTriggeredScheduledExecutorService();
-    private final Set<Long> ordinaryPartitions = new HashSet<>();
-    private TabletServerMetadataCache cache;
-    private final Map<Integer, Runnable> failures = new ConcurrentHashMap<>();
-    private boolean failRetries;
 
     @Test
-    void testBaselineWithActivePartitionsAndOrdinaryUpdates() throws Exception {
-        TablePath path = TablePath.of(defaultDatabase, "indexed");
+    void testTombstonePublicationAndRetryLifecycle() throws Exception {
         initCoordinatorChannel();
+        TablePath path = TablePath.of(defaultDatabase, "indexed");
+        TablePath missing = TablePath.of(defaultDatabase, "missing_bitmap");
         long id = createIndexedTable(path);
-        long partitionId = createPartition(path, id, "active");
-        verifyIsr(new TableBucket(id, partitionId, 0), 0, Collections.singletonList(0));
-        PartitionTombstone baseline = PartitionTombstone.EMPTY.withDeletedPartition(123);
-        String tombstone = ZkData.PartitionTombstoneZNode.path(path, id);
-        storeTombstone(tombstone, baseline);
+        long missingId = createIndexedTable(missing);
+        long active = createPartition(path, id, "active");
+        verifyIsr(new TableBucket(id, active, 0), 0, Collections.singletonList(0));
+        String missingNode = PartitionTombstoneZNode.path(missing, missingId);
+        zookeeperClient.getCuratorClient().delete().forPath(missingNode);
         restart();
-        assertBaseline(0, id, baseline);
-        registerTabletServer(NEW_SERVER);
-        retryVerifyContext(ctx -> assertBaseline(NEW_SERVER, id, baseline));
-        zookeeperClient.getCuratorClient().delete().forPath(tombstone);
-        long ordinary = createPartition(path, id, "ordinary");
-        retryVerifyContext(ctx -> assertThat(ordinaryPartitions).contains(ordinary));
-        assertThat(cached(id)).isEqualTo(baseline);
-        assertThat(retries.getActiveNonPeriodicScheduledTask()).isEmpty();
-    }
 
-    @Test
-    void testBatchRetryConvergesAndStopsWithCoordinator() throws Exception {
-        TablePath path = TablePath.of(defaultDatabase, "unavailable");
-        long id = createIndexedTable(path);
-        long healthy = createIndexedTable(TablePath.of(defaultDatabase, "healthy"));
+        byte[] empty = PartitionTombstone.EMPTY.toBitmapBytes();
+        assertPartitionUpdate(request(0, 0), id, active, empty);
+        assertBitmap(request(0, 0), missingId, null);
         registerTabletServer(NEW_SERVER);
-        String tombstone = ZkData.PartitionTombstoneZNode.path(path, id);
-        zookeeperClient.getCuratorClient().delete().forPath(tombstone);
-        restart();
-        assertThat(cached(id)).isNull();
-        assertThat(cached(healthy)).isEqualTo(PartitionTombstone.EMPTY);
-        storeTombstone(tombstone, PartitionTombstone.EMPTY);
-        failRetries = true;
+        retryVerifyContext(ctx -> assertThat(ctx.getLiveTabletServers()).containsKey(NEW_SERVER));
+        assertPartitionUpdate(request(NEW_SERVER, 1), id, active, empty);
+
+        storeTombstone(missingNode, PartitionTombstone.EMPTY);
         fireRetry();
+        int recovery = lastIndex(0);
         removeNewServer();
         retryVerifyContext(
                 ctx -> assertThat(ctx.getLiveTabletServers()).doesNotContainKey(NEW_SERVER));
-        failRpc(NEW_SERVER);
+        failRpc(NEW_SERVER, lastIndex(NEW_SERVER));
+        assertThat(retries.getActiveNonPeriodicScheduledTask()).isEmpty();
+
+        String healthyNode = PartitionTombstoneZNode.path(path, id);
+        zookeeperClient.getCuratorClient().delete().forPath(healthyNode);
+        long ordinary = createPartition(path, id, "ordinary");
+        retryVerifyContext(
+                ctx -> assertPartitionUpdate(request(0, lastIndex(0)), id, ordinary, null));
         assertThat(retries.getActiveNonPeriodicScheduledTask()).isEmpty();
 
         PartitionTombstone latest = PartitionTombstone.EMPTY.withDeletedPartition(123);
-        storeTombstone(tombstone, latest);
-        failRpc(0);
+        storeTombstone(missingNode, latest);
+        failRpc(0, recovery);
         fireRetry();
-        assertThat(cached(id)).isEqualTo(latest);
-
-        failRpc(1);
+        assertBitmap(request(0, lastIndex(0)), missingId, latest.toBitmapBytes());
+        failRpc(0, lastIndex(0));
         assertThat(retries.getActiveNonPeriodicScheduledTask()).hasSize(1);
         eventProcessor.shutdown();
         eventProcessor = null;
@@ -125,32 +111,10 @@ class CoordinatorPartitionTombstoneTest extends CoordinatorEventProcessorTestBas
                     }
                 };
         scheduler.startup();
-        cache = new TabletServerMetadataCache(metadataManager);
-        testCoordinatorChannelManager =
-                new TestCoordinatorChannelManager() {
-                    @Override
-                    public void sendUpdateMetadataRequest(
-                            int server,
-                            UpdateMetadataRequest request,
-                            BiConsumer<UpdateMetadataResponse, ? super Throwable> callback) {
-                        if (request.getTableMetadatasList().stream()
-                                .anyMatch(PbTableMetadata::hasDeletedPartitionIdsBitmap)) {
-                            baselines.put(server, request);
-                            Runnable fail = () -> callback.accept(null, new IOException("offline"));
-                            if (failRetries && failures.putIfAbsent(server, fail) == null) {
-                                return;
-                            }
-                        } else if (server == 0) {
-                            request.getPartitionMetadatasList()
-                                    .forEach(p -> ordinaryPartitions.add(p.getPartitionId()));
-                        }
-                        if (server == 0) {
-                            cache.updateClusterMetadata(getUpdateMetadataRequestData(request));
-                        }
-                        callback.accept(new UpdateMetadataResponse(), null);
-                    }
-                };
-        initCoordinatorChannel();
+        makeSendLeaderAndStopRequestAlwaysSuccess(
+                testCoordinatorChannelManager,
+                IntStream.rangeClosed(0, NEW_SERVER).boxed().collect(toSet()),
+                Collections.emptySet());
         eventProcessor = buildCoordinatorEventProcessor();
         eventProcessor.startup();
     }
@@ -161,27 +125,45 @@ class CoordinatorPartitionTombstoneTest extends CoordinatorEventProcessorTestBas
         fromCtx(ctx -> null);
     }
 
-    private void assertBaseline(int server, long id, PartitionTombstone expected) {
-        assertThat(baselines).containsKey(server);
-        assertThat(getUpdateMetadataRequestData(baselines.get(server)).getTableMetadataList())
-                .filteredOn(t -> t.getTableInfo().getTableId() == id)
-                .extracting(t -> t.getPartitionTombstone())
-                .containsExactly(expected);
+    private UpdateMetadataRequest request(int server, int index) {
+        return (UpdateMetadataRequest) gateway(server).getRequest(index);
     }
 
-    private PartitionTombstone cached(long id) {
-        return cache.getSnapshot().getPartitionTombstones().get(id);
+    private TestTabletServerGateway gateway(int server) {
+        return (TestTabletServerGateway)
+                testCoordinatorChannelManager.getTabletServerGateway(server).get();
     }
 
-    private void failRpc(int server) throws Exception {
-        failures.get(server).run();
+    private int lastIndex(int server) {
+        return gateway(server).pendingRequestSize() - 1;
+    }
+
+    private void failRpc(int server, int index) throws Exception {
+        gateway(server).failRequest(index, new IOException("offline"));
         fromCtx(ctx -> null);
+    }
+
+    private void assertPartitionUpdate(
+            UpdateMetadataRequest request, long id, long partitionId, byte[] bitmap) {
+        assertThat(request.getPartitionMetadatasList())
+                .anyMatch(p -> p.getTableId() == id && p.getPartitionId() == partitionId);
+        assertBitmap(request, id, bitmap);
+    }
+
+    private void assertBitmap(UpdateMetadataRequest request, long id, byte[] bitmap) {
+        assertThat(request.getTableMetadatasList())
+                .filteredOn(t -> t.getTableId() == id)
+                .extracting(
+                        t ->
+                                t.hasDeletedPartitionIdsBitmap()
+                                        ? t.getDeletedPartitionIdsBitmap()
+                                        : null)
+                .containsExactly(bitmap);
     }
 
     @AfterEach
     void removeNewServer() throws Exception {
-        String path = ZkData.ServerIdZNode.path(NEW_SERVER);
-        zookeeperClient.getCuratorClient().delete().quietly().forPath(path);
+        zookeeperClient.getCuratorClient().delete().quietly().forPath(NEW_SERVER_NODE);
     }
 
     private long createIndexedTable(TablePath path) {
@@ -190,7 +172,7 @@ class CoordinatorPartitionTombstoneTest extends CoordinatorEventProcessorTestBas
     }
 
     private void storeTombstone(String path, PartitionTombstone tombstone) throws Exception {
-        byte[] data = ZkData.PartitionTombstoneZNode.encode(tombstone);
+        byte[] data = PartitionTombstoneZNode.encode(tombstone);
         zookeeperClient.getCuratorClient().create().orSetData().forPath(path, data);
     }
 

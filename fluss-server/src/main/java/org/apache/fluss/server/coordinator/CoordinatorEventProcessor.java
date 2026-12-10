@@ -189,7 +189,6 @@ import static org.apache.fluss.server.coordinator.statemachine.ReplicaState.Repl
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeAdjustIsrResponse;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeListRebalanceProgressResponse;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeRebalanceResponse;
-import static org.apache.fluss.shaded.guava32.com.google.common.collect.Maps.asMap;
 import static org.apache.fluss.shaded.guava32.com.google.common.collect.Sets.intersection;
 import static org.apache.fluss.utils.concurrent.FutureUtils.completeFromCallable;
 
@@ -1359,14 +1358,23 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         Map<Long, Set<Integer>> retries = new HashMap<>(pendingTombstoneRetries);
         pendingTombstoneRetries.clear();
         coordinatorRequestBatch.newBatch();
-        sendTombstoneBatch(retries, false);
+        addPartitionTombstones(retries);
+        coordinatorRequestBatch.sendUpdateMetadataRequest(this::onPartitionTombstoneSendFailure);
     }
 
-    private void sendTombstoneBaseline(Set<Integer> recipients) {
-        sendTombstoneBatch(asMap(coordinatorContext.allTables().keySet(), id -> recipients), true);
+    private Map<Long, Set<Integer>> addIndexedPartitionedTableMetadata(Set<Integer> recipients) {
+        Map<Long, Set<Integer>> targets = new HashMap<>();
+        for (long id : coordinatorContext.allTables().keySet()) {
+            if (activeTombstoneTablePath(id) != null) {
+                coordinatorRequestBatch.addUpdateMetadataRequestForTabletServers(
+                        recipients, id, null, Collections.emptySet());
+                targets.put(id, recipients);
+            }
+        }
+        return targets;
     }
 
-    private void sendTombstoneBatch(Map<Long, Set<Integer>> targets, boolean includeTable) {
+    private void addPartitionTombstones(Map<Long, Set<Integer>> targets) {
         Map<Long, TablePath> tables = new HashMap<>();
         Set<Integer> recipients = new HashSet<>();
         Set<Integer> liveServers = coordinatorContext.getLiveTabletServers().keySet();
@@ -1376,10 +1384,6 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
             if (path != null && !live.isEmpty()) {
                 tables.put(id, path);
                 recipients.addAll(live);
-                if (includeTable) {
-                    coordinatorRequestBatch.addUpdateMetadataRequestForTabletServers(
-                            live, id, null, Collections.emptySet());
-                }
             }
         }
         Map<Long, PartitionTombstone> tombstones = zooKeeperClient.getPartitionTombstones(tables);
@@ -1390,9 +1394,10 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         if (!tombstones.isEmpty()) {
             coordinatorRequestBatch.addPartitionTombstones(recipients, tombstones);
         }
-        coordinatorRequestBatch.sendUpdateMetadataRequest(
-                (server, ids) ->
-                        coordinatorEventManager.put(new FailedPartitionTombstones(server, ids)));
+    }
+
+    private void onPartitionTombstoneSendFailure(int serverId, Set<Long> tableIds) {
+        coordinatorEventManager.put(new FailedPartitionTombstones(serverId, tableIds));
     }
 
     private void processSchemaChange(SchemaChangeEvent schemaChangeEvent) {
@@ -1882,7 +1887,10 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                 null,
                 null,
                 coordinatorContext.bucketLeaderAndIsr().keySet());
-        sendTombstoneBaseline(Collections.singleton(tabletServerId));
+        Map<Long, Set<Integer>> tombstoneTargets =
+                addIndexedPartitionedTableMetadata(Collections.singleton(tabletServerId));
+        addPartitionTombstones(tombstoneTargets);
+        coordinatorRequestBatch.sendUpdateMetadataRequest(this::onPartitionTombstoneSendFailure);
 
         tableManager.resumeReplicaDeletion(tabletServerId);
 
@@ -3361,7 +3369,9 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                         });
         coordinatorRequestBatch.addUpdateMetadataRequestForTabletServers(
                 serverIds, null, null, tableBuckets);
-        sendTombstoneBaseline(serverIds);
+        Map<Long, Set<Integer>> tombstoneTargets = addIndexedPartitionedTableMetadata(serverIds);
+        addPartitionTombstones(tombstoneTargets);
+        coordinatorRequestBatch.sendUpdateMetadataRequest(this::onPartitionTombstoneSendFailure);
     }
 
     /** Update metadata cache for all remote tablet servers. */
@@ -3383,7 +3393,8 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         Set<Integer> serverIds = coordinatorContext.getLiveTabletServers().keySet();
         coordinatorRequestBatch.addUpdateMetadataRequestForTabletServers(
                 serverIds, tableId, partitionId, Collections.emptySet());
-        sendTombstoneBatch(Collections.singletonMap(tableId, serverIds), false);
+        addPartitionTombstones(Collections.singletonMap(tableId, serverIds));
+        coordinatorRequestBatch.sendUpdateMetadataRequest(this::onPartitionTombstoneSendFailure);
     }
 
     private void updateBucketEpochAndSendRequest(TableBucket tableBucket, List<Integer> newReplicas)

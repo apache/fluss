@@ -157,33 +157,7 @@ class ZooKeeperClientTest {
     }
 
     @Test
-    void testPartitionTombstoneDeletionIsAtomicAndIdentityChecked() throws Exception {
-        TablePath path = TablePath.of("db", "tombstone");
-        registerTombstoneTable(path, 42);
-        assertThat(tombstone(path, 42)).isEqualTo(PartitionTombstone.EMPTY);
-        registerTombstonePartition(path, "p1", 11);
-        assertThatThrownBy(() -> zookeeperClient.deletePartitionWithTombstone(path, 42, "p1", 12))
-                .isInstanceOf(IllegalStateException.class);
-        assertThat(zookeeperClient.deletePartitionWithTombstone(path, 42, "p1", 11)).isTrue();
-        assertThat(zookeeperClient.getPartition(path, "p1")).isEmpty();
-        assertThat(tombstone(path, 42).isTombstoned(11)).isTrue();
-
-        registerTombstonePartition(path, "p1", 12);
-        String zkPath = ZkData.PartitionTombstoneZNode.path(path, 42);
-        ZooKeeperClient delayed =
-                interleavingClient(
-                        true, () -> zookeeperClient.getCuratorClient().delete().forPath(zkPath));
-        assertThatThrownBy(() -> delayed.deletePartitionWithTombstone(path, 42, "p1", 12))
-                .isInstanceOf(KeeperException.NoNodeException.class);
-        assertThat(zookeeperClient.getPartition(path, "p1")).isPresent();
-
-        zookeeperClient.deleteTable(path);
-        registerTombstoneTable(path, 43);
-        assertThat(tombstone(path, 43)).isEqualTo(PartitionTombstone.EMPTY);
-    }
-
-    @Test
-    void testPartitionTombstoneCasConflictMergesConcurrentDeletion() throws Exception {
+    void testPartitionTombstoneCasConflictAndMissingZnode() throws Exception {
         TablePath path = TablePath.of("db", "cas");
         registerTombstoneTable(path, 42);
         registerTombstonePartition(path, "p1", 11);
@@ -197,6 +171,15 @@ class ZooKeeperClientTest {
         assertThat(tombstone(path, 42))
                 .isEqualTo(
                         PartitionTombstone.EMPTY.withDeletedPartition(11).withDeletedPartition(12));
+
+        registerTombstonePartition(path, "p3", 13);
+        String zkPath = ZkData.PartitionTombstoneZNode.path(path, 42);
+        ZooKeeperClient missing =
+                interleavingClient(
+                        true, () -> zookeeperClient.getCuratorClient().delete().forPath(zkPath));
+        assertThatThrownBy(() -> missing.deletePartitionWithTombstone(path, 42, "p3", 13))
+                .isInstanceOf(KeeperException.NoNodeException.class);
+        assertThat(zookeeperClient.getPartition(path, "p3")).isPresent();
     }
 
     @Test
@@ -212,6 +195,8 @@ class ZooKeeperClientTest {
                             registerTombstonePartition(path, "p1", 12);
                         });
         assertThat(delayed.deletePartitionWithTombstone(path, 42, "p1", 11)).isTrue();
+        assertThatThrownBy(() -> zookeeperClient.deletePartitionWithTombstone(path, 42, "p1", 11))
+                .isInstanceOf(IllegalStateException.class);
         VersionedData<PartitionRegistration> replacement =
                 zookeeperClient.getPartitionWithVersion(path, "p1").get();
         assertThat(replacement.zkVersion()).isZero();

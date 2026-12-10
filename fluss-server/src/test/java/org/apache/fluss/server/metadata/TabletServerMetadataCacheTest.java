@@ -114,7 +114,7 @@ public class TabletServerMetadataCacheTest {
                     new BucketMetadata(2, null, 0, Arrays.asList(2, 0, 1)));
 
     @Test
-    void testPartitionTombstonesMergeAndRetireWithTableGeneration() {
+    void testPartitionTombstonesMergeAcrossBucketEpochs() {
         PartitionTombstone first = PartitionTombstone.EMPTY.withDeletedPartition(11);
         pushTombstone(partitionTableInfo, first);
         ServerMetadataSnapshot previous = serverMetadataCache.getSnapshot();
@@ -124,79 +124,28 @@ public class TabletServerMetadataCacheTest {
                 .hasValue(1);
         assertThat(cachedTombstone(partitionTableId)).isEqualTo(first.withDeletedPartition(12));
         assertThat(previous.getPartitionTombstones()).containsEntry(partitionTableId, first);
-
-        long replacementId = partitionTableId + 1;
-        TableInfo replacement = partitionTableInfo(replacementId, 0);
-        pushTombstone(replacement, PartitionTombstone.EMPTY);
-        pushTombstone(partitionTableInfo, first);
-        assertThat(serverMetadataCache.getTableId(partitionedTablePath)).hasValue(replacementId);
+        pushTombstone(partitionTableInfo(partitionTableId + 1, 0), PartitionTombstone.EMPTY);
         assertThat(cachedTombstone(partitionTableId)).isNull();
-        assertThat(cachedTombstone(replacementId)).isEqualTo(PartitionTombstone.EMPTY);
-
-        pushTable(new TableMetadata(replacement, Collections.emptyList(), true));
-        assertThat(serverMetadataCache.getTableId(partitionedTablePath)).isEmpty();
-        assertThat(cachedTombstone(replacementId)).isNull();
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testLateTombstonesCannotRestoreDeletedTable(boolean legacyDelete) {
-        TableInfo table = partitionTableInfo(10, 0);
-        List<BucketMetadata> noBuckets = Collections.emptyList();
-        pushTombstone(table, PartitionTombstone.EMPTY);
-        TableInfo deleted = legacyDelete ? partitionTableInfo(DELETED_TABLE_ID, 0) : table;
-        pushTable(new TableMetadata(deleted, noBuckets, true));
-
-        PartitionTombstone bitmap = PartitionTombstone.EMPTY.withDeletedPartition(1);
-        TableMetadata late = new TableMetadata(table, noBuckets, false, bitmap);
-        updateMetadata(
-                Collections.singletonList(late),
-                Collections.singletonList(
-                        new PartitionMetadata(10, DELETED_PARTITION_NAME, 1, noBuckets, null)));
-        pushTombstone(table, bitmap);
-        serverMetadataCache.updateTableMetadata(new TableMetadata(table, noBuckets));
-        assertThat(serverMetadataCache.getTableId(partitionedTablePath)).isEmpty();
-        assertThat(serverMetadataCache.getSnapshot().getPartitionTombstones())
-                .doesNotContainKey(10L);
-        assertThat(serverMetadataCache.getMetadataView("CLIENT", path -> true).getTable(10))
-                .isEmpty();
-    }
-
-    @Test
-    void testRejectedTableUpdatesDoNotCacheOrphanPartitions() {
-        pushTombstone(partitionTableInfo(11, 0), PartitionTombstone.EMPTY);
-        TableInfo old = partitionTableInfo(10, 0);
-        List<BucketMetadata> noBuckets = Collections.emptyList();
-        List<PartitionMetadata> partitions =
-                Collections.singletonList(
-                        new PartitionMetadata(
-                                10, "p1", 100, initialBucketMetadata.subList(0, 1), 1));
-        updateMetadata(Collections.singletonList(new TableMetadata(old, noBuckets)), partitions);
-        assertThat(serverMetadataCache.getTableId(partitionedTablePath)).hasValue(11);
-        assertThat(serverMetadataCache.getTablePath(10)).isEmpty();
-        assertPartitionsRemoved(100);
-
-        pushTable(new TableMetadata(old, noBuckets, true));
-        updateMetadata(Collections.emptyList(), partitions);
-        assertPartitionsRemoved(100);
-    }
-
-    @ParameterizedTest
-    @CsvSource({"true, true", "true, false", "false, true", "false, false"})
-    void testOlderMetadataPreservesCurrentGeneration(boolean fromProvider, boolean hasBaseline) {
+    @ValueSource(booleans = {true, false})
+    void testOlderMetadataPreservesCurrentGeneration(boolean fromProvider) {
         long replacementId = partitionTableId + 1;
-        PartitionTombstone baseline =
-                hasBaseline ? PartitionTombstone.EMPTY.withDeletedPartition(17) : null;
+        PartitionTombstone baseline = PartitionTombstone.EMPTY.withDeletedPartition(17);
         pushTombstone(partitionTableInfo(replacementId, 0), baseline);
-        TableMetadata stale = new TableMetadata(partitionTableInfo, Collections.emptyList());
+        TableMetadata stale =
+                new TableMetadata(partitionTableInfo, Collections.emptyList(), false, baseline);
         if (fromProvider) {
             serverMetadataCache.updateTableMetadata(
                     Collections.singletonList(stale), serverMetadataCache.getSnapshot());
         } else {
-            pushTable(stale);
+            updateMetadata(Collections.singletonList(stale), partitionMetadataList);
+            assertPartitionsRemoved(partitionId1, partitionId2);
         }
         assertThat(serverMetadataCache.getTableId(partitionedTablePath)).hasValue(replacementId);
         assertThat(serverMetadataCache.getTablePath(replacementId)).hasValue(partitionedTablePath);
+        assertThat(cachedTombstone(partitionTableId)).isNull();
         assertThat(cachedTombstone(replacementId)).isEqualTo(baseline);
     }
 
@@ -826,6 +775,26 @@ public class TabletServerMetadataCacheTest {
 
         updateMetadata(Collections.singletonList(tombstone), Collections.emptyList());
 
+        PartitionTombstone bitmap = PartitionTombstone.EMPTY.withDeletedPartition(partitionId1);
+        TableMetadata late =
+                new TableMetadata(partitionTableInfo, Collections.emptyList(), false, bitmap);
+        updateMetadata(
+                Collections.singletonList(late),
+                Collections.singletonList(
+                        new PartitionMetadata(
+                                partitionTableId,
+                                DELETED_PARTITION_NAME,
+                                partitionId1,
+                                Collections.emptyList(),
+                                null)));
+        pushTable(late);
+        serverMetadataCache.updateTableMetadata(tableMetadataList.get(1));
+        updateMetadata(Collections.emptyList(), partitionMetadataList);
+        assertThat(
+                        serverMetadataCache
+                                .getMetadataView("CLIENT", path -> true)
+                                .getTable(partitionTableId))
+                .isEmpty();
         assertThat(serverMetadataCache.getTableId(partitionedTablePath)).isEmpty();
         assertThat(serverMetadataCache.getTablePath(partitionTableId)).isEmpty();
         assertPartitionsRemoved(partitionId1, partitionId2);

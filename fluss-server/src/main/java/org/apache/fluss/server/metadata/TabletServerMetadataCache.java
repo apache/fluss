@@ -332,7 +332,7 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                             tableProperties.remove(tableId);
                             partitionTombstones.remove(tableId);
                         } else {
-                            if (isRejectedTable(tableId, tablePath, tableIdByPath)) {
+                            if (isStaleTable(tableId, tablePath, tableIdByPath)) {
                                 rejectedTableIds.add(tableId);
                                 continue;
                             }
@@ -529,7 +529,7 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
 
                     // Get current snapshot
                     ServerMetadataSnapshot currentSnapshot = serverMetadataSnapshot;
-                    if (isRejectedTable(tableId, tablePath, currentSnapshot.getTableIdByPath())) {
+                    if (isStaleTable(tableId, tablePath, currentSnapshot.getTableIdByPath())) {
                         return;
                     }
                     // Ignore an older UpdateMetadata for this table to prevent it from
@@ -718,7 +718,7 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                 });
     }
 
-    private boolean isRejectedTable(long tableId, TablePath path, Map<TablePath, Long> tableIds) {
+    private boolean isStaleTable(long tableId, TablePath path, Map<TablePath, Long> tableIds) {
         return retiredTableIds.contains(tableId) || tableId < tableIds.getOrDefault(path, tableId);
     }
 

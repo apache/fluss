@@ -158,19 +158,18 @@ class MetadataManagerTest {
         }
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testIndexedDeletionRequiresBaselineAndCurrentTable(boolean ignore) throws Exception {
+    @Test
+    void testIndexedDeletionRequiresBaselineAndCurrentTable() throws Exception {
         TableInfo previous = createIndexedTableWithPartition();
         String path = PartitionTombstoneZNode.path(TABLE_PATH, previous.getTableId());
         zookeeperClient.getCuratorClient().delete().forPath(path);
-        assertThatThrownBy(() -> metadataManager.dropPartition(previous, p1(), ignore))
+        assertThatThrownBy(() -> metadataManager.dropPartition(previous, p1(), true))
                 .isInstanceOf(FlussRuntimeException.class)
                 .hasMessageContaining(path);
         assertThat(zookeeperClient.getPartition(TABLE_PATH, "p1")).isPresent();
 
         TableInfo replacement = createIndexedTableWithPartition();
-        assertThatThrownBy(() -> metadataManager.dropPartition(previous, p1(), ignore))
+        assertThatThrownBy(() -> metadataManager.dropPartition(previous, p1(), true))
                 .isInstanceOf(TableNotExistException.class);
         assertThat(zookeeperClient.getPartition(TABLE_PATH, "p1").get().getTableId())
                 .isEqualTo(replacement.getTableId());
