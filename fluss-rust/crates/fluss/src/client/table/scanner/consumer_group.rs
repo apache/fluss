@@ -125,7 +125,7 @@ impl LogScannerInner {
             .ok_or_else(|| invalid("Configure a consumer group before creating the scanner"))
     }
 
-    fn validate_group_buckets<'a>(
+    pub(super) fn validate_group_buckets<'a>(
         &self,
         buckets: impl IntoIterator<Item = &'a TableBucket>,
     ) -> Result<()> {
@@ -271,7 +271,6 @@ mod poll_tests {
     fn group_scanner() -> Result<Arc<LogScannerInner>> {
         let (mut scanner, _, _) = super::super::tests::scanner_fixture(false)?;
         let group = ConsumerGroup::new(
-            scanner.table_id,
             ConsumerGroupOptions::new("restore"),
             scanner.log_fetcher.conns.clone(),
             scanner.metadata.clone(),

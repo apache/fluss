@@ -176,6 +176,23 @@ All `fluss.client.scanner.*` metrics carry `database` and `table` labels (matchi
 | `async fn unsubscribe_partition(&self, partition_id: i64, bucket_id: i32) -> Result<()>`                  | Unsubscribe from a partition bucket (partitioned tables) |
 | `async fn poll(&self, timeout: Duration) -> Result<ScanRecords>`                                          | Poll for records                                         |
 
+### Scanning several tables
+
+Register table paths on one connection and manually subscribe the buckets this reader owns.
+Each nonempty poll returns records from one ready table and preserves its bucket and schema.
+
+```rust,ignore
+let mut scanner = connection.new_multi_table_scan(&[orders_path]).await?
+    .create_log_scanner()?;
+let payments_id = scanner.register_table(&payments_path).await?.table_id;
+scanner.subscribe(&TableBucket::new(payments_id, 0), 0).await?;
+let records = scanner.poll(Duration::from_secs(1)).await?;
+```
+
+Use `create_record_batch_log_scanner()` for Arrow batches. For explicit group commits and
+restore, add `with_consumer_group(options)?` before creating the scanner, then use
+`subscribe_from_committed(&buckets)` and `commit_sync().await` after processing.
+
 ## `RecordBatchLogScanner`
 
 Single-consumer: overlapping `poll` calls on handles that share state, or `poll` concurrent with `RecordBatchLogReader::next_batch`, are not supported — use one active polling/consumption call at a time per underlying scanner state. Mirrors Java's `LogScannerImpl.acquire()` guard. Debug builds surface overlapping calls via a `debug_assert!`; release builds skip the check for performance and produce skewed poll-timing metrics (`fluss.client.scanner.time_between_poll_ms`, `fluss.client.scanner.poll_idle_ratio`) if the contract is violated.
