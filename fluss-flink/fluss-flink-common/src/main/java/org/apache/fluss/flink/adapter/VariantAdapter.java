@@ -22,10 +22,16 @@ import org.apache.fluss.types.variant.Variant;
 import org.apache.flink.table.data.ArrayData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.types.DataType;
+import org.apache.flink.table.types.logical.LogicalType;
 
 /** Version-specific access to Flink's native VARIANT type. */
 public final class VariantAdapter {
     private VariantAdapter() {}
+
+    /** Returns whether the logical type is a native Variant supported by this connector. */
+    public static boolean isVariant(LogicalType logicalType) {
+        return false;
+    }
 
     /** Returns the native Flink type, preserving nullability. */
     public static DataType flinkType(boolean nullable) {

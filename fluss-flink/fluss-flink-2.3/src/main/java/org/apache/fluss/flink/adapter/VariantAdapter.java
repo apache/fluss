@@ -24,12 +24,19 @@ import org.apache.flink.table.data.ArrayData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.types.AtomicDataType;
 import org.apache.flink.table.types.DataType;
+import org.apache.flink.table.types.logical.LogicalType;
+import org.apache.flink.table.types.logical.LogicalTypeRoot;
 import org.apache.flink.table.types.logical.VariantType;
 import org.apache.flink.types.variant.BinaryVariant;
 
 /** Version-specific access to Flink's native VARIANT type. */
 public final class VariantAdapter {
     private VariantAdapter() {}
+
+    /** Returns whether the logical type is a native Variant supported by this connector. */
+    public static boolean isVariant(LogicalType logicalType) {
+        return logicalType.getTypeRoot() == LogicalTypeRoot.VARIANT;
+    }
 
     /** Returns the native Flink type, preserving nullability. */
     public static DataType flinkType(boolean nullable) {

@@ -184,9 +184,11 @@ JSON field order. It preserves the dictionary and each child's encoded bytes,
 including scalar encodings and nested values, without modifying input buffers.
 
 Fluss writes new object indexes in unsigned UTF-8 order. Reads also accept the
-UTF-16 ordering used by Flink 2.2 and 2.3, including nested objects and external
-sorted dictionaries. When returning values to Flink, the connector adapts object
-indexes where needed so Unicode field lookup works in Flink. This changes only
+UTF-16 object-index ordering used by Flink 2.2 and 2.3, including nested objects.
+Their metadata dictionaries do not set the sorted-strings flag and use linear
+lookup. Dictionaries marked as sorted must use unsigned UTF-8 order. When
+returning values to Flink, the connector adapts object indexes where needed so
+Unicode field lookup works in Flink. This changes only
 the field ID/offset order in the returned value, preserving scalar bytes and the
 stored value. These conversions preserve a value's contents and scalar encodings,
 but can change its object binary layout.

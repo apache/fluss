@@ -377,25 +377,7 @@ public final class VariantUtil {
         byte[] nameBytes = encodeUtf8(fieldName);
 
         if (sorted) {
-            int id = binarySearchFieldName(metadata, dictSize, nameBytes);
-            if (id >= 0) {
-                return id;
-            }
-            // Some external producers mark UTF-16-ordered dictionaries as sorted.
-            int low = 0;
-            int high = dictSize - 1;
-            while (low <= high) {
-                int mid = (low + high) >>> 1;
-                int comparison = metadataFieldName(metadata, mid).compareTo(fieldName);
-                if (comparison < 0) {
-                    low = mid + 1;
-                } else if (comparison > 0) {
-                    high = mid - 1;
-                } else {
-                    return mid;
-                }
-            }
-            return -1;
+            return binarySearchFieldName(metadata, dictSize, nameBytes);
         } else {
             return linearSearchFieldName(metadata, dictSize, nameBytes);
         }

@@ -17,6 +17,7 @@
 
 package org.apache.fluss.flink.utils;
 
+import org.apache.fluss.flink.adapter.VariantAdapter;
 import org.apache.fluss.types.BytesType;
 import org.apache.fluss.types.DataField;
 import org.apache.fluss.types.DataType;
@@ -171,8 +172,7 @@ class FlinkTypeToFlussType extends LogicalTypeDefaultVisitor<DataType> {
 
     @Override
     protected DataType defaultMethod(LogicalType logicalType) {
-        // Common sources also compile against Flink 1.x, which has no VARIANT enum constant.
-        if ("VARIANT".equals(logicalType.getTypeRoot().name())) {
+        if (VariantAdapter.isVariant(logicalType)) {
             return new VariantType(logicalType.isNullable());
         }
         throw new UnsupportedOperationException("Unsupported data type: " + logicalType);

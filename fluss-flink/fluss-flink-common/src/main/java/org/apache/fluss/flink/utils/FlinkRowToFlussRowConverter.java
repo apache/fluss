@@ -188,7 +188,7 @@ public class FlinkRowToFlussRowConverter implements AutoCloseable {
             case ROW:
                 return flinkField -> new FlinkAsFlussRow((RowData) flinkField);
             default:
-                if ("VARIANT".equals(flinkDataType.getTypeRoot().name())) {
+                if (VariantAdapter.isVariant(flinkDataType)) {
                     return VariantAdapter::toFluss;
                 }
                 throw new UnsupportedOperationException(
