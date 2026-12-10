@@ -17,6 +17,7 @@
 
 package org.apache.fluss.flink.sink;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.sink.serializer.RowDataSerializationSchema;
 import org.apache.fluss.flink.sink.shuffle.DistributionMode;
@@ -87,9 +88,13 @@ public class FlinkTableSink
     private final @Nullable DataLakeFormat lakeFormat;
     @Nullable private final String producerId;
 
+    private final boolean enableRetract;
+
     private boolean appliedUpdates = false;
     @Nullable private GenericRow deleteRow;
 
+    /** Creates a sink with field retraction enabled when configured. */
+    @Internal
     public FlinkTableSink(
             TablePath tablePath,
             Configuration flussConfig,
@@ -104,7 +109,8 @@ public class FlinkTableSink
             int numBucket,
             List<String> bucketKeys,
             DistributionMode distributionMode,
-            @Nullable String producerId) {
+            @Nullable String producerId,
+            boolean enableRetract) {
         this.tablePath = tablePath;
         this.flussConfig = flussConfig;
         this.tableRowType = tableRowType;
@@ -119,22 +125,30 @@ public class FlinkTableSink
         this.distributionMode = distributionMode;
         this.lakeFormat = lakeFormat;
         this.producerId = producerId;
+        this.enableRetract = enableRetract;
+        if (enableRetract && mergeEngineType != MergeEngineType.AGGREGATION) {
+            throw new ValidationException("sink.enable-retract requires an aggregation table.");
+        }
     }
 
     @Override
     public ChangelogMode getChangelogMode(ChangelogMode requestedMode) {
+        if (enableRetract && !sinkIgnoreDelete) {
+            // The planner also probes capabilities. Validate fields only on actual writes.
+            return requestedMode;
+        }
+
         if (primaryKeyIndexes.length > 0 || (streaming && sinkIgnoreDelete)) {
-            // Primary-key tables can accept row-level changes in batch mode. In streaming mode,
-            // ignore-delete sinks can also accept and drop DELETE messages.
+            // Preserve the upsert changelog requested by existing jobs, including ignore-delete.
             ChangelogMode.Builder builder = ChangelogMode.newBuilder();
             for (RowKind kind : requestedMode.getContainedKinds()) {
-                // optimize out the update_before messages
                 if (kind != RowKind.UPDATE_BEFORE) {
                     builder.addContainedKind(kind);
                 }
             }
             return builder.build();
         }
+
         return ChangelogMode.insertOnly();
     }
 
@@ -218,9 +232,12 @@ public class FlinkTableSink
                                 partitionKeys,
                                 lakeFormat,
                                 distributionMode,
-                                new RowDataSerializationSchema(false, sinkIgnoreDelete),
+                                enableRetract
+                                        ? RowDataSerializationSchema.forRetract(sinkIgnoreDelete)
+                                        : new RowDataSerializationSchema(false, sinkIgnoreDelete),
                                 enableUndoRecovery,
-                                producerId)
+                                producerId,
+                                enableRetract)
                         : new FlinkSink.AppendSinkWriterBuilder<>(
                                 tablePath,
                                 flussConfig,
@@ -260,7 +277,8 @@ public class FlinkTableSink
                         numBucket,
                         bucketKeys,
                         distributionMode,
-                        producerId);
+                        producerId,
+                        enableRetract);
         sink.appliedUpdates = appliedUpdates;
         sink.deleteRow = deleteRow;
         return sink;

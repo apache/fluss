@@ -19,6 +19,7 @@ package org.apache.fluss.server.kv.rowmerger;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.TableConfig;
+import org.apache.fluss.exception.InvalidKvMutationException;
 import org.apache.fluss.metadata.DeleteBehavior;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.MergeEngineType;
@@ -33,6 +34,11 @@ import java.util.Optional;
 /** A merging interface defines how to merge a new row with existing row. */
 public interface RowMerger {
 
+    /** Error returned when a merge engine has no contribution removal semantics. */
+    static InvalidKvMutationException unsupportedRetract() {
+        return new InvalidKvMutationException("RETRACT requires an aggregation merge engine.");
+    }
+
     /**
      * Merge the old value with the new value.
      *
@@ -42,6 +48,13 @@ public interface RowMerger {
      *     happens to the row (no update, no delete).
      */
     BinaryValue merge(@Nullable BinaryValue oldValue, BinaryValue newValue);
+
+    /**
+     * Retract the input contribution. An unchanged result returns {@code oldValue} itself.
+     *
+     * @throws InvalidKvMutationException if this merge engine cannot retract
+     */
+    BinaryValue retract(@Nullable BinaryValue oldValue, BinaryValue retractValue);
 
     /**
      * Merge the old row with a delete row.

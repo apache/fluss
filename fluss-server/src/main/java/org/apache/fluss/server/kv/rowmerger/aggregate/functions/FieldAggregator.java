@@ -22,6 +22,7 @@ package org.apache.fluss.server.kv.rowmerger.aggregate.functions;
  * Software Foundation (ASF) under the Apache License, Version 2.0. See the NOTICE file distributed with this work for
  * additional information regarding copyright ownership. */
 
+import org.apache.fluss.exception.InvalidKvMutationException;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypeRoot;
 
@@ -67,6 +68,23 @@ public abstract class FieldAggregator implements Serializable {
      */
     public boolean requiresAggOnFirstWrite() {
         return false;
+    }
+
+    /**
+     * Retracts a previously aggregated value from the accumulator. By default throws {@link
+     * UnsupportedOperationException}. Subclasses that support retraction should override.
+     */
+    public Object retract(Object accumulator, Object retractField) {
+        throw new UnsupportedOperationException(
+                String.format(
+                        "Aggregate function '%s' does not support retraction.",
+                        this.getClass().getSimpleName()));
+    }
+
+    /** Validates whether this field may participate in a retract. */
+    public void validateRetract(String columnName, DataType targetType, DataType inputType) {
+        throw new InvalidKvMutationException(
+                String.format("Column '%s' does not support RETRACT.", columnName));
     }
 
     /** Resets the aggregator to a clean start state. */

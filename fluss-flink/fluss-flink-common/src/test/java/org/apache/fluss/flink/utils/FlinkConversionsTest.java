@@ -576,6 +576,7 @@ public class FlinkConversionsTest {
         Map<String, String> options = new HashMap<>();
         options.put("table.merge-engine", "aggregation");
         options.put("fields.sum_val.agg", "sum");
+        options.put("fields.sum_val.ignore-retract", "true");
         options.put("fields.tags.agg", "listagg");
         options.put("fields.tags.listagg.delimiter", "|");
 
@@ -589,6 +590,10 @@ public class FlinkConversionsTest {
         // Flink → Fluss
         TableDescriptor flussTable =
                 FlinkConversions.toFlussTable(new ResolvedCatalogTable(flinkTable, schema));
+        assertThat(flussTable.getSchema().getAggFunction("sum_val").get().isIgnoreRetract())
+                .isTrue();
+        assertThat(flussTable.getCustomProperties())
+                .doesNotContainKey("fields.sum_val.ignore-retract");
 
         // Fluss → Flink
         TablePath tablePath = TablePath.of("db", "table");
@@ -606,6 +611,49 @@ public class FlinkConversionsTest {
 
         // Verify aggregation functions are preserved
         assertThat(convertedFlinkTable.getOptions()).containsAllEntriesOf(options);
+    }
+
+    @Test
+    void testIgnoreRetractRequiresKnownAggregationColumn() {
+        ResolvedSchema schema =
+                new ResolvedSchema(
+                        Arrays.asList(
+                                Column.physical("id", org.apache.flink.table.api.DataTypes.INT()),
+                                Column.physical(
+                                        "amount", org.apache.flink.table.api.DataTypes.INT())),
+                        Collections.emptyList(),
+                        UniqueConstraint.primaryKey("PK_id", Collections.singletonList("id")));
+        Map<String, String> options = new HashMap<>();
+        options.put("table.merge-engine", "aggregation");
+        options.put("fields.missing.ignore-retract", "true");
+        assertThatThrownBy(() -> toFlussTableWithOptions(schema, options))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("fields.missing.ignore-retract");
+
+        options.remove("fields.missing.ignore-retract");
+        options.put("fields.amount.ignore-retract", "true");
+        options.remove("table.merge-engine");
+        assertThatThrownBy(() -> toFlussTableWithOptions(schema, options))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("fields.amount.ignore-retract");
+
+        options.put("table.merge-engine", "aggregation");
+        options.remove("fields.amount.ignore-retract");
+        options.put("fields.id.ignore-retract", "true");
+        assertThatThrownBy(() -> toFlussTableWithOptions(schema, options))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("id");
+    }
+
+    private static TableDescriptor toFlussTableWithOptions(
+            ResolvedSchema schema, Map<String, String> options) {
+        CatalogTable table =
+                CatalogTable.of(
+                        Schema.newBuilder().fromResolvedSchema(schema).build(),
+                        null,
+                        Collections.emptyList(),
+                        options);
+        return FlinkConversions.toFlussTable(new ResolvedCatalogTable(table, schema));
     }
 
     /**

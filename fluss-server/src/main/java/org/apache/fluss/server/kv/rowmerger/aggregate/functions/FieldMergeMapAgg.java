@@ -27,12 +27,15 @@ import org.apache.fluss.row.GenericMap;
 import org.apache.fluss.row.InternalArray;
 import org.apache.fluss.row.InternalMap;
 import org.apache.fluss.row.columnar.ColumnarMap;
+import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypeRoot;
 import org.apache.fluss.types.MapType;
 import org.apache.fluss.utils.ByteArrayWrapper;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 
 /** Merge two maps. */
 public class FieldMergeMapAgg extends FieldAggregator {
@@ -78,6 +81,56 @@ public class FieldMergeMapAgg extends FieldAggregator {
             putToMap(resultMap, accumulatorMap);
             putToMap(resultMap, inputMap);
         }
+        return toInternalMap(resultMap);
+    }
+
+    @Override
+    public void validateRetract(String columnName, DataType targetType, DataType inputType) {}
+
+    /**
+     * Removes entries by the supplied keys regardless of their values. Overwritten values are not
+     * restored, and a retract received before its contribution is not remembered.
+     */
+    @Override
+    public Object retract(Object accumulator, Object retractField) {
+        if (accumulator == null || retractField == null) {
+            return accumulator;
+        }
+        InternalMap input = (InternalMap) retractField;
+        if (input.size() == 0) {
+            return accumulator;
+        }
+        Set<Object> retractKeys = new HashSet<>();
+        InternalArray inputKeys = input.keyArray();
+        for (int i = 0; i < input.size(); i++) {
+            retractKeys.add(readMapKey(inputKeys, i));
+        }
+        InternalMap accumulated = (InternalMap) accumulator;
+        InternalArray keys = accumulated.keyArray();
+        InternalArray values = accumulated.valueArray();
+        Map<Object, Object> result = null;
+        for (int i = 0; i < accumulated.size(); i++) {
+            Object mapKey = readMapKey(keys, i);
+            if (retractKeys.contains(mapKey)) {
+                if (result == null) {
+                    result = new HashMap<>();
+                    for (int j = 0; j < i; j++) {
+                        result.put(readMapKey(keys, j), valueGetter.getElementOrNull(values, j));
+                    }
+                }
+            } else if (result != null) {
+                result.put(mapKey, valueGetter.getElementOrNull(values, i));
+            }
+        }
+        return result == null ? accumulator : toInternalMap(result);
+    }
+
+    private Object readMapKey(InternalArray keys, int index) {
+        Object key = keyGetter.getElementOrNull(keys, index);
+        return binaryKeys ? new ByteArrayWrapper((byte[]) key) : key;
+    }
+
+    private InternalMap toInternalMap(Map<Object, Object> resultMap) {
         if (binaryKeys) {
             Object[] keys = new Object[resultMap.size()];
             Object[] values = new Object[resultMap.size()];

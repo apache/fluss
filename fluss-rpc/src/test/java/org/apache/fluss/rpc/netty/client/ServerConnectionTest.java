@@ -26,6 +26,8 @@ import org.apache.fluss.exception.DisconnectException;
 import org.apache.fluss.exception.InvalidServerTypeException;
 import org.apache.fluss.exception.RetriableAuthenticationException;
 import org.apache.fluss.exception.UnsupportedVersionException;
+import org.apache.fluss.memory.UnmanagedPagedOutputView;
+import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metrics.Gauge;
 import org.apache.fluss.metrics.Metric;
 import org.apache.fluss.metrics.MetricType;
@@ -33,6 +35,8 @@ import org.apache.fluss.metrics.groups.AbstractMetricGroup;
 import org.apache.fluss.metrics.groups.MetricGroup;
 import org.apache.fluss.metrics.registry.NOPMetricRegistry;
 import org.apache.fluss.metrics.util.NOPMetricsGroup;
+import org.apache.fluss.record.KvRecordBatchBuilder;
+import org.apache.fluss.record.bytesview.BytesView;
 import org.apache.fluss.rpc.TestingGatewayService;
 import org.apache.fluss.rpc.TestingTabletGatewayService;
 import org.apache.fluss.rpc.messages.AlterTableRequest;
@@ -666,6 +670,94 @@ public class ServerConnectionTest {
                     .containsExactly("name");
         } finally {
             connection.close().get();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(shorts = {0, 1, 2, 3, 4})
+    void testKvRecordFormatVersionNegotiation(short version) throws Exception {
+        nettyServer.close();
+        VersionedWriteGatewayService gateway = new VersionedWriteGatewayService(version);
+        buildNettyServer(gateway);
+        ServerConnection connection =
+                new ServerConnection(
+                        bootstrap,
+                        serverNode,
+                        TestingClientMetricGroup.newInstance(),
+                        clientAuthenticator,
+                        null,
+                        null,
+                        null,
+                        (con, ignore) -> {});
+        try {
+            connection.send(ApiKeys.PUT_KV, recordFormatRequest(false)).get(10, TimeUnit.SECONDS);
+            assertThat(gateway.writes.get()).isEqualTo(1);
+            PutKvRequest mixed = recordFormatRequest(false);
+            mixed.addBucketsReq().setBucketId(1).setRecordsBytesView(recordBytes(true));
+            if (version < 4) {
+                assertThatThrownBy(
+                                () ->
+                                        connection
+                                                .send(ApiKeys.PUT_KV, mixed)
+                                                .get(10, TimeUnit.SECONDS))
+                        .rootCause()
+                        .isInstanceOf(UnsupportedVersionException.class);
+                assertThat(gateway.writes.get()).isEqualTo(1);
+            } else {
+                connection.send(ApiKeys.PUT_KV, mixed).get(10, TimeUnit.SECONDS);
+                assertThat(gateway.writes.get()).isEqualTo(2);
+            }
+            connection.send(ApiKeys.PUT_KV, recordFormatRequest(false)).get(10, TimeUnit.SECONDS);
+            assertThat(gateway.writes.get()).isEqualTo(version < 4 ? 2 : 3);
+        } finally {
+            connection.close().get();
+        }
+    }
+
+    private static PutKvRequest recordFormatRequest(boolean hasMutationType) throws Exception {
+        PutKvRequest request = new PutKvRequest().setTableId(1L).setAcks(1).setTimeoutMs(10_000);
+        request.addBucketsReq().setBucketId(0).setRecordsBytesView(recordBytes(hasMutationType));
+        return request;
+    }
+
+    private static BytesView recordBytes(boolean hasMutationType) throws Exception {
+        try (KvRecordBatchBuilder builder =
+                KvRecordBatchBuilder.builder(
+                        1,
+                        1024,
+                        new UnmanagedPagedOutputView(256),
+                        KvFormat.COMPACTED,
+                        hasMutationType)) {
+            return builder.build();
+        }
+    }
+
+    private static class VersionedWriteGatewayService extends TestingTabletGatewayService {
+        private final short version;
+        private final AtomicInteger writes = new AtomicInteger();
+
+        private VersionedWriteGatewayService(short version) {
+            this.version = version;
+        }
+
+        @Override
+        public CompletableFuture<ApiVersionsResponse> apiVersions(ApiVersionsRequest request) {
+            return super.apiVersions(request)
+                    .thenApply(
+                            response -> {
+                                for (PbApiVersion api : response.getApiVersionsList()) {
+                                    if (api.getApiKey() == ApiKeys.PUT_KV.id) {
+                                        api.setMaxVersion(version);
+                                    }
+                                }
+                                return response;
+                            });
+        }
+
+        @Override
+        public CompletableFuture<PutKvResponse> putKv(PutKvRequest request) {
+            writes.incrementAndGet();
+            return CompletableFuture.completedFuture(new PutKvResponse());
         }
     }
 

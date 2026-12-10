@@ -160,6 +160,26 @@ public class VarLengthUtils {
         return readUnsignedVarInt(new MemorySegmentInputView(segment, position));
     }
 
+    /** Reads a canonical nonnegative unsigned varint within the supplied segment boundary. */
+    public static int readUnsignedVarInt(MemorySegment segment, int position, int limit) {
+        if (position < 0 || limit > segment.size() || position >= limit) {
+            throw new IllegalArgumentException("Invalid unsigned varint boundary.");
+        }
+        long value = 0;
+        for (int shift = 0; shift < Integer.SIZE && position < limit; shift += 7) {
+            int octet = segment.get(position++) & 0xff;
+            value |= (long) (octet & 0x7f) << shift;
+            if ((octet & 0x80) == 0) {
+                if (value > Integer.MAX_VALUE
+                        || sizeOfUnsignedVarInt((int) value) != shift / 7 + 1) {
+                    throw new IllegalArgumentException("Invalid unsigned varint encoding.");
+                }
+                return (int) value;
+            }
+        }
+        throw new IllegalArgumentException("Truncated or oversized unsigned varint.");
+    }
+
     /**
      * Read a long stored in variable-length format using zig-zag decoding.
      *

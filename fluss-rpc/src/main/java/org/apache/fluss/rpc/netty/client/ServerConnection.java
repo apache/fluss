@@ -84,6 +84,7 @@ import java.util.function.Supplier;
 
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasHistoricalProduce;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasHistoricalPut;
+import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasKvMutationType;
 import static org.apache.fluss.utils.IOUtils.closeQuietly;
 
 /** Connection to a Netty server used by the {@link NettyClient}. */
@@ -479,6 +480,18 @@ final class ServerConnection {
                             + '.');
         }
 
+        if (apiKey == ApiKeys.PUT_KV
+                && version < ApiKeys.PUT_KV_MUTATION_TYPE_VERSION
+                && hasKvMutationType((PutKvRequest) rawRequest)) {
+            throw new UnsupportedVersionException(
+                    "KV records with mutation types require PUT_KV version "
+                            + ApiKeys.PUT_KV_MUTATION_TYPE_VERSION
+                            + " or newer, but server "
+                            + node
+                            + " negotiated version "
+                            + version
+                            + '.');
+        }
         if (apiKey == ApiKeys.PRODUCE_LOG && version < HISTORICAL_PRODUCE_LOG_MIN_VERSION) {
             ProduceLogRequest produceLogRequest = (ProduceLogRequest) rawRequest;
             if (hasHistoricalProduce(produceLogRequest)) {

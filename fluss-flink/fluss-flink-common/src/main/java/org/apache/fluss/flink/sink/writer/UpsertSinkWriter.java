@@ -17,7 +17,9 @@
 
 package org.apache.fluss.flink.sink.writer;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.client.table.writer.DeleteResult;
+import org.apache.fluss.client.table.writer.RetractResult;
 import org.apache.fluss.client.table.writer.TableWriter;
 import org.apache.fluss.client.table.writer.Upsert;
 import org.apache.fluss.client.table.writer.UpsertResult;
@@ -26,6 +28,7 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.row.OperationType;
 import org.apache.fluss.flink.sink.serializer.FlussSerializationSchema;
 import org.apache.fluss.flink.sink.undo.ProducerOffsetReporter;
+import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
 
@@ -37,8 +40,10 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Function;
+import java.util.function.ToLongFunction;
 
-/** An upsert sink writer or fluss primary key table. */
+/** Writes updates to a Fluss primary key table. */
 public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
 
     private transient UpsertWriter upsertWriter;
@@ -53,18 +58,11 @@ public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
      */
     @Nullable private final ProducerOffsetReporter offsetReporter;
 
-    /**
-     * Creates a new UpsertSinkWriter with ProducerOffsetReporter for UndoRecoveryOperator
-     * integration.
-     *
-     * @param tablePath the path of the table to write to
-     * @param flussConfig the Fluss configuration
-     * @param tableRowType the row type of the table
-     * @param targetColumnIndexes optional column indexes for partial updates
-     * @param mailboxExecutor the mailbox executor for async operations
-     * @param flussSerializationSchema the serialization schema for input records
-     * @param offsetReporter optional reporter for reporting offsets to upstream operator
-     */
+    /** Whether the sink opted in to RETRACT operations. */
+    private final boolean retractEnabled;
+
+    /** Creates a writer with the supplied retract capability. */
+    @Internal
     public UpsertSinkWriter(
             TablePath tablePath,
             Configuration flussConfig,
@@ -72,7 +70,8 @@ public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
             @Nullable int[] targetColumnIndexes,
             MailboxExecutor mailboxExecutor,
             FlussSerializationSchema<InputT> flussSerializationSchema,
-            @Nullable ProducerOffsetReporter offsetReporter) {
+            @Nullable ProducerOffsetReporter offsetReporter,
+            boolean retractEnabled) {
         super(
                 tablePath,
                 flussConfig,
@@ -81,49 +80,84 @@ public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
                 mailboxExecutor,
                 flussSerializationSchema);
         this.offsetReporter = offsetReporter;
+        this.retractEnabled = retractEnabled;
     }
 
     @Override
     public void initialize(SinkWriterMetricGroup metricGroup) {
         super.initialize(metricGroup);
         Upsert upsert = table.newUpsert();
-        if (targetColumnIndexes != null) {
-            upsert = upsert.partialUpdate(targetColumnIndexes);
+        int[] effectiveTargetColumns = resolveTargetColumns();
+        if (effectiveTargetColumns != null) {
+            upsert = upsert.partialUpdate(effectiveTargetColumns);
+        }
+        if (retractEnabled) {
+            upsert = upsert.enableRetract();
         }
         upsertWriter = upsert.createWriter();
         LOG.info("Finished opening Fluss {}.", this.getClass().getSimpleName());
     }
 
+    private @Nullable int[] resolveTargetColumns() {
+        if (targetColumnIndexes != null || !retractEnabled) {
+            return targetColumnIndexes;
+        }
+        org.apache.fluss.types.RowType latestRowType = table.getTableInfo().getRowType();
+        if (tableRowType.getFieldCount() >= latestRowType.getFieldCount()) {
+            return null;
+        }
+        int[] columns = new int[tableRowType.getFieldCount()];
+        for (int i = 0; i < columns.length; i++) {
+            String name = tableRowType.getFieldNames().get(i);
+            columns[i] = latestRowType.getFieldIndex(name);
+            if (columns[i] < 0) {
+                throw new IllegalStateException(
+                        "Planned column is absent from Fluss table: " + name);
+            }
+        }
+        return columns;
+    }
+
     @Override
     CompletableFuture<?> writeRow(OperationType opType, InternalRow internalRow) {
-        if (opType == OperationType.UPSERT) {
-            CompletableFuture<UpsertResult> future = upsertWriter.upsert(internalRow);
-            // Report offset to upstream UndoRecoveryOperator if reporter provided
-            if (offsetReporter != null) {
-                return future.thenAccept(
-                        result -> {
-                            if (result.getBucket() != null && result.getLogEndOffset() >= 0) {
-                                offsetReporter.reportOffset(
-                                        result.getBucket(), result.getLogEndOffset());
-                            }
-                        });
+        if (opType == OperationType.RETRACT) {
+            if (!retractEnabled) {
+                throw new UnsupportedOperationException(
+                        "Received RETRACT operation without sink.enable-retract enabled.");
             }
-            return future;
+            CompletableFuture<RetractResult> future = upsertWriter.retract(internalRow);
+            return reportOffset(future, RetractResult::getBucket, RetractResult::getLogEndOffset);
+        } else if (opType == OperationType.UPSERT) {
+            CompletableFuture<UpsertResult> future = upsertWriter.upsert(internalRow);
+            return reportOffset(future, UpsertResult::getBucket, UpsertResult::getLogEndOffset);
         } else if (opType == OperationType.DELETE) {
             CompletableFuture<DeleteResult> future = upsertWriter.delete(internalRow);
-            // Report offset to upstream UndoRecoveryOperator if reporter provided
-            if (offsetReporter != null) {
-                return future.thenAccept(
-                        result -> {
-                            if (result.getBucket() != null && result.getLogEndOffset() >= 0) {
-                                offsetReporter.reportOffset(
-                                        result.getBucket(), result.getLogEndOffset());
-                            }
-                        });
-            }
-            return future;
+            return reportOffset(future, DeleteResult::getBucket, DeleteResult::getLogEndOffset);
         } else {
             throw new UnsupportedOperationException("Unsupported operation type: " + opType);
+        }
+    }
+
+    private <T> CompletableFuture<?> reportOffset(
+            CompletableFuture<T> future,
+            Function<T, TableBucket> bucket,
+            ToLongFunction<T> logEndOffset) {
+        if (offsetReporter == null) {
+            return future;
+        }
+        return future.thenAccept(
+                result ->
+                        reportOffsetIfAvailable(
+                                bucket.apply(result), logEndOffset.applyAsLong(result)));
+    }
+
+    /**
+     * Reports the offset to the upstream UndoRecoveryOperator if the bucket and offset are
+     * available.
+     */
+    private void reportOffsetIfAvailable(@Nullable TableBucket bucket, long logEndOffset) {
+        if (offsetReporter != null && bucket != null && logEndOffset >= 0) {
+            offsetReporter.reportOffset(bucket, logEndOffset);
         }
     }
 

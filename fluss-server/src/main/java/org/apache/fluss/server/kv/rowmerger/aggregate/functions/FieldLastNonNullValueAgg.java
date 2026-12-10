@@ -22,6 +22,7 @@ package org.apache.fluss.server.kv.rowmerger.aggregate.functions;
  * Software Foundation (ASF) under the Apache License, Version 2.0. See the NOTICE file distributed with this work for
  * additional information regarding copyright ownership. */
 
+import org.apache.fluss.exception.InvalidKvMutationException;
 import org.apache.fluss.types.DataType;
 
 /**
@@ -39,5 +40,26 @@ public class FieldLastNonNullValueAgg extends FieldAggregator {
     @Override
     public Object agg(Object accumulator, Object inputField) {
         return (inputField == null) ? accumulator : inputField;
+    }
+
+    @Override
+    public void validateRetract(String columnName, DataType targetType, DataType inputType) {
+        if (!targetType.isNullable() && !inputType.isNullable()) {
+            throw new InvalidKvMutationException(
+                    "Cannot retract field '"
+                            + columnName
+                            + "': the result is NULL for a NOT NULL column.");
+        }
+    }
+
+    /**
+     * Retracts by clearing the accumulator to {@code null} when {@code retractField} is non-null.
+     * If {@code retractField} is null, the accumulator is unchanged (consistent with the forward
+     * path which ignores null inputs). This follows Paimon's field rule and does not restore an
+     * earlier value or require the retract input to match the accumulator.
+     */
+    @Override
+    public Object retract(Object accumulator, Object retractField) {
+        return retractField != null ? null : accumulator;
     }
 }

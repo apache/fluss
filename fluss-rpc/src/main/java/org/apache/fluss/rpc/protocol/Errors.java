@@ -51,6 +51,7 @@ import org.apache.fluss.exception.InvalidConfigException;
 import org.apache.fluss.exception.InvalidConsumerGroupIdException;
 import org.apache.fluss.exception.InvalidCoordinatorException;
 import org.apache.fluss.exception.InvalidDatabaseException;
+import org.apache.fluss.exception.InvalidKvMutationException;
 import org.apache.fluss.exception.InvalidPartitionException;
 import org.apache.fluss.exception.InvalidProducerIdException;
 import org.apache.fluss.exception.InvalidReplicationFactorException;
@@ -346,7 +347,8 @@ public enum Errors {
     BULK_LOAD_INCOMPLETE(
             87, "BulkLoad transaction is incomplete.", BulkLoadIncompleteException::new),
     LOOKUP_LIMIT_EXCEEDED(
-            88, "The lookup candidate limit was exceeded.", LookupLimitExceededException::new);
+            88, "The lookup candidate limit was exceeded.", LookupLimitExceededException::new),
+    INVALID_KV_MUTATION(89, "The KV mutation is invalid.", InvalidKvMutationException::new);
 
     private static final Logger LOG = LoggerFactory.getLogger(Errors.class);
 

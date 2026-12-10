@@ -27,6 +27,7 @@ import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.RowEncoder;
 import org.apache.fluss.server.kv.rowmerger.aggregate.factory.FieldAggregatorFactory;
 import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldAggregator;
+import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldIgnoreRetractAgg;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.RowType;
 
@@ -272,6 +273,9 @@ public class AggregationContext {
                                 type));
             }
             aggregators[i] = factory.create(fieldType, aggFunc);
+            if (!primaryKeys.contains(fieldName) && aggFunc.isIgnoreRetract()) {
+                aggregators[i] = new FieldIgnoreRetractAgg(aggregators[i]);
+            }
         }
 
         return aggregators;

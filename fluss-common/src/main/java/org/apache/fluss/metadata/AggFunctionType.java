@@ -28,6 +28,7 @@ import java.util.Locale;
 import java.util.Set;
 
 import static org.apache.fluss.metadata.AggFunctions.PARAM_DELIMITER;
+import static org.apache.fluss.metadata.AggFunctions.PARAM_IGNORE_RETRACT;
 import static org.apache.fluss.metadata.AggFunctions.PARAM_SIZE;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
@@ -114,20 +115,25 @@ public enum AggFunctionType {
      * @return an immutable set of parameter names
      */
     public Set<String> getSupportedParameters() {
+        Set<String> supported = new HashSet<>();
+        supported.add(PARAM_IGNORE_RETRACT);
         switch (this) {
             case LISTAGG:
             case STRING_AGG:
                 // LISTAGG and STRING_AGG support optional "delimiter" parameter
-                return Collections.singleton(PARAM_DELIMITER);
+                supported.add(PARAM_DELIMITER);
+                break;
             case COLLECT:
-                return Collections.singleton(PARAM_DISTINCT);
+                supported.add(PARAM_DISTINCT);
+                break;
             case LAST_N:
-                return Collections.unmodifiableSet(
-                        new HashSet<>(Arrays.asList(PARAM_SIZE, PARAM_DISTINCT)));
+                supported.add(PARAM_SIZE);
+                supported.add(PARAM_DISTINCT);
+                break;
             default:
-                // All other functions do not accept parameters
-                return Collections.emptySet();
+                break;
         }
+        return Collections.unmodifiableSet(supported);
     }
 
     /**
@@ -208,6 +214,18 @@ public enum AggFunctionType {
                             getSupportedParameters().isEmpty()
                                     ? "none"
                                     : getSupportedParameters()));
+        }
+
+        if (PARAM_IGNORE_RETRACT.equals(parameterName)) {
+            if (parameterValue == null
+                    || (!parameterValue.equalsIgnoreCase("true")
+                            && !parameterValue.equalsIgnoreCase("false"))) {
+                throw new IllegalArgumentException(
+                        String.format(
+                                "Parameter '%s' for aggregation function '%s' must be 'true' or 'false'",
+                                parameterName, this));
+            }
+            return;
         }
 
         // Validate parameter value based on function type and parameter name

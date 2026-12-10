@@ -17,6 +17,7 @@
 
 package org.apache.fluss.flink.sink.serializer;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.flink.row.FlinkAsFlussRow;
 import org.apache.fluss.flink.row.OperationType;
 import org.apache.fluss.flink.row.RowWithOp;
@@ -87,6 +88,8 @@ public class RowDataSerializationSchema implements FlussSerializationSchema<RowD
     /** Whether to ignore DELETE and UPDATE_BEFORE operations. */
     private final boolean ignoreDelete;
 
+    private final boolean retractEnabled;
+
     /**
      * The converter used to transform Flink {@link RowData} to Fluss {@link InternalRow}.
      * Initialized in {@link #open(InitializationContext)}.
@@ -119,8 +122,20 @@ public class RowDataSerializationSchema implements FlussSerializationSchema<RowD
      * @param ignoreDelete whether to ignore DELETE and UPDATE_BEFORE operations
      */
     public RowDataSerializationSchema(boolean isAppendOnly, boolean ignoreDelete) {
+        this(isAppendOnly, ignoreDelete, false);
+    }
+
+    /** Creates a serializer that maps DELETE and UPDATE_BEFORE to field retractions. */
+    @Internal
+    public static RowDataSerializationSchema forRetract(boolean ignoreDelete) {
+        return new RowDataSerializationSchema(false, ignoreDelete, true);
+    }
+
+    private RowDataSerializationSchema(
+            boolean isAppendOnly, boolean ignoreDelete, boolean retractEnabled) {
         this.isAppendOnly = isAppendOnly;
         this.ignoreDelete = ignoreDelete;
+        this.retractEnabled = retractEnabled;
     }
 
     /**
@@ -206,7 +221,7 @@ public class RowDataSerializationSchema implements FlussSerializationSchema<RowD
                     return OperationType.UPSERT;
                 case DELETE:
                 case UPDATE_BEFORE:
-                    return OperationType.DELETE;
+                    return retractEnabled ? OperationType.RETRACT : OperationType.DELETE;
                 default:
                     throw new UnsupportedOperationException("Unsupported row kind: " + rowKind);
             }

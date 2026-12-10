@@ -17,12 +17,16 @@
 
 package org.apache.fluss.record;
 
+import org.apache.fluss.exception.InvalidKvMutationException;
+import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.memory.UnmanagedPagedOutputView;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.row.TestInternalRowGenerator;
 import org.apache.fluss.row.compacted.CompactedRow;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -31,6 +35,7 @@ import static org.apache.fluss.record.TestData.DATA1_ROW_TYPE;
 import static org.apache.fluss.record.TestData.DATA1_SCHEMA;
 import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link DefaultKvRecordBatch}. */
 class DefaultKvRecordBatchTest extends KvTestBase {
@@ -64,6 +69,7 @@ class DefaultKvRecordBatchTest extends KvTestBase {
         assertThat(kvRecords.magic()).isEqualTo(magic);
         assertThat(kvRecords.isValid()).isTrue();
         assertThat(kvRecords.schemaId()).isEqualTo(schemaId);
+        assertThat(kvRecords.hasMutationType()).isFalse();
 
         // verify record.
         int i = 0;
@@ -73,10 +79,75 @@ class DefaultKvRecordBatchTest extends KvTestBase {
                                 KvFormat.COMPACTED, new TestingSchemaGetter(1, DATA1_SCHEMA)))) {
             assertThat(keyToBytes(record)).isEqualTo(keys.get(i));
             assertThat(record.getRow()).isEqualTo(rows.get(i));
+            assertThat(record.getMutationType())
+                    .isEqualTo(rows.get(i) == null ? MutationType.DELETE : MutationType.UPSERT);
             i++;
         }
+        assertThat(i).isEqualTo(recordNumber);
 
         builder.close();
+    }
+
+    @Test
+    void testBatchWithMixedMutationTypes() throws Exception {
+        try (KvRecordBatchBuilder builder =
+                KvRecordBatchBuilder.builder(
+                        schemaId,
+                        Integer.MAX_VALUE,
+                        new UnmanagedPagedOutputView(100),
+                        KvFormat.COMPACTED,
+                        true)) {
+            CompactedRow[] rows = {
+                compactedRow(DATA1_SCHEMA.getRowType(), new Object[] {10, "upsert"}),
+                null,
+                compactedRow(DATA1_SCHEMA.getRowType(), new Object[] {20, "retract"})
+            };
+            MutationType[] operations = {
+                MutationType.UPSERT, MutationType.DELETE, MutationType.RETRACT
+            };
+            for (int i = 0; i < operations.length; i++) {
+                builder.append(operations[i], new byte[] {(byte) i}, rows[i]);
+            }
+            DefaultKvRecordBatch batch = DefaultKvRecordBatch.pointToBytesView(builder.build());
+            batch.ensureValid();
+            assertThat(batch.hasMutationType()).isTrue();
+            assertThat(batch.getRecordCount()).isEqualTo(operations.length);
+            KvRecordReadContext context =
+                    KvRecordReadContext.createReadContext(
+                            KvFormat.COMPACTED, new TestingSchemaGetter(1, DATA1_SCHEMA));
+            int i = 0;
+            for (KvRecord record : batch.records(context)) {
+                byte[] key = {(byte) i};
+                CompactedRow expectedRow = rows[i];
+                assertThat(keyToBytes(record)).isEqualTo(key);
+                assertThat(record.getRow()).isEqualTo(expectedRow);
+                assertThat(record.getMutationType()).isEqualTo(operations[i]);
+                assertThat(record.getMutationType().getValue()).isEqualTo((byte) i);
+                assertThat(record.getSizeInBytes())
+                        .isEqualTo(DefaultKvRecord.sizeOf(key, expectedRow) + 1);
+                i++;
+            }
+            assertThat(i).isEqualTo(operations.length);
+        }
+        assertThatThrownBy(() -> MutationType.fromValue((byte) 3))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"20, 1", "3, 2", "2, 128"})
+    void testTypedRecordRejectsOutOfBoundsLengths(int bodyLength, int keyLength) {
+        MemorySegment segment = MemorySegment.allocateHeapMemory(7);
+        segment.putInt(0, bodyLength);
+        segment.put(4, MutationType.DELETE.getValue());
+        segment.put(5, (byte) keyLength);
+        KvRecordReadContext context =
+                KvRecordReadContext.createReadContext(
+                        KvFormat.COMPACTED, new TestingSchemaGetter(1, DATA1_SCHEMA));
+        assertThatThrownBy(
+                        () ->
+                                DefaultKvRecord.readFromWithMutationType(
+                                        segment, 0, segment.size(), schemaId, context))
+                .isInstanceOf(InvalidKvMutationException.class);
     }
 
     @Test

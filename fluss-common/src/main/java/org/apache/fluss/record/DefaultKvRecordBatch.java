@@ -17,6 +17,7 @@
 
 package org.apache.fluss.record;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.exception.CorruptMessageException;
@@ -49,15 +50,15 @@ import java.util.NoSuchElementException;
  * </ul>
  *
  * <p>The CRC covers the data from the schemaId to the end of the batch (i.e. all the bytes that
- * follow the CRC). It is located after the magic byte, which means that servers must parse the
- * magic byte before deciding how to interpret the bytes between the batch length and the magic
- * byte. The CRC-32C (Castagnoli) polynomial is used for the computation.
+ * follow the CRC), including the attributes that select optional record fields. PUT_KV version
+ * negotiation prevents sending batches with mutation types to servers that cannot decode them. The
+ * CRC-32C (Castagnoli) polynomial is used for the computation.
  *
  * <p>The current attributes are given below:
  *
  * <pre>
  * -----------------------------------------------------------------------------------------------
- * | Unused (0-8)
+ * | Unused (1-7) | Has MutationType (0)
  * -----------------------------------------------------------------------------------------------
  * </pre>
  *
@@ -85,6 +86,9 @@ public class DefaultKvRecordBatch implements KvRecordBatch {
     public static final int RECORDS_COUNT_OFFSET = BATCH_SEQUENCE_OFFSET + BATCH_SEQUENCE_LENGTH;
     static final int RECORDS_OFFSET = RECORDS_COUNT_OFFSET + RECORDS_COUNT_LENGTH;
     public static final int RECORD_BATCH_HEADER_SIZE = RECORDS_OFFSET;
+
+    /** Attribute flag indicating that each record carries a mutation type byte. */
+    static final byte HAS_MUTATION_TYPE_FLAG = 0x01;
 
     public static final int KV_OVERHEAD = LENGTH_OFFSET + LENGTH_LENGTH;
 
@@ -157,6 +161,21 @@ public class DefaultKvRecordBatch implements KvRecordBatch {
         return segment.getInt(position + RECORDS_COUNT_OFFSET);
     }
 
+    @Internal
+    @Override
+    public boolean hasMutationType() {
+        return (segment.get(position + ATTRIBUTES_OFFSET) & HAS_MUTATION_TYPE_FLAG) != 0;
+    }
+
+    /**
+     * Reads the mutation type flag from a batch header at the buffer's current position without
+     * changing the buffer position.
+     */
+    @Internal
+    public static boolean hasMutationType(ByteBuffer buffer) {
+        return (buffer.get(buffer.position() + ATTRIBUTES_OFFSET) & HAS_MUTATION_TYPE_FLAG) != 0;
+    }
+
     public MemorySegment getMemorySegment() {
         return segment;
     }
@@ -174,6 +193,9 @@ public class DefaultKvRecordBatch implements KvRecordBatch {
         if (getRecordCount() == 0) {
             return Collections.emptyIterator();
         }
+        final boolean hasMutationType = hasMutationType();
+        final int batchEnd =
+                hasMutationType ? position + Math.min(sizeInBytes(), segment.size() - position) : 0;
 
         return new KvRecordIterator() {
             final short schemaId = schemaId();
@@ -182,8 +204,14 @@ public class DefaultKvRecordBatch implements KvRecordBatch {
 
             @Override
             protected KvRecord readNext() {
-                KvRecord kvRecord =
-                        DefaultKvRecord.readFrom(segment, position, schemaId, readContext);
+                KvRecord kvRecord;
+                if (hasMutationType) {
+                    kvRecord =
+                            DefaultKvRecord.readFromWithMutationType(
+                                    segment, position, batchEnd - position, schemaId, readContext);
+                } else {
+                    kvRecord = DefaultKvRecord.readFrom(segment, position, schemaId, readContext);
+                }
                 iteratorNumber++;
                 position += kvRecord.getSizeInBytes();
                 return kvRecord;

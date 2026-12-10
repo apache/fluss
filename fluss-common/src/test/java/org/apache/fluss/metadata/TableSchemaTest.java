@@ -36,6 +36,52 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class TableSchemaTest {
 
     @Test
+    void testIgnoreRetractBelongsToAggregationFunction() {
+        AggFunction function = AggFunctions.MAX().withIgnoreRetract(true);
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("maximum", DataTypes.INT(), function)
+                        .primaryKey("id")
+                        .build();
+        assertThat(schema.getAggFunction("maximum").get().isIgnoreRetract()).isTrue();
+        assertThat(function.withIgnoreRetract(false).getParameters()).isEmpty();
+        AggFunction explicitFalse =
+                AggFunctions.of(
+                        AggFunctionType.SUM,
+                        Collections.singletonMap(AggFunctions.PARAM_IGNORE_RETRACT, "FALSE"));
+        assertThat(explicitFalse)
+                .isEqualTo(AggFunctions.SUM())
+                .hasSameHashCodeAs(AggFunctions.SUM());
+        assertThat(explicitFalse.getParameters()).isEmpty();
+        assertThat(
+                        TableChange.addColumn(
+                                        "another",
+                                        DataTypes.INT(),
+                                        null,
+                                        TableChange.ColumnPosition.last(),
+                                        function)
+                                .getAggFunction())
+                .contains(function);
+        assertThatThrownBy(
+                        () ->
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT(), function)
+                                        .primaryKey("id")
+                                        .build())
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(
+                        () ->
+                                AggFunctions.of(
+                                                AggFunctionType.MAX,
+                                                Collections.singletonMap(
+                                                        AggFunctions.PARAM_IGNORE_RETRACT, "yes"))
+                                        .validateParameters())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("ignore-retract");
+    }
+
+    @Test
     void testIndexDeclarationsAndCopy() {
         List<String> indexColumns = new ArrayList<>(Arrays.asList("b", "c"));
         Schema.Builder builder = indexSchemaBuilder().index("idx_bc", indexColumns);

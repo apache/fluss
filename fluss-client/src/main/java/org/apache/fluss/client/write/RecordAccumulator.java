@@ -1135,6 +1135,7 @@ public final class RecordAccumulator {
                         writeRecord.getTargetColumns(),
                         writeRecord.getMergeMode(),
                         isHistoricalPartition,
+                        writeRecord.useMutationType(),
                         clock.milliseconds());
 
             case ARROW_LOG:

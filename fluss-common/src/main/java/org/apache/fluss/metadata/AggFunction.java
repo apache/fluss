@@ -60,10 +60,19 @@ public final class AggFunction implements Serializable {
      */
     AggFunction(AggFunctionType type, @Nullable Map<String, String> parameters) {
         this.type = Objects.requireNonNull(type, "Aggregation function type must not be null");
-        this.parameters =
-                parameters == null || parameters.isEmpty()
-                        ? Collections.emptyMap()
-                        : Collections.unmodifiableMap(new HashMap<>(parameters));
+        if (parameters == null || parameters.isEmpty()) {
+            this.parameters = Collections.emptyMap();
+        } else {
+            Map<String, String> normalized = new HashMap<>(parameters);
+            String ignoreRetract = normalized.get(AggFunctions.PARAM_IGNORE_RETRACT);
+            if ("false".equalsIgnoreCase(ignoreRetract)) {
+                normalized.remove(AggFunctions.PARAM_IGNORE_RETRACT);
+            }
+            this.parameters =
+                    normalized.isEmpty()
+                            ? Collections.emptyMap()
+                            : Collections.unmodifiableMap(normalized);
+        }
     }
 
     /**
@@ -82,6 +91,22 @@ public final class AggFunction implements Serializable {
      */
     public Map<String, String> getParameters() {
         return parameters;
+    }
+
+    /** Whether retract leaves this field's accumulator unchanged. */
+    public boolean isIgnoreRetract() {
+        return Boolean.parseBoolean(parameters.get(AggFunctions.PARAM_IGNORE_RETRACT));
+    }
+
+    /** Returns a function with the requested retract behavior. */
+    public AggFunction withIgnoreRetract(boolean ignoreRetract) {
+        Map<String, String> updated = new HashMap<>(parameters);
+        if (ignoreRetract) {
+            updated.put(AggFunctions.PARAM_IGNORE_RETRACT, "true");
+        } else {
+            updated.remove(AggFunctions.PARAM_IGNORE_RETRACT);
+        }
+        return new AggFunction(type, updated);
     }
 
     /**
