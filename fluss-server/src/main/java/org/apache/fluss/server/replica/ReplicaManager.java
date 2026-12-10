@@ -80,7 +80,6 @@ import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.server.coordinator.CoordinatorContext;
-import org.apache.fluss.server.coordinator.LakeCatalogDynamicLoader;
 import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.entity.LakeBucketOffset;
 import org.apache.fluss.server.entity.LookupDataForBucket;
@@ -176,6 +175,7 @@ import java.util.stream.Stream;
 
 import static org.apache.fluss.config.ConfigOptions.KV_FORMAT_VERSION_2;
 import static org.apache.fluss.server.TabletManagerBase.getPartitionRegistration;
+import static org.apache.fluss.server.coordinator.LakeCatalogDynamicLoader.LakeCatalogContainer.isClusterDataLakeTableEnabled;
 import static org.apache.fluss.utils.ExceptionUtils.firstOrSuppressed;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
@@ -243,8 +243,8 @@ public class ReplicaManager implements ServerReconfigurable {
 
     /** The minimum number of in-sync replicas required for writes with acks=-1. */
     private volatile int minInSyncReplicas;
-    private volatile boolean clusterDataLakeEnabled;
 
+    private volatile boolean clusterDataLakeEnabled;
     // remote log manager for remote log storage.
     private final RemoteLogManager remoteLogManager;
 
@@ -332,9 +332,7 @@ public class ReplicaManager implements ServerReconfigurable {
             @Nullable PluginManager pluginManager)
             throws IOException {
         this.conf = conf;
-        this.clusterDataLakeEnabled =
-                LakeCatalogDynamicLoader.LakeCatalogContainer
-                        .isClusterDataLakeTableEnabled(conf);
+        this.clusterDataLakeEnabled = isClusterDataLakeTableEnabled(conf);
         this.zkClient = zkClient;
         this.scheduler = scheduler;
         this.localDiskManager = localDiskManager;
@@ -494,25 +492,16 @@ public class ReplicaManager implements ServerReconfigurable {
     @Override
     public void reconfigure(Configuration newConfig) {
         historicalPartitionManager.reconfigure(newConfig);
-        boolean newClusterDataLakeEnabled =
-                LakeCatalogDynamicLoader.LakeCatalogContainer
-                        .isClusterDataLakeTableEnabled(newConfig);
+        boolean enabled = isClusterDataLakeTableEnabled(newConfig);
         inLock(
                 replicaStateChangeLock,
                 () -> {
-                    if (clusterDataLakeEnabled != newClusterDataLakeEnabled) {
-                        clusterDataLakeEnabled = newClusterDataLakeEnabled;
-                        allReplicas
-                                .values()
-                                .forEach(
-                                        hostedReplica -> {
-                                            if (hostedReplica instanceof OnlineReplica) {
-                                                ((OnlineReplica) hostedReplica)
-                                                        .getReplica()
-                                                        .setClusterDataLakeEnabled(
-                                                                newClusterDataLakeEnabled);
-                                            }
-                                        });
+                    if (clusterDataLakeEnabled != enabled) {
+                        clusterDataLakeEnabled = enabled;
+                        allReplicas.values().stream()
+                                .filter(OnlineReplica.class::isInstance)
+                                .map(r -> ((OnlineReplica) r).getReplica())
+                                .forEach(r -> r.setClusterDataLakeEnabled(enabled));
                     }
                 });
         int newMinInSyncReplicas =
