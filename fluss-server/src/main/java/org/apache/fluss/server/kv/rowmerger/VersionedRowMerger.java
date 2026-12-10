@@ -17,7 +17,6 @@
 
 package org.apache.fluss.server.kv.rowmerger;
 
-import org.apache.fluss.exception.InvalidKvMutationException;
 import org.apache.fluss.metadata.DeleteBehavior;
 import org.apache.fluss.metadata.MergeEngineType;
 import org.apache.fluss.metadata.Schema;
@@ -76,8 +75,7 @@ public class VersionedRowMerger implements RowMerger {
 
     @Override
     public BinaryValue retract(@Nullable BinaryValue oldValue, BinaryValue retractValue) {
-        throw new InvalidKvMutationException(
-                "RETRACT records require an aggregation merge engine table in DEFAULT merge mode.");
+        throw RowMerger.unsupportedRetract();
     }
 
     @Nullable

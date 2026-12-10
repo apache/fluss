@@ -75,10 +75,8 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Optional;
 import java.util.Set;
 
-import static org.apache.fluss.record.LogRecordBatchFormat.NO_WRITER_ID;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
@@ -187,16 +185,6 @@ public final class KvWriteProcessor {
                 systemRecords.isEmpty()
                         ? null
                         : checkNotNull(systemCodec, "System records require NAMESPACED layout");
-        if (kvRecords.writerId() != NO_WRITER_ID) {
-            // Resolve retained duplicates before invoking aggregators. Replaying a retract can
-            // change state or fail after later writes.
-            Optional<LogAppendInfo> duplicate =
-                    logTablet.findDuplicateBatch(kvRecords.writerId(), kvRecords.batchSequence());
-            if (duplicate.isPresent()) {
-                kvRecords.ensureValid();
-                return duplicate.get();
-            }
-        }
         WriteContext writeContext = createWriteContext(kvRecords, targetColumns, mergeMode);
         RowType walRowType =
                 systemCodec != null

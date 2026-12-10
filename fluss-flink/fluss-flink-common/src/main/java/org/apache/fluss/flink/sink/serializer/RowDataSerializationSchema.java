@@ -56,12 +56,13 @@ import java.util.List;
  *   <li>(2) Plan Row Schema ({@link InitializationContext#getInputRowSchema()}): the compiled input
  *       row schema of the sink, but the schema is fetched from catalog, so it is not the consumed
  *       row schema. This is updated when job is re-compiled.
- *   <li>(3) Write Row Schema ({@link InitializationContext#getRowSchema()}): the writing schema
- *       selected when the writer opens. Ordinary writes use the current table schema. A
- *       retract-enabled writer can use a matching historical schema from the target table.
+ *   <li>(3) Table Latest Row Schema ({@link InitializationContext#getRowSchema()}): the latest
+ *       schema of the sink table, which is fetched at open() during runtime, so it will be updated
+ *       when Flink job restarts.
  * </ul>
  *
- * <p>The serializer aligns consumed Flink RowData with the selected writing schema.
+ * <p>We always want to use latest schema to write data, so we need to add conversions from consumed
+ * Flink RowData.
  *
  * <ul>
  *   <li>The {@link #converter} is used to wrap Flink {@link RowData} into Fluss {@link InternalRow}
@@ -70,8 +71,8 @@ import java.util.List;
  *       This may happen when table is added new columns after Flink SQL job restored from
  *       CompiledPlan that the Consumed Row Schema is old but the Plan Row Schema is new, so the
  *       Consumed Row Schema has less fields than Plan Row Schema.
- *   <li>The {@link #outputProjection} is used to re-arrange the fields according to the writing
- *       schema if Plan Row Schema is not match Write Row Schema. This may happen when table is
+ *   <li>The {@link #outputProjection} is used to re-arrange the fields according to latest schema
+ *       if Plan Row Schema is not match Table Latest Row Schema. This may happen when table is
  *       added new columns after the Flink job compiled and before job restarts.
  * </ul>
  */

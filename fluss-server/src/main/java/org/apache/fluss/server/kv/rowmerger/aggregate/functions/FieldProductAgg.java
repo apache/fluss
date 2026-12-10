@@ -88,9 +88,7 @@ public class FieldProductAgg extends FieldAggregator {
     }
 
     @Override
-    public boolean supportsRetract() {
-        return true;
-    }
+    public void validateRetract(String columnName, DataType targetType, DataType inputType) {}
 
     /**
      * Divides by the retracted contribution without reconstructing earlier values. A null

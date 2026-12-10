@@ -853,7 +853,9 @@ class RecordAccumulatorTest {
                                 key,
                                 key,
                                 WriteFormat.COMPACTED_KV,
-                                null)
+                                null,
+                                MergeMode.DEFAULT,
+                                false)
                         : upsert;
         List<WriteRecord> records = new ArrayList<>();
         records.add(first);
@@ -1603,7 +1605,9 @@ class RecordAccumulatorTest {
                 key,
                 key,
                 WriteFormat.COMPACTED_KV,
-                null);
+                null,
+                MergeMode.DEFAULT,
+                false);
     }
 
     private void drainAndDeallocate(RecordAccumulator accum, Cluster cluster) throws Exception {

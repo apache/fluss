@@ -107,15 +107,6 @@ public interface Upsert {
     Upsert enableRetract();
 
     /**
-     * Select the table schema used to encode records written by this Upsert. Target column indexes
-     * are interpreted against the selected schema.
-     *
-     * @param schemaId the schema ID to use for writing
-     * @return a new Upsert instance using the selected schema
-     */
-    Upsert schemaId(int schemaId);
-
-    /**
      * Create a new {@link UpsertWriter} using {@code InternalRow} with the optional {@link
      * #partialUpdate(String...)} and {@link #mergeMode(MergeMode)} information to upsert and delete
      * data to a Primary Key Table.

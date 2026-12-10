@@ -872,9 +872,6 @@ Schema schema = Schema.newBuilder()
     .column("tags", DataTypes.STRING(), AggFunctions.STRING_AGG(";"))  // Specify delimiter inline
     .primaryKey("id")
     .build();
-```
-
-```java
 Schema schema = Schema.newBuilder()
     .column("id", DataTypes.BIGINT())
     .column("tags1", DataTypes.STRING(), AggFunctions.STRING_AGG())
@@ -1491,8 +1488,8 @@ Flink's `table.optimizer.non-deterministic-update.strategy = TRY_RESOLVE` can ad
 | --- | --- |
 | `sum` | Subtract a non-null input. A null input leaves the accumulator unchanged. If the accumulator is null, retracting `x` produces `-x`. |
 | `product` | Divide when both accumulator and input are non-null; otherwise preserve the accumulator. Integer division truncates, integer/decimal division by zero fails, and non-terminating decimal division fails. Floating-point division can produce Infinity/NaN. |
-| `collect` | Remove one accumulated occurrence per matching input element, including null, preserving the remaining order. Null or empty input leaves the accumulator unchanged; a null accumulator stays null. Matching uses logical contents for binary and nested values. |
-| `merge_map` | Remove entries by the input keys, ignoring the input values. MAP keys match by logical content regardless of entry order. Null or empty input leaves the accumulator unchanged; a null accumulator stays null. Removing an overwritten key does not restore its previous value. |
+| `collect` | Remove one accumulated occurrence per matching input element, including null, preserving the remaining order. Null or empty input leaves the accumulator unchanged; a null accumulator stays null. Binary elements compare by content, as in forward distinct collection. |
+| `merge_map` | Remove entries by the input keys, ignoring the input values. Key matching follows forward map merging, including content equality for binary keys. Null or empty input leaves the accumulator unchanged; a null accumulator stays null. Removing an overwritten key does not restore its previous value. |
 | `last_value` | Clear the accumulator to null, including when the input is null. |
 | `last_value_ignore_nulls` | Clear the accumulator when the input is non-null; otherwise retain it. |
 
@@ -1588,17 +1585,13 @@ Each retract is processed independently in the order received. An adjacent retra
 
 Retract is not idempotent: applying a SUM retract twice subtracts the contribution twice. The client requires `client.writer.enable-idempotence` so transport retries can use writer-batch deduplication. This deduplication applies within a writer session; application replay with a new writer requires a recovery protocol. Flink undo recovery restores checkpoint state using OVERWRITE and is distinct from normal retract processing.
 
-Recognized duplicate batches carrying mutation types return their original write offsets before field functions are reapplied. A retry therefore does not repeat division or element/key removal for a batch already accepted in the retained duplicate window.
-
 KV batches retain magic 0. Attributes bit 0 indicates that each record carries an explicit MutationType byte, and the batch CRC covers that attribute. This extension leaves the persisted KV and changelog encodings unchanged.
 
 Upgrade all TabletServers before enabling retract. A Flink sink with `sink.enable-retract=true` uses batches carrying mutation types from its first record, including insert-only input. A Java `UpsertWriter` initially uses the original batch format and switches to batches carrying mutation types after its first retract. A batch carrying mutation types requires PUT_KV API version 4 or later. If version negotiation selects a version below 4, the connection rejects the entire request containing the typed batch before transmission. Writers that do not enable or call retract continue to use the original format.
 
-When a retract-enabled SQL writer opens after columns have been added, it looks up the schema matching the plan's field names and types in the destination table's history. If it finds a match, it encodes both upserts and retracts with that schema. Otherwise it uses the current schema. A full-row statement continues to write full rows. A statement with an explicit target-column list keeps that projection.
+The SQL writer uses the table schema available when it opens. If an already running writer sends a batch encoded with an older schema after columns are added, the server leaves those missing fields unchanged on retract. A field explicitly present with a null value follows its aggregation rule. An explicit target-column list continues to limit both upserts and retracts to those columns.
 
-Suppose an existing job writes `id` and `amount`. After a nullable `tag LAST_VALUE` column is added, another writer sets `tag` to 42. An old-plan retract skips the absent column and preserves 42. An old-plan full-row upsert on an existing key passes NULL to the forward LAST_VALUE function and clears the tag. On a new key, the first upsert is stored using the old schema, so a newly added nullable COUNT column reads as NULL. A full-row insert planned with the COUNT column initializes it to 0 for a NULL input. An explicitly supplied NULL in a retract follows the targeted field's rule.
-
-A KV batch carries one encoding schema ID. Alternating upserts and retracts from the same plan can share a batch for the same bucket. Records encoded with different schemas still require separate batches.
+A KV batch carries one encoding schema ID. Records encoded with different schemas require separate batches.
 
 Integer SUM uses the same fixed-width arithmetic as forward aggregation, including wraparound at the type boundary.
 

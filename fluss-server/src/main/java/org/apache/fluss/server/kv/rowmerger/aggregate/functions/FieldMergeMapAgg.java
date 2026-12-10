@@ -27,6 +27,7 @@ import org.apache.fluss.row.GenericMap;
 import org.apache.fluss.row.InternalArray;
 import org.apache.fluss.row.InternalMap;
 import org.apache.fluss.row.columnar.ColumnarMap;
+import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypeRoot;
 import org.apache.fluss.types.MapType;
 import org.apache.fluss.utils.ByteArrayWrapper;
@@ -35,8 +36,6 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.BiPredicate;
-import java.util.function.Predicate;
 
 /** Merge two maps. */
 public class FieldMergeMapAgg extends FieldAggregator {
@@ -44,7 +43,6 @@ public class FieldMergeMapAgg extends FieldAggregator {
     private static final long serialVersionUID = 1L;
     private final boolean binaryKeys;
     private final boolean binaryValues;
-    private transient BiPredicate<Object, Object> retractKeysEqual;
     private final InternalArray.ElementGetter keyGetter;
     private final InternalArray.ElementGetter valueGetter;
 
@@ -87,9 +85,7 @@ public class FieldMergeMapAgg extends FieldAggregator {
     }
 
     @Override
-    public boolean supportsRetract() {
-        return true;
-    }
+    public void validateRetract(String columnName, DataType targetType, DataType inputType) {}
 
     /**
      * Removes entries by the supplied keys regardless of their values. Overwritten values are not
@@ -104,14 +100,18 @@ public class FieldMergeMapAgg extends FieldAggregator {
         if (input.size() == 0) {
             return accumulator;
         }
-        Predicate<Object> matches = retractKeyMatcher(input);
+        Set<Object> retractKeys = new HashSet<>();
+        InternalArray inputKeys = input.keyArray();
+        for (int i = 0; i < input.size(); i++) {
+            retractKeys.add(readMapKey(inputKeys, i));
+        }
         InternalMap accumulated = (InternalMap) accumulator;
         InternalArray keys = accumulated.keyArray();
         InternalArray values = accumulated.valueArray();
         Map<Object, Object> result = null;
         for (int i = 0; i < accumulated.size(); i++) {
             Object mapKey = readMapKey(keys, i);
-            if (matches.test(mapKey)) {
+            if (retractKeys.contains(mapKey)) {
                 if (result == null) {
                     result = new HashMap<>();
                     for (int j = 0; j < i; j++) {
@@ -123,30 +123,6 @@ public class FieldMergeMapAgg extends FieldAggregator {
             }
         }
         return result == null ? accumulator : toInternalMap(result);
-    }
-
-    private Predicate<Object> retractKeyMatcher(InternalMap input) {
-        MapType mapType = (MapType) fieldType;
-        if (mapType.getKeyType().isAnyOf(DataTypeRoot.ARRAY, DataTypeRoot.MAP, DataTypeRoot.ROW)) {
-            if (retractKeysEqual == null) {
-                retractKeysEqual = FieldValueEquality.forType(mapType.getKeyType());
-            }
-            InternalArray keys = input.keyArray();
-            return key -> {
-                for (int i = 0; i < keys.size(); i++) {
-                    if (retractKeysEqual.test(key, keyGetter.getElementOrNull(keys, i))) {
-                        return true;
-                    }
-                }
-                return false;
-            };
-        }
-        Set<Object> keys = new HashSet<>();
-        InternalArray inputKeys = input.keyArray();
-        for (int i = 0; i < input.size(); i++) {
-            keys.add(readMapKey(inputKeys, i));
-        }
-        return keys::contains;
     }
 
     private Object readMapKey(InternalArray keys, int index) {

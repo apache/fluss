@@ -28,12 +28,9 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.row.OperationType;
 import org.apache.fluss.flink.sink.serializer.FlussSerializationSchema;
 import org.apache.fluss.flink.sink.undo.ProducerOffsetReporter;
-import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableBucket;
-import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
-import org.apache.fluss.types.DataTypeChecks;
 
 import org.apache.flink.api.common.operators.MailboxExecutor;
 import org.apache.flink.metrics.groups.SinkWriterMetricGroup;
@@ -43,8 +40,8 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.concurrent.CompletableFuture;
-
-import static org.apache.fluss.flink.utils.FlinkConversions.toFlussRowType;
+import java.util.function.Function;
+import java.util.function.ToLongFunction;
 
 /** Writes updates to a Fluss primary key table. */
 public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
@@ -87,33 +84,9 @@ public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
     }
 
     @Override
-    protected SchemaInfo prepareWriteSchema(TableInfo current) {
-        if (retractEnabled && tableRowType.getFieldCount() < current.getRowType().getFieldCount()) {
-            // Flink's enclosing ROW nullability is independent of the physical columns.
-            org.apache.fluss.types.RowType inputType =
-                    toFlussRowType((RowType) tableRowType.copy(current.getRowType().isNullable()));
-            for (int id = current.getSchemaId() - 1; id >= 1; id--) {
-                SchemaInfo historical = connection.getAdmin().getTableSchema(tablePath, id).join();
-                if (historical.getSchema().getRowType().getFieldCount()
-                        < inputType.getFieldCount()) {
-                    break;
-                }
-                if (DataTypeChecks.equalsIgnoreFieldDescriptionsAndIds(
-                        historical.getSchema().getRowType(), inputType)) {
-                    return historical;
-                }
-            }
-        }
-        return current.getSchemaInfo();
-    }
-
-    @Override
     public void initialize(SinkWriterMetricGroup metricGroup) {
         super.initialize(metricGroup);
         Upsert upsert = table.newUpsert();
-        if (writeSchemaInfo.getSchemaId() != table.getTableInfo().getSchemaId()) {
-            upsert = upsert.schemaId(writeSchemaInfo.getSchemaId());
-        }
         if (targetColumnIndexes != null) {
             upsert = upsert.partialUpdate(targetColumnIndexes);
         }
@@ -132,34 +105,29 @@ public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
                         "Received RETRACT operation without sink.enable-retract enabled.");
             }
             CompletableFuture<RetractResult> future = upsertWriter.retract(internalRow);
-            if (offsetReporter != null) {
-                return future.thenAccept(
-                        result ->
-                                reportOffsetIfAvailable(
-                                        result.getBucket(), result.getLogEndOffset()));
-            }
-            return future;
+            return reportOffset(future, RetractResult::getBucket, RetractResult::getLogEndOffset);
         } else if (opType == OperationType.UPSERT) {
             CompletableFuture<UpsertResult> future = upsertWriter.upsert(internalRow);
-            if (offsetReporter != null) {
-                return future.thenAccept(
-                        result ->
-                                reportOffsetIfAvailable(
-                                        result.getBucket(), result.getLogEndOffset()));
-            }
-            return future;
+            return reportOffset(future, UpsertResult::getBucket, UpsertResult::getLogEndOffset);
         } else if (opType == OperationType.DELETE) {
             CompletableFuture<DeleteResult> future = upsertWriter.delete(internalRow);
-            if (offsetReporter != null) {
-                return future.thenAccept(
-                        result ->
-                                reportOffsetIfAvailable(
-                                        result.getBucket(), result.getLogEndOffset()));
-            }
-            return future;
+            return reportOffset(future, DeleteResult::getBucket, DeleteResult::getLogEndOffset);
         } else {
             throw new UnsupportedOperationException("Unsupported operation type: " + opType);
         }
+    }
+
+    private <T> CompletableFuture<?> reportOffset(
+            CompletableFuture<T> future,
+            Function<T, TableBucket> bucket,
+            ToLongFunction<T> logEndOffset) {
+        if (offsetReporter == null) {
+            return future;
+        }
+        return future.thenAccept(
+                result ->
+                        reportOffsetIfAvailable(
+                                bucket.apply(result), logEndOffset.applyAsLong(result)));
     }
 
     /**

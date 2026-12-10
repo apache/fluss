@@ -1140,7 +1140,7 @@ class AggregateRowMergerTest {
     // ========== Retract Tests ==========
 
     @Test
-    void testUnchangedRetractReturnsOldValueAcrossSchemaEvolution() {
+    void testUnchangedRetractReturnsOldValueWithinSchema() {
         Schema oldSchema =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
@@ -1150,10 +1150,7 @@ class AggregateRowMergerTest {
                                 AggFunctions.MAX().withIgnoreRetract(true))
                         .primaryKey("id")
                         .build();
-        Schema newSchema =
-                Schema.newBuilder().fromSchema(oldSchema).column("added", DataTypes.INT()).build();
         TestingSchemaGetter schemas = new TestingSchemaGetter(new SchemaInfo(oldSchema, 1));
-        schemas.updateLatestSchemaInfo(new SchemaInfo(newSchema, 2));
         TableConfig config = new TableConfig(new Configuration());
         AggregateRowMerger merger = new AggregateRowMerger(config, config.getKvFormat(), schemas);
         BinaryValue input =
@@ -1164,8 +1161,6 @@ class AggregateRowMergerTest {
                         (short) 1, compactedRow(oldSchema.getRowType(), new Object[] {1, 9}));
 
         merger.configureTargetColumns(null, (short) 1, oldSchema);
-        assertThat(merger.retract(old, input)).isSameAs(old);
-        merger.configureTargetColumns(null, (short) 2, newSchema);
         assertThat(merger.retract(old, input)).isSameAs(old);
     }
 

@@ -90,7 +90,7 @@ public class FlussTable implements Table {
                 hasPrimaryKey,
                 "Table %s is not a Primary Key Table and doesn't support UpsertWriter.",
                 tablePath);
-        return new TableUpsert(tablePath, tableInfo, schemaGetter, conn.getOrCreateWriterClient());
+        return new TableUpsert(tablePath, tableInfo, conn.getOrCreateWriterClient());
     }
 
     @Override

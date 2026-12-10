@@ -29,7 +29,6 @@ import org.apache.fluss.flink.row.OperationType;
 import org.apache.fluss.flink.row.RowWithOp;
 import org.apache.fluss.flink.sink.serializer.FlussSerializationSchema;
 import org.apache.fluss.flink.sink.serializer.SerializerInitContextImpl;
-import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.metrics.Gauge;
@@ -58,16 +57,15 @@ public abstract class FlinkSinkWriter<InputT> implements SinkWriter<InputT> {
 
     protected static final Logger LOG = LoggerFactory.getLogger(FlinkSinkWriter.class);
 
-    protected final TablePath tablePath;
+    private final TablePath tablePath;
     private final Configuration flussConfig;
     protected final RowType tableRowType;
     protected final @Nullable int[] targetColumnIndexes;
     private final MailboxExecutor mailboxExecutor;
     private final FlussSerializationSchema<InputT> serializationSchema;
 
-    protected transient Connection connection;
+    private transient Connection connection;
     protected transient Table table;
-    protected transient SchemaInfo writeSchemaInfo;
     protected transient FlinkMetricRegistry flinkMetricRegistry;
 
     protected transient SinkWriterMetricGroup metricGroup;
@@ -119,20 +117,14 @@ public abstract class FlinkSinkWriter<InputT> implements SinkWriter<InputT> {
         sanityCheck(table.getTableInfo());
 
         try {
-            this.writeSchemaInfo = prepareWriteSchema(table.getTableInfo());
             this.serializationSchema.open(
                     new SerializerInitContextImpl(
-                            writeSchemaInfo.getSchema().getRowType(), tableRowType, false));
+                            table.getTableInfo().getRowType(), tableRowType, false));
         } catch (Exception e) {
             throw new FlussRuntimeException(e);
         }
 
         initMetrics();
-    }
-
-    /** Selects the writing schema used to initialize the serializer and writer. */
-    protected SchemaInfo prepareWriteSchema(TableInfo currentTable) {
-        return currentTable.getSchemaInfo();
     }
 
     protected void initMetrics() {
