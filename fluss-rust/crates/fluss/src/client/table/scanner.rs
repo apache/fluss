@@ -1649,8 +1649,10 @@ impl LogFetcher {
         let log_fetch_buffer = Arc::new(LogFetchBuffer::new(Arc::clone(&resolver)));
 
         // Create security token manager for background token refresh
-        let security_token_manager =
-            Arc::new(SecurityTokenManager::new(conns.clone(), metadata.clone()));
+        let security_token_manager = Arc::new(
+            SecurityTokenManager::new(conns.clone(), metadata.clone())
+                .with_token_renewal_ratio(config.filesystem_security_token_renewal_time_ratio),
+        );
 
         // Subscribe to credentials updates and pass to remote log downloader
         let credentials = security_token_manager.subscribe_for_download();

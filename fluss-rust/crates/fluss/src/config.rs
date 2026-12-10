@@ -58,6 +58,9 @@ const DEFAULT_LOOKUP_RETRY_BACKOFF_MS: u64 = 100;
 const DEFAULT_LOOKUP_RETRY_MAX_BACKOFF_MS: u64 = 1000;
 const DEFAULT_SECURITY_PROTOCOL: &str = "PLAINTEXT";
 const DEFAULT_SASL_MECHANISM: &str = "PLAIN";
+// Same option as Java `client.filesystem.security.token.renewal.time-ratio` (0.75 there),
+// keeping the fixed 0.8 ratio the Rust client previously used.
+const DEFAULT_FILESYSTEM_SECURITY_TOKEN_RENEWAL_TIME_RATIO: f64 = 0.8;
 
 /// Bucket assigner strategy for tables without bucket keys.
 /// Matches Java `client.writer.bucket.no-key-assigner`.
@@ -231,6 +234,16 @@ pub struct Config {
     #[arg(long, default_value_t = DEFAULT_CONNECTION_MAX_IDLE_TIME_MS)]
     pub connection_max_idle_time_ms: u64,
 
+    /// Fraction of a token's remaining lifetime at which the client re-obtains
+    /// the filesystem security token. Must be greater than 0 and at most 1.
+    /// Default: 0.8, same option as Java
+    /// `client.filesystem.security.token.renewal.time-ratio` (0.75 there).
+    #[arg(
+        long,
+        default_value_t = DEFAULT_FILESYSTEM_SECURITY_TOKEN_RENEWAL_TIME_RATIO
+    )]
+    pub filesystem_security_token_renewal_time_ratio: f64,
+
     #[arg(long, default_value_t = String::from(DEFAULT_SECURITY_PROTOCOL))]
     pub security_protocol: String,
 
@@ -376,6 +389,10 @@ impl std::fmt::Debug for Config {
                 "connection_max_idle_time_ms",
                 &self.connection_max_idle_time_ms,
             )
+            .field(
+                "filesystem_security_token_renewal_time_ratio",
+                &self.filesystem_security_token_renewal_time_ratio,
+            )
             .field("security_protocol", &self.security_protocol)
             .field("security_sasl_mechanism", &self.security_sasl_mechanism)
             .field("security_sasl_username", &"[REDACTED]")
@@ -432,6 +449,8 @@ impl Default for Config {
             writer_kv_backpressure_max_throttle_ms: DEFAULT_WRITER_KV_BACKPRESSURE_MAX_THROTTLE_MS,
             connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS,
             connection_max_idle_time_ms: DEFAULT_CONNECTION_MAX_IDLE_TIME_MS,
+            filesystem_security_token_renewal_time_ratio:
+                DEFAULT_FILESYSTEM_SECURITY_TOKEN_RENEWAL_TIME_RATIO,
             security_protocol: String::from(DEFAULT_SECURITY_PROTOCOL),
             security_sasl_mechanism: String::from(DEFAULT_SASL_MECHANISM),
             security_sasl_username: String::new(),
@@ -509,6 +528,13 @@ impl Config {
         }
         if self.remote_file_download_thread_num == 0 {
             return Err("remote_file_download_thread_num must be > 0".to_string());
+        }
+        if !(self.filesystem_security_token_renewal_time_ratio > 0.0
+            && self.filesystem_security_token_renewal_time_ratio <= 1.0)
+        {
+            return Err(
+                "filesystem_security_token_renewal_time_ratio must be > 0 and <= 1".to_string(),
+            );
         }
         #[cfg(feature = "kv-snapshot")]
         if self.remote_file_download_thread_num > tokio::sync::Semaphore::MAX_PERMITS {
@@ -739,6 +765,32 @@ mod tests {
     fn test_scanner_defaults_valid() {
         let config = Config::default();
         assert!(config.validate_scanner().is_ok());
+    }
+
+    #[test]
+    fn test_filesystem_security_token_renewal_time_ratio_default_cli_and_bounds() {
+        assert_eq!(
+            Config::default().filesystem_security_token_renewal_time_ratio,
+            0.8
+        );
+        let parse = |args: &[&str]| {
+            Config::try_parse_from(std::iter::once("fluss").chain(args.iter().copied()))
+                .expect("parse")
+        };
+        assert_eq!(
+            parse(&["--filesystem-security-token-renewal-time-ratio", "0.75"])
+                .filesystem_security_token_renewal_time_ratio,
+            0.75
+        );
+        let expected =
+            Err("filesystem_security_token_renewal_time_ratio must be > 0 and <= 1".to_string());
+        for ratio in [0.0, 1.5, -0.1] {
+            let config = Config {
+                filesystem_security_token_renewal_time_ratio: ratio,
+                ..Config::default()
+            };
+            assert_eq!(config.validate_scanner(), expected);
+        }
     }
 
     #[test]
