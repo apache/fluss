@@ -260,6 +260,7 @@ public final class Replica {
     private Counter failedIsrUpdates;
 
     private MetricGroup lakeTieringMetricGroup;
+    private volatile boolean clusterDataLakeEnabled = true;
 
     /** Creates a replica and restores its watermarks from the data directory. */
     Replica(
@@ -808,9 +809,7 @@ public final class Replica {
 
     private void onBecomeNewLeader(
             @Nullable KvRecovery recovery, Map<String, IndexTableInfo> indexTables) {
-        if (isDataLakeEnabled()) {
-            registerLakeTieringMetrics();
-        }
+        updateLakeTieringMetrics(true);
 
         if (isKvTable()) {
             // if it's become new leader, we must
@@ -825,6 +824,9 @@ public final class Replica {
     }
 
     private void registerLakeTieringMetrics() {
+        if (lakeTieringMetricGroup != null) {
+            return;
+        }
         lakeTieringMetricGroup = bucketMetricGroup.addGroup("lakeTiering");
         lakeTieringMetricGroup.gauge(
                 MetricNames.LAKE_PENDING_RECORDS,
@@ -853,9 +855,7 @@ public final class Replica {
             dropKv();
         }
 
-        if (lakeTieringMetricGroup != null) {
-            lakeTieringMetricGroup.close();
-        }
+        updateLakeTieringMetrics(false);
     }
 
     @VisibleForTesting
@@ -887,7 +887,6 @@ public final class Replica {
                                         tableBucket);
                             }
 
-                            boolean wasDataLakeEnabled = isDataLakeEnabled();
                             this.tableInfo = newTableInfo;
                             logTablet.applyTableConfig(newTableInfo.getTableConfig());
 
@@ -917,15 +916,7 @@ public final class Replica {
                                 }
                             }
 
-                            boolean isDataLakeEnabled = isDataLakeEnabled();
-                            if (isLeader() && wasDataLakeEnabled != isDataLakeEnabled) {
-                                if (isDataLakeEnabled) {
-                                    registerLakeTieringMetrics();
-                                } else if (lakeTieringMetricGroup != null) {
-                                    lakeTieringMetricGroup.close();
-                                    lakeTieringMetricGroup = null;
-                                }
-                            }
+                            updateLakeTieringMetrics(isLeader());
 
                             return Tuple2.of(oldTableInfo, wake);
                         });
@@ -934,6 +925,20 @@ public final class Replica {
                 tryCompleteDelayedOperations();
             }
             logTableConfigChanges(change.f0, newTableInfo);
+        }
+    }
+
+    void setClusterDataLakeEnabled(boolean enabled) {
+        clusterDataLakeEnabled = enabled;
+        updateLakeTieringMetrics(isLeader());
+    }
+
+    private synchronized void updateLakeTieringMetrics(boolean leader) {
+        if (leader && clusterDataLakeEnabled && isDataLakeEnabled()) {
+            registerLakeTieringMetrics();
+        } else if (lakeTieringMetricGroup != null) {
+            lakeTieringMetricGroup.close();
+            lakeTieringMetricGroup = null;
         }
     }
 
