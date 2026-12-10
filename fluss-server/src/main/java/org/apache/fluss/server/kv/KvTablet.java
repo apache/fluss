@@ -28,6 +28,7 @@ import org.apache.fluss.exception.StorageBackpressureException;
 import org.apache.fluss.memory.MemorySegmentPool;
 import org.apache.fluss.metadata.ChangelogImage;
 import org.apache.fluss.metadata.KvFormat;
+import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableBucket;
@@ -37,6 +38,8 @@ import org.apache.fluss.metrics.Counter;
 import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.record.KvRecordBatch;
 import org.apache.fluss.row.arrow.ArrowWriterPool;
+import org.apache.fluss.row.encode.KvKeyLayout;
+import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.row.encode.ValueEncoder;
@@ -81,6 +84,7 @@ import io.github.fluss_contrib.rocksdb.PrefixLayout;
 import io.github.fluss_contrib.rocksdb.RateLimiter;
 import io.github.fluss_contrib.rocksdb.ReadOptions;
 import io.github.fluss_contrib.rocksdb.RocksIterator;
+import io.github.fluss_contrib.rocksdb.Slice;
 import io.github.fluss_contrib.rocksdb.Snapshot;
 import io.github.fluss_contrib.rocksdb.WriteBufferManager;
 import org.slf4j.Logger;
@@ -96,6 +100,7 @@ import java.time.Duration;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -150,6 +155,7 @@ public final class KvTablet {
     private static final int TARGET_ENTRIES_PER_NATIVE_WRITE = 500;
 
     private final PhysicalTablePath physicalPath;
+    private final KvKeyLayout keyLayout;
     private final TableBucket tableBucket;
     private final boolean historicalPartition;
 
@@ -222,6 +228,7 @@ public final class KvTablet {
             ArrowCompressionInfo arrowCompressionInfo,
             SchemaGetter schemaGetter,
             ChangelogImage changelogImage,
+            KvKeyLayout keyLayout,
             KvValueLayout kvValueLayout,
             ValueEncoder valueEncoder,
             ValueDecoder valueDecoder,
@@ -235,6 +242,7 @@ public final class KvTablet {
             Clock clock,
             boolean rowTtlEnabled,
             boolean skipUnchangedUpsert) {
+        this.keyLayout = keyLayout;
         this.physicalPath = physicalPath;
         this.tableBucket = tableBucket;
         this.historicalPartition =
@@ -248,7 +256,7 @@ public final class KvTablet {
         this.closeFlushScheduler = closeFlushScheduler;
         this.kvPreWriteBuffer = new KvPreWriteBuffer(serverMetricGroup);
         this.kvStateAccessor =
-                new KvStateAccessor(kvPreWriteBuffer, rocksDBKv, historicalPartition);
+                new KvStateAccessor(kvPreWriteBuffer, rocksDBKv, historicalPartition, keyLayout);
         this.kvValueLayout = kvValueLayout;
         this.stateValueEncoder =
                 historicalPartition
@@ -273,7 +281,8 @@ public final class KvTablet {
                         valueDecoder,
                         rowTtlTimestampProvider,
                         clock,
-                        skipUnchangedUpsert);
+                        skipUnchangedUpsert,
+                        keyLayout);
         this.rocksDBStatistics = rocksDBStatistics;
         this.autoIncrementManager = autoIncrementManager;
         this.flushCompleteListener = flushCompleteListener;
@@ -478,6 +487,22 @@ public final class KvTablet {
         boolean historicalPartition =
                 HISTORICAL_PARTITION_VALUE.equals(tablePath.getPartitionName());
         Optional<Duration> rowTtl = tableConfig.getKvTTL();
+        if (tableConfig.getKvKeyLayout() == KvKeyLayout.NAMESPACED) {
+            checkArgument(
+                    kvFormat == KvFormat.COMPACTED, "Namespaced KV requires COMPACTED format");
+            checkArgument(
+                    tablePath.getPartitionName() == null,
+                    "Namespaced KV storage requires a non-partitioned physical table");
+            checkArgument(
+                    !tableConfig.getDataLakeFormat().isPresent()
+                            && !tableConfig.isDataLakeEnabled(),
+                    "Namespaced KV does not support lake tables");
+            checkArgument(
+                    logTablet.getLogFormat() == LogFormat.COMPACTED
+                            || logTablet.getLogFormat() == LogFormat.ARROW,
+                    "Namespaced WAL requires ARROW or COMPACTED format");
+            checkArgument(!rowTtl.isPresent(), "Namespaced KV does not support TTL");
+        }
         KvValueLayout kvValueLayout =
                 historicalPartition
                         ? KvValueLayout.TAGGED
@@ -545,6 +570,7 @@ public final class KvTablet {
                 arrowCompressionInfo,
                 schemaGetter,
                 changelogImage,
+                tableConfig.getKvKeyLayout(),
                 kvValueLayout,
                 valueEncoder,
                 valueDecoder,
@@ -663,6 +689,11 @@ public final class KvTablet {
     @Nullable
     RowTtlTimestampProvider getRowTtlTimestampProvider() {
         return rowTtlTimestampProvider;
+    }
+
+    /** Returns the fixed persisted key layout. */
+    public KvKeyLayout getKvKeyLayout() {
+        return keyLayout;
     }
 
     /** Returns the physical value layout used by this tablet. */
@@ -794,11 +825,24 @@ public final class KvTablet {
     public LogAppendInfo putAsLeader(
             KvRecordBatch kvRecords, @Nullable int[] targetColumns, MergeMode mergeMode)
             throws Exception {
+        return putAsLeader(kvRecords, targetColumns, mergeMode, Collections.emptyList());
+    }
+
+    /**
+     * Commits DATA followed by server-owned system records in one WAL batch. Input buffers and
+     * system rows are borrowed until this synchronous call returns.
+     */
+    public LogAppendInfo putAsLeader(
+            KvRecordBatch kvRecords,
+            @Nullable int[] targetColumns,
+            MergeMode mergeMode,
+            List<KvSystemRecord> systemRecords)
+            throws Exception {
         checkState(
                 !historicalPartition,
                 "putAsLeader is not supported for historical KV tablet %s",
                 tableBucket);
-        return putAsLeader(kvRecords, targetColumns, mergeMode, null, null);
+        return putAsLeader(kvRecords, targetColumns, mergeMode, null, null, systemRecords);
     }
 
     /**
@@ -821,7 +865,8 @@ public final class KvTablet {
                 targetColumns,
                 mergeMode,
                 checkNotNull(originalPartitionName, "originalPartitionName must not be null"),
-                checkNotNull(historicalValueLookup, "Historical value lookup must not be null"));
+                checkNotNull(historicalValueLookup, "Historical value lookup must not be null"),
+                Collections.emptyList());
     }
 
     /**
@@ -857,15 +902,21 @@ public final class KvTablet {
             @Nullable int[] targetColumns,
             MergeMode mergeMode,
             @Nullable String originalPartitionName,
-            @Nullable HistoricalValueLookup historicalValueLookup)
+            @Nullable HistoricalValueLookup historicalValueLookup,
+            List<KvSystemRecord> systemRecords)
             throws Exception {
         return inWriteLock(
                 kvLock,
                 () -> {
                     rocksDBKv.checkIfRocksDBClosed();
 
+                    List<SystemKvCodec.EncodedSystemRecord> encodedSystemRecords =
+                            kvWriteProcessor.encodeSystemRecords(systemRecords);
                     long pendingFlushBytesAfterWrite =
                             kvPreWriteBuffer.pendingFlushBytes() + kvRecords.sizeInBytes();
+                    for (SystemKvCodec.EncodedSystemRecord record : encodedSystemRecords) {
+                        pendingFlushBytesAfterWrite += record.stateBytes();
+                    }
 
                     // Write-path admission gate: reject the request if accepting this batch would
                     // push the buffered KV view beyond RocksDB's safe write budget.
@@ -887,12 +938,24 @@ public final class KvTablet {
                                     mergeMode,
                                     kvStateAccessor,
                                     originalPartitionName,
-                                    historicalValueLookup);
+                                    historicalValueLookup,
+                                    encodedSystemRecords);
                     if (!appendInfo.duplicated()) {
                         // KvWriteProcessor appends one WAL batch for each accepted KV batch.
                         kvPreWriteBuffer.markWalBatchEnd(appendInfo.lastOffset() + 1);
                     }
                     return appendInfo;
+                });
+    }
+
+    /** Reads a physical key from the own-write view, preserving pending deletes. */
+    @VisibleForTesting
+    KvStateLookupResult lookupPhysicalKey(byte[] physicalKey) throws IOException {
+        return inReadLock(
+                kvLock,
+                () -> {
+                    rocksDBKv.checkIfRocksDBClosed();
+                    return kvStateAccessor.lookupLocal(KvPreWriteBuffer.Key.of(physicalKey));
                 });
     }
 
@@ -1225,14 +1288,20 @@ public final class KvTablet {
 
     /** put key,value,logOffset into pre-write buffer directly. */
     void putToPreWriteBuffer(
-            ChangeType changeType, byte[] key, @Nullable byte[] value, long logOffset) {
-        KvPreWriteBuffer.Key wrapKey = KvPreWriteBuffer.Key.of(key);
-        if (changeType == ChangeType.DELETE && value == null) {
-            kvStateAccessor.delete(wrapKey, logOffset);
-        } else if (changeType == ChangeType.INSERT) {
-            kvStateAccessor.insert(wrapKey, value, logOffset);
-        } else if (changeType == ChangeType.UPDATE_AFTER) {
-            kvStateAccessor.update(wrapKey, value, logOffset);
+            KvNamespace namespace,
+            ChangeType changeType,
+            byte[] key,
+            @Nullable byte[] value,
+            long logOffset) {
+        KvPreWriteBuffer.Key stateKey = KvPreWriteBuffer.Key.of(key);
+        if (namespace != KvNamespace.DATA) {
+            kvStateAccessor.putSystemRecord(stateKey, value, logOffset);
+        } else if (changeType == ChangeType.DELETE && value == null) {
+            kvStateAccessor.delete(stateKey, logOffset);
+        } else if (changeType == ChangeType.INSERT && value != null) {
+            kvStateAccessor.insert(stateKey, value, logOffset);
+        } else if (changeType == ChangeType.UPDATE_AFTER && value != null) {
+            kvStateAccessor.update(stateKey, value, logOffset);
         } else {
             throw new IllegalArgumentException(
                     "Unsupported change type for putToPreWriteBuffer: " + changeType);
@@ -1250,6 +1319,7 @@ public final class KvTablet {
         return runnable -> inWriteLock(kvLock, runnable::run);
     }
 
+    /** Reads final physical keys as supplied; this layer does not transform namespaces. */
     public List<ByteArraySlice> multiGet(List<byte[]> keys) throws IOException {
         List<byte[]> values;
         if (keys.size() < MIN_KEYS_FOR_SNAPSHOT_LOOKUP) {
@@ -1279,8 +1349,9 @@ public final class KvTablet {
     }
 
     /**
-     * Multi-get that also sees entries still sitting in the kv pre-write buffer (already appended
-     * to the CDC log but not yet flushed to RocksDB by the asynchronous flush).
+     * Multi-get of final physical keys that also sees entries still sitting in the kv pre-write
+     * buffer (already appended to the CDC log but not yet flushed to RocksDB by the asynchronous
+     * flush).
      *
      * <p>Only for internal server-side reads that must observe their own just-written data, e.g.
      * the re-lookup of lookup-with-insert-if-not-exists. External lookups must keep using {@link
@@ -1297,7 +1368,7 @@ public final class KvTablet {
                     rocksDBKv.checkIfRocksDBClosed();
                     List<ByteArraySlice> values = new ArrayList<>(keys.size());
                     for (byte[] key : keys) {
-                        KvPreWriteBuffer.Key lookupKey = kvStateAccessor.encodeKey(key, null);
+                        KvPreWriteBuffer.Key lookupKey = KvPreWriteBuffer.Key.of(key);
                         byte[] rawValue = kvStateAccessor.lookupLocal(lookupKey).value();
                         values.add(kvValueLayout.toValueBodySlice(rawValue));
                     }
@@ -1325,6 +1396,7 @@ public final class KvTablet {
                 });
     }
 
+    /** Scans the supplied final physical prefix without interpreting its namespace. */
     public List<ByteArraySlice> prefixLookup(byte[] prefixKey) throws IOException {
         return prefixLookup(prefixKey, 0);
     }
@@ -1350,7 +1422,8 @@ public final class KvTablet {
                 kvLock,
                 () -> {
                     rocksDBKv.checkIfRocksDBClosed();
-                    return toValueBodySlices(rocksDBKv.limitScan(limit));
+                    return toValueBodySlices(
+                            rocksDBKv.limitScan(limit, keyLayout.dataUpperBound()));
                 });
     }
 
@@ -1380,6 +1453,7 @@ public final class KvTablet {
                     ResourceGuard.Lease lease = rocksDBKv.getResourceGuard().acquireResource();
                     Snapshot snapshot = null;
                     ReadOptions readOptions = null;
+                    Slice upperBound = null;
                     RocksIterator iterator = null;
                     boolean success = false;
                     try {
@@ -1388,6 +1462,11 @@ public final class KvTablet {
                         // the snapshot.
                         long capturedLogOffset = flushedLogOffset;
                         readOptions = new ReadOptions().setSnapshot(snapshot);
+                        byte[] exclusiveUpperBound = keyLayout.dataUpperBound();
+                        if (exclusiveUpperBound != null) {
+                            upperBound = new Slice(exclusiveUpperBound);
+                            readOptions.setTotalOrderSeek(true).setIterateUpperBound(upperBound);
+                        }
                         iterator =
                                 rocksDBKv
                                         .getDb()
@@ -1410,13 +1489,15 @@ public final class KvTablet {
                                         limit,
                                         capturedLogOffset,
                                         initialAccessTimeMs,
-                                        kvValueLayout);
+                                        kvValueLayout,
+                                        upperBound);
                         success = true;
                         return new OpenScanResult(context, capturedLogOffset);
                     } finally {
                         if (!success) {
                             IOUtils.closeQuietly(iterator);
                             IOUtils.closeQuietly(readOptions);
+                            IOUtils.closeQuietly(upperBound);
                             if (snapshot != null) {
                                 try {
                                     rocksDBKv.getDb().releaseSnapshot(snapshot);

@@ -27,8 +27,10 @@ import org.apache.fluss.utils.IOUtils;
 import io.github.fluss_contrib.rocksdb.ReadOptions;
 import io.github.fluss_contrib.rocksdb.RocksDBException;
 import io.github.fluss_contrib.rocksdb.RocksIterator;
+import io.github.fluss_contrib.rocksdb.Slice;
 import io.github.fluss_contrib.rocksdb.Snapshot;
 
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
 import java.io.Closeable;
@@ -52,6 +54,7 @@ public class ScannerContext implements Closeable {
     private final KvValueLayout kvValueLayout;
     private final RocksDBKv rocksDBKv;
     private final RocksIterator iterator;
+    @Nullable private final Slice upperBound;
     private final ReadOptions readOptions;
     private final Snapshot snapshot;
     private final ResourceGuard.Lease resourceLease;
@@ -83,7 +86,9 @@ public class ScannerContext implements Closeable {
             long limit,
             long logOffset,
             long initialAccessTimeMs,
-            KvValueLayout kvValueLayout) {
+            KvValueLayout kvValueLayout,
+            @Nullable Slice upperBound) {
+        this.upperBound = upperBound;
         this.scannerId = scannerId;
         this.scannerIdBytes = scannerId.getBytes(StandardCharsets.UTF_8);
         this.tableBucket = tableBucket;
@@ -213,6 +218,7 @@ public class ScannerContext implements Closeable {
             inUse.set(false);
             IOUtils.closeQuietly(iterator);
             IOUtils.closeQuietly(readOptions);
+            IOUtils.closeQuietly(upperBound);
             IOUtils.closeQuietly(() -> rocksDBKv.getDb().releaseSnapshot(snapshot));
             IOUtils.closeQuietly(snapshot);
             IOUtils.closeQuietly(resourceLease);

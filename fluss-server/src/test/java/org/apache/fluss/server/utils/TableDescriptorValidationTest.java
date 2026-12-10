@@ -35,6 +35,7 @@ import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.TestData;
+import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
@@ -54,11 +55,32 @@ import java.util.Map;
 import java.util.stream.Stream;
 
 import static org.apache.fluss.config.ConfigOptions.KV_FORMAT_VERSION_2;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link TableDescriptorValidation}. */
 class TableDescriptorValidationTest {
+
+    @Test
+    void testKvKeyLayoutIsInternalAndFixed() {
+        String key = ConfigOptions.TABLE_KV_KEY_LAYOUT.key();
+        assertThat(plainTableInfo().getTableConfig().getKvKeyLayout()).isEqualTo(KvKeyLayout.PLAIN);
+        assertThatCode(() -> validate(pkTableWithProperty(key, "PLAIN"), null))
+                .doesNotThrowAnyException();
+        assertThatThrownBy(() -> validate(pkTableWithProperty(key, "NAMESPACED"), null))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("reserved for internal");
+        assertThatThrownBy(() -> validate(pkTableWithProperty(key, "invalid"), null))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining(key);
+        assertThatThrownBy(
+                        () ->
+                                TableDescriptorValidation.validateAlterTableProperties(
+                                        plainTableInfo(), Collections.singleton(key)))
+                .isInstanceOf(InvalidAlterTableException.class)
+                .hasMessageContaining(key);
+    }
 
     @Test
     void testRejectIndexDeclarations() {

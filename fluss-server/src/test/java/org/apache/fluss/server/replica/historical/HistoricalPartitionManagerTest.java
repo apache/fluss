@@ -988,7 +988,7 @@ class HistoricalPartitionManagerTest extends ReplicaTestBase {
             assertThat(replica.getKvSnapshotManager()).isNull();
             assertThat(recoveredKvTablet.getFlushedLogOffset())
                     .isEqualTo(replica.getLogHighWatermark());
-            assertThat(recoveredKvTablet.getRocksDBKv().limitScan(10)).hasSize(2);
+            assertThat(recoveredKvTablet.getRocksDBKv().limitScan(10, null)).hasSize(2);
             // The lake-only value is not replayed locally; newer WAL values and tombstones are.
             assertThat(
                             recoveredKvTablet.lookupHistoricalLocal(

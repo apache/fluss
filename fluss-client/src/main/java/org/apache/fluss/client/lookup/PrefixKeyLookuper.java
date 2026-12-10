@@ -30,6 +30,7 @@ import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.CompactedKeyEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
+import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.types.RowType;
 
 import javax.annotation.Nullable;
@@ -267,7 +268,11 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
         CompletableFuture<LookupResult> lookupFuture = new CompletableFuture<>();
         TableBucket tableBucket = new TableBucket(tableInfo.getTableId(), partitionId, bucketId);
         lookupClient
-                .prefixLookup(tableInfo.getTablePath(), tableBucket, prefixKeyBytes, bucketCount)
+                .prefixLookup(
+                        tableInfo.getTablePath(),
+                        tableBucket,
+                        keyLayout.encode(KvNamespace.DATA, prefixKeyBytes),
+                        bucketCount)
                 .whenComplete(
                         (result, error) -> {
                             if (error != null) {

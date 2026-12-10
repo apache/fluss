@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.kv;
 
+import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.Schema;
@@ -34,6 +35,8 @@ import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.RowPartitionGetter;
 import org.apache.fluss.row.encode.KeyEncoder;
+import org.apache.fluss.row.encode.KvKeyLayout;
+import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.row.encode.RowEncoder;
 import org.apache.fluss.row.indexed.IndexedRow;
 import org.apache.fluss.server.kv.autoinc.AutoIncIDRange;
@@ -79,6 +82,8 @@ public class KvRecoverHelper {
     private RowType currentRowType;
 
     private KeyEncoder keyEncoder;
+    private final KvKeyLayout keyLayout;
+    @Nullable private final SystemKvCodec systemCodec;
     private RowEncoder rowEncoder;
     private final KvStateValueEncoder stateValueEncoder;
     @Nullable private final RowTtlTimestampProvider rowTtlTimestampProvider;
@@ -94,8 +99,7 @@ public class KvRecoverHelper {
             @Nullable Long recoverPointRowCount,
             @Nullable AutoIncIDRange autoIncRange,
             KvRecoverContext recoverContext,
-            KvFormat kvFormat,
-            LogFormat logFormat,
+            TableConfig tableConfig,
             SchemaGetter schemaGetter,
             RemoteLogFetcher remoteLogFetcher,
             boolean historicalPartition) {
@@ -105,8 +109,10 @@ public class KvRecoverHelper {
         this.recoverPointRowCount = recoverPointRowCount;
         this.autoIncRange = autoIncRange;
         this.recoverContext = recoverContext;
-        this.kvFormat = kvFormat;
-        this.logFormat = logFormat;
+        this.kvFormat = tableConfig.getKvFormat();
+        this.logFormat = tableConfig.getLogFormat();
+        this.keyLayout = tableConfig.getKvKeyLayout();
+        this.systemCodec = keyLayout == KvKeyLayout.NAMESPACED ? new SystemKvCodec() : null;
         this.schemaGetter = schemaGetter;
         this.stateValueEncoder = kvTablet.getStateValueEncoder();
         this.rowTtlTimestampProvider = kvTablet.getRowTtlTimestampProvider();
@@ -189,6 +195,7 @@ public class KvRecoverHelper {
         ThrowingConsumer<KeyValueAndLogOffset, Exception> resumeRecordApplier =
                 (resumeRecord) ->
                         kvTablet.putToPreWriteBuffer(
+                                resumeRecord.namespace,
                                 resumeRecord.changeType,
                                 resumeRecord.key,
                                 resumeRecord.value,
@@ -279,14 +286,33 @@ public class KvRecoverHelper {
         if (rowTtlTimestampProvider != null) {
             rowTtlTimestampProvider.prepareForBatch(logRecordBatch.commitTimestamp());
         }
+        int dataFieldCount = currentRowType.getFieldCount();
         try (CloseableIterator<LogRecord> logRecordIter = logRecordBatch.records(readContext)) {
             while (logRecordIter.hasNext()) {
                 LogRecord logRecord = logRecordIter.next();
                 ChangeType changeType = logRecord.getChangeType();
+                InternalRow logRow = null;
+                if (systemCodec != null) {
+                    logRow = logRecord.getRow();
+                    SystemKvCodec.EncodedSystemRecord sys =
+                            systemCodec.tryDecodeSystemWalRow(logRow, changeType, dataFieldCount);
+                    if (sys != null) {
+                        resumeRecordConsumer.accept(
+                                new KeyValueAndLogOffset(
+                                        sys.namespace,
+                                        sys.changeType,
+                                        sys.key,
+                                        sys.kvValue(),
+                                        logRecord.logOffset()));
+                        continue;
+                    }
+                }
                 rowCountUpdater.applyChange(changeType);
 
                 if (changeType != ChangeType.UPDATE_BEFORE) {
-                    InternalRow logRow = logRecord.getRow();
+                    if (logRow == null) {
+                        logRow = logRecord.getRow();
+                    }
                     byte[] key = keyEncoder.encodeKey(logRow);
                     if (historicalPartition) {
                         key =
@@ -294,6 +320,8 @@ public class KvRecoverHelper {
                                         checkNotNull(historicalPartitionGetter)
                                                 .getPartition(logRow),
                                         key);
+                    } else {
+                        key = keyLayout.encode(KvNamespace.DATA, key);
                     }
                     byte[] value = null;
                     if (changeType != ChangeType.DELETE) {
@@ -306,7 +334,11 @@ public class KvRecoverHelper {
                     }
                     resumeRecordConsumer.accept(
                             new KeyValueAndLogOffset(
-                                    changeType, key, value, logRecord.logOffset()));
+                                    KvNamespace.DATA,
+                                    changeType,
+                                    key,
+                                    value,
+                                    logRecord.logOffset()));
 
                     // reuse the logRow instance which is usually a CompactedRow which
                     // has been deserialized during toKvRow(..)
@@ -318,12 +350,18 @@ public class KvRecoverHelper {
     }
 
     private LogRecordReadContext createLogRecordReadContext() {
+        SchemaGetter walSchemas =
+                systemCodec == null ? schemaGetter : SystemKvCodec.walSchemaGetter(schemaGetter);
+        RowType walRowType =
+                systemCodec == null
+                        ? currentRowType
+                        : walSchemas.getSchema(currentSchemaId).getRowType();
         if (logFormat == LogFormat.ARROW) {
             return LogRecordReadContext.createArrowReadContext(
-                    currentRowType, currentSchemaId, schemaGetter);
+                    walRowType, currentSchemaId, walSchemas);
         } else if (logFormat == LogFormat.COMPACTED) {
             return LogRecordReadContext.createCompactedRowReadContext(
-                    currentRowType, currentSchemaId, schemaGetter);
+                    walRowType, currentSchemaId, walSchemas);
         } else {
             throw new UnsupportedOperationException("Unsupported log format: " + logFormat);
         }
@@ -382,13 +420,19 @@ public class KvRecoverHelper {
     }
 
     private static final class KeyValueAndLogOffset {
+        private final KvNamespace namespace;
         private final ChangeType changeType;
         private final byte[] key;
         private final @Nullable byte[] value;
         private final long logOffset;
 
         public KeyValueAndLogOffset(
-                ChangeType changeType, byte[] key, byte[] value, long logOffset) {
+                KvNamespace namespace,
+                ChangeType changeType,
+                byte[] key,
+                byte[] value,
+                long logOffset) {
+            this.namespace = namespace;
             this.changeType = changeType;
             this.key = key;
             this.value = value;

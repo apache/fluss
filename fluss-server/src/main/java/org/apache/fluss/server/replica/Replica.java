@@ -53,6 +53,7 @@ import org.apache.fluss.record.KvRecordBatch;
 import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.record.LogRecords;
 import org.apache.fluss.record.MemoryLogRecords;
+import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.rpc.util.PredicateMessageUtils;
@@ -1140,8 +1141,7 @@ public final class Replica {
                                 rowCount,
                                 autoIncIDRange,
                                 recoverContext,
-                                tableConfig.getKvFormat(),
-                                tableConfig.getLogFormat(),
+                                tableConfig,
                                 schemaGetter,
                                 remoteLogFetcher,
                                 isHistoricalPartition());
@@ -1714,6 +1714,14 @@ public final class Replica {
         return followerReplica;
     }
 
+    private void validateDataQueryKeys(List<byte[]> keys) {
+        if (kvTablet.getKvKeyLayout() == KvKeyLayout.NAMESPACED) {
+            for (byte[] key : keys) {
+                kvTablet.getKvKeyLayout().validateDataKey(key);
+            }
+        }
+    }
+
     public List<ByteArraySlice> lookups(List<byte[]> keys) {
         if (!isKvTable()) {
             throw new NonPrimaryKeyTableException(
@@ -1731,6 +1739,7 @@ public final class Replica {
                         }
                         checkNotNull(
                                 kvTablet, "KvTablet for the replica to get key shouldn't be null.");
+                        validateDataQueryKeys(keys);
                         return kvTablet.multiGet(keys);
                     } catch (IOException e) {
                         String errorMsg =
@@ -1747,7 +1756,8 @@ public final class Replica {
      * Lookups that also see entries still pending in the kv pre-write buffer. Only for internal
      * reads that must observe their own just-written data (e.g. the re-lookup of
      * lookup-with-insert-if-not-exists after an {@code acks = 1} insert, where the asynchronous
-     * flush may not have materialized the insert into RocksDB yet).
+     * flush may not have materialized the insert into RocksDB yet). Keys must already satisfy the
+     * DATA physical-key contract validated by the external lookup entry point.
      */
     public List<ByteArraySlice> lookupsFromBufferOrKv(List<byte[]> keys) {
         if (!isKvTable()) {
@@ -1801,6 +1811,7 @@ public final class Replica {
                         }
                         checkNotNull(
                                 kvTablet, "KvTablet for the replica to get key shouldn't be null.");
+                        kvTablet.getKvKeyLayout().validateDataKey(prefixKey);
                         return kvTablet.prefixLookup(prefixKey, maxCandidates);
                     } catch (IOException e) {
                         String errorMsg =
