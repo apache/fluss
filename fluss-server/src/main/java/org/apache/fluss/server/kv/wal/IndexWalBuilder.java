@@ -70,6 +70,13 @@ public class IndexWalBuilder implements WalBuilder {
     }
 
     @Override
+    public void setSystemState(int systemRecordCount, byte[] systemStateBytes) {
+        if (systemRecordCount > 0) {
+            throw new UnsupportedOperationException("System state is not supported in INDEXED WAL");
+        }
+    }
+
+    @Override
     public void deallocate() {
         memorySegmentPool.returnAll(outputView.allocatedPooledSegments());
     }

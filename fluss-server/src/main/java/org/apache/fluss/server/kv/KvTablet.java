@@ -498,8 +498,9 @@ public final class KvTablet {
                             && !tableConfig.isDataLakeEnabled(),
                     "Namespaced KV does not support lake tables");
             checkArgument(
-                    logTablet.getLogFormat() == LogFormat.COMPACTED,
-                    "Namespaced WAL requires COMPACTED format");
+                    logTablet.getLogFormat() == LogFormat.COMPACTED
+                            || logTablet.getLogFormat() == LogFormat.ARROW,
+                    "Namespaced WAL requires ARROW or COMPACTED format");
             checkArgument(!rowTtl.isPresent(), "Namespaced KV does not support TTL");
         }
         KvValueLayout kvValueLayout =
@@ -909,11 +910,11 @@ public final class KvTablet {
                 () -> {
                     rocksDBKv.checkIfRocksDBClosed();
 
-                    List<NamespacedKvCodec.EncodedSystemRecord> encodedSystemRecords =
+                    List<SystemKvCodec.EncodedSystemRecord> encodedSystemRecords =
                             kvWriteProcessor.encodeSystemRecords(systemRecords);
                     long pendingFlushBytesAfterWrite =
                             kvPreWriteBuffer.pendingFlushBytes() + kvRecords.sizeInBytes();
-                    for (NamespacedKvCodec.EncodedSystemRecord record : encodedSystemRecords) {
+                    for (SystemKvCodec.EncodedSystemRecord record : encodedSystemRecords) {
                         pendingFlushBytesAfterWrite += record.stateBytes();
                     }
 

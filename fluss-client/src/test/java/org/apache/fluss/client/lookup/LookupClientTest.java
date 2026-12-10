@@ -37,6 +37,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
+import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
@@ -84,24 +85,20 @@ class LookupClientTest {
                                 ? lookup.lookupBy(buckets).createLookuper()
                                 : lookup.createLookuper();
                 for (byte leading : new byte[] {0, 1}) {
-                    byte[] logical =
-                            prefix && !composite
-                                    ? new byte[] {leading}
-                                    : new byte[] {leading, (byte) 21};
+                    boolean single = prefix && !composite;
+                    byte[] logical = single ? new byte[] {leading} : new byte[] {leading, 21};
                     byte[] physical =
                             layout == KvKeyLayout.PLAIN
                                     ? logical
-                                    : prefix && !composite
-                                            ? new byte[] {0, leading}
-                                            : new byte[] {0, leading, 21};
-                    int bucket =
-                            BucketingFunction.of(null)
-                                    .bucketing(composite ? logical : new byte[] {leading}, 3);
-                    lookuper.lookup(
-                                    prefix && !composite
-                                            ? GenericRow.of(leading)
-                                            : GenericRow.of(leading, (byte) 21))
-                            .get();
+                                    : ByteBuffer.allocate(logical.length + 1)
+                                            .put((byte) 0)
+                                            .put(logical)
+                                            .array();
+                    byte[] bucketKey = composite ? logical : new byte[] {leading};
+                    int bucket = BucketingFunction.of(null).bucketing(bucketKey, 3);
+                    GenericRow query =
+                            single ? GenericRow.of(leading) : GenericRow.of(leading, (byte) 21);
+                    lookuper.lookup(query).get();
                     assertThat(client.lastBucket).isEqualTo(new TableBucket(1L, bucket));
                     assertThat(client.lastKey).containsExactly(physical);
                 }

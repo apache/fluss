@@ -41,6 +41,7 @@ import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.record.LogRecords;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.record.MemoryLogRecordsArrowBuilder;
+import org.apache.fluss.record.MemoryLogRecordsCompactedBuilder;
 import org.apache.fluss.record.MemoryLogRecordsIndexedBuilder;
 import org.apache.fluss.remote.RemoteLogSegment;
 import org.apache.fluss.row.BinaryString;
@@ -523,6 +524,50 @@ public class DataTestUtils {
                 logFormat,
                 DEFAULT_COMPRESSION,
                 appendOnly);
+    }
+
+    /** Creates a native DATA batch carrying a V3 system-state trailer. */
+    public static MemoryLogRecords createMemoryLogRecordsWithSystemState(
+            RowType rowType,
+            int schemaId,
+            List<Object[]> objects,
+            LogFormat format,
+            int systemRecordCount,
+            byte[] state,
+            boolean appendOnly)
+            throws Exception {
+        byte magic = org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V3;
+        UnmanagedPagedOutputView output = new UnmanagedPagedOutputView(128);
+        if (format == LogFormat.COMPACTED) {
+            try (MemoryLogRecordsCompactedBuilder builder =
+                    MemoryLogRecordsCompactedBuilder.builder(
+                            schemaId, Integer.MAX_VALUE, output, appendOnly, magic)) {
+                for (Object[] object : objects) {
+                    builder.append(
+                            appendOnly ? ChangeType.APPEND_ONLY : ChangeType.INSERT,
+                            compactedRow(rowType, object));
+                }
+                builder.setSystemState(systemRecordCount, state);
+                return MemoryLogRecords.pointToBytesView(builder.build());
+            }
+        }
+        try (BufferAllocator allocator = new RootAllocator(Integer.MAX_VALUE);
+                ArrowWriterPool pool = new ArrowWriterPool(allocator)) {
+            ArrowWriter writer =
+                    pool.getOrCreateWriter(
+                            1L, schemaId, Integer.MAX_VALUE, rowType, DEFAULT_COMPRESSION);
+            try (MemoryLogRecordsArrowBuilder builder =
+                    MemoryLogRecordsArrowBuilder.builder(
+                            schemaId, writer, output, appendOnly, null, magic)) {
+                for (Object[] object : objects) {
+                    builder.append(
+                            appendOnly ? ChangeType.APPEND_ONLY : ChangeType.INSERT,
+                            row(rowType, object));
+                }
+                builder.setSystemState(systemRecordCount, state);
+                return MemoryLogRecords.pointToBytesView(builder.build());
+            }
+        }
     }
 
     public static MemoryLogRecords createBasicMemoryLogRecords(

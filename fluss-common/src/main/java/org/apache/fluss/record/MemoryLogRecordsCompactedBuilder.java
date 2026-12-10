@@ -53,6 +53,17 @@ public class MemoryLogRecordsCompactedBuilder extends MemoryLogRecordsRowBuilder
                 appendOnly);
     }
 
+    /** Creates a row batch with an explicit log format version. */
+    public static MemoryLogRecordsCompactedBuilder builder(
+            int schemaId,
+            int writeLimit,
+            AbstractPagedOutputView outputView,
+            boolean appendOnly,
+            byte magic) {
+        return new MemoryLogRecordsCompactedBuilder(
+                BUILDER_DEFAULT_OFFSET, schemaId, writeLimit, magic, outputView, appendOnly);
+    }
+
     @VisibleForTesting
     public static MemoryLogRecordsCompactedBuilder builder(
             long baseLogOffset,

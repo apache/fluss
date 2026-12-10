@@ -24,8 +24,10 @@ import org.apache.fluss.exception.OutOfOrderSequenceException;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.record.FileLogRecords;
 import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.record.LogRecordBatch;
+import org.apache.fluss.record.LogRecordBatchFormat;
 import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.record.LogTestBase;
 import org.apache.fluss.record.MemoryLogRecords;
@@ -37,16 +39,20 @@ import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.clock.ManualClock;
 import org.apache.fluss.utils.clock.SystemClock;
 import org.apache.fluss.utils.concurrent.FlussScheduler;
+import org.apache.fluss.utils.crc.Crc32C;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -68,6 +74,7 @@ import static org.apache.fluss.record.TestData.DATA1_TABLE_ID;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH;
 import static org.apache.fluss.record.TestData.DEFAULT_SCHEMA_ID;
 import static org.apache.fluss.record.TestData.TEST_SCHEMA_GETTER;
+import static org.apache.fluss.testutils.DataTestUtils.createMemoryLogRecordsWithSystemState;
 import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsByObject;
 import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsWithWriterId;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
@@ -119,6 +126,85 @@ final class LogTabletTest extends LogTestBase {
     @AfterEach
     public void teardown() throws Exception {
         scheduler.shutdown();
+    }
+
+    @ParameterizedTest
+    @EnumSource(
+            value = LogFormat.class,
+            names = {"ARROW", "COMPACTED"})
+    void testSystemTrailerSharesWriterDeduplicationAndFollowerBoundary(LogFormat format)
+            throws Exception {
+        MemoryLogRecords records = systemTrailerBatch(format);
+        LogAppendInfo initial = logTablet.appendAsLeader(records);
+        assertThat(initial.lastOffset()).isEqualTo(1L);
+        LogAppendInfo duplicate = logTablet.appendAsLeader(systemTrailerBatch(format));
+        assertThat(duplicate.duplicated()).isTrue();
+        assertThat(duplicate.lastOffset()).isEqualTo(initial.lastOffset());
+        assertThat(logTablet.localLogEndOffset()).isEqualTo(2L);
+        int dataEnd = records.sizeInBytes() - 12;
+        assertThat(
+                        logTablet
+                                .read(0L, dataEnd, FetchIsolation.LOG_END, true)
+                                .getRecords()
+                                .sizeInBytes())
+                .isEqualTo(records.sizeInBytes());
+        FileLogRecords partial =
+                (FileLogRecords)
+                        logTablet.read(0L, dataEnd, FetchIsolation.LOG_END, false).getRecords();
+        ByteBuffer bytes = ByteBuffer.allocate(partial.sizeInBytes());
+        partial.readInto(bytes, 0);
+        LogTablet follower = createLogTablet(conf);
+        File directory = follower.getLogDir();
+        try {
+            follower.appendAsFollower(MemoryLogRecords.pointToByteBuffer(bytes));
+            assertThat(follower.localLogEndOffset()).isZero();
+            assertThat(follower.activeWriters()).isEmpty();
+            follower.close();
+            follower = createLogTablet(conf, SystemClock.getInstance(), directory);
+            LogAppendInfo retry = follower.appendAsLeader(systemTrailerBatch(format));
+            assertThat(retry.duplicated()).isFalse();
+            assertThat(retry.lastOffset()).isEqualTo(1L);
+            assertThat(follower.localLogEndOffset()).isEqualTo(2L);
+            Iterable<LogRecordBatch> batches =
+                    follower.read(0L, Integer.MAX_VALUE, FetchIsolation.LOG_END, true)
+                            .getRecords()
+                            .batches();
+            assertThat(batches).hasSize(1);
+            assertThat(batches.iterator().next().systemStateBytes()).hasSize(12);
+        } finally {
+            follower.close();
+        }
+    }
+
+    private MemoryLogRecords systemTrailerBatch(LogFormat format) throws Exception {
+        byte[] state =
+                ByteBuffer.allocate(12)
+                        .order(ByteOrder.LITTLE_ENDIAN)
+                        .putInt(1)
+                        .putLong(0L)
+                        .array();
+        MemoryLogRecords records =
+                createMemoryLogRecordsWithSystemState(
+                        baseRowType,
+                        schemaId,
+                        Collections.singletonList(new Object[] {1, "a"}),
+                        format,
+                        1,
+                        state,
+                        false);
+        byte magic = LogRecordBatchFormat.LOG_MAGIC_VALUE_V3;
+        records.getMemorySegment().putLong(LogRecordBatchFormat.writeClientIdOffset(magic), 23L);
+        records.getMemorySegment().putInt(LogRecordBatchFormat.batchSequenceOffset(magic), 0);
+        int start = LogRecordBatchFormat.schemaIdOffset(magic);
+        records.getMemorySegment()
+                .putInt(
+                        LogRecordBatchFormat.crcOffset(magic),
+                        (int)
+                                Crc32C.compute(
+                                        records.getMemorySegment().wrap(0, records.sizeInBytes()),
+                                        start,
+                                        records.sizeInBytes() - start));
+        return records;
     }
 
     @Test

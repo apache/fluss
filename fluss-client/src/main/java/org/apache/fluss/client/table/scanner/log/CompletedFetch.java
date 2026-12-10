@@ -53,6 +53,7 @@ import java.util.List;
 import java.util.OptionalLong;
 import java.util.function.Predicate;
 
+import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V3;
 import static org.apache.fluss.record.LogRecordBatchFormat.recordBatchHeaderSize;
 import static org.apache.fluss.utils.ExceptionUtils.findThrowable;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -345,6 +346,15 @@ public abstract class CompletedFetch {
                     break;
                 }
 
+                if (batch.magic() >= LOG_MAGIC_VALUE_V3 && batch.getRecordCount() == 0) {
+                    try {
+                        batch.records(readContext).close();
+                    } catch (RuntimeException e) {
+                        throw classifyBatchReadFailure(e, batch);
+                    }
+                    nextFetchOffset = Math.max(nextFetchOffset, batch.nextLogOffset());
+                    continue;
+                }
                 pendingBatch = batch;
                 readContext.resolveBatchSchema(batch.schemaId());
                 pendingBatch = null;

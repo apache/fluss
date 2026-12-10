@@ -58,9 +58,11 @@ import javax.annotation.Nullable;
 
 import java.util.List;
 
+import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V3;
 import static org.apache.fluss.server.TabletManagerBase.getTableInfo;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
+import static org.apache.fluss.utils.Preconditions.checkState;
 
 /** A helper for recovering Kv from log. */
 public class KvRecoverHelper {
@@ -82,7 +84,8 @@ public class KvRecoverHelper {
     private RowType currentRowType;
 
     private KeyEncoder keyEncoder;
-    @Nullable private final NamespacedKvCodec namespaceCodec;
+    private final KvKeyLayout keyLayout;
+    @Nullable private final SystemKvCodec systemCodec;
     private RowEncoder rowEncoder;
     private final KvStateValueEncoder stateValueEncoder;
     @Nullable private final RowTtlTimestampProvider rowTtlTimestampProvider;
@@ -110,10 +113,8 @@ public class KvRecoverHelper {
         this.recoverContext = recoverContext;
         this.kvFormat = tableConfig.getKvFormat();
         this.logFormat = tableConfig.getLogFormat();
-        this.namespaceCodec =
-                tableConfig.getKvKeyLayout() == KvKeyLayout.NAMESPACED
-                        ? new NamespacedKvCodec(schemaGetter)
-                        : null;
+        this.keyLayout = tableConfig.getKvKeyLayout();
+        this.systemCodec = keyLayout == KvKeyLayout.NAMESPACED ? new SystemKvCodec() : null;
         this.schemaGetter = schemaGetter;
         this.stateValueEncoder = kvTablet.getStateValueEncoder();
         this.rowTtlTimestampProvider = kvTablet.getRowTtlTimestampProvider();
@@ -130,9 +131,7 @@ public class KvRecoverHelper {
         // align with the local log; the data in pre-write will be flush after the corresponding log
         // offset is acked(when high watermark is advanced to the offset)
 
-        if (namespaceCodec == null) {
-            initSchema(schemaGetter.getLatestSchemaInfo().getSchemaId());
-        }
+        initSchema(schemaGetter.getLatestSchemaInfo().getSchemaId());
 
         Schema schema = schemaGetter.getLatestSchemaInfo().getSchema();
 
@@ -233,10 +232,7 @@ public class KvRecoverHelper {
             FetchIsolation fetchIsolation,
             ThrowingConsumer<KeyValueAndLogOffset, Exception> resumeRecordConsumer)
             throws Exception {
-        try (LogRecordReadContext plainContext =
-                namespaceCodec == null ? createLogRecordReadContext() : null) {
-            LogRecordBatch.ReadContext readContext =
-                    plainContext != null ? plainContext : namespaceCodec.readContext();
+        try (LogRecordReadContext readContext = createLogRecordReadContext()) {
             long nextFetchOffset = startFetchOffset;
             while (true) {
                 final Iterable<LogRecordBatch> batches;
@@ -284,11 +280,14 @@ public class KvRecoverHelper {
      */
     private long applyLogRecordBatch(
             LogRecordBatch logRecordBatch,
-            LogRecordBatch.ReadContext readContext,
+            LogRecordReadContext readContext,
             RowCountUpdater rowCountUpdater,
             AutoIncIDRangeUpdater autoIncIdRangeUpdater,
             ThrowingConsumer<KeyValueAndLogOffset, Exception> resumeRecordConsumer)
             throws Exception {
+        if (logRecordBatch.magic() >= LOG_MAGIC_VALUE_V3) {
+            logRecordBatch.ensureValid();
+        }
         if (rowTtlTimestampProvider != null) {
             rowTtlTimestampProvider.prepareForBatch(logRecordBatch.commitTimestamp());
         }
@@ -296,59 +295,56 @@ public class KvRecoverHelper {
             while (logRecordIter.hasNext()) {
                 LogRecord logRecord = logRecordIter.next();
                 ChangeType changeType = logRecord.getChangeType();
-                KvNamespace namespace = KvNamespace.DATA;
-                short schemaId;
-                InternalRow logRow = logRecord.getRow();
-                if (namespaceCodec != null) {
-                    NamespacedKvCodec.Decoded decoded =
-                            namespaceCodec.decodeWalEnvelope(
-                                    logRow, (short) logRecordBatch.schemaId());
-                    namespace = decoded.namespace;
-                    schemaId = decoded.schemaId;
-                    logRow = decoded.row;
-                } else {
-                    schemaId = currentSchemaId.shortValue();
-                }
-                if (namespace == KvNamespace.DATA
-                        && (namespaceCodec == null
-                                || changeType == ChangeType.INSERT
-                                || changeType == ChangeType.DELETE)) {
-                    rowCountUpdater.applyChange(changeType);
-                }
+                rowCountUpdater.applyChange(changeType);
+
                 if (changeType != ChangeType.UPDATE_BEFORE) {
-                    byte[] key;
-                    if (namespaceCodec != null) {
-                        key = namespaceCodec.physicalKey(namespace, schemaId, logRow);
-                    } else {
-                        key = keyEncoder.encodeKey(logRow);
-                        if (historicalPartition) {
-                            key =
-                                    HistoricalKvKeyEncoder.encode(
-                                            checkNotNull(historicalPartitionGetter)
-                                                    .getPartition(logRow),
-                                            key);
-                        }
+                    InternalRow logRow = logRecord.getRow();
+                    byte[] key = keyEncoder.encodeKey(logRow);
+                    if (historicalPartition) {
+                        key =
+                                HistoricalKvKeyEncoder.encode(
+                                        checkNotNull(historicalPartitionGetter)
+                                                .getPartition(logRow),
+                                        key);
+                    }
+                    if (!historicalPartition) {
+                        key = keyLayout.encode(KvNamespace.DATA, key);
                     }
                     byte[] value = null;
                     if (changeType != ChangeType.DELETE) {
                         // the log row format may not compatible with kv row format,
                         // e.g, arrow vs. compacted, thus needs a conversion here.
-                        BinaryRow row =
-                                namespaceCodec != null ? (BinaryRow) logRow : toKvRow(logRow);
-                        value =
-                                stateValueEncoder.encodeValue(
-                                        new BinaryValue(schemaId, row), logRecord.logOffset());
+                        BinaryRow row = toKvRow(logRow);
+                        BinaryValue binaryValue =
+                                new BinaryValue(currentSchemaId.shortValue(), row);
+                        value = stateValueEncoder.encodeValue(binaryValue, logRecord.logOffset());
                     }
                     resumeRecordConsumer.accept(
                             new KeyValueAndLogOffset(
-                                    namespace, changeType, key, value, logRecord.logOffset()));
+                                    KvNamespace.DATA,
+                                    changeType,
+                                    key,
+                                    value,
+                                    logRecord.logOffset()));
+
                     // reuse the logRow instance which is usually a CompactedRow which
                     // has been deserialized during toKvRow(..)
-                    if (namespace == KvNamespace.DATA) {
-                        autoIncIdRangeUpdater.applyRecord(changeType, logRow);
-                    }
+                    autoIncIdRangeUpdater.applyRecord(changeType, logRow);
                 }
             }
+        }
+        if (logRecordBatch.getSystemStateLength() > 0) {
+            checkState(systemCodec != null, "Unexpected system state for PLAIN layout");
+            long sysOffset = logRecordBatch.baseLogOffset() + logRecordBatch.getRecordCount();
+            for (SystemKvCodec.EncodedSystemRecord sys :
+                    systemCodec.decodeSystemState(logRecordBatch.systemStateBytes())) {
+                resumeRecordConsumer.accept(
+                        new KeyValueAndLogOffset(
+                                sys.namespace, sys.changeType, sys.key, sys.value, sysOffset++));
+            }
+            checkState(
+                    sysOffset == logRecordBatch.nextLogOffset(),
+                    "System state record count does not match batch offsets");
         }
         return logRecordBatch.nextLogOffset();
     }

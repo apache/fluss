@@ -62,6 +62,13 @@ public interface LogRecordBatch {
      */
     Optional<LogRecordBatchStatistics> getStatistics(ReadContext context);
 
+    /** Returns the number of bytes in the system-state trailer, or zero for older batches. */
+    int getSystemStateLength();
+
+    /** Returns a copy of the system-state trailer, or null when it is absent. */
+    @Nullable
+    byte[] systemStateBytes();
+
     /** Raise an exception if the checksum is not valid. */
     void ensureValid();
 

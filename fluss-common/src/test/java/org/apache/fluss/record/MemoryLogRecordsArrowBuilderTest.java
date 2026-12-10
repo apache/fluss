@@ -47,6 +47,8 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -222,6 +224,45 @@ public class MemoryLogRecordsArrowBuilderTest {
                         "The size of first segment of pagedOutputView is too small, need at least "
                                 + expectedBatchSize
                                 + " bytes.");
+    }
+
+    @Test
+    void testSystemTrailerIsIncludedInEstimateAndBuiltOnlyOnce() throws Exception {
+        ArrowWriter writer =
+                provider.getOrCreateWriter(
+                        1L,
+                        DEFAULT_SCHEMA_ID,
+                        Integer.MAX_VALUE,
+                        DATA1_ROW_TYPE,
+                        DEFAULT_COMPRESSION);
+        try (MemoryLogRecordsArrowBuilder builder =
+                MemoryLogRecordsArrowBuilder.builder(
+                        DEFAULT_SCHEMA_ID,
+                        writer,
+                        new ManagedPagedOutputView(new TestingMemorySegmentPool(1024)),
+                        false,
+                        null,
+                        LogRecordBatchFormat.LOG_MAGIC_VALUE_V3)) {
+            builder.append(ChangeType.INSERT, row(DATA1_ROW_TYPE, new Object[] {1, "a"}));
+            int beforeTrailer = builder.estimatedSizeInBytes();
+            byte[] state =
+                    ByteBuffer.allocate(12)
+                            .order(ByteOrder.LITTLE_ENDIAN)
+                            .putInt(1)
+                            .putLong(0L)
+                            .array();
+            builder.setSystemState(1, state);
+            assertThat(builder.estimatedSizeInBytes()).isEqualTo(beforeTrailer + state.length);
+            MemoryLogRecords first = MemoryLogRecords.pointToBytesView(builder.build());
+            builder.setWriterState(7L, 1);
+            MemoryLogRecords rebuilt = MemoryLogRecords.pointToBytesView(builder.build());
+            assertThat(rebuilt.sizeInBytes()).isEqualTo(first.sizeInBytes());
+            LogRecordBatch batch = rebuilt.batches().iterator().next();
+            batch.ensureValid();
+            assertThat(batch.systemStateBytes()).isEqualTo(state);
+            assertThat(batch.nextLogOffset()).isEqualTo(2L);
+            assertThat(batch.writerId()).isEqualTo(7L);
+        }
     }
 
     @Test

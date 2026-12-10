@@ -62,6 +62,14 @@ public class LogRecordBatchFormat {
     // Statistics format version
     public static final byte STATISTICS_VERSION = 1;
 
+    /**
+     * V3 retains all V2 offsets and adds an int32 SystemStateLength immediately after the V2
+     * header. Statistics and native DATA follow the extended header; system state is the trailer.
+     * RecordCount counts only DATA; LastOffsetDelta includes DATA and system records. The CRC
+     * covers SchemaId through the batch end, including the length fields and system trailer.
+     */
+    public static final byte LOG_MAGIC_VALUE_V3 = 3;
+
     // ----------------------------------------------------------------------------------------
     // Format of Magic Version: V2
     // ----------------------------------------------------------------------------------------
@@ -146,6 +154,9 @@ public class LogRecordBatchFormat {
 
     // V2 record batch header size (fixed part, without statistics data)
     public static final int V2_RECORD_BATCH_HEADER_SIZE = V2_STATISTICS_DATA_OFFSET;
+
+    public static final int V3_SYSTEM_STATE_LENGTH_OFFSET = V2_RECORD_BATCH_HEADER_SIZE;
+    public static final int V3_RECORD_BATCH_HEADER_SIZE = V2_RECORD_BATCH_HEADER_SIZE + 4;
 
     // ----------------------------------------------------------------------------------------
     // Format of Magic Version: V1
@@ -276,6 +287,7 @@ public class LogRecordBatchFormat {
             case LOG_MAGIC_VALUE_V0:
             case LOG_MAGIC_VALUE_V1:
                 throw new UnsupportedOperationException("Leader epoch is not supported in V0/V1");
+            case LOG_MAGIC_VALUE_V3:
             case LOG_MAGIC_VALUE_V2:
                 return V2_LEADER_EPOCH_OFFSET;
             default:
@@ -289,6 +301,7 @@ public class LogRecordBatchFormat {
                 return V0_CRC_OFFSET;
             case LOG_MAGIC_VALUE_V1:
                 return V1_CRC_OFFSET;
+            case LOG_MAGIC_VALUE_V3:
             case LOG_MAGIC_VALUE_V2:
                 return V2_CRC_OFFSET;
             default:
@@ -302,6 +315,7 @@ public class LogRecordBatchFormat {
                 return V0_SCHEMA_ID_OFFSET;
             case LOG_MAGIC_VALUE_V1:
                 return V1_SCHEMA_ID_OFFSET;
+            case LOG_MAGIC_VALUE_V3:
             case LOG_MAGIC_VALUE_V2:
                 return V2_SCHEMA_ID_OFFSET;
             default:
@@ -315,6 +329,7 @@ public class LogRecordBatchFormat {
                 return V0_ATTRIBUTES_OFFSET;
             case LOG_MAGIC_VALUE_V1:
                 return V1_ATTRIBUTES_OFFSET;
+            case LOG_MAGIC_VALUE_V3:
             case LOG_MAGIC_VALUE_V2:
                 return V2_ATTRIBUTES_OFFSET;
             default:
@@ -328,6 +343,7 @@ public class LogRecordBatchFormat {
                 return V0_LAST_OFFSET_DELTA_OFFSET;
             case LOG_MAGIC_VALUE_V1:
                 return V1_LAST_OFFSET_DELTA_OFFSET;
+            case LOG_MAGIC_VALUE_V3:
             case LOG_MAGIC_VALUE_V2:
                 return V2_LAST_OFFSET_DELTA_OFFSET;
             default:
@@ -341,6 +357,7 @@ public class LogRecordBatchFormat {
                 return V0_WRITE_CLIENT_ID_OFFSET;
             case LOG_MAGIC_VALUE_V1:
                 return V1_WRITE_CLIENT_ID_OFFSET;
+            case LOG_MAGIC_VALUE_V3:
             case LOG_MAGIC_VALUE_V2:
                 return V2_WRITE_CLIENT_ID_OFFSET;
             default:
@@ -354,6 +371,7 @@ public class LogRecordBatchFormat {
                 return V0_BATCH_SEQUENCE_OFFSET;
             case LOG_MAGIC_VALUE_V1:
                 return V1_BATCH_SEQUENCE_OFFSET;
+            case LOG_MAGIC_VALUE_V3:
             case LOG_MAGIC_VALUE_V2:
                 return V2_BATCH_SEQUENCE_OFFSET;
             default:
@@ -367,6 +385,7 @@ public class LogRecordBatchFormat {
                 return V0_RECORDS_COUNT_OFFSET;
             case LOG_MAGIC_VALUE_V1:
                 return V1_RECORDS_COUNT_OFFSET;
+            case LOG_MAGIC_VALUE_V3:
             case LOG_MAGIC_VALUE_V2:
                 return V2_RECORDS_COUNT_OFFSET;
             default:
@@ -380,6 +399,8 @@ public class LogRecordBatchFormat {
                 return V0_RECORD_BATCH_HEADER_SIZE;
             case LOG_MAGIC_VALUE_V1:
                 return V1_RECORD_BATCH_HEADER_SIZE;
+            case LOG_MAGIC_VALUE_V3:
+                return V3_RECORD_BATCH_HEADER_SIZE;
             case LOG_MAGIC_VALUE_V2:
                 return V2_RECORD_BATCH_HEADER_SIZE;
             default:
@@ -398,6 +419,7 @@ public class LogRecordBatchFormat {
                         "Statistics not supported in magic version " + magic);
             case LOG_MAGIC_VALUE_V1:
                 return V1_STATISTICS_LENGTH_OFFSET;
+            case LOG_MAGIC_VALUE_V3:
             case LOG_MAGIC_VALUE_V2:
                 return V2_STATISTICS_LENGTH_OFFSET;
             default:
@@ -416,10 +438,27 @@ public class LogRecordBatchFormat {
                         "Statistics not supported in magic version " + magic);
             case LOG_MAGIC_VALUE_V1:
                 return V1_STATISTICS_DATA_OFFSET;
+            case LOG_MAGIC_VALUE_V3:
+                return V3_RECORD_BATCH_HEADER_SIZE;
             case LOG_MAGIC_VALUE_V2:
                 return V2_STATISTICS_DATA_OFFSET;
             default:
                 throw new IllegalArgumentException("Unsupported magic value " + magic);
+        }
+    }
+
+    /** Returns the V3 system-state length field offset. */
+    public static int systemStateLengthOffset(byte magic) {
+        if (magic != LOG_MAGIC_VALUE_V3) {
+            throw new IllegalArgumentException("System state is not supported for magic " + magic);
+        }
+        return V3_SYSTEM_STATE_LENGTH_OFFSET;
+    }
+
+    /** Removes the system-state trailer from a projected batch header. */
+    public static void clearSystemStateFromHeader(ByteBuffer headerBuffer, byte magic) {
+        if (magic >= LOG_MAGIC_VALUE_V3) {
+            headerBuffer.putInt(systemStateLengthOffset(magic), 0);
         }
     }
 

@@ -37,7 +37,6 @@ import org.apache.fluss.record.KvRecord;
 import org.apache.fluss.record.KvRecordBatch;
 import org.apache.fluss.record.KvRecordReadContext;
 import org.apache.fluss.row.BinaryRow;
-import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.PaddingRow;
 import org.apache.fluss.row.arrow.ArrowWriterProvider;
 import org.apache.fluss.row.encode.KvKeyLayout;
@@ -74,6 +73,8 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
+import static org.apache.fluss.record.LogRecordBatch.CURRENT_LOG_MAGIC_VALUE;
+import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V3;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /**
@@ -83,9 +84,6 @@ import static org.apache.fluss.utils.Preconditions.checkArgument;
  * applies the configured row-merge semantics, stages the resulting mutation in the state pre-write
  * buffer, and appends the generated changelog to the {@link LogTablet}. Staged mutations are
  * truncated when the append fails or is detected as a duplicate.
- *
- * <p>DATA records are followed by server-owned system records in the same WAL batch and prewrite
- * lifecycle.
  *
  * <p>The supplied {@link KvStateAccessor} defines how keys and state are accessed. Normal writes
  * use the original primary key and local state, while historical writes use partition-scoped keys.
@@ -122,8 +120,7 @@ public final class KvWriteProcessor {
     @Nullable private final RowTtlTimestampProvider rowTtlTimestampProvider;
     private final Clock clock;
     private final boolean skipUnchangedUpsert;
-
-    @Nullable private final NamespacedKvCodec namespaceCodec;
+    @Nullable private final SystemKvCodec systemCodec;
 
     /** Creates a KV write processor. */
     public KvWriteProcessor(
@@ -143,8 +140,7 @@ public final class KvWriteProcessor {
             Clock clock,
             boolean skipUnchangedUpsert,
             KvKeyLayout keyLayout) {
-        this.namespaceCodec =
-                keyLayout == KvKeyLayout.NAMESPACED ? new NamespacedKvCodec(schemaGetter) : null;
+        this.systemCodec = keyLayout == KvKeyLayout.NAMESPACED ? new SystemKvCodec() : null;
         this.tableBucket = tableBucket;
         this.logTablet = logTablet;
         this.arrowWriterProvider = arrowWriterProvider;
@@ -167,7 +163,7 @@ public final class KvWriteProcessor {
         this.skipUnchangedUpsert = skipUnchangedUpsert;
     }
 
-    /** Processes DATA and system records with one WAL and prewrite lifecycle. */
+    /** Processes a KV batch against the supplied state and appends its WAL. */
     public LogAppendInfo putAsLeader(
             KvRecordBatch kvRecords,
             @Nullable int[] targetColumns,
@@ -175,11 +171,13 @@ public final class KvWriteProcessor {
             KvStateAccessor stateAccessor,
             @Nullable String originalPartitionName,
             @Nullable HistoricalValueLookup historicalValueLookup,
-            List<NamespacedKvCodec.EncodedSystemRecord> systemRecords)
+            List<SystemKvCodec.EncodedSystemRecord> systemRecords)
             throws Exception {
         WriteContext writeContext = createWriteContext(kvRecords, targetColumns, mergeMode);
         RowType latestRowType = writeContext.latestSchema.getRowType();
-        WalBuilder walBuilder = createWalBuilder(writeContext.latestSchemaId, latestRowType);
+        WalBuilder walBuilder =
+                createWalBuilder(
+                        writeContext.latestSchemaId, latestRowType, !systemRecords.isEmpty());
         // we only support ADD COLUMN LAST, so the BinaryRow after RowMerger is
         // only has fewer ending columns than latest schema, so we pad nulls to
         // the end of the BinaryRow to get the latest schema row.
@@ -199,19 +197,20 @@ public final class KvWriteProcessor {
                             writeContext.rowMerger,
                             writeContext.autoIncrementUpdater,
                             walBuilder,
-                            writeContext.latestSchemaId,
                             latestSchemaRow,
                             logEndOffsetOfPrevBatch,
                             stateAccessor,
                             originalPartitionName,
                             historicalValueLookup);
-            for (NamespacedKvCodec.EncodedSystemRecord record : systemRecords) {
-                walBuilder.append(
-                        record.type,
-                        namespaceCodec.encodeWalEnvelope(record.namespace, record.walPayload));
-                stateAccessor.putSystem(
-                        KvPreWriteBuffer.Key.of(record.key), record.value, nextLogOffset++);
+            if (!systemRecords.isEmpty()) {
+                walBuilder.setSystemState(
+                        systemRecords.size(), systemCodec.serializeSystemState(systemRecords));
+                for (SystemKvCodec.EncodedSystemRecord record : systemRecords) {
+                    stateAccessor.putSystem(
+                            KvPreWriteBuffer.Key.of(record.key), record.value, nextLogOffset++);
+                }
             }
+
             // There will be a situation that these batches of kvRecordBatch have not
             // generated any CDC logs, for example, when client attempts to delete
             // some non-existent keys or MergeEngineType set to FIRST_ROW. In this case,
@@ -245,13 +244,13 @@ public final class KvWriteProcessor {
         }
     }
 
-    List<NamespacedKvCodec.EncodedSystemRecord> encodeSystemRecords(List<KvSystemRecord> records) {
+    List<SystemKvCodec.EncodedSystemRecord> encodeSystemRecords(List<KvSystemRecord> records) {
         checkArgument(records != null, "System records must not be null");
         if (records.isEmpty()) {
             return Collections.emptyList();
         }
-        checkArgument(namespaceCodec != null, "System records require NAMESPACED layout");
-        return namespaceCodec.encodeSystemRecords(records);
+        checkArgument(systemCodec != null, "System records require NAMESPACED layout");
+        return systemCodec.encodeSystemRecords(records);
     }
 
     /**
@@ -344,7 +343,6 @@ public final class KvWriteProcessor {
             RowMerger currentMerger,
             AutoIncrementUpdater autoIncrementUpdater,
             WalBuilder walBuilder,
-            short latestSchemaId,
             PaddingRow latestSchemaRow,
             long startLogOffset,
             KvStateAccessor stateAccessor,
@@ -369,7 +367,6 @@ public final class KvWriteProcessor {
                                 key,
                                 currentMerger,
                                 walBuilder,
-                                latestSchemaId,
                                 latestSchemaRow,
                                 logOffset,
                                 stateAccessor,
@@ -383,7 +380,6 @@ public final class KvWriteProcessor {
                                 currentMerger,
                                 autoIncrementUpdater,
                                 walBuilder,
-                                latestSchemaId,
                                 latestSchemaRow,
                                 logOffset,
                                 stateAccessor,
@@ -398,7 +394,6 @@ public final class KvWriteProcessor {
             KvPreWriteBuffer.Key key,
             RowMerger currentMerger,
             WalBuilder walBuilder,
-            short latestSchemaId,
             PaddingRow latestSchemaRow,
             long logOffset,
             KvStateAccessor stateAccessor,
@@ -431,23 +426,10 @@ public final class KvWriteProcessor {
         // if newValue is null, it means the row should be deleted
         if (newValue == null) {
             return applyDelete(
-                    key,
-                    oldValue,
-                    walBuilder,
-                    latestSchemaId,
-                    latestSchemaRow,
-                    logOffset,
-                    stateAccessor);
+                    key, oldValue, walBuilder, latestSchemaRow, logOffset, stateAccessor);
         } else {
             return applyUpdate(
-                    key,
-                    oldValue,
-                    newValue,
-                    walBuilder,
-                    latestSchemaId,
-                    latestSchemaRow,
-                    logOffset,
-                    stateAccessor);
+                    key, oldValue, newValue, walBuilder, latestSchemaRow, logOffset, stateAccessor);
         }
     }
 
@@ -457,7 +439,6 @@ public final class KvWriteProcessor {
             RowMerger currentMerger,
             AutoIncrementUpdater autoIncrementUpdater,
             WalBuilder walBuilder,
-            short latestSchemaId,
             PaddingRow latestSchemaRow,
             long logOffset,
             KvStateAccessor stateAccessor,
@@ -466,14 +447,7 @@ public final class KvWriteProcessor {
             throws Exception {
         if (canSkipOldValueLookup(currentMerger, autoIncrementUpdater)) {
             return applyUpdate(
-                    key,
-                    null,
-                    currentValue,
-                    walBuilder,
-                    latestSchemaId,
-                    latestSchemaRow,
-                    logOffset,
-                    stateAccessor);
+                    key, null, currentValue, walBuilder, latestSchemaRow, logOffset, stateAccessor);
         }
 
         BinaryValue oldValue =
@@ -484,7 +458,6 @@ public final class KvWriteProcessor {
                     key,
                     valueToInsert,
                     walBuilder,
-                    latestSchemaId,
                     latestSchemaRow,
                     logOffset,
                     autoIncrementUpdater,
@@ -503,30 +476,18 @@ public final class KvWriteProcessor {
         }
 
         return applyUpdate(
-                key,
-                oldValue,
-                newValue,
-                walBuilder,
-                latestSchemaId,
-                latestSchemaRow,
-                logOffset,
-                stateAccessor);
+                key, oldValue, newValue, walBuilder, latestSchemaRow, logOffset, stateAccessor);
     }
 
     private long applyDelete(
             KvPreWriteBuffer.Key key,
             BinaryValue oldValue,
             WalBuilder walBuilder,
-            short latestSchemaId,
             PaddingRow latestSchemaRow,
             long logOffset,
             KvStateAccessor stateAccessor)
             throws Exception {
-        appendDataWal(
-                walBuilder,
-                latestSchemaId,
-                ChangeType.DELETE,
-                latestSchemaRow.replaceRow(oldValue.row));
+        walBuilder.append(ChangeType.DELETE, latestSchemaRow.replaceRow(oldValue.row));
         stateAccessor.delete(key, logOffset);
         return logOffset + 1;
     }
@@ -535,18 +496,13 @@ public final class KvWriteProcessor {
             KvPreWriteBuffer.Key key,
             BinaryValue currentValue,
             WalBuilder walBuilder,
-            short latestSchemaId,
             PaddingRow latestSchemaRow,
             long logOffset,
             AutoIncrementUpdater autoIncrementUpdater,
             KvStateAccessor stateAccessor)
             throws Exception {
         BinaryValue newValue = autoIncrementUpdater.updateAutoIncrementColumns(currentValue);
-        appendDataWal(
-                walBuilder,
-                latestSchemaId,
-                ChangeType.INSERT,
-                latestSchemaRow.replaceRow(newValue.row));
+        walBuilder.append(ChangeType.INSERT, latestSchemaRow.replaceRow(newValue.row));
         stateAccessor.insert(key, stateValueEncoder.encodeValue(newValue, logOffset), logOffset);
         return logOffset + 1;
     }
@@ -556,31 +512,18 @@ public final class KvWriteProcessor {
             @Nullable BinaryValue oldValue,
             BinaryValue newValue,
             WalBuilder walBuilder,
-            short latestSchemaId,
             PaddingRow latestSchemaRow,
             long logOffset,
             KvStateAccessor stateAccessor)
             throws Exception {
         if (changelogImage == ChangelogImage.WAL) {
-            appendDataWal(
-                    walBuilder,
-                    latestSchemaId,
-                    ChangeType.UPDATE_AFTER,
-                    latestSchemaRow.replaceRow(newValue.row));
+            walBuilder.append(ChangeType.UPDATE_AFTER, latestSchemaRow.replaceRow(newValue.row));
             stateAccessor.update(
                     key, stateValueEncoder.encodeValue(newValue, logOffset), logOffset);
             return logOffset + 1;
         } else {
-            appendDataWal(
-                    walBuilder,
-                    latestSchemaId,
-                    ChangeType.UPDATE_BEFORE,
-                    latestSchemaRow.replaceRow(oldValue.row));
-            appendDataWal(
-                    walBuilder,
-                    latestSchemaId,
-                    ChangeType.UPDATE_AFTER,
-                    latestSchemaRow.replaceRow(newValue.row));
+            walBuilder.append(ChangeType.UPDATE_BEFORE, latestSchemaRow.replaceRow(oldValue.row));
+            walBuilder.append(ChangeType.UPDATE_AFTER, latestSchemaRow.replaceRow(newValue.row));
             long updateAfterOffset = logOffset + 1;
             stateAccessor.update(
                     key,
@@ -588,14 +531,6 @@ public final class KvWriteProcessor {
                     updateAfterOffset);
             return logOffset + 2;
         }
-    }
-
-    private void appendDataWal(
-            WalBuilder walBuilder, short schemaId, ChangeType changeType, InternalRow row)
-            throws Exception {
-        walBuilder.append(
-                changeType,
-                namespaceCodec == null ? row : namespaceCodec.encodeDataWalRow(schemaId, row));
     }
 
     /**
@@ -645,7 +580,8 @@ public final class KvWriteProcessor {
         return false;
     }
 
-    private WalBuilder createWalBuilder(int schemaId, RowType rowType) throws Exception {
+    private WalBuilder createWalBuilder(int schemaId, RowType rowType, boolean useV3)
+            throws Exception {
         switch (logFormat) {
             case INDEXED:
                 if (kvFormat == KvFormat.COMPACTED) {
@@ -660,8 +596,9 @@ public final class KvWriteProcessor {
             case COMPACTED:
                 return new CompactedWalBuilder(
                         schemaId,
-                        namespaceCodec == null ? rowType : NamespacedKvCodec.WAL_ROW_TYPE,
-                        memorySegmentPool);
+                        rowType,
+                        memorySegmentPool,
+                        useV3 ? LOG_MAGIC_VALUE_V3 : CURRENT_LOG_MAGIC_VALUE);
             case ARROW:
                 return new ArrowWalBuilder(
                         schemaId,
@@ -674,7 +611,8 @@ public final class KvWriteProcessor {
                                 rowType,
                                 arrowCompressionInfo),
                         memorySegmentPool,
-                        false);
+                        false,
+                        useV3 ? LOG_MAGIC_VALUE_V3 : CURRENT_LOG_MAGIC_VALUE);
             default:
                 throw new IllegalArgumentException("Unsupported log format: " + logFormat);
         }
