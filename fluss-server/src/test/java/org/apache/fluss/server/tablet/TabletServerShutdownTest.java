@@ -43,7 +43,10 @@ final class TabletServerShutdownTest {
 
     @Test
     void testQuiescesTabletUsersBeforeClosingTabletManagers() throws Exception {
-        TestingTabletServer server = createServer();
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.TABLET_SERVER_ID, 0);
+        conf.setString(ConfigOptions.REMOTE_DATA_DIR, DEFAULT_REMOTE_DATA_DIR);
+        TestingTabletServer server = new TestingTabletServer(conf);
         ExecutorService shutdownExecutor = Executors.newSingleThreadExecutor();
         Future<CompletableFuture<Void>> stopServicesInvocation =
                 shutdownExecutor.submit(server::stopServices);
@@ -57,13 +60,7 @@ final class TabletServerShutdownTest {
 
             assertThat(server.getShutdownEvents())
                     .containsExactly(
-                            "rpc-started",
-                            "rpc-completed",
-                            "forwarding-stop",
-                            "rpc-client",
-                            "forwarding-drained",
-                            "replica-manager",
-                            "tablet-managers");
+                            "rpc-started", "rpc-completed", "replica-manager", "tablet-managers");
             assertThat(server.getKvCloseMode()).isEqualTo(KvCloseMode.DISCARD_UNPERSISTED_STATE);
         } finally {
             server.completeRpcShutdown();
@@ -73,35 +70,20 @@ final class TabletServerShutdownTest {
 
     @Test
     void testClosesTabletManagersWhenReplicaManagerShutdownFails() throws Exception {
-        TestingTabletServer server = createServer();
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.TABLET_SERVER_ID, 0);
+        conf.setString(ConfigOptions.REMOTE_DATA_DIR, DEFAULT_REMOTE_DATA_DIR);
+        TestingTabletServer server = new TestingTabletServer(conf);
         server.completeRpcShutdown();
         server.failReplicaManagerShutdown();
 
         assertThatThrownBy(() -> server.stopServices().get(10, TimeUnit.SECONDS))
                 .isInstanceOf(ExecutionException.class)
                 .hasCauseInstanceOf(FlussRuntimeException.class);
-        assertThat(server.getShutdownEvents()).endsWith("replica-manager", "tablet-managers");
+        assertThat(server.getShutdownEvents())
+                .containsExactly(
+                        "rpc-started", "rpc-completed", "replica-manager", "tablet-managers");
         assertThat(server.getKvCloseMode()).isEqualTo(KvCloseMode.DISCARD_UNPERSISTED_STATE);
-    }
-
-    @Test
-    void testRetainsTabletMemoryWhenForwardingStillOwnsSourcePayloads() throws Exception {
-        TestingTabletServer server = createServer();
-        server.forwardingPayloadsReleased = false;
-        server.completeRpcShutdown();
-
-        assertThatThrownBy(() -> server.stopServices().get(10, TimeUnit.SECONDS))
-                .isInstanceOf(ExecutionException.class)
-                .hasCauseInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("Kafka forwarding still owns source data");
-        assertThat(server.getShutdownEvents()).doesNotContain("replica-manager", "tablet-managers");
-    }
-
-    private static TestingTabletServer createServer() {
-        Configuration conf = new Configuration();
-        conf.set(ConfigOptions.TABLET_SERVER_ID, 0);
-        conf.setString(ConfigOptions.REMOTE_DATA_DIR, DEFAULT_REMOTE_DATA_DIR);
-        return new TestingTabletServer(conf);
     }
 
     private static final class TestingTabletServer extends TabletServer {
@@ -109,31 +91,10 @@ final class TabletServerShutdownTest {
         private final CountDownLatch rpcShutdownStarted = new CountDownLatch(1);
         private final List<String> shutdownEvents = new CopyOnWriteArrayList<>();
         private boolean failReplicaManagerShutdown;
-        private boolean forwardingPayloadsReleased = true;
         private KvCloseMode kvCloseMode;
 
         private TestingTabletServer(Configuration conf) {
             super(conf);
-        }
-
-        @Override
-        boolean areForwardingPayloadsReleased() {
-            return forwardingPayloadsReleased;
-        }
-
-        @Override
-        void stopLogForwarding() {
-            shutdownEvents.add("forwarding-stop");
-        }
-
-        @Override
-        void shutdownRpcClient() {
-            shutdownEvents.add("rpc-client");
-        }
-
-        @Override
-        void awaitLogForwarding() {
-            shutdownEvents.add("forwarding-drained");
         }
 
         @Override

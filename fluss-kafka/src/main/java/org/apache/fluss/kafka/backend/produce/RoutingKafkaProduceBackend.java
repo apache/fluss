@@ -56,7 +56,6 @@ public final class RoutingKafkaProduceBackend implements KafkaProduceBackend {
 
     @Override
     public CompletableFuture<KafkaProduceResult> write(KafkaProduceCommand command) {
-        long deadlineNanos = command.deadlineNanos();
         MetadataView view = metadata.getMetadataView(command.listenerName(), ignored -> true);
         List<TopicWrite> directTopics = new ArrayList<>();
         List<TopicWrite> partitionedTopics = new ArrayList<>();
@@ -75,13 +74,13 @@ public final class RoutingKafkaProduceBackend implements KafkaProduceBackend {
             return direct.write(command);
         }
         CompletableFuture<KafkaProduceResult> forwarded =
-                partitioned.write(command.withTopics(partitionedTopics, deadlineNanos));
+                partitioned.write(command.withTopics(partitionedTopics));
         if (directTopics.isEmpty()) {
             return forwarded;
         }
 
         return forwarded.thenCombine(
-                direct.write(command.withTopics(directTopics, deadlineNanos)),
+                direct.write(command.withTopics(directTopics)),
                 (forwardedResult, directResult) -> {
                     Iterator<TopicResult> forwardedTopics = forwardedResult.topics().iterator();
                     Iterator<TopicResult> localTopics = directResult.topics().iterator();

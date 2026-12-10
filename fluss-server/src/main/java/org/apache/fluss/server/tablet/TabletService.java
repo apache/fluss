@@ -37,6 +37,7 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.DefaultValueRecordBatch;
 import org.apache.fluss.record.KvRecordBatch;
 import org.apache.fluss.record.MemoryLogRecords;
+import org.apache.fluss.rpc.RpcClient;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
 import org.apache.fluss.rpc.entity.LookupResultForBucket;
 import org.apache.fluss.rpc.entity.PrefixLookupResultForBucket;
@@ -198,7 +199,6 @@ import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toLookupData;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toPrefixLookupData;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toProduceLogDataForBuckets;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toPutKvDataForBuckets;
-import static org.apache.fluss.utils.Preconditions.checkState;
 
 /** An RPC Gateway service for tablet server. */
 public final class TabletService extends RpcServiceBase
@@ -213,8 +213,9 @@ public final class TabletService extends RpcServiceBase
     private final String interListenerName;
     private final ExecutorService replicaStateChangeExecutor;
     private final ConsumerGroupManager groupManager;
-    private final @Nullable InternalLogWriteClient internalLogWriteClient;
+    private final RpcClient rpcClient;
 
+    /** Creates a tablet service using the server's shared RPC client for internal requests. */
     public TabletService(
             int serverId,
             FileSystem remoteFileSystem,
@@ -230,7 +231,7 @@ public final class TabletService extends RpcServiceBase
             CoordinatorGateway coordinatorGateway,
             String interListenerName,
             ConsumerOffsetTableConfig offsetsConfig,
-            @Nullable InternalLogWriteClient internalLogWriteClient) {
+            RpcClient rpcClient) {
         super(
                 remoteFileSystem,
                 ServerType.TABLET_SERVER,
@@ -247,7 +248,7 @@ public final class TabletService extends RpcServiceBase
         this.scannerManager = scannerManager;
         this.coordinatorGateway = coordinatorGateway;
         this.interListenerName = interListenerName;
-        this.internalLogWriteClient = internalLogWriteClient;
+        this.rpcClient = rpcClient;
         this.replicaStateChangeExecutor = replicaStateChangeExecutor;
         this.groupManager =
                 new ConsumerGroupManager(
@@ -272,10 +273,9 @@ public final class TabletService extends RpcServiceBase
         return metadataCache;
     }
 
-    /** Returns the Kafka forwarding adapter that borrows this server's shared RPC client. */
-    public InternalLogWriteClient getInternalLogWriteClient() {
-        checkState(internalLogWriteClient != null, "Kafka log forwarding is not enabled.");
-        return internalLogWriteClient;
+    /** Returns the shared RPC client owned by this TabletServer. */
+    public RpcClient getRpcClient() {
+        return rpcClient;
     }
 
     /** Returns the native internal listener used for tablet-to-tablet communication. */
@@ -296,15 +296,6 @@ public final class TabletService extends RpcServiceBase
      * for every cache miss. This method may perform blocking metadata I/O.
      */
     public List<PartitionMetadata> getPartitionsForWrite(Collection<PhysicalTablePath> paths) {
-        return getPartitionsForWrite(paths, false);
-    }
-
-    /** Resolves write targets, reading current leaders from ZooKeeper when a refresh is forced. */
-    public List<PartitionMetadata> getPartitionsForWrite(
-            Collection<PhysicalTablePath> paths, boolean forceRefresh) {
-        if (forceRefresh) {
-            return metadataFunctionProvider.getPartitionsMetadataFromZK(paths);
-        }
         Map<PhysicalTablePath, PartitionMetadata> cached =
                 metadataFunctionProvider.getPartitionsMetadataFromCache(paths);
         List<PartitionMetadata> result = new ArrayList<>();

@@ -98,9 +98,9 @@ class KafkaCompiledWritePlanCacheTest {
                 TableDescriptor.builder()
                         .schema(
                                 Schema.newBuilder()
-                                        .column("source", DataTypes.BIGINT())
+                                        .column("source", DataTypes.INT())
                                         .column("day", DataTypes.BIGINT())
-                                        .column("region", DataTypes.INT())
+                                        .column("region", DataTypes.STRING())
                                         .build())
                         .partitionedBy("day", "region")
                         .distributedBy(2)
@@ -114,7 +114,16 @@ class KafkaCompiledWritePlanCacheTest {
         KafkaTopicWritePlan both = cache.getOrCompile(table, () -> compile(table));
         assertThat(both).isNotSameAs(first);
         table.getProperties().setString("table.kafka.partition.day.value", "metadata.timestamp");
-        assertThat(cache.getOrCompile(table, () -> compile(table))).isNotSameAs(both);
+        KafkaTopicWritePlan timestamp = cache.getOrCompile(table, () -> compile(table));
+        assertThat(timestamp).isNotSameAs(both);
+
+        GenericRow originalRow =
+                first.rowAssembler().assemble(record("{\"source\":5,\"region\":\"west\"}"), 1, 0L);
+        assertThat(originalRow.getLong(1)).isEqualTo(5L);
+        assertThat(originalRow.getString(2).toString()).isEqualTo("west");
+        GenericRow remappedRow = timestamp.rowAssembler().assemble(record("{\"source\":5}"), 1, 0L);
+        assertThat(remappedRow.getLong(1)).isEqualTo(1_000L);
+        assertThat(remappedRow.getString(2).toString()).isEqualTo("1");
     }
 
     @Test
@@ -249,6 +258,15 @@ class KafkaCompiledWritePlanCacheTest {
     private static KafkaTopicWritePlan compile(TableInfo tableInfo, AtomicInteger compileCount) {
         compileCount.incrementAndGet();
         return compile(tableInfo);
+    }
+
+    private static Record record(String json) {
+        return new Record(
+                1_000L,
+                TimestampType.CREATE_TIME,
+                null,
+                ByteBuffer.wrap(json.getBytes(StandardCharsets.UTF_8)),
+                Collections.emptyList());
     }
 
     private static KafkaTopicWritePlan compile(TableInfo tableInfo) {

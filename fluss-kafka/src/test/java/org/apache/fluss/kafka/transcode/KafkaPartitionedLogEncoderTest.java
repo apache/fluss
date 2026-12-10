@@ -29,6 +29,7 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.server.metadata.BucketMetadata;
 import org.apache.fluss.server.metadata.PartitionMetadata;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocator;
@@ -44,6 +45,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -57,7 +59,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class KafkaPartitionedLogEncoderTest {
     private final BufferAllocator allocator = BufferAllocatorUtil.createBufferAllocator(null);
     private final LazyMemorySegmentPool memoryPool =
-            LazyMemorySegmentPool.createServerBufferPool(new Configuration());
+            LazyMemorySegmentPool.createServerBufferPool(
+                    new Configuration()
+                            .set(
+                                    ConfigOptions.SERVER_BUFFER_MEMORY_SIZE,
+                                    ConfigOptions.SERVER_BUFFER_PAGE_SIZE.defaultValue())
+                            .set(ConfigOptions.SERVER_BUFFER_POOL_WAIT_TIMEOUT, Duration.ZERO));
     private final KafkaPartitionedLogEncoder encoder =
             new KafkaPartitionedLogEncoder(allocator, memoryPool);
     private final TableInfo table =
@@ -81,17 +88,21 @@ class KafkaPartitionedLogEncoderTest {
     }
 
     @Test
-    void testTargetLimitCountsDistinctTableBuckets() throws Exception {
+    void testTwoTargetsReuseOnePooledPageAndRetainIndependentBatches() throws Exception {
         List<EncodedTarget> targets =
                 encode(2, Long.MAX_VALUE, Long.MAX_VALUE, record("a"), record("b"), record("a"));
-        try {
-            assertThat(targets)
-                    .extracting(EncodedTarget::tableBucket)
-                    .containsExactlyInAnyOrder(
-                            new TableBucket(42, 101L, 0), new TableBucket(42, 102L, 0));
-        } finally {
-            IOUtils.closeAll(targets);
-        }
+        assertThat(memoryPool.usedPages()).isZero();
+        assertThat(targets)
+                .extracting(EncodedTarget::tableBucket)
+                .containsExactly(new TableBucket(42, 101L, 0), new TableBucket(42, 102L, 0));
+        assertThat(targets)
+                .extracting(
+                        target ->
+                                MemoryLogRecords.pointToBytes(target.recordBytes())
+                                        .batchIterator()
+                                        .next()
+                                        .getRecordCount())
+                .containsExactly(2, 1);
     }
 
     @Test
@@ -136,10 +147,8 @@ class KafkaPartitionedLogEncoderTest {
 
     @Test
     void testOutputLimitReleasesAlreadyEncodedBatches() throws Exception {
-        long oneBatchSize;
-        try (EncodedTarget target = encode(1, Long.MAX_VALUE, Long.MAX_VALUE, record("a")).get(0)) {
-            oneBatchSize = target.encodedRecords().records().sizeInBytes();
-        }
+        int oneBatchSize =
+                encode(1, Long.MAX_VALUE, Long.MAX_VALUE, record("a")).get(0).recordBytes().length;
         assertThatThrownBy(() -> encode(2, oneBatchSize, Long.MAX_VALUE, record("a"), record("b")))
                 .isInstanceOf(RecordTooLargeException.class)
                 .hasMessageContaining("output exceeds");

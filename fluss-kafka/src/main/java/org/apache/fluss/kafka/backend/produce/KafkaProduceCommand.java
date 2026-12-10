@@ -29,7 +29,6 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.concurrent.TimeUnit;
 
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
@@ -48,7 +47,6 @@ public final class KafkaProduceCommand {
     private final String listenerName;
     private final @Nullable InetAddress clientAddress;
     private final FlussPrincipal principal;
-    private final @Nullable Long deadlineNanos;
 
     /** Creates a Kafka write command for the authenticated Kafka principal. */
     public KafkaProduceCommand(
@@ -58,18 +56,6 @@ public final class KafkaProduceCommand {
             String listenerName,
             @Nullable InetAddress clientAddress,
             FlussPrincipal principal) {
-        this(acks, timeoutMs, topics, listenerName, clientAddress, principal, null);
-    }
-
-    private KafkaProduceCommand(
-            short acks,
-            int timeoutMs,
-            List<TopicWrite> topics,
-            String listenerName,
-            @Nullable InetAddress clientAddress,
-            FlussPrincipal principal,
-            @Nullable Long deadlineNanos) {
-        this.deadlineNanos = deadlineNanos;
         this.acks = acks;
         this.timeoutMs = timeoutMs;
         this.topics = immutableCopy(topics);
@@ -112,15 +98,9 @@ public final class KafkaProduceCommand {
         return new Session((short) 0, listenerName, false, clientAddress, principal);
     }
 
-    long deadlineNanos() {
-        return deadlineNanos != null
-                ? deadlineNanos
-                : System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
-    }
-
-    KafkaProduceCommand withTopics(List<TopicWrite> selected, long deadlineNanos) {
+    KafkaProduceCommand withTopics(List<TopicWrite> selected) {
         return new KafkaProduceCommand(
-                acks, timeoutMs, selected, listenerName, clientAddress, principal, deadlineNanos);
+                acks, timeoutMs, selected, listenerName, clientAddress, principal);
     }
 
     private static <T> List<T> immutableCopy(List<T> values) {

@@ -316,7 +316,7 @@ class RemoteLogFetcherTest extends RemoteLogTestBase {
                         testCoordinatorGateway,
                         "CLIENT",
                         ConsumerOffsetTableConfig.from(conf),
-                        null);
+                        rpcClient);
         try (RpcServer server =
                 RpcServer.create(
                         conf,

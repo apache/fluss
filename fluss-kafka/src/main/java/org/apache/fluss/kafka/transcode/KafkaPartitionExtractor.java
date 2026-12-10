@@ -17,16 +17,21 @@
 
 package org.apache.fluss.kafka.transcode;
 
+import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.Record;
 import org.apache.fluss.metadata.kafka.partition.KafkaPartitionSource;
-import org.apache.fluss.metadata.kafka.partition.KafkaRecordEvalContext;
+import org.apache.fluss.metadata.kafka.partition.KafkaPartitionSource.ConversionKind;
+import org.apache.fluss.metadata.kafka.partition.KafkaPartitionSource.SourceKind;
 import org.apache.fluss.row.GenericRow;
+import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.TimestampLtz;
 import org.apache.fluss.row.TimestampNtz;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypeChecks;
 import org.apache.fluss.types.DataTypeRoot;
+import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.PartitionUtils;
 
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
 
 import java.util.function.Function;
@@ -41,20 +46,31 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
 final class KafkaPartitionExtractor {
     private final String column;
     private final int position;
-    private final KafkaPartitionSource source;
+    private final SourceKind sourceKind;
+    private final InternalRow.FieldGetter[] getters;
     private final Function<Object, Object> convert;
 
     KafkaPartitionExtractor(
-            String column, int position, KafkaPartitionSource source, DataType target) {
+            String column, int position, KafkaPartitionSource source, RowType rowType) {
         this.column = column;
         this.position = position;
-        this.source = source;
-        this.convert = converter(target);
+        this.sourceKind = source.kind();
+        int[] indices = source.fieldIndices();
+        this.getters = new InternalRow.FieldGetter[indices.length];
+        DataType type = rowType;
+        for (int i = 0; i < indices.length; i++) {
+            type = ((RowType) type).getTypeAt(indices[i]);
+            getters[i] = InternalRow.createFieldGetter(type, indices[i]);
+        }
+        this.convert = converter(source.conversion(), rowType.getTypeAt(position));
     }
 
-    void setField(GenericRow row, KafkaRecordEvalContext context) {
+    void setField(GenericRow row, Record record, int partitionId, long ingestionTime) {
         try {
-            Object value = checkNotNull(source.read(context), "Partition source returned null.");
+            Object value =
+                    checkNotNull(
+                            read(row, record, partitionId, ingestionTime),
+                            "Partition source returned null.");
             row.setField(position, convert.apply(value));
         } catch (RuntimeException e) {
             throw new KafkaRecordEncodingException(
@@ -62,69 +78,91 @@ final class KafkaPartitionExtractor {
         }
     }
 
-    private static Function<Object, Object> converter(DataType target) {
-        DataTypeRoot root = target.getTypeRoot();
-        switch (root) {
-            case BINARY:
-            case BYTES:
-                int width = root == DataTypeRoot.BINARY ? DataTypeChecks.getLength(target) : -1;
-                return value -> {
-                    byte[] bytes =
-                            value instanceof byte[]
-                                    ? (byte[]) value
-                                    : (byte[])
-                                            PartitionUtils.parseValueOfType((String) value, root);
-                    checkArgument(
-                            width < 0 || bytes.length == width,
-                            "Incorrect byte length for %s.",
-                            target);
-                    return bytes;
-                };
-            case BOOLEAN:
-            case TINYINT:
-            case SMALLINT:
-            case INTEGER:
-            case DATE:
-                return value -> value instanceof String ? parse(value, root) : value;
-            case BIGINT:
-                return value ->
-                        value instanceof Number ? ((Number) value).longValue() : parse(value, root);
-            case TIME_WITHOUT_TIME_ZONE:
-                int millisPerUnit =
-                        (int) Math.pow(10, Math.max(0, 3 - DataTypeChecks.getPrecision(target)));
-                return value -> {
-                    int time =
-                            value instanceof Integer
-                                    ? (Integer) value
-                                    : (Integer) parse(value, root);
-                    return time - time % millisPerUnit;
-                };
-            case TIMESTAMP_WITHOUT_TIME_ZONE:
-            case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
-                return timestampConverter(root, DataTypeChecks.getPrecision(target));
-            case FLOAT:
-            case DOUBLE:
-                return value -> {
-                    if (value instanceof Number) {
-                        return value;
+    private @Nullable Object read(
+            GenericRow row, Record record, int partitionId, long ingestionTime) {
+        switch (sourceKind) {
+            case METADATA_TIMESTAMP:
+                return record.hasTimestamp() ? record.timestamp() : null;
+            case METADATA_PARTITION:
+                return partitionId;
+            case METADATA_INGESTION_TIME:
+                return ingestionTime;
+            case ROW_FIELD:
+                Object value = row;
+                for (InternalRow.FieldGetter getter : getters) {
+                    if (value == null) {
+                        return null;
                     }
-                    Number number = (Number) parse(value, root);
-                    checkArgument(
-                            Double.isFinite(number.doubleValue())
-                                    || "Inf".equals(value)
-                                    || "-Inf".equals(value)
-                                    || "NaN".equals(value),
-                            "Non-finite or overflowing %s.",
-                            target);
-                    return number;
-                };
+                    value = getter.getFieldOrNull((InternalRow) value);
+                }
+                return value;
             default:
-                return value -> parse(value, root);
+                throw new IllegalArgumentException(
+                        "Unsupported Kafka partition source: " + sourceKind);
         }
     }
 
-    private static Object parse(Object value, DataTypeRoot root) {
-        return PartitionUtils.parseValueOfType(value.toString(), root);
+    private static Function<Object, Object> converter(ConversionKind kind, DataType target) {
+        DataTypeRoot root = target.getTypeRoot();
+        Function<Object, Object> assign;
+        switch (kind) {
+            case IDENTITY:
+                assign = Function.identity();
+                break;
+            case INTEGER_TO_BIGINT:
+                assign = value -> ((Integer) value).longValue();
+                break;
+            case EPOCH_MILLIS_TO_TIMESTAMP_LTZ:
+                assign = value -> TimestampLtz.fromEpochMillis(((Number) value).longValue());
+                break;
+            case PARTITION_TEXT:
+                assign = value -> parseText(value.toString(), root);
+                break;
+            default:
+                throw new IllegalArgumentException(
+                        "Unsupported Kafka partition conversion: " + kind);
+        }
+
+        switch (root) {
+            case BINARY:
+                int width = DataTypeChecks.getLength(target);
+                return assign.andThen(
+                        value -> {
+                            checkArgument(
+                                    ((byte[]) value).length == width,
+                                    "Incorrect byte length for %s.",
+                                    target);
+                            return value;
+                        });
+            case TIME_WITHOUT_TIME_ZONE:
+                int millisPerUnit =
+                        (int) Math.pow(10, Math.max(0, 3 - DataTypeChecks.getPrecision(target)));
+                return assign.andThen(
+                        value -> {
+                            int time = (Integer) value;
+                            return time - time % millisPerUnit;
+                        });
+            case TIMESTAMP_WITHOUT_TIME_ZONE:
+            case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
+                return assign.andThen(
+                        timestampConverter(root, DataTypeChecks.getPrecision(target)));
+            default:
+                return assign;
+        }
+    }
+
+    private static Object parseText(String value, DataTypeRoot root) {
+        Object parsed = PartitionUtils.parseValueOfType(value, root);
+        if (root == DataTypeRoot.FLOAT || root == DataTypeRoot.DOUBLE) {
+            checkArgument(
+                    Double.isFinite(((Number) parsed).doubleValue())
+                            || "Inf".equals(value)
+                            || "-Inf".equals(value)
+                            || "NaN".equals(value),
+                    "Non-finite or overflowing %s.",
+                    root);
+        }
+        return parsed;
     }
 
     private static Function<Object, Object> timestampConverter(DataTypeRoot root, int precision) {
@@ -133,20 +171,11 @@ final class KafkaPartitionExtractor {
             long millis;
             int nanos;
             if (root == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE) {
-                TimestampNtz timestamp =
-                        value instanceof TimestampNtz
-                                ? (TimestampNtz) value
-                                : (TimestampNtz) parse(value, root);
+                TimestampNtz timestamp = (TimestampNtz) value;
                 millis = timestamp.getMillisecond();
                 nanos = timestamp.getNanoOfMillisecond();
-            } else if (value instanceof Integer || value instanceof Long) {
-                millis = ((Number) value).longValue();
-                nanos = 0;
             } else {
-                TimestampLtz timestamp =
-                        value instanceof TimestampLtz
-                                ? (TimestampLtz) value
-                                : (TimestampLtz) parse(value, root);
+                TimestampLtz timestamp = (TimestampLtz) value;
                 millis = timestamp.getEpochMillisecond();
                 nanos = timestamp.getNanoOfMillisecond();
             }

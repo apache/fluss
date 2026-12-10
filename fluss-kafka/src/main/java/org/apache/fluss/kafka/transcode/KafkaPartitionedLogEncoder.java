@@ -30,6 +30,7 @@ import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.RowPartitionGetter;
 import org.apache.fluss.server.metadata.BucketMetadata;
@@ -37,12 +38,10 @@ import org.apache.fluss.server.metadata.PartitionMetadata;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocator;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.RowType;
-import org.apache.fluss.utils.IOUtils;
 import org.apache.fluss.utils.PartitionUtils;
 
 import org.apache.kafka.common.errors.RecordTooLargeException;
 
-import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
 
 import java.util.ArrayList;
@@ -75,13 +74,10 @@ public final class KafkaPartitionedLogEncoder implements AutoCloseable {
     /**
      * Decodes each record once, resolves all partitions together, and prepares every destination.
      *
-     * <p>No target is returned until all records and routes have been validated and all batches
-     * have been encoded. On failure this method releases every completed batch. On success the
-     * caller owns all returned targets and must close them after their native writes finish.
-     * Borrowed record data is accessed only during this call; the resolver may block, so callers
-     * must run this method outside network event loops and keep the input alive until it returns.
-     * The decoded-byte limit uses schema and payload estimates for admission; it is not an exact
-     * measurement or hard limit of JVM object allocation.
+     * <p>Each target owns a copy of its encoded bytes. The pooled pages for one bucket can be
+     * reused when encoding the next. The resolver may block, so callers must run this method
+     * outside network event loops and keep the input alive until it returns. The decoded-byte limit
+     * uses schema and payload size estimates.
      */
     public List<EncodedTarget> encode(
             int kafkaPartitionId,
@@ -128,7 +124,7 @@ public final class KafkaPartitionedLogEncoder implements AutoCloseable {
             GenericRow row = plan.rowAssembler().assemble(record, kafkaPartitionId, ingestionTime);
             String name = partitionName(row, tableInfo, partitionGetter);
             partitionRows.computeIfAbsent(name, ignored -> new ArrayList<>()).add(row);
-            // Each partition needs at least one target. Bound the metadata lookup as well.
+            // One Kafka ingress partition maps to one bucket per physical partition.
             checkTargetCount(partitionRows.size(), maxTargets);
         }
         Map<String, PartitionMetadata> partitions =
@@ -140,35 +136,17 @@ public final class KafkaPartitionedLogEncoder implements AutoCloseable {
             validatePartition(tableInfo, name, partitions.get(name));
         }
         List<EncodedTarget> targets = new ArrayList<>(partitionRows.size());
-        boolean ownershipTransferred = false;
-        try {
-            long outputBytes = 0;
-            for (Map.Entry<String, List<GenericRow>> entry : partitionRows.entrySet()) {
-                PartitionMetadata partition = partitions.get(entry.getKey());
-                Map<Integer, List<GenericRow>> rowsByBucket =
-                        groupRowsByBucket(
-                                entry.getValue(), kafkaPartitionId, partition.getBucketCount());
-                checkTargetCount((long) targets.size() + rowsByBucket.size(), maxTargets);
-                for (Map.Entry<Integer, List<GenericRow>> bucket : rowsByBucket.entrySet()) {
-                    EncodedTarget target =
-                            encodeBucket(tableInfo, partition, bucket.getKey(), bucket.getValue());
-                    targets.add(target);
-                    int encodedBytes = target.encodedRecords().records().sizeInBytes();
-                    if (encodedBytes > maxOutputBytes - outputBytes) {
-                        throw new RecordTooLargeException(
-                                "Partitioned Kafka output exceeds " + maxOutputBytes + " bytes.");
-                    }
-                    outputBytes += encodedBytes;
-                }
-                entry.getValue().clear();
-            }
-            ownershipTransferred = true;
-            return targets;
-        } finally {
-            if (!ownershipTransferred) {
-                IOUtils.closeAllQuietly(targets);
-            }
+        long remainingBytes = maxOutputBytes;
+        for (Map.Entry<String, List<GenericRow>> entry : partitionRows.entrySet()) {
+            PartitionMetadata partition = partitions.get(entry.getKey());
+            int bucketId = kafkaPartitionId % partition.getBucketCount();
+            EncodedTarget target =
+                    encodeBucket(tableInfo, partition, bucketId, entry.getValue(), remainingBytes);
+            targets.add(target);
+            remainingBytes -= target.recordBytes().length;
+            entry.getValue().clear();
         }
+        return targets;
     }
 
     /** Closes cached Arrow writers; shared memory resources remain owned by the caller. */
@@ -177,23 +155,26 @@ public final class KafkaPartitionedLogEncoder implements AutoCloseable {
         arrowEncoder.close();
     }
 
-    private static Map<Integer, List<GenericRow>> groupRowsByBucket(
-            List<GenericRow> rows, int kafkaPartitionId, int partitionBucketCount) {
-        return Collections.singletonMap(kafkaPartitionId % partitionBucketCount, rows);
-    }
-
     private EncodedTarget encodeBucket(
-            TableInfo table, PartitionMetadata partition, int bucketId, List<GenericRow> rows)
+            TableInfo table,
+            PartitionMetadata partition,
+            int bucketId,
+            List<GenericRow> rows,
+            long remainingBytes)
             throws Exception {
         TableBucket target =
                 new TableBucket(table.getTableId(), partition.getPartitionId(), bucketId);
-        OptionalInt leader = leaderId(partition, bucketId);
-        return new EncodedTarget(
-                partition.getPartitionName(),
-                target,
-                partition.getBucketCount(),
-                leader,
-                arrowEncoder.encodeRows(rows, table));
+        try (EncodedRecords encoded = arrowEncoder.encodeRows(rows, table)) {
+            MemoryLogRecords records = encoded.records();
+            if (records.sizeInBytes() > remainingBytes) {
+                throw new RecordTooLargeException(
+                        "Partitioned Kafka output exceeds the configured byte limit.");
+            }
+            byte[] recordBytes = new byte[records.sizeInBytes()];
+            records.getMemorySegment().get(records.getPosition(), recordBytes);
+            return new EncodedTarget(
+                    target, partition.getBucketCount(), leaderId(partition, bucketId), recordBytes);
+        }
     }
 
     private static String partitionName(
@@ -275,29 +256,21 @@ public final class KafkaPartitionedLogEncoder implements AutoCloseable {
     }
 
     /** An encoded physical destination with the routing snapshot used to prepare its records. */
-    public static final class EncodedTarget implements AutoCloseable {
-        private final String partitionName;
+    public static final class EncodedTarget {
         private final TableBucket tableBucket;
         private final int routingBucketCount;
         private final OptionalInt leaderId;
-        private final EncodedRecords encodedRecords;
+        private final byte[] recordBytes;
 
         private EncodedTarget(
-                String partitionName,
                 TableBucket tableBucket,
                 int routingBucketCount,
                 OptionalInt leaderId,
-                EncodedRecords encodedRecords) {
-            this.partitionName = partitionName;
+                byte[] recordBytes) {
             this.tableBucket = tableBucket;
             this.routingBucketCount = routingBucketCount;
             this.leaderId = leaderId;
-            this.encodedRecords = encodedRecords;
-        }
-
-        /** Returns the physical partition name used to refresh the leader on retry. */
-        public String partitionName() {
-            return partitionName;
+            this.recordBytes = recordBytes;
         }
 
         /** Returns the pinned table, partition and bucket identity. */
@@ -310,42 +283,16 @@ public final class KafkaPartitionedLogEncoder implements AutoCloseable {
             return routingBucketCount;
         }
 
-        /** Returns the snapshot's leader ID, or empty when routing needs to be refreshed. */
+        /** Returns the snapshot's leader ID, or empty when the bucket has no known leader. */
         public OptionalInt leaderId() {
             return leaderId;
         }
 
-        /** Resolves the same physical bucket in a fresh partition snapshot. */
-        public OptionalInt refreshedLeader(@Nullable PartitionMetadata partition) {
-            if (partition == null
-                    || partition.getTableId() != tableBucket.getTableId()
-                    || partition.getPartitionId() != tableBucket.getPartitionId()
-                    || !partitionName.equals(partition.getPartitionName())) {
-                throw new UnknownTableOrBucketException(
-                        "Kafka partition was removed or recreated: " + partitionName);
-            }
-            if (partition.getBucketCount() == null) {
-                throw new LeaderNotAvailableException(
-                        "The actual bucket count for partition '"
-                                + partitionName
-                                + "' is unavailable.");
-            }
-            if (partition.getBucketCount() != routingBucketCount) {
-                throw new UnknownTableOrBucketException(
-                        "Bucket distribution changed for partition " + partitionName);
-            }
-            return KafkaPartitionedLogEncoder.leaderId(partition, tableBucket.getBucket());
-        }
-
-        /** Returns the owned records, valid until this target is closed. */
-        public EncodedRecords encodedRecords() {
-            return encodedRecords;
-        }
-
-        /** Returns this target's pooled memory at most once after its write finishes. */
-        @Override
-        public void close() {
-            encodedRecords.close();
+        /**
+         * Returns the owned Arrow WAL bytes for forwarding. Callers must treat them as read-only.
+         */
+        public byte[] recordBytes() {
+            return recordBytes;
         }
     }
 }

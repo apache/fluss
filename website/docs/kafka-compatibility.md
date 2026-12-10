@@ -174,7 +174,9 @@ record key, declare `_kafka_key BYTES` and use `_kafka_key`. In string or binary
 
 DDL validates the source field path and its compatibility with the target partition column.
 String sources use the target type's Fluss partition text format. A `BINARY(n)` target requires
-exactly `n` bytes.
+exactly `n` bytes. An `INTEGER` source can populate `INTEGER`, `BIGINT`, `CHAR`, or `STRING`.
+A `BIGINT` source keeps its integer width. Both integer types can also supply epoch milliseconds
+for a `TIMESTAMP_LTZ` target.
 
 Create the target Fluss partitions before producing records. A null or invalid partition value,
 including the reserved value `__historical__`, fails the logical Kafka partition batch with
@@ -182,14 +184,11 @@ including the reserved value `__historical__`, fails the logical Kafka partition
 
 ### Partitioned Produce retries
 
-Each ingress broker prepares consecutive batches for a logical partition in FIFO order. If a
-physical bucket rejects the write before append with `NOT_LEADER_OR_FOLLOWER` or
-`LEADER_NOT_AVAILABLE`, the broker fetches the current leader from ZooKeeper and retries that
-bucket. It also refreshes from ZooKeeper if the cached bucket has no leader. It waits 50, 100,
-and 200 milliseconds before successive retries, within the original Produce timeout. A successful
-bucket is complete for that request. A timeout, disconnect, permanent error, or loss of leadership
-after append ends local retries. With `acks=all`, a routing error from an older server that omits
-the append offset also ends local retries because its write outcome is unknown.
+For each logical Kafka partition batch, the ingress broker sends one request per destination
+leader. If any destination has no leader during preparation, the broker returns
+`LEADER_NOT_AVAILABLE` before sending the batch. After dispatch, the broker returns retriable
+routing errors such as `NOT_LEADER_OR_FOLLOWER` directly to the Kafka producer. The producer's
+retry settings govern subsequent attempts.
 
 A producer that retries the whole batch after an error can duplicate records already appended to
 other physical buckets. Partitioned Produce returns a base offset of `-1` because a logical
@@ -197,15 +196,20 @@ Kafka partition can write to several independent Fluss logs.
 
 ### Partitioned Produce forwarding limits
 
-A TabletServer checks all destination frames before forwarding a batch. A frame that exceeds
-either `netty.server.max-request-size` or `kafka.forwarding.max-bytes-per-endpoint` (default
-64 MiB), including framing overhead, returns `MESSAGE_TOO_LARGE`. Concurrent requests share
-the endpoint byte budget.
+| TabletServer option | Default | Limit |
+|---|---|---|
+| `kafka.partitioned-write.max-targets` | 256 | Physical buckets per Kafka partition batch |
+| `kafka.partitioned-write.max-decoded-bytes` | 64 MiB | Estimated size of decoded rows per batch |
+| `kafka.partitioned-write.max-output-bytes` | 32 MiB | Total encoded WAL bytes per batch |
+| `kafka.partitioned-write.max-inflight-requests` | 128 | Concurrent forwarding RPCs per ingress broker |
+| `kafka.partitioned-write.max-inflight-bytes` | 128 MiB | Combined frame size of those RPCs |
+| `kafka.partitioned-write.max-inflight-requests-per-endpoint` | 16 | Concurrent forwarding RPCs from one broker to one destination endpoint |
 
-When a native forwarding request completes exceptionally, its estimated network bytes count
-against `kafka.forwarding.max-unconfirmed-network-bytes` (default 32 MiB). Reaching this
-threshold temporarily blocks new forwarding. Each charge expires independently after
-`kafka.forwarding.unconfirmed-network-bytes-ttl` (default 30 seconds).
+The ingress broker checks every destination frame for a Kafka partition batch before forwarding
+any of them. If a frame exceeds `netty.server.max-request-size` or
+`kafka.partitioned-write.max-inflight-bytes`, including framing overhead, the batch returns
+`MESSAGE_TOO_LARGE`. If an RPC cannot fit within the remaining in-flight request or byte budget,
+the broker reports `REQUEST_TIMED_OUT`. Each RPC releases its budget as soon as it completes.
 
 ### JSON values
 

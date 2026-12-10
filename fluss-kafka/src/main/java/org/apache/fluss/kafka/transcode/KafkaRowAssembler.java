@@ -95,12 +95,8 @@ final class KafkaRowAssembler {
                             timestampTypeId(record.timestampType()),
                             partitionId));
         }
-        if (!extractors.isEmpty()) {
-            KafkaPartitionRecordContext context =
-                    new KafkaPartitionRecordContext(row, record, partitionId, ingestionTime);
-            for (KafkaPartitionExtractor extractor : extractors) {
-                extractor.setField(row, context);
-            }
+        for (KafkaPartitionExtractor extractor : extractors) {
+            extractor.setField(row, record, partitionId, ingestionTime);
         }
         return row;
     }

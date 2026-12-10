@@ -47,10 +47,7 @@ final class KafkaTopicWritePlan {
                             int position = topicSchema.rowType().getFieldIndex(column);
                             extractors.add(
                                     new KafkaPartitionExtractor(
-                                            column,
-                                            position,
-                                            source,
-                                            topicSchema.rowType().getTypeAt(position)));
+                                            column, position, source, topicSchema.rowType()));
                         });
         this.rowAssembler = new KafkaRowAssembler(topicSchema, valueDecoder, extractors);
     }

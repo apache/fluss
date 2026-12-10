@@ -120,7 +120,7 @@ class TabletServiceTest extends ReplicaTestBase {
     }
 
     @Test
-    void testForcedPartitionRefreshReplacesCachedLeader() throws Exception {
+    void testPartitionLookupForWriteCachesResolvedLeader() throws Exception {
         TablePath path = TablePath.of("db", "write_leader_refresh");
         TableDescriptor descriptor =
                 TableDescriptor.builder()
@@ -150,16 +150,15 @@ class TabletServiceTest extends ReplicaTestBase {
         zkClient.registerLeaderAndIsr(
                 bucket, new LeaderAndIsr(1, INITIAL_COORDINATOR_EPOCH), version);
         List<PhysicalTablePath> paths = Collections.singletonList(PhysicalTablePath.of(path, "p1"));
-        service.getPartitionsForWrite(paths);
+        assertThat(service.getPartitionsForWrite(paths))
+                .extracting(p -> p.getBucketMetadataList().get(0).getLeaderId())
+                .containsExactly(OptionalInt.of(1));
 
         zkClient.updateLeaderAndIsr(
                 bucket, new LeaderAndIsr(2, INITIAL_COORDINATOR_EPOCH), version);
         assertThat(service.getPartitionsForWrite(paths))
                 .extracting(p -> p.getBucketMetadataList().get(0).getLeaderId())
                 .containsExactly(OptionalInt.of(1));
-        assertThat(service.getPartitionsForWrite(paths, true))
-                .extracting(p -> p.getBucketMetadataList().get(0).getLeaderId())
-                .containsExactly(OptionalInt.of(2));
     }
 
     @ParameterizedTest
@@ -480,7 +479,7 @@ class TabletServiceTest extends ReplicaTestBase {
                         testCoordinatorGateway,
                         "CLIENT",
                         ConsumerOffsetTableConfig.from(conf),
-                        null);
+                        rpcClient);
         service.setCurrentSession(
                 new Session(
                         (short) 0,
