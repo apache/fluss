@@ -1894,6 +1894,8 @@ pub struct PbNotifyLeaderAndIsrReqForBucket {
     pub bucket_count: ::core::option::Option<i32>,
     #[prost(int64, optional, tag = "10")]
     pub bucket_count_epoch: ::core::option::Option<i64>,
+    #[prost(bool, optional, tag = "11")]
+    pub frozen: ::core::option::Option<bool>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PbNotifyLeaderAndIsrRespForBucket {
@@ -1903,6 +1905,8 @@ pub struct PbNotifyLeaderAndIsrRespForBucket {
     pub error_code: ::core::option::Option<i32>,
     #[prost(string, optional, tag = "3")]
     pub error_message: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(int64, optional, tag = "4")]
+    pub frozen_log_end_offset: ::core::option::Option<i64>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PbStopReplicaReqForBucket {

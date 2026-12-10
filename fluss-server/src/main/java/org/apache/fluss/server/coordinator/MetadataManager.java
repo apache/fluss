@@ -48,6 +48,7 @@ import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.metadata.TablePartition;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.predicate.Predicate;
 import org.apache.fluss.row.GenericRow;
@@ -1550,13 +1551,13 @@ public class MetadataManager {
     }
 
     Optional<PartitionRegistration> markPartitionFrozen(
-            TablePath tablePath, String partitionName, long expectedPartitionId) {
+            TablePath tablePath, String partitionName, TablePartition expectedPartition) {
         try {
             return inLock(
                     partitionRegistrationLock,
                     () ->
                             zookeeperClient.markPartitionFrozen(
-                                    tablePath, partitionName, expectedPartitionId));
+                                    tablePath, partitionName, expectedPartition));
         } catch (Exception e) {
             throw new FlussRuntimeException(
                     String.format(

@@ -1017,16 +1017,14 @@ public class ZooKeeperClient implements AutoCloseable {
     }
 
     /**
-     * Freezes the partition selected for retention before waiting for tiering.
-     *
-     * <p>Checks the cluster-wide partition ID and uses the read version to avoid overwriting
-     * concurrent changes to the registration.
+     * Freezes a partition only if its registration matches the expected table and partition IDs.
      */
     public Optional<PartitionRegistration> markPartitionFrozen(
-            TablePath tablePath, String partitionName, long expectedPartitionId) throws Exception {
+            TablePath tablePath, String partitionName, TablePartition expectedPartition)
+            throws Exception {
         VersionedData<PartitionRegistration> partition =
                 getPartitionWithVersion(tablePath, partitionName).orElse(null);
-        if (partition == null || partition.data().getPartitionId() != expectedPartitionId) {
+        if (partition == null || !expectedPartition.equals(partition.data().toTablePartition())) {
             return Optional.empty();
         }
         PartitionRegistration registration = partition.data();

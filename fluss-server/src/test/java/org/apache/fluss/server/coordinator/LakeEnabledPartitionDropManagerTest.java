@@ -192,9 +192,11 @@ class LakeEnabledPartitionDropManagerTest {
         }
     }
 
-    @Test
-    void testFailedLakeReadWaitsForNextCommit() throws Exception {
-        AtomicBoolean rejectNextRead = new AtomicBoolean(true);
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testPeriodicCheckRefreshesLakeOffsetsWithoutCommitNotification(boolean failFirstRead)
+            throws Exception {
+        AtomicBoolean rejectNextRead = new AtomicBoolean(failFirstRead);
         Queue<Runnable> reads = new ArrayDeque<>();
         try (Fixture f =
                 new Fixture(
@@ -205,15 +207,34 @@ class LakeEnabledPartitionDropManagerTest {
                             }
                             reads.add(read);
                         })) {
+            f.storeLakeOffset(failFirstRead ? 120 : 119);
             f.begin();
             f.replyWithFrozenOffsets(0, 120L);
-            f.manager.processPendingPartitionDrops();
+            if (!failFirstRead) {
+                reads.remove().run();
+                f.drain();
+                f.storeLakeOffset(120);
+            }
             assertThat(reads).isEmpty();
             assertThat(f.registration().isFrozen()).isTrue();
 
-            f.commitLakeOffset(120);
+            f.manager.startup();
+            f.clock.advanceTime(Duration.ofMinutes(9));
+            f.periodic.triggerPeriodicScheduledTasks();
+            f.drain();
+            assertThat(reads).isEmpty();
+
+            f.clock.advanceTime(Duration.ofMinutes(1));
+            f.periodic.triggerPeriodicScheduledTasks();
+            f.drain();
+            assertThat(reads).hasSize(1);
+            // Leave the read in flight across another periodic check.
+            f.clock.advanceTime(Duration.ofMinutes(10));
+            f.periodic.triggerPeriodicScheduledTasks();
+            f.drain();
             reads.remove().run();
             f.drain();
+            assertThat(reads).isEmpty();
             assertThat(f.exists()).isFalse();
         }
     }
@@ -373,16 +394,48 @@ class LakeEnabledPartitionDropManagerTest {
     }
 
     @Test
+    void testQueuedFreezeDoesNotFreezeReplacementPartition() throws Exception {
+        try (Fixture f = new Fixture(1)) {
+            String partitionName = "2024091000";
+            f.manager.requestDrop(f.path, f.table.getTableId(), partitionName);
+
+            long replacementPartitionId = f.partitionId + 100;
+            zk.updatePartitionRegistration(
+                    f.path,
+                    partitionName,
+                    new PartitionRegistration(2, replacementPartitionId, "/dir", 1));
+            f.context.putPartition(
+                    replacementPartitionId,
+                    PhysicalTablePath.of(f.path, partitionName),
+                    new PartitionInfo(
+                            replacementPartitionId,
+                            f.context
+                                    .getPartitionInfoById(f.partitionId)
+                                    .getResolvedPartitionSpec(),
+                            "/dir",
+                            1));
+
+            f.drain();
+
+            assertThat(f.registration().getPartitionId()).isEqualTo(replacementPartitionId);
+            assertThat(f.registration().isFrozen()).isFalse();
+        }
+    }
+
+    @Test
     void testStalePartitionIdCannotFreezeOrDeleteReplacement() throws Exception {
         try (Fixture f = new Fixture()) {
             f.begin();
             long replacementId = f.partitionId + 100;
             zk.updatePartitionRegistration(
                     f.path, "2024091000", new PartitionRegistration(1, replacementId, "/dir", 2));
-            assertThat(zk.markPartitionFrozen(f.path, "2024091000", f.partitionId)).isEmpty();
+            assertThat(
+                            zk.markPartitionFrozen(
+                                    f.path, "2024091000", new TablePartition(1, f.partitionId)))
+                    .isEmpty();
             assertThat(f.registration().isFrozen()).isFalse();
 
-            zk.markPartitionFrozen(f.path, "2024091000", replacementId);
+            zk.markPartitionFrozen(f.path, "2024091000", new TablePartition(1, replacementId));
             assertThat(f.registration().isFrozen()).isTrue();
             f.reply(0, true, true);
             assertThat(f.registration().getPartitionId()).isEqualTo(replacementId);
@@ -440,10 +493,10 @@ class LakeEnabledPartitionDropManagerTest {
                         Optional<PartitionRegistration> markPartitionFrozen(
                                 TablePath tablePath,
                                 String partitionName,
-                                long expectedPartitionId) {
+                                TablePartition expectedPartition) {
                             Optional<PartitionRegistration> stored =
                                     super.markPartitionFrozen(
-                                            tablePath, partitionName, expectedPartitionId);
+                                            tablePath, partitionName, expectedPartition);
                             if (loseFreezeReply) {
                                 loseFreezeReply = false;
                                 throw new NetworkException("Lost freeze reply");
@@ -581,14 +634,18 @@ class LakeEnabledPartitionDropManagerTest {
         }
 
         private void commitLakeOffset(long offset) throws Exception {
+            storeLakeOffset(offset);
+            manager.onLakeSnapshotCommit(Collections.singleton(table.getTableId()));
+            drain();
+        }
+
+        private void storeLakeOffset(long offset) throws Exception {
             TableBucket bucket = new TableBucket(table.getTableId(), partitionId, 0);
             new LakeTableHelper(zk)
                     .registerLakeTableSnapshotV1(
                             table.getTableId(),
                             new LakeTableSnapshot(
                                     offset, Collections.singletonMap(bucket, offset)));
-            manager.onLakeSnapshotCommit(Collections.singleton(table.getTableId()));
-            drain();
         }
 
         private void bumpLeader(int bucketId) {

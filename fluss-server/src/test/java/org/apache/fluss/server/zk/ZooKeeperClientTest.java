@@ -163,7 +163,7 @@ class ZooKeeperClientTest {
         registerTombstonePartition(path, "p1", 11);
 
         assertThat(zookeeperClient.deleteFrozenPartitionIfMatches(path, "p1", 11, true)).isFalse();
-        zookeeperClient.markPartitionFrozen(path, "p1", 11);
+        zookeeperClient.markPartitionFrozen(path, "p1", new TablePartition(42, 11));
         assertThat(zookeeperClient.deleteFrozenPartitionIfMatches(path, "p1", 11, true)).isTrue();
         assertThat(zookeeperClient.getPartition(path, "p1")).isEmpty();
         assertThat(tombstone(path, 42))
