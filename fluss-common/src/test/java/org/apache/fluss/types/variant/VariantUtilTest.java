@@ -38,6 +38,16 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Tests for {@link VariantUtil}. */
 class VariantUtilTest {
 
+    /**
+     * 34 field names whose UTF-16 and UTF-8 orders differ: characters in U+E000..U+FFFF sort after
+     * supplementary characters in UTF-16 order (as written by Flink 2.3), but before them in the
+     * unsigned UTF-8 order written by Fluss.
+     */
+    private static final List<String> UNICODE_FIELD_NAMES = unicodeFieldNames();
+
+    private static final List<String> MISSING_UNICODE_FIELD_NAMES =
+            Arrays.asList("f", "f99", "zz", "y", "￿", "😁", "􏿿");
+
     @ParameterizedTest
     @ValueSource(ints = {-1, Integer.MIN_VALUE, Integer.MAX_VALUE, 2, 33554432})
     void testRejectInvalidBinaryLengthBeforeCopy(int length) {
@@ -646,6 +656,144 @@ class VariantUtilTest {
     }
 
     // --------------------------------------------------------------------------------------------
+    // UTF-16-ordered field lookup (Flink 2.3 compatibility)
+    // --------------------------------------------------------------------------------------------
+
+    @Test
+    void testUnicodeFieldNamesOrderDifferently() {
+        assertThat(UNICODE_FIELD_NAMES).hasSize(34);
+        assertThat(utf16Sorted(UNICODE_FIELD_NAMES)).isNotEqualTo(utf8Sorted(UNICODE_FIELD_NAMES));
+    }
+
+    @Test
+    void testFindFieldIdInUtf16SortedDictionary() {
+        List<String> names = utf16Sorted(UNICODE_FIELD_NAMES);
+        byte[] metadata = utf16SortedMetadata(names);
+
+        for (int i = 0; i < names.size(); i++) {
+            assertThat(VariantUtil.findFieldId(metadata, names.get(i)))
+                    .as("field %s", names.get(i))
+                    .isEqualTo(i);
+        }
+        for (String missing : MISSING_UNICODE_FIELD_NAMES) {
+            assertThat(VariantUtil.findFieldId(metadata, missing)).isEqualTo(-1);
+        }
+    }
+
+    @Test
+    void testFindFieldValueOffsetInUtf16OrderedObject() {
+        List<String> names = utf16Sorted(UNICODE_FIELD_NAMES);
+        byte[] metadata = utf16SortedMetadata(names);
+        List<byte[]> values = new ArrayList<>();
+        for (int i = 0; i < names.size(); i++) {
+            values.add(VariantUtil.encodeInt(i));
+        }
+        byte[] value = objectInGivenOrder(sequentialIds(names.size()), values);
+
+        for (int i = 0; i < names.size(); i++) {
+            int offset = VariantUtil.findFieldValueOffset(metadata, value, 0, i);
+            assertThat(offset).as("field %s", names.get(i)).isGreaterThan(0);
+            assertThat(VariantUtil.getInt(value, offset)).isEqualTo(i);
+        }
+        for (String missing : MISSING_UNICODE_FIELD_NAMES) {
+            assertThat(new Variant(metadata, value).getFieldByName(missing)).isNull();
+        }
+    }
+
+    @Test
+    void testFindFieldValueOffsetInUtf16OrderedObjectWithUnsortedDictionary() {
+        // The dictionary is searched linearly, so only the object field search needs the fallback.
+        List<String> dictionary = new ArrayList<>(UNICODE_FIELD_NAMES);
+        Collections.reverse(dictionary);
+        byte[] metadata = VariantUtil.buildMetadata(dictionary);
+        assertThat(VariantUtil.isMetadataSorted(metadata)).isFalse();
+
+        List<String> fieldOrder = utf16Sorted(UNICODE_FIELD_NAMES);
+        List<Integer> ids = new ArrayList<>();
+        List<byte[]> values = new ArrayList<>();
+        for (int i = 0; i < fieldOrder.size(); i++) {
+            ids.add(dictionary.indexOf(fieldOrder.get(i)));
+            values.add(VariantUtil.encodeInt(i));
+        }
+        Variant variant = new Variant(metadata, objectInGivenOrder(ids, values));
+
+        for (int i = 0; i < fieldOrder.size(); i++) {
+            assertThat(variant.getFieldByName(fieldOrder.get(i)))
+                    .as("field %s", fieldOrder.get(i))
+                    .isNotNull();
+            assertThat(variant.getFieldByName(fieldOrder.get(i)).getInt()).isEqualTo(i);
+        }
+        for (String missing : MISSING_UNICODE_FIELD_NAMES) {
+            assertThat(variant.getFieldByName(missing)).isNull();
+        }
+    }
+
+    @Test
+    void testNestedUtf16OrderedObjectsWithNullFields() {
+        List<String> names = utf16Sorted(UNICODE_FIELD_NAMES);
+        byte[] metadata = utf16SortedMetadata(names);
+
+        // Inner object: every field holds Variant null, which must not be reported as missing.
+        List<byte[]> nullValues = new ArrayList<>();
+        for (int i = 0; i < names.size(); i++) {
+            nullValues.add(VariantUtil.encodeNull());
+        }
+        byte[] inner = objectInGivenOrder(sequentialIds(names.size()), nullValues);
+
+        // Outer object: the last field in UTF-16 order (a U+E000..U+FFFF name) holds the inner one.
+        List<byte[]> outerValues = new ArrayList<>();
+        for (int i = 0; i < names.size() - 1; i++) {
+            outerValues.add(VariantUtil.encodeInt(i));
+        }
+        outerValues.add(inner);
+        Variant outer =
+                new Variant(metadata, objectInGivenOrder(sequentialIds(names.size()), outerValues));
+
+        Variant nested = outer.getFieldByName(names.get(names.size() - 1));
+        assertThat(nested).isNotNull();
+        assertThat(nested.isObject()).isTrue();
+        for (String name : names) {
+            Variant field = nested.getFieldByName(name);
+            assertThat(field).as("nested field %s", name).isNotNull();
+            assertThat(field.isNull()).isTrue();
+        }
+        for (String missing : MISSING_UNICODE_FIELD_NAMES) {
+            assertThat(nested.getFieldByName(missing)).isNull();
+        }
+        assertThat(outer.getFieldByName(names.get(0)).getInt()).isEqualTo(0);
+    }
+
+    @Test
+    void testUtf8OrderedLookupAndWriterOrderUnchanged() {
+        List<String> utf8Order = utf8Sorted(UNICODE_FIELD_NAMES);
+        byte[] metadata = VariantUtil.buildMetadata(utf8Order);
+        assertThat(VariantUtil.isMetadataSorted(metadata)).isTrue();
+
+        // Supply fields in UTF-16 order; the writer must still emit them in UTF-8 order.
+        List<Integer> ids = new ArrayList<>();
+        List<ByteArraySlice> values = new ArrayList<>();
+        for (String name : utf16Sorted(UNICODE_FIELD_NAMES)) {
+            ids.add(utf8Order.indexOf(name));
+            values.add(ByteArraySlice.wrap(VariantUtil.encodeInt(utf8Order.indexOf(name))));
+        }
+        byte[] value = VariantUtil.encodeObject(metadata, ids, values);
+        for (int i = 0; i < utf8Order.size(); i++) {
+            assertThat(VariantUtil.objectFieldId(value, 0, i)).isEqualTo(i);
+        }
+        assertThat(VariantUtil.hasCanonicalObjectLayout(metadata, value)).isTrue();
+
+        Variant variant = new Variant(metadata, value);
+        for (int i = 0; i < utf8Order.size(); i++) {
+            assertThat(VariantUtil.findFieldId(metadata, utf8Order.get(i))).isEqualTo(i);
+            assertThat(variant.getFieldByName(utf8Order.get(i)).getInt()).isEqualTo(i);
+        }
+        for (String missing : MISSING_UNICODE_FIELD_NAMES) {
+            assertThat(VariantUtil.findFieldId(metadata, missing)).isEqualTo(-1);
+            assertThat(variant.getFieldByName(missing)).isNull();
+        }
+    }
+
+    // --------------------------------------------------------------------------------------------
     // Little-endian read/write
     // --------------------------------------------------------------------------------------------
 
@@ -673,5 +821,74 @@ class VariantUtilTest {
         byte[] value = VariantUtil.encodeInt(42);
         assertThatThrownBy(() -> VariantUtil.getBoolean(value, 0))
                 .isInstanceOf(IllegalStateException.class);
+    }
+
+    private static List<String> unicodeFieldNames() {
+        List<String> names = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            names.add("f" + i);
+        }
+        // Basic Multilingual Plane characters at or above U+E000.
+        names.addAll(Arrays.asList("", "x", "", "ﬁ", "︰", "Ａ", "�"));
+        // Supplementary characters, encoded as surrogate pairs in UTF-16.
+        names.addAll(Arrays.asList("𐀀", "𝄞", "🎉", "😀", "🚀", "𠀀", "󠀁"));
+        return Collections.unmodifiableList(names);
+    }
+
+    private static List<String> utf16Sorted(List<String> names) {
+        List<String> sorted = new ArrayList<>(names);
+        Collections.sort(sorted);
+        return sorted;
+    }
+
+    private static List<String> utf8Sorted(List<String> names) {
+        List<String> sorted = new ArrayList<>(names);
+        sorted.sort(VariantUtil::compareFieldNames);
+        return sorted;
+    }
+
+    /** Builds a dictionary in UTF-16 order with the sorted flag set, as Flink 2.3 does. */
+    private static byte[] utf16SortedMetadata(List<String> utf16OrderedNames) {
+        byte[] metadata = VariantUtil.buildMetadata(utf16OrderedNames);
+        metadata[0] |= VariantUtil.METADATA_SORTED_STRINGS_BIT;
+        return metadata;
+    }
+
+    private static List<Integer> sequentialIds(int count) {
+        List<Integer> ids = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            ids.add(i);
+        }
+        return ids;
+    }
+
+    /**
+     * Encodes an object with one-byte IDs and four-byte offsets, keeping fields in the given order.
+     * {@link VariantUtil#encodeObject} always sorts by UTF-8 name, so it cannot produce Flink
+     * bytes.
+     */
+    private static byte[] objectInGivenOrder(List<Integer> fieldIds, List<byte[]> fieldValues) {
+        int count = fieldIds.size();
+        int dataSize = 0;
+        for (byte[] fieldValue : fieldValues) {
+            dataSize += fieldValue.length;
+        }
+        int idsStart = 2;
+        int offsetsStart = idsStart + count;
+        int dataStart = offsetsStart + (count + 1) * 4;
+        byte[] result = new byte[dataStart + dataSize];
+        // Basic type object, offset width 4, ID width 1, one-byte element count.
+        result[0] = (byte) (VariantUtil.BASIC_TYPE_OBJECT | (3 << 2));
+        result[1] = (byte) count;
+        int dataOffset = 0;
+        for (int i = 0; i < count; i++) {
+            result[idsStart + i] = (byte) (int) fieldIds.get(i);
+            VariantUtil.writeIntLE(result, offsetsStart + i * 4, dataOffset);
+            byte[] fieldValue = fieldValues.get(i);
+            System.arraycopy(fieldValue, 0, result, dataStart + dataOffset, fieldValue.length);
+            dataOffset += fieldValue.length;
+        }
+        VariantUtil.writeIntLE(result, offsetsStart + count * 4, dataOffset);
+        return result;
     }
 }
