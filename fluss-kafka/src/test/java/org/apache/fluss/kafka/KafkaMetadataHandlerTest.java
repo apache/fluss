@@ -29,7 +29,6 @@ import org.apache.fluss.kafka.backend.metadata.KafkaMetadataQuery.TopicReference
 import org.apache.fluss.kafka.backend.produce.KafkaProduceResult;
 import org.apache.fluss.kafka.mapping.KafkaTopicMapper;
 import org.apache.fluss.kafka.security.KafkaSaslConnection;
-import org.apache.fluss.metadata.KafkaTableSchema;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
@@ -200,22 +199,6 @@ public class KafkaMetadataHandlerTest {
                 .isEqualTo(KafkaClusterMetadata.TopicError.UNKNOWN_TOPIC_ID);
         assertThat(service.gatewayCalls).isOne();
         assertThat(service.requestedTables).containsExactly("kafka.topic");
-    }
-
-    @Test
-    public void testOversizedHistoricalIngressMetadataIsRejectedWithoutExpansion() {
-        TestingMetadataGatewayService service = new TestingMetadataGatewayService();
-        service.putTable(
-                "kafka.oversized",
-                125L,
-                partitionedDescriptor(KafkaTableSchema.MAX_INGRESS_PARTITIONS + 1));
-        MetadataResponseTopic topic =
-                handle(service, topicsRequest((short) 11, "kafka.oversized"), (short) 11)
-                        .data()
-                        .topics()
-                        .find("kafka.oversized");
-        assertThat(topic.errorCode()).isEqualTo(Errors.INVALID_TOPIC_EXCEPTION.code());
-        assertThat(topic.partitions()).isEmpty();
     }
 
     @Test

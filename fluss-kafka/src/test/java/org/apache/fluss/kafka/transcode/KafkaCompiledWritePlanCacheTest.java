@@ -195,15 +195,8 @@ class KafkaCompiledWritePlanCacheTest {
                                                         return compile(tableInfo);
                                                     });
                                     String json = "{\"id\":" + id + ",\"extra\":" + id + "}";
-                                    Record record =
-                                            new Record(
-                                                    0L,
-                                                    TimestampType.CREATE_TIME,
-                                                    null,
-                                                    ByteBuffer.wrap(
-                                                            json.getBytes(StandardCharsets.UTF_8)),
-                                                    Collections.emptyList());
-                                    GenericRow row = plan.rowAssembler().assemble(record, 0, 0L);
+                                    GenericRow row =
+                                            plan.rowAssembler().assemble(record(json), 0, 0L);
                                     assertThat(row.getInt(0)).isEqualTo(id);
                                     assertThat(row.getString(1).toString())
                                             .isEqualTo("{\"extra\":" + id + "}");

@@ -31,27 +31,12 @@ public final class PartitionedWriteOptions {
                     .defaultValue(256)
                     .withDescription("Maximum physical buckets in one Kafka TopicPartition input.");
 
-    /** Maximum estimated decoded row size per Kafka partition batch. */
-    public static final ConfigOption<MemorySize> MAX_DECODED_BYTES =
-            ConfigBuilder.key("kafka.partitioned-write.max-decoded-bytes")
-                    .memoryType()
-                    .defaultValue(MemorySize.ofMebiBytes(64))
-                    .withDescription(
-                            "Maximum estimated bytes of decoded rows per Kafka partition batch.");
-
     /** Maximum combined WAL payload size per Kafka partition batch. */
     public static final ConfigOption<MemorySize> MAX_OUTPUT_BYTES =
             ConfigBuilder.key("kafka.partitioned-write.max-output-bytes")
                     .memoryType()
                     .defaultValue(MemorySize.ofMebiBytes(32))
                     .withDescription("Maximum encoded WAL bytes per Kafka partition batch.");
-
-    /** Maximum forwarding RPCs in flight on one ingress server. */
-    public static final ConfigOption<Integer> MAX_INFLIGHT_REQUESTS =
-            ConfigBuilder.key("kafka.partitioned-write.max-inflight-requests")
-                    .intType()
-                    .defaultValue(128)
-                    .withDescription("Maximum concurrent Kafka forwarding RPCs per TabletServer.");
 
     /** Maximum combined frame size of the forwarding RPCs in flight. */
     public static final ConfigOption<MemorySize> MAX_INFLIGHT_BYTES =
@@ -60,13 +45,6 @@ public final class PartitionedWriteOptions {
                     .defaultValue(MemorySize.ofMebiBytes(128))
                     .withDescription(
                             "Maximum bytes in concurrent Kafka forwarding RPCs per TabletServer.");
-
-    /** Maximum forwarding RPCs in flight from one ingress server to a single endpoint. */
-    public static final ConfigOption<Integer> MAX_INFLIGHT_REQUESTS_PER_ENDPOINT =
-            ConfigBuilder.key("kafka.partitioned-write.max-inflight-requests-per-endpoint")
-                    .intType()
-                    .defaultValue(16)
-                    .withDescription("Maximum concurrent Kafka forwarding RPCs to one endpoint.");
 
     private PartitionedWriteOptions() {}
 }

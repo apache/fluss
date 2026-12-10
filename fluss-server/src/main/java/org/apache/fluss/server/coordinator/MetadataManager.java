@@ -694,16 +694,12 @@ public class MetadataManager {
                                     + "The bucket count must be at least 1.",
                             newBucketNum, tablePath));
         }
-        int limit =
-                tableInfo.getProperties().get(ConfigOptions.TABLE_KAFKA_ENABLED)
-                        ? Math.min(maxBucketNum, KafkaTableSchema.MAX_INGRESS_PARTITIONS)
-                        : maxBucketNum;
-        if (newBucketNum > limit) {
+        if (newBucketNum > maxBucketNum) {
             throw new TooManyBucketsException(
                     String.format(
                             "Cannot alter 'bucket.num' to %d on table %s, "
                                     + "exceeding the maximum of %d buckets per partition.",
-                            newBucketNum, tablePath, limit));
+                            newBucketNum, tablePath, maxBucketNum));
         }
     }
 

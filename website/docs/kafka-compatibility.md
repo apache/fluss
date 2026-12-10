@@ -83,8 +83,8 @@ cluster. Create other databases and all tables through Fluss; Kafka CreateTopics
 are not supported.
 
 For a non-partitioned table, each Kafka partition maps to the Fluss bucket with the same number.
-For a partitioned table, the table bucket count determines the number of Kafka partitions
-(1 to 4096). Metadata advertises IDs from zero through the bucket count minus one, even before the
+For a partitioned table, the table bucket count determines the number of Kafka partitions.
+Metadata advertises IDs from zero through the bucket count minus one, even before the
 first Fluss partition exists. Rescaling the table changes this range. Rendezvous hashing assigns
 each Kafka partition to an ingress leader among the live brokers.
 Within each target Fluss partition, Kafka writes use bucket
@@ -199,16 +199,13 @@ Kafka partition can write to several independent Fluss logs.
 | TabletServer option | Default | Limit |
 |---|---|---|
 | `kafka.partitioned-write.max-targets` | 256 | Physical buckets per Kafka partition batch |
-| `kafka.partitioned-write.max-decoded-bytes` | 64 MiB | Estimated size of decoded rows per batch |
 | `kafka.partitioned-write.max-output-bytes` | 32 MiB | Total encoded WAL bytes per batch |
-| `kafka.partitioned-write.max-inflight-requests` | 128 | Concurrent forwarding RPCs per ingress broker |
-| `kafka.partitioned-write.max-inflight-bytes` | 128 MiB | Combined frame size of those RPCs |
-| `kafka.partitioned-write.max-inflight-requests-per-endpoint` | 16 | Concurrent forwarding RPCs from one broker to one destination endpoint |
+| `kafka.partitioned-write.max-inflight-bytes` | 128 MiB | Combined frame size of outstanding forwarding RPCs per ingress broker |
 
 The ingress broker checks every destination frame for a Kafka partition batch before forwarding
 any of them. If a frame exceeds `netty.server.max-request-size` or
 `kafka.partitioned-write.max-inflight-bytes`, including framing overhead, the batch returns
-`MESSAGE_TOO_LARGE`. If an RPC cannot fit within the remaining in-flight request or byte budget,
+`MESSAGE_TOO_LARGE`. If an RPC cannot fit within the remaining in-flight byte budget,
 the broker reports `REQUEST_TIMED_OUT`. Each RPC releases its budget as soon as it completes.
 
 ### JSON values

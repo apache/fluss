@@ -51,7 +51,7 @@ public final class RoutingKafkaProduceBackend implements KafkaProduceBackend {
         this.metadata = service.getMetadataCache();
         this.topicMapper = topicMapper;
         this.direct = new GatewayKafkaProduceBackend(service, topicMapper);
-        this.partitioned = new PartitionedKafkaProduceBackend(service, topicMapper, conf);
+        this.partitioned = new PartitionedKafkaProduceBackend(service, conf);
     }
 
     @Override

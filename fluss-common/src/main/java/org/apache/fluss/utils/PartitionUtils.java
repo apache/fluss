@@ -149,8 +149,7 @@ public class PartitionUtils {
                             getPartitionTimeFormat(timeUnit, autoPartitionStrategy),
                             timeUnit));
         }
-        if (!autoPartitionStrategy.isAutoPartitionEnabled()
-                || autoPartitionStrategy.numToRetain() < 0) {
+        if (!autoPartitionStrategy.isAutoPartitionEnabled()) {
             return;
         }
         ZonedDateTime currentZonedDateTime =

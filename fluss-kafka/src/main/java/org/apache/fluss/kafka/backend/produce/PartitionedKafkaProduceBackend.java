@@ -31,9 +31,8 @@ import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.TopicWrite;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceResult.PartitionResult;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceResult.TopicResult;
 import org.apache.fluss.kafka.error.KafkaErrorMapper;
-import org.apache.fluss.kafka.mapping.KafkaTopicMapper;
-import org.apache.fluss.kafka.transcode.KafkaPartitionedLogEncoder;
-import org.apache.fluss.kafka.transcode.KafkaPartitionedLogEncoder.EncodedTarget;
+import org.apache.fluss.kafka.transcode.KafkaPartitionedRecordConverter;
+import org.apache.fluss.kafka.transcode.KafkaPartitionedRecordConverter.EncodedTarget;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.KafkaTableSchema;
 import org.apache.fluss.metadata.PhysicalTablePath;
@@ -41,6 +40,7 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.bytesview.MemorySegmentBytesView;
+import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.rpc.messages.PbProduceLogReqForBucket;
 import org.apache.fluss.rpc.messages.PbProduceLogRespForBucket;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
@@ -55,6 +55,8 @@ import org.apache.kafka.common.errors.RecordTooLargeException;
 import org.apache.kafka.common.errors.RetriableException;
 import org.apache.kafka.common.protocol.Errors;
 
+import javax.annotation.Nullable;
+
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -68,45 +70,43 @@ import java.util.concurrent.CompletableFuture;
 import static org.apache.fluss.kafka.error.KafkaErrorMapper.failedPartition;
 import static org.apache.fluss.security.acl.OperationType.WRITE;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
+import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /** Prepares a Kafka partition batch on the request processor and forwards it once per leader. */
 final class PartitionedKafkaProduceBackend implements KafkaProduceBackend {
     private final Routing routing;
-    private final KafkaPartitionedLogEncoder encoder;
+    private final KafkaPartitionedRecordConverter converter;
     private final KafkaLogForwarder forwarder;
     private final long maxOutputBytes;
-    private final long maxDecodedBytes;
     private final long maxFrameBytes;
     private final int maxTargets;
 
-    PartitionedKafkaProduceBackend(
-            TabletService service, KafkaTopicMapper topicMapper, Configuration conf) {
+    PartitionedKafkaProduceBackend(TabletService service, Configuration conf) {
         this(
                 conf,
-                new KafkaPartitionedLogEncoder(
+                new KafkaPartitionedRecordConverter(
                         service.getReplicaManager().getArrowBufferAllocator(),
                         service.getReplicaManager().getMemorySegmentPool()),
-                new TabletRouting(service, topicMapper),
+                new TabletRouting(service),
                 new KafkaLogForwarder(conf, service.getRpcClient()));
     }
 
     PartitionedKafkaProduceBackend(
             Configuration conf,
-            KafkaPartitionedLogEncoder encoder,
+            KafkaPartitionedRecordConverter converter,
             Routing routing,
             KafkaLogForwarder forwarder) {
         this.routing = routing;
         this.forwarder = forwarder;
-        this.encoder = encoder;
+        this.converter = converter;
         maxOutputBytes = conf.get(PartitionedWriteOptions.MAX_OUTPUT_BYTES).getBytes();
-        maxDecodedBytes = conf.get(PartitionedWriteOptions.MAX_DECODED_BYTES).getBytes();
         maxFrameBytes =
                 Math.min(
                         conf.get(ConfigOptions.NETTY_SERVER_MAX_REQUEST_SIZE).getBytes(),
                         conf.get(PartitionedWriteOptions.MAX_INFLIGHT_BYTES).getBytes());
         maxTargets = conf.get(PartitionedWriteOptions.MAX_TARGETS);
         checkArgument(
-                maxOutputBytes > 0 && maxDecodedBytes > 0 && maxTargets > 0 && maxFrameBytes > 0,
+                maxOutputBytes > 0 && maxTargets > 0 && maxFrameBytes > 0,
                 "Kafka partitioned write limits must be positive.");
     }
 
@@ -115,90 +115,131 @@ final class PartitionedKafkaProduceBackend implements KafkaProduceBackend {
         Session session = command.session();
         List<CompletableFuture<TopicResult>> topics = new ArrayList<>();
         for (TopicWrite topic : command.topics()) {
-            String name = topic.topicName();
-            MetadataView.Table table;
+            String topicName = topic.topicName();
+            TableInfo table;
+            int flussBucketCount;
             try {
-                table = topic.partitionedTable();
-                if (table == null) {
-                    table = routing.resolvePartitionedTable(name, session.getListenerName());
-                }
-                if (!table.isKafkaEnabled()) {
+                MetadataView.Table routedTable = checkNotNull(topic.partitionedTable());
+                TablePath path = routedTable.getTablePath();
+                if (!routedTable.isKafkaEnabled()) {
                     throw new TableNotExistException(
-                            "Table " + table.getTablePath() + " is not enabled for Kafka.");
+                            "Table " + path + " is not enabled for Kafka.");
                 }
-                routing.authorizeWrite(table.getTablePath(), session);
+                routing.authorizeWrite(path, session);
+                table = routing.resolveTable(path);
+                if (table.getTableId() != routedTable.getTableId()
+                        || !KafkaTableSchema.isEnabled(table.toTableDescriptor())) {
+                    throw new TableNotExistException("Kafka table identity or enablement changed.");
+                }
+                flussBucketCount = routedTable.getPartitionedBucketCount();
             } catch (Exception failure) {
                 List<PartitionResult> errors = new ArrayList<>();
-                for (PartitionWrite partition : topic.partitions()) {
-                    errors.add(failedPartition(partition.partitionId(), failure));
+                for (PartitionWrite kafkaPartition : topic.partitions()) {
+                    errors.add(failedPartition(kafkaPartition.partitionId(), failure));
                 }
-                topics.add(CompletableFuture.completedFuture(new TopicResult(name, errors)));
+                topics.add(CompletableFuture.completedFuture(new TopicResult(topicName, errors)));
                 continue;
             }
-            List<CompletableFuture<PartitionResult>> partitions = new ArrayList<>();
-            for (PartitionWrite partition : topic.partitions()) {
-                partitions.add(
-                        writePartition(table, partition, command.acks(), command.timeoutMs()));
+            List<CompletableFuture<PartitionResult>> kafkaPartitionResults = new ArrayList<>();
+            for (PartitionWrite kafkaPartition : topic.partitions()) {
+                kafkaPartitionResults.add(
+                        writeKafkaPartition(
+                                table,
+                                flussBucketCount,
+                                kafkaPartition,
+                                command.acks(),
+                                command.timeoutMs()));
             }
             topics.add(
-                    FutureUtils.combineAll(partitions)
-                            .thenApply(results -> new TopicResult(name, new ArrayList<>(results))));
+                    FutureUtils.combineAll(kafkaPartitionResults)
+                            .thenApply(
+                                    results ->
+                                            new TopicResult(topicName, new ArrayList<>(results))));
         }
         return FutureUtils.combineAll(topics)
                 .thenApply(results -> new KafkaProduceResult(new ArrayList<>(results)));
     }
 
-    private CompletableFuture<PartitionResult> writePartition(
-            MetadataView.Table topic, PartitionWrite input, short acks, int timeoutMs) {
-        int partitionId = input.partitionId();
-        TablePath path = topic.getTablePath();
-        long tableId = topic.getTableId();
+    private CompletableFuture<PartitionResult> writeKafkaPartition(
+            TableInfo table,
+            int flussBucketCount,
+            PartitionWrite kafkaPartition,
+            short acks,
+            int timeoutMs) {
+        int kafkaPartitionId = kafkaPartition.partitionId();
+        long tableId = table.getTableId();
         try {
-            if (partitionId < 0 || partitionId >= topic.getPartitionedBucketCount()) {
+            if (kafkaPartitionId < 0 || kafkaPartitionId >= flussBucketCount) {
                 throw new UnknownTableOrBucketException("Unknown Kafka ingress partition.");
             }
-            TableInfo table = routing.resolveTable(path);
-            if (table.getTableId() != tableId
-                    || !KafkaTableSchema.isEnabled(table.toTableDescriptor())) {
-                throw new TableNotExistException("Kafka table identity or enablement changed.");
-            }
-            if (partitionId >= table.getNumBuckets()) {
+            if (kafkaPartitionId >= table.getNumBuckets()) {
                 throw new UnknownTableOrBucketException(
                         "Kafka partition is outside the table bucket range.");
             }
+            Map<String, List<GenericRow>> flussPartitionRows =
+                    converter.groupByPartition(
+                            kafkaPartitionId, kafkaPartition.records(), table, maxTargets);
+            Set<String> flussPartitionNames = flussPartitionRows.keySet();
+            Map<String, PartitionMetadata> flussPartitions =
+                    routing.resolveFlussPartitions(table.getTablePath(), flussPartitionNames);
+            for (String flussPartitionName : flussPartitionNames) {
+                validateFlussPartition(
+                        tableId, flussPartitionName, flussPartitions.get(flussPartitionName));
+            }
             List<EncodedTarget> targets =
-                    encoder.encode(
-                            partitionId,
-                            input.records(),
+                    converter.encodePartitions(
+                            kafkaPartitionId,
                             table,
-                            names -> routing.resolvePartitions(path, names),
-                            maxTargets,
-                            maxOutputBytes,
-                            maxDecodedBytes);
-            Map<ServerNode, ProduceLogRequest> requests =
-                    prepareRequests(tableId, acks, timeoutMs, targets);
-            routing.verifyTable(path, tableId);
+                            flussPartitionRows,
+                            flussPartitions,
+                            maxOutputBytes);
+            List<PreparedRequest> requests = prepareRequests(tableId, acks, timeoutMs, targets);
 
             List<CompletableFuture<PartitionResult>> results = new ArrayList<>(requests.size());
-            for (Map.Entry<ServerNode, ProduceLogRequest> entry : requests.entrySet()) {
-                ProduceLogRequest request = entry.getValue();
+            for (PreparedRequest request : requests) {
                 CompletableFuture<PartitionResult> result =
                         forwarder
-                                .send(entry.getKey(), request)
+                                .send(request.node, request.message, request.frameBytes)
                                 .thenApply(
                                         response ->
-                                                validateResponse(partitionId, request, response))
-                                .exceptionally(failure -> failedPartition(partitionId, failure));
+                                                validateResponse(
+                                                        kafkaPartitionId,
+                                                        request.message,
+                                                        response))
+                                .exceptionally(
+                                        failure -> failedPartition(kafkaPartitionId, failure));
                 results.add(result);
             }
             return FutureUtils.combineAll(results)
-                    .thenApply(values -> aggregate(partitionId, values));
+                    .thenApply(values -> aggregate(kafkaPartitionId, values));
         } catch (Exception failure) {
-            return CompletableFuture.completedFuture(failedPartition(partitionId, failure));
+            return CompletableFuture.completedFuture(failedPartition(kafkaPartitionId, failure));
         }
     }
 
-    private Map<ServerNode, ProduceLogRequest> prepareRequests(
+    private static void validateFlussPartition(
+            long tableId, String flussPartitionName, @Nullable PartitionMetadata flussPartition) {
+        if (flussPartition == null) {
+            throw new PartitionNotExistException(
+                    "Fluss partition '"
+                            + flussPartitionName
+                            + "' does not exist; create it before writing.");
+        }
+        if (flussPartition.getTableId() != tableId
+                || flussPartition.getPartitionId() < 0
+                || !flussPartitionName.equals(flussPartition.getPartitionName())) {
+            throw new UnknownTableOrBucketException(
+                    "Partition metadata does not match the requested table and partition.");
+        }
+        if (flussPartition.getBucketCount() == null || flussPartition.getBucketCount() <= 0) {
+            throw new LeaderNotAvailableException(
+                    "The actual bucket count for partition '"
+                            + flussPartitionName
+                            + "' is unavailable.");
+        }
+    }
+
+    private List<PreparedRequest> prepareRequests(
             long tableId, short acks, int timeoutMs, List<EncodedTarget> targets) {
         Map<ServerNode, ProduceLogRequest> requests = new LinkedHashMap<>();
         for (EncodedTarget target : targets) {
@@ -216,60 +257,70 @@ final class PartitionedKafkaProduceBackend implements KafkaProduceBackend {
                                             .setTimeoutMs(timeoutMs));
             byte[] bytes = target.recordBytes();
             request.addBucketsReq()
-                    .setPartitionId(target.tableBucket().getPartitionId())
-                    .setBucketId(target.tableBucket().getBucket())
-                    .setRoutingBucketCount(target.routingBucketCount())
+                    .setPartitionId(target.flussBucket().getPartitionId())
+                    .setBucketId(target.flussBucket().getBucket())
+                    .setRoutingBucketCount(target.flussBucketCount())
                     .setRecordsBytesView(
                             new MemorySegmentBytesView(MemorySegment.wrap(bytes), 0, bytes.length));
         }
-        for (ProduceLogRequest request : requests.values()) {
-            if (KafkaLogForwarder.estimatedFrameBytes(request) > maxFrameBytes) {
+        List<PreparedRequest> prepared = new ArrayList<>(requests.size());
+        for (Map.Entry<ServerNode, ProduceLogRequest> entry : requests.entrySet()) {
+            ProduceLogRequest message = entry.getValue();
+            long frameBytes = KafkaLogForwarder.estimatedFrameBytes(message);
+            if (frameBytes > maxFrameBytes) {
                 throw new RecordTooLargeException(
                         "Native forwarding frame exceeds " + maxFrameBytes + " bytes.");
             }
+            prepared.add(new PreparedRequest(entry.getKey(), message, frameBytes));
         }
-        return requests;
+        return prepared;
     }
 
     private static PartitionResult validateResponse(
-            int partitionId, ProduceLogRequest request, ProduceLogResponse response) {
+            int kafkaPartitionId, ProduceLogRequest request, ProduceLogResponse response) {
         long tableId = request.getTableId();
-        Set<TableBucket> expected = new HashSet<>();
-        for (PbProduceLogReqForBucket bucket : request.getBucketsReqsList()) {
-            expected.add(new TableBucket(tableId, bucket.getPartitionId(), bucket.getBucketId()));
+        Set<TableBucket> expectedFlussBuckets = new HashSet<>();
+        for (PbProduceLogReqForBucket flussBucket : request.getBucketsReqsList()) {
+            expectedFlussBuckets.add(
+                    new TableBucket(
+                            tableId, flussBucket.getPartitionId(), flussBucket.getBucketId()));
         }
-        List<PartitionResult> results = new ArrayList<>(expected.size());
-        for (PbProduceLogRespForBucket bucket : response.getBucketsRespsList()) {
-            if (!bucket.hasPartitionId()
-                    || !expected.remove(
+        List<PartitionResult> results = new ArrayList<>(expectedFlussBuckets.size());
+        for (PbProduceLogRespForBucket flussBucket : response.getBucketsRespsList()) {
+            if (!flussBucket.hasPartitionId()
+                    || !expectedFlussBuckets.remove(
                             new TableBucket(
-                                    tableId, bucket.getPartitionId(), bucket.getBucketId()))) {
+                                    tableId,
+                                    flussBucket.getPartitionId(),
+                                    flussBucket.getBucketId()))) {
                 throw new IllegalStateException("Unexpected or duplicate ProduceLog bucket.");
             }
-            results.add(partitionResult(partitionId, bucket));
+            results.add(kafkaPartitionResult(kafkaPartitionId, flussBucket));
         }
-        if (!expected.isEmpty()) {
+        if (!expectedFlussBuckets.isEmpty()) {
             throw new IllegalStateException("ProduceLog response omitted a bucket.");
         }
-        return aggregate(partitionId, results);
+        return aggregate(kafkaPartitionId, results);
     }
 
-    private static PartitionResult partitionResult(
-            int partitionId, PbProduceLogRespForBucket bucket) {
+    private static PartitionResult kafkaPartitionResult(
+            int kafkaPartitionId, PbProduceLogRespForBucket flussBucket) {
         Errors error =
-                bucket.hasErrorCode()
+                flussBucket.hasErrorCode()
                         ? KafkaErrorMapper.toKafkaError(
-                                org.apache.fluss.rpc.protocol.Errors.forCode(bucket.getErrorCode()))
+                                org.apache.fluss.rpc.protocol.Errors.forCode(
+                                        flussBucket.getErrorCode()))
                         : Errors.NONE;
         return new PartitionResult(
-                partitionId,
+                kafkaPartitionId,
                 error,
                 -1L,
-                bucket.hasErrorMessage() ? bucket.getErrorMessage() : null);
+                flussBucket.hasErrorMessage() ? flussBucket.getErrorMessage() : null);
     }
 
-    private static PartitionResult aggregate(int partitionId, Collection<PartitionResult> values) {
-        PartitionResult selected = new PartitionResult(partitionId, Errors.NONE, -1L, null);
+    private static PartitionResult aggregate(
+            int kafkaPartitionId, Collection<PartitionResult> values) {
+        PartitionResult selected = new PartitionResult(kafkaPartitionId, Errors.NONE, -1L, null);
         for (PartitionResult value : values) {
             if (value.error() == Errors.NONE) {
                 continue;
@@ -289,51 +340,44 @@ final class PartitionedKafkaProduceBackend implements KafkaProduceBackend {
     @Override
     public void close() {
         forwarder.close();
-        encoder.close();
+        converter.close();
+    }
+
+    private static final class PreparedRequest {
+        private final ServerNode node;
+        private final ProduceLogRequest message;
+        private final long frameBytes;
+
+        private PreparedRequest(ServerNode node, ProduceLogRequest message, long frameBytes) {
+            this.node = node;
+            this.message = message;
+            this.frameBytes = frameBytes;
+        }
     }
 
     /** Resolves and authorizes write destinations on the request processor. */
     interface Routing {
-        /** Resolves a topic from the local cache when the caller has not already routed it. */
-        MetadataView.Table resolvePartitionedTable(String topicName, String listenerName);
-
         /** Checks the Kafka request principal's write access before admitting a topic. */
         void authorizeWrite(TablePath path, Session session);
 
-        /** Loads the table descriptor used to validate and encode this batch. */
+        /** Loads the table descriptor used to validate and encode this topic's partitions. */
         TableInfo resolveTable(TablePath path);
 
-        /** Returns the latest available physical partition metadata for the requested names. */
-        Map<String, PartitionMetadata> resolvePartitions(TablePath path, Collection<String> names);
+        /**
+         * Returns the latest available physical Fluss partition metadata for the requested names.
+         */
+        Map<String, PartitionMetadata> resolveFlussPartitions(
+                TablePath path, Collection<String> flussPartitionNames);
 
         /** Resolves the leader's internal RPC endpoint. */
         ServerNode resolveNode(int leaderId);
-
-        /** Checks that the table still has the expected identity and Kafka is enabled. */
-        void verifyTable(TablePath path, long tableId);
     }
 
     private static final class TabletRouting implements Routing {
         private final TabletService service;
 
-        private final KafkaTopicMapper topicMapper;
-
-        private TabletRouting(TabletService service, KafkaTopicMapper topicMapper) {
+        private TabletRouting(TabletService service) {
             this.service = service;
-            this.topicMapper = topicMapper;
-        }
-
-        @Override
-        public MetadataView.Table resolvePartitionedTable(String topicName, String listenerName) {
-            TablePath path = topicMapper.toTablePath(topicName);
-            return service.getMetadataCache()
-                    .getMetadataView(listenerName, ignored -> true)
-                    .getTable(path)
-                    .filter(MetadataView.Table::isPartitioned)
-                    .orElseThrow(
-                            () ->
-                                    new TableNotExistException(
-                                            "Unknown Kafka partitioned table: " + path));
         }
 
         @Override
@@ -351,24 +395,11 @@ final class PartitionedKafkaProduceBackend implements KafkaProduceBackend {
         }
 
         @Override
-        public void verifyTable(TablePath path, long tableId) {
-            MetadataView.Table table =
-                    service.getMetadataCache()
-                            .getMetadataView(service.getInternalListenerName(), ignored -> true)
-                            .getTable(path)
-                            .orElseThrow(
-                                    () -> new TableNotExistException("Kafka mapping disappeared."));
-            if (table.getTableId() != tableId || !table.isKafkaEnabled()) {
-                throw new TableNotExistException("Kafka mapping is no longer enabled.");
-            }
-        }
-
-        @Override
-        public Map<String, PartitionMetadata> resolvePartitions(
-                TablePath path, Collection<String> names) {
+        public Map<String, PartitionMetadata> resolveFlussPartitions(
+                TablePath path, Collection<String> flussPartitionNames) {
             List<PhysicalTablePath> paths = new ArrayList<>();
-            for (String name : names) {
-                paths.add(PhysicalTablePath.of(path, name));
+            for (String flussPartitionName : flussPartitionNames) {
+                paths.add(PhysicalTablePath.of(path, flussPartitionName));
             }
             Map<String, PartitionMetadata> resolved = new HashMap<>();
             try {

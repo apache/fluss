@@ -67,7 +67,7 @@ final class KafkaRowAssembler {
      * header value arrays for immediate encoding; consumers must not modify them or retain the row
      * after conversion.
      */
-    GenericRow assemble(Record record, int partitionId, long ingestionTime) {
+    GenericRow assemble(Record record, int kafkaPartitionId, long ingestionTime) {
         GenericRow row = new GenericRow(topicSchema.rowType().getFieldCount());
         KafkaDecodedValue value = decoder.decode(record.value());
         setProjectedFields(row, topicSchema.valueProjection(), value.valueFields());
@@ -93,10 +93,10 @@ final class KafkaRowAssembler {
                                     ? TimestampLtz.fromEpochMillis(record.timestamp())
                                     : null,
                             timestampTypeId(record.timestampType()),
-                            partitionId));
+                            kafkaPartitionId));
         }
         for (KafkaPartitionExtractor extractor : extractors) {
-            extractor.setField(row, record, partitionId, ingestionTime);
+            extractor.setField(row, record, kafkaPartitionId, ingestionTime);
         }
         return row;
     }

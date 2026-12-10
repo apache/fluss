@@ -715,10 +715,9 @@ class KafkaTableSchemaTest {
     }
 
     @Test
-    void testPartitionedTableRequiresBoundedBucketCount() {
+    void testPartitionedTableRequiresPositiveBucketCount() {
         TableDescriptor.Builder table = partitionedJsonTable();
-        assertInvalid(table.build(), "1..4096");
-        assertInvalid(table.distributedBy(4097).build(), "1..4096");
+        assertInvalid(table.build(), "at least 1");
     }
 
     private static TableDescriptor.Builder partitionedJsonTable() {

@@ -19,7 +19,6 @@ package org.apache.fluss.kafka.backend.produce;
 
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.ServerType;
-import org.apache.fluss.config.ConfigOption;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
@@ -30,8 +29,7 @@ import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.PartitionWrite
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.Record;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.TopicWrite;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceResult.PartitionResult;
-import org.apache.fluss.kafka.mapping.KafkaTopicMapper;
-import org.apache.fluss.kafka.transcode.KafkaPartitionedLogEncoder;
+import org.apache.fluss.kafka.transcode.KafkaPartitionedRecordConverter;
 import org.apache.fluss.memory.LazyMemorySegmentPool;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.PhysicalTablePath;
@@ -39,6 +37,7 @@ import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.record.bytesview.MemorySegmentBytesView;
 import org.apache.fluss.rpc.RpcClient;
 import org.apache.fluss.rpc.messages.ApiMessage;
@@ -65,11 +64,15 @@ import org.apache.kafka.common.protocol.Errors;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import javax.annotation.Nullable;
+
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -79,6 +82,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static org.apache.fluss.rpc.protocol.Errors.NONE;
@@ -96,19 +100,17 @@ class PartitionedKafkaProduceBackendTest {
     @Test
     void testRoutedWriteRejectsRecreatedTable() throws Exception {
         try (WriteFixture fixture = new WriteFixture(new Configuration())) {
-            KafkaProduceCommand command = command(partition(0, "101"));
-            TopicWrite topic = command.topics().get(0);
-            TopicWrite routed =
-                    new TopicWrite(
-                            topic,
-                            fixture.resolvePartitionedTable(
-                                    topic.topicName(), command.listenerName()));
+            KafkaProduceCommand command =
+                    command(fixture.metadata, partition(0, "101"), partition(1, "102"));
             fixture.table = table(43);
 
-            PartitionResult result =
-                    fixture.write(command.withTopics(Collections.singletonList(routed)))
-                            .get(10, TimeUnit.SECONDS);
-            assertThat(result.error()).isEqualTo(Errors.UNKNOWN_TOPIC_OR_PARTITION);
+            KafkaProduceResult result = fixture.backend.write(command).get(10, TimeUnit.SECONDS);
+            assertThat(result.topics().get(0).partitions())
+                    .extracting(PartitionResult::partitionId, PartitionResult::error)
+                    .containsExactly(
+                            tuple(0, Errors.UNKNOWN_TOPIC_OR_PARTITION),
+                            tuple(1, Errors.UNKNOWN_TOPIC_OR_PARTITION));
+            assertThat(fixture.tableLookups).isOne();
             assertThat(fixture.requests).isEmpty();
         }
     }
@@ -140,9 +142,20 @@ class PartitionedKafkaProduceBackendTest {
     }
 
     @Test
-    void testMissingLeaderRejectsWholePartitionBeforeDispatch() throws Exception {
+    void testIncompletePartitionMetadataRejectsBatchBeforeDispatch() throws Exception {
+        Configuration conf =
+                new Configuration()
+                        .set(PartitionedWriteOptions.MAX_OUTPUT_BYTES, new MemorySize(1));
+        try (WriteFixture fixture = new WriteFixture(conf)) {
+            fixture.setPartition("102", 2, null);
+            PartitionResult missingBuckets = fixture.write("101", "102").get(10, TimeUnit.SECONDS);
+            assertThat(missingBuckets.error()).isEqualTo(Errors.LEADER_NOT_AVAILABLE);
+            assertThat(missingBuckets.errorMessage())
+                    .contains("actual bucket count for partition '102'");
+            assertThat(fixture.requests).isEmpty();
+        }
         try (WriteFixture fixture = new WriteFixture(new Configuration())) {
-            fixture.leaders.remove("102");
+            fixture.setPartition("102", null, 1);
             assertThat(fixture.write("101", "102").get(10, TimeUnit.SECONDS).error())
                     .isEqualTo(Errors.LEADER_NOT_AVAILABLE);
             assertThat(fixture.requests).isEmpty();
@@ -192,11 +205,16 @@ class PartitionedKafkaProduceBackendTest {
     }
 
     @Test
-    void testDefaultLimitsAdmitThreeKafkaPartitionsInOneRequest() throws Exception {
+    void testResolvesTableOnceForThreeKafkaPartitions() throws Exception {
         try (WriteFixture fixture = new WriteFixture(new Configuration())) {
             CompletableFuture<KafkaProduceResult> result =
                     fixture.backend.write(
-                            command(partition(2, "101"), partition(0, "102"), partition(1, "103")));
+                            command(
+                                    fixture.metadata,
+                                    partition(2, "101"),
+                                    partition(0, "102"),
+                                    partition(1, "103")));
+            assertThat(fixture.tableLookups).isOne();
             assertThat(fixture.requests).hasSize(3);
             for (int i = fixture.requests.size() - 1; i >= 0; i--) {
                 fixture.requests.get(i).reply(NONE);
@@ -213,22 +231,72 @@ class PartitionedKafkaProduceBackendTest {
         }
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void testOversizedSecondLeaderFrameRejectsWholePartition(boolean limitInflightBytes)
-            throws Exception {
-        ConfigOption<MemorySize> option =
-                limitInflightBytes
-                        ? PartitionedWriteOptions.MAX_INFLIGHT_BYTES
-                        : ConfigOptions.NETTY_SERVER_MAX_REQUEST_SIZE;
-        Configuration conf = new Configuration();
-        conf.set(option, new MemorySize(oneBucketFrameBytes()));
+    @Test
+    void testDistinctBucketsRetainTheirBatchesWithOnePooledPage() throws Exception {
+        Configuration conf =
+                new Configuration()
+                        .set(PartitionedWriteOptions.MAX_TARGETS, 2)
+                        .set(
+                                ConfigOptions.SERVER_BUFFER_MEMORY_SIZE,
+                                ConfigOptions.SERVER_BUFFER_PAGE_SIZE.defaultValue())
+                        .set(ConfigOptions.SERVER_BUFFER_POOL_WAIT_TIMEOUT, Duration.ZERO);
         try (WriteFixture fixture = new WriteFixture(conf)) {
-            // One bucket for leader 1 fits by itself. Leader 2 receives both of the other buckets.
-            assertThat(fixture.write("101", "102", "104").get(10, TimeUnit.SECONDS).error())
-                    .isEqualTo(Errors.MESSAGE_TOO_LARGE);
-            assertThat(fixture.requests).isEmpty();
+            CompletableFuture<PartitionResult> result = fixture.write("101", "102", "101");
+            assertThat(fixture.pool.usedPages()).isZero();
+            assertThat(fixture.requests)
+                    .extracting(write -> write.request.getTableId())
+                    .containsOnly(42L);
+            assertThat(fixture.requests)
+                    .flatExtracting(write -> write.request.getBucketsReqsList())
+                    .extracting(
+                            PbProduceLogReqForBucket::getPartitionId,
+                            PbProduceLogReqForBucket::getBucketId,
+                            bucket ->
+                                    MemoryLogRecords.pointToBytes(bucket.getRecords())
+                                            .batchIterator()
+                                            .next()
+                                            .getRecordCount())
+                    .containsExactlyInAnyOrder(tuple(101L, 0, 2), tuple(102L, 0, 1));
+            fixture.requests.forEach(write -> write.reply(NONE));
+            assertThat(result.get(10, TimeUnit.SECONDS).error()).isEqualTo(Errors.NONE);
         }
+    }
+
+    @ParameterizedTest
+    @MethodSource("writeLimits")
+    void testOversizedBatchRejectedBeforeDispatch(Configuration conf, String expectedMessage)
+            throws Exception {
+        try (WriteFixture fixture = new WriteFixture(conf)) {
+            // The first leader has one bucket. The second leader has two.
+            PartitionResult result = fixture.write("101", "102", "104").get(10, TimeUnit.SECONDS);
+            assertThat(result.error()).isEqualTo(Errors.MESSAGE_TOO_LARGE);
+            assertThat(result.errorMessage()).contains(expectedMessage);
+            assertThat(fixture.requests).isEmpty();
+            assertThat(fixture.pool.usedPages()).isZero();
+
+            CompletableFuture<PartitionResult> oneBucket = fixture.write("101");
+            fixture.forLeader(1).reply(NONE);
+            assertThat(oneBucket.get(10, TimeUnit.SECONDS).error()).isEqualTo(Errors.NONE);
+        }
+    }
+
+    private static Stream<Arguments> writeLimits() throws Exception {
+        ProduceLogRequest request = oneBucketRequest();
+        MemorySize payload = new MemorySize(request.getBucketsReqsList().get(0).getRecordsSize());
+        MemorySize frame = new MemorySize(frameBytes(request));
+        return Stream.of(
+                Arguments.of(
+                        new Configuration().set(PartitionedWriteOptions.MAX_TARGETS, 2),
+                        "physical write targets"),
+                Arguments.of(
+                        new Configuration().set(PartitionedWriteOptions.MAX_OUTPUT_BYTES, payload),
+                        "output exceeds"),
+                Arguments.of(
+                        new Configuration().set(ConfigOptions.NETTY_SERVER_MAX_REQUEST_SIZE, frame),
+                        "frame exceeds"),
+                Arguments.of(
+                        new Configuration().set(PartitionedWriteOptions.MAX_INFLIGHT_BYTES, frame),
+                        "frame exceeds"));
     }
 
     @Test
@@ -245,75 +313,66 @@ class PartitionedKafkaProduceBackendTest {
                 .isInstanceOf(RecordTooLargeException.class);
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void testReleasesEachLeadersBudgetIndependently(boolean limitInflightBytes) throws Exception {
+    @Test
+    void testConcurrentSendsToOneLeaderShareOnlyTheByteBudget() throws Exception {
+        ProduceLogRequest request =
+                new ProduceLogRequest().setTableId(42).setAcks(1).setTimeoutMs(TIMEOUT_MS);
+        long frameBytes = KafkaLogForwarder.estimatedFrameBytes(request);
+        int capacity = 20;
+        int attempts = 32;
         Configuration conf = new Configuration();
-        if (limitInflightBytes) {
-            conf.set(
-                    PartitionedWriteOptions.MAX_INFLIGHT_BYTES,
-                    new MemorySize(2 * oneBucketFrameBytes()));
-        } else {
-            conf.set(PartitionedWriteOptions.MAX_INFLIGHT_REQUESTS, 2);
-        }
+        conf.set(PartitionedWriteOptions.MAX_INFLIGHT_BYTES, new MemorySize(capacity * frameBytes));
         try (WriteFixture fixture = new WriteFixture(conf)) {
-            CompletableFuture<PartitionResult> original = fixture.write("101", "102");
-            assertThat(fixture.requests).hasSize(2);
-            assertThat(fixture.write("101").get(10, TimeUnit.SECONDS).error())
-                    .isEqualTo(Errors.REQUEST_TIMED_OUT);
-            NativeWrite sibling = fixture.forLeader(2);
-            fixture.forLeader(1).reply(NONE);
-            assertThat(original).isNotDone();
-
-            CompletableFuture<PartitionResult> replacement = fixture.write("101");
-            assertThat(fixture.requests).hasSize(3);
-            fixture.requests.get(2).reply(NONE);
-            assertThat(replacement.get(10, TimeUnit.SECONDS).error()).isEqualTo(Errors.NONE);
-            sibling.reply(NONE);
-            assertThat(original.get(10, TimeUnit.SECONDS).error()).isEqualTo(Errors.NONE);
+            ServerNode node = fixture.resolveNode(1);
+            long rejected =
+                    IntStream.range(0, attempts)
+                            .parallel()
+                            .mapToObj(i -> fixture.forwarder.send(node, request, frameBytes))
+                            .filter(CompletableFuture::isCompletedExceptionally)
+                            .count();
+            assertThat(rejected).isEqualTo(attempts - capacity);
+            assertThat(fixture.requests).hasSize(capacity);
+            fixture.requests.forEach(write -> write.reply(NONE));
         }
     }
 
     @Test
-    void testPerEndpointAdmissionAndReleaseAfterTransportFailure() throws Exception {
+    void testInflightByteBudgetAdmissionReleaseAndClose() throws Exception {
         Configuration conf = new Configuration();
-        conf.set(PartitionedWriteOptions.MAX_INFLIGHT_REQUESTS_PER_ENDPOINT, 1);
+        conf.set(
+                PartitionedWriteOptions.MAX_INFLIGHT_BYTES,
+                new MemorySize(2 * frameBytes(oneBucketRequest())));
         try (WriteFixture fixture = new WriteFixture(conf)) {
-            CompletableFuture<PartitionResult> first = fixture.write("101");
-            assertThat(fixture.write("103").get(10, TimeUnit.SECONDS).error())
-                    .isEqualTo(Errors.REQUEST_TIMED_OUT);
-            CompletableFuture<PartitionResult> other = fixture.write("102");
-            assertThat(fixture.requests).hasSize(2);
-            fixture.forLeader(1)
-                    .response
-                    .completeExceptionally(new NetworkException("disconnected"));
-            assertThat(first.get(10, TimeUnit.SECONDS).error()).isEqualTo(Errors.NETWORK_EXCEPTION);
-            CompletableFuture<PartitionResult> retry = fixture.write("103");
-            assertThat(fixture.requests).hasSize(3);
-            fixture.requests.get(2).reply(NONE);
-            assertThat(retry.get(10, TimeUnit.SECONDS).error()).isEqualTo(Errors.NONE);
-            fixture.forLeader(2).reply(NONE);
-            assertThat(other.get(10, TimeUnit.SECONDS).error()).isEqualTo(Errors.NONE);
-        }
-    }
-
-    @Test
-    void testSynchronousSendFailureReturnsBudgetAndCloseAllowsPendingCompletion() throws Exception {
-        Configuration conf = new Configuration();
-        conf.set(PartitionedWriteOptions.MAX_INFLIGHT_REQUESTS, 1);
-        try (WriteFixture fixture = new WriteFixture(conf)) {
+            // Synchronous send failure immediately returns its reserved bytes.
             fixture.failSend = true;
             assertThat(fixture.write("101").get(10, TimeUnit.SECONDS).error())
                     .isEqualTo(Errors.NETWORK_EXCEPTION);
             fixture.failSend = false;
-            CompletableFuture<PartitionResult> pending = fixture.write("101");
-            assertThat(fixture.requests).hasSize(1);
+
+            // Two leader writes fill the shared byte budget; a third is rejected.
+            CompletableFuture<PartitionResult> fanout = fixture.write("101", "102");
+            assertThat(fixture.requests).hasSize(2);
+            assertThat(fixture.write("101").get(10, TimeUnit.SECONDS).error())
+                    .isEqualTo(Errors.REQUEST_TIMED_OUT);
+
+            // Transport failure on leader 1 releases its half while leader 2 remains in flight.
+            NativeWrite leader2 = fixture.forLeader(2);
+            fixture.forLeader(1)
+                    .response
+                    .completeExceptionally(new NetworkException("disconnected"));
+            assertThat(fanout).isNotDone();
+
+            // Freed bytes allow another write; closing still lets pending RPCs complete.
+            CompletableFuture<PartitionResult> replacement = fixture.write("101");
+            assertThat(fixture.requests).hasSize(3);
             fixture.forwarder.close();
             assertThat(fixture.write("102").get(10, TimeUnit.SECONDS).error())
                     .isEqualTo(Errors.REQUEST_TIMED_OUT);
-            fixture.forLeader(1).reply(NONE);
-            assertThat(pending.get(10, TimeUnit.SECONDS).error()).isEqualTo(Errors.NONE);
-            assertThat(fixture.requests).hasSize(1);
+            fixture.requests.get(2).reply(NONE);
+            assertThat(replacement.get(10, TimeUnit.SECONDS).error()).isEqualTo(Errors.NONE);
+            leader2.reply(NONE);
+            assertThat(fanout.get(10, TimeUnit.SECONDS).error())
+                    .isEqualTo(Errors.NETWORK_EXCEPTION);
         }
     }
 
@@ -333,10 +392,9 @@ class PartitionedKafkaProduceBackendTest {
             serverMetadataCache.updateTableMetadata(
                     new TableMetadata(table(42), Collections.emptyList()));
             try (PartitionedKafkaProduceBackend backend =
-                    new PartitionedKafkaProduceBackend(
-                            createTabletService(), new KafkaTopicMapper(conf), conf)) {
+                    new PartitionedKafkaProduceBackend(createTabletService(), conf)) {
                 PartitionResult result =
-                        backend.write(command(partition(0, "101")))
+                        backend.write(command(serverMetadataCache, partition(0, "101")))
                                 .get(10, TimeUnit.SECONDS)
                                 .topics()
                                 .get(0)
@@ -349,18 +407,18 @@ class PartitionedKafkaProduceBackendTest {
         }
     }
 
-    private static long oneBucketFrameBytes() throws Exception {
+    private static ProduceLogRequest oneBucketRequest() throws Exception {
         try (WriteFixture fixture = new WriteFixture(new Configuration())) {
             CompletableFuture<PartitionResult> result = fixture.write("101");
             NativeWrite pending = fixture.forLeader(1);
-            long size =
-                    Integer.BYTES
-                            + MessageCodec.REQUEST_HEADER_LENGTH
-                            + (long) pending.request.totalSize();
             pending.reply(NONE);
             assertThat(result.get(10, TimeUnit.SECONDS).error()).isEqualTo(Errors.NONE);
-            return size;
+            return pending.request;
         }
+    }
+
+    private static long frameBytes(ProduceLogRequest request) {
+        return Integer.BYTES + MessageCodec.REQUEST_HEADER_LENGTH + (long) request.totalSize();
     }
 
     private static TableInfo table(long tableId) {
@@ -374,12 +432,15 @@ class PartitionedKafkaProduceBackendTest {
         return TableInfo.of(PATH, tableId, 1, descriptor, null, 1L, 1L);
     }
 
-    private static KafkaProduceCommand command(PartitionWrite... partitions) {
+    private static KafkaProduceCommand command(
+            TabletServerMetadataCache metadata, PartitionWrite... partitions) {
+        MetadataView.Table table =
+                metadata.getMetadataView("KAFKA", ignored -> true).getTable(PATH).get();
+        TopicWrite topic = new TopicWrite(PATH.toString(), Arrays.asList(partitions));
         return new KafkaProduceCommand(
                 (short) -1,
                 TIMEOUT_MS,
-                Collections.singletonList(
-                        new TopicWrite(PATH.toString(), Arrays.asList(partitions))),
+                Collections.singletonList(new TopicWrite(topic, table)),
                 "KAFKA",
                 null,
                 FlussPrincipal.ANONYMOUS);
@@ -434,40 +495,47 @@ class PartitionedKafkaProduceBackendTest {
         private final LazyMemorySegmentPool pool;
         private final KafkaLogForwarder forwarder;
         private final PartitionedKafkaProduceBackend backend;
-        private final List<NativeWrite> requests = new ArrayList<>();
-        private final Map<String, Integer> leaders = new HashMap<>();
+        private final List<NativeWrite> requests = Collections.synchronizedList(new ArrayList<>());
+        private final Map<String, PartitionMetadata> partitions = new HashMap<>();
+        private int tableLookups;
         private boolean failSend;
 
         private WriteFixture(Configuration conf) {
-            leaders.put("101", 1);
-            leaders.put("102", 2);
-            leaders.put("103", 1);
-            leaders.put("104", 2);
+            setPartition("101", 1, 1);
+            setPartition("102", 2, 1);
+            setPartition("103", 1, 1);
+            setPartition("104", 2, 1);
             metadata.updateTableMetadata(new TableMetadata(table, Collections.emptyList()));
             pool = LazyMemorySegmentPool.createServerBufferPool(conf);
             forwarder = new KafkaLogForwarder(conf, new RecordingRpcClient());
             backend =
                     new PartitionedKafkaProduceBackend(
-                            conf, new KafkaPartitionedLogEncoder(allocator, pool), this, forwarder);
+                            conf,
+                            new KafkaPartitionedRecordConverter(allocator, pool),
+                            this,
+                            forwarder);
+        }
+
+        private void setPartition(
+                String name, @Nullable Integer leader, @Nullable Integer bucketCount) {
+            BucketMetadata bucket = new BucketMetadata(0, leader, 0, Arrays.asList(1, 2));
+            partitions.put(
+                    name,
+                    new PartitionMetadata(
+                            table.getTableId(),
+                            name,
+                            Long.parseLong(name),
+                            Collections.singletonList(bucket),
+                            bucketCount));
         }
 
         private CompletableFuture<PartitionResult> write(String... partitions) {
-            return write(command(partition(0, partitions)));
-        }
-
-        private CompletableFuture<PartitionResult> write(KafkaProduceCommand command) {
-            return backend.write(command)
+            return backend.write(command(metadata, partition(0, partitions)))
                     .thenApply(result -> result.topics().get(0).partitions().get(0));
         }
 
         private NativeWrite forLeader(int leaderId) {
             return requests.stream().filter(write -> write.node.id() == leaderId).findFirst().get();
-        }
-
-        @Override
-        public MetadataView.Table resolvePartitionedTable(String topicName, String listenerName) {
-            assertThat(topicName).isEqualTo(PATH.toString());
-            return metadata.getMetadataView(listenerName, ignored -> true).getTable(PATH).get();
         }
 
         @Override
@@ -479,32 +547,17 @@ class PartitionedKafkaProduceBackendTest {
         @Override
         public TableInfo resolveTable(TablePath requested) {
             assertThat(requested).isEqualTo(PATH);
+            tableLookups++;
             return table;
         }
 
         @Override
-        public Map<String, PartitionMetadata> resolvePartitions(
-                TablePath requested, Collection<String> names) {
-            Map<String, PartitionMetadata> resolved = new HashMap<>();
-            for (String name : names) {
-                long id = Long.parseLong(name);
-                Integer leader = leaders.get(name);
-                BucketMetadata bucket = new BucketMetadata(0, leader, 0, Arrays.asList(1, 2));
-                resolved.put(
-                        name,
-                        new PartitionMetadata(
-                                table.getTableId(),
-                                name,
-                                id,
-                                Collections.singletonList(bucket),
-                                1));
-            }
+        public Map<String, PartitionMetadata> resolveFlussPartitions(
+                TablePath requested, Collection<String> flussPartitionNames) {
+            assertThat(requested).isEqualTo(PATH);
+            Map<String, PartitionMetadata> resolved = new HashMap<>(partitions);
+            resolved.keySet().retainAll(flussPartitionNames);
             return resolved;
-        }
-
-        @Override
-        public void verifyTable(TablePath requested, long tableId) {
-            assertThat(resolveTable(requested).getTableId()).isEqualTo(tableId);
         }
 
         @Override

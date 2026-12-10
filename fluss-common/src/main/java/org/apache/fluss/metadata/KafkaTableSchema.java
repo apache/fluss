@@ -63,9 +63,6 @@ public final class KafkaTableSchema {
     /** Maximum recursive depth below each top-level JSON business field. */
     public static final int MAX_JSON_SCHEMA_NESTING_DEPTH = 64;
 
-    /** Bounds the synchronous Metadata response work for a logical ingress topic. */
-    public static final int MAX_INGRESS_PARTITIONS = 4096;
-
     private static final DataType KEY_TYPE = DataTypes.BYTES();
     private static final DataType HEADERS_TYPE =
             DataTypes.MAP(DataTypes.STRING(), DataTypes.BYTES());
@@ -191,11 +188,8 @@ public final class KafkaTableSchema {
                 table.getTableDistribution()
                         .flatMap(TableDescriptor.TableDistribution::getBucketCount)
                         .orElse(0);
-        if (bucketCount < 1 || bucketCount > MAX_INGRESS_PARTITIONS) {
-            throw invalid(
-                    "Kafka partitioned table bucket count must be in the range 1.."
-                            + MAX_INGRESS_PARTITIONS
-                            + ".");
+        if (bucketCount < 1) {
+            throw invalid("Kafka partitioned table bucket count must be at least 1.");
         }
     }
 

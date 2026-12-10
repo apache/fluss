@@ -32,11 +32,9 @@ import org.apache.kafka.common.errors.RecordTooLargeException;
 
 import javax.annotation.concurrent.ThreadSafe;
 
-import java.net.InetSocketAddress;
-import java.util.HashMap;
-import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
@@ -45,23 +43,14 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
 @ThreadSafe
 final class KafkaLogForwarder implements AutoCloseable {
     private final RpcClient rpcClient;
-    private final int maxInflightRequests;
     private final long maxInflightBytes;
-    private final int maxRequestsPerEndpoint;
-    private final Map<InetSocketAddress, Integer> requestsPerEndpoint = new HashMap<>();
-    private int inflightRequests;
-    private long inflightBytes;
-    private boolean closed;
+    private final AtomicLong inflightBytes = new AtomicLong();
+    private volatile boolean closed;
 
     KafkaLogForwarder(Configuration conf, RpcClient rpcClient) {
         this.rpcClient = checkNotNull(rpcClient);
-        maxInflightRequests = conf.get(PartitionedWriteOptions.MAX_INFLIGHT_REQUESTS);
         maxInflightBytes = conf.get(PartitionedWriteOptions.MAX_INFLIGHT_BYTES).getBytes();
-        maxRequestsPerEndpoint =
-                conf.get(PartitionedWriteOptions.MAX_INFLIGHT_REQUESTS_PER_ENDPOINT);
-        checkArgument(
-                maxInflightRequests > 0 && maxInflightBytes > 0 && maxRequestsPerEndpoint > 0,
-                "Kafka forwarding limits must be positive.");
+        checkArgument(maxInflightBytes > 0, "The Kafka forwarding byte limit must be positive.");
     }
 
     static long estimatedFrameBytes(ProduceLogRequest request) {
@@ -79,46 +68,37 @@ final class KafkaLogForwarder implements AutoCloseable {
         return frameBytes;
     }
 
-    CompletableFuture<ProduceLogResponse> send(ServerNode node, ProduceLogRequest request) {
-        long bytes = estimatedFrameBytes(request);
-        InetSocketAddress endpoint = InetSocketAddress.createUnresolved(node.host(), node.port());
-        synchronized (this) {
-            int endpointRequests = requestsPerEndpoint.getOrDefault(endpoint, 0);
-            if (closed
-                    || inflightRequests >= maxInflightRequests
-                    || bytes > maxInflightBytes - inflightBytes
-                    || endpointRequests >= maxRequestsPerEndpoint) {
+    CompletableFuture<ProduceLogResponse> send(
+            ServerNode node, ProduceLogRequest request, long frameBytes) {
+        long current;
+        do {
+            current = inflightBytes.get();
+            if (closed || frameBytes > maxInflightBytes - current) {
                 return FutureUtils.completedExceptionally(
                         new RejectedExecutionException(
                                 "Kafka forwarding is closed or its in-flight budget is exhausted."));
             }
-            inflightRequests++;
-            inflightBytes += bytes;
-            requestsPerEndpoint.put(endpoint, endpointRequests + 1);
-        }
+        } while (!inflightBytes.compareAndSet(current, current + frameBytes));
 
         CompletableFuture<ApiMessage> rawFuture;
         try {
+            if (closed) {
+                throw new RejectedExecutionException("Kafka forwarding is closed.");
+            }
             rawFuture = checkNotNull(rpcClient.sendRequest(node, ApiKeys.PRODUCE_LOG, request));
         } catch (Throwable failure) {
-            release(endpoint, bytes);
+            inflightBytes.addAndGet(-frameBytes);
             return FutureUtils.completedExceptionally(failure);
         }
         // Keep the release callback on the raw RPC even if the caller cancels its result.
         return rawFuture
-                .whenComplete((response, failure) -> release(endpoint, bytes))
+                .whenComplete((response, failure) -> inflightBytes.addAndGet(-frameBytes))
                 .thenApply(ProduceLogResponse.class::cast);
-    }
-
-    private synchronized void release(InetSocketAddress endpoint, long bytes) {
-        inflightRequests--;
-        inflightBytes -= bytes;
-        requestsPerEndpoint.compute(endpoint, (key, count) -> count == 1 ? null : count - 1);
     }
 
     /** Stops admitting new RPCs. Each outstanding RPC releases its budget on completion. */
     @Override
-    public synchronized void close() {
+    public void close() {
         closed = true;
     }
 }

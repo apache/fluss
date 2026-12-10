@@ -65,11 +65,11 @@ final class KafkaPartitionExtractor {
         this.convert = converter(source.conversion(), rowType.getTypeAt(position));
     }
 
-    void setField(GenericRow row, Record record, int partitionId, long ingestionTime) {
+    void setField(GenericRow row, Record record, int kafkaPartitionId, long ingestionTime) {
         try {
             Object value =
                     checkNotNull(
-                            read(row, record, partitionId, ingestionTime),
+                            read(row, record, kafkaPartitionId, ingestionTime),
                             "Partition source returned null.");
             row.setField(position, convert.apply(value));
         } catch (RuntimeException e) {
@@ -79,12 +79,12 @@ final class KafkaPartitionExtractor {
     }
 
     private @Nullable Object read(
-            GenericRow row, Record record, int partitionId, long ingestionTime) {
+            GenericRow row, Record record, int kafkaPartitionId, long ingestionTime) {
         switch (sourceKind) {
             case METADATA_TIMESTAMP:
                 return record.hasTimestamp() ? record.timestamp() : null;
             case METADATA_PARTITION:
-                return partitionId;
+                return kafkaPartitionId;
             case METADATA_INGESTION_TIME:
                 return ingestionTime;
             case ROW_FIELD:

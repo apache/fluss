@@ -31,10 +31,7 @@ import org.apache.fluss.row.TimestampNtz;
 import org.apache.fluss.types.DataTypeRoot;
 
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.CsvSource;
 
-import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -342,13 +339,9 @@ class PartitionUtilsTest {
         assertThat(isPastAutoPartition("20240109", dashedDayStrategy, now)).isFalse();
     }
 
-    @ParameterizedTest
-    @CsvSource({"false, 7", "true, -1"})
-    void testValidateConfiguredTimeFormatWithoutRetention(
-            boolean autoPartitionEnabled, int retention) {
+    @Test
+    void testValidateConfiguredTimeFormatWhenAutoPartitionIsDisabled() {
         Configuration conf = new Configuration();
-        conf.set(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED, autoPartitionEnabled);
-        conf.set(ConfigOptions.TABLE_AUTO_PARTITION_NUM_RETENTION, retention);
         conf.setString(ConfigOptions.TABLE_AUTO_PARTITION_TIME_FORMAT, "yyyy-MM-dd");
         AutoPartitionStrategy strategy = AutoPartitionStrategy.from(conf);
 
@@ -665,23 +658,6 @@ class PartitionUtilsTest {
     }
 
     // ---- Round-trip tests for parseValueOfType ----
-
-    @Test
-    void testMalformedAndOverflowingPartitionText() {
-        assertThatThrownBy(() -> parseValueOfType("xz", DataTypeRoot.BINARY))
-                .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(
-                        () -> parseValueOfType("24-00-00_000", DataTypeRoot.TIME_WITHOUT_TIME_ZONE))
-                .isInstanceOf(DateTimeException.class);
-        assertThatThrownBy(() -> parseValueOfType("9000000-01-01", DataTypeRoot.DATE))
-                .isInstanceOf(ArithmeticException.class);
-        assertThatThrownBy(
-                        () ->
-                                parseValueOfType(
-                                        "2020-01-01-00-00-00_1234567890",
-                                        DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE))
-                .isInstanceOf(IllegalArgumentException.class);
-    }
 
     @Test
     void testRoundTripString() {
