@@ -30,10 +30,10 @@ import org.apache.fluss.client.table.writer.MultiTableWriter;
 import org.apache.fluss.client.table.writer.UpsertResult;
 import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.BucketRescaleException;
 import org.apache.fluss.exception.InvalidAlterTableException;
 import org.apache.fluss.metadata.PartitionInfo;
-import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
@@ -396,45 +396,14 @@ class PartitionBucketCountRescaleITCase extends ClientToServerITCaseBase {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testExplicitBucketAfterPartitionRecreation(boolean keyed) throws Exception {
-        TablePath path = tableNames.tablePath("test_db_1", "bucket_recreated");
-        createPartitionedTable(path, logSchema(), keyed ? new String[] {"a"} : new String[0]);
-        PartitionSpec spec = newPartitionSpec("c", "p1");
-        admin.createPartition(path, spec, false).get();
-        long oldId = admin.listPartitionInfos(path).get().get(0).getPartitionId();
-        try (Table table = conn.getTable(path);
-                MultiTableWriter writer =
-                        conn.getMultiTable().newMultiTableWrite().createWriter()) {
-            int schemaId = table.getTableInfo().getSchemaId();
-            // Key 0 routes to bucket 1 with two buckets and to bucket 0 with one.
-            writer.write(forAppend(path, row(0, "before", "p1"), schemaId, 1)).get();
-            int newCount = keyed ? 1 : NEW_BUCKET_NUM;
-            alterBucketNum(path, newCount);
-            admin.dropPartition(path, spec, false).get();
-            admin.createPartition(path, spec, false).get();
-            List<PartitionInfo> partitions = admin.listPartitionInfos(path).get();
-            long newId = partitions.get(0).getPartitionId();
-            assertThat(newId).isNotEqualTo(oldId);
-            assertThat(partitions.get(0).getBucketCount()).isEqualTo(newCount);
-            TableBucket target =
-                    new TableBucket(table.getTableInfo().getTableId(), newId, newCount - 1);
-            FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(target);
-
-            writer.write(forAppend(path, row(0, "after", "p1"), schemaId, target.getBucket()))
-                    .get();
-            assertThat(pollRecordCountPerBucket(table, partitions, 1)).containsEntry(target, 1);
-        }
-    }
-
-    @ParameterizedTest
     @ValueSource(ints = {1, NEW_BUCKET_NUM})
     void testExplicitBucketUsesDynamicPartitionLayoutAfterAlter(int newCount) throws Exception {
         TablePath path = tableNames.tablePath("test_db_1", "explicit_bucket_dynamic_rescale");
         createPartitionedTable(path, logSchema());
         admin.createPartition(path, newPartitionSpec("c", "old"), false).get();
-        clientConf.set(ConfigOptions.CLIENT_WRITER_DYNAMIC_CREATE_PARTITION_ENABLED, true);
-        try (Connection writerConnection = ConnectionFactory.createConnection(clientConf);
+        Configuration writerConf = new Configuration(clientConf);
+        writerConf.set(ConfigOptions.CLIENT_WRITER_DYNAMIC_CREATE_PARTITION_ENABLED, true);
+        try (Connection writerConnection = ConnectionFactory.createConnection(writerConf);
                 Table table = conn.getTable(path);
                 MultiTableWriter writer =
                         writerConnection.getMultiTable().newMultiTableWrite().createWriter()) {

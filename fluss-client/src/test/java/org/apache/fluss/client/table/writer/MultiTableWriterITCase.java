@@ -35,6 +35,7 @@ import org.apache.fluss.client.write.WriterClient;
 import org.apache.fluss.config.AutoPartitionTimeUnit;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
@@ -323,35 +324,57 @@ class MultiTableWriterITCase extends ClientToServerITCaseBase {
     @Test
     void testBucketMetadataTimeoutCompletesWriteFutureExceptionally() throws Exception {
         TablePath tp = tableNames.tablePath("test_db", "mt_w_send_timeout");
-        long tableId =
-                createTable(
-                        tp,
-                        TableDescriptor.builder()
-                                .schema(LOG_SCHEMA)
-                                .partitionedBy("name")
-                                .distributedBy(1)
-                                .build(),
-                        false);
-        admin.createPartition(tp, newPartitionSpec("name", "p"), false).get();
-        long partitionId = admin.listPartitionInfos(tp).get().get(0).getPartitionId();
-        FLUSS_CLUSTER_EXTENSION.waitUntilTablePartitionReady(tableId, partitionId);
+        createTable(
+                tp,
+                TableDescriptor.builder()
+                        .schema(LOG_SCHEMA)
+                        .partitionedBy("name")
+                        .distributedBy(1)
+                        .build(),
+                false);
         int sid = currentSchemaId(tp);
 
         Configuration writerConf = new Configuration(clientConf);
+        writerConf.set(ConfigOptions.CLIENT_WRITER_DYNAMIC_CREATE_PARTITION_ENABLED, true);
         writerConf.set(ConfigOptions.CLIENT_REQUEST_TIMEOUT, Duration.ZERO);
         try (Connection writerConn = ConnectionFactory.createConnection(writerConf);
                 MultiTableWriter writer =
                         writerConn.getMultiTable().newMultiTableWrite().createWriter()) {
-            // Bucket 1 requires a layout refresh, but the metadata wait budget is already
-            // exhausted.
             CompletableFuture<WriteResult> result =
-                    writer.write(MultiTableWriteRecord.forAppend(tp, row(1, "p"), sid, 1));
+                    writer.write(MultiTableWriteRecord.forAppend(tp, row(1, "new"), sid, 0));
             assertThat(result).isCompletedExceptionally();
             assertThatThrownBy(result::get)
                     .isInstanceOf(ExecutionException.class)
                     .rootCause()
                     .isInstanceOf(TimeoutException.class)
                     .hasMessageContaining("Could not resolve bucket metadata");
+        }
+    }
+
+    @Test
+    void testAutomaticWriteToMissingPartitionThrowsSynchronously() throws Exception {
+        TablePath tp = tableNames.tablePath("test_db", "mt_w_missing_partition");
+        createTable(
+                tp,
+                TableDescriptor.builder()
+                        .schema(LOG_SCHEMA)
+                        .partitionedBy("name")
+                        .distributedBy(1)
+                        .build(),
+                false);
+        int sid = currentSchemaId(tp);
+
+        Configuration writerConf = new Configuration(clientConf);
+        writerConf.set(ConfigOptions.CLIENT_WRITER_DYNAMIC_CREATE_PARTITION_ENABLED, false);
+        try (Connection writerConn = ConnectionFactory.createConnection(writerConf);
+                MultiTableWriter writer =
+                        writerConn.getMultiTable().newMultiTableWrite().createWriter()) {
+            assertThatThrownBy(
+                            () ->
+                                    writer.write(
+                                            MultiTableWriteRecord.forAppend(tp, row(1, "p"), sid)))
+                    .rootCause()
+                    .isInstanceOf(PartitionNotExistException.class);
         }
     }
 

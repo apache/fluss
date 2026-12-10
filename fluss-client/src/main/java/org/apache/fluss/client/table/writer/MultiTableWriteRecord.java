@@ -18,7 +18,6 @@
 package org.apache.fluss.client.table.writer;
 
 import org.apache.fluss.annotation.PublicEvolving;
-import org.apache.fluss.client.table.scanner.MultiTableRecord;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
 
@@ -42,7 +41,7 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
  *
  * <p>Server-assigned identity ({@code tableId}) and read-only metadata ({@code schema} object,
  * {@code logOffset}, {@code timestamp}) are intentionally absent here &mdash; they belong to the
- * read-side {@link MultiTableRecord}.
+ * read-side {@link org.apache.fluss.client.table.scanner.MultiTableRecord}.
  *
  * <p>Explicit bucket ids are zero-based and scoped to the target table or partition. Negative ids
  * are rejected when an append record is created; out-of-range ids and ids that disagree with a
@@ -104,10 +103,6 @@ public final class MultiTableWriteRecord {
     /**
      * Build an append record for a log table with a target bucket. If the table has bucket keys,
      * the bucket must match its bucket-key routing.
-     *
-     * <p>For a partitioned table, the writer refreshes the partition layout before rejecting a
-     * bucket that is out of range or inconsistent with the bucket key. If a partition is dropped
-     * and re-created, queued writes bound to its old partition ID can fail.
      *
      * @param tablePath target log table
      * @param row the row payload

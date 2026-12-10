@@ -58,9 +58,6 @@ public abstract class WriteBatch {
     // TabletServer can validate it against the actual count (INVALID_BUCKET_ROUTING on mismatch).
     private int bucketCount;
 
-    // Bound when the physical partition layout is known. Retries retain the same partition ID.
-    @Nullable private Long partitionId;
-
     protected final List<WriteCallback> callbacks = new ArrayList<>();
     private final AtomicReference<FinalState> finalState = new AtomicReference<>(null);
     private final AtomicInteger attempts = new AtomicInteger(0);
@@ -220,13 +217,8 @@ public abstract class WriteBatch {
         return bucketCount;
     }
 
-    @Nullable
-    Long partitionId() {
-        return partitionId;
-    }
-
-    void setBucketLayout(@Nullable Long partitionId, int bucketCount) {
-        this.partitionId = partitionId;
+    /** Updates the routing count of an unsent batch whose bucket ID remains valid. */
+    void setBucketCount(int bucketCount) {
         this.bucketCount = bucketCount;
     }
 
@@ -261,11 +253,10 @@ public abstract class WriteBatch {
     }
 
     /** Marks this batch as targeting the historical partition. */
-    void rerouteToHistoricalPartition(long historicalPartitionId) {
+    void rerouteToHistoricalPartition() {
         checkNotNull(
                 physicalTablePath.getPartitionName(),
                 "A historical write batch must have an original partition name.");
-        partitionId = historicalPartitionId;
         isHistoricalPartition = true;
     }
 
