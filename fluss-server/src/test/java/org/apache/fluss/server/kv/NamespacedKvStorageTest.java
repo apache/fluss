@@ -69,6 +69,7 @@ import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.testutils.DataTestUtils;
 import org.apache.fluss.testutils.common.ManuallyTriggeredScheduledExecutorService;
 import org.apache.fluss.types.DataTypes;
+import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.function.ThrowingConsumer;
 
 import org.junit.jupiter.api.Test;
@@ -100,7 +101,6 @@ import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH_PK;
 import static org.apache.fluss.server.coordinator.CoordinatorContext.INITIAL_COORDINATOR_EPOCH;
 import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
 import static org.apache.fluss.server.zk.data.LeaderAndIsr.INITIAL_LEADER_EPOCH;
-import static org.apache.fluss.testutils.DataTestUtils.genKvRecordBatch;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.InternalRowAssert.assertThatRow;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -241,7 +241,7 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
         SchemaGetter schemas =
                 namespace == KvNamespace.DATA
                         ? replica.getSchemaGetter()
-                        : new TestingSchemaGetter(0, KvNamespace.INDEX_PROGRESS.schema((short) 0));
+                        : new TestingSchemaGetter(0, SystemKvCodec.INDEX_PROGRESS_SCHEMA);
         BinaryValue actual =
                 new ValueDecoder(
                                 schemas,
@@ -262,8 +262,12 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
                 .iterator();
     }
 
-    @Test
-    void testSerializedAllPrimaryKeyBatchUsesSchemaOrder() throws Exception {
+    @ParameterizedTest
+    @EnumSource(
+            value = LogFormat.class,
+            names = {"ARROW", "COMPACTED"})
+    void testNamespacedWalRecoveryAcrossDataSchemas(LogFormat format) throws Exception {
+        logFormat = format;
         Schema schema =
                 Schema.newBuilder()
                         .column("a", DataTypes.INT().copy(false))
@@ -272,70 +276,70 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
                         .build();
         Replica replica = makeNamespacedReplica(schema, null);
         holdableKvFlushScheduler.holdFlushes();
-        BinaryRow data = DataTestUtils.compactedRow(schema.getRowType(), new Object[] {7, "key"});
-        byte[] key =
-                new CompactedKeyEncoder(schema.getRowType(), schema.getPrimaryKeyIndexes())
-                        .encodeKey(data);
-        byte[] physicalKey = KvKeyLayout.NAMESPACED.encode(KvNamespace.DATA, key);
-        KvRecordBatch source = data(replica, 1, new Object[] {7, "key"});
-        source.ensureValid();
-        put(replica, source);
-        put(replica, source, progress(ChangeType.UPDATE_AFTER, 3, 41L));
-        assertLookupValue(replica, KvNamespace.DATA, 1, physicalKey, row(7, "key"));
-        List<LogRecordBatch> batches = new ArrayList<>();
-        namespacedWal(replica).forEachRemaining(batches::add);
-        assertThat(batches).extracting(LogRecordBatch::getRecordCount).containsExactly(1, 2);
-        replica.makeFollower(role(replica, 1));
-        replica.makeLeader(role(replica, 2));
-        assertLookupValue(replica, KvNamespace.DATA, 1, physicalKey, row(7, "key"));
-        assertLookupValue(replica, KvNamespace.INDEX_PROGRESS, 0, new byte[] {1, 3}, row(3, 41L));
-    }
-
-    @ParameterizedTest
-    @EnumSource(
-            value = LogFormat.class,
-            names = {"ARROW", "COMPACTED"})
-    void testNamespacedWalRecoveryAcrossDataSchemas(LogFormat format) throws Exception {
-        logFormat = format;
-        Replica replica = makeNamespacedReplica(DATA1_SCHEMA_PK, null);
-        holdableKvFlushScheduler.holdFlushes();
         put(
                 replica,
                 data(replica, 1, new Object[] {1, "old"}),
                 progress(ChangeType.UPDATE_AFTER, 1, 10L));
         Schema newer =
-                Schema.newBuilder()
-                        .fromSchema(DATA1_SCHEMA_PK)
-                        .column("added", DataTypes.BIGINT())
-                        .build();
+                Schema.newBuilder().fromSchema(schema).column("added", DataTypes.BIGINT()).build();
         zkClient.registerSchema(DATA1_TABLE_PATH_PK, newer, 2);
         serverMetadataCache.updateLatestSchema(DATA1_TABLE_ID_PK, new SchemaInfo(newer, 2));
         put(
                 replica,
                 data(replica, 2, new Object[] {2, "new", 99L}),
                 progress(ChangeType.UPDATE_AFTER, 1, 20L));
+        // Update an existing composite key before inserting a distinct ordinary-write key.
+        put(replica, data(replica, 2, new Object[] {2, "new", 100L}));
         replica.getKvTablet()
-                .putAsLeader(
-                        genKvRecordBatch(
-                                (short) 2, newer.getRowType(), new Object[] {2, "ordinary", 100L}),
-                        null);
+                .putAsLeader(data(replica, 2, new Object[] {2, "ordinary", 100L}), null);
         replica.getLogTablet()
                 .maybeIncrementHighWatermark(new LogOffsetMetadata(replica.getLocalLogEndOffset()));
+        long committedEnd = replica.getLocalLogEndOffset();
         put(replica, data(replica, 1, new Object[] {3, "old-schema"}));
         List<LogRecordBatch> batches = new ArrayList<>();
         namespacedWal(replica).forEachRemaining(batches::add);
         assertThat(batches)
                 .extracting(LogRecordBatch::schemaId)
-                .containsExactly((short) 1, (short) 2, (short) 2, (short) 2);
-        assertThat(batches).extracting(LogRecordBatch::getRecordCount).containsExactly(1, 1, 2, 1);
+                .containsExactly((short) 1, (short) 2, (short) 2, (short) 2, (short) 2);
+        assertThat(batches)
+                .extracting(LogRecordBatch::getRecordCount)
+                .containsExactly(1, 1, 2, 1, 1);
         replica.makeFollower(role(replica, 1));
+        replica.truncateTo(committedEnd);
         replica.makeLeader(role(replica, 2));
         KvTablet tablet = replica.getKvTablet();
-        assertLookupValue(replica, KvNamespace.DATA, 2, new byte[] {0, 1}, row(1, "old", null));
+        CompactedKeyEncoder keys =
+                new CompactedKeyEncoder(
+                        RowType.of(DataTypes.STRING().copy(false), DataTypes.INT().copy(false)),
+                        new int[] {0, 1});
         assertLookupValue(
-                replica, KvNamespace.DATA, 2, new byte[] {0, 2}, row(2, "ordinary", 100L));
+                replica,
+                KvNamespace.DATA,
+                2,
+                KvKeyLayout.NAMESPACED.encode(KvNamespace.DATA, keys.encodeKey(row("old", 1))),
+                row(1, "old", null));
+        assertLookupValue(
+                replica,
+                KvNamespace.DATA,
+                2,
+                KvKeyLayout.NAMESPACED.encode(KvNamespace.DATA, keys.encodeKey(row("new", 2))),
+                row(2, "new", 100L));
+        assertLookupValue(
+                replica,
+                KvNamespace.DATA,
+                2,
+                KvKeyLayout.NAMESPACED.encode(KvNamespace.DATA, keys.encodeKey(row("ordinary", 2))),
+                row(2, "ordinary", 100L));
+        assertThat(
+                        tablet.lookupPhysicalKey(
+                                        KvKeyLayout.NAMESPACED.encode(
+                                                KvNamespace.DATA,
+                                                keys.encodeKey(row("old-schema", 3))))
+                                .value())
+                .isNull();
         assertLookupValue(replica, KvNamespace.INDEX_PROGRESS, 0, new byte[] {1, 1}, row(1, 20L));
-        assertThat(tablet.getRowCount()).isEqualTo(2);
+        assertThat(tablet.getRowCount()).isEqualTo(3);
+        assertThat(replica.getLocalLogEndOffset()).isEqualTo(committedEnd);
     }
 
     @ParameterizedTest
@@ -460,8 +464,8 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
 
     @ParameterizedTest
     @CsvSource({
-        "0,VALID",
-        "1,VALID",
+        "0,INSERT_CHANGE",
+        "1,UNKNOWN_SCHEMA",
         "0,BAD_LENGTH",
         "0,BAD_CHANGE",
         "0,DATA_NAMESPACE",
@@ -471,16 +475,25 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
     void testNamespacedSystemSchemaRecovery(int systemSchemaId, String corruption)
             throws Exception {
         Replica replica = makeNamespacedReplica(DATA1_SCHEMA_PK, null);
+        Schema schema = SystemKvCodec.INDEX_PROGRESS_SCHEMA;
+        assertThat(SystemKvCodec.INDEX_PROGRESS_SCHEMA_ID).isZero();
+        assertThat(schema.getRowType().getFieldNames())
+                .containsExactly("source_bucket_id", "source_offset");
+        assertThat(schema.getRowType().getChildren())
+                .containsExactly(DataTypes.INT().copy(false), DataTypes.BIGINT().copy(false));
+        assertThat(schema.getPrimaryKeyColumnNames()).containsExactly("source_bucket_id");
         SystemKvCodec codec = new SystemKvCodec();
         byte[] state =
                 codec.serializeSystemState(
                         codec.encodeSystemRecords(
                                 Collections.singletonList(
                                         progress(ChangeType.UPDATE_AFTER, 1, 10L))));
-        state[5] = ChangeType.INSERT.toByteValue();
         MemorySegment.wrap(state).putShort(11, (short) systemSchemaId);
         String expectedError = systemSchemaId == 1 ? "Unknown INDEX_PROGRESS schema id: 1" : null;
-        if (corruption.equals("BAD_LENGTH")) {
+        if (corruption.equals("INSERT_CHANGE")) {
+            state[5] = ChangeType.INSERT.toByteValue();
+            expectedError = "Invalid system change type: INSERT";
+        } else if (corruption.equals("BAD_LENGTH")) {
             MemorySegment.wrap(state).putInt(7, Integer.MAX_VALUE);
             expectedError = "Invalid system payload length";
         } else if (corruption.equals("BAD_CHANGE")) {
@@ -511,17 +524,9 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
         replica.getLogTablet()
                 .maybeIncrementHighWatermark(new LogOffsetMetadata(replica.getLocalLogEndOffset()));
         replica.makeFollower(role(replica, 1));
-        if (expectedError != null) {
-            assertThatThrownBy(() -> replica.makeLeader(role(replica, 2)))
-                    .hasRootCauseMessage(expectedError);
-            assertThat(replica.isLeader()).isFalse();
-        } else {
-            // Recovery accepts INSERT system changes as well as current UPDATE_AFTER upserts.
-            replica.makeLeader(role(replica, 2));
-            assertLookupValue(
-                    replica, KvNamespace.INDEX_PROGRESS, 0, new byte[] {1, 1}, row(1, 10L));
-            assertThat(replica.getKvTablet().getRowCount()).isZero();
-        }
+        assertThatThrownBy(() -> replica.makeLeader(role(replica, 2)))
+                .hasRootCauseMessage(expectedError);
+        assertThat(replica.isLeader()).isFalse();
     }
 
     private void flushNamespaced(Replica replica) throws Exception {

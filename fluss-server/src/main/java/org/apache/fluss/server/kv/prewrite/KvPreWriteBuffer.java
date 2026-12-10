@@ -153,7 +153,10 @@ public class KvPreWriteBuffer {
         doPut(0, key, Value.of(value), logSequenceNumber);
     }
 
-    public void putSystem(Key key, @Nullable byte[] value, long lsn) {
+    /**
+     * Writes or deletes (when value is null) a system record without changing business rowCount.
+     */
+    public void putSystemRecord(Key key, @Nullable byte[] value, long lsn) {
         doPut(0, key, Value.of(value), lsn);
     }
 

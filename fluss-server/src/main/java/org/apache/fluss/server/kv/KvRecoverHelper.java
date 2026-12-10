@@ -306,8 +306,7 @@ public class KvRecoverHelper {
                                         checkNotNull(historicalPartitionGetter)
                                                 .getPartition(logRow),
                                         key);
-                    }
-                    if (!historicalPartition) {
+                    } else {
                         key = keyLayout.encode(KvNamespace.DATA, key);
                     }
                     byte[] value = null;

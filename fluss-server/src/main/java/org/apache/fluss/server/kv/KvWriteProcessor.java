@@ -76,6 +76,7 @@ import java.util.Set;
 import static org.apache.fluss.record.LogRecordBatch.CURRENT_LOG_MAGIC_VALUE;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V3;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
+import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /**
  * Processes a KV record batch into local state mutations and the corresponding WAL records.
@@ -164,7 +165,7 @@ public final class KvWriteProcessor {
     }
 
     /** Processes a KV batch against the supplied state and appends its WAL. */
-    public LogAppendInfo putAsLeader(
+    LogAppendInfo putAsLeader(
             KvRecordBatch kvRecords,
             @Nullable int[] targetColumns,
             MergeMode mergeMode,
@@ -173,6 +174,10 @@ public final class KvWriteProcessor {
             @Nullable HistoricalValueLookup historicalValueLookup,
             List<SystemKvCodec.EncodedSystemRecord> systemRecords)
             throws Exception {
+        SystemKvCodec codec =
+                systemRecords.isEmpty()
+                        ? null
+                        : checkNotNull(systemCodec, "System records require NAMESPACED layout");
         WriteContext writeContext = createWriteContext(kvRecords, targetColumns, mergeMode);
         RowType latestRowType = writeContext.latestSchema.getRowType();
         WalBuilder walBuilder =
@@ -202,11 +207,11 @@ public final class KvWriteProcessor {
                             stateAccessor,
                             originalPartitionName,
                             historicalValueLookup);
-            if (!systemRecords.isEmpty()) {
+            if (codec != null) {
                 walBuilder.setSystemState(
-                        systemRecords.size(), systemCodec.serializeSystemState(systemRecords));
+                        systemRecords.size(), codec.serializeSystemState(systemRecords));
                 for (SystemKvCodec.EncodedSystemRecord record : systemRecords) {
-                    stateAccessor.putSystem(
+                    stateAccessor.putSystemRecord(
                             KvPreWriteBuffer.Key.of(record.key), record.value, nextLogOffset++);
                 }
             }

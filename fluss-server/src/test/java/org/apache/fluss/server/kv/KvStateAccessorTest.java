@@ -110,9 +110,9 @@ class KvStateAccessorTest {
         KvStateAccessor accessor =
                 new KvStateAccessor(buffer, rocksDBKv, false, KvKeyLayout.NAMESPACED);
         Key systemKey = Key.of(new byte[] {1, 2});
-        accessor.putSystem(systemKey, new byte[] {3}, 0L);
+        accessor.putSystemRecord(systemKey, new byte[] {3}, 0L);
         assertThat(accessor.lookupLocal(systemKey).value()).containsExactly((byte) 3);
-        accessor.putSystem(systemKey, null, 1L);
+        accessor.putSystemRecord(systemKey, null, 1L);
         assertThat(accessor.lookupLocal(systemKey).isDeleted()).isTrue();
         assertThat(buffer.prepareFlush(2L).rowCountDiff()).isZero();
     }

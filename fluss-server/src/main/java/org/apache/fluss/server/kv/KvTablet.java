@@ -1295,7 +1295,7 @@ public final class KvTablet {
             long logOffset) {
         KvPreWriteBuffer.Key stateKey = KvPreWriteBuffer.Key.of(key);
         if (namespace != KvNamespace.DATA) {
-            kvStateAccessor.putSystem(stateKey, value, logOffset);
+            kvStateAccessor.putSystemRecord(stateKey, value, logOffset);
         } else if (changeType == ChangeType.DELETE && value == null) {
             kvStateAccessor.delete(stateKey, logOffset);
         } else if (changeType == ChangeType.INSERT && value != null) {

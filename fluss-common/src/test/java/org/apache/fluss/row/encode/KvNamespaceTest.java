@@ -18,35 +18,20 @@
 package org.apache.fluss.row.encode;
 
 import org.apache.fluss.exception.InvalidRequestException;
-import org.apache.fluss.metadata.Schema;
-import org.apache.fluss.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Persisted namespace identities, system schemas and physical DATA boundaries. */
+/** Persisted namespace identities and physical DATA boundaries. */
 class KvNamespaceTest {
     @Test
-    void testPersistedNamespaceAndSystemSchema() {
+    void testPersistedNamespace() {
         assertThat(KvNamespace.DATA.id()).isZero();
         assertThat(KvNamespace.INDEX_PROGRESS.id()).isEqualTo((byte) 1);
         assertThat(KvNamespace.fromId((byte) 0)).isEqualTo(KvNamespace.DATA);
         assertThat(KvNamespace.fromId((byte) 1)).isEqualTo(KvNamespace.INDEX_PROGRESS);
-        assertThat(KvNamespace.INDEX_PROGRESS.schemaId()).isZero();
-        Schema schema = KvNamespace.INDEX_PROGRESS.schema((short) 0);
-        assertThat(schema.getRowType().getFieldNames())
-                .containsExactly("source_bucket_id", "source_offset");
-        assertThat(schema.getRowType().getChildren())
-                .containsExactly(DataTypes.INT().copy(false), DataTypes.BIGINT().copy(false));
-        assertThat(schema.getPrimaryKeyColumnNames()).containsExactly("source_bucket_id");
-        assertThatThrownBy(() -> KvNamespace.DATA.schemaId())
-                .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> KvNamespace.DATA.schema((short) 0))
-                .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> KvNamespace.INDEX_PROGRESS.schema((short) 1))
-                .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> KvNamespace.fromId((byte) 2))
                 .isInstanceOf(IllegalArgumentException.class);
     }

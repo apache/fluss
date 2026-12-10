@@ -138,9 +138,9 @@ public final class KvStateAccessor {
         preWriteBuffer.delete(key, logOffset);
     }
 
-    /** Stages system state without changing the business row count. */
-    public void putSystem(Key key, @Nullable byte[] value, long logOffset) {
-        preWriteBuffer.putSystem(key, value, logOffset);
+    /** Writes or deletes (when value is null) system state without changing business rowCount. */
+    public void putSystemRecord(Key key, @Nullable byte[] value, long logOffset) {
+        preWriteBuffer.putSystemRecord(key, value, logOffset);
     }
 
     /** Truncates pending mutations to the given log offset. */

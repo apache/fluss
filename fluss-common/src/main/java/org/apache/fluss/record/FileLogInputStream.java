@@ -232,9 +232,13 @@ public class FileLogInputStream
                     statisticsLength >= 0 && statisticsLength <= sizeInBytes() - headerSize(),
                     "Invalid statistics length: %s.",
                     statisticsLength);
-            int recordsEnd = sizeInBytes() - getSystemStateLength();
+            int systemStateLength = getSystemStateLength();
             checkArgument(
-                    recordsEnd >= headerSize() + statisticsLength, "Invalid system state length.");
+                    systemStateLength >= 0
+                            && systemStateLength <= sizeInBytes() - headerSize() - statisticsLength,
+                    "Invalid system state length: %s.",
+                    systemStateLength);
+            int recordsEnd = sizeInBytes() - systemStateLength;
             int recordsOffset = headerSize() + statisticsLength;
             int recordCount = header.getRecordCount();
             checkArgument(recordCount >= 0, "Invalid record count: %s.", recordCount);

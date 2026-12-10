@@ -18,49 +18,21 @@
 package org.apache.fluss.row.encode;
 
 import org.apache.fluss.annotation.Internal;
-import org.apache.fluss.metadata.Schema;
-import org.apache.fluss.types.DataTypes;
-
-import javax.annotation.Nullable;
-
-import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /** Fixed server-internal KV namespaces. IDs are persisted in keys and WAL records. */
 @Internal
 public enum KvNamespace {
-    DATA((byte) 0, null),
-    /** Source bucket's applied exclusive end offset, not a target bucket WAL offset. */
-    INDEX_PROGRESS(
-            (byte) 1,
-            Schema.newBuilder()
-                    .column("source_bucket_id", DataTypes.INT().copy(false))
-                    .column("source_offset", DataTypes.BIGINT().copy(false))
-                    .primaryKey("source_bucket_id")
-                    .build());
+    DATA((byte) 0),
+    INDEX_PROGRESS((byte) 1);
 
     private final byte id;
-    @Nullable private final Schema schema;
 
-    KvNamespace(byte id, @Nullable Schema schema) {
+    KvNamespace(byte id) {
         this.id = id;
-        this.schema = schema;
     }
 
     public byte id() {
         return id;
-    }
-
-    /** Fixed system schema identity; DATA uses the batch schema identity. */
-    public short schemaId() {
-        checkArgument(schema != null, "DATA uses the batch schema");
-        return 0;
-    }
-
-    /** Resolves the fixed system schema independently of the DATA schema. */
-    public Schema schema(short schemaId) {
-        checkArgument(schema != null, "DATA uses the batch schema");
-        checkArgument(schemaId == 0, "Unknown %s schema id: %s", this, schemaId);
-        return schema;
     }
 
     public static KvNamespace fromId(byte id) {

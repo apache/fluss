@@ -30,6 +30,7 @@ import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.encode.ValueEncoder;
 import org.apache.fluss.types.DataType;
+import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
 
 import javax.annotation.Nullable;
@@ -57,10 +58,35 @@ import static org.apache.fluss.utils.Preconditions.checkArgument;
 final class SystemKvCodec {
     static final byte SYSTEM_STATE_VERSION = 1;
 
+    static final short INDEX_PROGRESS_SCHEMA_ID = 0;
+    // Source bucket's applied exclusive end offset, not a target bucket WAL offset.
+    static final Schema INDEX_PROGRESS_SCHEMA =
+            Schema.newBuilder()
+                    .column("source_bucket_id", DataTypes.INT().copy(false))
+                    .column("source_offset", DataTypes.BIGINT().copy(false))
+                    .primaryKey("source_bucket_id")
+                    .build();
+
     private final Map<Integer, Encoding> encodings = new HashMap<>();
 
+    private static short schemaIdFor(KvNamespace namespace) {
+        if (namespace == KvNamespace.DATA) {
+            throw new IllegalArgumentException("DATA uses the batch schema");
+        } else if (namespace == KvNamespace.INDEX_PROGRESS) {
+            return INDEX_PROGRESS_SCHEMA_ID;
+        }
+        throw new IllegalArgumentException("Unsupported system namespace: " + namespace);
+    }
+
+    private static Schema schemaFor(KvNamespace namespace, short schemaId) {
+        short expectedSchemaId = schemaIdFor(namespace);
+        checkArgument(
+                schemaId == expectedSchemaId, "Unknown INDEX_PROGRESS schema id: %s", schemaId);
+        return INDEX_PROGRESS_SCHEMA;
+    }
+
     private Encoding encoding(KvNamespace namespace, short schemaId) {
-        Schema schema = namespace.schema(schemaId);
+        Schema schema = schemaFor(namespace, schemaId);
         int identity = ((namespace.id() & 0xff) << 16) | (schemaId & 0xffff);
         return encodings.computeIfAbsent(identity, ignored -> new Encoding(schema));
     }
@@ -69,7 +95,7 @@ final class SystemKvCodec {
         List<EncodedSystemRecord> result = new ArrayList<>(records.size());
         for (KvSystemRecord record : records) {
             checkArgument(record != null, "System record must not be null");
-            Encoding encoding = encoding(record.namespace, record.namespace.schemaId());
+            Encoding encoding = encoding(record.namespace, schemaIdFor(record.namespace));
             validate(encoding, record.row, record.delete);
             byte[] key =
                     KvKeyLayout.NAMESPACED.encode(
@@ -80,7 +106,7 @@ final class SystemKvCodec {
             }
             byte[] payload =
                     ValueEncoder.encodeValue(
-                            record.namespace.schemaId(), encoding.rows.finishRow());
+                            schemaIdFor(record.namespace), encoding.rows.finishRow());
             result.add(
                     new EncodedSystemRecord(
                             record.namespace,
@@ -121,9 +147,7 @@ final class SystemKvCodec {
             checkArgument(buffer.remaining() >= 6, "Truncated system record header");
             ChangeType type = ChangeType.fromByteValue(buffer.get());
             checkArgument(
-                    type == ChangeType.INSERT
-                            || type == ChangeType.UPDATE_AFTER
-                            || type == ChangeType.DELETE,
+                    type == ChangeType.UPDATE_AFTER || type == ChangeType.DELETE,
                     "Invalid system change type: %s",
                     type);
             KvNamespace namespace = KvNamespace.fromId(buffer.get());
@@ -160,11 +184,13 @@ final class SystemKvCodec {
         for (int key : encoding.primaryKeys) {
             checkArgument(!row.isNullAt(key), "System primary key must not be null");
         }
-        for (int i = 0; !delete && i < encoding.types.length; i++) {
-            checkArgument(
-                    encoding.types[i].isNullable() || !row.isNullAt(i),
-                    "System NOT NULL field must not be null: %s",
-                    i);
+        if (!delete) {
+            for (int i = 0; i < encoding.types.length; i++) {
+                checkArgument(
+                        encoding.types[i].isNullable() || !row.isNullAt(i),
+                        "System NOT NULL field must not be null: %s",
+                        i);
+            }
         }
     }
 
