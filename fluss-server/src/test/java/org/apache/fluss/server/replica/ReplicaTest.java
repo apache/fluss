@@ -1349,6 +1349,28 @@ final class ReplicaTest extends ReplicaTestBase {
         assertThat(logReplica.getLogTablet().isDataLakeEnabled()).isFalse();
     }
 
+    @Test
+    void testClusterLakehouseDisableRemovesAndRestoresTieringMetrics() throws Exception {
+        Replica logReplica =
+                makeLogReplica(DATA1_PHYSICAL_TABLE_PATH, new TableBucket(DATA1_TABLE_ID, 1));
+        makeLogReplicaAsLeader(logReplica);
+        updateTableConfig(logReplica, ConfigOptions.TABLE_DATALAKE_ENABLED, "true");
+
+        assertThat(hasLakeTieringMetric(logReplica, MetricNames.LAKE_PENDING_RECORDS)).isTrue();
+
+        logReplica.setClusterDataLakeEnabled(false);
+        assertThat(logReplica.getLogTablet().isDataLakeEnabled()).isTrue();
+        assertThat(hasLakeTieringMetric(logReplica, MetricNames.LAKE_PENDING_RECORDS)).isFalse();
+
+        logReplica.setClusterDataLakeEnabled(true);
+        assertThat(hasLakeTieringMetric(logReplica, MetricNames.LAKE_PENDING_RECORDS)).isTrue();
+    }
+
+    private boolean hasLakeTieringMetric(Replica replica, String metricName) {
+        MetricGroup lakeTieringMetricGroup = replica.bucketMetrics().addGroup("lakeTiering");
+        return ((AbstractMetricGroup) lakeTieringMetricGroup).getMetrics().containsKey(metricName);
+    }
+
     @SuppressWarnings("unchecked")
     private long getLakeTieringGaugeValue(Replica replica, String metricName) {
         MetricGroup lakeTieringMetricGroup = replica.bucketMetrics().addGroup("lakeTiering");

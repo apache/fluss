@@ -29,6 +29,7 @@ Currently, the supported dynamically updatable server configurations include:
 - `netty.server.max-queued-historical-requests`: Change the maximum number of in-flight historical partition operations, including lookups and writes, before throttling new operations.
 - `coordinator.rebalance.max-inflight-tasks`: Control the maximum number of bucket-level rebalance tasks that can run concurrently. The value must be at least `1`.
 
+Disabling `datalake.enabled` pauses tiering for tables that opted in with `table.datalake.enabled=true` and unregisters their lake-tiering metrics. The table settings and committed tiering progress are retained; enabling lakehouse storage again resumes tiering. Logs that have not yet been tiered remain protected from remote-log retention.
 
 You can update the configuration of a cluster with [Java client](#using-java-client) or [Flink SQL](#using-flink-sql).
 

@@ -79,6 +79,7 @@ import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.server.coordinator.CoordinatorContext;
+import org.apache.fluss.server.coordinator.LakeCatalogDynamicLoader;
 import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.entity.LakeBucketOffset;
 import org.apache.fluss.server.entity.LookupDataForBucket;
@@ -241,6 +242,7 @@ public class ReplicaManager implements ServerReconfigurable {
 
     /** The minimum number of in-sync replicas required for writes with acks=-1. */
     private volatile int minInSyncReplicas;
+    private volatile boolean clusterDataLakeEnabled;
 
     // remote log manager for remote log storage.
     private final RemoteLogManager remoteLogManager;
@@ -328,6 +330,9 @@ public class ReplicaManager implements ServerReconfigurable {
             @Nullable PluginManager pluginManager)
             throws IOException {
         this.conf = conf;
+        this.clusterDataLakeEnabled =
+                LakeCatalogDynamicLoader.LakeCatalogContainer
+                        .isClusterDataLakeTableEnabled(conf);
         this.zkClient = zkClient;
         this.scheduler = scheduler;
         this.localDiskManager = localDiskManager;
@@ -473,6 +478,27 @@ public class ReplicaManager implements ServerReconfigurable {
     @Override
     public void reconfigure(Configuration newConfig) {
         historicalPartitionManager.reconfigure(newConfig);
+        boolean newClusterDataLakeEnabled =
+                LakeCatalogDynamicLoader.LakeCatalogContainer
+                        .isClusterDataLakeTableEnabled(newConfig);
+        inLock(
+                replicaStateChangeLock,
+                () -> {
+                    if (clusterDataLakeEnabled != newClusterDataLakeEnabled) {
+                        clusterDataLakeEnabled = newClusterDataLakeEnabled;
+                        allReplicas
+                                .values()
+                                .forEach(
+                                        hostedReplica -> {
+                                            if (hostedReplica instanceof OnlineReplica) {
+                                                ((OnlineReplica) hostedReplica)
+                                                        .getReplica()
+                                                        .setClusterDataLakeEnabled(
+                                                                newClusterDataLakeEnabled);
+                                            }
+                                        });
+                    }
+                });
         int newMinInSyncReplicas =
                 newConfig.get(ConfigOptions.LOG_REPLICA_MIN_IN_SYNC_REPLICAS_NUMBER);
         if (newMinInSyncReplicas == minInSyncReplicas) {
@@ -2626,6 +2652,7 @@ public class ReplicaManager implements ServerReconfigurable {
                                 clock,
                                 remoteLogManager,
                                 scannerManager);
+                replica.setClusterDataLakeEnabled(clusterDataLakeEnabled);
                 // Initialize the routing state before the replica becomes visible, so a
                 // ready leader always has its routing bucket count ready.
                 replica.updateRoutingState(data);

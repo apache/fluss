@@ -306,6 +306,7 @@ public class CoordinatorServer extends ServerBase {
                                     serverMetricGroup));
             // Register server reconfigurable components
             dynamicConfigManager.register(lakeCatalogDynamicLoader);
+            dynamicConfigManager.register(lakeTableTieringManager);
             dynamicConfigManager.register(remoteDirDynamicLoader);
             dynamicConfigManager.register(replicaCapacityController);
             // Register stateless validators for coordinator-side upfront validation
