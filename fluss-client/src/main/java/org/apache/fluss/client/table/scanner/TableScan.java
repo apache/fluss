@@ -37,7 +37,6 @@ import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.predicate.Predicate;
-import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.types.RowType;
 
 import javax.annotation.Nullable;
@@ -273,7 +272,6 @@ public class TableScan implements Scan {
                             tableInfo.getTablePath(), tableBucket, snapshotId, limit));
         }
         String scannerTmpDir = conn.getConfiguration().getString(ConfigOptions.CLIENT_IO_TMP_DIR);
-        KvValueLayout kvValueLayout = KvValueLayout.fromTableConfig(tableInfo.getTableConfig());
         Admin admin = conn.getAdmin();
         final KvSnapshotMetadata snapshotMeta;
         try {
@@ -287,16 +285,12 @@ public class TableScan implements Scan {
         }
 
         return new KvSnapshotBatchScanner(
-                tableInfo.getSchemaId(),
-                tableInfo.getSchema(),
+                tableInfo,
                 schemaGetter,
                 tableBucket,
                 snapshotMeta.getSnapshotFiles(),
                 projectedColumns,
                 scannerTmpDir,
-                tableInfo.getTableConfig().getKvKeyLayout(),
-                kvValueLayout,
-                tableInfo.getTableConfig().getKvFormat(),
                 conn.getOrCreateRemoteFileDownloader());
     }
 

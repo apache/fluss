@@ -68,6 +68,7 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
+import java.nio.ByteBuffer;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -361,8 +362,8 @@ public final class KvWriteProcessor {
                 KvRecordReadContext.createReadContext(kvFormat, schemaGetter);
 
         for (KvRecord kvRecord : kvRecords.records(readContext)) {
-            byte[] keyBytes = BytesUtils.toArray(kvRecord.getKey());
-            KvPreWriteBuffer.Key key = stateAccessor.encodeKey(keyBytes, originalPartitionName);
+            ByteBuffer primaryKey = kvRecord.getKey();
+            KvPreWriteBuffer.Key key = stateAccessor.encodeKey(primaryKey, originalPartitionName);
             BinaryRow row = kvRecord.getRow();
             BinaryValue currentValue = row == null ? null : new BinaryValue(schemaIdOfNewData, row);
 
@@ -375,7 +376,7 @@ public final class KvWriteProcessor {
                                 latestSchemaRow,
                                 logOffset,
                                 stateAccessor,
-                                keyBytes,
+                                primaryKey,
                                 historicalValueLookup);
             } else {
                 logOffset =
@@ -388,7 +389,7 @@ public final class KvWriteProcessor {
                                 latestSchemaRow,
                                 logOffset,
                                 stateAccessor,
-                                keyBytes,
+                                primaryKey,
                                 historicalValueLookup);
             }
         }
@@ -402,7 +403,7 @@ public final class KvWriteProcessor {
             PaddingRow latestSchemaRow,
             long logOffset,
             KvStateAccessor stateAccessor,
-            byte[] primaryKey,
+            ByteBuffer primaryKey,
             @Nullable HistoricalValueLookup historicalValueLookup)
             throws Exception {
         if (shouldIgnoreDeletion(currentMerger)) {
@@ -447,7 +448,7 @@ public final class KvWriteProcessor {
             PaddingRow latestSchemaRow,
             long logOffset,
             KvStateAccessor stateAccessor,
-            byte[] primaryKey,
+            ByteBuffer primaryKey,
             @Nullable HistoricalValueLookup historicalValueLookup)
             throws Exception {
         if (canSkipOldValueLookup(currentMerger, autoIncrementUpdater)) {
@@ -542,16 +543,13 @@ public final class KvWriteProcessor {
      * Returns the previous value through the state accessor, using saved results as the fallback
      * for historical writes.
      *
-     * @param localStateKey the key used by the local prewrite buffer and RocksDB; it wraps {@code
-     *     primaryKey} for a normal partition and adds the original partition namespace for a
-     *     historical partition
-     * @param primaryKey the encoded bytes of the logical primary key, without the historical
-     *     partition namespace
+     * @param localStateKey the physical key used by the local prewrite buffer and RocksDB
+     * @param primaryKey the logical primary key buffer, copied only for historical fallback
      * @return the previous value, or null if the key is absent or locally marked as deleted
      */
     private BinaryValue getPreviousValue(
             KvPreWriteBuffer.Key localStateKey,
-            byte[] primaryKey,
+            ByteBuffer primaryKey,
             KvStateAccessor stateAccessor,
             @Nullable HistoricalValueLookup historicalValueLookup)
             throws Exception {
@@ -560,7 +558,7 @@ public final class KvWriteProcessor {
                 valueDecoder,
                 historicalValueLookup == null
                         ? null
-                        : () -> historicalValueLookup.lookup(primaryKey));
+                        : () -> historicalValueLookup.lookup(BytesUtils.toArray(primaryKey)));
     }
 
     private boolean canSkipOldValueLookup(

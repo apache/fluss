@@ -19,46 +19,101 @@ package org.apache.fluss.row.encode;
 
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.exception.InvalidRequestException;
+import org.apache.fluss.utils.BytesUtils;
 
 import javax.annotation.Nullable;
 
+import java.nio.ByteBuffer;
 import java.util.Arrays;
+
+import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /** Persisted key and WAL layout of a KV table. */
 @Internal
 public enum KvKeyLayout {
-    PLAIN,
-    NAMESPACED;
-
-    public byte[] encode(KvNamespace namespace, byte[] key) {
-        if (this == PLAIN) {
-            if (namespace != KvNamespace.DATA) {
-                throw new IllegalArgumentException("PLAIN layout only supports DATA");
-            }
-            return key;
+    PLAIN {
+        @Override
+        public byte[] encode(KvNamespace namespace, byte[] logicalKey) {
+            requireDataNamespace(namespace);
+            return logicalKey;
         }
-        byte[] encoded = new byte[key.length + 1];
-        encoded[0] = namespace.id();
-        System.arraycopy(key, 0, encoded, 1, key.length);
-        return encoded;
-    }
+
+        @Override
+        public byte[] encode(KvNamespace namespace, ByteBuffer logicalKey) {
+            requireDataNamespace(namespace);
+            return BytesUtils.toArray(logicalKey);
+        }
+
+        @Nullable
+        @Override
+        public byte[] dataUpperBound() {
+            return null;
+        }
+
+        @Override
+        public void validateDataKey(byte[] physicalKey) {}
+
+        @Override
+        public byte[] decodeDataKey(byte[] physicalKey) {
+            return physicalKey;
+        }
+    },
+    NAMESPACED {
+        @Override
+        public byte[] encode(KvNamespace namespace, byte[] logicalKey) {
+            byte[] encoded = new byte[logicalKey.length + 1];
+            encoded[0] = checkNotNull(namespace).id();
+            System.arraycopy(logicalKey, 0, encoded, 1, logicalKey.length);
+            return encoded;
+        }
+
+        @Override
+        public byte[] encode(KvNamespace namespace, ByteBuffer logicalKey) {
+            byte[] encoded = new byte[logicalKey.remaining() + 1];
+            encoded[0] = checkNotNull(namespace).id();
+            BytesUtils.copyTo(logicalKey, encoded, 1);
+            return encoded;
+        }
+
+        @Override
+        public byte[] dataUpperBound() {
+            return new byte[] {(byte) (KvNamespace.DATA.id() + 1)};
+        }
+
+        @Override
+        public void validateDataKey(byte[] physicalKey) {
+            if (physicalKey.length == 0 || physicalKey[0] != KvNamespace.DATA.id()) {
+                throw new InvalidRequestException(
+                        "Queries must use an explicitly encoded DATA key");
+            }
+        }
+
+        @Override
+        public byte[] decodeDataKey(byte[] physicalKey) {
+            validateDataKey(physicalKey);
+            return Arrays.copyOfRange(physicalKey, 1, physicalKey.length);
+        }
+    };
+
+    /** Encodes a logical key, reusing the input array for the PLAIN layout. */
+    public abstract byte[] encode(KvNamespace namespace, byte[] logicalKey);
+
+    /** Encodes the remaining bytes of a logical key without changing its position or limit. */
+    public abstract byte[] encode(KvNamespace namespace, ByteBuffer logicalKey);
 
     /** Exclusive physical upper bound for DATA scans, or null for unbounded PLAIN keys. */
     @Nullable
-    public byte[] dataUpperBound() {
-        return this == NAMESPACED ? new byte[] {(byte) (KvNamespace.DATA.id() + 1)} : null;
-    }
+    public abstract byte[] dataUpperBound();
 
     /** Validates a DATA physical key or prefix at a query boundary. */
-    public void validateDataKey(byte[] key) {
-        if (this == NAMESPACED && (key.length == 0 || key[0] != KvNamespace.DATA.id())) {
-            throw new InvalidRequestException("Queries must use an explicitly encoded DATA key");
-        }
-    }
+    public abstract void validateDataKey(byte[] physicalKey);
 
     /** Returns the logical DATA key, preserving the input array for PLAIN layout. */
-    public byte[] decodeDataKey(byte[] key) {
-        validateDataKey(key);
-        return this == PLAIN ? key : Arrays.copyOfRange(key, 1, key.length);
+    public abstract byte[] decodeDataKey(byte[] physicalKey);
+
+    private static void requireDataNamespace(KvNamespace namespace) {
+        if (checkNotNull(namespace) != KvNamespace.DATA) {
+            throw new IllegalArgumentException("PLAIN layout only supports DATA");
+        }
     }
 }

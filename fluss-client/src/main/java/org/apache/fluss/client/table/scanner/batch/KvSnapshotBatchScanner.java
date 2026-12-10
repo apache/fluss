@@ -21,13 +21,10 @@ import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.client.table.scanner.RemoteFileDownloader;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.fs.FsPathAndFileName;
-import org.apache.fluss.metadata.KvFormat;
-import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.row.InternalRow;
-import org.apache.fluss.row.encode.KvKeyLayout;
-import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.utils.CloseableIterator;
 import org.apache.fluss.utils.CloseableRegistry;
 import org.apache.fluss.utils.FileUtils;
@@ -75,8 +72,7 @@ public class KvSnapshotBatchScanner implements BatchScanner {
     public static final CloseableIterator<InternalRow> NO_DATA_AVAILABLE =
             CloseableIterator.emptyIterator();
 
-    private final Schema targetSchema;
-    private final int targetSchemaId;
+    private final TableInfo tableInfo;
     private final SchemaGetter schemaGetter;
 
     private final TableBucket tableBucket;
@@ -85,9 +81,6 @@ public class KvSnapshotBatchScanner implements BatchScanner {
 
     private final Path snapshotLocalDirectory;
     private final RemoteFileDownloader remoteFileDownloader;
-    private final KvKeyLayout kvKeyLayout;
-    private final KvValueLayout kvValueLayout;
-    private final KvFormat kvFormat;
 
     private final ReentrantLock lock = new ReentrantLock();
 
@@ -100,27 +93,20 @@ public class KvSnapshotBatchScanner implements BatchScanner {
 
     @Nullable private volatile Throwable initSnapshotFilesReaderException = null;
 
+    /** Creates a scanner for the given table bucket snapshot. */
     public KvSnapshotBatchScanner(
-            int targetSchemaId,
-            Schema targetSchema,
+            TableInfo tableInfo,
             SchemaGetter schemaGetter,
             TableBucket tableBucket,
             List<FsPathAndFileName> fsPathAndFileNames,
             @Nullable int[] projectedFields,
             String scannerTmpDir,
-            KvKeyLayout kvKeyLayout,
-            KvValueLayout kvValueLayout,
-            KvFormat kvFormat,
             RemoteFileDownloader remoteFileDownloader) {
-        this.targetSchema = targetSchema;
-        this.targetSchemaId = targetSchemaId;
+        this.tableInfo = tableInfo;
         this.schemaGetter = schemaGetter;
         this.tableBucket = tableBucket;
         this.fsPathAndFileNames = fsPathAndFileNames;
         this.projectedFields = projectedFields;
-        this.kvKeyLayout = kvKeyLayout;
-        this.kvValueLayout = kvValueLayout;
-        this.kvFormat = kvFormat;
         // create a directory to store the snapshot files
         this.snapshotLocalDirectory =
                 Paths.get(scannerTmpDir, String.format("kv-snapshots-%s", UUID.randomUUID()));
@@ -223,14 +209,10 @@ public class KvSnapshotBatchScanner implements BatchScanner {
                                                 System.currentTimeMillis() - startTime);
                                         snapshotFilesReader =
                                                 new SnapshotFilesReader(
-                                                        kvFormat,
-                                                        snapshotLocalDirectory,
-                                                        projectedFields,
-                                                        targetSchemaId,
-                                                        targetSchema,
+                                                        tableInfo,
                                                         schemaGetter,
-                                                        kvKeyLayout,
-                                                        kvValueLayout);
+                                                        snapshotLocalDirectory,
+                                                        projectedFields);
                                         readerIsReady.signalAll();
                                     } catch (Throwable e) {
                                         IOUtils.closeQuietly(closeableRegistry);

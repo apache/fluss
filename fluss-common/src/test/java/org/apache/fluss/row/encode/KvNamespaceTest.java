@@ -20,6 +20,10 @@ package org.apache.fluss.row.encode;
 import org.apache.fluss.exception.InvalidRequestException;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import java.nio.ByteBuffer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -54,6 +58,38 @@ class KvNamespaceTest {
                     .isInstanceOf(InvalidRequestException.class);
         }
         assertThatThrownBy(() -> KvKeyLayout.PLAIN.encode(KvNamespace.INDEX_PROGRESS, logical))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void testEncodeRejectsNullNamespace() {
+        byte[] logicalKey = {7};
+        ByteBuffer buffer = ByteBuffer.wrap(logicalKey);
+        for (KvKeyLayout layout : KvKeyLayout.values()) {
+            assertThatThrownBy(() -> layout.encode(null, logicalKey))
+                    .isInstanceOf(NullPointerException.class);
+            assertThatThrownBy(() -> layout.encode(null, buffer))
+                    .isInstanceOf(NullPointerException.class);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testEncodeByteBuffer(boolean readOnly) {
+        ByteBuffer slice = ByteBuffer.wrap(new byte[] {8, 9, 7, 6, 5}, 1, 4).slice();
+        ByteBuffer key = readOnly ? slice.asReadOnlyBuffer() : slice;
+        key.position(1);
+        key.limit(3);
+
+        assertThat(KvKeyLayout.PLAIN.encode(KvNamespace.DATA, key))
+                .containsExactly((byte) 7, (byte) 6);
+        assertThat(key.position()).isEqualTo(1);
+        assertThat(key.limit()).isEqualTo(3);
+        assertThat(KvKeyLayout.NAMESPACED.encode(KvNamespace.DATA, key))
+                .containsExactly(KvNamespace.DATA.id(), (byte) 7, (byte) 6);
+        assertThat(key.position()).isEqualTo(1);
+        assertThat(key.limit()).isEqualTo(3);
+        assertThatThrownBy(() -> KvKeyLayout.PLAIN.encode(KvNamespace.INDEX_PROGRESS, key))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 }

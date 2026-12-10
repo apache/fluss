@@ -28,10 +28,12 @@ import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer;
 import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer.Key;
 import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer.TruncateReason;
 import org.apache.fluss.server.kv.rocksdb.RocksDBKv;
+import org.apache.fluss.utils.BytesUtils;
 
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.function.Supplier;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -77,6 +79,17 @@ public final class KvStateAccessor {
                 checkNotNull(originalPartitionName, "originalPartitionName must not be null");
         checkArgument(!partitionName.isEmpty(), "originalPartitionName must not be empty");
         return Key.of(HistoricalKvKeyEncoder.encode(partitionName, primaryKey));
+    }
+
+    /** Encodes the remaining bytes of the logical primary key into a physical state key. */
+    public Key encodeKey(ByteBuffer primaryKey, @Nullable String originalPartitionName) {
+        if (!historicalPartition) {
+            checkArgument(
+                    originalPartitionName == null,
+                    "A normal KV state key must not carry an original partition name");
+            return Key.of(keyLayout.encode(KvNamespace.DATA, primaryKey));
+        }
+        return encodeKey(BytesUtils.toArray(primaryKey), originalPartitionName);
     }
 
     /** Looks up local state, preserving the distinction between missing keys and deletes. */

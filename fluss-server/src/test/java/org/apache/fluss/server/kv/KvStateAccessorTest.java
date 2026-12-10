@@ -21,6 +21,7 @@ import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.record.BinaryValue;
 import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.encode.KvKeyLayout;
+import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.row.encode.ValueEncoder;
@@ -32,6 +33,7 @@ import org.apache.fluss.server.metrics.group.TestingMetricGroups;
 
 import org.junit.jupiter.api.Test;
 
+import java.nio.ByteBuffer;
 import java.util.function.Supplier;
 
 import static org.apache.fluss.record.TestData.DATA1_ROW_TYPE;
@@ -115,6 +117,23 @@ class KvStateAccessorTest {
         accessor.putSystemRecord(systemKey, null, 1L);
         assertThat(accessor.lookupLocal(systemKey).isDeleted()).isTrue();
         assertThat(buffer.prepareFlush(2L).rowCountDiff()).isZero();
+    }
+
+    @Test
+    void testEncodeNormalStateKeyFromByteBuffer() {
+        KvPreWriteBuffer buffer = new KvPreWriteBuffer(TestingMetricGroups.TABLET_SERVER_METRICS);
+        KvStateAccessor plain = new KvStateAccessor(buffer, null, false, KvKeyLayout.PLAIN);
+        KvStateAccessor namespaced =
+                new KvStateAccessor(buffer, null, false, KvKeyLayout.NAMESPACED);
+        ByteBuffer primaryKey = ByteBuffer.wrap(new byte[] {8, 9, 7, 6}, 1, 3).slice();
+        primaryKey.position(1);
+        primaryKey.limit(2);
+
+        assertThat(plain.encodeKey(primaryKey, null).get()).containsExactly((byte) 7);
+        assertThat(namespaced.encodeKey(primaryKey, null).get())
+                .containsExactly(KvNamespace.DATA.id(), (byte) 7);
+        assertThat(primaryKey.position()).isEqualTo(1);
+        assertThat(primaryKey.limit()).isEqualTo(2);
     }
 
     private static BinaryValue binaryValue(String value) {
