@@ -17,8 +17,8 @@
 
 package org.apache.fluss.flink.source.reader;
 
-import org.apache.fluss.client.admin.OffsetSpec;
 import org.apache.fluss.client.FlussConnection;
+import org.apache.fluss.client.admin.OffsetSpec;
 import org.apache.fluss.client.metadata.KvSnapshots;
 import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.table.Table;
