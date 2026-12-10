@@ -1269,6 +1269,8 @@ public class TabletServerMetadataCacheTest {
         MetadataView.Table original =
                 cache.getMetadataView("CLIENT", path -> true).getTable(DATA1_TABLE_ID).get();
         assertThat(original.isKafkaEnabled()).isTrue();
+        assertThat(original.isPartitioned()).isFalse();
+        assertThat(original.getPartitionedBucketCount()).isZero();
 
         // Removing the property replaces the flag with its default, but keeps the known table.
         properties.removeKey(ConfigOptions.TABLE_KAFKA_ENABLED.key());
@@ -1286,6 +1288,91 @@ public class TabletServerMetadataCacheTest {
         cache.updateTableMetadata(table);
         assertThat(cache.getMetadataView("CLIENT", path -> true).getTable(DATA1_TABLE_ID))
                 .hasValueSatisfying(current -> assertThat(current.isKafkaEnabled()).isFalse());
+    }
+
+    @Test
+    void testKafkaPartitionedTableInfoFollowsMetadataUpdates() {
+        serverMetadataCache = new TabletServerMetadataCache(null);
+        TableMetadata unpartitioned = kafkaTable(DATA1_TABLE_ID, "true", initialBucketMetadata);
+        TableDescriptor enabled =
+                TableDescriptor.builder(DATA1_PARTITIONED_TABLE_DESCRIPTOR)
+                        .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
+                        .build();
+        TableMetadata original = partitionedTable(partitionTableId, 0, enabled);
+        updateMetadata(Arrays.asList(unpartitioned, original), Collections.emptyList());
+        assertThat(serverMetadataCache.getKafkaPartitionedTableInfo(DATA1_TABLE_PATH)).isEmpty();
+        assertThat(serverMetadataCache.getKafkaPartitionedTableInfo(partitionedTablePath))
+                .contains(original.getTableInfo());
+
+        TableMetadata disabled =
+                partitionedTable(
+                        partitionTableId,
+                        1,
+                        TableDescriptor.builder(enabled)
+                                .property(ConfigOptions.TABLE_KAFKA_ENABLED, false)
+                                .build());
+        updateMetadata(Collections.singletonList(disabled), Collections.emptyList());
+        assertThat(serverMetadataCache.getKafkaPartitionedTableInfo(partitionedTablePath))
+                .isEmpty();
+
+        TableMetadata recreated = partitionedTable(partitionTableId + 1, 0, enabled);
+        updateMetadata(Collections.singletonList(recreated), Collections.emptyList());
+        assertThat(serverMetadataCache.getKafkaPartitionedTableInfo(partitionedTablePath))
+                .contains(recreated.getTableInfo());
+
+        updateMetadata(
+                Collections.singletonList(
+                        new TableMetadata(recreated.getTableInfo(), Collections.emptyList(), true)),
+                Collections.emptyList());
+        assertThat(serverMetadataCache.getKafkaPartitionedTableInfo(partitionedTablePath))
+                .isEmpty();
+    }
+
+    @Test
+    void testMetadataViewUsesCurrentBucketCountForPartitionedTables() {
+        TabletServerMetadataCache cache = new TabletServerMetadataCache(null);
+        TableMetadata table = new TableMetadata(partitionTableInfo, Collections.emptyList());
+        Configuration properties = partitionTableInfo.getProperties();
+        properties.set(ConfigOptions.TABLE_KAFKA_ENABLED, true);
+        cache.updateClusterMetadata(
+                new ClusterMetadata(
+                        coordinatorServer,
+                        aliveTableServers,
+                        Collections.singletonList(table),
+                        Collections.emptyList()));
+        MetadataView.Table original =
+                cache.getMetadataView("CLIENT", path -> true).getTable(partitionTableId).get();
+        assertThat(original.isKafkaEnabled()).isTrue();
+        assertThat(original.isPartitioned()).isTrue();
+        assertThat(original.getPartitionedBucketCount())
+                .isEqualTo(partitionTableInfo.getNumBuckets());
+        assertThat(original.getBuckets()).isEmpty();
+
+        int newBucketCount = partitionTableInfo.getNumBuckets() + 1;
+        TableDescriptor rescaled =
+                TableDescriptor.builder(partitionTableInfo.toTableDescriptor())
+                        .distributedBy(newBucketCount)
+                        .property(ConfigOptions.TABLE_KAFKA_ENABLED, false)
+                        .build();
+        cache.updateTableMetadata(
+                new TableMetadata(
+                        TableInfo.of(
+                                partitionedTablePath,
+                                partitionTableId,
+                                0,
+                                rescaled,
+                                DEFAULT_REMOTE_DATA_DIR,
+                                100L,
+                                101L),
+                        Collections.emptyList()));
+        MetadataView.Table disabled =
+                cache.getMetadataView("CLIENT", path -> true).getTable(partitionTableId).get();
+        assertThat(disabled.isKafkaEnabled()).isFalse();
+        assertThat(disabled.isPartitioned()).isTrue();
+        assertThat(disabled.getPartitionedBucketCount()).isEqualTo(newBucketCount);
+        assertThat(original.isKafkaEnabled()).isTrue();
+        assertThat(original.getPartitionedBucketCount())
+                .isEqualTo(partitionTableInfo.getNumBuckets());
     }
 
     @Test
@@ -1411,6 +1498,19 @@ public class TabletServerMetadataCacheTest {
                 TableInfo.of(
                         DATA1_TABLE_PATH, tableId, 0, descriptor, DEFAULT_REMOTE_DATA_DIR, 0, 0),
                 buckets);
+    }
+
+    private TableMetadata partitionedTable(long tableId, int schemaId, TableDescriptor descriptor) {
+        return new TableMetadata(
+                TableInfo.of(
+                        partitionedTablePath,
+                        tableId,
+                        schemaId,
+                        descriptor,
+                        DEFAULT_REMOTE_DATA_DIR,
+                        0,
+                        0),
+                Collections.emptyList());
     }
 
     @Test

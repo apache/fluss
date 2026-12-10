@@ -18,6 +18,7 @@
 package org.apache.fluss.kafka.backend.produce;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.PartitionWrite;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.TopicWrite;
@@ -39,12 +40,14 @@ import org.apache.fluss.rpc.entity.ProduceLogResultForBucket;
 import org.apache.fluss.rpc.netty.server.Session;
 import org.apache.fluss.security.acl.FlussPrincipal;
 import org.apache.fluss.server.entity.UserContext;
+import org.apache.fluss.server.metadata.MetadataView;
 import org.apache.fluss.server.metadata.TabletServerMetadataCache;
 import org.apache.fluss.server.replica.ReplicaManager;
 import org.apache.fluss.server.tablet.TabletService;
 import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import org.apache.kafka.common.errors.InvalidTopicException;
+import org.apache.kafka.common.errors.RecordTooLargeException;
 import org.apache.kafka.common.protocol.Errors;
 
 import java.util.ArrayList;
@@ -54,6 +57,7 @@ import java.util.Map;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 import static org.apache.fluss.kafka.error.KafkaErrorMapper.unwrap;
@@ -69,9 +73,11 @@ public final class GatewayKafkaProduceBackend implements KafkaProduceBackend {
     private final ReplicaManager replicaManager;
     private final KafkaTopicMapper topicMapper;
     private final KafkaRecordTranscoder transcoder;
+    private final PartitionedKafkaProduceBackend partitionedBackend;
 
     /** Creates a Produce backend using the TabletServer's shared conversion memory. */
-    public GatewayKafkaProduceBackend(TabletService service, KafkaTopicMapper topicMapper) {
+    public GatewayKafkaProduceBackend(
+            TabletService service, KafkaTopicMapper topicMapper, Configuration conf) {
         this.service = checkNotNull(service);
         this.metadataCache = service.getMetadataCache();
         this.replicaManager = service.getReplicaManager();
@@ -80,17 +86,20 @@ public final class GatewayKafkaProduceBackend implements KafkaProduceBackend {
                 new ArrowKafkaRecordTranscoder(
                         replicaManager.getArrowBufferAllocator(),
                         replicaManager.getMemorySegmentPool());
+        this.partitionedBackend = new PartitionedKafkaProduceBackend(service, conf);
     }
 
     @Override
     public CompletableFuture<KafkaProduceResult> write(KafkaProduceCommand command) {
         setCurrentSession(command);
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(command.timeoutMs());
         List<CompletableFuture<TopicResult>> topics = new ArrayList<>();
         try (AppendBatch batch =
                 new AppendBatch(command.timeoutMs(), command.acks(), command.principal())) {
             for (TopicWrite topic : command.topics()) {
                 List<CompletableFuture<PartitionResult>> partitions = new ArrayList<>();
                 for (PartitionWrite partition : topic.partitions()) {
+                    int kafkaPartitionId = partition.partitionId();
                     CompletableFuture<PartitionResult> result = new CompletableFuture<>();
                     partitions.add(result);
                     TablePath path;
@@ -98,6 +107,49 @@ public final class GatewayKafkaProduceBackend implements KafkaProduceBackend {
                     TableInfo tableInfo;
                     try {
                         path = topicMapper.toTablePath(topic.topicName());
+                        MetadataView.Table visible =
+                                metadataCache
+                                        .getMetadataView(command.listenerName(), ignored -> true)
+                                        .getTable(path)
+                                        .orElse(null);
+                        if (visible != null && visible.isPartitioned()) {
+                            if (!visible.isKafkaEnabled()) {
+                                throw new TableNotExistException(
+                                        "Table " + path + " is not enabled for Kafka.");
+                            }
+                            try {
+                                service.authorizeTable(WRITE, path);
+                                if (partition.partitionId() < 0
+                                        || partition.partitionId()
+                                                >= visible.getPartitionedBucketCount()) {
+                                    result.complete(
+                                            new PartitionResult(
+                                                    partition.partitionId(),
+                                                    Errors.UNKNOWN_TOPIC_OR_PARTITION,
+                                                    -1L,
+                                                    "Unknown Kafka ingress partition."));
+                                } else {
+                                    partitionedBackend
+                                            .write(
+                                                    path,
+                                                    visible.getTableId(),
+                                                    partition,
+                                                    command.acks(),
+                                                    deadlineNanos)
+                                            .whenComplete(
+                                                    (value, failure) ->
+                                                            result.complete(
+                                                                    failure == null
+                                                                            ? value
+                                                                            : failedPartition(
+                                                                                    kafkaPartitionId,
+                                                                                    failure)));
+                                }
+                            } catch (Exception failure) {
+                                result.complete(failedPartition(partition.partitionId(), failure));
+                            }
+                            continue;
+                        }
                         long tableId =
                                 metadataCache
                                         .getTableId(path)
@@ -159,6 +211,7 @@ public final class GatewayKafkaProduceBackend implements KafkaProduceBackend {
     /** Closes cached writers; shared memory remains owned by the TabletServer. */
     @Override
     public void close() throws Exception {
+        partitionedBackend.close();
         transcoder.close();
     }
 
@@ -232,7 +285,7 @@ public final class GatewayKafkaProduceBackend implements KafkaProduceBackend {
                                         "Fluss Produce response omitted this bucket.")));
     }
 
-    private static PartitionResult failedPartition(int partitionId, Throwable failure) {
+    static PartitionResult failedPartition(int partitionId, Throwable failure) {
         Throwable cause = unwrap(failure);
         Errors kafkaError;
         if (cause instanceof RejectedExecutionException
@@ -240,6 +293,8 @@ public final class GatewayKafkaProduceBackend implements KafkaProduceBackend {
                 || cause instanceof InterruptedException
                 || cause instanceof CancellationException) {
             kafkaError = Errors.REQUEST_TIMED_OUT;
+        } else if (cause instanceof RecordTooLargeException) {
+            kafkaError = Errors.MESSAGE_TOO_LARGE;
         } else if (cause instanceof KafkaTopicSchemaException
                 || cause instanceof InvalidTopicException) {
             kafkaError = Errors.INVALID_TOPIC_EXCEPTION;

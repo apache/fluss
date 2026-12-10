@@ -42,6 +42,7 @@ public final class KafkaErrorMapper {
                 return Errors.NONE;
             case TABLE_NOT_EXIST:
             case DATABASE_NOT_EXIST:
+            case PARTITION_NOT_EXISTS:
             case UNKNOWN_TABLE_OR_BUCKET_EXCEPTION:
                 return Errors.UNKNOWN_TOPIC_OR_PARTITION;
             case NOT_LEADER_OR_FOLLOWER:
@@ -57,6 +58,8 @@ public final class KafkaErrorMapper {
                 return Errors.INVALID_REQUIRED_ACKS;
             case REQUEST_TIME_OUT:
                 return Errors.REQUEST_TIMED_OUT;
+            case NETWORK_EXCEPTION:
+                return Errors.NETWORK_EXCEPTION;
             case NOT_ENOUGH_REPLICAS_EXCEPTION:
                 return Errors.NOT_ENOUGH_REPLICAS;
             case NOT_ENOUGH_REPLICAS_AFTER_APPEND_EXCEPTION:

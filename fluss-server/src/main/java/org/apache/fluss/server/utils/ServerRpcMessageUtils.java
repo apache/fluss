@@ -1061,6 +1061,7 @@ public class ServerRpcMessageUtils {
         return produceLogData;
     }
 
+    /** Encodes per-bucket results, including any local append offset on routing errors. */
     public static ProduceLogResponse makeProduceLogResponse(
             Collection<ProduceLogResultForBucket> appendLogResultForBucketList) {
         ProduceLogResponse produceResponse = new ProduceLogResponse();
@@ -1079,6 +1080,14 @@ public class ServerRpcMessageUtils {
             if (bucketResult.failed()) {
                 producedBucket.setError(
                         bucketResult.getErrorCode(), bucketResult.getErrorMessage());
+                Errors error = bucketResult.getError().error();
+                if (error == Errors.NOT_LEADER_OR_FOLLOWER
+                        || error == Errors.LEADER_NOT_AVAILABLE_EXCEPTION) {
+                    // Delayed acknowledgments can lose leadership after a successful local append.
+                    // An explicit -1 identifies rejection before append, even during a rolling
+                    // upgrade.
+                    producedBucket.setBaseOffset(bucketResult.getBaseOffset());
+                }
             } else {
                 producedBucket.setBaseOffset(bucketResult.getBaseOffset());
             }

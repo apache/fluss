@@ -24,6 +24,8 @@ import org.apache.fluss.config.KafkaValueConversionLayout;
 import org.apache.fluss.config.KafkaValueConversionType;
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.exception.InvalidTableException;
+import org.apache.fluss.metadata.kafka.partition.KafkaPartitionExpression;
+import org.apache.fluss.metadata.kafka.partition.KafkaPartitionFunctionRegistry;
 import org.apache.fluss.types.ArrayType;
 import org.apache.fluss.types.DataField;
 import org.apache.fluss.types.DataType;
@@ -34,11 +36,15 @@ import org.apache.fluss.types.StringType;
 
 import javax.annotation.Nullable;
 
+import java.time.DateTimeException;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
@@ -59,6 +65,9 @@ public final class KafkaTableSchema {
 
     /** Maximum recursive depth below each top-level JSON business field. */
     public static final int MAX_JSON_SCHEMA_NESTING_DEPTH = 64;
+
+    /** Bounds the synchronous Metadata response work for a logical ingress topic. */
+    public static final int MAX_INGRESS_PARTITIONS = 4096;
 
     private static final DataType KEY_TYPE = DataTypes.BYTES();
     private static final DataType HEADERS_TYPE =
@@ -83,6 +92,8 @@ public final class KafkaTableSchema {
                                     RESCUE_COLUMN)));
 
     private final RowType rowType;
+    private final boolean partitioned;
+    private final Map<String, KafkaPartitionExpression> partitionMappings;
     private final KafkaValueConversionType valueConversionType;
     private final @Nullable KafkaValueConversionLayout valueConversionLayout;
     private final KafkaFieldProjection valueProjection;
@@ -93,6 +104,8 @@ public final class KafkaTableSchema {
 
     private KafkaTableSchema(
             RowType rowType,
+            boolean partitioned,
+            Map<String, KafkaPartitionExpression> partitionMappings,
             KafkaValueConversionType valueConversionType,
             @Nullable KafkaValueConversionLayout valueConversionLayout,
             List<Integer> valuePositions,
@@ -101,6 +114,8 @@ public final class KafkaTableSchema {
             int metadataPosition,
             int rescuePosition) {
         this.rowType = rowType;
+        this.partitioned = partitioned;
+        this.partitionMappings = partitionMappings;
         this.valueConversionType = valueConversionType;
         this.valueConversionLayout = valueConversionLayout;
         this.valueProjection = new KafkaFieldProjection(rowType, valuePositions);
@@ -128,11 +143,88 @@ public final class KafkaTableSchema {
                         + "'. Expected true or false (case insensitive).");
     }
 
-    /** Validates the Kafka contract only when the final table state enables it. */
+    /**
+     * Checks partition-only options and validates the conversion contract when Kafka is enabled.
+     */
     public static void validate(TableDescriptor table) {
         if (isEnabled(table)) {
             resolve(table);
+        } else {
+            partitionExpressions(table);
         }
+    }
+
+    private static Map<String, String> partitionExpressions(TableDescriptor table) {
+        Map<String, String> expressions = new LinkedHashMap<>();
+        String prefix = ConfigOptions.TABLE_KAFKA_PARTITION_PREFIX;
+        String suffix = ConfigOptions.TABLE_KAFKA_PARTITION_VALUE_SUFFIX;
+        table.getProperties()
+                .forEach(
+                        (key, value) -> {
+                            if (key.startsWith(prefix)) {
+                                if (!table.isPartitioned()) {
+                                    throw invalid(
+                                            key + " is only supported on partitioned tables.");
+                                }
+                                if (!key.endsWith(suffix)
+                                        || key.length() <= prefix.length() + suffix.length()) {
+                                    throw invalid(
+                                            "Expected table.kafka.partition.<column>.value, found '"
+                                                    + key
+                                                    + "'.");
+                                }
+                                String column =
+                                        key.substring(
+                                                prefix.length(), key.length() - suffix.length());
+                                if (!table.getPartitionKeys().contains(column)) {
+                                    throw invalid(
+                                            key
+                                                    + " references non-partition column '"
+                                                    + column
+                                                    + "'.");
+                                }
+                                expressions.put(column, value);
+                            }
+                        });
+        return expressions;
+    }
+
+    private static void validateBucketCount(TableDescriptor table) {
+        int bucketCount =
+                table.getTableDistribution()
+                        .flatMap(TableDescriptor.TableDistribution::getBucketCount)
+                        .orElse(0);
+        if (bucketCount < 1 || bucketCount > MAX_INGRESS_PARTITIONS) {
+            throw invalid(
+                    "Kafka partitioned table bucket count must be in the range 1.."
+                            + MAX_INGRESS_PARTITIONS
+                            + ".");
+        }
+    }
+
+    private static Map<String, KafkaPartitionExpression> resolveMappings(
+            TableDescriptor table, Configuration options, KafkaValueConversionType valueType) {
+        Map<String, String> expressions = partitionExpressions(table);
+        if (expressions.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        ZoneId zone;
+        try {
+            zone =
+                    ZoneId.of(
+                            options.getOptional(ConfigOptions.TABLE_AUTO_PARTITION_TIMEZONE)
+                                    .orElse("UTC"));
+        } catch (DateTimeException e) {
+            throw new InvalidTableException(
+                    "Invalid table.auto-partition.time-zone for Kafka partition mapping.", e);
+        }
+        return new KafkaPartitionFunctionRegistry()
+                .resolve(
+                        expressions,
+                        table.getPartitionKeys(),
+                        table.getSchema().getRowType(),
+                        valueType,
+                        zone);
     }
 
     /** Checks whether the canonical topic name satisfies Fluss and Kafka name restrictions. */
@@ -162,16 +254,11 @@ public final class KafkaTableSchema {
         if (!isEnabled(table)) {
             throw invalid("Kafka compatibility is disabled; table.kafka.enabled must be true.");
         }
-        // The initial Kafka write path encodes Arrow batches and appends them to log tables.
-        // Other log formats require matching encoders before they can be enabled here.
-        if (table.hasPrimaryKey()
-                || table.isPartitioned()
-                || new TableConfig(Configuration.fromMap(table.getProperties())).getLogFormat()
-                        != LogFormat.ARROW) {
-            throw invalid(
-                    "Kafka requires a non-partitioned Arrow log table without a primary key.");
-        }
+        boolean partitioned = table.isPartitioned();
         Configuration options = Configuration.fromMap(table.getProperties());
+        if (table.hasPrimaryKey() || new TableConfig(options).getLogFormat() != LogFormat.ARROW) {
+            throw invalid("Kafka requires an Arrow log table without a primary key.");
+        }
         KafkaValueConversionType valueConversionType =
                 options.get(ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_TYPE);
         KafkaValueConversionLayout valueConversionLayout =
@@ -179,7 +266,32 @@ public final class KafkaTableSchema {
                         ? options.get(ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_LAYOUT)
                         : null;
 
+        for (String key : table.getPartitionKeys()) {
+            if (isReservedName(key)) {
+                throw invalid("Kafka partition column cannot use reserved name '" + key + "'.");
+            }
+        }
+        if (partitioned) {
+            validateBucketCount(table);
+        }
+
         RowType rowType = table.getSchema().getRowType();
+        Map<String, KafkaPartitionExpression> mappings =
+                resolveMappings(table, options, valueConversionType);
+        if (valueConversionLayout != KafkaValueConversionLayout.FLAT) {
+            for (String key : table.getPartitionKeys()) {
+                if (!mappings.containsKey(key)) {
+                    throw invalid(
+                            "Partition column '"
+                                    + key
+                                    + "' requires an explicit "
+                                    + ConfigOptions.TABLE_KAFKA_PARTITION_PREFIX
+                                    + key
+                                    + ConfigOptions.TABLE_KAFKA_PARTITION_VALUE_SUFFIX
+                                    + ".");
+                }
+            }
+        }
         int keyPosition = validateSystemColumnType(rowType, KEY_COLUMN, KEY_TYPE);
         if (options.getOptional(ConfigOptions.TABLE_KAFKA_CONVERT_KEY_TYPE).isPresent()
                 && keyPosition < 0) {
@@ -197,7 +309,8 @@ public final class KafkaTableSchema {
                                 + "it cannot be a flat JSON business field.");
             }
             for (int i = 0; i < rowType.getFieldCount(); i++) {
-                if (!isReservedName(rowType.getFields().get(i).getName())) {
+                String name = rowType.getFields().get(i).getName();
+                if (!isReservedName(name) && !mappings.containsKey(name)) {
                     valuePositions.add(i);
                 }
             }
@@ -228,7 +341,7 @@ public final class KafkaTableSchema {
                                 + ".");
             }
             for (String name : rowType.getFieldNames()) {
-                if (!isReservedName(name)) {
+                if (!isReservedName(name) && !mappings.containsKey(name)) {
                     throw invalid(
                             "Column '"
                                     + name
@@ -252,10 +365,14 @@ public final class KafkaTableSchema {
             }
         }
         for (DataField field : rowType.getFields()) {
-            validateNullable(field.getType(), field.getName());
+            if (!table.getPartitionKeys().contains(field.getName())) {
+                validateNullable(field.getType(), field.getName());
+            }
         }
         return new KafkaTableSchema(
                 rowType,
+                partitioned,
+                mappings,
                 valueConversionType,
                 valueConversionLayout,
                 valuePositions,
@@ -368,6 +485,16 @@ public final class KafkaTableSchema {
         return rowType;
     }
 
+    /** Returns whether this table routes records by their business partition columns. */
+    public boolean isPartitioned() {
+        return partitioned;
+    }
+
+    /** Returns the explicit mappings by partition column. Flat JSON projects the remaining keys. */
+    public Map<String, KafkaPartitionExpression> partitionMappings() {
+        return partitionMappings;
+    }
+
     /** Returns the value conversion type. */
     public KafkaValueConversionType valueConversionType() {
         return valueConversionType;
@@ -420,6 +547,8 @@ public final class KafkaTableSchema {
         }
         KafkaTableSchema that = (KafkaTableSchema) other;
         return rowType.equals(that.rowType)
+                && partitioned == that.partitioned
+                && partitionMappings.equals(that.partitionMappings)
                 && valueConversionType == that.valueConversionType
                 && valueConversionLayout == that.valueConversionLayout
                 && valueProjection.equals(that.valueProjection)
@@ -433,6 +562,8 @@ public final class KafkaTableSchema {
     public int hashCode() {
         return Objects.hash(
                 rowType,
+                partitioned,
+                partitionMappings,
                 valueConversionType,
                 valueConversionLayout,
                 valueProjection,

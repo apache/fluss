@@ -18,7 +18,7 @@
 package org.apache.fluss.server.metadata;
 
 import org.apache.fluss.config.ConfigOptions;
-import org.apache.fluss.config.Configuration;
+import org.apache.fluss.metadata.TableInfo;
 
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
@@ -30,16 +30,15 @@ import java.util.Map;
 /**
  * Immutable cache of selected table properties, published with the routing snapshot.
  *
- * <p>For now each table retains only the boolean value of {@link
- * ConfigOptions#TABLE_KAFKA_ENABLED}. No property maps, strings, table descriptors or schemas are
- * retained. Reads never access ZK.
+ * <p>Kafka metadata lookups use the routing properties. Partitioned Kafka writes also need the
+ * table descriptor to encode records.
  */
 @ThreadSafe
 final class ServerTablePropertyCache {
-    private final Map<Long, Boolean> kafkaEnabledByTableId;
+    private final Map<Long, KafkaProperties> propertiesByTableId;
 
-    private ServerTablePropertyCache(Map<Long, Boolean> kafkaEnabledByTableId) {
-        this.kafkaEnabledByTableId = Collections.unmodifiableMap(kafkaEnabledByTableId);
+    private ServerTablePropertyCache(Map<Long, KafkaProperties> propertiesByTableId) {
+        this.propertiesByTableId = Collections.unmodifiableMap(propertiesByTableId);
     }
 
     static ServerTablePropertyCache empty() {
@@ -47,39 +46,52 @@ final class ServerTablePropertyCache {
     }
 
     @Nullable
-    Boolean isKafkaEnabled(long tableId) {
-        return kafkaEnabledByTableId.get(tableId);
+    KafkaProperties getKafkaProperties(long tableId) {
+        return propertiesByTableId.get(tableId);
     }
 
     Builder toBuilder() {
         return new Builder(this);
     }
 
-    /** Accumulates updates before publishing the flag together with its routing metadata. */
+    /** Kafka write and routing metadata published atomically with table routing. */
+    static final class KafkaProperties {
+        final boolean enabled;
+        final int partitionedBucketCount;
+        @Nullable final TableInfo partitionedTableInfo;
+
+        private KafkaProperties(boolean enabled, TableInfo table) {
+            this.enabled = enabled;
+            this.partitionedBucketCount = table.isPartitioned() ? table.getNumBuckets() : 0;
+            this.partitionedTableInfo = enabled && table.isPartitioned() ? table : null;
+        }
+    }
+
+    /** Accumulates updates before publishing properties together with routing metadata. */
     static final class Builder {
-        private final Map<Long, Boolean> kafkaEnabledByTableId;
+        private final Map<Long, KafkaProperties> propertiesByTableId;
 
         private Builder(ServerTablePropertyCache cache) {
-            kafkaEnabledByTableId = new HashMap<>(cache.kafkaEnabledByTableId);
+            propertiesByTableId = new HashMap<>(cache.propertiesByTableId);
         }
 
-        void update(long tableId, Configuration properties) {
-            // DDL validates this property. Historical invalid values must not enable Kafka or
-            // prevent the remaining cluster metadata from being applied.
-            kafkaEnabledByTableId.put(
-                    tableId,
-                    properties
-                            .getRawValue(ConfigOptions.TABLE_KAFKA_ENABLED.key())
-                            .map(value -> Boolean.parseBoolean(value.toString()))
-                            .orElse(ConfigOptions.TABLE_KAFKA_ENABLED.defaultValue()));
+        void update(TableInfo table) {
+            boolean enabled;
+            try {
+                enabled = table.getProperties().get(ConfigOptions.TABLE_KAFKA_ENABLED);
+            } catch (IllegalArgumentException e) {
+                // Historical malformed flags must not prevent publishing the metadata snapshot.
+                enabled = false;
+            }
+            propertiesByTableId.put(table.getTableId(), new KafkaProperties(enabled, table));
         }
 
         void remove(long tableId) {
-            kafkaEnabledByTableId.remove(tableId);
+            propertiesByTableId.remove(tableId);
         }
 
         ServerTablePropertyCache build() {
-            return new ServerTablePropertyCache(new HashMap<>(kafkaEnabledByTableId));
+            return new ServerTablePropertyCache(new HashMap<>(propertiesByTableId));
         }
     }
 }
