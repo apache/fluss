@@ -87,14 +87,35 @@ public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
     public void initialize(SinkWriterMetricGroup metricGroup) {
         super.initialize(metricGroup);
         Upsert upsert = table.newUpsert();
-        if (targetColumnIndexes != null) {
-            upsert = upsert.partialUpdate(targetColumnIndexes);
+        int[] effectiveTargetColumns = resolveTargetColumns();
+        if (effectiveTargetColumns != null) {
+            upsert = upsert.partialUpdate(effectiveTargetColumns);
         }
         if (retractEnabled) {
             upsert = upsert.enableRetract();
         }
         upsertWriter = upsert.createWriter();
         LOG.info("Finished opening Fluss {}.", this.getClass().getSimpleName());
+    }
+
+    private @Nullable int[] resolveTargetColumns() {
+        if (targetColumnIndexes != null || !retractEnabled) {
+            return targetColumnIndexes;
+        }
+        org.apache.fluss.types.RowType latestRowType = table.getTableInfo().getRowType();
+        if (tableRowType.getFieldCount() >= latestRowType.getFieldCount()) {
+            return null;
+        }
+        int[] columns = new int[tableRowType.getFieldCount()];
+        for (int i = 0; i < columns.length; i++) {
+            String name = tableRowType.getFieldNames().get(i);
+            columns[i] = latestRowType.getFieldIndex(name);
+            if (columns[i] < 0) {
+                throw new IllegalStateException(
+                        "Planned column is absent from Fluss table: " + name);
+            }
+        }
+        return columns;
     }
 
     @Override

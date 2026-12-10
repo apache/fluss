@@ -1162,6 +1162,11 @@ class AggregateRowMergerTest {
 
         merger.configureTargetColumns(null, (short) 1, oldSchema);
         assertThat(merger.retract(old, input)).isSameAs(old);
+        Schema newSchema =
+                Schema.newBuilder().fromSchema(oldSchema).column("added", DataTypes.INT()).build();
+        schemas.updateLatestSchemaInfo(new SchemaInfo(newSchema, 2));
+        merger.configureTargetColumns(null, (short) 2, newSchema);
+        assertThat(merger.retract(old, input)).isSameAs(old);
     }
 
     @ParameterizedTest

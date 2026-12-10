@@ -154,22 +154,18 @@ public class AggregateRowMerger implements RowMerger {
         if (oldValue == null || oldValue.row == null) {
             AggregateFieldsProcessor.retractFirstRow(
                     input.row, inputContext, target, targetColumnIds, encoder);
-        } else {
-            AggregateFieldsProcessor.retractFieldsWithTargetSchema(
-                    oldValue.row,
-                    input.row,
-                    contextCache.getContext(oldValue.schemaId),
-                    inputContext,
-                    target,
-                    targetColumnIds,
-                    encoder);
+            return new BinaryValue(targetSchemaId, encoder.finishRow());
         }
-        // Aggregate nulls and zeros are values, not evidence that the key should be deleted.
-        BinaryValue result = new BinaryValue(targetSchemaId, encoder.finishRow());
-        if (oldValue != null && result.equals(oldValue)) {
-            return oldValue;
-        }
-        return result;
+        boolean changed =
+                AggregateFieldsProcessor.retractFieldsWithTargetSchema(
+                        oldValue.row,
+                        input.row,
+                        contextCache.getContext(oldValue.schemaId),
+                        inputContext,
+                        target,
+                        targetColumnIds,
+                        encoder);
+        return changed ? new BinaryValue(targetSchemaId, encoder.finishRow()) : oldValue;
     }
 
     @Override
