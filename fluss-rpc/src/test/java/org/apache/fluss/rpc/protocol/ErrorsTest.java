@@ -34,7 +34,7 @@ class ErrorsTest {
     void testInvalidKvMutationErrorPreservesLegacyRecordMapping() {
         assertThat(Errors.forException(new InvalidKvMutationException("invalid mutation")))
                 .isEqualTo(Errors.INVALID_KV_MUTATION);
-        assertThat(Errors.forCode(88).exception("invalid mutation"))
+        assertThat(Errors.forCode(89).exception("invalid mutation"))
                 .isInstanceOf(InvalidKvMutationException.class)
                 .hasMessage("invalid mutation");
         assertThat(Errors.forException(new InvalidRecordException("legacy record")))
