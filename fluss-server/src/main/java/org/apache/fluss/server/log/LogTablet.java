@@ -69,8 +69,6 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
-import static org.apache.fluss.record.LogRecordBatchFormat.NO_BATCH_SEQUENCE;
-import static org.apache.fluss.record.LogRecordBatchFormat.NO_WRITER_ID;
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
@@ -362,39 +360,6 @@ public final class LogTablet {
     @VisibleForTesting
     public WriterStateManager writerStateManager() {
         return writerStateManager;
-    }
-
-    /**
-     * Returns the original offsets for a retained duplicate writer batch, without replaying its
-     * records. The writer state is read under the same lock that protects log appends.
-     */
-    public Optional<LogAppendInfo> findDuplicateBatch(long writerId, int batchSequence) {
-        if (writerId == NO_WRITER_ID || batchSequence == NO_BATCH_SEQUENCE) {
-            return Optional.empty();
-        }
-        synchronized (lock) {
-            localLog.checkIfMemoryMappedBufferClosed();
-            return writerStateManager
-                    .lastEntry(writerId)
-                    .flatMap(entry -> entry.findDuplicateBatch(batchSequence))
-                    .map(
-                            batch -> {
-                                long firstOffset = batch.firstOffset();
-                                // The retained entry describes one batch; this lookup appends no
-                                // bytes to the log.
-                                LogAppendInfo info =
-                                        new LogAppendInfo(
-                                                firstOffset,
-                                                batch.lastOffset,
-                                                batch.timestamp,
-                                                firstOffset,
-                                                1,
-                                                0,
-                                                true);
-                                info.setDuplicated(true);
-                                return info;
-                            });
-        }
     }
 
     public static LogTablet create(

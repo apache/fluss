@@ -34,6 +34,11 @@ import java.util.Optional;
 /** A merging interface defines how to merge a new row with existing row. */
 public interface RowMerger {
 
+    /** Error returned when a merge engine has no contribution removal semantics. */
+    static InvalidKvMutationException unsupportedRetract() {
+        return new InvalidKvMutationException("RETRACT requires an aggregation merge engine.");
+    }
+
     /**
      * Merge the old value with the new value.
      *

@@ -19,7 +19,6 @@ package org.apache.fluss.client.table.writer;
 
 import org.apache.fluss.client.write.WriterClient;
 import org.apache.fluss.metadata.MergeEngineType;
-import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.rpc.protocol.MergeMode;
@@ -36,31 +35,24 @@ public class TableUpsert implements Upsert {
 
     private final TablePath tablePath;
     private final TableInfo tableInfo;
-    private final SchemaGetter schemaGetter;
     private final WriterClient writerClient;
     private final @Nullable int[] targetColumns;
     private final MergeMode mergeMode;
     private final boolean retractEnabled;
 
-    public TableUpsert(
-            TablePath tablePath,
-            TableInfo tableInfo,
-            SchemaGetter schemaGetter,
-            WriterClient writerClient) {
-        this(tablePath, tableInfo, schemaGetter, writerClient, null, MergeMode.DEFAULT, false);
+    public TableUpsert(TablePath tablePath, TableInfo tableInfo, WriterClient writerClient) {
+        this(tablePath, tableInfo, writerClient, null, MergeMode.DEFAULT, false);
     }
 
     private TableUpsert(
             TablePath tablePath,
             TableInfo tableInfo,
-            SchemaGetter schemaGetter,
             WriterClient writerClient,
             @Nullable int[] targetColumns,
             MergeMode mergeMode,
             boolean retractEnabled) {
         this.tablePath = tablePath;
         this.tableInfo = tableInfo;
-        this.schemaGetter = schemaGetter;
         this.writerClient = writerClient;
         this.targetColumns = targetColumns;
         this.mergeMode = mergeMode;
@@ -71,13 +63,7 @@ public class TableUpsert implements Upsert {
     public Upsert partialUpdate(@Nullable int[] targetColumns) {
         validateTargetColumns(tableInfo, targetColumns);
         return new TableUpsert(
-                tablePath,
-                tableInfo,
-                schemaGetter,
-                writerClient,
-                targetColumns,
-                mergeMode,
-                retractEnabled);
+                tablePath, tableInfo, writerClient, targetColumns, mergeMode, retractEnabled);
     }
 
     @Override
@@ -104,37 +90,12 @@ public class TableUpsert implements Upsert {
     public Upsert mergeMode(MergeMode mode) {
         checkNotNull(mode, "merge mode");
         return new TableUpsert(
-                tablePath,
-                tableInfo,
-                schemaGetter,
-                writerClient,
-                targetColumns,
-                mode,
-                retractEnabled);
+                tablePath, tableInfo, writerClient, targetColumns, mode, retractEnabled);
     }
 
     @Override
     public Upsert enableRetract() {
-        return new TableUpsert(
-                tablePath, tableInfo, schemaGetter, writerClient, targetColumns, mergeMode, true);
-    }
-
-    @Override
-    public Upsert schemaId(int schemaId) {
-        if (schemaId == tableInfo.getSchemaId()) {
-            return this;
-        }
-        TableInfo selectedTableInfo =
-                tableInfo.withSchema(schemaId, schemaGetter.getSchema(schemaId));
-        validateTargetColumns(selectedTableInfo, targetColumns);
-        return new TableUpsert(
-                tablePath,
-                selectedTableInfo,
-                schemaGetter,
-                writerClient,
-                targetColumns,
-                mergeMode,
-                retractEnabled);
+        return new TableUpsert(tablePath, tableInfo, writerClient, targetColumns, mergeMode, true);
     }
 
     private void validateTargetColumns(TableInfo selectedTableInfo, @Nullable int[] columns) {

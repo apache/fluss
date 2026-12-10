@@ -52,7 +52,6 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.record.TestData;
 import org.apache.fluss.row.BinaryString;
-import org.apache.fluss.row.GenericArray;
 import org.apache.fluss.row.GenericMap;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
@@ -61,7 +60,6 @@ import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.indexed.IndexedRow;
 import org.apache.fluss.rpc.protocol.MergeMode;
-import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.BigIntType;
 import org.apache.fluss.types.DataTypes;
@@ -99,7 +97,6 @@ import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
 import static org.apache.fluss.testutils.DataTestUtils.keyRow;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.InternalRowAssert.assertThatRow;
-import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -2293,65 +2290,6 @@ class FlussTableITCase extends ClientToServerITCaseBase {
     }
 
     @Test
-    void testSchemaSelectionAndProjectionOrderForRetract() throws Exception {
-        TablePath path = tableNames.tablePath("test_db_1", "retract_selected_schema");
-        createTable(path, aggSumTableDescriptor(), false);
-        int oldSchemaId;
-        try (Table table = conn.getTable(path)) {
-            oldSchemaId = table.getTableInfo().getSchemaId();
-        }
-        admin.alterTable(
-                        path,
-                        Collections.singletonList(
-                                TableChange.addColumn(
-                                        "added",
-                                        DataTypes.INT(),
-                                        null,
-                                        TableChange.ColumnPosition.last(),
-                                        AggFunctions.LAST_VALUE())),
-                        false)
-                .get();
-
-        try (Table table = conn.getTable(path)) {
-            assertThat(table.getTableInfo().getSchemaId()).isGreaterThan(oldSchemaId);
-            UpsertWriter schemaFirst =
-                    table.newUpsert()
-                            .schemaId(oldSchemaId)
-                            .partialUpdate(new int[] {0, 1})
-                            .enableRetract()
-                            .createWriter();
-            UpsertWriter projectionFirst =
-                    table.newUpsert()
-                            .partialUpdate(new int[] {0, 1})
-                            .schemaId(oldSchemaId)
-                            .enableRetract()
-                            .createWriter();
-            schemaFirst.upsert(row(1, 10L)).get();
-            schemaFirst.retract(row(1, 3L)).get();
-            projectionFirst.upsert(row(2, 8L)).get();
-            projectionFirst.retract(row(2, 2L)).get();
-            Lookuper lookuper = table.newLookup().createLookuper();
-            assertThat(lookupRow(lookuper, row(1)).getLong(1)).isEqualTo(7L);
-            assertThat(lookupRow(lookuper, row(2)).getLong(1)).isEqualTo(6L);
-
-            assertThatThrownBy(
-                            () ->
-                                    table.newUpsert()
-                                            .schemaId(oldSchemaId)
-                                            .partialUpdate(new int[] {0, 2}))
-                    .isInstanceOf(IllegalArgumentException.class)
-                    .hasMessageContaining("Invalid target column index: 2");
-            assertThatThrownBy(
-                            () ->
-                                    table.newUpsert()
-                                            .partialUpdate(new int[] {0, 2})
-                                            .schemaId(oldSchemaId))
-                    .isInstanceOf(IllegalArgumentException.class)
-                    .hasMessageContaining("Invalid target column index: 2");
-        }
-    }
-
-    @Test
     void testOverwriteWriterRejectsRetractBeforeEnqueue() throws Exception {
         TablePath path = tableNames.tablePath("test_db_1", "overwrite_retract");
         createTable(path, aggSumTableDescriptor(), false);
@@ -2403,25 +2341,6 @@ class FlussTableITCase extends ClientToServerITCaseBase {
             UpsertWriter writer = table.newUpsert().createWriter();
             writer.upsert(row(1, GenericMap.of(2, 20, 1, 10))).get();
             writer.retract(row(1, GenericMap.of(3, 30))).get();
-            admin.alterTable(
-                            path,
-                            Collections.singletonList(
-                                    TableChange.addColumn(
-                                            "extra",
-                                            DataTypes.INT(),
-                                            null,
-                                            TableChange.ColumnPosition.last())),
-                            false)
-                    .get();
-            Replica leader =
-                    FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(
-                            new TableBucket(table.getTableInfo().getTableId(), 0));
-            waitUntil(
-                    () ->
-                            leader.getLatestSchemaInfo().getSchemaId()
-                                    > table.getTableInfo().getSchemaId(),
-                    Duration.ofSeconds(30),
-                    "Bucket leader did not observe the added column");
             writer.retract(row(1, GenericMap.of(3, 30))).get();
             long end;
             try (Table currentTable = conn.getTable(path)) {
@@ -2432,7 +2351,6 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                 InternalRow result = lookupRow(lookup, row(1));
                 assertThat(result.getMap(1).keyArray().toIntArray()).containsExactly(1);
                 assertThat(result.getMap(1).valueArray().toIntArray()).containsExactly(10);
-                assertThat(result.isNullAt(2)).isTrue();
             }
             List<ChangeType> changes = new ArrayList<>();
             long last = -1;
@@ -2515,63 +2433,6 @@ class FlussTableITCase extends ClientToServerITCaseBase {
             InternalRow result = lookupRow(table.newLookup().createLookuper(), row(1));
             assertThat(result.getLong(1)).isEqualTo(70L);
             assertThat(result.getInt(2)).isEqualTo(9);
-        }
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {"compacted", "indexed"})
-    void testProductCollectAndMergeMapRetract(String kvFormat) throws Exception {
-        TablePath tablePath =
-                tableNames.tablePath("test_db_1", "retract_product_collections_" + kvFormat);
-        Schema schema =
-                Schema.newBuilder()
-                        .column("id", DataTypes.INT())
-                        .column("factor", DataTypes.BIGINT(), AggFunctions.PRODUCT())
-                        .column(
-                                "items",
-                                DataTypes.ARRAY(DataTypes.INT()),
-                                AggFunctions.COLLECT(false))
-                        .column(
-                                "attrs",
-                                DataTypes.MAP(DataTypes.INT(), DataTypes.STRING()),
-                                AggFunctions.MERGE_MAP())
-                        .primaryKey("id")
-                        .build();
-        createTable(
-                tablePath,
-                TableDescriptor.builder()
-                        .schema(schema)
-                        .kvFormat(KvFormat.fromString(kvFormat))
-                        .property("table.merge-engine", "aggregation")
-                        .build(),
-                false);
-        try (Table table = conn.getTable(tablePath)) {
-            UpsertWriter writer = table.newUpsert().createWriter();
-            Lookuper lookuper = table.newLookup().createLookuper();
-            writer.upsert(
-                            row(
-                                    1,
-                                    3L,
-                                    GenericArray.of(1, 2, 2),
-                                    GenericMap.of(1, BinaryString.fromString("old"))))
-                    .get();
-            Map<Integer, Object> attrs = new HashMap<>();
-            attrs.put(1, BinaryString.fromString("new"));
-            attrs.put(2, BinaryString.fromString("kept"));
-            writer.upsert(row(1, 4L, GenericArray.of(3), new GenericMap(attrs))).get();
-            writer.retract(
-                            row(
-                                    1,
-                                    3L,
-                                    GenericArray.of(2),
-                                    GenericMap.of(1, BinaryString.fromString("old"))))
-                    .get();
-            InternalRow actual = lookupRow(lookuper, row(1));
-            assertThat(actual.getLong(1)).isEqualTo(4L);
-            assertThat(actual.getArray(2).toIntArray()).containsExactly(1, 2, 3);
-            assertThat(actual.getMap(3).size()).isEqualTo(1);
-            assertThat(actual.getMap(3).keyArray().getInt(0)).isEqualTo(2);
-            assertThat(actual.getMap(3).valueArray().getString(0).toString()).isEqualTo("kept");
         }
     }
 

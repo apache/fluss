@@ -71,10 +71,7 @@ import javax.annotation.concurrent.NotThreadSafe;
 
 import java.util.Arrays;
 import java.util.HashSet;
-import java.util.Optional;
 import java.util.Set;
-
-import static org.apache.fluss.record.LogRecordBatchFormat.NO_WRITER_ID;
 
 /**
  * Processes a KV record batch into local state mutations and the corresponding WAL records.
@@ -168,16 +165,6 @@ public final class KvWriteProcessor {
             @Nullable String originalPartitionName,
             @Nullable HistoricalValueLookup historicalValueLookup)
             throws Exception {
-        if (kvRecords.writerId() != NO_WRITER_ID) {
-            // Resolve retained duplicates before invoking aggregators. Replaying a retract can
-            // change state or fail after later writes.
-            Optional<LogAppendInfo> duplicate =
-                    logTablet.findDuplicateBatch(kvRecords.writerId(), kvRecords.batchSequence());
-            if (duplicate.isPresent()) {
-                kvRecords.ensureValid();
-                return duplicate.get();
-            }
-        }
         WriteContext writeContext = createWriteContext(kvRecords, targetColumns, mergeMode);
         RowType latestRowType = writeContext.latestSchema.getRowType();
         WalBuilder walBuilder = createWalBuilder(writeContext.latestSchemaId, latestRowType);

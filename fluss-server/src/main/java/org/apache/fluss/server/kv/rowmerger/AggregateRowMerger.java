@@ -24,7 +24,6 @@ import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.record.BinaryValue;
 import org.apache.fluss.row.BinaryRow;
-import org.apache.fluss.row.PaddingRow;
 import org.apache.fluss.row.encode.RowEncoder;
 import org.apache.fluss.server.kv.rowmerger.aggregate.AggregateFieldsProcessor;
 import org.apache.fluss.server.kv.rowmerger.aggregate.AggregationContext;
@@ -72,7 +71,6 @@ public class AggregateRowMerger implements RowMerger {
     // the current target schema id which is updated before merge() operation
     private short targetSchemaId = -1;
     private short validatedInputSchemaId = -1;
-    private PaddingRow targetPaddingRow;
 
     public AggregateRowMerger(
             TableConfig tableConfig, KvFormat kvFormat, SchemaGetter schemaGetter) {
@@ -140,8 +138,7 @@ public class AggregateRowMerger implements RowMerger {
                     null);
             validatedInputSchemaId = retractValue.schemaId;
         }
-        return retractFields(
-                contextCache, targetSchemaId, oldValue, retractValue, null, targetPaddingRow);
+        return retractFields(contextCache, targetSchemaId, oldValue, retractValue, null);
     }
 
     private static BinaryValue retractFields(
@@ -149,8 +146,7 @@ public class AggregateRowMerger implements RowMerger {
             short targetSchemaId,
             @Nullable BinaryValue oldValue,
             BinaryValue input,
-            @Nullable BitSet targetColumnIds,
-            PaddingRow targetPaddingRow) {
+            @Nullable BitSet targetColumnIds) {
         AggregationContext target = contextCache.getContext(targetSchemaId);
         AggregationContext inputContext = contextCache.getContext(input.schemaId);
         RowEncoder encoder = target.getRowEncoder();
@@ -170,11 +166,7 @@ public class AggregateRowMerger implements RowMerger {
         }
         // Aggregate nulls and zeros are values, not evidence that the key should be deleted.
         BinaryValue result = new BinaryValue(targetSchemaId, encoder.finishRow());
-        if (oldValue != null
-                && (oldValue.schemaId == targetSchemaId
-                        ? result.equals(oldValue)
-                        : target.rowsEqual(
-                                targetPaddingRow.replaceRow(oldValue.row), result.row))) {
+        if (oldValue != null && result.equals(oldValue)) {
             return oldValue;
         }
         return result;
@@ -191,7 +183,6 @@ public class AggregateRowMerger implements RowMerger {
         if (targetColumns == null) {
             if (this.targetSchemaId != latestSchemaId) {
                 validatedInputSchemaId = -1;
-                targetPaddingRow = new PaddingRow(latestSchema.getRowType().getFieldCount());
             }
             this.targetSchemaId = latestSchemaId;
             return this;
@@ -338,7 +329,6 @@ public class AggregateRowMerger implements RowMerger {
 
         private final boolean targetRequiresAggOnFirstWrite;
         private short validatedInputSchemaId = -1;
-        private final PaddingRow targetPaddingRow;
 
         // Cache target positions for other schemas used by first writes and delete operations
         private final Cache<Short, BitSet> targetPosBitSetCache;
@@ -355,7 +345,6 @@ public class AggregateRowMerger implements RowMerger {
             this.schemaGetter = schemaGetter;
             this.contextCache = contextCache;
             this.targetSchemaId = schemaId;
-            this.targetPaddingRow = new PaddingRow(schema.getRowType().getFieldCount());
 
             // Perform sanity check using the provided schema
             AggregationContext context = contextCache.getOrCreateContext(schemaId, schema);
@@ -411,12 +400,7 @@ public class AggregateRowMerger implements RowMerger {
                 validatedInputSchemaId = retractValue.schemaId;
             }
             return retractFields(
-                    contextCache,
-                    targetSchemaId,
-                    oldValue,
-                    retractValue,
-                    targetColumnIdBitSet,
-                    targetPaddingRow);
+                    contextCache, targetSchemaId, oldValue, retractValue, targetColumnIdBitSet);
         }
 
         @Override

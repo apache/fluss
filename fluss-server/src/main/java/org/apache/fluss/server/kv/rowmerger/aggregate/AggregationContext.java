@@ -28,7 +28,6 @@ import org.apache.fluss.row.encode.RowEncoder;
 import org.apache.fluss.server.kv.rowmerger.aggregate.factory.FieldAggregatorFactory;
 import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldAggregator;
 import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldIgnoreRetractAgg;
-import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldValueEquality;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.RowType;
 
@@ -36,7 +35,6 @@ import java.util.BitSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.function.BiPredicate;
 
 /**
  * Context for aggregation operations, containing field getters, aggregators, and encoder for a
@@ -56,7 +54,6 @@ public class AggregationContext {
     final RowEncoder rowEncoder;
     final int fieldCount;
     private final boolean requiresAggOnFirstWrite;
-    private BiPredicate<InternalRow, InternalRow> rowsEqual;
 
     /**
      * Mapping from column ID to field index in this schema. This is used for schema evolution to
@@ -117,14 +114,6 @@ public class AggregationContext {
 
     public InternalRow.FieldGetter[] getFieldGetters() {
         return fieldGetters;
-    }
-
-    /** Compares two row images exposed through this schema. */
-    public boolean rowsEqual(InternalRow left, InternalRow right) {
-        if (rowsEqual == null) {
-            rowsEqual = FieldValueEquality.rowEquality(rowType, fieldGetters);
-        }
-        return rowsEqual.test(left, right);
     }
 
     public FieldAggregator[] getAggregators() {

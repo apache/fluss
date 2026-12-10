@@ -19,24 +19,16 @@ package org.apache.fluss.flink.sink;
 
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
-import org.apache.fluss.client.lookup.Lookuper;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.scanner.log.ScanRecords;
-import org.apache.fluss.client.table.writer.UpsertWriter;
-import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.InvalidConfigException;
 import org.apache.fluss.flink.sink.shuffle.DistributionMode;
-import org.apache.fluss.metadata.AggFunctions;
 import org.apache.fluss.metadata.TableBucket;
-import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TablePath;
-import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
-import org.apache.fluss.server.log.LogTablet;
-import org.apache.fluss.server.log.WriterStateEntry;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.testutils.common.MultiVersionTest;
@@ -48,7 +40,6 @@ import org.apache.flink.core.execution.JobClient;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.table.api.EnvironmentSettings;
 import org.apache.flink.table.api.ExplainDetail;
-import org.apache.flink.table.api.StatementSet;
 import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.table.api.TableResult;
 import org.apache.flink.table.api.ValidationException;
@@ -1915,90 +1906,6 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
                                     .getSingletonRow()
                                     .getLong(1))
                     .isEqualTo(10L);
-        }
-    }
-
-    @Test
-    @MultiVersionTest
-    void testRetractWhenSchemaChangesDuringPlanning() throws Exception {
-        String target = tableNames.tableName("planning_target");
-        env.setParallelism(1);
-        tEnv.getConfig().set(ExecutionConfigOptions.TABLE_EXEC_RESOURCE_DEFAULT_PARALLELISM, 1);
-        tEnv.getConfig().set("table.exec.sink.upsert-materialize", "NONE");
-        tEnv.executeSql(
-                "CREATE TABLE "
-                        + target
-                        + " (k INT NOT NULL, amount INT NOT NULL, "
-                        + "PRIMARY KEY (k) NOT ENFORCED) WITH ('table.merge-engine' = 'aggregation', "
-                        + "'fields.amount.agg' = 'sum', 'bucket.num' = '1')");
-        TablePath path = TablePath.of(DEFAULT_DB, target);
-        Configuration seedConfig = FLUSS_CLUSTER_EXTENSION.getClientConfig();
-        seedConfig.set(ConfigOptions.CLIENT_WRITER_ENABLE_IDEMPOTENCE, false);
-        try (Connection connection = ConnectionFactory.createConnection(seedConfig)) {
-            tEnv.createTemporaryView(
-                    "changes",
-                    tEnv.fromChangelogStream(
-                            env.fromElements(
-                                            Row.ofKind(RowKind.INSERT, 2, 10),
-                                            Row.ofKind(RowKind.DELETE, 1, 3),
-                                            Row.ofKind(RowKind.DELETE, 1, 2),
-                                            Row.ofKind(RowKind.INSERT, 3, 4))
-                                    .returns(Types.ROW(Types.INT, Types.INT))
-                                    .setParallelism(1)));
-            StatementSet statements = tEnv.createStatementSet();
-            // Resolve the insert against the original schema before adding columns.
-            statements.addInsertSql(
-                    "INSERT INTO "
-                            + target
-                            + " /*+ OPTIONS('sink.enable-retract'='true', "
-                            + "'client.writer.batch-timeout'='1 min') */ SELECT f0, f1 FROM changes");
-            connection
-                    .getAdmin()
-                    .alterTable(
-                            path,
-                            Arrays.asList(
-                                    TableChange.addColumn(
-                                            "added",
-                                            org.apache.fluss.types.DataTypes.INT(),
-                                            null,
-                                            TableChange.ColumnPosition.last(),
-                                            AggFunctions.LAST_VALUE()),
-                                    TableChange.addColumn(
-                                            "cnt",
-                                            org.apache.fluss.types.DataTypes.BIGINT(),
-                                            null,
-                                            TableChange.ColumnPosition.last(),
-                                            AggFunctions.COUNT())),
-                            false)
-                    .get();
-            try (Table table = connection.getTable(path)) {
-                UpsertWriter seed = table.newUpsert().createWriter();
-                seed.upsert(GenericRow.of(1, 10, 41, null)).get();
-                seed.upsert(GenericRow.of(2, 20, 42, null)).get();
-
-                LogTablet log =
-                        FLUSS_CLUSTER_EXTENSION
-                                .waitAndGetLeaderReplica(
-                                        new TableBucket(table.getTableInfo().getTableId(), 0))
-                                .getLogTablet();
-                statements.execute().await(30, TimeUnit.SECONDS);
-
-                // Only the SQL writer is idempotent. Its initial sequence covers all four rows.
-                assertThat(log.activeWriters().values())
-                        .extracting(WriterStateEntry::lastBatchSequence)
-                        .containsExactly(0);
-
-                Lookuper lookuper = table.newLookup().createLookuper();
-                InternalRow retracted = lookuper.lookup(GenericRow.of(1)).get().getSingletonRow();
-                assertThat(retracted.getInt(1)).isEqualTo(5);
-                assertThat(retracted.getInt(2)).isEqualTo(41);
-                InternalRow upserted = lookuper.lookup(GenericRow.of(2)).get().getSingletonRow();
-                assertThat(upserted.getInt(1)).isEqualTo(30);
-                assertThat(upserted.isNullAt(2)).isTrue();
-                InternalRow inserted = lookuper.lookup(GenericRow.of(3)).get().getSingletonRow();
-                assertThat(inserted.getInt(1)).isEqualTo(4);
-                assertThat(inserted.isNullAt(3)).isTrue();
-            }
         }
     }
 

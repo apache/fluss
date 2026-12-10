@@ -28,10 +28,8 @@ import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.record.BinaryValue;
 import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.BinaryString;
-import org.apache.fluss.row.Decimal;
 import org.apache.fluss.row.GenericArray;
 import org.apache.fluss.row.GenericMap;
-import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalArray;
 import org.apache.fluss.row.InternalMap;
 import org.apache.fluss.row.columnar.ColumnarMap;
@@ -49,9 +47,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
-import org.junit.jupiter.params.provider.ValueSource;
 
-import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -74,41 +70,6 @@ class FieldCollectionAggregatorTest {
                         new FieldCollectAgg(DataTypes.ARRAY(DataTypes.INT()), false)
                                 .retract(accumulated, GenericArray.of(3));
         assertThat(result.toIntArray()).containsExactly(1, 2);
-    }
-
-    @ParameterizedTest
-    @EnumSource(KvFormat.class)
-    void testMergeMapRetractMatchesReorderedMapKey(KvFormat format) {
-        MapType type =
-                DataTypes.MAP(DataTypes.MAP(DataTypes.INT(), DataTypes.INT()), DataTypes.INT());
-        Schema schema = schema(type, AggFunctions.MERGE_MAP());
-        AggregateRowMerger merger = merger(schema, format);
-        InternalMap key = new ColumnarMap(GenericArray.of(1, 2), GenericArray.of(10, 20));
-        InternalMap reordered = new ColumnarMap(GenericArray.of(2, 1), GenericArray.of(20, 10));
-        BinaryValue stored = merger.merge(null, value(schema, format, GenericMap.of(key, 123)));
-        BinaryValue result =
-                merger.retract(stored, value(schema, format, GenericMap.of(reordered, 123)));
-        assertThat(result.row.getMap(1).size()).isZero();
-    }
-
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testMergeMapRetractCannotMatchTheSameNestedEntryTwice(boolean arrayKeys) {
-        DataType keyType = arrayKeys ? DataTypes.ARRAY(DataTypes.INT()) : DataTypes.INT();
-        MapType nestedType = DataTypes.MAP(keyType, DataTypes.INT());
-        Schema schema =
-                schema(DataTypes.MAP(nestedType, DataTypes.INT()), AggFunctions.MERGE_MAP());
-        KvFormat format = KvFormat.COMPACTED;
-        AggregateRowMerger merger = merger(schema, format);
-        Object one = arrayKeys ? GenericArray.of(1) : 1;
-        Object two = arrayKeys ? GenericArray.of(2) : 2;
-        InternalMap repeated = new ColumnarMap(GenericArray.of(one, one), GenericArray.of(10, 10));
-        InternalMap distinct = new ColumnarMap(GenericArray.of(one, two), GenericArray.of(10, 20));
-        BinaryValue a = value(schema, format, GenericMap.of(repeated, 123));
-        BinaryValue b = value(schema, format, GenericMap.of(distinct, 123));
-
-        assertThat(merger.retract(a, b).row.getMap(1).size()).isOne();
-        assertThat(merger.retract(b, a).row.getMap(1).size()).isOne();
     }
 
     @ParameterizedTest
@@ -175,7 +136,7 @@ class FieldCollectionAggregatorTest {
 
     @ParameterizedTest(name = "{0}, distinct={1}, retract element={2}")
     @MethodSource("collectElements")
-    void testCollectRetractMatchesGenericAndBinaryElements(
+    void testCollectRetractMatchesScalarAndBinaryElements(
             KvFormat format,
             boolean distinct,
             DataType elementType,
@@ -191,41 +152,6 @@ class FieldCollectionAggregatorTest {
                         aggregator.retract(
                                 GenericArray.of(second, first, first, null, third, null), encoded);
         assertCollectedValues(result, elementType, second, third, null);
-    }
-
-    @ParameterizedTest
-    @EnumSource(KvFormat.class)
-    void testCollectRetractMatchesDecimalsWithDifferentScales(KvFormat format) {
-        DataType elementType = DataTypes.DECIMAL(10, 2);
-        Schema schema = schema(DataTypes.ARRAY(elementType), AggFunctions.COLLECT(false));
-        Decimal accumulated = Decimal.fromBigDecimal(new BigDecimal("1.0"), 10, 1);
-        Decimal removed = Decimal.fromBigDecimal(new BigDecimal("1.00"), 10, 2);
-        InternalArray retract = value(schema, format, GenericArray.of(removed)).row.getArray(1);
-        InternalArray result =
-                (InternalArray)
-                        new FieldCollectAgg(DataTypes.ARRAY(elementType), false)
-                                .retract(GenericArray.of(accumulated), retract);
-        assertThat(result.size()).isZero();
-    }
-
-    @ParameterizedTest
-    @MethodSource("collectModes")
-    void testCollectRetractMatchesMapContentsRegardlessOfEntryOrder(
-            KvFormat format, boolean distinct) {
-        MapType elementType = DataTypes.MAP(DataTypes.INT(), DataTypes.BYTES());
-        Schema schema = schema(DataTypes.ARRAY(elementType), AggFunctions.COLLECT(distinct));
-        InternalMap left =
-                new ColumnarMap(
-                        GenericArray.of(1, 2), GenericArray.of(new byte[] {3}, new byte[] {4, 5}));
-        InternalMap right =
-                new ColumnarMap(
-                        GenericArray.of(2, 1), GenericArray.of(new byte[] {4, 5}, new byte[] {3}));
-        InternalArray retract = value(schema, format, GenericArray.of(right)).row.getArray(1);
-        InternalArray result =
-                (InternalArray)
-                        new FieldCollectAgg(DataTypes.ARRAY(elementType), distinct)
-                                .retract(GenericArray.of(left), retract);
-        assertThat(result.size()).isZero();
     }
 
     @ParameterizedTest
@@ -358,24 +284,6 @@ class FieldCollectionAggregatorTest {
                                 new byte[] {2, 3},
                                 new byte[] {4},
                                 new byte[] {1, 4, 5}));
-                cases.add(
-                        Arguments.of(
-                                format,
-                                distinct,
-                                DataTypes.ARRAY(DataTypes.INT()),
-                                GenericArray.of(1, null),
-                                GenericArray.of(1, 3),
-                                GenericArray.of(1, 4)));
-                cases.add(
-                        Arguments.of(
-                                format,
-                                distinct,
-                                DataTypes.ROW(
-                                        DataTypes.FIELD("id", DataTypes.INT()),
-                                        DataTypes.FIELD("name", DataTypes.STRING())),
-                                GenericRow.of(1, BinaryString.fromString("a")),
-                                GenericRow.of(1, BinaryString.fromString("b")),
-                                GenericRow.of(1, BinaryString.fromString("c"))));
             }
         }
         return cases.build();

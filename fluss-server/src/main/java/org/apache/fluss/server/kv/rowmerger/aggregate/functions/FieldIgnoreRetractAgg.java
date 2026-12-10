@@ -21,6 +21,8 @@ package org.apache.fluss.server.kv.rowmerger.aggregate.functions;
  * Software Foundation (ASF) under the Apache License, Version 2.0. See the NOTICE file distributed with this work for
  * additional information regarding copyright ownership. */
 
+import org.apache.fluss.types.DataType;
+
 /** Preserves a field on retract while retaining its configured forward aggregation behavior. */
 public final class FieldIgnoreRetractAgg extends FieldAggregator {
 
@@ -55,9 +57,7 @@ public final class FieldIgnoreRetractAgg extends FieldAggregator {
     }
 
     @Override
-    public boolean supportsRetract() {
-        return true;
-    }
+    public void validateRetract(String columnName, DataType targetType, DataType inputType) {}
 
     @Override
     public void reset() {

@@ -20,8 +20,6 @@ package org.apache.fluss.flink.sink.writer;
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.Admin;
-import org.apache.fluss.client.table.Table;
-import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.NetworkException;
@@ -29,14 +27,11 @@ import org.apache.fluss.flink.row.OperationType;
 import org.apache.fluss.flink.sink.serializer.RowDataSerializationSchema;
 import org.apache.fluss.flink.utils.FlinkConversions;
 import org.apache.fluss.flink.utils.FlinkTestBase;
-import org.apache.fluss.metadata.AggFunctions;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
-import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
-import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.types.DataTypes;
 
@@ -54,7 +49,6 @@ import org.apache.flink.table.types.logical.CharType;
 import org.apache.flink.table.types.logical.IntType;
 import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.RowType;
-import org.apache.flink.types.RowKind;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -183,82 +177,11 @@ public class FlinkSinkWriterTest extends FlinkTestBase {
                         null,
                         context.getMailboxExecutor(),
                         new RowDataSerializationSchema(false, false),
-                        null);
+                        null,
+                        false);
         assertThatThrownBy(() -> writer.writeRow(OperationType.RETRACT, row(1)))
                 .isInstanceOf(UnsupportedOperationException.class)
                 .hasMessageContaining("sink.enable-retract");
-    }
-
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testRetractPreservesAbsentColumnsAfterSchemaEvolution(boolean newPlan) throws Exception {
-        admin.createDatabase(DEFAULT_SINK_DB, DatabaseDescriptor.EMPTY, true).get();
-        createTable(
-                sinkTablePath,
-                TableDescriptor.builder()
-                        .schema(
-                                Schema.newBuilder()
-                                        .column("id", DataTypes.INT())
-                                        .column("total", DataTypes.BIGINT(), AggFunctions.SUM())
-                                        .column("other", DataTypes.INT())
-                                        .primaryKey("id")
-                                        .build())
-                        .property("table.merge-engine", "aggregation")
-                        .build());
-        TableInfo oldTable = admin.getTableInfo(sinkTablePath).get();
-        admin.alterTable(
-                        sinkTablePath,
-                        Collections.singletonList(
-                                TableChange.addColumn(
-                                        "last",
-                                        DataTypes.INT(),
-                                        null,
-                                        TableChange.ColumnPosition.last(),
-                                        AggFunctions.LAST_VALUE())),
-                        false)
-                .get();
-        TableInfo planTable = newPlan ? admin.getTableInfo(sinkTablePath).get() : oldTable;
-        RowType planType = FlinkConversions.toFlinkRowType(planTable.getRowType());
-        MockWriterInitContext context =
-                new MockWriterInitContext(new InterceptingOperatorMetricGroup());
-        try (Table table = conn.getTable(sinkTablePath);
-                UpsertSinkWriter<RowData> writer =
-                        new UpsertSinkWriter<>(
-                                sinkTablePath,
-                                FLUSS_CLUSTER_EXTENSION.getClientConfig(),
-                                planType,
-                                newPlan ? null : new int[] {0, 1},
-                                context.getMailboxExecutor(),
-                                RowDataSerializationSchema.forRetract(false),
-                                null,
-                                true)) {
-            UpsertWriter seed = table.newUpsert().createWriter();
-            seed.upsert(row(1, 100L, 21, 9)).get();
-            writer.initialize(context.metricGroup());
-            writer.write(
-                    newPlan
-                            ? GenericRowData.ofKind(RowKind.UPDATE_BEFORE, 1, 30L, null, null)
-                            : GenericRowData.ofKind(RowKind.UPDATE_BEFORE, 1, 30L, null),
-                    new MockSinkWriterContext());
-            writer.flush(false);
-            InternalRow actual =
-                    table.newLookup().createLookuper().lookup(row(1)).get().getSingletonRow();
-            assertThat(actual.getLong(1)).isEqualTo(70L);
-            assertThat(actual.getInt(2)).isEqualTo(21);
-            if (newPlan) {
-                assertThat(actual.isNullAt(3)).isTrue();
-            } else {
-                assertThat(actual.getInt(3)).isEqualTo(9);
-                writer.write(
-                        GenericRowData.ofKind(RowKind.UPDATE_AFTER, 1, 15L, null),
-                        new MockSinkWriterContext());
-                writer.flush(false);
-                actual = table.newLookup().createLookuper().lookup(row(1)).get().getSingletonRow();
-                assertThat(actual.getLong(1)).isEqualTo(85L);
-                assertThat(actual.getInt(2)).isEqualTo(21);
-                assertThat(actual.getInt(3)).isEqualTo(9);
-            }
-        }
     }
 
     @Test

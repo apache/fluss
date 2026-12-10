@@ -28,8 +28,6 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.flink.sink.serializer.RowDataSerializationSchema;
 import org.apache.fluss.flink.sink.testutils.CountingSource;
 import org.apache.fluss.flink.sink.testutils.FailingCountingSource;
-import org.apache.fluss.metadata.AggFunctions;
-import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
@@ -71,7 +69,6 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.time.Duration;
-import java.util.Collections;
 import java.util.concurrent.TimeUnit;
 
 import static org.apache.fluss.flink.FlinkConnectorOptions.BOOTSTRAP_SERVERS;
@@ -302,13 +299,13 @@ abstract class UndoRecoveryITCase {
 
     @Test
     @MultiVersionTest
-    void testRetractAfterSchemaEvolutionAndFailover() throws Exception {
+    void testRetractAfterFailover() throws Exception {
         TestTableNames names = new TestTableNames();
-        String source = names.tableName("schema_recovery_source");
-        String target = names.tableName("schema_recovery_target");
+        String source = names.tableName("retract_recovery_source");
+        String target = names.tableName("retract_recovery_target");
         TablePath sourcePath = TablePath.of(DEFAULT_DB, source);
         TablePath targetPath = TablePath.of(DEFAULT_DB, target);
-        File failMarker = new File(failureMarkerDir, "schema-recovery");
+        File failMarker = new File(failureMarkerDir, "retract-recovery");
         StreamTableEnvironment tEnv = initTableEnvironment(null, true);
         tEnv.getConfig().set("table.exec.sink.upsert-materialize", "NONE");
         tEnv.createTemporarySystemFunction("fail_on_key_once", new FailOnKeyOnce(failMarker));
@@ -335,57 +332,21 @@ abstract class UndoRecoveryITCase {
             writer.upsert(row(1L, 30L)).get();
             retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 1L)).isEqualTo(30L));
             waitForCheckpoint(job.getJobID());
-            int oldSchemaId = admin.getTableInfo(targetPath).get().getSchemaId();
-            admin.alterTable(
-                            targetPath,
-                            Collections.singletonList(
-                                    TableChange.addColumn(
-                                            "tag",
-                                            org.apache.fluss.types.DataTypes.BIGINT(),
-                                            null,
-                                            TableChange.ColumnPosition.last(),
-                                            AggFunctions.LAST_VALUE())),
-                            false)
-                    .get();
-            assertThat(admin.getTableInfo(targetPath).get().getSchemaId())
-                    .isGreaterThan(oldSchemaId);
 
-            try (Table evolvedTarget = conn.getTable(targetPath)) {
-                UpsertWriter seed = evolvedTarget.newUpsert().createWriter();
-                seed.upsert(row(3L, 0L, 42L)).get();
-                writer.upsert(row(3L, 7L)).get();
-                Lookuper lookuper = evolvedTarget.newLookup().createLookuper();
-                retry(
-                        DEFAULT_TIMEOUT,
-                        () -> {
-                            InternalRow result = lookuper.lookup(row(3L)).get().getSingletonRow();
-                            assertThat(result.getLong(1)).isEqualTo(7L);
-                            assertThat(result.isNullAt(2)).isTrue();
-                        });
+            writer.upsert(row(3L, 7L)).get();
+            retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 3L)).isEqualTo(7L));
+            writer.upsert(row(99L, 1L)).get();
+            retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 99L)).isEqualTo(1L));
+            assertThat(failMarker).exists();
 
-                writer.upsert(row(99L, 1L)).get();
-                retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 99L)).isEqualTo(1L));
-                assertThat(failMarker).exists();
-
-                // Give the new column a value before retracting with the restored plan.
-                seed.upsert(row(3L, 0L, 42L)).get();
-                writer.delete(row(3L, null)).get();
-                writer.upsert(row(2L, 15L)).get();
-                retry(DEFAULT_TIMEOUT, () -> assertSumAndTag(lookuper, 3L, 0L, 42L));
-                retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 2L)).isEqualTo(15L));
-            }
+            writer.delete(row(3L, null)).get();
+            writer.upsert(row(2L, 15L)).get();
+            retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 3L)).isZero());
+            retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 2L)).isEqualTo(15L));
         } finally {
             job.cancel().get();
             waitForJobTermination(job, DEFAULT_TIMEOUT);
         }
-    }
-
-    private static void assertSumAndTag(Lookuper lookuper, long key, long sum, long tag)
-            throws Exception {
-        InternalRow result = lookuper.lookup(row(key)).get().getSingletonRow();
-        assertThat(result.getLong(1)).isEqualTo(sum);
-        assertThat(result.isNullAt(2)).isFalse();
-        assertThat(result.getLong(2)).isEqualTo(tag);
     }
 
     /** Injects a single task failure after the test submits the marker key. */
@@ -399,8 +360,7 @@ abstract class UndoRecoveryITCase {
         public boolean eval(long key) throws IOException {
             if (key == 99L && !Files.exists(Paths.get(markerPath))) {
                 Files.createFile(Paths.get(markerPath));
-                throw new IllegalStateException(
-                        "Injected failure after adding an aggregation column");
+                throw new IllegalStateException("Injected failure after checkpoint");
             }
             return true;
         }

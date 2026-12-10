@@ -81,17 +81,10 @@ public abstract class FieldAggregator implements Serializable {
                         this.getClass().getSimpleName()));
     }
 
-    /** Returns whether this aggregator supports retract operations. */
-    public boolean supportsRetract() {
-        return false;
-    }
-
     /** Validates whether this field may participate in a retract. */
     public void validateRetract(String columnName, DataType targetType, DataType inputType) {
-        if (!supportsRetract()) {
-            throw new InvalidKvMutationException(
-                    String.format("Column '%s' does not support RETRACT.", columnName));
-        }
+        throw new InvalidKvMutationException(
+                String.format("Column '%s' does not support RETRACT.", columnName));
     }
 
     /** Resets the aggregator to a clean start state. */
