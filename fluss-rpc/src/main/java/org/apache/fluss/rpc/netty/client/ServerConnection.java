@@ -33,15 +33,19 @@ import org.apache.fluss.rpc.messages.ApiVersionsRequest;
 import org.apache.fluss.rpc.messages.ApiVersionsResponse;
 import org.apache.fluss.rpc.messages.AuthenticateRequest;
 import org.apache.fluss.rpc.messages.AuthenticateResponse;
+import org.apache.fluss.rpc.messages.FetchLogRequest;
+import org.apache.fluss.rpc.messages.PrefixLookupRequest;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
 import org.apache.fluss.rpc.messages.PutKvRequest;
 import org.apache.fluss.rpc.messages.UpdateMetadataRequest;
 import org.apache.fluss.rpc.metrics.ClientMetricGroup;
 import org.apache.fluss.rpc.metrics.ConnectionMetrics;
 import org.apache.fluss.rpc.netty.ssl.SslContextFactory;
+import org.apache.fluss.rpc.netty.ssl.SslHandshakeListener;
 import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.ApiManager;
 import org.apache.fluss.rpc.protocol.ApiMethod;
+import org.apache.fluss.rpc.protocol.FetchLogRequestCompat;
 import org.apache.fluss.rpc.protocol.MessageCodec;
 import org.apache.fluss.rpc.protocol.UpdateMetadataRequestCompat;
 import org.apache.fluss.security.auth.ClientAuthenticator;
@@ -76,6 +80,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
+import java.util.function.Supplier;
 
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasHistoricalProduce;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasHistoricalPut;
@@ -88,6 +93,7 @@ final class ServerConnection {
     private static final short HISTORICAL_PRODUCE_LOG_MIN_VERSION = 1;
     private static final short HISTORICAL_PUT_KV_MIN_VERSION = 3;
     private static final short ALTER_BUCKET_COUNT_MIN_VERSION = 1;
+    private static final short BOUNDED_PREFIX_LOOKUP_MIN_VERSION = 2;
 
     private final ServerNode node;
 
@@ -97,7 +103,8 @@ final class ServerConnection {
     private final ConnectionMetrics connectionMetrics;
     private final ClientAuthenticator authenticator;
     private final ExponentialBackoff backoff;
-    @Nullable private final SslContext sslContext;
+    @Nullable private final Supplier<SslContext> sslContextSupplier;
+    @Nullable private final SslHandshakeListener handshakeListener;
     @Nullable private final String endpointIdentificationAlgorithm;
     private final Object lock = new Object();
 
@@ -132,7 +139,8 @@ final class ServerConnection {
             ServerNode node,
             ClientMetricGroup clientMetricGroup,
             ClientAuthenticator authenticator,
-            @Nullable SslContext sslContext,
+            @Nullable Supplier<SslContext> sslContextSupplier,
+            @Nullable SslHandshakeListener handshakeListener,
             @Nullable String endpointIdentificationAlgorithm,
             BiConsumer<ServerConnection, Throwable> closeCallback) {
         this.node = node;
@@ -142,7 +150,8 @@ final class ServerConnection {
                         node.uid() + "@" + node.host() + ":" + node.port());
         this.authenticator = authenticator;
         this.backoff = new ExponentialBackoff(100L, 2, 5000L, 0.2);
-        this.sslContext = sslContext;
+        this.sslContextSupplier = sslContextSupplier;
+        this.handshakeListener = handshakeListener;
         this.endpointIdentificationAlgorithm = endpointIdentificationAlgorithm;
         whenClose(closeCallback);
 
@@ -294,13 +303,15 @@ final class ServerConnection {
                 LOG.debug("Established connection to server {}.", node);
                 channel = future.channel();
                 channel.pipeline()
-                        .addLast("handler", new NettyClientHandler(new ResponseCallback()));
-                if (sslContext != null) {
+                        .addLast(
+                                "handler",
+                                new NettyClientHandler(new ResponseCallback(), handshakeListener));
+                if (sslContextSupplier != null) {
                     SslHandler sslHandler;
                     try {
                         sslHandler =
                                 SslContextFactory.createClientSslHandler(
-                                        sslContext,
+                                        sslContextSupplier.get(),
                                         channel.alloc(),
                                         node.host(),
                                         node.port(),
@@ -379,6 +390,11 @@ final class ServerConnection {
                 try {
                     version = serverApiVersions.highestAvailableVersion(apiKey);
                     validateVersionCompatibility(apiKey, version, rawRequest);
+                    if (apiKey == ApiKeys.FETCH_LOG) {
+                        rawRequest =
+                                FetchLogRequestCompat.forVersion(
+                                        (FetchLogRequest) rawRequest, version);
+                    }
                     if (apiKey == ApiKeys.UPDATE_METADATA && version == 0) {
                         rawRequest =
                                 UpdateMetadataRequestCompat.toVersion0(
@@ -450,6 +466,19 @@ final class ServerConnection {
 
     @VisibleForTesting
     void validateVersionCompatibility(ApiKeys apiKey, short version, ApiMessage rawRequest) {
+        if (apiKey == ApiKeys.PREFIX_LOOKUP
+                && version < BOUNDED_PREFIX_LOOKUP_MIN_VERSION
+                && ((PrefixLookupRequest) rawRequest).hasMaxCandidates()) {
+            throw new UnsupportedVersionException(
+                    "Bounded prefix lookups require PREFIX_LOOKUP version "
+                            + BOUNDED_PREFIX_LOOKUP_MIN_VERSION
+                            + " or newer, but server "
+                            + node
+                            + " negotiated version "
+                            + version
+                            + '.');
+        }
+
         if (apiKey == ApiKeys.PRODUCE_LOG && version < HISTORICAL_PRODUCE_LOG_MIN_VERSION) {
             ProduceLogRequest produceLogRequest = (ProduceLogRequest) rawRequest;
             if (hasHistoricalProduce(produceLogRequest)) {

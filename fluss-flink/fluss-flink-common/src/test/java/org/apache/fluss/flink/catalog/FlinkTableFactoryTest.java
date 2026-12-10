@@ -29,6 +29,7 @@ import org.apache.fluss.flink.source.FlinkTableSource;
 import org.apache.fluss.flink.source.lookup.FlinkAsyncLookupFunction;
 import org.apache.fluss.flink.source.lookup.FlinkFullCacheLookupFunction;
 import org.apache.fluss.flink.source.lookup.FlinkLookupFunction;
+import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.testutils.common.MultiVersionTest;
 
 import org.apache.flink.api.common.RuntimeExecutionMode;
@@ -48,6 +49,7 @@ import org.apache.flink.table.connector.sink.DynamicTableSink;
 import org.apache.flink.table.connector.source.DynamicTableSource;
 import org.apache.flink.table.connector.source.LookupTableSource;
 import org.apache.flink.table.connector.source.ScanTableSource;
+import org.apache.flink.table.connector.source.SourceProvider;
 import org.apache.flink.table.connector.source.lookup.AsyncLookupFunctionProvider;
 import org.apache.flink.table.connector.source.lookup.LookupFunctionProvider;
 import org.apache.flink.table.connector.source.lookup.cache.DefaultLookupCache;
@@ -57,6 +59,8 @@ import org.apache.flink.table.functions.AsyncLookupFunction;
 import org.apache.flink.table.functions.LookupFunction;
 import org.apache.flink.table.runtime.connector.source.LookupRuntimeProviderContext;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
 import java.util.Arrays;
@@ -93,22 +97,75 @@ abstract class FlinkTableFactoryTest {
     public static final ObjectIdentifier BUCKETS_TABLE_IDENTIFIER =
             ObjectIdentifier.of("default", "default", "t1" + FlinkCatalog.BUCKETS_TABLE_SUFFIX);
 
+    private static final ObjectIdentifier STREAM_TABLE_IDENTIFIER =
+            ObjectIdentifier.of("default", "default", "t1$stream");
+
     @Test
     void testResolveToLakeObjectName() {
-        assertThat(FlinkCatalog.isVirtualTableName("fluss_table$buckets")).isTrue();
-        assertThat(FlinkCatalog.isVirtualTableName("fluss_table$lake$buckets")).isFalse();
-        assertThat(FlinkCatalog.resolveToLakeObjectName(null, "fluss_table$lake"))
-                .isEqualTo("fluss_table");
-        assertThat(FlinkCatalog.resolveToLakeObjectName(null, "fluss_table$lake$snapshots"))
-                .isEqualTo("fluss_table$snapshots");
-        assertThat(FlinkCatalog.resolveToLakeObjectName("custom_lake_table", "fluss_table$lake"))
-                .isEqualTo("custom_lake_table");
         assertThat(
                         FlinkCatalog.resolveToLakeObjectName(
-                                "custom_lake_table", "fluss_table$lake$snapshots"))
-                .isEqualTo("custom_lake_table$snapshots");
-        assertThat(FlinkCatalog.resolveToLakeObjectName("custom_lake_table", "fluss_table"))
+                                null, "fluss_table$lake", DataLakeFormat.PAIMON, null))
                 .isEqualTo("fluss_table");
+        assertThat(
+                        FlinkCatalog.resolveToLakeObjectName(
+                                "custom_lake_table",
+                                "fluss_table$lake$snapshots",
+                                DataLakeFormat.PAIMON,
+                                null))
+                .isEqualTo("custom_lake_table$snapshots");
+        assertThat(FlinkCatalog.isVirtualTableName("fluss_table$buckets")).isTrue();
+        assertThat(FlinkCatalog.isVirtualTableName("fluss_table$lake$buckets")).isFalse();
+        assertThat(
+                        FlinkCatalog.resolveToLakeObjectName(
+                                null, "fluss_table$lake", DataLakeFormat.PAIMON, "main"))
+                .isEqualTo("fluss_table$branch_main");
+        assertThat(
+                        FlinkCatalog.resolveToLakeObjectName(
+                                null, "fluss_table$lake$snapshots", DataLakeFormat.PAIMON, "main"))
+                .isEqualTo("fluss_table$branch_main$snapshots");
+        assertThat(
+                        FlinkCatalog.resolveToLakeObjectName(
+                                "custom_lake_table",
+                                "fluss_table$lake",
+                                DataLakeFormat.PAIMON,
+                                "main"))
+                .isEqualTo("custom_lake_table$branch_main");
+        assertThat(
+                        FlinkCatalog.resolveToLakeObjectName(
+                                "custom_lake_table",
+                                "fluss_table$lake$snapshots",
+                                DataLakeFormat.PAIMON,
+                                "main"))
+                .isEqualTo("custom_lake_table$branch_main$snapshots");
+        assertThat(
+                        FlinkCatalog.resolveToLakeObjectName(
+                                "custom_lake_table", "fluss_table", DataLakeFormat.PAIMON, "main"))
+                .isEqualTo("fluss_table");
+        assertThat(
+                        FlinkCatalog.resolveToLakeObjectName(
+                                null, "fluss_table$lake$snapshots", DataLakeFormat.PAIMON, "rt"))
+                .isEqualTo("fluss_table$branch_rt$snapshots");
+    }
+
+    @Test
+    void testResolveToIcebergObjectName() {
+        assertThat(
+                        FlinkCatalog.resolveToLakeObjectName(
+                                "custom_lake_table",
+                                "fluss_table$lake$snapshots",
+                                DataLakeFormat.ICEBERG,
+                                null))
+                .isEqualTo("custom_lake_table$snapshots");
+        // The Paimon branch suffix must never be sent to an Iceberg catalog.
+        assertThatThrownBy(
+                        () ->
+                                FlinkCatalog.resolveToLakeObjectName(
+                                        "custom_lake_table",
+                                        "fluss_table$lake",
+                                        DataLakeFormat.ICEBERG,
+                                        "rt"))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining(ConfigOptions.TABLE_DATALAKE_BRANCH.key(), "iceberg");
     }
 
     @Test
@@ -123,12 +180,23 @@ abstract class FlinkTableFactoryTest {
                 ObjectIdentifier.of("catalog", "fluss_db", "fluss_table$lake$snapshots");
         assertThat(
                         FlinkTableFactory.resolveToLakeIdentifier(
-                                flinkIdentifier, Collections.emptyMap()))
+                                flinkIdentifier, Collections.emptyMap(), DataLakeFormat.PAIMON))
                 .isEqualTo(ObjectIdentifier.of("catalog", "fluss_db", "fluss_table$snapshots"));
-        assertThat(FlinkTableFactory.resolveToLakeIdentifier(flinkIdentifier, lakeTableOptions))
+        assertThat(
+                        FlinkTableFactory.resolveToLakeIdentifier(
+                                flinkIdentifier, lakeTableOptions, DataLakeFormat.PAIMON))
                 .isEqualTo(
                         ObjectIdentifier.of(
                                 "catalog", "custom_lake_db", "custom_lake_table$snapshots"));
+        lakeTableOptions.put("fluss." + ConfigOptions.TABLE_DATALAKE_BRANCH.key(), "rt");
+        assertThat(
+                        FlinkTableFactory.resolveToLakeIdentifier(
+                                flinkIdentifier, lakeTableOptions, DataLakeFormat.PAIMON))
+                .isEqualTo(
+                        ObjectIdentifier.of(
+                                "catalog",
+                                "custom_lake_db",
+                                "custom_lake_table$branch_rt$snapshots"));
     }
 
     @Test
@@ -151,6 +219,12 @@ abstract class FlinkTableFactoryTest {
         createTableSource(schema, scanModeProperties);
         scanModeProperties.put(
                 FlinkConnectorOptions.SCAN_STARTUP_TIMESTAMP.key(), "2023-12-09 23:09:12");
+        createTableSource(schema, scanModeProperties);
+        scanModeProperties.put(FlinkConnectorOptions.SCAN_STARTUP_MODE.key(), "group-offsets");
+        assertThatThrownBy(() -> createTableSource(schema, scanModeProperties))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining(ConfigOptions.CLIENT_CONSUMER_GROUP_ID.key());
+        scanModeProperties.put(ConfigOptions.CLIENT_CONSUMER_GROUP_ID.key(), "test-group");
         createTableSource(schema, scanModeProperties);
 
         // test scan bounded mode options
@@ -202,6 +276,48 @@ abstract class FlinkTableFactoryTest {
 
         // test partition key
         assertThat(tableSource.getPrimaryKeyIndexes()).isEqualTo(new int[] {0, 2});
+    }
+
+    @Test
+    void testCommitOffsetOnCheckpointOption() {
+        assertThat(FlinkConnectorOptions.SCAN_COMMIT_OFFSET_ON_CHECKPOINT.key())
+                .isEqualTo("scan.commit-offset-on-checkpoint");
+        assertThat(createFlinkTableFactory().optionalOptions())
+                .contains(FlinkConnectorOptions.SCAN_COMMIT_OFFSET_ON_CHECKPOINT);
+
+        Map<String, String> properties = getBasicOptions();
+        assertThat(createTableSource(createBasicSchema(), properties))
+                .isInstanceOf(FlinkTableSource.class);
+
+        properties.put(ConfigOptions.CLIENT_CONSUMER_GROUP_ID.key(), "test-group");
+        assertThat(createTableSource(createBasicSchema(), properties))
+                .isInstanceOf(FlinkTableSource.class);
+
+        properties.put(FlinkConnectorOptions.SCAN_COMMIT_OFFSET_ON_CHECKPOINT.key(), "false");
+        assertThat(createTableSource(createBasicSchema(), properties))
+                .isInstanceOf(FlinkTableSource.class);
+
+        properties.remove(ConfigOptions.CLIENT_CONSUMER_GROUP_ID.key());
+        properties.put(FlinkConnectorOptions.SCAN_COMMIT_OFFSET_ON_CHECKPOINT.key(), "true");
+        assertThatThrownBy(() -> createTableSource(createBasicSchema(), properties))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining(FlinkConnectorOptions.SCAN_COMMIT_OFFSET_ON_CHECKPOINT.key())
+                .hasMessageContaining(ConfigOptions.CLIENT_CONSUMER_GROUP_ID.key());
+
+        properties.put(ConfigOptions.CLIENT_CONSUMER_GROUP_ID.key(), "  ");
+        assertThatThrownBy(() -> createTableSource(createBasicSchema(), properties))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining(ConfigOptions.CLIENT_CONSUMER_GROUP_ID.key());
+
+        properties.put(ConfigOptions.CLIENT_CONSUMER_GROUP_ID.key(), "bad group");
+        assertThatThrownBy(() -> createTableSource(createBasicSchema(), properties))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining(ConfigOptions.CLIENT_CONSUMER_GROUP_ID.key())
+                .hasMessageContaining("ASCII letters");
+
+        properties.put(ConfigOptions.CLIENT_CONSUMER_GROUP_ID.key(), "test-group");
+        assertThat(createTableSource(createBasicSchema(), properties))
+                .isInstanceOf(FlinkTableSource.class);
     }
 
     @Test
@@ -560,6 +676,27 @@ abstract class FlinkTableFactoryTest {
     }
 
     @Test
+    void testStreamReadSuffix() {
+        assertThat(FlinkCatalog.isStreamTableName("fluss_table$stream")).isTrue();
+        assertThat(FlinkCatalog.isVirtualTableName("fluss_table$stream")).isFalse();
+        assertThat(FlinkCatalog.isStreamTableName("fluss_table$lake$stream")).isFalse();
+        assertThat(FlinkCatalog.isVirtualTableName("fluss_table$lake$stream")).isFalse();
+        assertThat(FlinkCatalog.isStreamTableName("fluss_table")).isFalse();
+    }
+
+    @Test
+    void testStreamTableSinkIsRejected() {
+        assertThatThrownBy(
+                        () ->
+                                createTableSink(
+                                        STREAM_TABLE_IDENTIFIER,
+                                        createBasicSchema(),
+                                        getBasicOptions()))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("read-only $stream table");
+    }
+
+    @Test
     void testVirtualTableSinkIsRejected() {
         assertThatThrownBy(
                         () ->
@@ -569,6 +706,86 @@ abstract class FlinkTableFactoryTest {
                                         getBasicOptions()))
                 .isInstanceOf(UnsupportedOperationException.class)
                 .hasMessageContaining("read-only virtual table");
+    }
+
+    @Test
+    void testStreamSourceDoesNotLoadLakePlugin() {
+        Map<String, String> properties = getBasicOptionsWithBucketKey();
+        properties.put("table.datalake.enabled", "true");
+        properties.put("table.datalake.format", "paimon");
+        properties.put("table.datalake.paimon.warehouse", "file:///tmp/fluss-test-warehouse");
+        Configuration configuration = new Configuration();
+        configuration.set(ExecutionOptions.RUNTIME_MODE, RuntimeExecutionMode.BATCH);
+        FlinkTableSource original =
+                (FlinkTableSource)
+                        createTableSource(
+                                STREAM_TABLE_IDENTIFIER,
+                                createBasicSchema(),
+                                properties,
+                                Collections.emptyMap(),
+                                configuration);
+        FlinkTableSource source = (FlinkTableSource) original.copy();
+        // A scan provider needs no ScanContext unless it executes a planner-side pushdown.
+        assertThat(source.getScanRuntimeProvider(null)).isInstanceOf(SourceProvider.class);
+        assertThat(((SourceProvider) source.getScanRuntimeProvider(null)).createSource())
+                .isNotNull();
+
+        properties.put("lookup.insert-if-not-exists", "true");
+        assertThatThrownBy(
+                        () ->
+                                createTableSource(
+                                        STREAM_TABLE_IDENTIFIER,
+                                        createBasicSchema(),
+                                        properties,
+                                        Collections.emptyMap(),
+                                        configuration))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("read-only $stream");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testStreamLookupAcceptsHistoricalPartitionOption(boolean async) {
+        Map<String, String> properties = getBasicOptionsWithBucketKey();
+        properties.put("table.datalake.enabled", "true");
+        properties.put("table.datalake.format", "paimon");
+        properties.put(ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED.key(), "true");
+        properties.put(FlinkConnectorOptions.LOOKUP_ASYNC.key(), String.valueOf(async));
+        FlinkTableSource source =
+                (FlinkTableSource)
+                        createTableSource(
+                                STREAM_TABLE_IDENTIFIER,
+                                createBasicSchema(),
+                                properties,
+                                Collections.emptyMap(),
+                                new Configuration());
+        FlinkTableSource copiedSource = (FlinkTableSource) source.copy();
+        assertThat(
+                        copiedSource.getLookupRuntimeProvider(
+                                createLookupContext(new int[][] {{0}, {2}})))
+                .isInstanceOf(
+                        async ? AsyncLookupFunctionProvider.class : LookupFunctionProvider.class);
+    }
+
+    @Test
+    void testStreamLookupSupportsRegularPartitions() {
+        Map<String, String> properties = getBasicOptionsWithBucketKey();
+        properties.put("table.datalake.enabled", "true");
+        properties.put("table.datalake.format", "paimon");
+        properties.put(FlinkConnectorOptions.LOOKUP_ASYNC.key(), "false");
+        FlinkTableSource source =
+                (FlinkTableSource)
+                        createTableSource(
+                                STREAM_TABLE_IDENTIFIER,
+                                createBasicSchema(),
+                                properties,
+                                Collections.emptyMap(),
+                                new Configuration());
+        FlinkTableSource copiedSource = (FlinkTableSource) source.copy();
+        assertThat(
+                        copiedSource.getLookupRuntimeProvider(
+                                createLookupContext(new int[][] {{0}, {2}})))
+                .isInstanceOf(LookupFunctionProvider.class);
     }
 
     @Test

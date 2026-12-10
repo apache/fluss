@@ -212,11 +212,17 @@ jobs:
         env:
           RUST_LOG: DEBUG
           RUST_BACKTRACE: full
+      - name: SASL proxy authorization integration test
+        run: >-
+          cargo test --features integration_tests,kv-snapshot --test test_fluss -p fluss-rs
+          -- --ignored --exact integration::sasl_auth::sasl_auth_test::test_sasl_proxy_authorization
       - name: UnionRead integration tests
         run: cargo test --locked -p fluss-lake --features integration_tests,kv-snapshot --test test_prepare --test test_union_read
         env:
           RUST_LOG: DEBUG
           RUST_BACKTRACE: full
+      - name: UnionRead partition discovery without KV snapshots
+        run: cargo test --locked -p fluss-lake --features integration_tests --test test_union_read discovery_
       # Needs crate-private APIs, so it lives in the library rather than in test_fluss.
       - name: Lookup failover integration test
         run: cargo test --features integration_tests --lib -p fluss-rs client::lookup::lookup_sender::tests::integration

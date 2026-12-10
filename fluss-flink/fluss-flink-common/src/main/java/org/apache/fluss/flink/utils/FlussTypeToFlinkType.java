@@ -17,6 +17,7 @@
 
 package org.apache.fluss.flink.utils;
 
+import org.apache.fluss.flink.adapter.VariantAdapter;
 import org.apache.fluss.types.ArrayType;
 import org.apache.fluss.types.BigIntType;
 import org.apache.fluss.types.BinaryType;
@@ -38,6 +39,7 @@ import org.apache.fluss.types.StringType;
 import org.apache.fluss.types.TimeType;
 import org.apache.fluss.types.TimestampType;
 import org.apache.fluss.types.TinyIntType;
+import org.apache.fluss.types.VariantType;
 
 import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.types.DataType;
@@ -166,6 +168,11 @@ class FlussTypeToFlinkType implements DataTypeVisitor<DataType> {
             dataFields.add(dataTypeField);
         }
         return withNullability(DataTypes.ROW(dataFields), rowType.isNullable());
+    }
+
+    @Override
+    public DataType visit(VariantType variantType) {
+        return VariantAdapter.flinkType(variantType.isNullable());
     }
 
     private DataType withNullability(DataType flinkType, boolean nullable) {

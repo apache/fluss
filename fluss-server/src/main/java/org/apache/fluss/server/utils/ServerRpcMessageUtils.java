@@ -28,6 +28,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.cluster.AlterConfigOpType;
 import org.apache.fluss.config.cluster.ColumnPositionType;
 import org.apache.fluss.config.cluster.ConfigEntry;
+import org.apache.fluss.exception.InvalidColumnProjectionException;
 import org.apache.fluss.exception.InvalidConfigException;
 import org.apache.fluss.exception.InvalidPartitionException;
 import org.apache.fluss.exception.InvalidRequestException;
@@ -188,6 +189,7 @@ import org.apache.fluss.rpc.messages.PbTableStatsReqForBucket;
 import org.apache.fluss.rpc.messages.PbTableStatsRespForBucket;
 import org.apache.fluss.rpc.messages.PbValue;
 import org.apache.fluss.rpc.messages.PbValueList;
+import org.apache.fluss.rpc.messages.PbVariantFieldProjection;
 import org.apache.fluss.rpc.messages.PrefixLookupRequest;
 import org.apache.fluss.rpc.messages.PrefixLookupResponse;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
@@ -227,6 +229,7 @@ import org.apache.fluss.server.log.FilterInfo;
 import org.apache.fluss.server.metadata.BucketMetadata;
 import org.apache.fluss.server.metadata.ClusterMetadata;
 import org.apache.fluss.server.metadata.PartitionMetadata;
+import org.apache.fluss.server.metadata.PartitionTombstone;
 import org.apache.fluss.server.metadata.ServerInfo;
 import org.apache.fluss.server.metadata.TableMetadata;
 import org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetAndMetadata;
@@ -254,6 +257,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -568,7 +572,7 @@ public class ServerRpcMessageUtils {
 
         List<PbTableMetadata> pbTableMetadataList = new ArrayList<>();
         tableMetadataList.forEach(
-                tableMetadata -> pbTableMetadataList.add(toPbTableMetadata(tableMetadata)));
+                tableMetadata -> pbTableMetadataList.add(toPbTableMetadata(tableMetadata, false)));
 
         List<PbPartitionMetadata> pbPartitionMetadataList = new ArrayList<>();
         partitionMetadataList.forEach(
@@ -617,7 +621,7 @@ public class ServerRpcMessageUtils {
 
         List<PbTableMetadata> pbTableMetadataList = new ArrayList<>();
         tableMetadataList.forEach(
-                tableMetadata -> pbTableMetadataList.add(toPbTableMetadata(tableMetadata)));
+                tableMetadata -> pbTableMetadataList.add(toPbTableMetadata(tableMetadata, true)));
 
         List<PbPartitionMetadata> pbPartitionMetadataList = new ArrayList<>();
         partitionMetadataList.forEach(
@@ -688,7 +692,8 @@ public class ServerRpcMessageUtils {
                 coordinatorServer, aliveTabletServers, tableMetadataList, partitionMetadataList);
     }
 
-    private static PbTableMetadata toPbTableMetadata(TableMetadata tableMetadata) {
+    private static PbTableMetadata toPbTableMetadata(
+            TableMetadata tableMetadata, boolean internal) {
         TableInfo tableInfo = tableMetadata.getTableInfo();
         PbTableMetadata pbTableMetadata =
                 new PbTableMetadata()
@@ -709,6 +714,10 @@ public class ServerRpcMessageUtils {
                 toPbBucketMetadata(tableMetadata.getBucketMetadataList()));
         if (tableMetadata.isDeleted() && tableInfo.getTableId() != TableMetadata.DELETED_TABLE_ID) {
             pbTableMetadata.setDeleted(true);
+        }
+        if (internal && tableMetadata.getPartitionTombstone() != null) {
+            pbTableMetadata.setDeletedPartitionIdsBitmap(
+                    tableMetadata.getPartitionTombstone().toBitmapBytes());
         }
         return pbTableMetadata;
     }
@@ -793,7 +802,11 @@ public class ServerRpcMessageUtils {
         return new TableMetadata(
                 tableInfo,
                 bucketMetadata,
-                pbTableMetadata.hasDeleted() && pbTableMetadata.isDeleted());
+                pbTableMetadata.hasDeleted() && pbTableMetadata.isDeleted(),
+                pbTableMetadata.hasDeletedPartitionIdsBitmap()
+                        ? PartitionTombstone.fromBitmapBytes(
+                                pbTableMetadata.getDeletedPartitionIdsBitmap())
+                        : null);
     }
 
     private static BucketMetadata toBucketMetadata(PbBucketMetadata pbBucketMetadata) {
@@ -1116,7 +1129,8 @@ public class ServerRpcMessageUtils {
     }
 
     public static Map<TableBucket, FetchReqInfo> getFetchLogData(FetchLogRequest request) {
-        Map<TableBucket, FetchReqInfo> fetchDataMap = new HashMap<>();
+        // The server consumes the shared fetch budget in request order.
+        Map<TableBucket, FetchReqInfo> fetchDataMap = new LinkedHashMap<>();
         for (PbFetchLogReqForTable fetchLogReqForTable : request.getTablesReqsList()) {
             long tableId = fetchLogReqForTable.getTableId();
             final int[] projectionFields;
@@ -1126,6 +1140,26 @@ public class ServerRpcMessageUtils {
                 projectionFields = null;
             }
 
+            Map<Integer, List<String>> variantFields =
+                    fetchLogReqForTable.getVariantFieldProjectionsCount() == 0
+                            ? Collections.emptyMap()
+                            : new LinkedHashMap<>();
+            for (PbVariantFieldProjection hint :
+                    fetchLogReqForTable.getVariantFieldProjectionsList()) {
+                if (projectionFields == null
+                        || !hint.hasColumnIndex()
+                        || hint.getFieldNamesCount() == 0
+                        || variantFields.containsKey(hint.getColumnIndex())) {
+                    throw new InvalidColumnProjectionException(
+                            "Invalid Variant field projection hint.");
+                }
+                variantFields.put(
+                        hint.getColumnIndex(),
+                        Collections.unmodifiableList(new ArrayList<>(hint.getFieldNamesList())));
+            }
+            if (!variantFields.isEmpty()) {
+                variantFields = Collections.unmodifiableMap(variantFields);
+            }
             List<PbFetchLogReqForBucket> bucketsReqsList = fetchLogReqForTable.getBucketsReqsList();
             for (PbFetchLogReqForBucket fetchLogReqForBucket : bucketsReqsList) {
                 int bucketId = fetchLogReqForBucket.getBucketId();
@@ -1140,7 +1174,8 @@ public class ServerRpcMessageUtils {
                                 tableId,
                                 fetchLogReqForBucket.getFetchOffset(),
                                 fetchLogReqForBucket.getMaxFetchBytes(),
-                                projectionFields));
+                                projectionFields,
+                                variantFields));
             }
         }
 
@@ -2611,6 +2646,12 @@ public class ServerRpcMessageUtils {
                 new ListRebalanceProgressResponse()
                         .setRebalanceId(rebalanceProgress.rebalanceId())
                         .setRebalanceStatus(rebalanceProgress.status().getCode());
+        if (rebalanceProgress.startedAtMs() >= 0) {
+            response.setStartedAtMs(rebalanceProgress.startedAtMs());
+        }
+        if (rebalanceProgress.completedAtMs() >= 0) {
+            response.setCompletedAtMs(rebalanceProgress.completedAtMs());
+        }
 
         Map<Long, List<PbRebalanceProgressForBucket>> tableIdToPbBuckets = new HashMap<>();
         for (Map.Entry<TableBucket, RebalanceResultForBucket> progressForBucket :

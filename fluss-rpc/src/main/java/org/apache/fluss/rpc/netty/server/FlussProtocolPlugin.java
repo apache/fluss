@@ -23,9 +23,12 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.cluster.ServerReconfigurable;
 import org.apache.fluss.exception.ConfigException;
 import org.apache.fluss.exception.IllegalConfigurationException;
+import org.apache.fluss.metrics.MetricNames;
+import org.apache.fluss.metrics.groups.MetricGroup;
 import org.apache.fluss.rpc.RpcGatewayService;
 import org.apache.fluss.rpc.netty.ssl.SslConfig;
-import org.apache.fluss.rpc.netty.ssl.SslContextFactory;
+import org.apache.fluss.rpc.netty.ssl.SslContextProvider;
+import org.apache.fluss.rpc.netty.ssl.SslHandshakeListener;
 import org.apache.fluss.rpc.protocol.ApiManager;
 import org.apache.fluss.rpc.protocol.NetworkProtocolPlugin;
 import org.apache.fluss.security.acl.FlussPrincipal;
@@ -35,7 +38,6 @@ import org.apache.fluss.security.auth.ServerAuthenticator;
 import org.apache.fluss.security.auth.sasl.plain.PlainSaslProxyAuthorization;
 import org.apache.fluss.security.auth.sasl.plain.PlainSaslServerConfigManager;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelHandler;
-import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.SslContext;
 
 import javax.annotation.Nullable;
 
@@ -55,7 +57,7 @@ public class FlussProtocolPlugin implements NetworkProtocolPlugin, ServerReconfi
     private Map<String, Supplier<ServerAuthenticator>> authenticatorSuppliers;
     @Nullable private SslConfig sslConfig;
     /** Shared by every TLS listener; {@code null} when no listener enables TLS. */
-    @Nullable private SslContext sslContext;
+    @Nullable private SslContextProvider sslContextProvider;
 
     public FlussProtocolPlugin(ServerType serverType, List<String> listeners) {
         this.apiManager = new ApiManager(serverType);
@@ -83,8 +85,18 @@ public class FlussProtocolPlugin implements NetworkProtocolPlugin, ServerReconfi
             checkTlsListenersExist(sslConfig.enabledListeners());
         }
         checkInternalListenerMatchesClientTls();
-        this.sslContext =
-                sslConfig == null ? null : SslContextFactory.createServerSslContext(sslConfig);
+        checkInternalListenerMatchesClientProtocol();
+        this.sslContextProvider =
+                sslConfig == null
+                        ? null
+                        : SslContextProvider.forServer(
+                                sslConfig,
+                                context ->
+                                        InternalListenerConfigValidator.checkOwnCertificate(
+                                                this.conf,
+                                                sslConfig,
+                                                context,
+                                                authenticatorSuppliers));
     }
 
     @Override
@@ -97,6 +109,19 @@ public class FlussProtocolPlugin implements NetworkProtocolPlugin, ServerReconfi
             RequestChannel[] requestChannels,
             String listenerName,
             RequestsMetrics requestsMetrics) {
+        SslContextProvider provider = isTlsListener(listenerName) ? sslContextProvider : null;
+        SslHandshakeListener handshakeListener = null;
+        if (provider != null) {
+            MetricGroup tlsMetricGroup =
+                    requestsMetrics
+                            .serverMetricGroup()
+                            .addGroup("tls")
+                            .addGroup("listener", listenerName);
+            tlsMetricGroup.gauge(
+                    MetricNames.TLS_CERTIFICATE_DAYS_TO_EXPIRY, provider::certificateDaysToExpiry);
+            handshakeListener =
+                    new SslHandshakeListener(provider::onHandshakeFailure, tlsMetricGroup);
+        }
         return new ServerChannelInitializer(
                 requestChannels,
                 apiManager,
@@ -107,8 +132,16 @@ public class FlussProtocolPlugin implements NetworkProtocolPlugin, ServerReconfi
                 (int) conf.get(ConfigOptions.NETTY_SERVER_MAX_REQUEST_SIZE).getBytes(),
                 Optional.ofNullable(authenticatorSuppliers.get(listenerName))
                         .orElse(PlainTextAuthenticationPlugin.PlainTextServerAuthenticator::new),
-                isTlsListener(listenerName) ? sslContext : null,
+                provider,
+                handshakeListener,
                 sslConfig != null && sslConfig.requiresClientAuth(listenerName));
+    }
+
+    @Override
+    public void close() {
+        if (sslContextProvider != null) {
+            sslContextProvider.close();
+        }
     }
 
     @Override
@@ -162,6 +195,34 @@ public class FlussProtocolPlugin implements NetworkProtocolPlugin, ServerReconfi
                     ConfigOptions.SERVER_SSL_ENABLED_LISTENERS.key(),
                     ConfigOptions.CLIENT_SSL_ENABLED.key(),
                     clientTls);
+        }
+    }
+
+    /**
+     * Servers connect to each other over the internal listener as clients, so {@code
+     * client.security.protocol} must name the authentication protocol of the internal listener. A
+     * mismatch would fail every request between servers at runtime, so it is rejected at startup.
+     */
+    private void checkInternalListenerMatchesClientProtocol() {
+        String internalListener = conf.get(ConfigOptions.INTERNAL_LISTENER_NAME);
+        // A listener without an entry authenticates with PLAINTEXT, see createChannelHandler.
+        String listenerProtocol =
+                conf.get(ConfigOptions.SERVER_SECURITY_PROTOCOL_MAP)
+                        .getOrDefault(
+                                internalListener, PlainTextAuthenticationPlugin.AUTH_PROTOCOL);
+        String clientProtocol = conf.get(ConfigOptions.CLIENT_SECURITY_PROTOCOL);
+        if (!listenerProtocol.equalsIgnoreCase(clientProtocol)) {
+            throw new IllegalConfigurationException(
+                    "The internal listener '%s' (see '%s') uses the authentication protocol '%s' "
+                            + "(see '%s'), but '%s' is '%s'. Servers connect to each other over "
+                            + "the internal listener with the client options of the server "
+                            + "configuration, so both must name the same protocol.",
+                    internalListener,
+                    ConfigOptions.INTERNAL_LISTENER_NAME.key(),
+                    listenerProtocol,
+                    ConfigOptions.SERVER_SECURITY_PROTOCOL_MAP.key(),
+                    ConfigOptions.CLIENT_SECURITY_PROTOCOL.key(),
+                    clientProtocol);
         }
     }
 

@@ -19,7 +19,9 @@ use super::FlussTable;
 use super::kv_value_decoder::{KvValueDecoder, read_schema_id};
 use super::remote_log::RemoteLogDownloader;
 use crate::SnapshotId;
-use crate::client::{ClientSchemaGetter, CredentialsReceiver, FlussAdmin, SecurityTokenManager};
+use crate::client::{
+    ClientSchemaGetter, FlussAdmin, RemoteStorageCredentials, SecurityTokenManager,
+};
 use crate::error::{Error, Result};
 use crate::metadata::{
     KvSnapshotLeaseForBucket, KvSnapshotLeaseForTable, KvSnapshotMetadata, RemotePathAndLocalFile,
@@ -186,6 +188,17 @@ impl FlussTable<'_> {
         snapshot_id: SnapshotId,
         options: KvSnapshotReaderOptions,
     ) -> Result<KvSnapshotReader> {
+        self.open_kv_snapshot(bucket, snapshot_id, options, None)
+            .await
+    }
+
+    async fn open_kv_snapshot(
+        &self,
+        bucket: TableBucket,
+        snapshot_id: SnapshotId,
+        options: KvSnapshotReaderOptions,
+        planned: Option<Arc<KvSnapshotReadLease>>,
+    ) -> Result<KvSnapshotReader> {
         let lease_duration_ms = match options.lease_mode {
             KvSnapshotLeaseMode::Managed(duration) => Some(validate_lease_duration(duration)?),
             KvSnapshotLeaseMode::CallerManaged => None,
@@ -234,12 +247,16 @@ impl FlussTable<'_> {
         // successful acquire response or remove a directory underneath an in-flight file write.
         tokio::spawn(async move {
             let result = async {
-                let lease = match lease_duration_ms {
-                    Some(duration) => Some(
-                        DownloadLease::acquire(admin.clone(), &bucket, snapshot_id, duration).await?,
-                    ),
+                let owned = match lease_duration_ms {
+                    Some(duration) => Some(DownloadLease::acquire(admin.clone(), KvSnapshotLeaseForTable {
+                        table_id: bucket.table_id(),
+                        bucket_snapshots: vec![KvSnapshotLeaseForBucket {
+                            partition_id: bucket.partition_id(), bucket_id: bucket.bucket_id(), snapshot_id,
+                        }],
+                    }, duration).await?),
                     None => None,
                 };
+                let lease = owned.as_ref().or_else(|| planned.as_ref().map(|p| &p.lease));
                 let result = async {
                     let target_schema = schema_getter.get_schema(i32::from(target_id)).await?;
                     if let Some(fields) = &options.projected_fields {
@@ -274,7 +291,7 @@ impl FlussTable<'_> {
                     let directory = tempfile::Builder::new()
                         .prefix("kv-snapshot-")
                         .tempdir_in(parent)?;
-                    let mut credentials = tokens.subscribe();
+                    let mut credentials = tokens.subscribe_for_download();
                     tokens.start();
                     for file in &metadata.snapshot_files {
                         if tx.is_closed() {
@@ -289,7 +306,7 @@ impl FlussTable<'_> {
                             config.scanner_remote_log_read_concurrency.max(1),
                         )
                         .await?;
-                        if let Some(lease) = &lease {
+                        if let Some(lease) = lease {
                             lease.check()?;
                         }
                     }
@@ -309,7 +326,7 @@ impl FlussTable<'_> {
                             "Table was replaced while resolving snapshot schemas",
                         ));
                     }
-                    if let Some(lease) = &lease {
+                    if let Some(lease) = lease {
                         lease.check()?;
                     }
                     Ok(KvSnapshotReader {
@@ -331,7 +348,7 @@ impl FlussTable<'_> {
                     })
                 }
                 .await;
-                let released = match lease {
+                let released = match owned {
                     Some(lease) => lease.release().await,
                     None => Ok(()),
                 };
@@ -504,7 +521,7 @@ impl ReadState {
 async fn download_snapshot_file(
     file: &RemotePathAndLocalFile,
     directory: &Path,
-    credentials: &mut CredentialsReceiver,
+    credentials: &mut RemoteStorageCredentials,
     slots: &Semaphore,
     caller: &mut oneshot::Sender<Result<KvSnapshotReader>>,
     read_concurrency: usize,
@@ -513,9 +530,7 @@ async fn download_snapshot_file(
     tokio::select! {
         biased;
         _ = caller.closed() => return Err(snapshot_error("Snapshot creation cancelled")),
-        result = credentials.wait_for(|value| value.is_some()) => {
-            drop(result.map_err(|e| snapshot_error(format!("Snapshot credentials unavailable: {e}")))?);
-        }
+        result = credentials.get() => drop(result?),
     }
     let _permit = tokio::select! {
         biased;
@@ -527,9 +542,7 @@ async fn download_snapshot_file(
     let props = tokio::select! {
         biased;
         _ = caller.closed() => return Err(snapshot_error("Snapshot creation cancelled")),
-        result = credentials.wait_for(|value| value.is_some()) => result
-            .map_err(|e| snapshot_error(format!("Snapshot credentials unavailable: {e}")))?
-            .clone().unwrap(),
+        result = credentials.get() => result?,
     };
     RemoteLogDownloader::download_file(
         &file.remote_path,
@@ -617,6 +630,70 @@ fn validate_lease_duration(duration: Duration) -> Result<i64> {
     Ok(millis)
 }
 
+/// Renewable protection for planned KV snapshots. Dropping the guard stops renewal
+/// and schedules release; a stopped runtime leaves only the finite server lease.
+pub struct KvSnapshotReadLease {
+    admin: Arc<FlussAdmin>,
+    snapshots: std::collections::HashMap<TableBucket, SnapshotId>,
+    lease: DownloadLease,
+}
+
+impl KvSnapshotReadLease {
+    /// Protect at most one snapshot per bucket before scheduling any readers.
+    /// A lease does not prove the files still exist: opening the snapshot checks that.
+    pub async fn acquire(admin: Arc<FlussAdmin>, table: KvSnapshotLeaseForTable) -> Result<Self> {
+        let snapshots: std::collections::HashMap<_, _> = table
+            .bucket_snapshots
+            .iter()
+            .map(|b| {
+                (
+                    TableBucket::new_with_partition(table.table_id, b.partition_id, b.bucket_id),
+                    b.snapshot_id,
+                )
+            })
+            .collect();
+        if snapshots.len() != table.bucket_snapshots.len() || snapshots.is_empty() {
+            return Err(Error::IllegalArgument {
+                message: "a lease requires one snapshot per selected bucket".into(),
+            });
+        }
+        let duration = validate_lease_duration(DEFAULT_SNAPSHOT_LEASE_DURATION)?;
+        // The owner finishes the acquire RPC even if the caller cancels. A detached
+        // task drops its returned guard and releases the lease.
+        let lease = tokio::spawn(DownloadLease::acquire(admin.clone(), table, duration))
+            .await
+            .map_err(|e| snapshot_error(format!("Snapshot lease task failed: {e}")))??;
+        Ok(Self {
+            admin,
+            snapshots,
+            lease,
+        })
+    }
+
+    /// Download one of the leased snapshots. The download task retains the guard
+    /// through cancellation; the resulting local reader does not need it.
+    pub async fn open_reader(
+        self: Arc<Self>,
+        table: &FlussTable<'_>,
+        bucket: TableBucket,
+        snapshot_id: SnapshotId,
+        mut options: KvSnapshotReaderOptions,
+    ) -> Result<KvSnapshotReader> {
+        if !Arc::ptr_eq(&self.admin, &table.conn.get_admin()?)
+            || self.snapshots.get(&bucket) != Some(&snapshot_id)
+        {
+            return Err(Error::IllegalArgument {
+                message: "snapshot is not protected by this lease".into(),
+            });
+        }
+        self.lease.check()?;
+        options.lease_mode = KvSnapshotLeaseMode::CallerManaged;
+        table
+            .open_kv_snapshot(bucket, snapshot_id, options, Some(self))
+            .await
+    }
+}
+
 struct DownloadLease {
     stop: oneshot::Sender<()>,
     task: JoinHandle<Result<()>>,
@@ -626,32 +703,26 @@ struct DownloadLease {
 impl DownloadLease {
     async fn acquire(
         admin: Arc<FlussAdmin>,
-        bucket: &TableBucket,
-        snapshot_id: SnapshotId,
+        table: KvSnapshotLeaseForTable,
         lease_duration_ms: i64,
     ) -> Result<Self> {
         let id = format!("rust-kv-snapshot-{}", uuid::Uuid::new_v4());
-        let snapshots = vec![KvSnapshotLeaseForTable {
-            table_id: bucket.table_id(),
-            bucket_snapshots: vec![KvSnapshotLeaseForBucket {
-                partition_id: bucket.partition_id(),
-                bucket_id: bucket.bucket_id(),
-                snapshot_id,
-            }],
-        }];
         let lease_duration = Duration::from_millis(lease_duration_ms as u64);
         let valid_until = tokio::time::Instant::now() + lease_duration;
         let acquired = admin
-            .create_kv_snapshot_lease(&id, lease_duration_ms, snapshots.clone())
+            .create_kv_snapshot_lease(&id, lease_duration_ms, vec![table.clone()])
             .await;
         match acquired {
             Ok(result) if result.unavailable_snapshots.is_empty() => {}
             result => {
                 let _ = admin.drop_kv_snapshot_lease(&id).await;
                 result?;
-                return Err(snapshot_error(
-                    "Requested KV snapshot is unavailable for leasing",
-                ));
+                return Err(Error::FlussAPIError {
+                    api_error: crate::error::ApiError {
+                        code: crate::error::FlussError::KvSnapshotNotExist.code(),
+                        message: "Requested KV snapshot is unavailable for leasing".into(),
+                    },
+                });
             }
         }
         let (stop, stopped) = oneshot::channel();
@@ -659,7 +730,7 @@ impl DownloadLease {
         let task = tokio::spawn(async move {
             renew_download_lease(lease_duration, valid_until, stopped, failed, || async {
                 admin
-                    .create_kv_snapshot_lease(&id, lease_duration_ms, snapshots.clone())
+                    .create_kv_snapshot_lease(&id, lease_duration_ms, vec![table.clone()])
                     .await
                     .map(|result| result.unavailable_snapshots.is_empty())
             })
@@ -949,7 +1020,12 @@ mod tests {
             });
             ready.await.unwrap();
             let slots = Semaphore::new(1);
-            let (_credentials_tx, mut first_credentials) = watch::channel(Some(HashMap::new()));
+            let (_credentials_tx, properties) = watch::channel(Some(HashMap::new()));
+            let (_error_tx, last_error) = watch::channel(None);
+            let mut first_credentials = RemoteStorageCredentials {
+                properties,
+                last_error,
+            };
             let mut second_credentials = first_credentials.clone();
             let (mut first_tx, _first_rx) = oneshot::channel();
             let (mut second_tx, second_rx) = oneshot::channel();
@@ -994,7 +1070,12 @@ mod tests {
             local_file_name: "CURRENT".into(),
         };
         let slots = Semaphore::new(1);
-        let (_credentials_tx, mut credentials) = watch::channel(None);
+        let (_credentials_tx, properties) = watch::channel(None);
+        let (_error_tx, last_error) = watch::channel(None);
+        let mut credentials = RemoteStorageCredentials {
+            properties,
+            last_error,
+        };
         let (mut caller, receiver) = oneshot::channel();
         let mut download = Box::pin(download_snapshot_file(
             &file,
@@ -1132,16 +1213,15 @@ mod tests {
     #[tokio::test]
     async fn snapshot_schema_lookup_failure_releases_local_resources() {
         let (mut reader, path) = reader_with_schema(2);
-        // Opening local files does not resolve source schemas. The first read needs the
-        // unavailable coordinator for schema 2, then must close the database on failure.
-        assert!(
-            reader
-                .next_batch(10)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("Coordinator server not found")
-        );
+        // Schema 2 is not cached, so its first read needs a server.
+        let error = reader.next_batch(10).await.unwrap_err();
+        assert!(matches!(
+            error,
+            Error::RpcError {
+                source: crate::rpc::RpcError::ConnectionError(_),
+                ..
+            }
+        ));
         assert!(!path.exists());
         assert!(reader.next_batch(10).await.unwrap().is_none());
     }

@@ -485,22 +485,24 @@ class LookupSender implements Runnable {
 
     private void sendPrefixLookupRequest(
             int destination, List<AbstractLookupQuery<?>> prefixLookups) {
-        // table id -> (bucket -> lookups)
-        Map<Long, Map<TableBucket, PrefixLookupBatch>> lookupByTableId = new HashMap<>();
+        // (table id, candidate limit) -> (bucket -> lookups)
+        Map<Tuple2<Long, Integer>, Map<TableBucket, PrefixLookupBatch>> lookupsByTableAndLimit =
+                new HashMap<>();
         for (AbstractLookupQuery<?> abstractLookupQuery : prefixLookups) {
             PrefixLookupQuery prefixLookup = (PrefixLookupQuery) abstractLookupQuery;
             TableBucket tb = prefixLookup.tableBucket();
             long tableId = tb.getTableId();
-            lookupByTableId
-                    .computeIfAbsent(tableId, k -> new HashMap<>())
+            lookupsByTableAndLimit
+                    .computeIfAbsent(
+                            Tuple2.of(tableId, prefixLookup.maxCandidates()), k -> new HashMap<>())
                     .computeIfAbsent(tb, k -> new PrefixLookupBatch(tb, prefixLookup.bucketCount()))
                     .addLookup(prefixLookup);
         }
 
         TabletServerGateway gateway = metadataUpdater.newTabletServerClientForNode(destination);
         if (gateway == null) {
-            lookupByTableId.forEach(
-                    (tableId, lookupsByBucket) ->
+            lookupsByTableAndLimit.forEach(
+                    (tableAndLimit, lookupsByBucket) ->
                             handlePrefixLookupException(
                                     new LeaderNotAvailableException(
                                             "Server "
@@ -511,13 +513,16 @@ class LookupSender implements Runnable {
             return;
         }
 
-        lookupByTableId.forEach(
-                (tableId, prefixLookupBatch) ->
+        lookupsByTableAndLimit.forEach(
+                (tableAndLimit, prefixLookupBatch) ->
                         sendPrefixLookupRequestAndHandleResponse(
                                 destination,
                                 gateway,
-                                makePrefixLookupRequest(tableId, prefixLookupBatch.values()),
-                                tableId,
+                                makePrefixLookupRequest(
+                                        tableAndLimit.f0,
+                                        prefixLookupBatch.values(),
+                                        tableAndLimit.f1),
+                                tableAndLimit.f0,
                                 prefixLookupBatch));
     }
 

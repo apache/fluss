@@ -489,6 +489,13 @@ public final class Replica {
         return remoteDataDir;
     }
 
+    boolean requiresLeaderActivation(int requestLeaderEpoch) {
+        return requestLeaderEpoch > leaderEpoch
+                || (requestLeaderEpoch == leaderEpoch
+                        && isKvTable()
+                        && leaderReplicaIdOpt.get() == null);
+    }
+
     public void makeLeader(NotifyLeaderAndIsrData data) throws IOException {
         boolean leaderHWIncremented =
                 inWriteLock(
@@ -497,11 +504,11 @@ public final class Replica {
                             int requestBucketEpoch = data.getBucketEpoch();
                             validateBucketEpoch(requestBucketEpoch);
 
+                            int requestLeaderEpoch = data.getLeaderEpoch();
+                            boolean activate = requiresLeaderActivation(requestLeaderEpoch);
                             // Resolve recovery metadata before changing role state or dropping KV.
                             KvRecovery recovery =
-                                    data.getLeaderEpoch() > leaderEpoch && isKvTable()
-                                            ? prepareKvRecovery()
-                                            : null;
+                                    activate && isKvTable() ? prepareKvRecovery() : null;
 
                             coordinatorEpoch = data.getCoordinatorEpoch();
                             updateRoutingState(data);
@@ -515,9 +522,13 @@ public final class Replica {
                                     data.getIsr(),
                                     data.getStandbyReplicas());
 
-                            int requestLeaderEpoch = data.getLeaderEpoch();
-                            if (requestLeaderEpoch > leaderEpoch) {
+                            if (activate) {
                                 boolean isNewLeader = !isLeader();
+                                if (recovery != null) {
+                                    // Leave a failed KV activation retryable at the published
+                                    // epoch.
+                                    leaderReplicaIdOpt.set(null);
+                                }
                                 leaderEpoch = requestLeaderEpoch;
                                 onBecomeNewLeader(recovery);
                                 leaderReplicaIdOpt.set(localTabletServerId);
@@ -884,7 +895,8 @@ public final class Replica {
      */
     private Optional<CompletedSnapshot> initKvTablet(KvRecovery recovery) {
         checkNotNull(kvManager);
-        TableConfig tableConfig = getTableConfig();
+        TableInfo recoveryTableInfo = tableInfo;
+        TableConfig tableConfig = recoveryTableInfo.getTableConfig();
         long startTime = clock.milliseconds();
         LOG.info("Start to init kv tablet for {} of table {}.", tableBucket, physicalPath);
 
@@ -952,10 +964,8 @@ public final class Replica {
                                 physicalPath,
                                 tableBucket,
                                 logTablet,
-                                tableConfig.getKvFormat(),
+                                recoveryTableInfo,
                                 schemaGetter,
-                                tableConfig,
-                                arrowCompressionInfo,
                                 this::onKvFlushComplete);
 
                 rowCount =
@@ -1769,6 +1779,11 @@ public final class Replica {
     }
 
     public List<ByteArraySlice> prefixLookup(byte[] prefixKey) {
+        return prefixLookup(prefixKey, 0);
+    }
+
+    /** Returns the local prefix matches subject to the candidate limit. */
+    public List<ByteArraySlice> prefixLookup(byte[] prefixKey, int maxCandidates) {
         if (!isKvTable()) {
             throw new NonPrimaryKeyTableException(
                     "Try to do prefix lookup on a non primary key table: " + getTablePath());
@@ -1786,7 +1801,7 @@ public final class Replica {
                         }
                         checkNotNull(
                                 kvTablet, "KvTablet for the replica to get key shouldn't be null.");
-                        return kvTablet.prefixLookup(prefixKey);
+                        return kvTablet.prefixLookup(prefixKey, maxCandidates);
                     } catch (IOException e) {
                         String errorMsg =
                                 String.format(

@@ -20,8 +20,11 @@ package org.apache.fluss.utils;
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.compression.UnshadedArrowCompressionFactory;
 import org.apache.fluss.memory.MemorySegment;
+import org.apache.fluss.record.ArrowIpcMessage;
 import org.apache.fluss.record.UnshadedFlussVectorLoader;
+import org.apache.fluss.row.arrow.ArrowVariantShredding;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.types.VariantType;
 
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.FieldVector;
@@ -59,22 +62,65 @@ public final class UnshadedArrowReadUtils {
         return Schema.deserialize(ByteBuffer.wrap(shadedSchema.toByteArray()));
     }
 
-    public static void loadArrowBatch(
+    /**
+     * Loads a batch using its embedded physical schema when present. The returned root replaces the
+     * supplied root, which is closed on successful replacement; the caller owns the result.
+     */
+    public static VectorSchemaRoot loadArrowBatch(
             MemorySegment segment,
             int arrowOffset,
             int arrowLength,
             VectorSchemaRoot schemaRoot,
-            BufferAllocator allocator) {
-        ByteBuffer arrowBatchBuffer = segment.wrap(arrowOffset, arrowLength);
-        try (ReadChannel channel =
-                        new ReadChannel(new ByteBufferReadableChannel(arrowBatchBuffer));
-                ArrowRecordBatch batch =
-                        MessageSerializer.deserializeRecordBatch(channel, allocator)) {
-            new UnshadedFlussVectorLoader(schemaRoot, UnshadedArrowCompressionFactory.INSTANCE)
-                    .load(batch);
+            BufferAllocator allocator,
+            RowType rowType) {
+        VectorSchemaRoot root = schemaRoot;
+        boolean loaded = false;
+        try {
+            if (rowType.getFields().stream()
+                    .anyMatch(field -> field.getType() instanceof VariantType)) {
+                ArrowIpcMessage firstMessage =
+                        ArrowIpcMessage.read(segment, arrowOffset, arrowLength);
+                Schema physicalSchema;
+                if (firstMessage.getSchema() != null) {
+                    ArrowVariantShredding.validateSchema(rowType, firstMessage.getSchema());
+                    physicalSchema =
+                            Schema.deserialize(
+                                    ByteBuffer.wrap(firstMessage.getSchema().toByteArray()));
+                } else {
+                    physicalSchema = toArrowSchema(rowType);
+                }
+                if (!physicalSchema.equals(schemaRoot.getSchema())) {
+                    root = VectorSchemaRoot.create(physicalSchema, allocator);
+                }
+                if (firstMessage.getSchema() != null) {
+                    arrowOffset += firstMessage.getLength();
+                    arrowLength -= firstMessage.getLength();
+                }
+            }
+            ByteBuffer arrowBatchBuffer = segment.wrap(arrowOffset, arrowLength);
+            try (ReadChannel channel =
+                            new ReadChannel(new ByteBufferReadableChannel(arrowBatchBuffer));
+                    ArrowRecordBatch batch =
+                            MessageSerializer.deserializeRecordBatch(channel, allocator)) {
+                new UnshadedFlussVectorLoader(root, UnshadedArrowCompressionFactory.INSTANCE)
+                        .load(batch);
+            }
+            loaded = true;
         } catch (IOException e) {
             throw new RuntimeException("Failed to deserialize ArrowRecordBatch.", e);
+        } finally {
+            if (!loaded) {
+                if (root == schemaRoot) {
+                    root.clear();
+                } else {
+                    root.close();
+                }
+            }
         }
+        if (root != schemaRoot) {
+            schemaRoot.close();
+        }
+        return root;
     }
 
     /**
@@ -95,7 +141,7 @@ public final class UnshadedArrowReadUtils {
             BufferAllocator allocator) {
         int rowCount = sourceRoot.getRowCount();
         Schema targetSchema = toArrowSchema(targetRowType);
-        List<Field> targetFields = targetSchema.getFields();
+        List<Field> targetFields = new ArrayList<>(targetSchema.getFields());
         List<FieldVector> targetVectors = new ArrayList<>(columnProjection.length);
         try {
             for (int i = 0; i < columnProjection.length; i++) {
@@ -110,9 +156,13 @@ public final class UnshadedArrowReadUtils {
                     targetVectors.add(targetVector);
                 } else {
                     FieldVector sourceVector = sourceRoot.getVector(columnProjection[i]);
-                    TransferPair transfer = sourceVector.getTransferPair(allocator);
+                    TransferPair transfer =
+                            sourceVector.getTransferPair(targetFields.get(i).getName(), allocator);
+                    FieldVector transferred = (FieldVector) transfer.getTo();
+                    targetVectors.add(transferred);
                     transfer.splitAndTransfer(0, rowCount);
-                    targetVectors.add((FieldVector) transfer.getTo());
+                    // A Variant vector may contain batch-local shredded children.
+                    targetFields.set(i, transferred.getField());
                 }
             }
         } catch (Exception e) {

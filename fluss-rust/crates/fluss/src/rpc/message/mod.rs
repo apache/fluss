@@ -162,6 +162,12 @@ where
     fn write(&self, writer: &mut W) -> Result<(), WriteError>;
 }
 
+impl<T: WriteType<W>, W: BufMut> WriteType<W> for &T {
+    fn write(&self, writer: &mut W) -> Result<(), WriteError> {
+        (**self).write(writer)
+    }
+}
+
 pub trait ReadType<R>: Sized
 where
     R: Buf,
@@ -196,3 +202,6 @@ macro_rules! impl_read_type {
         }
     };
 }
+
+mod consumer_offsets;
+pub(crate) use consumer_offsets::*;

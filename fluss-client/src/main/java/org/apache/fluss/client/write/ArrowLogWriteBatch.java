@@ -50,8 +50,10 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
 public class ArrowLogWriteBatch extends WriteBatch {
     private final MemoryLogRecordsArrowBuilder recordsBuilder;
     private final AbstractPagedOutputView outputView;
+    private final @Nullable VariantShreddingManager.TableState shreddingState;
+    private @Nullable VariantShreddingManager.BatchStatistics shreddingStatistics;
 
-    public ArrowLogWriteBatch(
+    ArrowLogWriteBatch(
             long tableId,
             int bucketId,
             int bucketCount,
@@ -61,7 +63,8 @@ public class ArrowLogWriteBatch extends WriteBatch {
             AbstractPagedOutputView outputView,
             boolean isHistoricalPartition,
             long createdMs,
-            @Nullable LogRecordBatchStatisticsCollector statisticsCollector) {
+            @Nullable LogRecordBatchStatisticsCollector statisticsCollector,
+            @Nullable VariantShreddingManager.TableState shreddingState) {
         super(
                 tableId,
                 bucketId,
@@ -72,6 +75,9 @@ public class ArrowLogWriteBatch extends WriteBatch {
                 isHistoricalPartition,
                 createdMs);
         this.outputView = outputView;
+        this.shreddingState = shreddingState;
+        this.shreddingStatistics =
+                shreddingState == null ? null : shreddingState.newBatchStatistics();
         this.recordsBuilder =
                 MemoryLogRecordsArrowBuilder.builder(
                         schemaId, arrowWriter, outputView, true, statisticsCollector);
@@ -95,6 +101,9 @@ public class ArrowLogWriteBatch extends WriteBatch {
             return false;
         } else {
             recordsBuilder.append(ChangeType.APPEND_ONLY, row);
+            if (shreddingStatistics != null) {
+                shreddingStatistics.observe(row);
+            }
             recordCount++;
             callbacks.add(callback);
             return true;
@@ -112,8 +121,13 @@ public class ArrowLogWriteBatch extends WriteBatch {
 
     @Override
     public void close() throws Exception {
+        boolean alreadyClosed = recordsBuilder.isClosed();
         recordsBuilder.close();
         reopened = false;
+        if (!alreadyClosed && shreddingStatistics != null) {
+            shreddingState.merge(shreddingStatistics);
+            shreddingStatistics = null;
+        }
     }
 
     @Override
@@ -155,5 +169,6 @@ public class ArrowLogWriteBatch extends WriteBatch {
     @Override
     public void abortRecordAppends() {
         recordsBuilder.abort();
+        shreddingStatistics = null;
     }
 }

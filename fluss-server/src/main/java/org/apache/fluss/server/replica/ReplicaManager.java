@@ -31,8 +31,10 @@ import org.apache.fluss.exception.InvalidCoordinatorException;
 import org.apache.fluss.exception.InvalidPartitionException;
 import org.apache.fluss.exception.InvalidRequiredAcksException;
 import org.apache.fluss.exception.KvStorageException;
+import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.LogOffsetOutOfRangeException;
 import org.apache.fluss.exception.LogStorageException;
+import org.apache.fluss.exception.LookupLimitExceededException;
 import org.apache.fluss.exception.NonPrimaryKeyTableException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.exception.StorageBackpressureException;
@@ -153,6 +155,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -172,6 +175,7 @@ import static org.apache.fluss.config.ConfigOptions.KV_FORMAT_VERSION_2;
 import static org.apache.fluss.server.TabletManagerBase.getPartitionRegistration;
 import static org.apache.fluss.server.TabletManagerBase.getSchemaInfo;
 import static org.apache.fluss.server.TabletManagerBase.getTableRegistration;
+import static org.apache.fluss.utils.ExceptionUtils.firstOrSuppressed;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 import static org.apache.fluss.utils.Preconditions.checkState;
@@ -1218,8 +1222,18 @@ public class ReplicaManager implements ServerReconfigurable {
      *
      * @param apiVersion the client API version for backward compatibility validation
      */
+    @VisibleForTesting
     public void prefixLookups(
             Map<TableBucket, List<byte[]>> entriesPerBucket,
+            short apiVersion,
+            Consumer<Map<TableBucket, PrefixLookupResultForBucket>> responseCallback) {
+        prefixLookups(entriesPerBucket, 0, apiVersion, responseCallback);
+    }
+
+    /** Looks up prefixes with a per-prefix candidate limit and bucket-scoped errors. */
+    public void prefixLookups(
+            Map<TableBucket, List<byte[]>> entriesPerBucket,
+            int maxCandidates,
             short apiVersion,
             Consumer<Map<TableBucket, PrefixLookupResultForBucket>> responseCallback) {
         TableMetricGroup tableMetrics = null;
@@ -1233,7 +1247,8 @@ public class ReplicaManager implements ServerReconfigurable {
                 tableMetrics = replica.tableMetrics();
                 tableMetrics.totalPrefixLookupRequests().inc();
                 for (byte[] prefixKey : entry.getValue()) {
-                    List<ByteArraySlice> resultForPerKey = replica.prefixLookup(prefixKey);
+                    List<ByteArraySlice> resultForPerKey =
+                            replica.prefixLookup(prefixKey, maxCandidates);
                     resultForBucket.add(resultForPerKey);
                 }
                 result.put(tb, new PrefixLookupResultForBucket(tb, resultForBucket));
@@ -1415,6 +1430,10 @@ public class ReplicaManager implements ServerReconfigurable {
                 });
     }
 
+    /**
+     * Applies lake offsets for every bucket in the batch. A failing bucket does not skip the
+     * remaining buckets, and the response is completed once after the whole batch is processed.
+     */
     public void notifyLakeTableOffset(
             NotifyLakeTableOffsetData notifyLakeTableOffsetData,
             Consumer<NotifyLakeTableOffsetResponse> responseCallback) {
@@ -1426,40 +1445,42 @@ public class ReplicaManager implements ServerReconfigurable {
                             notifyLakeTableOffsetData.getCoordinatorEpoch(),
                             "notifyLakeTableOffset");
 
-                    Map<TableBucket, LakeBucketOffset> lakeBucketOffsets =
-                            notifyLakeTableOffsetData.getLakeBucketOffsets();
-                    for (Map.Entry<TableBucket, LakeBucketOffset> lakeBucketOffsetEntry :
-                            lakeBucketOffsets.entrySet()) {
-                        TableBucket tb = lakeBucketOffsetEntry.getKey();
-                        LakeBucketOffset lakeBucketOffset = lakeBucketOffsetEntry.getValue();
-                        Replica replica = getReplicaOrException(tb);
-                        LogTablet logTablet = replica.getLogTablet();
-                        logTablet.updateLakeTableSnapshotId(lakeBucketOffset.getSnapshotId());
-
-                        lakeBucketOffset
-                                .getLogStartOffset()
-                                .ifPresent(logTablet::updateLakeLogStartOffset);
-
-                        lakeBucketOffset
-                                .getLogEndOffset()
-                                .ifPresent(
-                                        lakeLogEndOffset -> {
-                                            logTablet.updateLakeLogEndOffset(lakeLogEndOffset);
-                                            if (replica.isHistoricalPartition()) {
-                                                historicalPartitionManager.onLakeProgress(
-                                                        replica,
-                                                        lakeBucketOffset.getSnapshotId(),
-                                                        lakeLogEndOffset);
-                                            }
-                                        });
-
-                        lakeBucketOffset
-                                .getMaxTimestamp()
-                                .ifPresent(logTablet::updateLakeMaxTimestamp);
-
-                        responseCallback.accept(new NotifyLakeTableOffsetResponse());
+                    RuntimeException failure = null;
+                    for (Map.Entry<TableBucket, LakeBucketOffset> entry :
+                            notifyLakeTableOffsetData.getLakeBucketOffsets().entrySet()) {
+                        TableBucket tb = entry.getKey();
+                        try {
+                            applyLakeTableOffset(tb, entry.getValue());
+                        } catch (RuntimeException e) {
+                            LOG.warn("Failed to apply lake table offset for {}.", tb, e);
+                            failure = firstOrSuppressed(e, failure);
+                        }
                     }
+                    if (failure != null) {
+                        throw failure;
+                    }
+                    responseCallback.accept(new NotifyLakeTableOffsetResponse());
                 });
+    }
+
+    private void applyLakeTableOffset(TableBucket tb, LakeBucketOffset lakeBucketOffset) {
+        Replica replica = getReplicaOrException(tb);
+        LogTablet logTablet = replica.getLogTablet();
+        logTablet.updateLakeTableSnapshotId(lakeBucketOffset.getSnapshotId());
+        lakeBucketOffset.getLogStartOffset().ifPresent(logTablet::updateLakeLogStartOffset);
+        lakeBucketOffset
+                .getLogEndOffset()
+                .ifPresent(
+                        lakeLogEndOffset -> {
+                            logTablet.updateLakeLogEndOffset(lakeLogEndOffset);
+                            if (replica.isHistoricalPartition()) {
+                                historicalPartitionManager.onLakeProgress(
+                                        replica,
+                                        lakeBucketOffset.getSnapshotId(),
+                                        lakeLogEndOffset);
+                            }
+                        });
+        lakeBucketOffset.getMaxTimestamp().ifPresent(logTablet::updateLakeMaxTimestamp);
     }
 
     /**
@@ -1493,6 +1514,21 @@ public class ReplicaManager implements ServerReconfigurable {
                 // replicas.
                 if (replica.isDataLakeEnabled()) {
                     updateWithLakeTableSnapshot(replica);
+                }
+                // An import always advances the leader epoch. Observe that publication before
+                // reading its recovery snapshot on this ZooKeeper session.
+                if (replica.isKvTable()
+                        && !replica.isHistoricalPartition()
+                        && data.getLeaderEpoch() > LeaderAndIsr.INITIAL_LEADER_EPOCH
+                        && replica.requiresLeaderActivation(data.getLeaderEpoch())
+                        && !zkClient.getLeaderAndIsr(tb)
+                                .filter(role -> role.leaderEpoch() >= data.getLeaderEpoch())
+                                .isPresent()) {
+                    throw new LeaderNotAvailableException(
+                            "Leader epoch "
+                                    + data.getLeaderEpoch()
+                                    + " is not yet visible for "
+                                    + tb);
                 }
                 replica.makeLeader(data);
 
@@ -1817,7 +1853,8 @@ public class ReplicaManager implements ServerReconfigurable {
             FetchParams fetchParams,
             Map<TableBucket, FetchReqInfo> bucketFetchInfo,
             @Nullable UserContext userContext) {
-        Map<TableBucket, LogReadResult> logReadResult = new HashMap<>();
+        // Delayed fetches must retry in the same order as the original request.
+        Map<TableBucket, LogReadResult> logReadResult = new LinkedHashMap<>();
         boolean isFromFollower = fetchParams.isFromFollower();
         int limitBytes = fetchParams.maxFetchBytes();
         for (Map.Entry<TableBucket, FetchReqInfo> entry : bucketFetchInfo.entrySet()) {
@@ -1851,7 +1888,8 @@ public class ReplicaManager implements ServerReconfigurable {
                         replica.getSchemaGetter(),
                         replica.getArrowCompressionInfo(),
                         fetchReqInfo.getProjectFields(),
-                        projectionsCache);
+                        projectionsCache,
+                        fetchReqInfo.getVariantFields());
 
                 // If the client prefers remote reads and the offset is covered, return remote fetch
                 // info.
@@ -2045,6 +2083,7 @@ public class ReplicaManager implements ServerReconfigurable {
         return !(e instanceof UnknownTableOrBucketException
                 || e instanceof NotLeaderOrFollowerException
                 || e instanceof LogOffsetOutOfRangeException
+                || e instanceof LookupLimitExceededException
                 || e instanceof StorageBackpressureException);
     }
 
@@ -2152,7 +2191,7 @@ public class ReplicaManager implements ServerReconfigurable {
         long bytesReadable = 0;
         boolean errorReadingData = false;
         boolean hasFetchFromLocal = false;
-        Map<TableBucket, FetchBucketStatus> fetchBucketStatusMap = new HashMap<>();
+        Map<TableBucket, FetchBucketStatus> fetchBucketStatusMap = new LinkedHashMap<>();
         Map<TableBucket, FetchLogResultForBucket> expectedErrorBuckets = new HashMap<>();
         for (Map.Entry<TableBucket, LogReadResult> logReadResultEntry : logReadResults.entrySet()) {
             TableBucket tb = logReadResultEntry.getKey();
@@ -2310,7 +2349,7 @@ public class ReplicaManager implements ServerReconfigurable {
     }
 
     private void ensureWritableForNewKvLeader(Replica replica, int requestLeaderEpoch) {
-        if (!replica.isKvTable() || requestLeaderEpoch <= replica.getLeaderEpoch()) {
+        if (!replica.isKvTable() || !replica.requiresLeaderActivation(requestLeaderEpoch)) {
             return;
         }
 

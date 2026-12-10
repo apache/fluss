@@ -66,6 +66,7 @@ public final class Schema implements Serializable {
     private final @Nullable PrimaryKey primaryKey;
     private final List<String> autoIncrementColumnNames;
     private final RowType rowType;
+    private final List<Index> indexes;
 
     /**
      * The highest field ID in this schema, this can only increase during the life cycle of the
@@ -77,10 +78,16 @@ public final class Schema implements Serializable {
             List<Column> columns,
             @Nullable PrimaryKey primaryKey,
             int highestFieldId,
-            List<String> autoIncrementColumnNames) {
+            List<String> autoIncrementColumnNames,
+            List<Index> indexes) {
         this.columns =
                 normalizeColumns(columns, primaryKey, autoIncrementColumnNames, highestFieldId);
         this.primaryKey = primaryKey;
+        validateIndexes(indexes, primaryKey, this.columns);
+        this.indexes =
+                indexes.isEmpty()
+                        ? Collections.emptyList()
+                        : Collections.unmodifiableList(new ArrayList<>(indexes));
         this.autoIncrementColumnNames = autoIncrementColumnNames;
         // pre-create the row type as it is the most frequently used part of the schema
         this.rowType =
@@ -123,6 +130,11 @@ public final class Schema implements Serializable {
 
     public List<String> getAutoIncrementColumnNames() {
         return autoIncrementColumnNames;
+    }
+
+    /** Returns the index declarations in declaration order. */
+    public List<Index> getIndexes() {
+        return indexes;
     }
 
     public RowType getRowType() {
@@ -233,6 +245,7 @@ public final class Schema implements Serializable {
                 + primaryKey
                 + ", autoIncrementColumnNames="
                 + autoIncrementColumnNames
+                + (indexes.isEmpty() ? "" : ", indexes=" + indexes)
                 + ", highestFieldId="
                 + highestFieldId
                 + '}';
@@ -250,12 +263,13 @@ public final class Schema implements Serializable {
         return Objects.equals(columns, schema.columns)
                 && Objects.equals(autoIncrementColumnNames, schema.autoIncrementColumnNames)
                 && Objects.equals(primaryKey, schema.primaryKey)
+                && Objects.equals(indexes, schema.indexes)
                 && highestFieldId == schema.highestFieldId;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(columns, primaryKey, autoIncrementColumnNames, highestFieldId);
+        return Objects.hash(columns, primaryKey, autoIncrementColumnNames, highestFieldId, indexes);
     }
 
     // --------------------------------------------------------------------------------------------
@@ -275,10 +289,12 @@ public final class Schema implements Serializable {
         private final List<Column> columns;
         private @Nullable PrimaryKey primaryKey;
         private final List<String> autoIncrementColumnNames;
+        private final List<Index> indexes;
         private AtomicInteger highestFieldId;
 
         private Builder() {
             columns = new ArrayList<>();
+            indexes = new ArrayList<>();
             autoIncrementColumnNames = new ArrayList<>();
             highestFieldId = new AtomicInteger(-1);
         }
@@ -287,7 +303,10 @@ public final class Schema implements Serializable {
         public Builder fromSchema(Schema schema) {
             // Check that the builder is empty before adopting from an existing schema
             checkState(
-                    columns.isEmpty() && autoIncrementColumnNames.isEmpty() && primaryKey == null,
+                    columns.isEmpty()
+                            && autoIncrementColumnNames.isEmpty()
+                            && primaryKey == null
+                            && indexes.isEmpty(),
                     "Schema.Builder#fromSchema should be the first API to be called on the builder.");
 
             // Adopt columns while preserving their original IDs
@@ -298,6 +317,7 @@ public final class Schema implements Serializable {
 
             // Copy the metadata members
             this.autoIncrementColumnNames.addAll(schema.getAutoIncrementColumnNames());
+            this.indexes.addAll(schema.getIndexes());
             schema.getPrimaryKey().ifPresent(pk -> this.primaryKey = pk);
 
             return this;
@@ -558,6 +578,69 @@ public final class Schema implements Serializable {
             return this;
         }
 
+        /**
+         * Declares a synchronous secondary index with an unspecified bucket count.
+         *
+         * @see #index(String, IndexType, List, IndexVisibility, Integer)
+         */
+        @PublicEvolving
+        public Builder index(String indexName, String... columnNames) {
+            checkNotNull(columnNames, "Index column names must not be null.");
+            return index(indexName, Arrays.asList(columnNames));
+        }
+
+        /**
+         * Declares a synchronous secondary index with an unspecified bucket count.
+         *
+         * @see #index(String, IndexType, List, IndexVisibility, Integer)
+         */
+        @PublicEvolving
+        public Builder index(String indexName, List<String> columnNames) {
+            return index(indexName, IndexType.SECONDARY, columnNames);
+        }
+
+        /**
+         * Declares a synchronous index with an unspecified bucket count.
+         *
+         * @see #index(String, IndexType, List, IndexVisibility, Integer)
+         */
+        @PublicEvolving
+        public Builder index(String indexName, IndexType indexType, String... columnNames) {
+            checkNotNull(columnNames, "Index column names must not be null.");
+            return index(indexName, indexType, Arrays.asList(columnNames));
+        }
+
+        /**
+         * Declares a synchronous index with an unspecified bucket count.
+         *
+         * @see #index(String, IndexType, List, IndexVisibility, Integer)
+         */
+        @PublicEvolving
+        public Builder index(String indexName, IndexType indexType, List<String> columnNames) {
+            return index(indexName, indexType, columnNames, IndexVisibility.SYNC, null);
+        }
+
+        /**
+         * Declares an index. A null bucket count leaves bucket allocation to table creation.
+         * Indexed columns retain their declared nullability.
+         *
+         * <p>The schema must have a primary key, checked when {@link #build()} is called. Index
+         * names must be unique within the schema, match {@code [A-Za-z0-9_]+}, not start with an
+         * underscore, and not contain consecutive underscores. Each index must reference at least
+         * one column; its columns must be distinct and present in the schema. An explicit bucket
+         * count must be positive.
+         */
+        @PublicEvolving
+        public Builder index(
+                String indexName,
+                IndexType indexType,
+                List<String> columnNames,
+                IndexVisibility visibility,
+                @Nullable Integer bucketCount) {
+            indexes.add(new Index(indexName, indexType, columnNames, visibility, bucketCount));
+            return this;
+        }
+
         /** Returns the column with the given name, if it exists. */
         public Optional<Column> getColumn(String columnName) {
             return columns.stream()
@@ -567,7 +650,8 @@ public final class Schema implements Serializable {
 
         /** Returns an instance of an {@link Schema}. */
         public Schema build() {
-            return new Schema(columns, primaryKey, highestFieldId.get(), autoIncrementColumnNames);
+            return new Schema(
+                    columns, primaryKey, highestFieldId.get(), autoIncrementColumnNames, indexes);
         }
     }
 
@@ -685,6 +769,114 @@ public final class Schema implements Serializable {
         }
     }
 
+    /** An immutable index declaration in a table schema. */
+    @PublicEvolving
+    public static final class Index implements Serializable {
+        private static final long serialVersionUID = 1L;
+
+        private final String indexName;
+        private final IndexType indexType;
+        private final List<String> columnNames;
+        private final IndexVisibility visibility;
+        private final @Nullable Integer bucketCount;
+
+        private Index(
+                String indexName,
+                IndexType indexType,
+                List<String> columnNames,
+                IndexVisibility visibility,
+                @Nullable Integer bucketCount) {
+            this.indexName = checkNotNull(indexName, "Index name must not be null.");
+            this.indexType = checkNotNull(indexType, "Index type must not be null.");
+            checkNotNull(columnNames, "Index column names must not be null.");
+            for (String columnName : columnNames) {
+                checkNotNull(columnName, "Index column name must not be null.");
+            }
+            this.columnNames = Collections.unmodifiableList(new ArrayList<>(columnNames));
+            this.visibility = checkNotNull(visibility, "Index visibility must not be null.");
+            this.bucketCount = bucketCount;
+            checkArgument(
+                    indexName.matches("[A-Za-z0-9_]+")
+                            && !indexName.startsWith("_")
+                            && !indexName.contains("__"),
+                    "Invalid index name '%s': use letters, digits and underscores, without a leading underscore or consecutive underscores.",
+                    indexName);
+            checkArgument(
+                    !columnNames.isEmpty(),
+                    "Index '%s' must contain at least one column.",
+                    indexName);
+            checkArgument(
+                    duplicate(columnNames).isEmpty(),
+                    "Index '%s' must not contain duplicate columns.",
+                    indexName);
+            checkArgument(
+                    bucketCount == null || bucketCount > 0, "Index bucket count must be positive.");
+        }
+
+        /** Returns the index name. */
+        public String getIndexName() {
+            return indexName;
+        }
+
+        /** Returns the index type. */
+        public IndexType getIndexType() {
+            return indexType;
+        }
+
+        /** Returns the indexed columns in declaration order. */
+        public List<String> getColumnNames() {
+            return columnNames;
+        }
+
+        /** Returns the index visibility. */
+        public IndexVisibility getVisibility() {
+            return visibility;
+        }
+
+        /** Returns the explicit bucket count, or null when unspecified. */
+        public @Nullable Integer getBucketCount() {
+            return bucketCount;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (o == null || getClass() != o.getClass()) {
+                return false;
+            }
+            Index index = (Index) o;
+            return indexName.equals(index.indexName)
+                    && indexType == index.indexType
+                    && columnNames.equals(index.columnNames)
+                    && visibility == index.visibility
+                    && Objects.equals(bucketCount, index.bucketCount);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(indexName, indexType, columnNames, visibility, bucketCount);
+        }
+
+        @Override
+        public String toString() {
+            return "Index{"
+                    + "indexName='"
+                    + indexName
+                    + '\''
+                    + ", indexType="
+                    + indexType
+                    + ", columnNames="
+                    + columnNames
+                    + ", visibility="
+                    + visibility
+                    + ", bucketCount="
+                    + bucketCount
+                    + '}';
+        }
+    }
+
     /**
      * Primary key in a schema.
      *
@@ -739,6 +931,24 @@ public final class Schema implements Serializable {
     // ----------------------------------------------------------------------------------------
     // Helper methods
     // ----------------------------------------------------------------------------------------
+
+    private static void validateIndexes(
+            List<Index> indexes, @Nullable PrimaryKey primaryKey, List<Column> columns) {
+        if (indexes.isEmpty()) {
+            return;
+        }
+        checkState(primaryKey != null, "Indexes can only be declared on a primary-key table.");
+        Set<String> names = new HashSet<>();
+        Set<String> columnNames = columns.stream().map(Column::getName).collect(Collectors.toSet());
+        for (Index index : indexes) {
+            checkState(names.add(index.indexName), "Duplicate index name '%s'.", index.indexName);
+            checkState(
+                    columnNames.containsAll(index.columnNames),
+                    "Index '%s' references columns not present in the schema: %s",
+                    index.indexName,
+                    index.columnNames);
+        }
+    }
 
     /** Normalize columns and primary key. */
     private static List<Column> normalizeColumns(

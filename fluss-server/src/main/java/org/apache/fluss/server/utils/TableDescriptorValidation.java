@@ -89,7 +89,8 @@ public class TableDescriptorValidation {
                                     COMMIT_TIMESTAMP_COLUMN)));
 
     private static final List<DataTypeRoot> KEY_UNSUPPORTED_TYPES =
-            Arrays.asList(DataTypeRoot.ARRAY, DataTypeRoot.MAP, DataTypeRoot.ROW);
+            Arrays.asList(
+                    DataTypeRoot.ARRAY, DataTypeRoot.MAP, DataTypeRoot.ROW, DataTypeRoot.VARIANT);
 
     /** Validate table descriptor to create is valid and contain all necessary information. */
     public static void validateTableDescriptor(
@@ -97,6 +98,9 @@ public class TableDescriptorValidation {
             int maxBucketNum,
             @Nullable DataLakeFormat clusterDataLakeFormat) {
         Schema schema = tableDescriptor.getSchema();
+        if (!schema.getIndexes().isEmpty()) {
+            throw new InvalidTableException("Creating tables with indexes is not supported yet.");
+        }
         boolean hasPrimaryKey = schema.getPrimaryKey().isPresent();
         Configuration tableConf = Configuration.fromMap(tableDescriptor.getProperties());
 
@@ -131,6 +135,7 @@ public class TableDescriptorValidation {
         // check individual options
         checkReplicationFactor(tableConf);
         checkMinInSyncReplicas(tableConf);
+        checkVariantStorageFormat(tableConf, schema);
         checkLogFormat(tableConf, hasPrimaryKey);
         checkArrowCompression(tableConf);
         checkMergeEngine(tableConf, hasPrimaryKey, schema);
@@ -146,12 +151,14 @@ public class TableDescriptorValidation {
         validateStatisticsConfig(tableDescriptor);
         checkTableLakeFormatMatchesCluster(tableConf, clusterDataLakeFormat);
         checkCustomLakePathSupported(tableConf, clusterDataLakeFormat);
+        checkLakeBranchSupported(tableConf, clusterDataLakeFormat);
     }
 
     /** Validates the schema after altering table columns. */
     @Internal
     public static void validateAlterTableSchema(TableInfo table, Schema newSchema) {
         checkSystemColumns(newSchema.getRowType());
+        checkVariantStorageFormat(table.getProperties(), newSchema);
         if (table.getTableConfig()
                 .getMergeEngineType()
                 .map(MergeEngineType.AGGREGATION::equals)
@@ -260,6 +267,25 @@ public class TableDescriptorValidation {
         if (dataLakeFormat != DataLakeFormat.PAIMON && dataLakeFormat != DataLakeFormat.ICEBERG) {
             throw new InvalidConfigException(
                     "Custom lake table path is only supported for Paimon and Iceberg.");
+        }
+    }
+
+    private static void checkLakeBranchSupported(
+            Configuration tableConf, @Nullable DataLakeFormat clusterDataLakeFormat) {
+        if (!tableConf.contains(ConfigOptions.TABLE_DATALAKE_BRANCH)) {
+            return;
+        }
+        DataLakeFormat format =
+                tableConf
+                        .getOptional(ConfigOptions.TABLE_DATALAKE_FORMAT)
+                        .orElse(clusterDataLakeFormat);
+        if (format != DataLakeFormat.PAIMON) {
+            throw new InvalidConfigException(
+                    "'table.datalake.branch' is only supported for Paimon.");
+        }
+        String branch = tableConf.get(ConfigOptions.TABLE_DATALAKE_BRANCH);
+        if (branch.trim().isEmpty()) {
+            throw new InvalidConfigException("'table.datalake.branch' must not be empty.");
         }
     }
 
@@ -542,6 +568,38 @@ public class TableDescriptorValidation {
                                                 replicationFactor));
                             }
                         });
+    }
+
+    private static void checkVariantStorageFormat(Configuration tableConf, Schema schema) {
+        if (!containsVariant(schema.getRowType())) {
+            return;
+        }
+        LogFormat logFormat = tableConf.get(ConfigOptions.TABLE_LOG_FORMAT);
+        if (logFormat != LogFormat.COMPACTED && logFormat != LogFormat.ARROW) {
+            throw new InvalidTableException(
+                    String.format(
+                            "VARIANT fields require ARROW or COMPACTED log format, but '%s' is %s.",
+                            ConfigOptions.TABLE_LOG_FORMAT.key(), logFormat));
+        }
+        KvFormat kvFormat = tableConf.get(ConfigOptions.TABLE_KV_FORMAT);
+        if (schema.getPrimaryKey().isPresent() && kvFormat != KvFormat.COMPACTED) {
+            throw new InvalidTableException(
+                    String.format(
+                            "VARIANT fields require COMPACTED KV format, but '%s' is %s.",
+                            ConfigOptions.TABLE_KV_FORMAT.key(), kvFormat));
+        }
+    }
+
+    private static boolean containsVariant(DataType type) {
+        if (type.getTypeRoot() == DataTypeRoot.VARIANT) {
+            return true;
+        }
+        for (DataType child : type.getChildren()) {
+            if (containsVariant(child)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void checkLogFormat(Configuration tableConf, boolean hasPrimaryKey) {

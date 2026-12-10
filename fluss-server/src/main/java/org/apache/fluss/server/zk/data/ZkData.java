@@ -23,6 +23,13 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.security.acl.Resource;
 import org.apache.fluss.security.acl.ResourceType;
+import org.apache.fluss.server.metadata.PartitionTombstone;
+import org.apache.fluss.server.zk.data.bulkload.BulkLoadBucket;
+import org.apache.fluss.server.zk.data.bulkload.BulkLoadBucketJsonSerde;
+import org.apache.fluss.server.zk.data.bulkload.BulkLoadTarget;
+import org.apache.fluss.server.zk.data.bulkload.BulkLoadTargetJsonSerde;
+import org.apache.fluss.server.zk.data.bulkload.BulkLoadTransaction;
+import org.apache.fluss.server.zk.data.bulkload.BulkLoadTransactionJsonSerde;
 import org.apache.fluss.server.zk.data.lake.LakeTable;
 import org.apache.fluss.server.zk.data.lake.LakeTableJsonSerde;
 import org.apache.fluss.server.zk.data.lease.KvSnapshotLeaseMetadata;
@@ -35,7 +42,10 @@ import org.apache.fluss.utils.types.Tuple2;
 import javax.annotation.Nullable;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 import java.util.Map;
+
+import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /** The data and path stored in ZooKeeper nodes (znodes). */
 public final class ZkData {
@@ -83,6 +93,34 @@ public final class ZkData {
     public static final class TablesZNode {
         public static String path(String databaseName) {
             return DatabaseZNode.path(databaseName) + "/tables";
+        }
+    }
+
+    /** Deleted-partition bitmap for one table generation; removed with the table directory. */
+    public static final class PartitionTombstoneZNode {
+        public static String path(TablePath tablePath, long tableId) {
+            return TableZNode.path(tablePath) + "/partition_tombstone-" + tableId;
+        }
+
+        public static byte[] encode(PartitionTombstone tombstone) {
+            return JsonSerdeUtils.writeValueAsBytes(
+                    tombstone,
+                    (value, out) -> {
+                        out.writeStartObject();
+                        out.writeBinaryField("deletedPartitionIdsBitmap", value.toBitmapBytes());
+                        out.writeEndObject();
+                    });
+        }
+
+        public static PartitionTombstone decode(byte[] json) {
+            return JsonSerdeUtils.readValue(
+                    json,
+                    node -> {
+                        String bitmap = node.path("deletedPartitionIdsBitmap").textValue();
+                        checkArgument(bitmap != null, "Invalid deletedPartitionIdsBitmap.");
+                        return PartitionTombstone.fromBitmapBytes(
+                                Base64.getDecoder().decode(bitmap));
+                    });
         }
     }
 
@@ -297,6 +335,119 @@ public final class ZkData {
     public static final class WriterIdZNode {
         public static String path() {
             return "/metadata/writer_id";
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // ZNodes under "/bulk_load/"
+    // ------------------------------------------------------------------------------------------
+
+    /** The transaction and ownership directories of one physical table. */
+    public static final class BulkLoadTableZNode {
+        public static String root() {
+            return "/bulk_load/tables";
+        }
+
+        public static String path(long tableId) {
+            return root() + "/" + tableId;
+        }
+
+        public static String transactions(long tableId) {
+            return path(tableId) + "/transactions";
+        }
+    }
+
+    /** The transaction record written by BeginBulkLoad. */
+    public static final class BulkLoadTransactionZNode {
+        public static String path(long tableId, String bulkLoadId) {
+            return BulkLoadTableZNode.transactions(tableId) + "/" + bulkLoadId;
+        }
+
+        public static byte[] encode(BulkLoadTransaction transaction) {
+            return JsonSerdeUtils.writeValueAsBytes(
+                    transaction, BulkLoadTransactionJsonSerde.INSTANCE);
+        }
+
+        public static BulkLoadTransaction decode(byte[] json) {
+            return JsonSerdeUtils.readValue(json, BulkLoadTransactionJsonSerde.INSTANCE);
+        }
+    }
+
+    /** The table or physical partition targeted by a transaction. */
+    public static final class BulkLoadTargetZNode {
+        public static String root(long tableId, String bulkLoadId) {
+            return BulkLoadTransactionZNode.path(tableId, bulkLoadId) + "/targets";
+        }
+
+        public static String partitions(long tableId, String bulkLoadId) {
+            return root(tableId, bulkLoadId) + "/partitions";
+        }
+
+        public static String path(long tableId, String bulkLoadId, @Nullable Long partitionId) {
+            return partitionId == null
+                    ? root(tableId, bulkLoadId) + "/table"
+                    : partitions(tableId, bulkLoadId) + "/" + partitionId;
+        }
+
+        public static byte[] encode(BulkLoadTarget target) {
+            return JsonSerdeUtils.writeValueAsBytes(target, BulkLoadTargetJsonSerde.INSTANCE);
+        }
+
+        public static BulkLoadTarget decode(byte[] json) {
+            return JsonSerdeUtils.readValue(json, BulkLoadTargetJsonSerde.INSTANCE);
+        }
+    }
+
+    /** The transaction that currently owns a table or physical partition. */
+    public static final class BulkLoadOwnerZNode {
+        public static String root(long tableId) {
+            return BulkLoadTableZNode.path(tableId) + "/owners";
+        }
+
+        public static String partitions(long tableId) {
+            return root(tableId) + "/partitions";
+        }
+
+        public static String path(long tableId, @Nullable Long partitionId) {
+            return partitionId == null
+                    ? root(tableId) + "/table"
+                    : partitions(tableId) + "/" + partitionId;
+        }
+
+        public static byte[] encode(String bulkLoadId) {
+            return JsonSerdeUtils.writeValueAsBytes(
+                    bulkLoadId,
+                    (id, out) -> {
+                        out.writeStartObject();
+                        out.writeNumberField("version", 1);
+                        out.writeStringField("bulk_load_id", id);
+                        out.writeEndObject();
+                    });
+        }
+
+        public static String decode(byte[] json) {
+            return JsonSerdeUtils.readValue(json, node -> node.get("bulk_load_id").asText());
+        }
+    }
+
+    /** The allocation and commit state of a target bucket. */
+    public static final class BulkLoadBucketZNode {
+        public static String root(BulkLoadTransaction transaction, @Nullable Long partitionId) {
+            return BulkLoadTargetZNode.path(
+                            transaction.tableId, transaction.bulkLoadId, partitionId)
+                    + "/buckets";
+        }
+
+        public static String path(BulkLoadTransaction transaction, TableBucket bucket) {
+            return root(transaction, bucket.getPartitionId()) + "/" + bucket.getBucket();
+        }
+
+        public static byte[] encode(BulkLoadBucket bucket) {
+            return JsonSerdeUtils.writeValueAsBytes(bucket, BulkLoadBucketJsonSerde.INSTANCE);
+        }
+
+        public static BulkLoadBucket decode(byte[] json) {
+            return JsonSerdeUtils.readValue(json, BulkLoadBucketJsonSerde.INSTANCE);
         }
     }
 

@@ -19,6 +19,7 @@ package org.apache.fluss.server.kv.rocksdb;
 
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.LookupLimitExceededException;
 import org.apache.fluss.metrics.Counter;
 import org.apache.fluss.metrics.Histogram;
 import org.apache.fluss.rocksdb.RocksDBOperationUtils;
@@ -51,6 +52,8 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+
+import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /** A wrapper for the operation of {@link io.github.fluss_contrib.rocksdb.RocksDB}. */
 public class RocksDBKv implements AutoCloseable {
@@ -305,7 +308,9 @@ public class RocksDBKv implements AutoCloseable {
             if (upperBound != null) {
                 upperBoundSlice = new Slice(upperBound);
             }
-            readOptions = new ReadOptions().setTotalOrderSeek(true);
+            // Keep total-order seeks outside the extractor's domain. For in-domain seeks,
+            // prefixSameAsStart allows compatible SSTs to use their prefix filters.
+            readOptions = new ReadOptions().setTotalOrderSeek(true).setPrefixSameAsStart(true);
             if (upperBoundSlice != null) {
                 readOptions.setIterateUpperBound(upperBoundSlice);
             }
@@ -348,6 +353,18 @@ public class RocksDBKv implements AutoCloseable {
 
         /** Seeks and collects values from the view fixed when this lookup was opened. */
         public List<byte[]> readAll() throws IOException {
+            return readAll(0);
+        }
+
+        /**
+         * Seeks and collects values from the view fixed when this lookup was opened.
+         *
+         * @param maxCandidates maximum values per prefix, or 0 for an unbounded lookup
+         * @throws IllegalArgumentException if maxCandidates is negative
+         * @throws LookupLimitExceededException if another candidate exists beyond the limit
+         */
+        public List<byte[]> readAll(int maxCandidates) throws IOException {
+            checkArgument(maxCandidates >= 0, "maxCandidates must be nonnegative.");
             if (closed) {
                 throw new IOException("Prefix lookup is closed.");
             }
@@ -355,6 +372,12 @@ public class RocksDBKv implements AutoCloseable {
             try {
                 iterator.seek(prefixKey);
                 while (iterator.isValid()) {
+                    if (maxCandidates > 0 && values.size() == maxCandidates) {
+                        throw new LookupLimitExceededException(
+                                "The lookup candidate limit of "
+                                        + maxCandidates
+                                        + " was exceeded.");
+                    }
                     values.add(iterator.value());
                     iterator.next();
                 }

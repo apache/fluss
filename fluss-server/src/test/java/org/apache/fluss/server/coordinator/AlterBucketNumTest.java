@@ -961,7 +961,7 @@ class AlterBucketNumTest {
                                     try {
                                         // The concurrent delete wins the race just before commit.
                                         metadataManager.dropPartition(
-                                                tablePath,
+                                                tableInfo,
                                                 ResolvedPartitionSpec.fromPartitionName(
                                                         tableInfo.getPartitionKeys(),
                                                         victimPartition),

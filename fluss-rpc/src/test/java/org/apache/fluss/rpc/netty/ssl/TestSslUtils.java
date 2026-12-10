@@ -21,10 +21,14 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.util.SelfSignedCertificate;
 
+import org.bouncycastle.asn1.pkcs.PrivateKeyInfo;
 import org.bouncycastle.asn1.x500.X500Name;
+import org.bouncycastle.asn1.x509.BasicConstraints;
+import org.bouncycastle.asn1.x509.ExtendedKeyUsage;
 import org.bouncycastle.asn1.x509.Extension;
 import org.bouncycastle.asn1.x509.GeneralName;
 import org.bouncycastle.asn1.x509.GeneralNames;
+import org.bouncycastle.asn1.x509.KeyPurposeId;
 import org.bouncycastle.cert.X509CertificateHolder;
 import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter;
 import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder;
@@ -32,6 +36,7 @@ import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
 
 import java.io.OutputStream;
 import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyPair;
@@ -40,6 +45,7 @@ import java.security.KeyStore;
 import java.security.PrivateKey;
 import java.security.cert.Certificate;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Date;
 import java.util.List;
 
@@ -63,6 +69,15 @@ public class TestSslUtils {
     /** Generate a self-signed certificate whose subject CN is {@code fqdn}. */
     public static SelfSignedCertificate generateCertificate(String fqdn) throws Exception {
         return new SelfSignedCertificate(fqdn);
+    }
+
+    /**
+     * Generate a self-signed certificate whose subject CN is {@code fqdn}, valid from {@code
+     * notBefore} to {@code notAfter}. X.509 stores both times in whole seconds.
+     */
+    public static SelfSignedCertificate generateCertificate(
+            String fqdn, Date notBefore, Date notAfter) throws Exception {
+        return new SelfSignedCertificate(fqdn, notBefore, notAfter);
     }
 
     /**
@@ -102,6 +117,65 @@ public class TestSslUtils {
         return new KeyStore.PrivateKeyEntry(
                 keyPair.getPrivate(),
                 new Certificate[] {new JcaX509CertificateConverter().getCertificate(holder)});
+    }
+
+    /**
+     * Generate a key and a certificate for {@code cn}, issued by a new certificate authority (CA).
+     * The extended key usage of the certificate allows TLS server authentication, and TLS client
+     * authentication only if {@code clientAuth} is true.
+     *
+     * <p>The JDK checks the extended key usage only for a certificate that a CA issued, not for a
+     * certificate that the truststore holds itself.
+     *
+     * @return the key with the chain of the certificate and the CA certificate
+     */
+    public static KeyStore.PrivateKeyEntry generateCaSignedCertificate(
+            String cn, boolean clientAuth) throws Exception {
+        KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+        generator.initialize(2048);
+        KeyPair caKeyPair = generator.generateKeyPair();
+        KeyPair keyPair = generator.generateKeyPair();
+        X500Name caName = new X500Name("CN=Test CA");
+        long now = System.currentTimeMillis();
+        Date notBefore = new Date(now - 86_400_000L);
+        Date notAfter = new Date(now + 86_400_000L);
+        JcaX509CertificateConverter converter = new JcaX509CertificateConverter();
+        JcaContentSignerBuilder signer = new JcaContentSignerBuilder("SHA256withRSA");
+        Certificate caCert =
+                converter.getCertificate(
+                        new JcaX509v3CertificateBuilder(
+                                        caName,
+                                        BigInteger.valueOf(now),
+                                        notBefore,
+                                        notAfter,
+                                        caName,
+                                        caKeyPair.getPublic())
+                                .addExtension(
+                                        Extension.basicConstraints,
+                                        true,
+                                        new BasicConstraints(true))
+                                .build(signer.build(caKeyPair.getPrivate())));
+        KeyPurposeId[] purposes =
+                clientAuth
+                        ? new KeyPurposeId[] {
+                            KeyPurposeId.id_kp_serverAuth, KeyPurposeId.id_kp_clientAuth
+                        }
+                        : new KeyPurposeId[] {KeyPurposeId.id_kp_serverAuth};
+        Certificate cert =
+                converter.getCertificate(
+                        new JcaX509v3CertificateBuilder(
+                                        caName,
+                                        BigInteger.valueOf(now + 1),
+                                        notBefore,
+                                        notAfter,
+                                        new X500Name("CN=" + cn),
+                                        keyPair.getPublic())
+                                .addExtension(
+                                        Extension.extendedKeyUsage,
+                                        false,
+                                        new ExtendedKeyUsage(purposes))
+                                .build(signer.build(caKeyPair.getPrivate())));
+        return new KeyStore.PrivateKeyEntry(keyPair.getPrivate(), new Certificate[] {cert, caCert});
     }
 
     /** Create a JKS keystore file holding the private key and certificate of {@code cert}. */
@@ -148,13 +222,79 @@ public class TestSslUtils {
         return createTrustStore(dir, fileName, storeType, cert.cert());
     }
 
-    /** Create a truststore file of the given {@code storeType} trusting {@code cert}. */
+    /** Create a truststore file of the given {@code storeType} trusting each of {@code certs}. */
     public static Path createTrustStore(
-            Path dir, String fileName, String storeType, Certificate cert) throws Exception {
+            Path dir, String fileName, String storeType, Certificate... certs) throws Exception {
         KeyStore trustStore = KeyStore.getInstance(storeType);
         trustStore.load(null, null);
-        trustStore.setCertificateEntry("cert", cert);
+        for (int i = 0; i < certs.length; i++) {
+            trustStore.setCertificateEntry("cert" + i, certs[i]);
+        }
         return store(dir, fileName, trustStore);
+    }
+
+    /** Write {@code certs} as PEM {@code CERTIFICATE} blocks, in the given order. */
+    public static Path writeCertificatesPem(Path dir, String fileName, Certificate... certs)
+            throws Exception {
+        byte[][] blocks = new byte[certs.length][];
+        for (int i = 0; i < certs.length; i++) {
+            blocks[i] = certs[i].getEncoded();
+        }
+        return writePem(dir, fileName, "CERTIFICATE", blocks);
+    }
+
+    /** Write {@code key} as an unencrypted PKCS#8 PEM key ({@code BEGIN PRIVATE KEY}). */
+    public static Path writePkcs8KeyPem(Path dir, String fileName, PrivateKey key)
+            throws Exception {
+        return writePem(dir, fileName, "PRIVATE KEY", key.getEncoded());
+    }
+
+    /**
+     * Write an RSA {@code key} as a PKCS#1 PEM key ({@code BEGIN RSA PRIVATE KEY}), or an EC key as
+     * a SEC1 PEM key ({@code BEGIN EC PRIVATE KEY}). These are the formats of {@code openssl} and
+     * of cert-manager by default.
+     */
+    public static Path writeTraditionalKeyPem(Path dir, String fileName, PrivateKey key)
+            throws Exception {
+        byte[] der =
+                PrivateKeyInfo.getInstance(key.getEncoded())
+                        .parsePrivateKey()
+                        .toASN1Primitive()
+                        .getEncoded();
+        String label = "EC".equals(key.getAlgorithm()) ? "EC PRIVATE KEY" : "RSA PRIVATE KEY";
+        return writePem(dir, fileName, label, der);
+    }
+
+    /** Write each of {@code blocks} as a PEM block with {@code label}, in 64-character lines. */
+    public static Path writePem(Path dir, String fileName, String label, byte[]... blocks)
+            throws Exception {
+        StringBuilder pem = new StringBuilder();
+        Base64.Encoder encoder =
+                Base64.getMimeEncoder(64, "\n".getBytes(StandardCharsets.US_ASCII));
+        for (byte[] block : blocks) {
+            pem.append("-----BEGIN ").append(label).append("-----\n");
+            pem.append(encoder.encodeToString(block)).append('\n');
+            pem.append("-----END ").append(label).append("-----\n");
+        }
+        Path path = dir.resolve(fileName);
+        Files.write(path, pem.toString().getBytes(StandardCharsets.US_ASCII));
+        return path;
+    }
+
+    /**
+     * Write the certificate, the PKCS#8 key and, as the CA file, the certificate again of {@code
+     * cert} as {@code <prefix>.crt}, {@code <prefix>.key} and {@code <prefix>-ca.crt}. A
+     * self-signed certificate is its own CA.
+     *
+     * @return the certificate, key and CA file, in this order
+     */
+    public static Path[] writePemFiles(Path dir, String prefix, SelfSignedCertificate cert)
+            throws Exception {
+        return new Path[] {
+            writeCertificatesPem(dir, prefix + ".crt", cert.cert()),
+            writePkcs8KeyPem(dir, prefix + ".key", cert.key()),
+            writeCertificatesPem(dir, prefix + "-ca.crt", cert.cert())
+        };
     }
 
     private static Path store(Path dir, String fileName, KeyStore keyStore) throws Exception {
@@ -202,6 +342,32 @@ public class TestSslUtils {
         if (keyStore != null) {
             conf.setString(ConfigOptions.CLIENT_SSL_KEYSTORE_PATH.key(), keyStore.toString());
             conf.setString(ConfigOptions.CLIENT_SSL_KEYSTORE_PASSWORD.key(), PASSWORD);
+        }
+    }
+
+    /**
+     * Populate {@code conf} with the server-side PEM options: TLS enabled for the {@link
+     * #TLS_LISTENER} listener, a certificate and key and, when {@code ca != null}, a CA file.
+     */
+    public static void setServerPemConfig(Configuration conf, Path certificate, Path key, Path ca) {
+        conf.setString(ConfigOptions.SERVER_SSL_ENABLED_LISTENERS.key(), TLS_LISTENER);
+        conf.setString(ConfigOptions.SERVER_SSL_CERTIFICATE_PATH.key(), certificate.toString());
+        conf.setString(ConfigOptions.SERVER_SSL_KEY_PATH.key(), key.toString());
+        if (ca != null) {
+            conf.setString(ConfigOptions.SERVER_SSL_CA_PATH.key(), ca.toString());
+        }
+    }
+
+    /**
+     * Populate {@code conf} with the client-side PEM options: TLS enabled, a CA file and, when
+     * {@code certificate != null}, a certificate and key for mutual TLS.
+     */
+    public static void setClientPemConfig(Configuration conf, Path ca, Path certificate, Path key) {
+        conf.setBoolean(ConfigOptions.CLIENT_SSL_ENABLED.key(), true);
+        conf.setString(ConfigOptions.CLIENT_SSL_CA_PATH.key(), ca.toString());
+        if (certificate != null) {
+            conf.setString(ConfigOptions.CLIENT_SSL_CERTIFICATE_PATH.key(), certificate.toString());
+            conf.setString(ConfigOptions.CLIENT_SSL_KEY_PATH.key(), key.toString());
         }
     }
 }

@@ -144,6 +144,57 @@ for (size_t i = 0; i < batches.Size(); ++i) {
 }
 ```
 
+## Resuming a consumer group
+
+Assign each bucket to one reader in the group. Here `orders` is an open, non-partitioned
+table, and this reader owns bucket 0. Configure the group before creating the scanner:
+
+```cpp
+fluss::ConsumerGroupOptions group{"orders-worker"};
+
+fluss::LogScanner scanner;
+Check(orders.NewScan().CreateLogScanner(group, scanner));
+const fluss::TableBucket orders_0{orders.GetTableInfo().table_id, 0, std::nullopt};
+```
+
+Choose **one** starting position for the bucket:
+
+| Start at | Single-table call |
+| --- | --- |
+| Explicit offset 42 | `scanner.Subscribe(0, 42)` |
+| The group's saved next offset | `scanner.SubscribeFromCommitted({orders_0})` |
+
+Both calls return a `fluss::Result`. The examples use an application helper, `Check`, to stop
+on a failed result. To resume, call:
+
+```cpp
+Check(scanner.SubscribeFromCommitted({orders_0}));
+```
+
+The first poll looks up the saved offset. A bucket without a commit starts at earliest.
+
+For a partitioned table, supply the partition ID as the third field of `TableBucket` instead
+of `std::nullopt`. To start at an explicit offset on a single partitioned table, use
+`scanner.SubscribePartitionBuckets(partition_id, bucket_id, start_offset)`.
+
+After processing a **whole** poll result, call `scanner.CommitSync()` to save the next position
+for each bucket. For a **partial** result, pass the next offset after the last record processed
+in order. For example, if bucket 0 returned offsets 40–49 and only 40 and 41 are finished:
+
+```cpp
+const fluss::OffsetAndMetadata next{42, std::nullopt};  // Resume at 42; no commit metadata.
+auto committed = scanner.CommitSync({fluss::ConsumerOffset{orders_0, next}});
+if (!committed.Ok()) {
+    ReportCommitFailure(committed);
+    return;
+}
+```
+
+`ReportCommitFailure` is application code. Give it the full `OffsetCommitResult`: a request
+can succeed while one bucket fails. Check `committed.result` for request errors and
+`committed.buckets` for individual outcomes before deciding whether to retry.
+See [Consumer offset management](../api-reference.md#consumer-offset-management).
+
 ## Filter Pushdown
 
 Configure statistics for columns used by filters:

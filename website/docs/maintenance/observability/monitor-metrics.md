@@ -280,6 +280,53 @@ Some metrics might not be exposed when using other JVM implementations (e.g. IBM
   </tbody>
 </table>
 
+### TLS
+
+The server reports these metrics for each listener in `security.ssl.enabled.listeners`, labeled with <code>listener</code>. The client reports them when `client.security.ssl.enabled` is true. A handshake counts as failed when it ends with a TLS error, including a handshake timeout and a peer that does not speak TLS. A connection that closes during the handshake without a TLS error, such as a TCP health check, does not count.
+
+<table class="table table-bordered">
+  <thead>
+    <tr>
+      <th class="text-left" style={{width: '30pt'}}>Scope</th>
+      <th class="text-left" style={{width: '150pt'}}>Infix</th>
+      <th class="text-left" style={{width: '80pt'}}>Metrics</th>
+      <th class="text-left" style={{width: '300pt'}}>Description</th>
+      <th class="text-left" style={{width: '40pt'}}>Type</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th rowspan="3"><strong>coordinator/tabletserver</strong></th>
+      <td rowspan="3">tls_listener</td>
+      <td>handshakeFailures</td>
+      <td>The number of failed TLS handshakes on the listener.</td>
+      <td>Counter</td>
+    </tr>
+    <tr>
+      <td>handshakeSuccesses</td>
+      <td>The number of completed TLS handshakes on the listener.</td>
+      <td>Counter</td>
+    </tr>
+    <tr>
+      <td>certificateDaysToExpiry</td>
+      <td>The days until the server certificate expires, rounded up. The certificate comes from <code>security.ssl.keystore.path</code> or <code>security.ssl.certificate.path</code>. If the chain holds several certificates, the one that expires first counts. A value of 0 or less means that the certificate has expired. The value is updated when the server reloads its certificate.</td>
+      <td>Gauge</td>
+    </tr>
+    <tr>
+      <th rowspan="2"><strong>client</strong></th>
+      <td rowspan="2">tls</td>
+      <td>handshakeFailures</td>
+      <td>The number of failed TLS handshakes of the client. With TLS 1.3 and mTLS, a server that rejects the client certificate does so after the client completed its handshake. Such a connection counts as one success and one failure.</td>
+      <td>Counter</td>
+    </tr>
+    <tr>
+      <td>handshakeSuccesses</td>
+      <td>The number of completed TLS handshakes of the client.</td>
+      <td>Counter</td>
+    </tr>
+  </tbody>
+</table>
+
 ### Coordinator Server
 
 <table class="table table-bordered">
@@ -693,7 +740,7 @@ Some metrics might not be exposed when using other JVM implementations (e.g. IBM
       <td>Gauge</td>
     </tr>
     <tr>
-      <th rowspan="10">tabletserver</th>
+      <th rowspan="12">tabletserver</th>
       <td rowspan="1">request</td>
       <td>requestQueueSize</td>
       <td>The TabletServer node network waiting queue size.</td>
@@ -706,7 +753,7 @@ Some metrics might not be exposed when using other JVM implementations (e.g. IBM
       <td>Gauge</td>
     </tr>
     <tr>
-      <td rowspan="7">
+      <td rowspan="9">
           request_produceLog
           request_putKv
           request_historicalPutKv
@@ -747,8 +794,18 @@ Some metrics might not be exposed when using other JVM implementations (e.g. IBM
     </tr>
     <tr>
       <td>requestProcessTimeMs</td>
-      <td>The time the current TabletServer node spends to process a request.</td>
+      <td>Time from request dequeue until the response future completes, including asynchronous waits such as delayed writes.</td>
       <td>Histogram</td>
+    </tr>
+    <tr>
+      <td>requestSyncProcessTimeUs</td>
+      <td>Time a request occupies a TabletServer request worker, from dequeue through synchronous processing and request-buffer release. Includes failed requests but excludes later asynchronous waits.</td>
+      <td>Histogram</td>
+    </tr>
+    <tr>
+      <td>requestSyncProcessTimeUsSum</td>
+      <td>Cumulative request worker occupancy in microseconds for each request type. Use its increase over an interval to compare worker time consumed by request types.</td>
+      <td>Counter</td>
     </tr>
     <tr>
       <td>requestQueueTimeMs</td>
@@ -1094,6 +1151,8 @@ Since Fluss 1.1, the latency P99 and cumulative write stall metrics use the name
 
 These metrics use Sum aggregation to show the total value across all buckets of a table, providing an overall view of table-level I/O and storage operations.
 
+Block cache hits and misses count this table's own lookups, even when <code>kv.rocksdb.shared-block-cache.size</code> makes the cache shared by the whole server. When <code>kv.rocksdb.block.cache-index-and-filter-blocks</code> is false (the default), table readers hold unpartitioned index and filter blocks outside the cache, so the index and filter counters stay near 0; partitions of partitioned indexes and filters are still counted.
+
 <table class="table table-bordered">
   <thead>
     <tr>
@@ -1106,8 +1165,8 @@ These metrics use Sum aggregation to show the total value across all buckets of 
   </thead>
   <tbody>
     <tr>
-      <th rowspan="5"><strong>tabletserver</strong></th>
-      <td rowspan="5">table</td>
+      <th rowspan="11"><strong>tabletserver</strong></th>
+      <td rowspan="11">table</td>
       <td>rocksdbBytesReadTotal</td>
       <td>Total bytes read across all buckets of this table. This includes both user reads and internal reads (e.g., compaction reads).</td>
       <td>Gauge</td>
@@ -1130,6 +1189,36 @@ These metrics use Sum aggregation to show the total value across all buckets of 
     <tr>
       <td>rocksdbCompactionBytesWrittenTotal</td>
       <td>Total compaction bytes written across all buckets of this table. This represents the amount of data written during compaction operations.</td>
+      <td>Gauge</td>
+    </tr>
+    <tr>
+      <td>rocksdbBlockCacheDataHitTotal</td>
+      <td>Total data block lookups of this table served by the block cache.</td>
+      <td>Gauge</td>
+    </tr>
+    <tr>
+      <td>rocksdbBlockCacheDataMissTotal</td>
+      <td>Total data block lookups of this table that missed the block cache.</td>
+      <td>Gauge</td>
+    </tr>
+    <tr>
+      <td>rocksdbBlockCacheIndexHitTotal</td>
+      <td>Total index block lookups of this table served by the block cache.</td>
+      <td>Gauge</td>
+    </tr>
+    <tr>
+      <td>rocksdbBlockCacheIndexMissTotal</td>
+      <td>Total index block lookups of this table that missed the block cache.</td>
+      <td>Gauge</td>
+    </tr>
+    <tr>
+      <td>rocksdbBlockCacheFilterHitTotal</td>
+      <td>Total filter block lookups of this table served by the block cache.</td>
+      <td>Gauge</td>
+    </tr>
+    <tr>
+      <td>rocksdbBlockCacheFilterMissTotal</td>
+      <td>Total filter block lookups of this table that missed the block cache.</td>
       <td>Gauge</td>
     </tr>
   </tbody>

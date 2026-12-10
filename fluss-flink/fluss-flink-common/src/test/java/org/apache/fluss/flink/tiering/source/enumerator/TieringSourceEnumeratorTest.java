@@ -45,7 +45,10 @@ import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.rpc.gateway.CoordinatorGateway;
 import org.apache.fluss.rpc.messages.CommitLakeTableSnapshotRequest;
+import org.apache.fluss.rpc.messages.LakeTieringHeartbeatRequest;
+import org.apache.fluss.rpc.messages.LakeTieringHeartbeatResponse;
 import org.apache.fluss.rpc.messages.PbLakeTableOffsetForBucket;
 import org.apache.fluss.rpc.messages.PbLakeTableSnapshotInfo;
 import org.apache.fluss.utils.concurrent.FutureUtils;
@@ -65,6 +68,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.lang.reflect.Proxy;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -73,6 +77,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
@@ -497,6 +502,106 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
                     .forEach(a -> a.assignment().values().forEach(actualLogAssignment::addAll));
             assertTieringSplitsMatch(actualLogAssignment, expectedLogAssignment);
         }
+    }
+
+    @Test
+    void testTableIsReportedWithEpochOfCoordinatorThatAssignedIt() throws Throwable {
+        TablePath tablePath = tableNames.tablePath(DEFAULT_DB, "tiering-test-coordinator-epoch");
+        createTable(tablePath, DEFAULT_LOG_TABLE_DESCRIPTOR);
+        int coordinatorEpoch =
+                coordinatorGateway
+                        .lakeTieringHeartbeat(new LakeTieringHeartbeatRequest())
+                        .get()
+                        .getCoordinatorEpoch();
+
+        // once bumped, heartbeat responses look like they come from a new coordinator leader
+        AtomicInteger epochBump = new AtomicInteger(0);
+        Map<Long, Integer> coordinatorEpochOfFinishedTables = new ConcurrentHashMap<>();
+        CoordinatorGateway gateway =
+                (CoordinatorGateway)
+                        Proxy.newProxyInstance(
+                                CoordinatorGateway.class.getClassLoader(),
+                                new Class<?>[] {CoordinatorGateway.class},
+                                (proxy, method, args) -> {
+                                    Object result = method.invoke(coordinatorGateway, args);
+                                    if (!method.getName().equals("lakeTieringHeartbeat")) {
+                                        return result;
+                                    }
+                                    ((LakeTieringHeartbeatRequest) args[0])
+                                            .getFinishedTablesList()
+                                            .forEach(
+                                                    finishedTable ->
+                                                            coordinatorEpochOfFinishedTables.put(
+                                                                    finishedTable.getTableId(),
+                                                                    finishedTable
+                                                                            .getCoordinatorEpoch()));
+                                    return ((CompletableFuture<?>) result)
+                                            .thenApply(
+                                                    response -> {
+                                                        LakeTieringHeartbeatResponse heartbeat =
+                                                                (LakeTieringHeartbeatResponse)
+                                                                        response;
+                                                        return heartbeat.setCoordinatorEpoch(
+                                                                heartbeat.getCoordinatorEpoch()
+                                                                        + epochBump.get());
+                                                    });
+                                });
+
+        try (FlussMockSplitEnumeratorContext<FlinkTieringSplit> context =
+                new FlussMockSplitEnumeratorContext<>(1)) {
+            TieringSourceEnumerator enumerator = createTieringSourceEnumerator(flussConf, context);
+            enumerator.start(gateway, admin, new TieringSplitGenerator(admin));
+            appendRow(tablePath, DEFAULT_LOG_TABLE_DESCRIPTOR, 0, 1);
+            registerReaderAndHandleSplitRequests(context, enumerator, 1, 0);
+
+            // assigned by the old coordinator, so still reported with the old epoch
+            waitUntilTieringTableSplitAssignmentReady(context, 1, 200L);
+            long oldCoordinatorTableId = lastAssignedTableId(context);
+            epochBump.set(1);
+            finishTableAndWaitUntilReported(
+                    context, enumerator, oldCoordinatorTableId, coordinatorEpochOfFinishedTables);
+            assertThat(coordinatorEpochOfFinishedTables)
+                    .containsEntry(oldCoordinatorTableId, coordinatorEpoch);
+
+            // assigned by the new coordinator, so reported with the new epoch
+            coordinatorEpochOfFinishedTables.clear();
+            appendRow(tablePath, DEFAULT_LOG_TABLE_DESCRIPTOR, 0, 1);
+            enumerator.handleSplitRequest(0, "localhost-0");
+            waitUntilTieringTableSplitAssignmentReady(context, 2, 200L);
+            long newCoordinatorTableId = lastAssignedTableId(context);
+            finishTableAndWaitUntilReported(
+                    context, enumerator, newCoordinatorTableId, coordinatorEpochOfFinishedTables);
+            assertThat(coordinatorEpochOfFinishedTables)
+                    .containsEntry(newCoordinatorTableId, coordinatorEpoch + 1);
+        }
+    }
+
+    // the shared cluster may assign a table of another test, so use the one actually assigned
+    private static long lastAssignedTableId(
+            FlussMockSplitEnumeratorContext<FlinkTieringSplit> context) {
+        List<SplitsAssignment<FlinkTieringSplit>> assignments =
+                context.getSplitsAssignmentSequence();
+        return assignments.get(assignments.size() - 1).assignment().values().stream()
+                .flatMap(List::stream)
+                .findFirst()
+                .get()
+                .unwrap()
+                .getTableBucket()
+                .getTableId();
+    }
+
+    private static void finishTableAndWaitUntilReported(
+            FlussMockSplitEnumeratorContext<FlinkTieringSplit> context,
+            TieringSourceEnumerator enumerator,
+            long tableId,
+            Map<Long, Integer> coordinatorEpochOfFinishedTables) {
+        enumerator.handleSourceEvent(0, new FinishedTieringEvent(tableId));
+        retry(
+                Duration.ofMinutes(1),
+                () -> {
+                    context.runPeriodicCallable(0);
+                    assertThat(coordinatorEpochOfFinishedTables).containsKey(tableId);
+                });
     }
 
     @Test

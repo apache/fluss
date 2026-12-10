@@ -69,6 +69,8 @@ public class ServerMetadataSnapshot {
     // epoch to prevent an older bucket layout (ALTER bucket.num) from replacing a newer one.
     private final Map<Long, Long> bucketCountEpochByTableId;
 
+    private final Map<Long, PartitionTombstone> partitionTombstones;
+
     public ServerMetadataSnapshot(
             @Nullable ServerInfo coordinatorServer,
             Map<Integer, ServerInfo> aliveTabletServers,
@@ -78,7 +80,9 @@ public class ServerMetadataSnapshot {
             Map<Long, Map<Integer, BucketMetadata>> bucketMetadataMapForTables,
             Map<Long, Map<Integer, BucketMetadata>> bucketMetadataMapForPartitions,
             Map<TablePartition, Integer> partitionBucketCounts,
-            Map<Long, Long> bucketCountEpochByTableId) {
+            Map<Long, Long> bucketCountEpochByTableId,
+            Map<Long, PartitionTombstone> partitionTombstones) {
+        this.partitionTombstones = Collections.unmodifiableMap(partitionTombstones);
         this.coordinatorServer = coordinatorServer;
         this.aliveTabletServers = Collections.unmodifiableMap(aliveTabletServers);
 
@@ -110,7 +114,13 @@ public class ServerMetadataSnapshot {
                 Collections.emptyMap(),
                 Collections.emptyMap(),
                 Collections.emptyMap(),
+                Collections.emptyMap(),
                 Collections.emptyMap());
+    }
+
+    /** Returns the baselines received so far, keyed by table generation. */
+    public Map<Long, PartitionTombstone> getPartitionTombstones() {
+        return partitionTombstones;
     }
 
     public ServerNode getCoordinatorServer(String listenerName) {

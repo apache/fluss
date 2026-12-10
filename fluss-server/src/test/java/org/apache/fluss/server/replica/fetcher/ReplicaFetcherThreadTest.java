@@ -23,6 +23,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.fs.FsPath;
+import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
@@ -84,6 +85,7 @@ import java.nio.file.Paths;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -93,6 +95,9 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.function.Consumer;
 
+import static org.apache.fluss.record.LogRecordBatchFormat.LENGTH_OFFSET;
+import static org.apache.fluss.record.LogRecordBatchFormat.LOG_OVERHEAD;
+import static org.apache.fluss.record.LogRecordBatchFormat.MAGIC_LENGTH;
 import static org.apache.fluss.record.TestData.DATA1;
 import static org.apache.fluss.record.TestData.DATA1_PARTITIONED_TABLE_DESCRIPTOR;
 import static org.apache.fluss.record.TestData.DATA1_SCHEMA;
@@ -109,6 +114,7 @@ import static org.apache.fluss.server.metrics.group.TestingMetricGroups.USER_MET
 import static org.apache.fluss.server.zk.data.LeaderAndIsr.INITIAL_BUCKET_EPOCH;
 import static org.apache.fluss.server.zk.data.LeaderAndIsr.INITIAL_LEADER_EPOCH;
 import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsByObject;
+import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsWithBaseOffset;
 import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsWithWriterId;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -127,6 +133,7 @@ public class ReplicaFetcherThreadTest {
     private final int followerServerId = 2;
     private ReplicaManager leaderRM;
     private ServerNode leader;
+    private ServerNode follower;
     private ReplicaManager followerRM;
     private ReplicaFetcherThread followerFetcher;
     private TestingLeaderEndpoint leaderEndpoint;
@@ -160,7 +167,7 @@ public class ReplicaFetcherThreadTest {
         leader =
                 new ServerNode(
                         leaderServerId, "localhost", 9099, ServerType.TABLET_SERVER, "rack1");
-        ServerNode follower =
+        follower =
                 new ServerNode(
                         followerServerId, "localhost", 10001, ServerType.TABLET_SERVER, "rack2");
         leaderEndpoint = new TestingLeaderEndpoint(conf, leaderRM, follower);
@@ -240,6 +247,43 @@ public class ReplicaFetcherThreadTest {
                 () ->
                         assertThat(followerRM.getReplicaOrException(tb).getLocalLogEndOffset())
                                 .isEqualTo(20L));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, MAGIC_LENGTH})
+    void testFollowerRetriesAfterMalformedBatch(int length) throws Exception {
+        byte[] prefix = new byte[LOG_OVERHEAD + length];
+        MemorySegment.wrap(prefix).putInt(LENGTH_OFFSET, length);
+        MemoryLogRecords corruptRecords = MemoryLogRecords.pointToBytes(prefix);
+        MemoryLogRecords validRecords = genMemoryLogRecordsWithBaseOffset(0L, DATA1);
+        Iterator<MemoryLogRecords> responses =
+                Arrays.asList(corruptRecords, validRecords).iterator();
+        TestingLeaderEndpoint endpoint =
+                new TestingLeaderEndpoint(new Configuration(), leaderRM, follower) {
+                    @Override
+                    public CompletableFuture<FetchData> fetchLog(FetchLogContext context) {
+                        FetchLogResultForBucket result =
+                                FetchLogResultForBucket.records(
+                                        tb, responses.next(), DATA1.size(), -1L, -1L);
+                        return CompletableFuture.completedFuture(
+                                new FetchData(
+                                        new FetchLogResponse(),
+                                        Collections.singletonMap(tb, result)));
+                    }
+                };
+        ReplicaFetcherThread fetcher =
+                new ReplicaFetcherThread("test-corrupt-fetch", followerRM, endpoint, 0);
+        fetcher.addBuckets(
+                Collections.singletonMap(
+                        tb,
+                        new InitialFetchStatus(DATA1_TABLE_ID, DATA1_TABLE_PATH, leader.id(), 0L)));
+
+        fetcher.doWork();
+        assertThat(fetcher.fetchStatus(tb).map(BucketFetchStatus::fetchOffset)).contains(0L);
+
+        fetcher.doWork();
+        assertThat(followerRM.getReplicaOrException(tb).getLocalLogEndOffset())
+                .isEqualTo(DATA1.size());
     }
 
     @Test
@@ -722,6 +766,7 @@ public class ReplicaFetcherThreadTest {
     private LocalDiskManager createLocalDiskManager(int serverId) throws Exception {
         Configuration conf = new Configuration();
         conf.set(ConfigOptions.TABLET_SERVER_ID, serverId);
+        conf.set(ConfigOptions.SERVER_DATA_DISK_WRITE_LIMIT_RATIO, 1.0);
         conf.setString(ConfigOptions.DATA_DIR, tempDir.getAbsolutePath() + "/server-" + serverId);
         return LocalDiskManager.create(conf);
     }

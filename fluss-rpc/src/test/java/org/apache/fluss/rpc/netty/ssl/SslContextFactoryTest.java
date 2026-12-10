@@ -17,6 +17,7 @@
 
 package org.apache.fluss.rpc.netty.ssl;
 
+import org.apache.fluss.config.ConfigOption;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.FlussRuntimeException;
@@ -33,7 +34,11 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.KeyStore;
+import java.security.cert.Certificate;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashSet;
@@ -49,11 +54,21 @@ class SslContextFactoryTest {
     private Path keyStore;
     private Path trustStore;
 
+    /** The same certificate and key as {@link #keyStore}, as PEM files. */
+    private Path certificatePem;
+
+    private Path keyPem;
+    private Path caPem;
+
     @BeforeEach
     void setup() throws Exception {
         SelfSignedCertificate cert = TestSslUtils.generateCertificate("localhost");
         keyStore = TestSslUtils.createKeyStore(tempDir, "keystore.jks", cert);
         trustStore = TestSslUtils.createTrustStore(tempDir, "truststore.jks", cert);
+        Path[] pem = TestSslUtils.writePemFiles(tempDir, "tls", cert);
+        certificatePem = pem[0];
+        keyPem = pem[1];
+        caPem = pem[2];
     }
 
     @Test
@@ -375,7 +390,8 @@ class SslContextFactoryTest {
         conf.setString(ConfigOptions.SERVER_SSL_ENABLED_LISTENERS.key(), TestSslUtils.TLS_LISTENER);
         assertThatThrownBy(() -> SslConfig.fromServerConfig(conf))
                 .isInstanceOf(IllegalConfigurationException.class)
-                .hasMessageContaining(ConfigOptions.SERVER_SSL_KEYSTORE_PATH.key());
+                .hasMessageContaining(ConfigOptions.SERVER_SSL_KEYSTORE_PATH.key())
+                .hasMessageContaining(ConfigOptions.SERVER_SSL_CERTIFICATE_PATH.key());
     }
 
     @Test
@@ -389,6 +405,7 @@ class SslContextFactoryTest {
         assertThatThrownBy(() -> SslConfig.fromServerConfig(conf))
                 .isInstanceOf(IllegalConfigurationException.class)
                 .hasMessageContaining(ConfigOptions.SERVER_SSL_TRUSTSTORE_PATH.key())
+                .hasMessageContaining(ConfigOptions.SERVER_SSL_CA_PATH.key())
                 .hasMessageContaining(TestSslUtils.TLS_LISTENER);
     }
 
@@ -402,6 +419,21 @@ class SslContextFactoryTest {
         assertThat(config.clientAuthListeners()).containsExactly(TestSslUtils.TLS_LISTENER);
         assertThat(config.requiresClientAuth(TestSslUtils.TLS_LISTENER)).isTrue();
         assertThat(config.truststorePath()).isEqualTo(trustStore.toString());
+    }
+
+    @Test
+    void testInvalidPrincipalMappingRulesAreRejected() {
+        // checked without any TLS listener too, as the mTLS-without-TLS check is.
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.SERVER_SSL_PRINCIPAL_MAPPING_RULES, "RULE:^CN=(.*)$/$2/");
+
+        assertThatThrownBy(() -> SslConfig.fromServerConfig(conf))
+                .isInstanceOf(IllegalConfigurationException.class)
+                .hasMessageContaining(ConfigOptions.SERVER_SSL_PRINCIPAL_MAPPING_RULES.key())
+                .hasMessageContaining("group 2");
+
+        conf.set(ConfigOptions.SERVER_SSL_PRINCIPAL_MAPPING_RULES, "RULE:^CN=(.*)$/$1/,DEFAULT");
+        assertThat(SslConfig.fromServerConfig(conf)).isEmpty();
     }
 
     @Test
@@ -626,7 +658,8 @@ class SslContextFactoryTest {
 
         assertThatThrownBy(() -> SslConfig.fromClientConfig(conf))
                 .isInstanceOf(IllegalConfigurationException.class)
-                .hasMessageContaining(ConfigOptions.CLIENT_SSL_KEYSTORE_PATH.key());
+                .hasMessageContaining(ConfigOptions.CLIENT_SSL_KEYSTORE_PATH.key())
+                .hasMessageContaining(ConfigOptions.CLIENT_SSL_CERTIFICATE_PATH.key());
     }
 
     @Test
@@ -790,6 +823,408 @@ class SslContextFactoryTest {
         assertThat(SslConfig.fromServerConfig(conf).get().enabledListeners())
                 .containsExactly(TestSslUtils.TLS_LISTENER);
         assertThat(SslConfig.fromClientConfig(clientConf()).get().enabledListeners()).isEmpty();
+    }
+
+    // ------------------------------------------------------------------------
+    //  PEM files
+    // ------------------------------------------------------------------------
+
+    @Test
+    void testPemServerAndClientNegotiateMutualTls() {
+        Configuration serverConf = new Configuration();
+        TestSslUtils.setServerPemConfig(serverConf, certificatePem, keyPem, caPem);
+        TestSslUtils.setMutualTlsProtocolMap(serverConf);
+        Configuration clientConf = new Configuration();
+        TestSslUtils.setClientPemConfig(clientConf, caPem, certificatePem, keyPem);
+
+        HandshakeResult result = handshake(serverConf, clientConf, true);
+
+        assertThat(result.clientHandshake.isSuccess()).isTrue();
+        assertThat(result.serverHandshake.isSuccess()).isTrue();
+    }
+
+    @Test
+    void testPemAndStoreFilesCanBeMixed() {
+        // The certificate and the trusted certificates are configured independently: here the
+        // server reads PEM files for its certificate and a truststore, the client the reverse.
+        Configuration serverConf = new Configuration();
+        TestSslUtils.setServerPemConfig(serverConf, certificatePem, keyPem, null);
+        serverConf.setString(ConfigOptions.SERVER_SSL_TRUSTSTORE_PATH.key(), trustStore.toString());
+        serverConf.setString(
+                ConfigOptions.SERVER_SSL_TRUSTSTORE_PASSWORD.key(), TestSslUtils.PASSWORD);
+        TestSslUtils.setMutualTlsProtocolMap(serverConf);
+        Configuration clientConf = new Configuration();
+        TestSslUtils.setClientSslConfig(clientConf, null, keyStore);
+        clientConf.setString(ConfigOptions.CLIENT_SSL_CA_PATH.key(), caPem.toString());
+
+        HandshakeResult result = handshake(serverConf, clientConf, true);
+
+        assertThat(result.clientHandshake.isSuccess()).isTrue();
+        assertThat(result.serverHandshake.isSuccess()).isTrue();
+    }
+
+    @Test
+    void testPemEcKey() throws Exception {
+        SelfSignedCertificate ec = new SelfSignedCertificate("localhost", "EC", 256);
+        Path[] pem = TestSslUtils.writePemFiles(tempDir, "ec", ec);
+        Configuration serverConf = new Configuration();
+        TestSslUtils.setServerPemConfig(serverConf, pem[0], pem[1], null);
+        Configuration clientConf = new Configuration();
+        TestSslUtils.setClientPemConfig(clientConf, pem[2], null, null);
+
+        HandshakeResult result = handshake(serverConf, clientConf, false);
+
+        assertThat(result.clientHandshake.isSuccess()).isTrue();
+        assertThat(result.serverHandshake.isSuccess()).isTrue();
+    }
+
+    @Test
+    void testPemCertificateChainIsServedInFileOrder() throws Exception {
+        KeyStore.PrivateKeyEntry entry =
+                TestSslUtils.generateCaSignedCertificate("localhost", false);
+        Path chain =
+                TestSslUtils.writeCertificatesPem(
+                        tempDir, "chain.crt", entry.getCertificateChain());
+        Path key = TestSslUtils.writePkcs8KeyPem(tempDir, "chain.key", entry.getPrivateKey());
+        Path ca =
+                TestSslUtils.writeCertificatesPem(
+                        tempDir, "chain-ca.crt", entry.getCertificateChain()[1]);
+        Configuration serverConf = new Configuration();
+        TestSslUtils.setServerPemConfig(serverConf, chain, key, null);
+        Configuration clientConf = new Configuration();
+        TestSslUtils.setClientPemConfig(clientConf, ca, null, null);
+
+        HandshakeResult result = handshake(serverConf, clientConf, false);
+
+        assertThat(result.clientHandshake.isSuccess()).isTrue();
+        assertThat(result.clientHandler.engine().getSession().getPeerCertificates())
+                .containsExactly(entry.getCertificateChain());
+    }
+
+    @Test
+    void testPemCertificateChainOrderIsLeftToThePeer() throws Exception {
+        // The certificate is followed by a certificate that did not issue it, as when an
+        // intermediate is missing, and by the CA twice. The server sends the chain as it is and
+        // the client decides whether it can build a path to a CA it trusts.
+        KeyStore.PrivateKeyEntry entry =
+                TestSslUtils.generateCaSignedCertificate("localhost", false);
+        Certificate caCert = entry.getCertificateChain()[1];
+        Path chain =
+                TestSslUtils.writeCertificatesPem(
+                        tempDir,
+                        "unordered.crt",
+                        entry.getCertificateChain()[0],
+                        TestSslUtils.generateCertificate("unrelated").cert(),
+                        caCert,
+                        caCert);
+        Path key = TestSslUtils.writePkcs8KeyPem(tempDir, "unordered.key", entry.getPrivateKey());
+        Path ca = TestSslUtils.writeCertificatesPem(tempDir, "unordered-ca.crt", caCert);
+        Configuration serverConf = new Configuration();
+        TestSslUtils.setServerPemConfig(serverConf, chain, key, null);
+        Configuration clientConf = new Configuration();
+        TestSslUtils.setClientPemConfig(clientConf, ca, null, null);
+
+        HandshakeResult result = handshake(serverConf, clientConf, false);
+
+        assertThat(result.clientHandshake.isSuccess()).isTrue();
+        assertThat(result.serverHandshake.isSuccess()).isTrue();
+    }
+
+    @Test
+    void testPemKeyFileMayHoldOtherBlocks() throws Exception {
+        // The combined file of cert-manager: the certificate chain, then the key.
+        String combined =
+                new String(Files.readAllBytes(certificatePem), StandardCharsets.US_ASCII)
+                        + new String(Files.readAllBytes(keyPem), StandardCharsets.US_ASCII);
+        Path combinedPem = tempDir.resolve("tls-combined.pem");
+        Files.write(combinedPem, combined.getBytes(StandardCharsets.US_ASCII));
+        Configuration conf = new Configuration();
+        TestSslUtils.setServerPemConfig(conf, certificatePem, combinedPem, null);
+
+        assertThat(SslContextFactory.createServerSslContext(conf)).isPresent();
+    }
+
+    @Test
+    void testPkcs1KeyIsRejectedWithConversionHint() throws Exception {
+        Path pkcs1 =
+                TestSslUtils.writeTraditionalKeyPem(
+                        tempDir, "pkcs1.key", TestSslUtils.generateCertificate("localhost").key());
+        // The key does not match the certificate either, but the format is reported first.
+        assertRejectedKey(pkcs1, "a PKCS#1 key (BEGIN RSA PRIVATE KEY)");
+    }
+
+    @Test
+    void testSec1KeyIsRejectedWithConversionHint() throws Exception {
+        Path sec1 =
+                TestSslUtils.writeTraditionalKeyPem(
+                        tempDir,
+                        "sec1.key",
+                        new SelfSignedCertificate("localhost", "EC", 256).key());
+        assertRejectedKey(sec1, "a SEC1 key (BEGIN EC PRIVATE KEY)");
+    }
+
+    @Test
+    void testEncryptedKeyIsRejected() throws Exception {
+        Path encrypted =
+                TestSslUtils.writePem(
+                        tempDir, "encrypted.key", "ENCRYPTED PRIVATE KEY", new byte[] {1, 2, 3});
+        assertRejectedKey(encrypted, "an encrypted PKCS#8 key (BEGIN ENCRYPTED PRIVATE KEY)");
+    }
+
+    @Test
+    void testKeyFileWithoutOneKeyIsRejected() throws Exception {
+        assertRejectedKey(certificatePem, "no PEM private key");
+
+        Path twoKeys =
+                TestSslUtils.writePem(
+                        tempDir,
+                        "two.key",
+                        "PRIVATE KEY",
+                        Files.readAllBytes(keyPem),
+                        Files.readAllBytes(keyPem));
+        assertRejectedKey(twoKeys, "2 PEM private keys");
+    }
+
+    private void assertRejectedKey(Path key, String found) {
+        Configuration conf = new Configuration();
+        TestSslUtils.setServerPemConfig(conf, certificatePem, key, null);
+
+        assertThatThrownBy(() -> SslContextFactory.createServerSslContext(conf))
+                .isInstanceOf(FlussRuntimeException.class)
+                .hasMessageContaining("holds " + found + ".")
+                .hasMessageContaining(key.toString())
+                .hasMessageContaining(ConfigOptions.SERVER_SSL_KEY_PATH.key())
+                .hasMessageContaining("openssl pkcs8 -topk8 -nocrypt")
+                .hasMessageContaining("privateKey.encoding: PKCS8");
+    }
+
+    @Test
+    void testKeyOfAnotherCertificateIsRejected() throws Exception {
+        Path otherKey =
+                TestSslUtils.writePkcs8KeyPem(
+                        tempDir, "other.key", TestSslUtils.generateCertificate("localhost").key());
+        Configuration conf = new Configuration();
+        TestSslUtils.setServerPemConfig(conf, certificatePem, otherKey, null);
+
+        assertThatThrownBy(() -> SslContextFactory.createServerSslContext(conf))
+                .isInstanceOf(FlussRuntimeException.class)
+                .hasMessageContaining("does not belong")
+                .hasMessageContaining(otherKey.toString())
+                .hasMessageContaining(certificatePem.toString());
+    }
+
+    @Test
+    void testChainNotStartingWithTheCertificateOfTheKeyIsRejected() throws Exception {
+        KeyStore.PrivateKeyEntry entry =
+                TestSslUtils.generateCaSignedCertificate("localhost", false);
+        Path reversed =
+                TestSslUtils.writeCertificatesPem(
+                        tempDir,
+                        "reversed.crt",
+                        entry.getCertificateChain()[1],
+                        entry.getCertificateChain()[0]);
+        Path key = TestSslUtils.writePkcs8KeyPem(tempDir, "chain.key", entry.getPrivateKey());
+        Configuration conf = new Configuration();
+        TestSslUtils.setServerPemConfig(conf, reversed, key, null);
+
+        assertThatThrownBy(() -> SslContextFactory.createServerSslContext(conf))
+                .isInstanceOf(FlussRuntimeException.class)
+                .hasMessageContaining("does not belong to the first certificate");
+    }
+
+    @Test
+    void testKeyPasswordCannotBeCombinedWithPemKey() {
+        Configuration server = new Configuration();
+        TestSslUtils.setServerPemConfig(server, certificatePem, keyPem, null);
+        server.setString(ConfigOptions.SERVER_SSL_KEY_PASSWORD.key(), "secret");
+        assertThatThrownBy(() -> SslConfig.fromServerConfig(server))
+                .isInstanceOf(IllegalConfigurationException.class)
+                .hasMessageContaining(ConfigOptions.SERVER_SSL_KEY_PASSWORD.key())
+                .hasMessageContaining(ConfigOptions.SERVER_SSL_KEY_PATH.key())
+                .hasMessageContaining("unencrypted PKCS#8");
+
+        Configuration client = new Configuration();
+        TestSslUtils.setClientPemConfig(client, caPem, certificatePem, keyPem);
+        client.setString(ConfigOptions.CLIENT_SSL_KEY_PASSWORD.key(), "secret");
+        assertThatThrownBy(() -> SslConfig.fromClientConfig(client))
+                .isInstanceOf(IllegalConfigurationException.class)
+                .hasMessageContaining(ConfigOptions.CLIENT_SSL_KEY_PASSWORD.key())
+                .hasMessageContaining(ConfigOptions.CLIENT_SSL_KEY_PATH.key())
+                .hasMessageContaining("unencrypted PKCS#8");
+    }
+
+    @Test
+    void testCaFileWithSeveralCertificates() throws Exception {
+        SelfSignedCertificate server = TestSslUtils.generateCertificate("localhost");
+        Path[] serverPem = TestSslUtils.writePemFiles(tempDir, "server", server);
+        // The client trusts the server only through the second certificate of the file.
+        Path bundle =
+                TestSslUtils.writeCertificatesPem(
+                        tempDir,
+                        "bundle-ca.crt",
+                        TestSslUtils.generateCertificate("other").cert(),
+                        server.cert());
+        Configuration serverConf = new Configuration();
+        TestSslUtils.setServerPemConfig(serverConf, serverPem[0], serverPem[1], null);
+        Configuration clientConf = new Configuration();
+        TestSslUtils.setClientPemConfig(clientConf, bundle, null, null);
+
+        HandshakeResult result = handshake(serverConf, clientConf, false);
+
+        assertThat(result.clientHandshake.isSuccess()).isTrue();
+        assertThat(result.serverHandshake.isSuccess()).isTrue();
+    }
+
+    @Test
+    void testCaFileWithoutCertificateIsRejected() throws Exception {
+        Path empty = Files.createFile(tempDir.resolve("empty-ca.crt"));
+        for (Path ca : new Path[] {empty, keyPem}) {
+            Configuration conf = new Configuration();
+            TestSslUtils.setClientPemConfig(conf, ca, null, null);
+
+            assertThatThrownBy(() -> SslContextFactory.createClientSslContext(conf))
+                    .isInstanceOf(FlussRuntimeException.class)
+                    .hasMessageContaining("client CA file")
+                    .hasMessageContaining(ca.toString())
+                    .hasMessageContaining(ConfigOptions.CLIENT_SSL_CA_PATH.key());
+        }
+    }
+
+    @Test
+    void testMissingPemFileNamesTheFileAndTheOption() {
+        Path missing = tempDir.resolve("absent.crt");
+        Configuration conf = new Configuration();
+        TestSslUtils.setServerPemConfig(conf, missing, keyPem, null);
+
+        assertThatThrownBy(() -> SslContextFactory.createServerSslContext(conf))
+                .isInstanceOf(FlussRuntimeException.class)
+                .hasMessageContaining("No server certificate file")
+                .hasMessageContaining(missing.toString())
+                .hasMessageContaining(ConfigOptions.SERVER_SSL_CERTIFICATE_PATH.key());
+    }
+
+    @Test
+    void testPemServerConfig() {
+        Configuration conf = new Configuration();
+        TestSslUtils.setServerPemConfig(conf, certificatePem, keyPem, caPem);
+        TestSslUtils.setMutualTlsProtocolMap(conf);
+
+        // The CA file is enough to validate client certificates on an mTLS listener.
+        SslConfig config = SslConfig.fromServerConfig(conf).get();
+        assertThat(config.requiresClientAuth(TestSslUtils.TLS_LISTENER)).isTrue();
+        assertThat(config.keystorePath()).isNull();
+        assertThat(config.certificatePath()).isEqualTo(certificatePem.toString());
+        assertThat(config.keyPath()).isEqualTo(keyPem.toString());
+        assertThat(config.caPath()).isEqualTo(caPem.toString());
+    }
+
+    @Test
+    void testClientMutualTlsWithPemCertificateIsAccepted() {
+        Configuration conf = new Configuration();
+        TestSslUtils.setClientPemConfig(conf, caPem, certificatePem, keyPem);
+        conf.setString(ConfigOptions.CLIENT_SECURITY_PROTOCOL.key(), "mTLS");
+
+        assertThat(SslConfig.fromClientConfig(conf)).isPresent();
+    }
+
+    @Test
+    void testCertificateAndKeyMustBeSetTogether() {
+        Configuration server = new Configuration();
+        TestSslUtils.setServerSslConfig(server, keyStore, null);
+        server.setString(ConfigOptions.SERVER_SSL_KEY_PATH.key(), keyPem.toString());
+        assertThatThrownBy(() -> SslConfig.fromServerConfig(server))
+                .isInstanceOf(IllegalConfigurationException.class)
+                .hasMessageContaining(ConfigOptions.SERVER_SSL_CERTIFICATE_PATH.key())
+                .hasMessageContaining(ConfigOptions.SERVER_SSL_KEY_PATH.key());
+
+        Configuration client = clientConf();
+        client.setString(
+                ConfigOptions.CLIENT_SSL_CERTIFICATE_PATH.key(), certificatePem.toString());
+        assertThatThrownBy(() -> SslConfig.fromClientConfig(client))
+                .isInstanceOf(IllegalConfigurationException.class)
+                .hasMessageContaining(ConfigOptions.CLIENT_SSL_CERTIFICATE_PATH.key())
+                .hasMessageContaining(ConfigOptions.CLIENT_SSL_KEY_PATH.key());
+    }
+
+    @Test
+    void testPemCertificateCannotBeCombinedWithKeystoreOptions() {
+        for (ConfigOption<?> option :
+                Arrays.asList(
+                        ConfigOptions.SERVER_SSL_KEYSTORE_PATH,
+                        ConfigOptions.SERVER_SSL_KEYSTORE_PASSWORD,
+                        ConfigOptions.SERVER_SSL_KEYSTORE_TYPE)) {
+            Configuration conf = new Configuration();
+            TestSslUtils.setServerPemConfig(conf, certificatePem, keyPem, null);
+            conf.setString(option.key(), "x");
+
+            assertThatThrownBy(() -> SslConfig.fromServerConfig(conf))
+                    .isInstanceOf(IllegalConfigurationException.class)
+                    .hasMessageContaining(ConfigOptions.SERVER_SSL_CERTIFICATE_PATH.key())
+                    .hasMessageContaining(option.key());
+        }
+
+        Configuration client = new Configuration();
+        TestSslUtils.setClientPemConfig(client, caPem, certificatePem, keyPem);
+        client.setString(ConfigOptions.CLIENT_SSL_KEYSTORE_PATH.key(), keyStore.toString());
+        assertThatThrownBy(() -> SslConfig.fromClientConfig(client))
+                .isInstanceOf(IllegalConfigurationException.class)
+                .hasMessageContaining(ConfigOptions.CLIENT_SSL_CERTIFICATE_PATH.key())
+                .hasMessageContaining(ConfigOptions.CLIENT_SSL_KEYSTORE_PATH.key());
+    }
+
+    @Test
+    void testCaFileCannotBeCombinedWithTruststoreOptions() {
+        for (ConfigOption<?> option :
+                Arrays.asList(
+                        ConfigOptions.SERVER_SSL_TRUSTSTORE_PATH,
+                        ConfigOptions.SERVER_SSL_TRUSTSTORE_PASSWORD,
+                        ConfigOptions.SERVER_SSL_TRUSTSTORE_TYPE)) {
+            Configuration conf = new Configuration();
+            TestSslUtils.setServerPemConfig(conf, certificatePem, keyPem, caPem);
+            conf.setString(option.key(), "x");
+
+            assertThatThrownBy(() -> SslConfig.fromServerConfig(conf))
+                    .isInstanceOf(IllegalConfigurationException.class)
+                    .hasMessageContaining(ConfigOptions.SERVER_SSL_CA_PATH.key())
+                    .hasMessageContaining(option.key());
+        }
+
+        Configuration client = new Configuration();
+        TestSslUtils.setClientPemConfig(client, caPem, null, null);
+        client.setString(ConfigOptions.CLIENT_SSL_TRUSTSTORE_TYPE.key(), "PKCS12");
+        assertThatThrownBy(() -> SslConfig.fromClientConfig(client))
+                .isInstanceOf(IllegalConfigurationException.class)
+                .hasMessageContaining(ConfigOptions.CLIENT_SSL_CA_PATH.key())
+                .hasMessageContaining(ConfigOptions.CLIENT_SSL_TRUSTSTORE_TYPE.key());
+    }
+
+    @Test
+    void testDescribeFilesNamesEachConfiguredFile() {
+        Configuration stores = new Configuration();
+        TestSslUtils.setServerSslConfig(stores, keyStore, trustStore);
+        SslConfig storeConfig = SslConfig.fromServerConfig(stores).get();
+        assertThat(storeConfig.describeFiles())
+                .isEqualTo(
+                        String.format(
+                                "the keystore '%s', the truststore '%s'", keyStore, trustStore));
+        assertThat(storeConfig.describeCertificateFile())
+                .isEqualTo(String.format("the keystore '%s'", keyStore));
+
+        Configuration pem = new Configuration();
+        TestSslUtils.setServerPemConfig(pem, certificatePem, keyPem, caPem);
+        SslConfig pemConfig = SslConfig.fromServerConfig(pem).get();
+        assertThat(pemConfig.describeFiles())
+                .isEqualTo(
+                        String.format(
+                                "the certificate file '%s', the key file '%s', the CA file '%s'",
+                                certificatePem, keyPem, caPem));
+        assertThat(pemConfig.describeCertificateFile())
+                .isEqualTo(String.format("the certificate file '%s'", certificatePem));
+
+        Configuration noFiles = new Configuration();
+        TestSslUtils.setClientSslConfig(noFiles, null, null);
+        assertThat(SslConfig.fromClientConfig(noFiles).get().describeFiles())
+                .isEqualTo("the JVM default truststore");
     }
 
     private Configuration clientConf() {

@@ -333,6 +333,11 @@ message LookupResponse {
 message PrefixLookupRequest {
   required int64 table_id = 1;
   repeated PbPrefixLookupReqForBucket buckets_req = 2;
+  // Per-prefix positive candidate limit (v2). An absent limit means unbounded.
+  // If any prefix in a bucket batch exceeds the limit, the entire bucket batch
+  // returns LOOKUP_LIMIT_EXCEEDED with no partial results. Other buckets are
+  // handled independently.
+  optional int32 max_candidates = 3;
 }
 
 message PrefixLookupResponse {
@@ -649,6 +654,9 @@ message ListPartitionInfosRequest {
   required PbTablePath table_path = 1;
   optional PbPartitionSpec partial_partition_spec = 2;
   optional bool include_system_partitions = 3;
+  // Filters regular partitions by schema field ID. Cannot be combined with partial_partition_spec.
+  // System partitions are included independently of the predicate when requested.
+  optional PbPredicate partition_predicate = 4;
 }
 
 message ListPartitionInfosResponse {
@@ -921,6 +929,8 @@ message ListRebalanceProgressResponse {
   optional string rebalance_id = 1;
   optional int32 rebalance_status = 2;
   repeated PbRebalanceProgressForTable table_progress = 3;
+  optional int64 started_at_ms = 4;
+  optional int64 completed_at_ms = 5;
 }
 
 message CancelRebalanceRequest {
@@ -975,6 +985,97 @@ message GetClusterHealthResponse {
   required int32 status = 5; // PbClusterHealthStatus: GREEN=0, YELLOW=1, RED=2, UNKNOWN=3
 }
 
+
+message PbBulkLoadHandle {
+  required int64 table_id = 1;
+  required string bulk_load_id = 2;
+}
+
+message PbBulkLoadStatus {
+  required PbBulkLoadHandle handle = 1;
+  // 0 = RUNNING, 1 = COMMITTED, 2 = ABORTED.
+  required int32 state = 2;
+  required int64 created_time = 3;
+  optional int64 finished_time = 4;
+  optional string abort_message = 5;
+}
+
+message PbBulkLoadTargetInfo {
+  optional int64 partition_id = 1;
+  optional string partition_name = 2;
+  required int32 bucket_count = 3;
+  required string remote_data_dir = 4;
+}
+message BeginBulkLoadRequest {
+  required PbTablePath table_path = 1;
+  repeated string partition_names = 2;
+  optional string bulk_load_id = 3;
+}
+
+message BeginBulkLoadResponse {
+  required PbBulkLoadStatus status = 1;
+  required PbTableInfo table_info = 2;
+  repeated PbBulkLoadTargetInfo targets = 3;
+}
+message AllocateBulkLoadBucketSnapshotRequest {
+  required PbBulkLoadHandle handle = 1;
+  optional int64 partition_id = 2;
+  required int32 bucket_id = 3;
+}
+
+message AllocateBulkLoadBucketSnapshotResponse {
+  required int64 snapshot_id = 1;
+  // 0 = ALLOCATED, 1 = COMMITTED.
+  required int32 state = 2;
+  required int64 log_offset = 3;
+}
+message CommitBulkLoadBucketSnapshotRequest {
+  required PbBulkLoadHandle handle = 1;
+  optional int64 partition_id = 2;
+  required int32 bucket_id = 3;
+}
+
+message CommitBulkLoadBucketSnapshotResponse {}
+message CommitBulkLoadRequest {
+  required PbBulkLoadHandle handle = 1;
+}
+
+message CommitBulkLoadResponse {
+  required PbBulkLoadStatus status = 1;
+}
+message AbortBulkLoadRequest {
+  required PbBulkLoadHandle handle = 1;
+  optional string abort_message = 2;
+}
+
+message AbortBulkLoadResponse {
+  required PbBulkLoadStatus status = 1;
+}
+message GetBulkLoadInfoRequest {
+  required PbBulkLoadHandle handle = 1;
+}
+
+message PbBulkLoadTargetProgress {
+  optional int64 partition_id = 1;
+  required int32 bucket_count = 2;
+  required int64 allocated_bucket_count = 3;
+  required int64 committed_bucket_count = 4;
+  required bool withdrawn = 5;
+  optional string partition_name = 6;
+}
+
+message GetBulkLoadInfoResponse {
+  required PbBulkLoadStatus status = 1;
+  repeated PbBulkLoadTargetProgress targets = 2;
+}
+message ListInProgressBulkLoadsRequest {
+  required PbTablePath table_path = 1;
+  repeated string partition_names = 2;
+}
+
+message ListInProgressBulkLoadsResponse {
+  repeated PbBulkLoadStatus transactions = 1;
+}
 
 // --------------- Inner classes ----------------
 message PbTabletServerLoad {
@@ -1042,6 +1143,9 @@ message PbTableMetadata {
   // UPDATE_METADATA v1: a deletion applies only to the table instance identified by table_id.
   // Version 0 uses a sentinel table_id or table_path instead.
   optional bool deleted = 11;
+
+  // Internal deleted-partition baseline; serialized empty bitmap differs from absent.
+  optional bytes deleted_partition_ids_bitmap = 12;
 }
 
 message PbPartitionMetadata {
@@ -1109,6 +1213,14 @@ message PbFetchLogReqForTable {
   // the schema against which the predicate was compiled.
   optional PbPredicate filter_predicate = 5;
   optional int32 filter_schema_id = 6;
+  // FetchLog v1+: optional hints for top-level fields of projected VARIANT columns.
+  // The column index refers to the table schema, not the projected row.
+  repeated PbVariantFieldProjection variant_field_projections = 7;
+}
+
+message PbVariantFieldProjection {
+  optional int32 column_index = 1;
+  repeated string field_names = 2;
 }
 
 message PbFetchLogReqForBucket {

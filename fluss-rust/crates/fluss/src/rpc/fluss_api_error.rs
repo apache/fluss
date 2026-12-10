@@ -41,6 +41,13 @@ impl Display for ApiError {
 }
 
 impl ApiError {
+    pub(crate) fn from_code(code: i32, message: Option<String>) -> Self {
+        Self {
+            code,
+            message: message.unwrap_or_else(|| FlussError::for_code(code).message().into()),
+        }
+    }
+
     /// Returns `true` if retrying the request may succeed. Delegates to [`FlussError::is_retriable`].
     pub fn is_retriable(&self) -> bool {
         FlussError::for_code(self.code).is_retriable()
@@ -206,6 +213,20 @@ pub enum FlussError {
     HistoricalPartitionThrottled = 73,
     /// The request's bucket routing is missing or stale; refresh metadata and rebuild it.
     InvalidBucketRouting = 74,
+    /// The consumer group ID is invalid.
+    InvalidConsumerGroupId = 75,
+    /// The consumer group owner is loading.
+    ConsumerGroupOwnerLoading = 76,
+    /// The consumer group owner is unavailable.
+    ConsumerGroupOwnerNotAvailable = 77,
+    /// This server is not the consumer group owner.
+    NotConsumerGroupOwner = 78,
+    /// The consumer group does not exist.
+    ConsumerGroupIdNotFound = 79,
+    /// The consumer offset metadata exceeds the server limit.
+    ConsumerOffsetMetadataTooLarge = 80,
+    /// The request contains an invalid combination or value of parameters.
+    InvalidRequest = 81,
 }
 
 impl FlussError {
@@ -218,6 +239,9 @@ impl FlussError {
         matches!(
             self,
             FlussError::NetworkException
+                | FlussError::ConsumerGroupOwnerLoading
+                | FlussError::ConsumerGroupOwnerNotAvailable
+                | FlussError::NotConsumerGroupOwner
                 | FlussError::CorruptMessage
                 | FlussError::SchemaNotExist
                 | FlussError::LogStorageException
@@ -381,6 +405,17 @@ impl FlussError {
             FlussError::HistoricalPartitionThrottled => {
                 "Historical partition request is throttled because too many historical requests are in flight."
             }
+            FlussError::InvalidConsumerGroupId => "The consumer group ID is invalid.",
+            FlussError::ConsumerGroupOwnerLoading => "The consumer group owner is loading.",
+            FlussError::ConsumerGroupOwnerNotAvailable => {
+                "The consumer group owner is unavailable."
+            }
+            FlussError::NotConsumerGroupOwner => "This server is not the consumer group owner.",
+            FlussError::ConsumerGroupIdNotFound => "The consumer group does not exist.",
+            FlussError::ConsumerOffsetMetadataTooLarge => {
+                "The consumer offset metadata exceeds the server limit."
+            }
+            FlussError::InvalidRequest => "The request contains invalid parameters.",
             FlussError::InvalidBucketRouting => {
                 "The request's bucket routing information is missing or invalid. The client should refresh partition metadata and rebuild the request."
             }
@@ -389,10 +424,7 @@ impl FlussError {
 
     /// Create an ApiError from this error with the default message.
     pub fn to_api_error(&self, message: Option<String>) -> ApiError {
-        ApiError {
-            code: self.code(),
-            message: message.unwrap_or(self.message().to_string()),
-        }
+        ApiError::from_code(self.code(), message)
     }
 
     /// Get the FlussError for the given error code.
@@ -475,6 +507,13 @@ impl FlussError {
             72 => FlussError::StorageBackpressureException,
             73 => FlussError::HistoricalPartitionThrottled,
             74 => FlussError::InvalidBucketRouting,
+            75 => FlussError::InvalidConsumerGroupId,
+            76 => FlussError::ConsumerGroupOwnerLoading,
+            77 => FlussError::ConsumerGroupOwnerNotAvailable,
+            78 => FlussError::NotConsumerGroupOwner,
+            79 => FlussError::ConsumerGroupIdNotFound,
+            80 => FlussError::ConsumerOffsetMetadataTooLarge,
+            81 => FlussError::InvalidRequest,
             _ => FlussError::UnknownServerError,
         }
     }
@@ -488,11 +527,7 @@ impl Display for FlussError {
 
 impl From<ErrorResponse> for ApiError {
     fn from(error_response: ErrorResponse) -> Self {
-        let code = error_response.error_code;
-        let message = error_response
-            .error_message
-            .unwrap_or_else(|| FlussError::for_code(code).message().to_string());
-        ApiError { code, message }
+        Self::from_code(error_response.error_code, error_response.error_message)
     }
 }
 

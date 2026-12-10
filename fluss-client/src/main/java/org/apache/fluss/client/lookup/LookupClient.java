@@ -21,6 +21,7 @@ import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.LookupLimitExceededException;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.utils.ExponentialBackoff;
@@ -146,10 +147,27 @@ public class LookupClient {
         return lookup.future();
     }
 
+    /** Looks up a prefix without a candidate limit. */
     public CompletableFuture<List<byte[]>> prefixLookup(
             TablePath tablePath, TableBucket tableBucket, byte[] keyBytes, int bucketCount) {
+        return prefixLookup(tablePath, tableBucket, keyBytes, bucketCount, 0);
+    }
+
+    /**
+     * Looks up a prefix with a per-prefix candidate limit, or 0 for an unbounded lookup.
+     *
+     * <p>If any prefix in the same bucket batch exceeds {@code maxCandidates}, every lookup in that
+     * batch completes exceptionally with {@link LookupLimitExceededException}. The failed batch
+     * returns no partial results. Lookups in other buckets are handled independently.
+     */
+    public CompletableFuture<List<byte[]>> prefixLookup(
+            TablePath tablePath,
+            TableBucket tableBucket,
+            byte[] keyBytes,
+            int bucketCount,
+            int maxCandidates) {
         PrefixLookupQuery prefixLookup =
-                new PrefixLookupQuery(tablePath, tableBucket, keyBytes, bucketCount);
+                new PrefixLookupQuery(tablePath, tableBucket, keyBytes, bucketCount, maxCandidates);
         lookupQueue.appendLookup(prefixLookup);
         return prefixLookup.future();
     }

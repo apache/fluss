@@ -26,6 +26,7 @@ import org.apache.fluss.cluster.rebalance.ServerTag;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.ConfigurationUtils;
+import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.config.cluster.AlterConfig;
 import org.apache.fluss.config.cluster.AlterConfigOpType;
 import org.apache.fluss.exception.ApiException;
@@ -36,12 +37,15 @@ import org.apache.fluss.exception.InvalidDatabaseException;
 import org.apache.fluss.exception.InvalidPartitionException;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.LakeTableAlreadyExistException;
+import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.exception.NonPrimaryKeyTableException;
+import org.apache.fluss.exception.NotCoordinatorLeaderException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.SecurityDisabledException;
 import org.apache.fluss.exception.TableAlreadyExistException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.exception.TableNotPartitionedException;
+import org.apache.fluss.exception.TimeoutException;
 import org.apache.fluss.exception.UnknownServerException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
 import org.apache.fluss.fs.FileSystem;
@@ -64,6 +68,8 @@ import org.apache.fluss.metadata.TablePartition;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.rpc.gateway.CoordinatorGateway;
+import org.apache.fluss.rpc.messages.AbortBulkLoadRequest;
+import org.apache.fluss.rpc.messages.AbortBulkLoadResponse;
 import org.apache.fluss.rpc.messages.AcquireKvSnapshotLeaseRequest;
 import org.apache.fluss.rpc.messages.AcquireKvSnapshotLeaseResponse;
 import org.apache.fluss.rpc.messages.AddServerTagByRackRequest;
@@ -72,14 +78,22 @@ import org.apache.fluss.rpc.messages.AddServerTagRequest;
 import org.apache.fluss.rpc.messages.AddServerTagResponse;
 import org.apache.fluss.rpc.messages.AdjustIsrRequest;
 import org.apache.fluss.rpc.messages.AdjustIsrResponse;
+import org.apache.fluss.rpc.messages.AllocateBulkLoadBucketSnapshotRequest;
+import org.apache.fluss.rpc.messages.AllocateBulkLoadBucketSnapshotResponse;
 import org.apache.fluss.rpc.messages.AlterClusterConfigsRequest;
 import org.apache.fluss.rpc.messages.AlterClusterConfigsResponse;
 import org.apache.fluss.rpc.messages.AlterDatabaseRequest;
 import org.apache.fluss.rpc.messages.AlterDatabaseResponse;
 import org.apache.fluss.rpc.messages.AlterTableRequest;
 import org.apache.fluss.rpc.messages.AlterTableResponse;
+import org.apache.fluss.rpc.messages.BeginBulkLoadRequest;
+import org.apache.fluss.rpc.messages.BeginBulkLoadResponse;
 import org.apache.fluss.rpc.messages.CancelRebalanceRequest;
 import org.apache.fluss.rpc.messages.CancelRebalanceResponse;
+import org.apache.fluss.rpc.messages.CommitBulkLoadBucketSnapshotRequest;
+import org.apache.fluss.rpc.messages.CommitBulkLoadBucketSnapshotResponse;
+import org.apache.fluss.rpc.messages.CommitBulkLoadRequest;
+import org.apache.fluss.rpc.messages.CommitBulkLoadResponse;
 import org.apache.fluss.rpc.messages.CommitKvSnapshotRequest;
 import org.apache.fluss.rpc.messages.CommitKvSnapshotResponse;
 import org.apache.fluss.rpc.messages.CommitLakeTableSnapshotRequest;
@@ -112,12 +126,16 @@ import org.apache.fluss.rpc.messages.DropPartitionRequest;
 import org.apache.fluss.rpc.messages.DropPartitionResponse;
 import org.apache.fluss.rpc.messages.DropTableRequest;
 import org.apache.fluss.rpc.messages.DropTableResponse;
+import org.apache.fluss.rpc.messages.GetBulkLoadInfoRequest;
+import org.apache.fluss.rpc.messages.GetBulkLoadInfoResponse;
 import org.apache.fluss.rpc.messages.GetClusterHealthRequest;
 import org.apache.fluss.rpc.messages.GetClusterHealthResponse;
 import org.apache.fluss.rpc.messages.GetProducerOffsetsRequest;
 import org.apache.fluss.rpc.messages.GetProducerOffsetsResponse;
 import org.apache.fluss.rpc.messages.LakeTieringHeartbeatRequest;
 import org.apache.fluss.rpc.messages.LakeTieringHeartbeatResponse;
+import org.apache.fluss.rpc.messages.ListInProgressBulkLoadsRequest;
+import org.apache.fluss.rpc.messages.ListInProgressBulkLoadsResponse;
 import org.apache.fluss.rpc.messages.ListKvSnapshotsRequest;
 import org.apache.fluss.rpc.messages.ListKvSnapshotsResponse;
 import org.apache.fluss.rpc.messages.ListRebalanceProgressRequest;
@@ -127,6 +145,7 @@ import org.apache.fluss.rpc.messages.ListRemoteLogManifestsResponse;
 import org.apache.fluss.rpc.messages.MetadataRequest;
 import org.apache.fluss.rpc.messages.MetadataResponse;
 import org.apache.fluss.rpc.messages.PbAlterConfig;
+import org.apache.fluss.rpc.messages.PbBulkLoadHandle;
 import org.apache.fluss.rpc.messages.PbHeartbeatReqForTable;
 import org.apache.fluss.rpc.messages.PbHeartbeatRespForTable;
 import org.apache.fluss.rpc.messages.PbKeyValue;
@@ -163,11 +182,15 @@ import org.apache.fluss.server.RpcServiceBase;
 import org.apache.fluss.server.authorizer.AclCreateResult;
 import org.apache.fluss.server.authorizer.AclDeleteResult;
 import org.apache.fluss.server.authorizer.Authorizer;
+import org.apache.fluss.server.coordinator.bulkload.BulkLoadManager;
+import org.apache.fluss.server.coordinator.event.AbortBulkLoadEvent;
 import org.apache.fluss.server.coordinator.event.AccessContextEvent;
 import org.apache.fluss.server.coordinator.event.AddServerTagByRackEvent;
 import org.apache.fluss.server.coordinator.event.AddServerTagEvent;
 import org.apache.fluss.server.coordinator.event.AdjustIsrReceivedEvent;
+import org.apache.fluss.server.coordinator.event.BeginBulkLoadEvent;
 import org.apache.fluss.server.coordinator.event.CancelRebalanceEvent;
+import org.apache.fluss.server.coordinator.event.CommitBulkLoadEvent;
 import org.apache.fluss.server.coordinator.event.CommitKvSnapshotEvent;
 import org.apache.fluss.server.coordinator.event.CommitLakeTableSnapshotEvent;
 import org.apache.fluss.server.coordinator.event.CommitRemoteLogManifestEvent;
@@ -201,9 +224,12 @@ import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.server.zk.data.TableRegistration;
+import org.apache.fluss.server.zk.data.bulkload.BulkLoadBucket;
 import org.apache.fluss.server.zk.data.lake.LakeTable;
 import org.apache.fluss.server.zk.data.lake.LakeTableHelper;
 import org.apache.fluss.server.zk.data.producer.ProducerOffsets;
+import org.apache.fluss.shaded.zookeeper3.org.apache.zookeeper.KeeperException;
+import org.apache.fluss.utils.ExceptionUtils;
 import org.apache.fluss.utils.IOUtils;
 import org.apache.fluss.utils.concurrent.FutureUtils;
 import org.apache.fluss.utils.json.TableBucketOffsets;
@@ -227,7 +253,10 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -261,6 +290,7 @@ import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.apache.fluss.utils.PartitionUtils.validateAutoPartitionTime;
 import static org.apache.fluss.utils.PartitionUtils.validatePartitionSpec;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
+import static org.apache.fluss.utils.concurrent.FutureUtils.completeFromCallable;
 
 /** An RPC Gateway service for coordinator server. */
 public final class CoordinatorService extends RpcServiceBase implements CoordinatorGateway {
@@ -276,8 +306,10 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
                             Arrays.asList(
                                     ConfigOptions.TABLE_DATALAKE_ENABLED.key(),
                                     ConfigOptions.TABLE_DATALAKE_DATABASE_NAME.key(),
-                                    ConfigOptions.TABLE_DATALAKE_TABLE_NAME.key())));
+                                    ConfigOptions.TABLE_DATALAKE_TABLE_NAME.key(),
+                                    ConfigOptions.TABLE_DATALAKE_BRANCH.key())));
     private final int defaultBucketNumber;
+    private final Supplier<CoordinatorEventProcessor> coordinatorEventProcessorSupplier;
     private final int defaultReplicationFactor;
     private final boolean logTableAllowCreation;
     private final boolean kvTableAllowCreation;
@@ -322,6 +354,7 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
                 dynamicConfigManager,
                 ioExecutor);
         this.defaultBucketNumber = conf.getInt(ConfigOptions.DEFAULT_BUCKET_NUMBER);
+        this.coordinatorEventProcessorSupplier = coordinatorEventProcessorSupplier;
         this.defaultReplicationFactor = conf.getInt(ConfigOptions.DEFAULT_REPLICATION_FACTOR);
         this.logTableAllowCreation = conf.getBoolean(ConfigOptions.LOG_TABLE_ALLOW_CREATION);
         this.kvTableAllowCreation = conf.getBoolean(ConfigOptions.KV_TABLE_ALLOW_CREATION);
@@ -352,6 +385,185 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
     @Override
     public String name() {
         return "coordinator";
+    }
+
+    @Override
+    public CompletableFuture<BeginBulkLoadResponse> beginBulkLoad(BeginBulkLoadRequest request) {
+        TablePath path = toTablePath(request.getTablePath());
+        path.validate();
+        authorizeTable(OperationType.WRITE, path);
+        CompletableFuture<BeginBulkLoadResponse> response = new CompletableFuture<>();
+        requireLeaderEventProcessor()
+                .getCoordinatorEventManager()
+                .put(
+                        new BeginBulkLoadEvent(
+                                path,
+                                request.hasBulkLoadId() ? request.getBulkLoadId() : null,
+                                request.getPartitionNamesList(),
+                                response));
+        return translateBulkLoadZooKeeperFailures(response);
+    }
+
+    @Override
+    public CompletableFuture<GetBulkLoadInfoResponse> getBulkLoadInfo(
+            GetBulkLoadInfoRequest request) {
+        PbBulkLoadHandle handle = request.getHandle();
+        authorizeTable(OperationType.DESCRIBE, handle.getTableId());
+        CompletableFuture<GetBulkLoadInfoResponse> response = new CompletableFuture<>();
+        ioExecutor.execute(
+                () ->
+                        completeFromCallable(
+                                response,
+                                () -> {
+                                    BulkLoadManager manager =
+                                            requireLeaderEventProcessor().bulkLoadManager();
+                                    return manager.getBulkLoadInfo(
+                                            handle.getTableId(), handle.getBulkLoadId());
+                                }));
+        return translateBulkLoadZooKeeperFailures(response);
+    }
+
+    @Override
+    public CompletableFuture<ListInProgressBulkLoadsResponse> listInProgressBulkLoads(
+            ListInProgressBulkLoadsRequest request) {
+        TablePath path = toTablePath(request.getTablePath());
+        path.validate();
+        authorizeTable(OperationType.DESCRIBE, path);
+        CompletableFuture<ListInProgressBulkLoadsResponse> response = new CompletableFuture<>();
+        ioExecutor.execute(
+                () ->
+                        completeFromCallable(
+                                response,
+                                () -> {
+                                    BulkLoadManager manager =
+                                            requireLeaderEventProcessor().bulkLoadManager();
+                                    return manager.listInProgressBulkLoads(
+                                            path, request.getPartitionNamesList());
+                                }));
+        return translateBulkLoadZooKeeperFailures(response);
+    }
+
+    @Override
+    public CompletableFuture<CommitBulkLoadResponse> commitBulkLoad(CommitBulkLoadRequest request) {
+        PbBulkLoadHandle handle = request.getHandle();
+        authorizeTable(OperationType.WRITE, handle.getTableId());
+        CompletableFuture<CommitBulkLoadResponse> response = new CompletableFuture<>();
+        requireLeaderEventProcessor()
+                .getCoordinatorEventManager()
+                .put(
+                        new CommitBulkLoadEvent(
+                                handle.getTableId(), handle.getBulkLoadId(), response));
+        return translateBulkLoadZooKeeperFailures(response);
+    }
+
+    @Override
+    public CompletableFuture<AbortBulkLoadResponse> abortBulkLoad(AbortBulkLoadRequest request) {
+        PbBulkLoadHandle handle = request.getHandle();
+        authorizeTable(OperationType.WRITE, handle.getTableId());
+        CompletableFuture<AbortBulkLoadResponse> response = new CompletableFuture<>();
+        requireLeaderEventProcessor()
+                .getCoordinatorEventManager()
+                .put(
+                        new AbortBulkLoadEvent(
+                                handle.getTableId(),
+                                handle.getBulkLoadId(),
+                                request.hasAbortMessage() ? request.getAbortMessage() : null,
+                                response));
+        return translateBulkLoadZooKeeperFailures(response);
+    }
+
+    @Override
+    public CompletableFuture<AllocateBulkLoadBucketSnapshotResponse> allocateBulkLoadBucketSnapshot(
+            AllocateBulkLoadBucketSnapshotRequest request) {
+        PbBulkLoadHandle handle = request.getHandle();
+        authorizeTable(OperationType.WRITE, handle.getTableId());
+        TableBucket bucket =
+                new TableBucket(
+                        handle.getTableId(),
+                        request.hasPartitionId() ? request.getPartitionId() : null,
+                        request.getBucketId());
+        CoordinatorEventProcessor coordinator = requireLeaderEventProcessor();
+        CompletableFuture<AllocateBulkLoadBucketSnapshotResponse> response =
+                new CompletableFuture<>();
+        ioExecutor.execute(
+                () ->
+                        completeFromCallable(
+                                response,
+                                () -> {
+                                    checkCoordinatorLeadership(coordinator);
+                                    BulkLoadManager manager = coordinator.bulkLoadManager();
+                                    BulkLoadBucket allocation =
+                                            manager.allocateBucketSnapshot(
+                                                    handle.getBulkLoadId(), bucket);
+                                    return new AllocateBulkLoadBucketSnapshotResponse()
+                                            .setSnapshotId(allocation.snapshotId)
+                                            .setLogOffset(allocation.logOffset)
+                                            .setState(allocation.state);
+                                }));
+        return translateBulkLoadZooKeeperFailures(response);
+    }
+
+    @Override
+    public CompletableFuture<CommitBulkLoadBucketSnapshotResponse> commitBulkLoadBucketSnapshot(
+            CommitBulkLoadBucketSnapshotRequest request) {
+        PbBulkLoadHandle handle = request.getHandle();
+        authorizeTable(OperationType.WRITE, handle.getTableId());
+        TableBucket bucket =
+                new TableBucket(
+                        handle.getTableId(),
+                        request.hasPartitionId() ? request.getPartitionId() : null,
+                        request.getBucketId());
+        CoordinatorEventProcessor coordinator = requireLeaderEventProcessor();
+        CompletableFuture<CompletableFuture<Void>> prepared = new CompletableFuture<>();
+        ioExecutor.execute(
+                () ->
+                        completeFromCallable(
+                                prepared,
+                                () -> {
+                                    checkCoordinatorLeadership(coordinator);
+                                    BulkLoadManager manager = coordinator.bulkLoadManager();
+                                    return manager.commitBucketSnapshot(
+                                            handle.getBulkLoadId(),
+                                            bucket,
+                                            coordinator.completedSnapshotStoreManager(),
+                                            coordinator.getCoordinatorEventManager());
+                                }));
+        return translateBulkLoadZooKeeperFailures(prepared.thenCompose(publication -> publication))
+                .thenApply(ignored -> new CommitBulkLoadBucketSnapshotResponse());
+    }
+
+    private CoordinatorEventProcessor requireLeaderEventProcessor() {
+        try {
+            CoordinatorEventProcessor processor = coordinatorEventProcessorSupplier.get();
+            checkCoordinatorLeadership(processor);
+            return processor;
+        } catch (IllegalStateException e) {
+            throw new NotCoordinatorLeaderException(
+                    "BulkLoad requires the current Coordinator leader.", e);
+        }
+    }
+
+    private void checkCoordinatorLeadership(CoordinatorEventProcessor coordinator) {
+        if (!isLeader() || coordinator.getCoordinatorZkVersion() < 0) {
+            throw new NotCoordinatorLeaderException(
+                    "BulkLoad requires the current Coordinator leader.");
+        }
+    }
+
+    private static <T> CompletableFuture<T> translateBulkLoadZooKeeperFailures(
+            CompletableFuture<T> result) {
+        return result.exceptionally(
+                failure -> {
+                    Throwable cause = ExceptionUtils.stripCompletionException(failure);
+                    if (cause instanceof KeeperException.ConnectionLossException) {
+                        throw new NetworkException(
+                                "Connection to BulkLoad metadata store was lost.", cause);
+                    }
+                    if (cause instanceof KeeperException.OperationTimeoutException) {
+                        throw new TimeoutException("BulkLoad metadata operation timed out.", cause);
+                    }
+                    throw new CompletionException(cause);
+                });
     }
 
     @Override
@@ -566,6 +778,7 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
             throw new TableAlreadyExistException("Table " + tablePath + " already exists.");
         }
 
+        validateBulkLoadSupport(tablePath, tableDescriptor);
         if (!databaseExists) {
             metadataManager.createDatabase(
                     databaseName, DatabaseDescriptor.builder().build(), true);
@@ -586,6 +799,28 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         }
         return CompletableFuture.completedFuture(
                 new CreateTableFromLakeResponse().setTableInfo(pbTableInfo));
+    }
+
+    private static void validateBulkLoadSupport(
+            TablePath tablePath, TableDescriptor tableDescriptor) {
+        if (!tableDescriptor.hasPrimaryKey()) {
+            return;
+        }
+        TableConfig tableConfig =
+                new TableConfig(Configuration.fromMap(tableDescriptor.getProperties()));
+        if (tableConfig.getMergeEngineType().isPresent()) {
+            throw new InvalidTableException(
+                    String.format(
+                            "Cannot create primary-key table %s from Paimon: BulkLoad does not support '%s'.",
+                            tablePath, ConfigOptions.TABLE_MERGE_ENGINE.key()));
+        }
+        if (tableConfig.getKvTTL().isPresent()
+                || KvValueLayout.fromTableConfig(tableConfig).hasValueTag()) {
+            throw new InvalidTableException(
+                    String.format(
+                            "Cannot create primary-key table %s from Paimon: BulkLoad requires plain KV values without row TTL ('%s').",
+                            tablePath, ConfigOptions.TABLE_KV_TTL.key()));
+        }
     }
 
     private void createTableInternal(
@@ -723,18 +958,23 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
     }
 
     private static void validateExistingTableFromLake(
-            TablePath paimonTablePath,
+            TablePath lakeTablePath,
             TableInfo existingFlussTableInfo,
-            TableDescriptor paimonDerivedFlussDescriptor) {
+            TableDescriptor lakeDerivedFlussDescriptor) {
         if (existingFlussTableInfo.getTableConfig().getDataLakeFormat().orElse(null)
                         != DataLakeFormat.PAIMON
-                || !existingFlussTableInfo.getLakeTablePath().equals(paimonTablePath)) {
+                || !existingFlussTableInfo.getLakeTablePath().equals(lakeTablePath)) {
             throw incompatibleExistingTableFromLake(
-                    paimonTablePath, "it is not mapped to this Paimon table");
+                    lakeTablePath, "it is not mapped to this Paimon table");
         }
         TableDescriptor existingFlussDescriptor = existingFlussTableInfo.toTableDescriptor();
+        if (existingFlussTableInfo.getTableConfig().getDataLakeBranch().isPresent()) {
+            throw incompatibleExistingTableFromLake(
+                    lakeTablePath,
+                    "option '" + ConfigOptions.TABLE_DATALAKE_BRANCH.key() + "' is configured");
+        }
         int expectedBucketCount =
-                paimonDerivedFlussDescriptor
+                lakeDerivedFlussDescriptor
                         .getTableDistribution()
                         .flatMap(TableDescriptor.TableDistribution::getBucketCount)
                         .orElse(existingFlussTableInfo.getNumBuckets());
@@ -742,15 +982,15 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         // Keep existing options omitted by the request, including the datalake enabled state.
         TableDescriptor expectedFlussDescriptor =
                 TableDescriptor.builder(existingFlussDescriptor)
-                        .schema(paimonDerivedFlussDescriptor.getSchema())
-                        .partitionedBy(paimonDerivedFlussDescriptor.getPartitionKeys())
+                        .schema(lakeDerivedFlussDescriptor.getSchema())
+                        .partitionedBy(lakeDerivedFlussDescriptor.getPartitionKeys())
                         .distributedBy(
-                                expectedBucketCount, paimonDerivedFlussDescriptor.getBucketKeys())
-                        .properties(paimonDerivedFlussDescriptor.getProperties())
+                                expectedBucketCount, lakeDerivedFlussDescriptor.getBucketKeys())
+                        .properties(lakeDerivedFlussDescriptor.getProperties())
                         .build();
         if (!existingFlussDescriptor.equals(expectedFlussDescriptor)) {
             throw incompatibleExistingTableFromLake(
-                    paimonTablePath,
+                    lakeTablePath,
                     String.format(
                             "its definition does not match the Paimon table and requested options"
                                     + " (existing Fluss definition: %s; expected Fluss definition: %s)",
@@ -882,7 +1122,8 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
 
         TablePath tablePath = currentTable.getTablePath();
         try {
-            metadataManager.dropPartition(tablePath, historicalPartitionSpec(updatedTable), true);
+            metadataManager.dropPartition(
+                    currentTable, historicalPartitionSpec(updatedTable), true);
         } catch (Exception e) {
             throw historicalPartitionDisableException(tablePath, e);
         }
@@ -1201,8 +1442,35 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
                             + "dropped manually.");
         }
 
-        metadataManager.dropPartition(tablePath, partitionToDrop, request.isIgnoreIfNotExists());
+        metadataManager.dropPartition(
+                resolveTableInfoForDropPartition(tablePath, table),
+                partitionToDrop,
+                request.isIgnoreIfNotExists());
         return CompletableFuture.completedFuture(response);
+    }
+
+    private TableInfo resolveTableInfoForDropPartition(TablePath path, TableRegistration table) {
+        AccessContextEvent<TableInfo> lookup =
+                new AccessContextEvent<>(ctx -> ctx.getTableInfoById(table.tableId));
+        eventManagerSupplier.get().put(lookup);
+        try {
+            long timeoutMs = ConfigOptions.CLIENT_REQUEST_TIMEOUT.defaultValue().toMillis();
+            TableInfo cached = lookup.getResultFuture().get(timeoutMs, TimeUnit.MILLISECONDS);
+            return cached != null
+                    ? cached
+                    : table.toTableInfo(path, metadataManager.getLatestSchema(path));
+        } catch (java.util.concurrent.TimeoutException e) {
+            throw new TimeoutException("Timed out resolving table " + path, e);
+        } catch (InterruptedException | ExecutionException e) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            Throwable cause = ExceptionUtils.stripExecutionException(e);
+            if (cause instanceof ApiException) {
+                throw (ApiException) cause;
+            }
+            throw new UnknownServerException("Failed to resolve table " + path, cause);
+        }
     }
 
     @Override

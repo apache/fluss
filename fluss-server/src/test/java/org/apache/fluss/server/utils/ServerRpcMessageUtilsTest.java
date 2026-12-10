@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.utils;
 
+import org.apache.fluss.exception.InvalidColumnProjectionException;
 import org.apache.fluss.exception.InvalidPartitionException;
 import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.fs.FsPath;
@@ -40,6 +41,7 @@ import org.apache.fluss.rpc.messages.DeleteConsumerGroupsResponse;
 import org.apache.fluss.rpc.messages.DeleteConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.DeleteConsumerOffsetsResponse;
 import org.apache.fluss.rpc.messages.DropAclsResponse;
+import org.apache.fluss.rpc.messages.FetchLogRequest;
 import org.apache.fluss.rpc.messages.FetchLogResponse;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsResponse;
@@ -55,6 +57,8 @@ import org.apache.fluss.rpc.messages.PbCommitConsumerOffsetsResponseTable;
 import org.apache.fluss.rpc.messages.PbDeleteConsumerOffsetsRequestBucket;
 import org.apache.fluss.rpc.messages.PbDeleteConsumerOffsetsRequestTable;
 import org.apache.fluss.rpc.messages.PbDeletedGroup;
+import org.apache.fluss.rpc.messages.PbFetchLogReqForBucket;
+import org.apache.fluss.rpc.messages.PbFetchLogReqForTable;
 import org.apache.fluss.rpc.messages.PbFetchLogRespForBucket;
 import org.apache.fluss.rpc.messages.PbGetConsumerOffsetsRequestBucket;
 import org.apache.fluss.rpc.messages.PbGetConsumerOffsetsRequestTable;
@@ -66,6 +70,7 @@ import org.apache.fluss.rpc.messages.PbProduceLogRespForBucket;
 import org.apache.fluss.rpc.messages.PbPutKvReqForBucket;
 import org.apache.fluss.rpc.messages.PbPutKvRespForBucket;
 import org.apache.fluss.rpc.messages.PbTableMetadata;
+import org.apache.fluss.rpc.messages.PbVariantFieldProjection;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
 import org.apache.fluss.rpc.messages.ProduceLogResponse;
 import org.apache.fluss.rpc.messages.PutKvRequest;
@@ -82,11 +87,13 @@ import org.apache.fluss.security.acl.PermissionType;
 import org.apache.fluss.security.acl.Resource;
 import org.apache.fluss.security.acl.ResourceType;
 import org.apache.fluss.server.authorizer.AclDeleteResult;
+import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.entity.ProduceLogDataForBucket;
 import org.apache.fluss.server.entity.PutKvDataForBucket;
 import org.apache.fluss.server.metadata.BucketMetadata;
 import org.apache.fluss.server.metadata.ClusterMetadata;
 import org.apache.fluss.server.metadata.PartitionMetadata;
+import org.apache.fluss.server.metadata.PartitionTombstone;
 import org.apache.fluss.server.metadata.TableMetadata;
 import org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetAndMetadata;
 import org.apache.fluss.utils.FlussPaths;
@@ -116,6 +123,43 @@ import static org.assertj.core.api.Assertions.entry;
 
 /** Tests for {@link ServerRpcMessageUtils}. */
 class ServerRpcMessageUtilsTest {
+
+    @Test
+    void testPartitionTombstonesRemainInternalMetadata() {
+        PartitionTombstone[] snapshots = {
+            null, PartitionTombstone.EMPTY, PartitionTombstone.EMPTY.withDeletedPartition(1L << 40)
+        };
+        for (PartitionTombstone snapshot : snapshots) {
+            TableMetadata table =
+                    new TableMetadata(DATA1_TABLE_INFO, Collections.emptyList(), false, snapshot);
+            PbTableMetadata publicMetadata =
+                    ServerRpcMessageUtils.buildMetadataResponse(
+                                    null,
+                                    Collections.emptySet(),
+                                    Collections.singletonList(table),
+                                    Collections.emptyList())
+                            .getTableMetadatasList()
+                            .get(0);
+            PbTableMetadata internalMetadata =
+                    makeUpdateMetadataRequest(
+                                    null,
+                                    null,
+                                    Collections.emptySet(),
+                                    Collections.singletonList(table),
+                                    Collections.emptyList())
+                            .getTableMetadatasList()
+                            .get(0);
+            assertThat(publicMetadata.hasDeletedPartitionIdsBitmap()).isFalse();
+            assertThat(internalMetadata.hasDeletedPartitionIdsBitmap()).isEqualTo(snapshot != null);
+            assertThat(publicMetadata.getTableJson()).isEqualTo(internalMetadata.getTableJson());
+            if (snapshot != null) {
+                assertThat(
+                                PartitionTombstone.fromBitmapBytes(
+                                        internalMetadata.getDeletedPartitionIdsBitmap()))
+                        .isEqualTo(snapshot);
+            }
+        }
+    }
 
     @Test
     void testUnknownPartitionCountRemainsAbsentOnWire() {
@@ -499,6 +543,73 @@ class ServerRpcMessageUtilsTest {
             assertThat(decoded.remoteLogTabletDir()).isEqualTo(tabletDir.toString());
             assertThat(decoded.remoteLogSegmentList()).containsExactly(segment);
         }
+    }
+
+    @Test
+    void testFetchLogRequestPreservesInterleavedBucketOrder() {
+        FetchLogRequest request = new FetchLogRequest();
+        request.addAllTablesReqs(
+                Arrays.asList(
+                        fetchTableRequest(1L, 1),
+                        fetchTableRequest(2L, 0),
+                        fetchTableRequest(1L, 0)));
+
+        assertThat(ServerRpcMessageUtils.getFetchLogData(request).keySet())
+                .containsExactly(
+                        new TableBucket(1L, 1), new TableBucket(2L, 0), new TableBucket(1L, 0));
+    }
+
+    @Test
+    void testFetchLogVariantFieldHints() {
+        FetchLogRequest request = new FetchLogRequest();
+        PbFetchLogReqForTable table = fetchTableRequest(10, 0);
+        table.setProjectionPushdownEnabled(true).setProjectedFields(new int[] {1, 3});
+        table.addVariantFieldProjection()
+                .setColumnIndex(3)
+                .addAllFieldNames(Arrays.asList("x", "y", "z"));
+        request.addAllTablesReqs(Collections.singletonList(table));
+        FetchReqInfo decoded =
+                ServerRpcMessageUtils.getFetchLogData(request).get(new TableBucket(10, 0));
+        assertThat(decoded.getProjectFields()).containsExactly(1, 3);
+        assertThat(decoded.getVariantFields()).containsEntry(3, Arrays.asList("x", "y", "z"));
+        request.getTablesReqAt(0).clearVariantFieldProjections();
+        assertThat(decoded.getVariantFields()).containsEntry(3, Arrays.asList("x", "y", "z"));
+    }
+
+    @Test
+    void testInvalidVariantFieldHints() {
+        for (int invalidCase = 0; invalidCase < 4; invalidCase++) {
+            FetchLogRequest request = new FetchLogRequest();
+            PbFetchLogReqForTable table =
+                    request.addTablesReq()
+                            .setTableId(10)
+                            .setProjectionPushdownEnabled(invalidCase != 0)
+                            .setProjectedFields(new int[] {1});
+            PbVariantFieldProjection hint = table.addVariantFieldProjection();
+            if (invalidCase != 1) {
+                hint.setColumnIndex(1);
+            }
+            if (invalidCase != 2) {
+                hint.addFieldName("x");
+            }
+            if (invalidCase == 3) {
+                table.addVariantFieldProjection().setColumnIndex(1).addFieldName("y");
+            }
+            assertThatThrownBy(() -> ServerRpcMessageUtils.getFetchLogData(request))
+                    .isInstanceOf(InvalidColumnProjectionException.class);
+        }
+    }
+
+    private static PbFetchLogReqForTable fetchTableRequest(long tableId, int bucketId) {
+        PbFetchLogReqForTable request =
+                new PbFetchLogReqForTable().setTableId(tableId).setProjectionPushdownEnabled(false);
+        request.addAllBucketsReqs(
+                Collections.singletonList(
+                        new PbFetchLogReqForBucket()
+                                .setBucketId(bucketId)
+                                .setFetchOffset(0L)
+                                .setMaxFetchBytes(1024)));
+        return request;
     }
 
     @Test

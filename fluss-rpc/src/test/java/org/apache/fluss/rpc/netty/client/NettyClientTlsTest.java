@@ -25,6 +25,9 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.AuthenticationException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.RetriableException;
+import org.apache.fluss.metrics.Counter;
+import org.apache.fluss.metrics.MetricNames;
+import org.apache.fluss.metrics.groups.AbstractMetricGroup;
 import org.apache.fluss.metrics.groups.MetricGroup;
 import org.apache.fluss.metrics.util.NOPMetricsGroup;
 import org.apache.fluss.rpc.TestingGatewayService;
@@ -33,16 +36,8 @@ import org.apache.fluss.rpc.messages.ApiVersionsResponse;
 import org.apache.fluss.rpc.metrics.TestingClientMetricGroup;
 import org.apache.fluss.rpc.netty.server.NettyServer;
 import org.apache.fluss.rpc.netty.server.RequestsMetrics;
-import org.apache.fluss.rpc.netty.ssl.SslContextFactory;
 import org.apache.fluss.rpc.netty.ssl.TestSslUtils;
 import org.apache.fluss.rpc.protocol.ApiKeys;
-import org.apache.fluss.shaded.netty4.io.netty.bootstrap.ServerBootstrap;
-import org.apache.fluss.shaded.netty4.io.netty.channel.Channel;
-import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelInitializer;
-import org.apache.fluss.shaded.netty4.io.netty.channel.EventLoopGroup;
-import org.apache.fluss.shaded.netty4.io.netty.channel.nio.NioEventLoopGroup;
-import org.apache.fluss.shaded.netty4.io.netty.channel.socket.nio.NioServerSocketChannel;
-import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.SslContext;
 import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.SslHandler;
 import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.util.SelfSignedCertificate;
 
@@ -53,7 +48,6 @@ import org.junit.jupiter.api.io.TempDir;
 import javax.net.ssl.SSLSession;
 
 import java.net.InetAddress;
-import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -64,6 +58,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for a {@link NettyClient} with {@code client.security.ssl.enabled}. */
@@ -149,51 +144,28 @@ class NettyClientTlsTest {
 
     @Test
     void testRejectedClientCertificateFailsAsNonRetriable() throws Exception {
-        SelfSignedCertificate cert = TestSslUtils.generateCertificate("localhost");
         Configuration serverConf = new Configuration();
-        TestSslUtils.setServerSslConfig(
-                serverConf,
-                TestSslUtils.createKeyStore(tempDir, "keystore.jks", cert),
-                TestSslUtils.createTrustStore(tempDir, "server-truststore.jks", cert));
-        SslContext sslContext = SslContextFactory.createServerSslContext(serverConf).get();
-        // A plain Netty server that requires a client certificate. NettyServer cannot start such
-        // a listener before the mTLS authenticator exists (#3793).
-        EventLoopGroup group = new NioEventLoopGroup(1);
+        TestSslUtils.setMutualTlsProtocolMap(serverConf);
+        serverConf.setString(
+                ConfigOptions.SERVER_SSL_TRUSTSTORE_PATH.key(),
+                TestSslUtils.createTrustStore(
+                                tempDir,
+                                "server-truststore.jks",
+                                TestSslUtils.generateCertificate("client"))
+                        .toString());
+        serverConf.setString(
+                ConfigOptions.SERVER_SSL_TRUSTSTORE_PASSWORD.key(), TestSslUtils.PASSWORD);
+        SelfSignedCertificate cert = startServer("localhost", serverConf);
+
         // the client trusts the server, but presents no certificate of its own.
         try (NettyClient client = newClient(clientConf(cert))) {
-            Channel serverChannel =
-                    new ServerBootstrap()
-                            .group(group)
-                            .channel(NioServerSocketChannel.class)
-                            .childHandler(
-                                    new ChannelInitializer<Channel>() {
-                                        @Override
-                                        protected void initChannel(Channel ch) {
-                                            ch.pipeline()
-                                                    .addLast(
-                                                            SslContextFactory
-                                                                    .createServerSslHandler(
-                                                                            sslContext,
-                                                                            ch.alloc(),
-                                                                            true));
-                                        }
-                                    })
-                            .bind("localhost", 0)
-                            .sync()
-                            .channel();
-            ServerNode node =
-                    new ServerNode(
-                            1,
-                            "localhost",
-                            ((InetSocketAddress) serverChannel.localAddress()).getPort(),
-                            ServerType.COORDINATOR);
-
             // With TLS 1.3 the server rejects the missing certificate only after the client
             // handshake has completed.
-            assertThatThrownBy(() -> sendApiVersions(client, node).get())
+            assertThatThrownBy(
+                            () ->
+                                    sendApiVersions(client, serverNode(TestSslUtils.TLS_LISTENER))
+                                            .get())
                     .hasCauseInstanceOf(AuthenticationException.class);
-        } finally {
-            group.shutdownGracefully();
         }
     }
 
@@ -256,6 +228,81 @@ class NettyClientTlsTest {
     }
 
     @Test
+    void testRotatedTruststoreIsUsedByNewConnections() throws Exception {
+        SelfSignedCertificate serverCert = startServer("localhost");
+        // The client starts with a truststore that does not trust the server.
+        Configuration conf = clientConf(TestSslUtils.generateCertificate("localhost"));
+        TestingClientMetricGroup metricGroup = TestingClientMetricGroup.newInstance();
+        try (NettyClient client = new NettyClient(conf, metricGroup)) {
+            TestSslUtils.createTrustStore(tempDir, "truststore.jks", serverCert);
+            ServerNode node = serverNode(TestSslUtils.TLS_LISTENER);
+
+            // The handshake uses the context loaded at startup and fails. The failure makes the
+            // client reload the truststore on its reload thread.
+            assertThatThrownBy(() -> sendApiVersions(client, node).get())
+                    .hasCauseInstanceOf(AuthenticationException.class);
+            assertThat(tlsCount(metricGroup, MetricNames.TLS_HANDSHAKE_FAILURES)).isOne();
+            assertThat(tlsCount(metricGroup, MetricNames.TLS_HANDSHAKE_SUCCESSES)).isZero();
+
+            // The failed connection stays for a while, then the client reconnects.
+            retry(
+                    Duration.ofSeconds(30),
+                    () ->
+                            assertThatCode(() -> sendApiVersions(client, node).get())
+                                    .doesNotThrowAnyException());
+            // Netty reports the failed handshake both as an event and as an exception. The
+            // client counts it once.
+            assertThat(tlsCount(metricGroup, MetricNames.TLS_HANDSHAKE_FAILURES)).isOne();
+            assertThat(tlsCount(metricGroup, MetricNames.TLS_HANDSHAKE_SUCCESSES)).isOne();
+        }
+    }
+
+    @Test
+    void testRotatedKeystoreIsPresentedToNewConnections() throws Exception {
+        SelfSignedCertificate trustedClientCert = TestSslUtils.generateCertificate("client");
+        Configuration serverConf = new Configuration();
+        TestSslUtils.setMutualTlsProtocolMap(serverConf);
+        serverConf.setString(
+                ConfigOptions.SERVER_SSL_TRUSTSTORE_PATH.key(),
+                TestSslUtils.createTrustStore(tempDir, "server-truststore.jks", trustedClientCert)
+                        .toString());
+        serverConf.setString(
+                ConfigOptions.SERVER_SSL_TRUSTSTORE_PASSWORD.key(), TestSslUtils.PASSWORD);
+        SelfSignedCertificate serverCert = startServer("localhost", serverConf);
+
+        // The client starts with a certificate that the server does not trust.
+        Configuration conf = clientConf(serverCert);
+        conf.setString(
+                ConfigOptions.CLIENT_SSL_KEYSTORE_PATH.key(),
+                TestSslUtils.createKeyStore(
+                                tempDir,
+                                "client-keystore.jks",
+                                TestSslUtils.generateCertificate("client"))
+                        .toString());
+        conf.setString(ConfigOptions.CLIENT_SSL_KEYSTORE_PASSWORD.key(), TestSslUtils.PASSWORD);
+        TestingClientMetricGroup metricGroup = TestingClientMetricGroup.newInstance();
+        try (NettyClient client = new NettyClient(conf, metricGroup)) {
+            TestSslUtils.createKeyStore(tempDir, "client-keystore.jks", trustedClientCert);
+            ServerNode node = serverNode(TestSslUtils.TLS_LISTENER);
+
+            assertThatThrownBy(() -> sendApiVersions(client, node).get())
+                    .hasCauseInstanceOf(AuthenticationException.class);
+            assertThat(tlsCount(metricGroup, MetricNames.TLS_HANDSHAKE_FAILURES)).isOne();
+
+            retry(
+                    Duration.ofSeconds(30),
+                    () ->
+                            assertThatCode(() -> sendApiVersions(client, node).get())
+                                    .doesNotThrowAnyException());
+            assertThat(tlsCount(metricGroup, MetricNames.TLS_HANDSHAKE_FAILURES)).isOne();
+            // With TLS 1.3 the server rejects the client certificate after the client has
+            // completed its handshake. The rejected connection then also counts as a success.
+            assertThat(tlsCount(metricGroup, MetricNames.TLS_HANDSHAKE_SUCCESSES))
+                    .isBetween(1L, 2L);
+        }
+    }
+
+    @Test
     void testInvalidTlsConfigFailsClientCreation() {
         Configuration conf = new Configuration();
         TestSslUtils.setClientSslConfig(conf, tempDir.resolve("missing.jks"), null);
@@ -263,6 +310,19 @@ class NettyClientTlsTest {
         assertThatThrownBy(() -> newClient(conf))
                 .isInstanceOf(FlussRuntimeException.class)
                 .hasMessageContaining("missing.jks");
+    }
+
+    @Test
+    void testInvalidOptionFailsBeforeTlsProviderStarts() {
+        Configuration conf = new Configuration();
+        TestSslUtils.setClientSslConfig(conf, tempDir.resolve("missing.jks"), null);
+        conf.setString(ConfigOptions.CLIENT_CONNECT_TIMEOUT.key(), "not-a-duration");
+
+        // The provider would fail on the missing truststore. Failing on the timeout instead shows
+        // that no provider, and so no reload task, was created.
+        assertThatThrownBy(() -> newClient(conf))
+                .hasMessageContaining(ConfigOptions.CLIENT_CONNECT_TIMEOUT.key())
+                .hasMessageNotContaining("missing.jks");
     }
 
     /**
@@ -314,6 +374,11 @@ class NettyClientTlsTest {
         assertThat(client.connections()).containsExactly(failed);
 
         retry(Duration.ofSeconds(20), () -> assertThat(client.connections()).isEmpty());
+    }
+
+    private static long tlsCount(TestingClientMetricGroup metricGroup, String name) {
+        AbstractMetricGroup tlsGroup = (AbstractMetricGroup) metricGroup.addGroup("tls");
+        return ((Counter) tlsGroup.getMetrics().get(name)).getCount();
     }
 
     private static NettyClient newClient(Configuration conf) {

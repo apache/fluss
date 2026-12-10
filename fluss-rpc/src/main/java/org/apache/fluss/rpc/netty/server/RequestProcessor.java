@@ -17,13 +17,17 @@
 
 package org.apache.fluss.rpc.netty.server;
 
+import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.rpc.RpcGatewayService;
 import org.apache.fluss.rpc.protocol.RequestType;
+import org.apache.fluss.utils.clock.Clock;
+import org.apache.fluss.utils.clock.SystemClock;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 /** A thread that processes and answer incoming {@link RpcRequest}. */
 final class RequestProcessor implements Runnable {
@@ -34,6 +38,7 @@ final class RequestProcessor implements Runnable {
     private final RequestChannel requestChannel;
     private final CompletableFuture<Void> shutdownComplete = new CompletableFuture<>();
     private final RequestHandler<?>[] requestHandlers;
+    private final Clock clock;
 
     private volatile boolean isRunning;
 
@@ -42,10 +47,21 @@ final class RequestProcessor implements Runnable {
             RequestChannel requestChannel,
             RpcGatewayService service,
             RequestHandler<?>[] requestHandlers) {
+        this(processorId, requestChannel, service, requestHandlers, SystemClock.getInstance());
+    }
+
+    @VisibleForTesting
+    RequestProcessor(
+            int processorId,
+            RequestChannel requestChannel,
+            RpcGatewayService service,
+            RequestHandler<?>[] requestHandlers,
+            Clock clock) {
         this.processorId = processorId;
         this.service = service;
         this.requestChannel = requestChannel;
         this.requestHandlers = requestHandlers;
+        this.clock = clock;
         this.isRunning = true;
     }
 
@@ -61,6 +77,8 @@ final class RequestProcessor implements Runnable {
                             processorId);
                     completeShutdown();
                 } else {
+                    long startNanos = clock.nanoseconds();
+                    RequestsMetrics.Metrics metrics = request.getMetrics();
                     LOG.debug(
                             "Request processor {} on server {} processing request {}.",
                             processorId,
@@ -75,7 +93,15 @@ final class RequestProcessor implements Runnable {
                         // RpcGateway shouldn't hold the reference to the request/ByteBuf after
                         // the invoking of RPC method, i.e. async execution shouldn't retain the
                         // request/ByteBuf. The request/ByteBuf is released after the RPC method.
-                        request.releaseBuffer();
+                        try {
+                            request.releaseBuffer();
+                        } finally {
+                            long durationUs =
+                                    TimeUnit.NANOSECONDS.toMicros(clock.nanoseconds() - startNanos);
+                            if (metrics != null) {
+                                metrics.recordSyncProcessTimeUs(durationUs);
+                            }
+                        }
                     }
                 }
             }

@@ -53,6 +53,7 @@ import org.apache.fluss.server.kv.snapshot.CompletedSnapshot;
 import org.apache.fluss.server.kv.snapshot.CompletedSnapshotHandle;
 import org.apache.fluss.server.kv.snapshot.PeriodicSnapshotManager;
 import org.apache.fluss.server.metadata.ServerInfo;
+import org.apache.fluss.server.metadata.SystemTables;
 import org.apache.fluss.server.metadata.TabletServerMetadataCache;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.replica.ReplicaManager;
@@ -114,7 +115,8 @@ import static org.assertj.core.api.Assertions.fail;
 /**
  * A Junit {@link Extension} which starts a Fluss Cluster.
  *
- * <p>Note: after each test, it'll always drop all the databases and tables.
+ * <p>After each test, drops all databases and tables unless system tables are configured to be
+ * preserved. Tests that preserve system tables must clean up their own system-table records.
  */
 public final class FlussClusterExtension
         implements BeforeAllCallback, AfterAllCallback, BeforeEachCallback, AfterEachCallback {
@@ -141,6 +143,7 @@ public final class FlussClusterExtension
     private final String[] racks;
     private final List<String> remoteDirNames;
     private final boolean useRemoteDataDir;
+    private final boolean preserveSystemTables;
 
     /** Creates a new {@link Builder} for {@link FlussClusterExtension}. */
     public static Builder builder() {
@@ -155,7 +158,8 @@ public final class FlussClusterExtension
             Clock clock,
             String[] racks,
             List<String> remoteDirNames,
-            boolean useRemoteDataDir) {
+            boolean useRemoteDataDir,
+            boolean preserveSystemTables) {
         this.initialNumOfTabletServers = numOfTabletServers;
         this.tabletServers = new HashMap<>(numOfTabletServers);
         this.coordinatorServerListeners = coordinatorServerListeners;
@@ -169,6 +173,7 @@ public final class FlussClusterExtension
         this.racks = racks;
         this.remoteDirNames = remoteDirNames;
         this.useRemoteDataDir = useRemoteDataDir;
+        this.preserveSystemTables = preserveSystemTables;
     }
 
     @Override
@@ -192,6 +197,10 @@ public final class FlussClusterExtension
         CoordinatorGateway coordinatorGateway = newCoordinatorClient();
         List<CompletableFuture<?>> dropFutures = new ArrayList<>();
         for (String db : dbs) {
+            if (preserveSystemTables && SystemTables.SYSTEM_DATABASE.equals(db)) {
+                // Cached system-table metadata remains valid for the lifetime of the servers.
+                continue;
+            }
             if (BUILTIN_DATABASE.equals(db)) {
                 // if it's built-in database, we just drop all tables in it but not drop the
                 // database itself.
@@ -227,8 +236,9 @@ public final class FlussClusterExtension
         // The helper client reaches the servers through whichever listener the test helpers
         // pick: the first configured one by default, the internal one in collectAllRpcGateways.
         // It takes the cluster's client TLS settings so that it can talk to those listeners when
-        // they are TLS, as in TlsDataPathITCase, whose only listener is TLS.
-        copyClientSslConfig(conf);
+        // they are TLS, as in TlsDataPathITCase, whose only listener is TLS, or mTLS, as in
+        // TlsAuthenticationITCase.
+        copyClientSecurityConfig(conf);
         rpcClient =
                 RpcClient.create(
                         conf,
@@ -466,14 +476,23 @@ public final class FlussClusterExtension
         flussConf.set(ConfigOptions.CLIENT_WRITER_BUFFER_MEMORY_SIZE, MemorySize.parse("2mb"));
         flussConf.set(ConfigOptions.CLIENT_WRITER_BATCH_SIZE, MemorySize.parse("256kb"));
         flussConf.set(ConfigOptions.CLIENT_WRITER_BUFFER_PAGE_SIZE, MemorySize.parse("1kb"));
-        copyClientSslConfig(flussConf);
+        copyClientSecurityConfig(flussConf);
         return flussConf;
     }
 
-    /** Carries the cluster's {@code client.security.ssl.*} options over, if it has any. */
-    private void copyClientSslConfig(Configuration target) {
+    /**
+     * Carries the cluster's {@code client.security.ssl.*} options and {@code
+     * client.security.protocol} over, if it has any. An mTLS listener needs both.
+     */
+    private void copyClientSecurityConfig(Configuration target) {
         clusterConf.toMap().entrySet().stream()
-                .filter(e -> e.getKey().startsWith("client.security.ssl."))
+                .filter(
+                        e ->
+                                e.getKey().startsWith("client.security.ssl.")
+                                        || e.getKey()
+                                                .equals(
+                                                        ConfigOptions.CLIENT_SECURITY_PROTOCOL
+                                                                .key()))
                 .forEach(e -> target.setString(e.getKey(), e.getValue()));
     }
 
@@ -1082,6 +1101,7 @@ public final class FlussClusterExtension
         private String[] racks = new String[] {"rack-0"};
         private List<String> remoteDirNames = Collections.emptyList();
         private boolean useRemoteDataDir = true;
+        private boolean preserveSystemTables;
 
         private final Configuration clusterConf = new Configuration();
 
@@ -1089,6 +1109,8 @@ public final class FlussClusterExtension
             // reduce testing resources
             clusterConf.set(ConfigOptions.NETTY_SERVER_NUM_NETWORK_THREADS, 1);
             clusterConf.set(ConfigOptions.NETTY_SERVER_NUM_WORKER_THREADS, 3);
+            // Keep pending work available for tests that inspect or cancel a running rebalance.
+            clusterConf.set(ConfigOptions.COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS, 1);
             // Use short cleanup timeouts so that a slow in-flight drop does not block
             // subsequent drops beyond the test's retry window.
             clusterConf.set(
@@ -1148,6 +1170,15 @@ public final class FlussClusterExtension
             return this;
         }
 
+        /**
+         * Preserves system tables between tests while the servers keep running. Tests must clean up
+         * their own system-table records when this is enabled.
+         */
+        public Builder setPreserveSystemTables(boolean preserveSystemTables) {
+            this.preserveSystemTables = preserveSystemTables;
+            return this;
+        }
+
         public FlussClusterExtension build() {
             if (numOfTabletServers > 1 && racks.length == 1) {
                 String[] racks = new String[numOfTabletServers];
@@ -1165,7 +1196,8 @@ public final class FlussClusterExtension
                     clock,
                     racks,
                     remoteDirNames,
-                    useRemoteDataDir);
+                    useRemoteDataDir,
+                    preserveSystemTables);
         }
     }
 }

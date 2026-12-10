@@ -21,6 +21,8 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.rpc.protocol.UpdateMetadataRequestCompat;
 
+import javax.annotation.Nullable;
+
 import java.util.List;
 import java.util.Objects;
 
@@ -55,6 +57,7 @@ public class TableMetadata {
     private final List<BucketMetadata> bucketMetadataList;
 
     private final boolean deleted;
+    @Nullable private final PartitionTombstone partitionTombstone;
 
     public TableMetadata(TableInfo tableInfo, List<BucketMetadata> bucketMetadataList) {
         this(tableInfo, bucketMetadataList, false);
@@ -63,12 +66,27 @@ public class TableMetadata {
     /** Creates table metadata for a coordinator update, retaining the table ID on deletion. */
     public TableMetadata(
             TableInfo tableInfo, List<BucketMetadata> bucketMetadataList, boolean deleted) {
+        this(tableInfo, bucketMetadataList, deleted, null);
+    }
+
+    public TableMetadata(
+            TableInfo tableInfo,
+            List<BucketMetadata> bucketMetadataList,
+            boolean deleted,
+            @Nullable PartitionTombstone partitionTombstone) {
+        this.partitionTombstone = partitionTombstone;
         this.tableInfo = tableInfo;
         this.bucketMetadataList = bucketMetadataList;
         this.deleted =
                 deleted
                         || tableInfo.getTableId() == DELETED_TABLE_ID
                         || DELETED_TABLE_PATH.equals(tableInfo.getTablePath());
+    }
+
+    /** Returns the optional baseline update; absence leaves the cached baseline unchanged. */
+    @Nullable
+    public PartitionTombstone getPartitionTombstone() {
+        return partitionTombstone;
     }
 
     public TableInfo getTableInfo() {
@@ -108,11 +126,13 @@ public class TableMetadata {
         if (!tableInfo.equals(that.tableInfo)) {
             return false;
         }
-        return bucketMetadataList.equals(that.bucketMetadataList) && deleted == that.deleted;
+        return bucketMetadataList.equals(that.bucketMetadataList)
+                && deleted == that.deleted
+                && Objects.equals(partitionTombstone, that.partitionTombstone);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(tableInfo, bucketMetadataList, deleted);
+        return Objects.hash(tableInfo, bucketMetadataList, deleted, partitionTombstone);
     }
 }

@@ -29,6 +29,8 @@ public class MetricNames {
     public static final String REQUEST_BYTES = "requestBytes";
     public static final String REQUEST_QUEUE_TIME_MS = "requestQueueTimeMs";
     public static final String REQUEST_PROCESS_TIME_MS = "requestProcessTimeMs";
+    public static final String REQUEST_SYNC_PROCESS_TIME_US = "requestSyncProcessTimeUs";
+    public static final String REQUEST_SYNC_PROCESS_TIME_US_SUM = "requestSyncProcessTimeUsSum";
     public static final String RESPONSE_SEND_TIME_MS = "responseSendTimeMs";
     public static final String REQUEST_TOTAL_TIME_MS = "totalTimeMs";
 
@@ -265,6 +267,29 @@ public class MetricNames {
     public static final String ROCKSDB_COMPACTION_BYTES_WRITTEN_TOTAL =
             "rocksdbCompactionBytesWrittenTotal";
 
+    /** Total data block cache hits by lookups of this table. */
+    public static final String ROCKSDB_BLOCK_CACHE_DATA_HIT_TOTAL = "rocksdbBlockCacheDataHitTotal";
+
+    /** Total data block cache misses by lookups of this table. */
+    public static final String ROCKSDB_BLOCK_CACHE_DATA_MISS_TOTAL =
+            "rocksdbBlockCacheDataMissTotal";
+
+    /** Total index block cache hits by lookups of this table. */
+    public static final String ROCKSDB_BLOCK_CACHE_INDEX_HIT_TOTAL =
+            "rocksdbBlockCacheIndexHitTotal";
+
+    /** Total index block cache misses by lookups of this table. */
+    public static final String ROCKSDB_BLOCK_CACHE_INDEX_MISS_TOTAL =
+            "rocksdbBlockCacheIndexMissTotal";
+
+    /** Total filter block cache hits by lookups of this table. */
+    public static final String ROCKSDB_BLOCK_CACHE_FILTER_HIT_TOTAL =
+            "rocksdbBlockCacheFilterHitTotal";
+
+    /** Total filter block cache misses by lookups of this table. */
+    public static final String ROCKSDB_BLOCK_CACHE_FILTER_MISS_TOTAL =
+            "rocksdbBlockCacheFilterMissTotal";
+
     // Server-level RocksDB metrics (aggregated from all tables, Sum aggregation)
     /** Total memory usage across all RocksDB instances in this server (Sum aggregation). */
     public static final String ROCKSDB_MEMORY_USAGE_TOTAL = "rocksdbMemoryUsageTotal";
@@ -394,6 +419,11 @@ public class MetricNames {
     public static final String NETTY_NUM_ALLOCATIONS_PER_SECONDS = "numAllocationsPerSecond";
     public static final String NETTY_NUM_HUGE_ALLOCATIONS_PER_SECONDS =
             "numHugeAllocationsPerSecond";
+
+    // for TLS, on the server and the client
+    public static final String TLS_HANDSHAKE_FAILURES = "handshakeFailures";
+    public static final String TLS_HANDSHAKE_SUCCESSES = "handshakeSuccesses";
+    public static final String TLS_CERTIFICATE_DAYS_TO_EXPIRY = "certificateDaysToExpiry";
 
     // --------------------------------------------------------------------------------------------
     // metrics for tiering service

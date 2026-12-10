@@ -530,10 +530,9 @@ class CoordinatorRebalanceTest extends CoordinatorEventProcessorTestBase {
                 () -> {
                     drainPendingNotifyTriggers(recoveredResponses);
                     assertThat(hasInProgressRebalance()).isFalse();
-                    assertThat(zookeeperClient.getRebalanceTask())
-                            .hasValue(
-                                    new RebalanceTask(
-                                            rebalanceId, RebalanceStatus.COMPLETED, plan));
+                    RebalanceTask finalTask = zookeeperClient.getRebalanceTask().get();
+                    assertThat(finalTask.getRebalanceStatus()).isEqualTo(RebalanceStatus.COMPLETED);
+                    assertThat(finalTask.getExecutePlan()).isEqualTo(plan);
                 });
         assertThat(rebalanceStatus(tableBucket)).isEqualTo(RebalanceStatus.COMPLETED);
         List<Integer> assignment = fromCtx(ctx -> ctx.getAssignment(tableBucket));

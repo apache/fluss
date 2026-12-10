@@ -18,6 +18,8 @@
 package org.apache.fluss.utils.json;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.metadata.IndexType;
+import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.core.JsonGenerator;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.databind.JsonNode;
@@ -39,6 +41,12 @@ public class SchemaJsonSerde implements JsonSerializer<Schema>, JsonDeserializer
     private static final String AUTO_INCREMENT_COLUMN_NAME = "auto_increment_column";
     private static final String VERSION_KEY = "version";
     private static final String HIGHEST_FIELD_ID = "highest_field_id";
+    private static final String INDEXES = "indexes";
+    private static final String INDEX_NAME = "index_name";
+    private static final String INDEX_TYPE = "index_type";
+    private static final String COLUMN_NAMES = "column_names";
+    private static final String VISIBILITY = "visibility";
+    private static final String BUCKET_COUNT = "bucket_count";
     private static final int VERSION = 1;
 
     @Override
@@ -68,6 +76,26 @@ public class SchemaJsonSerde implements JsonSerializer<Schema>, JsonDeserializer
             generator.writeArrayFieldStart(AUTO_INCREMENT_COLUMN_NAME);
             for (String columnName : autoIncrementColumnNames) {
                 generator.writeString(columnName);
+            }
+            generator.writeEndArray();
+        }
+
+        if (!schema.getIndexes().isEmpty()) {
+            generator.writeArrayFieldStart(INDEXES);
+            for (Schema.Index index : schema.getIndexes()) {
+                generator.writeStartObject();
+                generator.writeStringField(INDEX_NAME, index.getIndexName());
+                generator.writeStringField(INDEX_TYPE, index.getIndexType().name());
+                generator.writeArrayFieldStart(COLUMN_NAMES);
+                for (String columnName : index.getColumnNames()) {
+                    generator.writeString(columnName);
+                }
+                generator.writeEndArray();
+                generator.writeStringField(VISIBILITY, index.getVisibility().name());
+                if (index.getBucketCount() != null) {
+                    generator.writeNumberField(BUCKET_COUNT, index.getBucketCount());
+                }
+                generator.writeEndObject();
             }
             generator.writeEndArray();
         }
@@ -107,6 +135,20 @@ public class SchemaJsonSerde implements JsonSerializer<Schema>, JsonDeserializer
             builder.highestFieldId(node.get(HIGHEST_FIELD_ID).asInt());
         }
 
+        if (node.has(INDEXES)) {
+            for (JsonNode index : node.get(INDEXES)) {
+                List<String> columnNames = new ArrayList<>();
+                for (JsonNode column : index.get(COLUMN_NAMES)) {
+                    columnNames.add(column.asText());
+                }
+                builder.index(
+                        index.get(INDEX_NAME).asText(),
+                        IndexType.valueOf(index.get(INDEX_TYPE).asText()),
+                        columnNames,
+                        IndexVisibility.valueOf(index.get(VISIBILITY).asText()),
+                        index.has(BUCKET_COUNT) ? index.get(BUCKET_COUNT).asInt() : null);
+            }
+        }
         return builder.build();
     }
 }

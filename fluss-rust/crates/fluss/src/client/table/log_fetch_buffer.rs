@@ -22,6 +22,7 @@ use crate::client::table::read_context_resolver::ReadContextResolver;
 use crate::client::table::remote_log::{
     PrefetchPermit, RemoteLogDownloadFuture, RemoteLogFile, RemoteLogSegment,
 };
+use crate::client::table::scanner::BucketScanStatus;
 use crate::error::{ApiError, Error, Result};
 use crate::metadata::TableBucket;
 use crate::record::{
@@ -86,6 +87,7 @@ pub(crate) trait CompletedFetch: Send + Sync {
     fn take_error(&mut self) -> Option<Error>;
     /// Whether a previous fetch initialization or batch read failed.
     fn has_pending_error(&self) -> bool;
+    fn has_stale_batch_failure(&self, subscription: &Arc<BucketScanStatus>) -> bool;
     /// Retain an error for the next poll without discarding earlier results.
     fn defer_error(&mut self, error: Error);
     fn fetch_records(&mut self, max_records: usize) -> Result<FetchResult<Vec<ScanRecord>>>;
@@ -96,7 +98,7 @@ pub(crate) trait CompletedFetch: Send + Sync {
     fn size_in_bytes(&self) -> usize;
     fn high_watermark(&self) -> i64;
     fn is_initialized(&self) -> bool;
-    fn set_initialized(&mut self);
+    fn set_initialized(&mut self, subscription: Option<Arc<BucketScanStatus>>);
     fn next_fetch_offset(&self) -> i64;
 }
 
@@ -234,14 +236,13 @@ impl LogFetchBuffer {
 
     /// Try to complete pending fetches in order, converting them to completed fetches
     pub fn try_complete(&self, table_bucket: &TableBucket) {
-        // Collect completed fetches while holding the pending_fetches lock,
-        // then push them to completed_fetches after releasing it to avoid
-        // holding both locks simultaneously.
+        // Lock pending before completed, as add and discard_buckets do. A seek must
+        // not slip between removing a remote result here and publishing it below.
         let mut completed_to_push: Vec<Box<dyn CompletedFetch>> = Vec::new();
         let mut has_completed = false;
         let mut pending_error: Option<(Error, i64)> = None;
+        let mut pending_map = self.pending_fetches.lock();
         {
-            let mut pending_map = self.pending_fetches.lock();
             if let Some(pendings) = pending_map.get_mut(table_bucket) {
                 while let Some(front) = pendings.front() {
                     if front.is_completed() {
@@ -307,6 +308,18 @@ impl LogFetchBuffer {
         // directly add to completed_fetches
         self.completed_fetches.lock().push_back(completed_fetch);
         self.not_empty_notify.notify_waiters();
+    }
+
+    pub(super) fn discard_buckets(&self, remove: impl Fn(&TableBucket) -> bool) {
+        let mut pending = self.pending_fetches.lock();
+        pending.retain(|bucket, _| !remove(bucket));
+        self.completed_fetches
+            .lock()
+            .retain(|f| !remove(f.table_bucket()));
+        let mut next = self.next_in_line_fetch.lock();
+        if next.as_ref().is_some_and(|f| remove(f.table_bucket())) {
+            *next = None;
+        }
     }
 
     /// Poll the next completed fetch
@@ -385,6 +398,31 @@ impl PendingFetch for CompletedPendingFetch {
 /// Sentinel for a fetch whose response carried no `filtered_end_offset`.
 pub(crate) const NO_FILTERED_END_OFFSET: i64 = -1;
 
+struct BatchReadFailure {
+    cause: Arc<Error>,
+    /// Batch base offset when it matches the expected batch start.
+    batch_offset: Option<i64>,
+    next_offset: Option<i64>,
+}
+
+impl BatchReadFailure {
+    fn before_batch(cause: Error) -> Self {
+        Self {
+            cause: Arc::new(cause),
+            batch_offset: None,
+            next_offset: None,
+        }
+    }
+
+    fn new(cause: Error, batch_offset: Option<i64>, next_offset: Option<i64>) -> Self {
+        Self {
+            cause: Arc::new(cause),
+            batch_offset,
+            next_offset,
+        }
+    }
+}
+
 /// Default implementation of CompletedFetch for in-memory log records
 /// Used for local fetches from tablet server
 pub struct DefaultCompletedFetch {
@@ -392,7 +430,7 @@ pub struct DefaultCompletedFetch {
     api_error: Option<ApiError>,
     fetch_error_context: Option<FetchErrorContext>,
     error: Option<Error>,
-    log_record_batch: LogRecordsBatches,
+    batches: LogRecordsBatches,
     resolver: Arc<ReadContextResolver>,
     is_remote: bool,
     next_fetch_offset: i64,
@@ -403,9 +441,10 @@ pub struct DefaultCompletedFetch {
     size_in_bytes: usize,
     consumed: bool,
     initialized: bool,
+    subscription: Option<Arc<BucketScanStatus>>,
     records_read: usize,
     current_record_iterator: Option<LogRecordIterator>,
-    current_record_batch: Option<LogRecordBatch>,
+    last_decoded_batch_end_offset: Option<i64>,
     /// A raw batch which has been read from memory/the remote file but cannot
     /// yet be decoded because its schema is not cached. Keeping it here makes
     /// schema fetching cancellation-safe and avoids advancing through the
@@ -415,16 +454,13 @@ pub struct DefaultCompletedFetch {
     /// schema which is not cached yet. They remain uncommitted until the pair
     /// can be returned together.
     pending_records: Vec<ScanRecord>,
-    last_record: Option<ScanRecord>,
-    // Keep decode failures until this fetch is discarded after a subscription change.
-    cached_record_error: Option<Arc<Error>>,
-    corrupt_last_record: bool,
+    cached_batch_failure: Option<BatchReadFailure>,
 }
 
 impl DefaultCompletedFetch {
     pub fn new(
         table_bucket: TableBucket,
-        log_record_batch: LogRecordsBatches,
+        batches: LogRecordsBatches,
         size_in_bytes: usize,
         resolver: Arc<ReadContextResolver>,
         is_remote: bool,
@@ -436,7 +472,7 @@ impl DefaultCompletedFetch {
             api_error: None,
             fetch_error_context: None,
             error: None,
-            log_record_batch,
+            batches,
             resolver,
             is_remote,
             next_fetch_offset: fetch_offset,
@@ -445,14 +481,13 @@ impl DefaultCompletedFetch {
             size_in_bytes,
             consumed: false,
             initialized: false,
+            subscription: None,
             records_read: 0,
             current_record_iterator: None,
-            current_record_batch: None,
+            last_decoded_batch_end_offset: None,
             pending_record_batch: None,
             pending_records: Vec::new(),
-            last_record: None,
-            cached_record_error: None,
-            corrupt_last_record: false,
+            cached_batch_failure: None,
         }
     }
 
@@ -467,7 +502,7 @@ impl DefaultCompletedFetch {
             api_error: None,
             fetch_error_context: None,
             error: Some(error),
-            log_record_batch: LogRecordsBatches::new(Vec::new()),
+            batches: LogRecordsBatches::new(Vec::new()),
             resolver,
             is_remote: false,
             next_fetch_offset: fetch_offset,
@@ -476,14 +511,13 @@ impl DefaultCompletedFetch {
             size_in_bytes: 0,
             consumed: false,
             initialized: false,
+            subscription: None,
             records_read: 0,
             current_record_iterator: None,
-            current_record_batch: None,
+            last_decoded_batch_end_offset: None,
             pending_record_batch: None,
             pending_records: Vec::new(),
-            last_record: None,
-            cached_record_error: None,
-            corrupt_last_record: false,
+            cached_batch_failure: None,
         }
     }
 
@@ -499,7 +533,7 @@ impl DefaultCompletedFetch {
             api_error: Some(api_error),
             fetch_error_context: Some(fetch_error_context),
             error: None,
-            log_record_batch: LogRecordsBatches::new(Vec::new()),
+            batches: LogRecordsBatches::new(Vec::new()),
             resolver,
             is_remote: false,
             next_fetch_offset: fetch_offset,
@@ -508,14 +542,13 @@ impl DefaultCompletedFetch {
             size_in_bytes: 0,
             consumed: false,
             initialized: false,
+            subscription: None,
             records_read: 0,
             current_record_iterator: None,
-            current_record_batch: None,
+            last_decoded_batch_end_offset: None,
             pending_record_batch: None,
             pending_records: Vec::new(),
-            last_record: None,
-            cached_record_error: None,
-            corrupt_last_record: false,
+            cached_batch_failure: None,
         }
     }
 
@@ -536,8 +569,9 @@ impl DefaultCompletedFetch {
         self
     }
 
-    /// Get the next fetched record, handling batch iteration and record skipping
-    fn next_fetched_record(&mut self) -> Result<FetchStep<ScanRecord>> {
+    fn next_fetched_record(
+        &mut self,
+    ) -> std::result::Result<FetchStep<ScanRecord>, BatchReadFailure> {
         loop {
             if let Some(record) = self
                 .current_record_iterator
@@ -550,8 +584,8 @@ impl DefaultCompletedFetch {
             } else {
                 if self.pending_record_batch.is_none() {
                     let Some(batch_result) = self.next_log_batch() else {
-                        if let Some(batch) = self.current_record_batch.take() {
-                            self.next_fetch_offset = batch.next_log_offset();
+                        if let Some(end_offset) = self.last_decoded_batch_end_offset.take() {
+                            self.next_fetch_offset = end_offset;
                         }
                         self.skip_filtered_range();
                         self.drain();
@@ -572,44 +606,31 @@ impl DefaultCompletedFetch {
                     .pending_record_batch
                     .take()
                     .expect("pending batch must still be present after schema resolution");
-                self.current_record_iterator = Some(batch.records(&read_context)?);
-                self.current_record_batch = Some(batch);
+                let records = batch
+                    .records(&read_context)
+                    .map_err(|error| self.batch_decode_failure(&batch, error))?;
+                self.current_record_iterator = Some(records);
+                self.last_decoded_batch_end_offset = Some(batch.next_log_offset());
             }
         }
     }
 
-    /// Pulls the next decoded record into `out`, returning whether one was
-    /// pushed. A fetch error is cached and surfaced on a later call rather than
-    /// propagated mid-batch (mirrors one iteration of Java
-    /// `CompletedFetch.fetchRecord`).
     fn fetch_one_record(&mut self, out: &mut Vec<ScanRecord>) -> FetchStep<()> {
-        if self.cached_record_error.is_none() {
-            self.corrupt_last_record = true;
-            match self.next_fetched_record() {
-                Ok(FetchStep::InProgress(record)) => {
-                    self.corrupt_last_record = false;
-                    self.last_record = Some(record);
-                }
-                Ok(FetchStep::End) => {
-                    self.corrupt_last_record = false;
-                    self.last_record = None;
-                }
-                Ok(FetchStep::SchemaRequired(schema_id)) => {
-                    self.corrupt_last_record = false;
-                    return FetchStep::SchemaRequired(schema_id);
-                }
-                Err(e) => {
-                    self.cached_record_error = Some(Arc::new(e));
-                }
+        if self.cached_batch_failure.is_some() {
+            return FetchStep::End;
+        }
+        match self.next_fetched_record() {
+            Ok(FetchStep::InProgress(record)) => {
+                out.push(record);
+                FetchStep::InProgress(())
+            }
+            Ok(FetchStep::End) => FetchStep::End,
+            Ok(FetchStep::SchemaRequired(schema_id)) => FetchStep::SchemaRequired(schema_id),
+            Err(failure) => {
+                self.cached_batch_failure = Some(failure);
+                FetchStep::End
             }
         }
-
-        let Some(record) = self.last_record.take() else {
-            return FetchStep::End;
-        };
-
-        out.push(record);
-        FetchStep::InProgress(())
     }
 
     fn finish_records(&mut self, records: Vec<ScanRecord>) -> FetchResult<Vec<ScanRecord>> {
@@ -625,19 +646,46 @@ impl DefaultCompletedFetch {
         FetchResult::Data(records)
     }
 
-    fn fetch_error(&self) -> Error {
-        Error::UnexpectedError {
-            message: format!(
-                "Failed to read log data at offset {} for bucket {}",
-                self.next_fetch_offset, self.table_bucket
-            ),
-            source: self.cached_record_error.as_ref().map(|error| {
-                Box::new(Arc::clone(error)) as Box<dyn std::error::Error + Send + Sync>
-            }),
+    fn cached_batch_error(&self) -> Option<Error> {
+        let failure = self.cached_batch_failure.as_ref()?;
+        if matches!(failure.cause.as_ref(), Error::IoUnexpectedError { .. }) {
+            return Some(Error::UnexpectedError {
+                message: format!(
+                    "Failed to read log data at offset {} for bucket {}",
+                    self.next_fetch_offset, self.table_bucket
+                ),
+                source: Some(Box::new(Arc::clone(&failure.cause))),
+            });
         }
+        let offset = failure.batch_offset.unwrap_or(self.next_fetch_offset);
+        // Returning partial results can advance the scan before this error is reported.
+        let next_offset = failure
+            .next_offset
+            .filter(|&next_offset| next_offset > self.next_fetch_offset);
+        let message = match next_offset {
+            Some(next_offset) => format!(
+                "Failed to decode the log batch of bucket {} at offset {offset}. \
+                 Subscribe the bucket at offset {next_offset} to skip the batch",
+                self.table_bucket
+            ),
+            None => format!(
+                "Failed to decode the log batch of bucket {} at offset {offset}. \
+                 Resume offset unavailable",
+                self.table_bucket
+            ),
+        };
+        Some(Error::LogDecodeError {
+            message,
+            table_bucket: self.table_bucket.clone(),
+            offset,
+            next_offset,
+            source: Arc::clone(&failure.cause),
+        })
     }
-    /// Get the next batch with its base offset and commit timestamp.
-    fn next_fetched_batch(&mut self) -> Result<FetchStep<FetchedBatch>> {
+
+    fn next_fetched_batch(
+        &mut self,
+    ) -> std::result::Result<FetchStep<FetchedBatch>, BatchReadFailure> {
         loop {
             if self.pending_record_batch.is_none() {
                 let Some(log_batch_result) = self.next_log_batch() else {
@@ -660,12 +708,16 @@ impl DefaultCompletedFetch {
                 .pending_record_batch
                 .take()
                 .expect("pending batch must still be present after schema resolution");
-            let (batch, changes) = log_batch.record_batch_with_changes(&read_context)?;
+            let (batch, changes) = log_batch
+                .record_batch_with_changes(&read_context)
+                .map_err(|error| self.batch_decode_failure(&log_batch, error))?;
             let start = self.next_fetch_offset.max(log_batch.base_log_offset());
-            if log_batch.next_log_offset() <= self.next_fetch_offset {
+            let next_offset = log_batch.next_log_offset();
+            self.last_decoded_batch_end_offset = Some(next_offset);
+            if next_offset <= self.next_fetch_offset {
                 continue;
             }
-            self.next_fetch_offset = log_batch.next_log_offset();
+            self.next_fetch_offset = next_offset;
             // A header-only CDC batch advances the scan without producing any rows.
             let skip = ((start - log_batch.base_log_offset()) as usize).min(batch.num_rows());
             let record_batch = if skip == 0 {
@@ -691,19 +743,103 @@ impl DefaultCompletedFetch {
         }
     }
 
-    fn next_log_batch(&mut self) -> Option<Result<LogRecordBatch>> {
-        let batch = self.log_record_batch.next()?;
-        Some(batch.and_then(|batch| self.maybe_ensure_valid(&batch).map(|()| batch)))
+    fn next_log_batch(&mut self) -> Option<std::result::Result<LogRecordBatch, BatchReadFailure>> {
+        let batch = self.batches.next()?;
+        Some(
+            batch
+                .map_err(BatchReadFailure::before_batch)
+                .and_then(|batch| {
+                    self.validate_batch(&batch)?;
+                    Ok(batch)
+                }),
+        )
     }
 
-    /// Java `CompletedFetch.maybeEnsureValid`, plus a header check when the CRC is
-    /// skipped: schema resolution reads the header.
-    fn maybe_ensure_valid(&self, batch: &LogRecordBatch) -> Result<()> {
-        if self.resolver.checks_crc(self.is_remote) {
-            batch.ensure_valid()
-        } else {
-            batch.ensure_header_complete().map(drop)
+    fn expected_batch_base_offset(&self) -> i64 {
+        self.last_decoded_batch_end_offset
+            .unwrap_or(self.next_fetch_offset)
+    }
+
+    fn anchored_batch_offset(&self, batch: &LogRecordBatch) -> Option<i64> {
+        let base_offset = batch.base_log_offset();
+        (base_offset >= 0 && base_offset == self.expected_batch_base_offset())
+            .then_some(base_offset)
+    }
+
+    fn batch_failure(
+        &self,
+        batch: &LogRecordBatch,
+        error: Error,
+        next_offset: Option<i64>,
+    ) -> BatchReadFailure {
+        BatchReadFailure::new(error, self.anchored_batch_offset(batch), next_offset)
+    }
+
+    fn batch_decode_failure(&mut self, batch: &LogRecordBatch, error: Error) -> BatchReadFailure {
+        let crc_valid = self.resolver.checks_crc(self.is_remote).then_some(true);
+        let next_offset = self.verified_next_offset(batch, crc_valid);
+        self.batch_failure(batch, error, next_offset)
+    }
+
+    fn verified_next_offset(
+        &mut self,
+        batch: &LogRecordBatch,
+        crc_valid: Option<bool>,
+    ) -> Option<i64> {
+        let next_offset = batch.checked_next_log_offset()?;
+
+        let following = self.batches.peek_next_batch_base_offset().ok()?;
+        match following {
+            Some(base_offset) => (base_offset == next_offset).then_some(next_offset),
+            // The CRC excludes the base offset. Before any batch decodes, the
+            // scan position is still the requested fetch offset.
+            None => (self.expected_batch_base_offset() == batch.base_log_offset()
+                && crc_valid.unwrap_or_else(|| batch.is_valid()))
+            .then_some(next_offset),
         }
+    }
+
+    fn validate_batch(
+        &mut self,
+        batch: &LogRecordBatch,
+    ) -> std::result::Result<(), BatchReadFailure> {
+        if let Err(error) = batch.ensure_header_complete() {
+            return Err(self.batch_failure(batch, error, None));
+        }
+        let crc_error = if self.resolver.checks_crc(self.is_remote) {
+            batch.ensure_valid().err()
+        } else {
+            None
+        };
+        let offset_range_result = Self::validate_batch_offset_range(batch);
+        if let Some(error) = crc_error {
+            let next_offset = if offset_range_result.is_ok() {
+                self.verified_next_offset(batch, Some(false))
+            } else {
+                None
+            };
+            return Err(self.batch_failure(batch, error, next_offset));
+        }
+        if let Err(error) = offset_range_result {
+            return Err(self.batch_failure(batch, error, None));
+        }
+        Ok(())
+    }
+
+    fn validate_batch_offset_range(batch: &LogRecordBatch) -> Result<()> {
+        let base_offset = batch.base_log_offset();
+        let record_count = i64::from(batch.record_count());
+        // Empty CDC batches can occupy an offset without emitting a record.
+        if record_count < 0
+            || batch
+                .checked_next_log_offset()
+                .is_none_or(|next_offset| record_count > next_offset - base_offset)
+        {
+            return Err(Error::corrupt_message(format!(
+                "Invalid log batch offset range at {base_offset}"
+            )));
+        }
+        Ok(())
     }
 
     /// Advances past the range the server scanned and pruned, guarding on the
@@ -739,12 +875,20 @@ impl CompletedFetch for DefaultCompletedFetch {
     }
 
     fn has_pending_error(&self) -> bool {
-        self.error.is_some() || self.cached_record_error.is_some()
+        self.error.is_some() || self.cached_batch_failure.is_some()
+    }
+
+    fn has_stale_batch_failure(&self, subscription: &Arc<BucketScanStatus>) -> bool {
+        self.cached_batch_failure.is_some()
+            && self
+                .subscription
+                .as_ref()
+                .is_some_and(|previous| !Arc::ptr_eq(previous, subscription))
     }
 
     fn defer_error(&mut self, error: Error) {
-        // Decode failures are already cached and must survive repeated polls.
-        if self.cached_record_error.is_some() {
+        if self.cached_batch_failure.is_some() {
+            // Reporting a deferred error would drain the fetch and clear the cached failure.
             return;
         }
         self.error = Some(error);
@@ -766,8 +910,8 @@ impl CompletedFetch for DefaultCompletedFetch {
             });
         }
 
-        if self.corrupt_last_record {
-            return Err(self.fetch_error());
+        if let Some(error) = self.cached_batch_error() {
+            return Err(error);
         }
 
         if self.consumed {
@@ -811,8 +955,10 @@ impl CompletedFetch for DefaultCompletedFetch {
             }
         }
 
-        if self.cached_record_error.is_some() && scan_records.is_empty() {
-            return Err(self.fetch_error());
+        if scan_records.is_empty()
+            && let Some(error) = self.cached_batch_error()
+        {
+            return Err(error);
         }
 
         Ok(self.finish_records(scan_records))
@@ -824,8 +970,8 @@ impl CompletedFetch for DefaultCompletedFetch {
             return Err(error);
         }
 
-        if self.cached_record_error.is_some() {
-            return Err(self.fetch_error());
+        if let Some(error) = self.cached_batch_error() {
+            return Err(error);
         }
 
         if let Some(api_error) = self.api_error.as_ref() {
@@ -846,12 +992,9 @@ impl CompletedFetch for DefaultCompletedFetch {
         for _ in 0..max_batches {
             let step = match self.next_fetched_batch() {
                 Ok(step) => step,
-                Err(error) => {
-                    self.cached_record_error = Some(Arc::new(error));
-                    if batches.is_empty() {
-                        return Err(self.fetch_error());
-                    }
-                    return Ok(FetchResult::Data(batches));
+                Err(failure) => {
+                    self.cached_batch_failure = Some(failure);
+                    break;
                 }
             };
             match step {
@@ -866,6 +1009,11 @@ impl CompletedFetch for DefaultCompletedFetch {
             }
         }
 
+        if batches.is_empty()
+            && let Some(error) = self.cached_batch_error()
+        {
+            return Err(error);
+        }
         Ok(FetchResult::Data(batches))
     }
 
@@ -879,12 +1027,11 @@ impl CompletedFetch for DefaultCompletedFetch {
 
     fn drain(&mut self) {
         self.consumed = true;
+        self.subscription = None;
         self.api_error = None;
         self.fetch_error_context = None;
         self.error = None;
-        self.cached_record_error = None;
-        self.corrupt_last_record = false;
-        self.last_record = None;
+        self.cached_batch_failure = None;
         self.pending_record_batch = None;
         self.pending_records.clear();
     }
@@ -901,8 +1048,9 @@ impl CompletedFetch for DefaultCompletedFetch {
         self.initialized
     }
 
-    fn set_initialized(&mut self) {
+    fn set_initialized(&mut self, subscription: Option<Arc<BucketScanStatus>>) {
         self.initialized = true;
+        self.subscription = subscription;
     }
 
     fn next_fetch_offset(&self) -> i64 {
@@ -948,6 +1096,10 @@ impl CompletedFetch for RemoteCompletedFetch {
         self.inner.has_pending_error()
     }
 
+    fn has_stale_batch_failure(&self, subscription: &Arc<BucketScanStatus>) -> bool {
+        self.inner.has_stale_batch_failure(subscription)
+    }
+
     fn defer_error(&mut self, error: Error) {
         self.inner.defer_error(error);
     }
@@ -987,8 +1139,8 @@ impl CompletedFetch for RemoteCompletedFetch {
         self.inner.is_initialized()
     }
 
-    fn set_initialized(&mut self) {
-        self.inner.set_initialized()
+    fn set_initialized(&mut self, subscription: Option<Arc<BucketScanStatus>>) {
+        self.inner.set_initialized(subscription)
     }
 
     fn next_fetch_offset(&self) -> i64 {
@@ -1056,7 +1208,7 @@ impl PendingFetch for RemotePendingFetch {
         // Create file-backed LogRecordsBatches with cleanup (streaming!)
         // Data will be read batch-by-batch on-demand, not all at once
         // FileSource will delete the file when dropped (after file is closed)
-        let log_record_batch =
+        let batches =
             LogRecordsBatches::from_file(file, self.pos_in_log_segment as usize, file_path)?;
 
         // Calculate size based on position offset
@@ -1076,7 +1228,7 @@ impl PendingFetch for RemotePendingFetch {
         // Create DefaultCompletedFetch
         let inner_fetch = DefaultCompletedFetch::new(
             self.segment.table_bucket.clone(),
-            log_record_batch,
+            batches,
             size_in_bytes,
             self.resolver,
             true, // is_remote
@@ -1096,7 +1248,7 @@ mod tests {
     use super::*;
     use crate::client::table::read_context_resolver::ReadContextResolver;
     use crate::client::table::remote_log::{
-        FetchResult as DownloadResult, RemoteLogDownloadRequest, RemoteLogDownloader,
+        FetchError, FetchResult as DownloadResult, RemoteLogDownloadRequest, RemoteLogDownloader,
         RemoteLogFetcher,
     };
     use crate::client::{EARLIEST_OFFSET, WriteRecord};
@@ -1106,13 +1258,16 @@ mod tests {
     };
     use crate::record::{
         BASE_OFFSET_LENGTH, BASE_OFFSET_OFFSET, COMMIT_TIMESTAMP_LENGTH, COMMIT_TIMESTAMP_OFFSET,
-        LENGTH_LENGTH, LENGTH_OFFSET, LOG_OVERHEAD, MemoryLogRecordsArrowBuilder,
-        RECORD_BATCH_HEADER_SIZE, RECORDS_OFFSET, ReadContext, SCHEMA_ID_OFFSET, to_arrow_schema,
+        LAST_OFFSET_DELTA_LENGTH, LAST_OFFSET_DELTA_OFFSET, LENGTH_LENGTH, LENGTH_OFFSET,
+        LOG_MAGIC_VALUE_V0, LOG_MAGIC_VALUE_V1, LOG_MAGIC_VALUE_V2, LOG_OVERHEAD, MAGIC_OFFSET,
+        MemoryLogRecordsArrowBuilder, RECORDS_OFFSET, ReadContext, SCHEMA_ID_OFFSET,
+        record_batch_header_size, to_arrow_schema,
     };
     use crate::row::{DataGetters, GenericRow};
     use crate::test_utils::{
         build_append_only_batch, build_table_info, build_table_info_with_columns,
-        splice_change_type_vector, uncompressed_arrow_batch_config, update_crc,
+        header_field_shift, splice_change_type_vector, uncompressed_arrow_batch_config, update_crc,
+        with_magic,
     };
     use arrow::array::{Array, Int32Array, StringArray};
     use std::future::Future;
@@ -1130,90 +1285,42 @@ mod tests {
     }
 
     #[test]
-    fn batch_decode_error_follows_already_collected_data() -> Result<()> {
-        let table_path = TablePath::new("db", "tbl");
-        let table_info = Arc::new(build_table_info_with_columns(
-            table_path.clone(),
-            1,
-            1,
-            vec![DataField::new("id", DataTypes::int(), None)],
-        ));
-        let row_type = table_info.get_row_type();
-        let mut builder = MemoryLogRecordsArrowBuilder::new(
-            uncompressed_arrow_batch_config(1, row_type, usize::MAX),
-            false,
-        )?;
-        let mut row = GenericRow::new(1);
-        row.set_field(0, 42_i32);
-        builder.append(&WriteRecord::for_append(
-            table_info.clone(),
-            Arc::new(PhysicalTablePath::of(Arc::new(table_path))),
-            1,
-            &row,
-        ))?;
-        let mut data = builder.build()?;
-        let commit_timestamp = 1234_i64;
-        data[COMMIT_TIMESTAMP_OFFSET..COMMIT_TIMESTAMP_OFFSET + COMMIT_TIMESTAMP_LENGTH]
-            .copy_from_slice(&commit_timestamp.to_le_bytes());
-        let mut corrupted = data.clone();
-        corrupted[..8].copy_from_slice(&1_i64.to_le_bytes());
-        corrupted[RECORDS_OFFSET..].fill(0);
-        update_crc(&mut corrupted);
-        data.extend(corrupted);
-
+    fn remote_read_failure_remains_a_fetch_error() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("remote.log");
+        let data = batch_with_values(&[42])?;
+        std::fs::write(&path, &data)?;
+        let records = LogRecordsBatches::from_file(std::fs::File::open(&path)?, 0, path.clone())?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)?
+            .set_len(0)?;
         let mut fetch = DefaultCompletedFetch::new(
             TableBucket::new(1, 0),
-            LogRecordsBatches::new(data.clone()),
+            records,
             data.len(),
             test_resolver()?,
-            false,
+            true,
             0,
-            0,
+            1,
         );
-        let batches = expect_data(fetch.fetch_batches(10)?);
-        assert_eq!(batches.len(), 1);
-        assert_eq!(batches[0].base_offset, 0);
-        assert_eq!(batches[0].commit_timestamp, commit_timestamp);
-        assert_eq!(batches[0].batch.num_rows(), 1);
-        assert_eq!(fetch.records_read(), 1);
-        assert_eq!(fetch.next_fetch_offset(), 1);
-        assert!(!fetch.is_consumed());
-        let error = match fetch.fetch_batches(10) {
-            Err(error) => error,
-            Ok(_) => panic!("expected decode error"),
-        };
-        let message = error.to_string();
+
+        let error = fetch_one(&mut fetch, true).expect_err("expected a file read failure");
         assert!(
-            message.contains(&TableBucket::new(1, 0).to_string()),
-            "{message}"
+            matches!(
+                error,
+                Error::UnexpectedError {
+                    source: Some(_),
+                    ..
+                }
+            ),
+            "{error:?}"
         );
-        assert!(message.contains("offset 1"), "{message}");
-        assert!(message.contains("Invalid continuation marker"), "{message}");
-        assert!(std::error::Error::source(&error).is_some());
-        assert!(!fetch.is_consumed());
-        // Repeated reads retain the same cause and never continue the batch iterator.
-        let cause = fetch.cached_record_error.as_ref().unwrap().clone();
-        for _ in 0..3 {
-            assert_eq!(
-                fetch
-                    .fetch_batches(10)
-                    .err()
-                    .expect("cached decode error")
-                    .to_string(),
-                message
-            );
-            assert!(Arc::ptr_eq(
-                &cause,
-                fetch.cached_record_error.as_ref().unwrap()
-            ));
-            assert_eq!(fetch.next_fetch_offset(), 1);
-            assert_eq!(fetch.records_read(), 1);
-        }
+        assert_eq!(fetch.next_fetch_offset(), 0);
         Ok(())
     }
 
-    #[test]
-    fn corrupted_batch_fails_the_crc_check() -> Result<()> {
+    fn batch_with_values(values: &[i32]) -> Result<Vec<u8>> {
         let table_path = TablePath::new("db", "tbl");
         let table_info = Arc::new(build_table_info_with_columns(
             table_path.clone(),
@@ -1225,16 +1332,241 @@ mod tests {
             uncompressed_arrow_batch_config(1, table_info.get_row_type(), usize::MAX),
             false,
         )?;
-        let value = 0x0BAD_F00D_i32;
         let mut row = GenericRow::new(1);
-        row.set_field(0, value);
-        builder.append(&WriteRecord::for_append(
-            table_info.clone(),
-            Arc::new(PhysicalTablePath::of(Arc::new(table_path))),
-            1,
-            &row,
-        ))?;
-        let mut data = builder.build()?;
+        let physical_path = Arc::new(PhysicalTablePath::of(Arc::new(table_path)));
+        for &value in values {
+            row.set_field(0, value);
+            builder.append(&WriteRecord::for_append(
+                table_info.clone(),
+                physical_path.clone(),
+                1,
+                &row,
+            ))?;
+        }
+        builder.build()
+    }
+
+    fn batch_header(base_offset: i64, length: i32) -> Vec<u8> {
+        let mut header = vec![0_u8; LOG_OVERHEAD];
+        header[BASE_OFFSET_OFFSET..BASE_OFFSET_OFFSET + BASE_OFFSET_LENGTH]
+            .copy_from_slice(&base_offset.to_le_bytes());
+        header[LENGTH_OFFSET..LENGTH_OFFSET + LENGTH_LENGTH].copy_from_slice(&length.to_le_bytes());
+        header
+    }
+
+    fn undecodable_batch(
+        magic: u8,
+        base_offset: i64,
+        last_offset_delta: i32,
+        valid_crc: bool,
+    ) -> Result<Vec<u8>> {
+        let mut batch = with_magic(batch_with_values(&[42])?, magic);
+        set_batch_offsets(&mut batch, base_offset, last_offset_delta);
+        batch[record_batch_header_size(magic)?..].fill(0);
+        if valid_crc {
+            update_crc(&mut batch);
+        }
+        Ok(batch)
+    }
+
+    fn set_batch_offsets(batch: &mut [u8], base_offset: i64, last_offset_delta: i32) {
+        batch[..8].copy_from_slice(&base_offset.to_le_bytes());
+        let delta_offset = LAST_OFFSET_DELTA_OFFSET + header_field_shift(batch[MAGIC_OFFSET]);
+        batch[delta_offset..delta_offset + LAST_OFFSET_DELTA_LENGTH]
+            .copy_from_slice(&last_offset_delta.to_le_bytes());
+    }
+
+    fn incomplete_header(magic: u8) -> Result<Vec<u8>> {
+        let size = record_batch_header_size(magic)? - 1;
+        let mut batch = batch_header(1, (size - LOG_OVERHEAD) as i32);
+        batch.resize(size, 0);
+        batch[MAGIC_OFFSET] = magic;
+        Ok(batch)
+    }
+
+    #[test]
+    fn decode_error_reports_offsets_for_malformed_batches() -> Result<()> {
+        let mut cases = vec![
+            (1, batch_header(1, 0), "does not reach the magic byte", None),
+            (1, batch_header(7, -1), "Invalid negative batch size", None),
+        ];
+        for magic in [LOG_MAGIC_VALUE_V0, LOG_MAGIC_VALUE_V1, LOG_MAGIC_VALUE_V2] {
+            cases.extend([
+                (
+                    1,
+                    undecodable_batch(magic, 1, 2, true)?,
+                    "Invalid continuation marker",
+                    Some(4),
+                ),
+                (1, incomplete_header(magic)?, "header size", None),
+            ]);
+        }
+        for (base_offset, delta, values) in [
+            (1, -1, &[42][..]),
+            (i64::MAX, 0, &[42][..]),
+            (-3, 0, &[42][..]),
+            (EARLIEST_OFFSET, 0, &[42][..]),
+            (1, 0, &[42, 43][..]),
+        ] {
+            let mut batch = with_magic(batch_with_values(values)?, LOG_MAGIC_VALUE_V2);
+            set_batch_offsets(&mut batch, base_offset, delta);
+            update_crc(&mut batch);
+            cases.push((1, batch, "Invalid log batch offset range", None));
+        }
+
+        let bucket = TableBucket::new(1, 0);
+        for (expected_offset, corrupt, expected_cause, expected_next_offset) in cases {
+            for batch_mode in [false, true] {
+                let mut fetch = DefaultCompletedFetch::new(
+                    bucket.clone(),
+                    LogRecordsBatches::new(corrupt.clone()),
+                    corrupt.len(),
+                    test_resolver_with_check_crc(false)?,
+                    false,
+                    1,
+                    0,
+                );
+                let error = fetch_one(&mut fetch, batch_mode).expect_err("expected a decode error");
+                let Error::LogDecodeError {
+                    table_bucket,
+                    offset,
+                    next_offset,
+                    source,
+                    ..
+                } = error
+                else {
+                    panic!("expected LogDecodeError, got {error:?}");
+                };
+                assert_eq!(
+                    (table_bucket, offset, next_offset),
+                    (bucket.clone(), expected_offset, expected_next_offset)
+                );
+                assert!(source.to_string().contains(expected_cause), "{source}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decode_error_checks_fetch_batch_boundaries() -> Result<()> {
+        for (
+            check_crc,
+            projected,
+            valid_crc,
+            fetch_offset,
+            has_preceding_batch,
+            failed_base,
+            following,
+            expected,
+        ) in [
+            (false, true, false, 1, false, 1_i64, Some(4_i64), Some(4)),
+            (false, true, false, 1, false, 1, Some(5), None),
+            (false, true, true, 1, false, 1, Some(3), None),
+            (false, true, false, 0, true, 1, None, None),
+            (false, true, true, 0, true, 1, None, Some(4)),
+            (false, false, true, 0, true, 1, None, Some(4)),
+            (false, false, true, 1, false, 100, None, None),
+            (false, false, true, 0, true, 2, None, None),
+            (false, false, false, 1, false, 1, None, None),
+            (false, true, false, 1, false, 1, None, None),
+            (false, false, true, 2, false, 1, None, None),
+            (false, false, true, 1, false, 1, Some(3), None),
+            (false, false, false, 1, false, 1, Some(4), Some(4)),
+            (true, false, false, 1, false, 1, Some(4), Some(4)),
+            (true, false, false, 1, false, 1, Some(5), None),
+            (true, false, false, 1, false, 1, None, None),
+            (true, false, false, 0, true, 1, Some(4), Some(4)),
+            (true, false, false, 0, true, 1, None, None),
+            (false, false, true, 4, false, 1, Some(4), None),
+        ] {
+            let mut failed = undecodable_batch(LOG_MAGIC_VALUE_V1, 1, 2, valid_crc)?;
+            failed[..8].copy_from_slice(&failed_base.to_le_bytes());
+            let mut data = if has_preceding_batch {
+                batch_with_values(&[42])?
+            } else {
+                Vec::new()
+            };
+            data.extend(failed);
+            if let Some(following_offset) = following {
+                let mut following = batch_with_values(&[42])?;
+                following[..8].copy_from_slice(&following_offset.to_le_bytes());
+                data.extend(following);
+            }
+            let expected_offset = if has_preceding_batch { 1 } else { fetch_offset };
+            for batch_mode in [false, true] {
+                let mut fetch = DefaultCompletedFetch::new(
+                    TableBucket::new(1, 0),
+                    LogRecordsBatches::new(data.clone()),
+                    data.len(),
+                    test_resolver_with_projection(check_crc, projected.then(|| vec![0]))?,
+                    false,
+                    fetch_offset,
+                    10,
+                );
+                if has_preceding_batch {
+                    assert_eq!(fetch_one(&mut fetch, batch_mode)?, 1);
+                }
+                let error = fetch_one(&mut fetch, batch_mode).expect_err("expected a decode error");
+                let Error::LogDecodeError {
+                    offset,
+                    next_offset,
+                    ..
+                } = error
+                else {
+                    panic!("expected LogDecodeError, got {error:?}");
+                };
+                assert_eq!((offset, next_offset), (expected_offset, expected));
+            }
+        }
+
+        let mut bad_range_and_crc = with_magic(batch_with_values(&[42, 43])?, LOG_MAGIC_VALUE_V2);
+        set_batch_offsets(&mut bad_range_and_crc, 1, 0);
+        let mut following_at_2 = batch_with_values(&[42])?;
+        following_at_2[..8].copy_from_slice(&2_i64.to_le_bytes());
+        bad_range_and_crc.extend(following_at_2);
+
+        let mut corrupt_following = undecodable_batch(LOG_MAGIC_VALUE_V1, 1, 2, false)?;
+        let mut incomplete_following = incomplete_header(LOG_MAGIC_VALUE_V1)?;
+        incomplete_following[..8].copy_from_slice(&4_i64.to_le_bytes());
+        corrupt_following.extend(incomplete_following);
+
+        for data in [bad_range_and_crc, corrupt_following] {
+            for batch_mode in [false, true] {
+                let mut fetch = DefaultCompletedFetch::new(
+                    TableBucket::new(1, 0),
+                    LogRecordsBatches::new(data.clone()),
+                    data.len(),
+                    test_resolver()?,
+                    false,
+                    1,
+                    10,
+                );
+                let error = fetch_one(&mut fetch, batch_mode).expect_err("expected a decode error");
+                let Error::LogDecodeError {
+                    offset,
+                    next_offset,
+                    source,
+                    ..
+                } = error
+                else {
+                    panic!("expected LogDecodeError, got {error:?}");
+                };
+                assert_eq!((offset, next_offset), (1, None));
+                assert!(
+                    source
+                        .to_string()
+                        .contains("Record batch is corrupt (stored crc = "),
+                    "{source}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn corrupted_batch_fails_the_crc_check() -> Result<()> {
+        let value = 0x0BAD_F00D_i32;
+        let mut data = batch_with_values(&[value])?;
         let position = data[RECORDS_OFFSET..]
             .windows(4)
             .position(|bytes| bytes == value.to_le_bytes())
@@ -1265,17 +1597,18 @@ mod tests {
                 .fetch_batches(1)
                 .err()
                 .expect("a corrupted batch must fail the fetch");
-            let Error::UnexpectedError { message, source } = &error else {
+            let Error::LogDecodeError {
+                offset,
+                next_offset,
+                source,
+                ..
+            } = &error
+            else {
                 panic!("unexpected error {error}");
             };
-            assert_eq!(
-                message,
-                "Failed to read log data at offset 0 for bucket TableBucket(table_id=1, bucket=0)"
-            );
-            let cause = source
-                .as_ref()
-                .expect("the CRC error is the cause")
-                .to_string();
+            assert_eq!(*offset, 0);
+            assert_eq!(*next_offset, None);
+            let cause = source.to_string();
             assert!(
                 cause.contains("Record batch is corrupt (stored crc = "),
                 "{cause}"
@@ -1309,7 +1642,7 @@ mod tests {
                 0,
                 1,
             );
-            let error = fetch_first(&mut fetch, batches).expect("crc error, not schema 99");
+            let error = fetch_one(&mut fetch, batches).expect_err("expected a CRC error");
             let cause = fetch_error_cause(&error);
             assert!(
                 cause.contains("Record batch is corrupt (stored crc = "),
@@ -1319,56 +1652,32 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn truncated_batch_fails_without_crc_check() -> Result<()> {
-        let (_, valid) = build_append_only_batch(&[(1, "a")]);
-        let mut short_header = valid[..RECORD_BATCH_HEADER_SIZE - 8].to_vec();
-        let length = (short_header.len() - LOG_OVERHEAD) as i32;
-        short_header[LENGTH_OFFSET..LENGTH_OFFSET + LENGTH_LENGTH]
-            .copy_from_slice(&length.to_le_bytes());
-        for data in [vec![0; LOG_OVERHEAD], short_header] {
-            for batches in [false, true] {
-                let mut fetch = DefaultCompletedFetch::new(
-                    TableBucket::new(1, 0),
-                    LogRecordsBatches::new(data.clone()),
-                    data.len(),
-                    test_resolver_with_check_crc(false)?,
-                    false,
-                    0,
-                    1,
-                );
-                let error = fetch_first(&mut fetch, batches).expect("truncated batch must fail");
-                let cause = fetch_error_cause(&error);
-                assert!(cause.contains("Corrupt log record batch"), "{cause}");
-            }
-        }
-        Ok(())
-    }
-
-    fn fetch_first(fetch: &mut DefaultCompletedFetch, batches: bool) -> Option<Error> {
+    fn fetch_one(fetch: &mut DefaultCompletedFetch, batches: bool) -> Result<usize> {
         if batches {
-            fetch.fetch_batches(1).err()
+            Ok(expect_data(fetch.fetch_batches(1)?).len())
         } else {
-            fetch.fetch_records(1).err()
+            Ok(expect_data(fetch.fetch_records(1)?).len())
         }
     }
 
     fn fetch_error_cause(error: &Error) -> String {
-        let Error::UnexpectedError {
-            source: Some(cause),
-            ..
-        } = error
-        else {
+        let Error::LogDecodeError { source: cause, .. } = error else {
             panic!("unexpected error {error}");
         };
         cause.to_string()
     }
-
     fn test_resolver() -> Result<Arc<ReadContextResolver>> {
         test_resolver_with_check_crc(true)
     }
 
     fn test_resolver_with_check_crc(check_crc: bool) -> Result<Arc<ReadContextResolver>> {
+        test_resolver_with_projection(check_crc, None)
+    }
+
+    fn test_resolver_with_projection(
+        check_crc: bool,
+        projected_fields: Option<Vec<usize>>,
+    ) -> Result<Arc<ReadContextResolver>> {
         let row_type = RowType::new(vec![DataField::new("id", DataTypes::int(), None)]);
         let arrow_schema = to_arrow_schema(&row_type)?;
         let row_type_arc = Arc::new(row_type);
@@ -1379,7 +1688,8 @@ mod tests {
         ));
         let remote_ctx = Arc::new(ReadContext::new(arrow_schema, row_type_arc, true));
         Ok(Arc::new(
-            ReadContextResolver::new(1, local_ctx, remote_ctx, None).with_check_crc(check_crc),
+            ReadContextResolver::new(1, local_ctx, remote_ctx, projected_fields)
+                .with_check_crc(check_crc),
         ))
     }
 
@@ -1511,7 +1821,8 @@ mod tests {
             fn fetch(
                 &self,
                 _: &RemoteLogDownloadRequest,
-            ) -> Pin<Box<dyn Future<Output = Result<DownloadResult>> + Send>> {
+            ) -> Pin<Box<dyn Future<Output = std::result::Result<DownloadResult, FetchError>> + Send>>
+            {
                 let file_path = self.0.clone();
                 Box::pin(async move {
                     Ok(DownloadResult {

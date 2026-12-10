@@ -20,6 +20,8 @@ package org.apache.fluss.rpc.netty.server;
 import org.apache.fluss.exception.AuthenticationException;
 import org.apache.fluss.rpc.netty.NettyChannelInitializer;
 import org.apache.fluss.rpc.netty.ssl.SslContextFactory;
+import org.apache.fluss.rpc.netty.ssl.SslContextProvider;
+import org.apache.fluss.rpc.netty.ssl.SslHandshakeListener;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.ApiManager;
 import org.apache.fluss.security.auth.ServerAuthenticator;
@@ -29,7 +31,7 @@ import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelHandlerContext;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelInboundHandlerAdapter;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelInitializer;
 import org.apache.fluss.shaded.netty4.io.netty.channel.socket.SocketChannel;
-import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.SslContext;
+import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.SslHandler;
 import org.apache.fluss.utils.MathUtils;
 
 import org.slf4j.Logger;
@@ -55,8 +57,8 @@ final class ServerChannelInitializer extends NettyChannelInitializer {
     private final RequestsMetrics requestsMetrics;
     private final int maxRequestSize;
     private final Supplier<ServerAuthenticator> authenticatorSupplier;
-    /** The TLS context of this listener, or {@code null} when the listener is plaintext. */
-    @Nullable private final SslContext sslContext;
+    @Nullable private final SslContextProvider sslContextProvider;
+    @Nullable private final SslHandshakeListener handshakeListener;
 
     private final boolean requireClientAuth;
 
@@ -69,7 +71,8 @@ final class ServerChannelInitializer extends NettyChannelInitializer {
             long maxIdleTimeSeconds,
             int maxRequestSize,
             Supplier<ServerAuthenticator> authenticatorSupplier,
-            @Nullable SslContext sslContext,
+            @Nullable SslContextProvider sslContextProvider,
+            @Nullable SslHandshakeListener handshakeListener,
             boolean requireClientAuth) {
         super(maxIdleTimeSeconds);
         this.requestChannels = requestChannels;
@@ -79,25 +82,34 @@ final class ServerChannelInitializer extends NettyChannelInitializer {
         this.requestsMetrics = requestsMetrics;
         this.maxRequestSize = maxRequestSize;
         this.authenticatorSupplier = authenticatorSupplier;
-        this.sslContext = sslContext;
+        this.sslContextProvider = sslContextProvider;
+        this.handshakeListener = handshakeListener;
         this.requireClientAuth = requireClientAuth;
     }
 
     @Override
     protected void initChannel(SocketChannel ch) throws Exception {
         super.initChannel(ch);
-        if (sslContext != null) {
+        if (sslContextProvider != null) {
+            SslHandler sslHandler =
+                    SslContextFactory.createServerSslHandler(
+                            sslContextProvider.get(), ch.alloc(), requireClientAuth);
+            sslHandler
+                    .handshakeFuture()
+                    .addListener(
+                            future -> {
+                                if (future.isSuccess()) {
+                                    handshakeListener.handshakeSucceeded();
+                                } else {
+                                    handshakeListener.handshakeFailed(future.cause());
+                                }
+                            });
             // The handlers are added in pipeline order. The record check comes before the
             // SslHandler, so that it reads the raw bytes and its reply is not encrypted.
             ch.pipeline().addFirst("tls-record-check", new TlsRecordCheck());
             // Before every other handler, so framing and authentication run inside the encrypted
             // channel.
-            ch.pipeline()
-                    .addAfter(
-                            "tls-record-check",
-                            "ssl",
-                            SslContextFactory.createServerSslHandler(
-                                    sslContext, ch.alloc(), requireClientAuth));
+            ch.pipeline().addAfter("tls-record-check", "ssl", sslHandler);
             // Writes travel from the end of the pipeline to the start, so this handler sees each
             // write before SslHandler does.
             ch.pipeline().addAfter("ssl", "fileRegionToByteBuf", new TlsFileRegionHandler());
@@ -167,6 +179,7 @@ final class ServerChannelInitializer extends NettyChannelInitializer {
             }
             rejected = true;
             buf.release();
+            handshakeListener.plaintextPeerRejected();
             ApiError error =
                     ApiError.fromThrowable(
                             new AuthenticationException(

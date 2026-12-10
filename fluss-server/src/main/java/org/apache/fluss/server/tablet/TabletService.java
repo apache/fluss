@@ -143,6 +143,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -560,6 +561,9 @@ public final class TabletService extends RpcServiceBase
 
     @Override
     public CompletableFuture<PrefixLookupResponse> prefixLookup(PrefixLookupRequest request) {
+        if (request.hasMaxCandidates() && request.getMaxCandidates() <= 0) {
+            throw new InvalidRequestException("max_candidates must be positive when specified.");
+        }
         long tableId = request.getTableId();
         Map<TableBucket, List<byte[]>> prefixLookupData = toPrefixLookupData(request);
         Map<TableBucket, PrefixLookupResultForBucket> errorResponseMap = new HashMap<>();
@@ -584,6 +588,7 @@ public final class TabletService extends RpcServiceBase
         CompletableFuture<PrefixLookupResponse> response = new CompletableFuture<>();
         replicaManager.prefixLookups(
                 prefixLookupData,
+                request.hasMaxCandidates() ? request.getMaxCandidates() : 0,
                 currentSession().getApiVersion(),
                 value -> response.complete(makePrefixLookupResponse(value, errorResponseMap)));
         return response;
@@ -1270,7 +1275,7 @@ public final class TabletService extends RpcServiceBase
             return requestData;
         }
 
-        Map<TableBucket, T> interesting = new HashMap<>();
+        Map<TableBucket, T> interesting = new LinkedHashMap<>();
         Set<Long> filteredTableIds = filterAuthorizedTables(requestData.keySet(), operationType);
         requestData.forEach(
                 (tableBucket, bucketData) -> {

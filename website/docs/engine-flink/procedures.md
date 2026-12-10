@@ -40,7 +40,7 @@ CALL [catalog_name.]sys.add_acl(
 
 - `resource` (required): The resource to grant permissions on. Use `cluster`, `database:<database_name>`, `table:<database_name>.<table_name>`, or `group:<group_id>`. Legacy forms such as `cluster.<database_name>` remain supported. A concrete group ID uses the same naming rules as a table name: 1–200 ASCII letters, digits, underscores, or hyphens, and must not start with `__`.
 - `permission` (required): The permission type to grant. Valid values are `'ALLOW'` or `'DENY'`.
-- `principal` (required): The principal to grant permissions to, in the format `'Type:Name'` (e.g., `'User:Alice'`).
+- `principal` (required): The principal to grant permissions to, in the format `'Type:Name'` (e.g., `'User:Alice'`). The name may contain colons, e.g. `'User:spiffe://example.org/fluss'`.
 - `operation` (required): The operation type to grant. Valid values include `'READ'`, `'WRITE'`, `'CREATE'`, `'DELETE'`, `'ALTER'`, `'DESCRIBE'`, `'CLUSTER_ACTION'`, `'IDEMPOTENT_WRITE'`.
 - `host` (optional): The host from which the principal can access the resource. Defaults to `'*'` (all hosts).
 
@@ -621,18 +621,20 @@ CALL [catalog_name.]sys.list_rebalance(
 
 - `rebalanceId` (optional): The rebalance ID to query. If omitted, returns the progress of the most recent rebalance operation. The rebalance ID is returned when calling the `rebalance` procedure.
 
-**Returns:** An array of strings containing:
-- Rebalance ID: The unique identifier of the rebalance operation
-- Rebalance total status: The overall status of the rebalance. Possible values are:
+**Returns:** At most one row with the following columns:
+- `rebalance_id`: The unique identifier of the rebalance operation
+- `rebalance_status`: The overall status of the rebalance. Possible values are:
     - `NOT_STARTED`: The rebalance has been created but not yet started
     - `REBALANCING`: The rebalance is currently in progress
     - `COMPLETED`: The rebalance has successfully completed
     - `FAILED`: The rebalance has failed
     - `CANCELED`: The rebalance has been canceled
-- Rebalance progress: The completion percentage (e.g., `75.5%`)
-- Rebalance detail progress for bucket: Detailed progress information for each bucket being moved
+- `rebalance_progress`: The completion percentage (e.g., `75.5%`)
+- `rebalance_plan`: Detailed progress information for each bucket being moved, as JSON
+- `started_at`: The time the rebalance was started, rendered in the session time zone (set `table.local-time-zone` to control it). `NULL` if unknown
+- `completed_at`: The time the rebalance reached a final status, rendered in the session time zone (set `table.local-time-zone` to control it). `NULL` while the rebalance is still in progress
 
-If no rebalance is found, returns empty line.
+If no rebalance has run, returns no rows.
 
 **Example:**
 

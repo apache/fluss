@@ -19,6 +19,8 @@ package org.apache.fluss.rpc.netty.server;
 
 import org.apache.fluss.rpc.protocol.RequestType;
 
+import javax.annotation.Nullable;
+
 /** Represents a request received from the RPC channel. */
 public interface RpcRequest {
 
@@ -27,4 +29,10 @@ public interface RpcRequest {
 
     /** Releases the Netty buffer associated with this request. */
     void releaseBuffer();
+
+    /** Returns the metrics of this request's type, or null if the type has none. */
+    @Nullable
+    default RequestsMetrics.Metrics getMetrics() {
+        return null;
+    }
 }

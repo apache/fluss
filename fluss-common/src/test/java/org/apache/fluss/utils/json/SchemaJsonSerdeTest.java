@@ -18,6 +18,8 @@
 package org.apache.fluss.utils.json;
 
 import org.apache.fluss.metadata.AggFunctions;
+import org.apache.fluss.metadata.IndexType;
+import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.types.DataTypes;
 
@@ -123,6 +125,39 @@ public class SchemaJsonSerdeTest extends JsonSerdeTestBase<Schema> {
     static final String SCHEMA_JSON_WITH_AGG =
             "{\"version\":1,\"columns\":[{\"name\":\"product_id\",\"data_type\":{\"type\":\"BIGINT\",\"nullable\":false},\"id\":0},{\"name\":\"total_sales\",\"data_type\":{\"type\":\"BIGINT\"},\"agg_function\":{\"type\":\"sum\"},\"id\":1},{\"name\":\"max_price\",\"data_type\":{\"type\":\"DECIMAL\",\"precision\":10,\"scale\":2},\"agg_function\":{\"type\":\"max\"},\"id\":2},{\"name\":\"last_update_time\",\"data_type\":{\"type\":\"TIMESTAMP_WITHOUT_TIME_ZONE\",\"precision\":6},\"agg_function\":{\"type\":\"last_value_ignore_nulls\"},\"id\":3},{\"name\":\"tags\",\"data_type\":{\"type\":\"STRING\"},\"agg_function\":{\"type\":\"listagg\",\"parameters\":{\"delimiter\":\";\"}},\"id\":4},{\"name\":\"categories\",\"data_type\":{\"type\":\"STRING\"},\"agg_function\":{\"type\":\"string_agg\",\"parameters\":{\"delimiter\":\"|\"}},\"id\":5},{\"name\":\"labels\",\"data_type\":{\"type\":\"STRING\"},\"agg_function\":{\"type\":\"listagg\"},\"id\":6}],\"primary_key\":[\"product_id\"],\"highest_field_id\":6}";
 
+    @Test
+    void testIndexDeclarationsRoundTrip() {
+        Schema schema =
+                Schema.newBuilder()
+                        .fromSchema(SCHEMA_0)
+                        .index(
+                                "idx_bc",
+                                IndexType.SECONDARY,
+                                Arrays.asList("b", "c"),
+                                IndexVisibility.ASYNC,
+                                16)
+                        .index("idx_b", "b")
+                        .build();
+        String json = new String(schema.toJsonBytes(), StandardCharsets.UTF_8);
+        assertThat(json)
+                .contains(
+                        "\"indexes\":[{\"index_name\":\"idx_bc\",\"index_type\":\"SECONDARY\",\"column_names\":[\"b\",\"c\"],\"visibility\":\"ASYNC\",\"bucket_count\":16},{\"index_name\":\"idx_b\",\"index_type\":\"SECONDARY\",\"column_names\":[\"b\"],\"visibility\":\"SYNC\"}]");
+        Schema restored = Schema.fromJsonBytes(schema.toJsonBytes());
+        assertThat(restored).isEqualTo(schema);
+        assertThat(restored.getIndexes())
+                .extracting(Schema.Index::getIndexName)
+                .containsExactly("idx_bc", "idx_b");
+        assertThat(restored.getIndexes().get(0).getBucketCount()).isEqualTo(16);
+        assertThat(restored.getIndexes().get(1).getBucketCount()).isNull();
+        assertThat(restored.getRowType().equalsWithFieldId(schema.getRowType())).isTrue();
+        assertThat(
+                        Schema.fromJsonBytes(SCHEMA_JSON_0.getBytes(StandardCharsets.UTF_8))
+                                .getIndexes())
+                .isEmpty();
+        assertThat(new String(SCHEMA_0.toJsonBytes(), StandardCharsets.UTF_8))
+                .isEqualTo(SCHEMA_JSON_0);
+    }
+
     SchemaJsonSerdeTest() {
         super(SchemaJsonSerde.INSTANCE);
     }
@@ -152,6 +187,26 @@ public class SchemaJsonSerdeTest extends JsonSerdeTestBase<Schema> {
             SCHEMA_JSON_5,
             SCHEMA_JSON_WITH_AGG
         };
+    }
+
+    @Test
+    void testVariantSchemaRoundTrip() {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("payload", DataTypes.VARIANT())
+                        .column("required_payload", DataTypes.VARIANT().copy(false))
+                        .column("items", DataTypes.ARRAY(DataTypes.VARIANT()))
+                        .column(
+                                "properties",
+                                DataTypes.MAP(DataTypes.STRING(), DataTypes.VARIANT()))
+                        .column(
+                                "nested",
+                                DataTypes.ROW(DataTypes.FIELD("value", DataTypes.VARIANT())))
+                        .primaryKey("id")
+                        .build();
+        byte[] json = JsonSerdeUtils.writeValueAsBytes(schema, SchemaJsonSerde.INSTANCE);
+        assertEquals(JsonSerdeUtils.readValue(json, SchemaJsonSerde.INSTANCE), schema);
     }
 
     @Test

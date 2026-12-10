@@ -34,6 +34,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 import static org.apache.fluss.metrics.registry.MetricRegistry.LOG;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
@@ -242,12 +243,19 @@ public class LakeTable {
             return readableOffsetsFilePath;
         }
 
-        public void discard() {
-            if (tieredOffsetsFilePath != null) {
+        /**
+         * Deletes offsets files except those still referenced by retained snapshots.
+         *
+         * @param retainedOffsetFilePaths the paths referenced by snapshots that must be kept
+         */
+        public void discard(Set<FsPath> retainedOffsetFilePaths) {
+            if (tieredOffsetsFilePath != null
+                    && !retainedOffsetFilePaths.contains(tieredOffsetsFilePath)) {
                 delete(tieredOffsetsFilePath);
             }
             if (readableOffsetsFilePath != null
-                    && readableOffsetsFilePath != tieredOffsetsFilePath) {
+                    && !readableOffsetsFilePath.equals(tieredOffsetsFilePath)
+                    && !retainedOffsetFilePaths.contains(readableOffsetsFilePath)) {
                 delete(readableOffsetsFilePath);
             }
         }
