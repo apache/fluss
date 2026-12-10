@@ -1759,6 +1759,9 @@ struct Configuration {
     std::string security_sasl_username;
     // SASL password (required when security_protocol is "sasl")
     std::string security_sasl_password;
+    // Fraction of a storage security token's lifetime after which the client renews it; must be
+    // greater than 0 and at most 1
+    double filesystem_security_token_renewal_time_ratio{0.8};
     // Capacity of the send queue; new lookups wait when it is full.
     // Each bucket also holds up to this many lookups while waiting for a leader.
     // Additional lookups for that bucket fail immediately with a buffer exhaustion error
