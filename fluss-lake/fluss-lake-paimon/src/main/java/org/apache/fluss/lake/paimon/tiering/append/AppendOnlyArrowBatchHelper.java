@@ -17,6 +17,7 @@
 
 package org.apache.fluss.lake.paimon.tiering.append;
 
+import org.apache.fluss.lake.paimon.utils.FlussArrowBundleRecords;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.record.ArrowBatchData;
 
@@ -55,9 +56,6 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
  */
 class AppendOnlyArrowBatchHelper implements AutoCloseable {
 
-    // Fluss and its Arrow schema preserve column-name case, so use exact field matching.
-    private static final boolean CASE_SENSITIVE = true;
-
     private final FileStoreTable fileStoreTable;
     private final TableWriteImpl<InternalRow> tableWrite;
     private final RowType tableRowType;
@@ -86,6 +84,7 @@ class AppendOnlyArrowBatchHelper implements AutoCloseable {
     // Reusable resources for enriched VectorSchemaRoot with system columns
     @Nullable private VectorSchemaRoot enrichedRoot;
     @Nullable private Schema enrichedSchema;
+    @Nullable private List<Field> cachedOriginalFields;
     @Nullable private IntVector bucketVector;
     @Nullable private BigIntVector offsetVector;
     @Nullable private TimeStampMilliVector timestampVector;
@@ -124,7 +123,7 @@ class AppendOnlyArrowBatchHelper implements AutoCloseable {
             // Clean tables contain only user columns, so the incoming Arrow batch already matches
             // the Paimon table schema. Write it directly without enriching system columns.
             ArrowBundleRecords cleanRecords =
-                    new ArrowBundleRecords(originalRoot, tableRowType, CASE_SENSITIVE);
+                    new FlussArrowBundleRecords(originalRoot, tableRowType);
             writeArrowBundle(cleanRecords, fixedPartition, historicalPartition, writtenBucket);
             return;
         }
@@ -137,7 +136,7 @@ class AppendOnlyArrowBatchHelper implements AutoCloseable {
         updateEnrichedVectorSchemaRoot(writtenBucket, baseOffset, timestamp, rowCount);
 
         ArrowBundleRecords arrowBundleRecords =
-                new ArrowBundleRecords(enrichedRoot, tableRowType, CASE_SENSITIVE);
+                new FlussArrowBundleRecords(enrichedRoot, tableRowType);
 
         writeArrowBundle(arrowBundleRecords, fixedPartition, historicalPartition, writtenBucket);
     }
@@ -188,16 +187,13 @@ class AppendOnlyArrowBatchHelper implements AutoCloseable {
             timestampVector = new TimeStampMilliVector(TIMESTAMP_FIELD, systemColumnAllocator);
         }
 
-        if (enrichedSchema == null
-                || !enrichedSchema
-                        .getFields()
-                        .subList(0, currentFieldCount)
-                        .equals(originalFields)) {
+        if (!originalFields.equals(cachedOriginalFields)) {
             List<Field> enrichedFields = new ArrayList<>(originalFields);
             enrichedFields.add(BUCKET_FIELD);
             enrichedFields.add(OFFSET_FIELD);
             enrichedFields.add(TIMESTAMP_FIELD);
             enrichedSchema = new Schema(enrichedFields);
+            cachedOriginalFields = originalFields;
         }
 
         // recreate enrichedRoot to reference the current originalRoot's data vectors
@@ -270,5 +266,6 @@ class AppendOnlyArrowBatchHelper implements AutoCloseable {
         closeSystemColumns();
         enrichedRoot = null;
         enrichedSchema = null;
+        cachedOriginalFields = null;
     }
 }

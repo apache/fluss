@@ -18,17 +18,20 @@
 package org.apache.fluss.lake.paimon.flink;
 
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.flink.adapter.VariantAdapter;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.Decimal;
+import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.TimestampLtz;
 import org.apache.fluss.row.TimestampNtz;
 import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
+import org.apache.fluss.types.variant.Variant;
 
 import org.apache.flink.core.execution.JobClient;
 import org.apache.flink.core.execution.SavepointFormatType;
@@ -523,6 +526,24 @@ class FlinkUnionReadLogTableITCase extends FlinkUnionReadTestBase {
                                         .plusNanos(8000),
                                 new byte[] {5, 6, 7, 8},
                                 partition));
+            }
+        }
+        if (nativeVariantAvailable()) {
+            for (int i = 0; i < rows.size(); i++) {
+                Variant value =
+                        i % 3 == 0
+                                ? null
+                                : i % 3 == 1
+                                        ? Variant.ofNull()
+                                        : Variant.fromJson("{\"x\":" + i + "}");
+                GenericRow original = (GenericRow) rows.get(i);
+                GenericRow withVariant = new GenericRow(original.getFieldCount() + 1);
+                for (int field = 0; field < original.getFieldCount(); field++) {
+                    withVariant.setField(field, original.getField(field));
+                }
+                withVariant.setField(original.getFieldCount(), value);
+                rows.set(i, withVariant);
+                flinkRows.set(i, Row.join(flinkRows.get(i), Row.of(VariantAdapter.toFlink(value))));
             }
         }
         writeRows(tablePath, rows, true);

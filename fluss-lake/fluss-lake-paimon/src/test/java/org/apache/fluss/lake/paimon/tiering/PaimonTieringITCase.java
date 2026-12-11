@@ -17,8 +17,14 @@
 
 package org.apache.fluss.lake.paimon.tiering;
 
+import org.apache.fluss.client.Connection;
+import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.metadata.LakeSnapshot;
+import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.getter.PartitionGetter;
+import org.apache.fluss.client.table.scanner.log.ArrowScanRecords;
+import org.apache.fluss.client.table.scanner.log.LogScannerImpl;
+import org.apache.fluss.client.table.writer.AppendWriter;
 import org.apache.fluss.config.AutoPartitionTimeUnit;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
@@ -26,6 +32,8 @@ import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
 import org.apache.fluss.lake.paimon.testutils.FlinkPaimonTieringTestBase;
 import org.apache.fluss.lake.paimon.tiering.markdone.PartitionMarkDoneState;
 import org.apache.fluss.lake.paimon.tiering.markdone.PartitionMarkDoneStateJsonSerde;
+import org.apache.fluss.lake.paimon.utils.PaimonRowAsFlussRow;
+import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.Schema;
@@ -34,14 +42,18 @@ import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.record.ArrowBatchData;
 import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.Decimal;
+import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.TimestampLtz;
 import org.apache.fluss.row.TimestampNtz;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.server.zk.data.lake.LakeTable;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
+import org.apache.fluss.types.variant.Variant;
 import org.apache.fluss.utils.types.Tuple2;
 
 import org.apache.flink.core.execution.JobClient;
@@ -52,6 +64,7 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.variant.GenericVariant;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.utils.CloseableIterator;
@@ -73,9 +86,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Stream;
 
 import static org.apache.fluss.flink.source.testutils.FlinkRowAssertionsUtils.collectRowsUntilEndWithTimeout;
@@ -101,6 +116,8 @@ class PaimonTieringITCase extends FlinkPaimonTieringTestBase {
 
     private static StreamExecutionEnvironment execEnv;
     private static Catalog paimonCatalog;
+
+    private final TestTableNames tableNames = new TestTableNames();
 
     @BeforeAll
     protected static void beforeAll() {
@@ -210,23 +227,34 @@ class PaimonTieringITCase extends FlinkPaimonTieringTestBase {
         // FIP-27: verify that tiering still works for a legacy table that carries the three
         // trailing
         // system columns (__bucket, __offset, __timestamp).
-        TablePath t = TablePath.of(DEFAULT_DB, "legacyLogTable");
-        long tId = createLogTable(t);
+        TablePath t = tableNames.tablePath(DEFAULT_DB, "legacyLogTable");
+        long tId =
+                createTable(
+                        t,
+                        TableDescriptor.builder()
+                                .schema(
+                                        Schema.newBuilder()
+                                                .column("a", DataTypes.INT())
+                                                .column("b", DataTypes.VARIANT())
+                                                .build())
+                                .distributedBy(1)
+                                .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
+                                .property(
+                                        ConfigOptions.TABLE_DATALAKE_FRESHNESS,
+                                        Duration.ofMillis(500))
+                                .build());
 
         // turn the freshly created clean table into a legacy table before writing/tiering
         adjustToLegacyV1Table(t, paimonCatalog);
 
         TableBucket tBucket = new TableBucket(tId, 0);
-        List<InternalRow> flussRows = new ArrayList<>();
-        for (int i = 0; i < 10; i++) {
-            List<InternalRow> rows = Arrays.asList(row(1, "v1"), row(2, "v2"), row(3, "v3"));
-            flussRows.addAll(rows);
-            writeRows(t, rows, true);
-        }
+        List<InternalRow> flussRows = variantRows();
+        writeVariantRows(t, flussRows);
+        assertPhysicalLayouts(t, flussRows.size());
 
         JobClient jobClient = buildTieringJob(execEnv);
         try {
-            assertReplicaStatus(tBucket, 30);
+            assertReplicaStatus(tBucket, flussRows.size());
             assertThat(getLeaderReplica(tBucket).getLogTablet().getLakeMaxTimestamp())
                     .isGreaterThan(-1);
             // the legacy table keeps the system columns, and the tiered __offset must be correct
@@ -237,17 +265,23 @@ class PaimonTieringITCase extends FlinkPaimonTieringTestBase {
     }
 
     private static Stream<Arguments> tieringAllTypesWriteArgs() {
-        return Stream.of(Arguments.of(true), Arguments.of(false));
+        return Stream.of(
+                Arguments.of(true, LogFormat.ARROW),
+                Arguments.of(true, LogFormat.COMPACTED),
+                Arguments.of(false, LogFormat.ARROW),
+                Arguments.of(false, LogFormat.COMPACTED));
     }
 
     @ParameterizedTest
     @MethodSource("tieringAllTypesWriteArgs")
-    void testTieringForAllTypes(boolean isPrimaryKeyTable) throws Exception {
+    void testTieringForAllTypes(boolean isPrimaryKeyTable, LogFormat logFormat) throws Exception {
         // create a table, write some records and wait until snapshot finished
         TablePath t1 =
-                TablePath.of(
+                tableNames.tablePath(
                         DEFAULT_DB,
-                        isPrimaryKeyTable ? "pkTableForAllTypes" : "logTableForAllTypes");
+                        (isPrimaryKeyTable ? "pkTableForAllTypes" : "logTableForAllTypes")
+                                + "_"
+                                + logFormat);
         Schema.Builder builder =
                 Schema.newBuilder()
                         .column("c0", DataTypes.STRING())
@@ -267,7 +301,10 @@ class PaimonTieringITCase extends FlinkPaimonTieringTestBase {
                         .column("c13", DataTypes.DATE())
                         .column("c14", DataTypes.TIME(6))
                         .column("c15", DataTypes.TIMESTAMP(6))
-                        .column("c16", DataTypes.TIMESTAMP_LTZ(6));
+                        .column("c16", DataTypes.TIMESTAMP_LTZ(6))
+                        .column("c17", DataTypes.VARIANT())
+                        .column("c18", DataTypes.VARIANT())
+                        .column("c19", DataTypes.VARIANT());
         if (isPrimaryKeyTable) {
             builder.primaryKey(
                     "c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c9", "c10", "c11", "c12",
@@ -281,6 +318,7 @@ class PaimonTieringITCase extends FlinkPaimonTieringTestBase {
                 TableDescriptor.builder()
                         .schema(builder.build())
                         .distributedBy(1, "c0")
+                        .property(ConfigOptions.TABLE_LOG_FORMAT, logFormat)
                         .property(ConfigOptions.TABLE_DATALAKE_ENABLED.key(), "true")
                         .property(ConfigOptions.TABLE_DATALAKE_FRESHNESS, Duration.ofMillis(500));
         tableDescriptor.partitionedBy(partitionKeys);
@@ -311,8 +349,10 @@ class PaimonTieringITCase extends FlinkPaimonTieringTestBase {
                                                 / 1_000_000),
                                 TimestampNtz.fromLocalDateTime(
                                         LocalDateTime.of(2025, 10, 16, 10, 10, 10, 123000000)),
-                                TimestampLtz.fromInstant(
-                                        Instant.parse("2025-10-16T10:10:10.123Z"))));
+                                TimestampLtz.fromInstant(Instant.parse("2025-10-16T10:10:10.123Z")),
+                                Variant.fromJson("{\"x\":1,\"items\":[null,true]}"),
+                                null,
+                                Variant.ofNull()));
         writeRows(t1, rows, !isPrimaryKeyTable);
 
         TableInfo tableInfo = admin.getTableInfo(t1).get();
@@ -361,6 +401,12 @@ class PaimonTieringITCase extends FlinkPaimonTieringTestBase {
                         .isEqualTo(expectedRow.getTimestampNtz(15, 6).getMillisecond());
                 assertThat(row.getTimestamp(16, 6).getMillisecond())
                         .isEqualTo(expectedRow.getTimestampLtz(16, 6).getEpochMillisecond());
+
+                PaimonRowAsFlussRow variantRow = new PaimonRowAsFlussRow(row);
+                assertThat(variantRow.getVariant(17)).isEqualTo(expectedRow.getVariant(17));
+                assertThat(variantRow.isNullAt(18)).isTrue();
+                assertThat(variantRow.isNullAt(19)).isFalse();
+                assertThat(variantRow.getVariant(19)).isEqualTo(Variant.ofNull());
 
                 checkFlussOffsetsInSnapshot(t1, Collections.singletonMap(t1Bucket, 1L));
             }
@@ -632,7 +678,11 @@ class PaimonTieringITCase extends FlinkPaimonTieringTestBase {
             org.apache.paimon.data.InternalRow row = paimonRowIterator.next();
             InternalRow flussRow = flussRowIterator.next();
             assertThat(row.getInt(0)).isEqualTo(flussRow.getInt(0));
-            assertThat(row.getString(1).toString()).isEqualTo(flussRow.getString(1).toString());
+            assertThat(row.isNullAt(1)).isEqualTo(flussRow.isNullAt(1));
+            if (!flussRow.isNullAt(1)) {
+                assertThat(new PaimonRowAsFlussRow(row).getVariant(1))
+                        .isEqualTo(flussRow.getVariant(1));
+            }
             // A legacy table keeps the two business columns plus the three trailing system columns
             // __bucket/__offset/__timestamp, so the tiered offset is stored at fieldCount - 2.
             assertThat(row.getFieldCount()).isEqualTo(flussRow.getFieldCount() + 3);
@@ -899,5 +949,68 @@ class PaimonTieringITCase extends FlinkPaimonTieringTestBase {
                         "+I[5, v5, 2024-01-01]",
                         "+I[6, v6, 2024-01-01]",
                         "+I[7, v7, 2024-01-01]");
+    }
+
+    private static List<InternalRow> variantRows() {
+        GenericVariant independent = GenericVariant.fromJson("{\"x\":9,\"a\":1}");
+        List<Variant> values =
+                Arrays.asList(
+                        null,
+                        Variant.ofNull(),
+                        Variant.fromJson("{}"),
+                        Variant.fromJson("[1,null,{\"x\":true}]"),
+                        Variant.ofLong(Long.MIN_VALUE),
+                        Variant.ofLong(Long.MAX_VALUE),
+                        Variant.fromJson("0.0000000001"),
+                        Variant.ofString("text"),
+                        new Variant(independent.metadata(), independent.value()));
+        List<InternalRow> rows = new ArrayList<>();
+        for (int i = 0; i < values.size(); i++) {
+            rows.add(GenericRow.of(i, values.get(i)));
+        }
+        for (String json : Arrays.asList("{\"x\":7}", "{\"x\":\"text\"}")) {
+            for (int i = 0; i < 16; i++) {
+                rows.add(GenericRow.of(rows.size(), Variant.fromJson(json)));
+            }
+        }
+        return rows;
+    }
+
+    private void writeVariantRows(TablePath path, List<InternalRow> rows) throws Exception {
+        Configuration conf = new Configuration(clientConf);
+        conf.set(ConfigOptions.CLIENT_WRITER_VARIANT_SHREDDING_ENABLED, true);
+        conf.set(ConfigOptions.CLIENT_WRITER_VARIANT_SHREDDING_MIN_SAMPLE_SIZE, 4);
+        try (Connection writerConnection = ConnectionFactory.createConnection(conf);
+                Table table = writerConnection.getTable(path)) {
+            AppendWriter writer = table.newAppend().createWriter();
+            for (int i = 0; i < rows.size(); i++) {
+                writer.append(rows.get(i));
+                if ((i + 1) % 4 == 0) {
+                    writer.flush();
+                }
+            }
+            writer.flush();
+        }
+    }
+
+    private void assertPhysicalLayouts(TablePath path, int expectedCount) throws Exception {
+        Set<String> layouts = new HashSet<>();
+        int count = 0;
+        long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+        try (Table table = conn.getTable(path);
+                LogScannerImpl scanner = (LogScannerImpl) table.newScan().createLogScanner()) {
+            scanner.subscribeFromBeginning(0);
+            while (count < expectedCount && System.nanoTime() < deadline) {
+                try (ArrowScanRecords batches = scanner.pollRecordBatch(Duration.ofSeconds(1))) {
+                    for (ArrowBatchData batch : batches) {
+                        layouts.add(batch.getVectorSchemaRoot().getSchema().toString());
+                        count += batch.getRecordCount();
+                    }
+                }
+            }
+        }
+        assertThat(count).isEqualTo(expectedCount);
+        // Binary-only, integer shredding, and string shredding must all reach the tiering reader.
+        assertThat(layouts).hasSizeGreaterThanOrEqualTo(3);
     }
 }
