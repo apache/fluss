@@ -135,8 +135,7 @@ public final class TableInfo {
         this.properties = properties;
         this.tableConfig = new TableConfig(properties);
         this.dedupKeys = this.tableConfig.getDedupKeys();
-        this.physicalDedupKeys =
-                Collections.unmodifiableList(physicalKeyColumns(dedupKeys, partitionKeys));
+        this.physicalDedupKeys = physicalKeyColumns(dedupKeys, partitionKeys);
         this.customProperties = customProperties;
         this.remoteDataDir = remoteDataDir;
         this.comment = comment;
@@ -641,8 +640,9 @@ public final class TableInfo {
     // --------------------------------------------------------------------------------------------
 
     private static List<String> physicalKeyColumns(List<String> keys, List<String> partitionKeys) {
-        return keys.stream()
-                .filter(key -> !partitionKeys.contains(key))
-                .collect(Collectors.toList());
+        return Collections.unmodifiableList(
+                keys.stream()
+                        .filter(key -> !partitionKeys.contains(key))
+                        .collect(Collectors.toList()));
     }
 }

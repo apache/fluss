@@ -138,29 +138,6 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
                 List<String> partitionKeys,
                 @Nullable DataLakeFormat lakeFormat,
                 DistributionMode distributionMode,
-                FlussSerializationSchema<InputT> flussSerializationSchema) {
-            this(
-                    tablePath,
-                    flussConfig,
-                    tableRowType,
-                    numBucket,
-                    bucketKeys,
-                    partitionKeys,
-                    lakeFormat,
-                    distributionMode,
-                    flussSerializationSchema,
-                    false);
-        }
-
-        public AppendSinkWriterBuilder(
-                TablePath tablePath,
-                Configuration flussConfig,
-                RowType tableRowType,
-                int numBucket,
-                List<String> bucketKeys,
-                List<String> partitionKeys,
-                @Nullable DataLakeFormat lakeFormat,
-                DistributionMode distributionMode,
                 FlussSerializationSchema<InputT> flussSerializationSchema,
                 boolean nullableBucketKey) {
             this.tablePath = tablePath;
@@ -386,7 +363,8 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
                                             partitionKeys,
                                             lakeFormat,
                                             numBucket,
-                                            flussSerializationSchema),
+                                            flussSerializationSchema,
+                                            false),
                                     input.getParallelism());
                     break;
                 case BUCKET_BALANCE:
@@ -398,7 +376,8 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
                                             bucketKeys,
                                             lakeFormat,
                                             numBucket,
-                                            flussSerializationSchema),
+                                            flussSerializationSchema,
+                                            false),
                                     input.getParallelism());
                     break;
                 default:

@@ -45,7 +45,6 @@ import java.util.Optional;
 import static org.apache.fluss.record.LogRecordBatchFormat.BASE_OFFSET_OFFSET;
 import static org.apache.fluss.record.LogRecordBatchFormat.COMMIT_TIMESTAMP_OFFSET;
 import static org.apache.fluss.record.LogRecordBatchFormat.LENGTH_OFFSET;
-import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V0;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V1;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V2;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_OVERHEAD;
@@ -310,19 +309,15 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
     @Internal
     public MemoryLogRecords withChangeTypeVector(byte[] changeTypes) {
         checkArgument(isAppendOnly(), "Expected an append-only Arrow batch");
-        validateSupportedMagic(magic);
+        int headerSize = recordBatchHeaderSize(magic);
         int recordCount = getRecordCount();
         checkArgument(recordCount > 0, "Expected a non-empty Arrow batch");
         checkArgument(
-                lastLogOffset() - baseLogOffset() == (long) recordCount - 1,
+                lastOffsetDelta() == recordCount - 1,
                 "Expected dense offset delta matching record count");
         checkArgument(
                 changeTypes != null && changeTypes.length == recordCount,
                 "Expected one change-type entry per record");
-        for (byte changeType : changeTypes) {
-            ChangeType.fromByteValue(changeType);
-        }
-        int headerSize = recordBatchHeaderSize(magic);
         int oldRecordsOffset = recordsDataOffset();
         checkArgument(
                 oldRecordsOffset >= headerSize && oldRecordsOffset <= sizeInBytes(),
@@ -335,60 +330,50 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
         if (magic >= LOG_MAGIC_VALUE_V1) {
             header.putInt(statisticsLengthOffset(magic), 0);
         }
-        header.putInt(LENGTH_OFFSET, bytes.length - LOG_OVERHEAD);
         System.arraycopy(changeTypes, 0, bytes, headerSize, changeTypes.length);
         segment.get(
                 position + oldRecordsOffset,
                 bytes,
                 headerSize + changeTypes.length,
                 arrowPayloadLength);
-        int schemaOffset = schemaIdOffset(magic);
-        header.putInt(
-                crcOffset(magic),
-                (int) Crc32C.compute(bytes, schemaOffset, bytes.length - schemaOffset));
+        finalizeHeader(bytes, magic);
         return MemoryLogRecords.pointToBytes(bytes);
     }
 
     /** Creates a header-only batch that preserves writer state and occupies one log offset. */
     @Internal
-    public static MemoryLogRecords emptyRecordBatch(
-            byte magic, short schemaId, long writerId, int batchSequence) {
-        validateSupportedMagic(magic);
+    public DefaultLogRecordBatch toEmptyRecordBatch() {
         int headerSize = recordBatchHeaderSize(magic);
         byte[] bytes = new byte[headerSize];
-        MemorySegment segment = MemorySegment.wrap(bytes);
-        segment.putLong(BASE_OFFSET_OFFSET, 0L);
-        segment.putInt(LENGTH_OFFSET, headerSize - LOG_OVERHEAD);
-        segment.put(MAGIC_OFFSET, magic);
-        segment.putLong(COMMIT_TIMESTAMP_OFFSET, 0L);
-        if (magic >= LOG_MAGIC_VALUE_V2) {
-            segment.putInt(leaderEpochOffset(magic), NO_LEADER_EPOCH);
-        }
-        int schemaOffset = schemaIdOffset(magic);
-        segment.putShort(schemaOffset, schemaId);
-        segment.put(attributeOffset(magic), (byte) 0);
-        segment.putInt(lastOffsetDeltaOffset(magic), 0);
-        segment.putLong(writeClientIdOffset(magic), writerId);
-        segment.putInt(batchSequenceOffset(magic), batchSequence);
-        segment.putInt(recordsCountOffset(magic), 0);
+        segment.get(position, bytes, 0, headerSize);
+        MemorySegment header = MemorySegment.wrap(bytes);
+        header.putLong(BASE_OFFSET_OFFSET, 0L);
+        header.putLong(COMMIT_TIMESTAMP_OFFSET, 0L);
+        header.put(attributeOffset(magic), (byte) 0);
+        header.putInt(lastOffsetDeltaOffset(magic), 0);
+        header.putInt(recordsCountOffset(magic), 0);
         if (magic >= LOG_MAGIC_VALUE_V1) {
-            segment.putInt(statisticsLengthOffset(magic), 0);
+            header.putInt(statisticsLengthOffset(magic), 0);
         }
-        int crc =
-                (int)
-                        Crc32C.compute(
-                                segment.wrap(0, headerSize),
-                                schemaOffset,
-                                headerSize - schemaOffset);
-        segment.putInt(crcOffset(magic), crc);
-        return MemoryLogRecords.pointToBytes(bytes);
+        finalizeHeader(bytes, magic);
+        DefaultLogRecordBatch batch = new DefaultLogRecordBatch();
+        batch.pointTo(header, 0);
+        return batch;
     }
 
-    private static void validateSupportedMagic(byte magic) {
-        checkArgument(
-                magic >= LOG_MAGIC_VALUE_V0 && magic <= LOG_MAGIC_VALUE_V2,
-                "Unsupported log batch magic: %s",
-                magic);
+    /** Returns a view of this batch as a single set of records. */
+    @Internal
+    public MemoryLogRecords toMemoryLogRecords() {
+        return MemoryLogRecords.pointToMemory(segment, position, sizeInBytes());
+    }
+
+    private static void finalizeHeader(byte[] bytes, byte magic) {
+        MemorySegment header = MemorySegment.wrap(bytes);
+        header.putInt(LENGTH_OFFSET, bytes.length - LOG_OVERHEAD);
+        int schemaOffset = schemaIdOffset(magic);
+        header.putInt(
+                crcOffset(magic),
+                (int) Crc32C.compute(bytes, schemaOffset, bytes.length - schemaOffset));
     }
 
     @Override

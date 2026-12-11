@@ -324,14 +324,7 @@ class TableDescriptorValidationTest {
     @ParameterizedTest
     @ValueSource(strings = {"COMPACTED", "INDEXED"})
     void testDeduplicationRejectsNonArrowFormat(String format) {
-        TableDescriptor descriptor =
-                TableDescriptor.builder()
-                        .schema(Schema.newBuilder().column("id", DataTypes.BIGINT()).build())
-                        .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
-                        .distributedBy(4)
-                        .logFormat(LogFormat.valueOf(format))
-                        .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 3)
-                        .build();
+        TableDescriptor descriptor = dedupDescriptor().logFormat(LogFormat.valueOf(format)).build();
         assertThatThrownBy(() -> validate(descriptor, null))
                 .isInstanceOf(InvalidConfigException.class)
                 .hasMessage("Deduplicating log tables currently only support ARROW log format.");
@@ -340,13 +333,9 @@ class TableDescriptorValidationTest {
     @Test
     void testDeduplicationTtl() {
         TableDescriptor descriptor =
-                TableDescriptor.builder()
-                        .schema(Schema.newBuilder().column("id", DataTypes.BIGINT()).build())
-                        .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
-                        .distributedBy(4)
+                dedupDescriptor()
                         .property(ConfigOptions.TABLE_DEDUP_TTL.key(), "1 h")
                         .property(ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION, 2)
-                        .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 3)
                         .build();
 
         assertThatCode(() -> validate(descriptor, null)).doesNotThrowAnyException();
@@ -354,27 +343,12 @@ class TableDescriptorValidationTest {
 
     @Test
     void testDeduplicationRejectsPrimaryKeyTtlOption() {
-        TableDescriptor descriptor =
-                TableDescriptor.builder()
-                        .schema(Schema.newBuilder().column("id", DataTypes.BIGINT()).build())
-                        .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
-                        .distributedBy(4)
-                        .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 3)
-                        .build();
-        assertThatCode(
-                        () ->
-                                TableDescriptorValidation.validateTableDescriptor(
-                                        descriptor, 100, null))
-                .doesNotThrowAnyException();
         assertThatThrownBy(
                         () ->
-                                TableDescriptorValidation.validateTableDescriptor(
-                                        descriptor
-                                                .withProperties(
-                                                        Collections.singletonMap(
-                                                                "table.kv.ttl", "1 d"))
-                                                .withReplicationFactor(3),
-                                        100,
+                                validate(
+                                        dedupDescriptor()
+                                                .property(ConfigOptions.TABLE_KV_TTL.key(), "1 d")
+                                                .build(),
                                         null))
                 .isInstanceOf(InvalidTableException.class)
                 .hasMessageContaining(ConfigOptions.TABLE_KV_TTL.key());
@@ -404,13 +378,7 @@ class TableDescriptorValidationTest {
     @ValueSource(strings = {"0 ms", "-1 ms", "1 ns", "106751991168 d"})
     void testDeduplicationTtlRejectsInvalidDuration(String ttl) {
         TableDescriptor descriptor =
-                TableDescriptor.builder()
-                        .schema(Schema.newBuilder().column("id", DataTypes.BIGINT()).build())
-                        .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
-                        .distributedBy(4)
-                        .property(ConfigOptions.TABLE_DEDUP_TTL.key(), ttl)
-                        .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 3)
-                        .build();
+                dedupDescriptor().property(ConfigOptions.TABLE_DEDUP_TTL.key(), ttl).build();
 
         assertThatThrownBy(() -> validate(descriptor, null))
                 .isInstanceOf(InvalidConfigException.class)
@@ -426,6 +394,14 @@ class TableDescriptorValidationTest {
                                         plainTableInfo(), Collections.singleton(option)))
                 .isInstanceOf(InvalidAlterTableException.class)
                 .hasMessageContaining(option);
+    }
+
+    private static TableDescriptor.Builder dedupDescriptor() {
+        return TableDescriptor.builder()
+                .schema(Schema.newBuilder().column("id", DataTypes.BIGINT()).build())
+                .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
+                .distributedBy(4)
+                .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 3);
     }
 
     @Test

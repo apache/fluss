@@ -150,32 +150,39 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
     @Test
     @MultiVersionTest
     void testDeduplicatingLogTable() throws Exception {
+        String table = tableNames.tableName("dedup_events");
         tEnv.executeSql(
-                "create table dedup_events (id int, payload string) with "
+                "create table "
+                        + table
+                        + " (id int, payload string) with "
                         + "('bucket.num' = '1', 'table.dedup.keys' = 'id')");
         tEnv.executeSql(
-                        "insert into dedup_events values (cast(null as int), 'first'), (2, 'second')")
+                        "insert into "
+                                + table
+                                + " values (cast(null as int), 'first'), (2, 'second')")
                 .await();
         tEnv.executeSql(
-                        "insert into dedup_events values (cast(null as int), 'replacement'), (3, 'third')")
+                        "insert into "
+                                + table
+                                + " values (cast(null as int), 'replacement'), (3, 'third')")
                 .await();
-        tEnv.executeSql("insert into dedup_events values (cast(null as int), 'ignored')").await();
+        tEnv.executeSql("insert into " + table + " values (cast(null as int), 'ignored')").await();
         assertResultsIgnoreOrder(
-                tEnv.executeSql("select * from dedup_events").collect(),
+                tEnv.executeSql("select * from " + table).collect(),
                 Arrays.asList("+I[null, first]", "+I[2, second]", "+I[3, third]"),
                 true);
         assertResultsIgnoreOrder(
-                tBatchEnv.executeSql("select count(*) from dedup_events").collect(),
+                tBatchEnv.executeSql("select count(*) from " + table).collect(),
                 Collections.singletonList("+I[3]"),
                 true);
         try (CloseableIterator<Row> rows =
-                tBatchEnv.executeSql("select * from dedup_events limit 1").collect()) {
+                tBatchEnv.executeSql("select * from " + table + " limit 1").collect()) {
             assertThat(rows.hasNext()).isTrue();
             rows.next();
             assertThat(rows.hasNext()).isFalse();
         }
         assertResultsIgnoreOrder(
-                tBatchEnv.executeSql("select 1 from dedup_events limit 1").collect(),
+                tBatchEnv.executeSql("select 1 from " + table + " limit 1").collect(),
                 Collections.singletonList("+I[1]"),
                 true);
     }
@@ -670,8 +677,16 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
         org.apache.flink.table.api.Table changeLogTable =
                 tEnv.fromChangelogStream(
                         env.fromElements(
-                                        Row.ofKind(RowKind.INSERT, 1, 333L, "c11"),
-                                        Row.ofKind(RowKind.DELETE, 1, 333L, "c11"))
+                                        Row.ofKind(
+                                                org.apache.flink.types.RowKind.INSERT,
+                                                1,
+                                                333L,
+                                                "c11"),
+                                        Row.ofKind(
+                                                org.apache.flink.types.RowKind.DELETE,
+                                                1,
+                                                333L,
+                                                "c11"))
                                 .returns(Types.ROW(Types.INT, Types.LONG, Types.STRING)));
         tEnv.createTemporaryView("changeLog", changeLogTable);
 

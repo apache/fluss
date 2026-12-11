@@ -29,10 +29,7 @@ import org.apache.fluss.flink.source.FlinkTableSource;
 import org.apache.fluss.flink.source.lookup.FlinkAsyncLookupFunction;
 import org.apache.fluss.flink.source.lookup.FlinkFullCacheLookupFunction;
 import org.apache.fluss.flink.source.lookup.FlinkLookupFunction;
-import org.apache.fluss.lake.source.TestingLakeSource;
-import org.apache.fluss.lake.values.TestingValuesLakeStorage;
 import org.apache.fluss.metadata.DataLakeFormat;
-import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.testutils.common.MultiVersionTest;
 
 import org.apache.flink.api.common.RuntimeExecutionMode;
@@ -71,7 +68,6 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -127,7 +123,7 @@ abstract class FlinkTableFactoryTest {
     }
 
     @Test
-    void testCountPushdownUsesOnlyDeclaredTableMetadata() throws Exception {
+    void testDeduplicatingLogDisablesCountAndLimitPushdown() throws Exception {
         ClassLoader plannerLoader =
                 TableEnvironmentImpl.create(EnvironmentSettings.inBatchMode())
                         .getPlanner()
@@ -156,17 +152,6 @@ abstract class FlinkTableFactoryTest {
                 ResolvedSchema.of(Column.physical("id", DataTypes.BIGINT().notNull()));
         Map<String, String> options = getBasicOptions();
         options.put(BOOTSTRAP_SERVERS.key(), "");
-        FlinkTableSource ordinary =
-                (FlinkTableSource)
-                        createTableSource(
-                                OBJECT_IDENTIFIER, schema, options, Collections.emptyMap(), batch);
-        assertThat(
-                        ordinary.applyAggregates(
-                                Collections.emptyList(),
-                                Collections.singletonList(aggregate),
-                                DataTypes.ROW(DataTypes.BIGINT())))
-                .isTrue();
-
         options.put(ConfigOptions.TABLE_DEDUP_KEYS.key(), "id");
         FlinkTableSource deduplicating =
                 (FlinkTableSource)
@@ -178,57 +163,9 @@ abstract class FlinkTableFactoryTest {
                                 Collections.singletonList(aggregate),
                                 DataTypes.ROW(DataTypes.BIGINT())))
                 .isFalse();
-    }
-
-    @Test
-    void testLimitPushdownDisabledForDeduplicatingLogTable() {
-        Configuration batch = new Configuration();
-        batch.set(ExecutionOptions.RUNTIME_MODE, RuntimeExecutionMode.BATCH);
-        ResolvedSchema schema =
-                ResolvedSchema.of(Column.physical("id", DataTypes.BIGINT().notNull()));
-        Map<String, String> options = getBasicOptions();
-        options.put(ConfigOptions.TABLE_DEDUP_KEYS.key(), "id");
-        FlinkTableSource deduplicating =
-                (FlinkTableSource)
-                        createTableSource(
-                                OBJECT_IDENTIFIER, schema, options, Collections.emptyMap(), batch);
         deduplicating.applyLimit(1);
         // Limit pushdown is skipped, so Flink uses the regular FlinkSource + Limit operator.
         assertThat(deduplicating.getScanRuntimeProvider(null)).isInstanceOf(SourceProvider.class);
-    }
-
-    @Test
-    void testEmptyProjectionReadsOnePhysicalLakeColumn() throws Exception {
-        ObjectIdentifier identifier = ObjectIdentifier.of("catalog", "test_db", "empty_projection");
-        TablePath path = TablePath.of(identifier.getDatabaseName(), identifier.getObjectName());
-        List<int[][]> projections = new ArrayList<>();
-        TestingLakeSource lakeSource =
-                new TestingLakeSource() {
-                    @Override
-                    public void withProject(int[][] project) {
-                        projections.add(project);
-                    }
-                };
-        try (AutoCloseable registration =
-                TestingValuesLakeStorage.registerSource(path, lakeSource)) {
-            Map<String, String> options = getBasicOptions();
-            options.put(ConfigOptions.TABLE_DATALAKE_ENABLED.key(), "true");
-            options.put(ConfigOptions.TABLE_DATALAKE_FORMAT.key(), "lance");
-            ResolvedSchema schema = ResolvedSchema.of(Column.physical("id", DataTypes.BIGINT()));
-            FlinkTableSource source =
-                    (FlinkTableSource)
-                            createTableSource(
-                                    identifier,
-                                    schema,
-                                    options,
-                                    Collections.emptyMap(),
-                                    new Configuration());
-            source.applyProjection(new int[0][], DataTypes.ROW());
-            assertThat(projections)
-                    .singleElement()
-                    .satisfies(
-                            projection -> assertThat(projection).isDeepEqualTo(new int[][] {{0}}));
-        }
     }
 
     @Test

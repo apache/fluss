@@ -135,20 +135,13 @@ public class TableDescriptorValidation {
 
         if (tableDescriptor.hasDedupKeys()) {
             if (tableConf.get(ConfigOptions.TABLE_DATALAKE_ENABLED)
-                    || tableConf.getOptional(ConfigOptions.TABLE_MERGE_ENGINE).isPresent()
-                    || tableConf.get(ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED)
                     || Boolean.TRUE.equals(
                             tableConf.get(ConfigOptions.TABLE_KV_STANDBY_REPLICA_ENABLED))) {
                 throw new InvalidTableException(
-                        "Deduplicating log tables do not support merge engines, lake storage, historical partitions or standby KV replicas.");
+                        "Deduplicating log tables do not support lake storage or standby KV replicas.");
             }
-            for (String key : tableDescriptor.getDedupKeys()) {
-                if (KEY_UNSUPPORTED_TYPES.contains(
-                        schema.getColumn(key).getDataType().getTypeRoot())) {
-                    throw new InvalidTableException(
-                            "Unsupported deduplication key type for column " + key);
-                }
-            }
+            checkKeyColumnTypes(
+                    schema.getRowType(), tableDescriptor.getDedupKeys(), "Deduplication key");
         }
         KafkaTableSchema.validate(tableDescriptor);
 
@@ -169,7 +162,8 @@ public class TableDescriptorValidation {
         checkDedupTTL(tableConf, tableDescriptor.hasDedupKeys());
         checkKvTTL(tableConf, schema, hasPrimaryKey);
         checkKvFormatVersion(tableConf);
-        checkKvValueLayout(tableConf, tableDescriptor.hasKvState());
+        checkKvValueLayout(
+                tableConf, tableDescriptor.hasPrimaryKey() || tableDescriptor.hasDedupKeys());
         checkPartition(tableConf, tableDescriptor.getPartitionKeys(), schema.getRowType());
         checkSystemColumns(schema.getRowType());
         validateStatisticsConfig(tableDescriptor);
@@ -181,19 +175,6 @@ public class TableDescriptorValidation {
     /** Validates the schema after altering table columns. */
     @Internal
     public static void validateAlterTableSchema(TableInfo table, Schema newSchema) {
-        for (String key : table.getDedupKeys()) {
-            Schema.Column before = table.getSchema().getColumn(key);
-            if (!newSchema.getColumnNames().contains(key)) {
-                throw new InvalidAlterTableException(
-                        "Deduplication key column '" + key + "' cannot be removed or renamed.");
-            }
-            Schema.Column after = newSchema.getColumn(key);
-            if (before.getColumnId() != after.getColumnId()
-                    || !before.getDataType().equals(after.getDataType())) {
-                throw new InvalidAlterTableException(
-                        "Deduplication key column type and identity cannot change.");
-            }
-        }
         checkSystemColumns(newSchema.getRowType());
         checkVariantStorageFormat(table.getProperties(), newSchema);
         if (table.getTableConfig()
@@ -416,15 +397,7 @@ public class TableDescriptorValidation {
             throw new InvalidTableException(
                     String.format("'%s' requires a log table with a deduplication key.", option));
         }
-        try {
-            RowTtlUtils.validateAndConvertTtlDurationToMillis(ttl.get());
-        } catch (IllegalArgumentException e) {
-            throw new InvalidConfigException(
-                    String.format(
-                            "Invalid value for '%s': the duration must be at least 1 ms "
-                                    + "and fit in a signed 64-bit millisecond value.",
-                            option));
-        }
+        validateTtlDuration(ttl.get(), option);
     }
 
     private static void checkKvTTL(Configuration tableConf, Schema schema, boolean hasPrimaryKey) {
@@ -449,7 +422,7 @@ public class TableDescriptorValidation {
                             ConfigOptions.TABLE_KV_TTL.key()));
         }
 
-        validateKvTTLDuration(rowTTL.get());
+        validateTtlDuration(rowTTL.get(), ConfigOptions.TABLE_KV_TTL.key());
 
         if (timeColumn.isPresent()) {
             Schema.Column column = getKvTTLTimeColumn(schema, timeColumn.get());
@@ -481,14 +454,12 @@ public class TableDescriptorValidation {
                         ConfigOptions.TABLE_KV_TTL_TIME_COLUMN.key(), dataType));
     }
 
-    private static void validateKvTTLDuration(Duration ttl) {
+    private static void validateTtlDuration(Duration ttl, String option) {
         try {
             RowTtlUtils.validateAndConvertTtlDurationToMillis(ttl);
         } catch (IllegalArgumentException e) {
             throw new InvalidConfigException(
-                    String.format(
-                            "Invalid value for '%s': %s",
-                            ConfigOptions.TABLE_KV_TTL.key(), e.getMessage()));
+                    String.format("Invalid value for '%s': %s", option, e.getMessage()));
         }
     }
 
@@ -567,38 +538,31 @@ public class TableDescriptorValidation {
                             bucketCount, maxBucketNum));
         }
         List<String> bucketKeys = tableDescriptor.getTableDistribution().get().getBucketKeys();
-        if (!bucketKeys.isEmpty()) {
-            // check bucket key type
-            RowType schema = tableDescriptor.getSchema().getRowType();
-            for (String bkColumn : bucketKeys) {
-                int bkIndex = schema.getFieldIndex(bkColumn);
-                DataType bkDataType = schema.getTypeAt(bkIndex);
-                if (KEY_UNSUPPORTED_TYPES.contains(bkDataType.getTypeRoot())) {
-                    throw new InvalidTableException(
-                            String.format(
-                                    "Bucket key column '%s' has unsupported data type %s. "
-                                            + "Currently, bucket key column does not support types: %s.",
-                                    bkColumn, bkDataType, KEY_UNSUPPORTED_TYPES));
-                }
-            }
-        }
+        checkKeyColumnTypes(tableDescriptor.getSchema().getRowType(), bucketKeys, "Bucket key");
     }
 
     private static void checkPrimaryKey(TableDescriptor tableDescriptor) {
         if (tableDescriptor.hasPrimaryKey()) {
-            // check primary key type
-            RowType schema = tableDescriptor.getSchema().getRowType();
-            Schema.PrimaryKey primaryKey = tableDescriptor.getSchema().getPrimaryKey().get();
-            for (String pkColumn : primaryKey.getColumnNames()) {
-                int pkIndex = schema.getFieldIndex(pkColumn);
-                DataType pkDataType = schema.getTypeAt(pkIndex);
-                if (KEY_UNSUPPORTED_TYPES.contains(pkDataType.getTypeRoot())) {
-                    throw new InvalidTableException(
-                            String.format(
-                                    "Primary key column '%s' has unsupported data type %s. "
-                                            + "Currently, primary key column does not support types: %s.",
-                                    pkColumn, pkDataType, KEY_UNSUPPORTED_TYPES));
-                }
+            Schema schema = tableDescriptor.getSchema();
+            checkKeyColumnTypes(
+                    schema.getRowType(),
+                    schema.getPrimaryKey().get().getColumnNames(),
+                    "Primary key");
+        }
+    }
+
+    private static void checkKeyColumnTypes(RowType rowType, List<String> columns, String keyKind) {
+        for (String column : columns) {
+            DataType type = rowType.getTypeAt(rowType.getFieldIndex(column));
+            if (KEY_UNSUPPORTED_TYPES.contains(type.getTypeRoot())) {
+                throw new InvalidTableException(
+                        String.format(
+                                "%s column '%s' has unsupported data type %s. Currently, %s column does not support types: %s.",
+                                keyKind,
+                                column,
+                                type,
+                                keyKind.toLowerCase(java.util.Locale.ROOT),
+                                KEY_UNSUPPORTED_TYPES));
             }
         }
     }

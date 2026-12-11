@@ -350,14 +350,13 @@ public abstract class CompletedFetch {
                 pendingBatch = null;
                 ArrowBatchData arrowBatchData;
                 try {
-                    if (batch.getRecordCount() == 0) {
-                        batch.records(readContext).close();
-                        nextFetchOffset = Math.max(nextFetchOffset, batch.nextLogOffset());
-                        continue;
-                    }
                     arrowBatchData = batch.loadArrowBatch(readContext);
                 } catch (RuntimeException e) {
                     throw classifyBatchReadFailure(e, batch);
+                }
+                if (arrowBatchData.getRecordCount() == 0) {
+                    arrowBatchData.close();
+                    continue;
                 }
 
                 // Skip records that are before nextFetchOffset, analogous to the

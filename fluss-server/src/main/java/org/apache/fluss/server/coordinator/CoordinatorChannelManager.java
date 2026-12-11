@@ -21,15 +21,11 @@ import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.Configuration;
-import org.apache.fluss.exception.NetworkException;
-import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.metrics.MetricNames;
 import org.apache.fluss.metrics.groups.MetricGroup;
 import org.apache.fluss.rpc.RpcClient;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.messages.ApiMessage;
-import org.apache.fluss.rpc.messages.ApiVersionsRequest;
-import org.apache.fluss.rpc.messages.ApiVersionsResponse;
 import org.apache.fluss.rpc.messages.NotifyKvSnapshotOffsetRequest;
 import org.apache.fluss.rpc.messages.NotifyKvSnapshotOffsetResponse;
 import org.apache.fluss.rpc.messages.NotifyLakeTableOffsetRequest;
@@ -47,7 +43,6 @@ import org.apache.fluss.server.coordinator.channel.ControlRequestSendThread;
 import org.apache.fluss.server.coordinator.channel.QueueItem;
 import org.apache.fluss.server.coordinator.channel.TabletServerChannelState;
 import org.apache.fluss.server.utils.RpcGatewayManager;
-import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -346,39 +341,6 @@ public class CoordinatorChannelManager {
             TabletServerGateway tabletServerGateway = optionalTabletServerGateway.get();
             requestFunction.apply(tabletServerGateway, request).whenComplete(responseConsumer);
         }
-    }
-
-    /**
-     * Checks that an online tablet server supports deduplicating writes and gates older readers.
-     */
-    public CompletableFuture<Void> requireDeduplicatingLogSupport(int serverId) {
-        Optional<TabletServerGateway> gateway = getTabletServerGateway(serverId);
-        if (!gateway.isPresent()) {
-            return FutureUtils.completedExceptionally(
-                    new NetworkException("Tablet server went offline: " + serverId));
-        }
-        return gateway.get()
-                .apiVersions(
-                        new ApiVersionsRequest()
-                                .setClientSoftwareName("fluss")
-                                .setClientSoftwareVersion("0.1.0"))
-                .thenAccept(
-                        response -> {
-                            if (!supportsVersion(response, ApiKeys.PRODUCE_LOG, 2)
-                                    || !supportsVersion(response, ApiKeys.FETCH_LOG, 2)) {
-                                throw new UnsupportedVersionException(
-                                        "Tablet server "
-                                                + serverId
-                                                + " does not support deduplicating log tables "
-                                                + "(requires PRODUCE_LOG v2 and FETCH_LOG v2).");
-                            }
-                        });
-    }
-
-    private static boolean supportsVersion(
-            ApiVersionsResponse response, ApiKeys apiKey, int minVersion) {
-        return response.getApiVersionsList().stream()
-                .anyMatch(api -> api.getApiKey() == apiKey.id && api.getMaxVersion() >= minVersion);
     }
 
     protected Optional<TabletServerGateway> getTabletServerGateway(int targetServerId) {

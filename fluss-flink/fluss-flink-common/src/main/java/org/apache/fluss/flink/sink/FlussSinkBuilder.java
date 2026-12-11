@@ -248,9 +248,10 @@ public class FlussSinkBuilder<InputT> {
                             numBucket,
                             bucketKeys,
                             partitionKeys,
-                            lakeFormat,
+                            tableInfo.hasDedupKeys() ? null : lakeFormat,
                             distributionMode,
-                            serializationSchema);
+                            serializationSchema,
+                            tableInfo.hasDedupKeys());
         }
 
         return new FlussSink<>(writerBuilder, tablePath);

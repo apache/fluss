@@ -33,9 +33,11 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 
+import static org.apache.fluss.compression.ArrowCompressionInfo.DEFAULT_COMPRESSION;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V0;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V1;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V2;
@@ -51,39 +53,42 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 public class DefaultLogRecordBatchTest extends LogTestBase {
 
     @Test
-    void testChangeTypeVectorRejectsNonDenseOffsets() throws Exception {
-        MemoryLogRecords records =
-                DataTestUtils.createRecordsWithoutBaseLogOffset(
-                        TestData.DATA1_ROW_TYPE,
-                        TestData.DEFAULT_SCHEMA_ID,
-                        0L,
-                        0L,
-                        LOG_MAGIC_VALUE_V2,
-                        TestData.DATA1,
-                        LogFormat.ARROW,
-                        true);
-        records.getMemorySegment()
-                .putInt(records.getPosition() + lastOffsetDeltaOffset(LOG_MAGIC_VALUE_V2), 0);
-        DefaultLogRecordBatch batch = (DefaultLogRecordBatch) records.batchIterator().next();
-
-        assertThatThrownBy(() -> batch.withChangeTypeVector(new byte[TestData.DATA1.size()]))
+    void testChangeTypeVectorRejectsInvalidBatchLayout() throws Exception {
+        byte magic = LOG_MAGIC_VALUE_V2;
+        byte[] vector = {ChangeType.APPEND_ONLY.toByteValue(), ChangeType.DELETE.toByteValue()};
+        MemoryLogRecords records = arrowBatch(magic, 2);
+        records.getMemorySegment().putInt(records.getPosition() + lastOffsetDeltaOffset(magic), 0);
+        assertThatThrownBy(
+                        () ->
+                                ((DefaultLogRecordBatch) records.batchIterator().next())
+                                        .withChangeTypeVector(vector))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Expected dense offset delta matching record count");
+        for (int length : new int[] {-1, 1_000_000}) {
+            MemoryLogRecords invalid = arrowBatch(magic, 2);
+            invalid.getMemorySegment()
+                    .putInt(invalid.getPosition() + statisticsLengthOffset(magic), length);
+            assertThatThrownBy(
+                            () ->
+                                    ((DefaultLogRecordBatch) invalid.batchIterator().next())
+                                            .withChangeTypeVector(vector))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage("Invalid records data offset");
+        }
     }
 
     @ParameterizedTest
     @ValueSource(bytes = {LOG_MAGIC_VALUE_V0, LOG_MAGIC_VALUE_V1, LOG_MAGIC_VALUE_V2})
     void testWithChangeTypeVector(byte magic) throws Exception {
         MemoryLogRecords source =
-                DataTestUtils.createRecordsWithoutBaseLogOffset(
-                        TestData.DATA1_ROW_TYPE,
-                        TestData.DEFAULT_SCHEMA_ID,
-                        0L,
-                        0L,
-                        magic,
-                        TestData.DATA1.subList(0, 2),
-                        LogFormat.ARROW,
-                        true);
+                magic == LOG_MAGIC_VALUE_V1
+                        ? LogRecordBatchStatisticsTestUtils.createLogRecordsWithStatistics(
+                                TestData.DATA1.subList(0, 2),
+                                TestData.DATA1_ROW_TYPE,
+                                0L,
+                                TestData.DEFAULT_SCHEMA_ID,
+                                true)
+                        : arrowBatch(magic, 2);
         DefaultLogRecordBatch original = (DefaultLogRecordBatch) source.batchIterator().next();
         byte[] changeTypes = {
             ChangeType.APPEND_ONLY.toByteValue(), ChangeType.DELETE.toByteValue()
@@ -93,6 +98,10 @@ public class DefaultLogRecordBatchTest extends LogTestBase {
                         original.withChangeTypeVector(changeTypes).batchIterator().next();
         batch.ensureValid();
         assertThat(original.isAppendOnly()).isTrue();
+        if (magic == LOG_MAGIC_VALUE_V1) {
+            assertThat(original.getStatisticsLength()).isPositive();
+        }
+        assertThat(batch.getStatisticsLength()).isZero();
         assertThat(batch.isAppendOnly()).isFalse();
         assertThat(batch.magic()).isEqualTo(magic);
         try (LogRecordReadContext context =
@@ -107,41 +116,38 @@ public class DefaultLogRecordBatchTest extends LogTestBase {
         }
     }
 
-    @ParameterizedTest
-    @ValueSource(ints = {-1, 1_000_000})
-    void testChangeTypeVectorRejectsInvalidRecordsOffset(int statisticsLength) throws Exception {
-        MemoryLogRecords records =
-                DataTestUtils.createRecordsWithoutBaseLogOffset(
-                        TestData.DATA1_ROW_TYPE,
-                        TestData.DEFAULT_SCHEMA_ID,
-                        0L,
-                        0L,
-                        LOG_MAGIC_VALUE_V2,
-                        TestData.DATA1.subList(0, 1),
-                        LogFormat.ARROW,
-                        true);
-        records.getMemorySegment()
-                .putInt(
-                        records.getPosition() + statisticsLengthOffset(LOG_MAGIC_VALUE_V2),
-                        statisticsLength);
-        DefaultLogRecordBatch batch = (DefaultLogRecordBatch) records.batchIterator().next();
-        assertThatThrownBy(
-                        () ->
-                                batch.withChangeTypeVector(
-                                        new byte[] {ChangeType.APPEND_ONLY.toByteValue()}))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessage("Invalid records data offset");
+    private static MemoryLogRecords arrowBatch(byte magic, int count) throws Exception {
+        return DataTestUtils.createRecordsWithoutBaseLogOffset(
+                TestData.DATA1_ROW_TYPE,
+                TestData.DEFAULT_SCHEMA_ID,
+                0L,
+                0L,
+                magic,
+                TestData.DATA1.subList(0, count),
+                LogFormat.ARROW,
+                true);
     }
 
     @ParameterizedTest
     @ValueSource(bytes = {LOG_MAGIC_VALUE_V0, LOG_MAGIC_VALUE_V1, LOG_MAGIC_VALUE_V2})
-    void testEmptyRecordBatchPreservesWriterStateAndConsumesOneOffset(byte magic) {
+    void testEmptyRecordBatchPreservesWriterStateAndConsumesOneOffset(byte magic) throws Exception {
         short schemaId = TestData.DEFAULT_SCHEMA_ID;
+        MemoryLogRecords source =
+                DataTestUtils.createBasicMemoryLogRecords(
+                        TestData.DATA1_ROW_TYPE,
+                        schemaId,
+                        30L,
+                        10L,
+                        magic,
+                        42L,
+                        7,
+                        Collections.singletonList(ChangeType.APPEND_ONLY),
+                        TestData.DATA1.subList(0, 1),
+                        LogFormat.ARROW,
+                        DEFAULT_COMPRESSION,
+                        true);
         DefaultLogRecordBatch batch =
-                (DefaultLogRecordBatch)
-                        DefaultLogRecordBatch.emptyRecordBatch(magic, schemaId, 42L, 7)
-                                .batchIterator()
-                                .next();
+                ((DefaultLogRecordBatch) source.batchIterator().next()).toEmptyRecordBatch();
         assertThat(batch.magic()).isEqualTo(magic);
         assertThat(batch.sizeInBytes()).isEqualTo(recordBatchHeaderSize(magic));
         assertThat(batch.baseLogOffset()).isZero();

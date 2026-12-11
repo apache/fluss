@@ -48,7 +48,6 @@ import org.apache.fluss.exception.TableNotPartitionedException;
 import org.apache.fluss.exception.TimeoutException;
 import org.apache.fluss.exception.UnknownServerException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
-import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.committer.TieringStats;
@@ -736,40 +735,8 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         LakeCatalogDynamicLoader.LakeCatalogContainer lakeCatalogContainer =
                 lakeCatalogDynamicLoader.getLakeCatalogContainer();
 
-        boolean deduplicating = tableDescriptor.hasDedupKeys();
-        if (deduplicating && currentSession().getApiVersion() < 1) {
-            throw new UnsupportedVersionException(
-                    "Deduplicating tables require CREATE_TABLE version 1.");
-        }
-        TableDescriptor preparedDescriptor =
-                prepareTableDescriptor(tablePath, tableDescriptor, lakeCatalogContainer);
-        boolean ignoreIfExists = request.isIgnoreIfExists();
-        if (ignoreIfExists && metadataManager.tableExists(tablePath)) {
-            return CompletableFuture.completedFuture(new CreateTableResponse());
-        }
-
-        if (deduplicating) {
-            int[] servers =
-                    Arrays.stream(metadataCache.getLiveServers())
-                            .mapToInt(TabletServerInfo::getId)
-                            .toArray();
-            return coordinatorEventProcessorSupplier
-                    .get()
-                    .requireDeduplicatingLogSupport(servers)
-                    .thenApplyAsync(
-                            ignored -> {
-                                createTableInternal(
-                                        tablePath,
-                                        preparedDescriptor,
-                                        ignoreIfExists,
-                                        true,
-                                        lakeCatalogContainer);
-                                return new CreateTableResponse();
-                            },
-                            ioExecutor);
-        }
         createTableInternal(
-                tablePath, preparedDescriptor, ignoreIfExists, true, lakeCatalogContainer);
+                tablePath, tableDescriptor, request.isIgnoreIfExists(), true, lakeCatalogContainer);
 
         return CompletableFuture.completedFuture(new CreateTableResponse());
     }
@@ -816,9 +783,7 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
             metadataManager.createDatabase(
                     databaseName, DatabaseDescriptor.builder().build(), true);
         }
-        TableDescriptor preparedDescriptor =
-                prepareTableDescriptor(tablePath, tableDescriptor, lakeCatalogContainer);
-        createTableInternal(tablePath, preparedDescriptor, false, false, lakeCatalogContainer);
+        createTableInternal(tablePath, tableDescriptor, false, false, lakeCatalogContainer);
 
         TableInfo tableInfo = metadataManager.getTable(tablePath);
         PbTableInfo pbTableInfo =
@@ -858,9 +823,11 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         }
     }
 
-    private TableDescriptor prepareTableDescriptor(
+    private void createTableInternal(
             TablePath tablePath,
             TableDescriptor tableDescriptor,
+            boolean ignoreIfExists,
+            boolean createLakeTable,
             LakeCatalogDynamicLoader.LakeCatalogContainer lakeCatalogContainer) {
 
         // Check table creation permissions based on table type
@@ -872,18 +839,6 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         // validate table descriptor before creating table in lake or fluss metadata,
         // to avoid orphaned lake tables when validation fails
         metadataManager.validateTableDescriptor(tablePath, tableDescriptor);
-        return tableDescriptor;
-    }
-
-    private void createTableInternal(
-            TablePath tablePath,
-            TableDescriptor tableDescriptor,
-            boolean ignoreIfExists,
-            boolean createLakeTable,
-            LakeCatalogDynamicLoader.LakeCatalogContainer lakeCatalogContainer) {
-        if (ignoreIfExists && metadataManager.tableExists(tablePath)) {
-            return;
-        }
 
         // the distribution and bucket count must be set now
         //noinspection OptionalGetWithoutIsPresent
@@ -898,6 +853,10 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
             int replicaFactor = tableDescriptor.getReplicationFactor();
             TabletServerInfo[] servers = metadataCache.getLiveServers();
             tableAssignment = generateAssignment(bucketCount, replicaFactor, servers);
+        }
+
+        if (ignoreIfExists && metadataManager.tableExists(tablePath)) {
+            return;
         }
 
         replicaCapacityController.checkCanCreateKvLeaderReplicas(newKvLeaderReplicaCount);
@@ -1072,7 +1031,7 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
     }
 
     private long getNewKvLeaderReplicaCount(TableDescriptor tableDescriptor) {
-        if (!tableDescriptor.hasKvState()) {
+        if (!(tableDescriptor.hasPrimaryKey() || tableDescriptor.hasDedupKeys())) {
             return 0;
         }
         if (tableDescriptor.isPartitioned() && !isHistoricalPartitionEnabled(tableDescriptor)) {
@@ -1326,6 +1285,7 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         // owner routing remains consistent with the bucket assignment of offset records.
         if (dataLakeFormat != null
                 && !SystemTables.isSystemTable(tablePath)
+                && !newDescriptor.hasDedupKeys()
                 && !properties.containsKey(ConfigOptions.TABLE_DATALAKE_FORMAT.key())) {
             newDescriptor = newDescriptor.withDataLakeFormat(dataLakeFormat);
         }

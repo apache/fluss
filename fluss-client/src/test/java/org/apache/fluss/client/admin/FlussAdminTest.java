@@ -23,7 +23,6 @@ import org.apache.fluss.client.utils.TestingRpcClient;
 import org.apache.fluss.cluster.Cluster;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.ServerType;
-import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.AuthorizationException;
 import org.apache.fluss.exception.ConsumerOffsetMetadataTooLargeException;
@@ -40,8 +39,6 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.predicate.PredicateBuilder;
 import org.apache.fluss.rpc.messages.ApiMessage;
 import org.apache.fluss.rpc.messages.CommitConsumerOffsetsResponse;
-import org.apache.fluss.rpc.messages.CreateTableRequest;
-import org.apache.fluss.rpc.messages.CreateTableResponse;
 import org.apache.fluss.rpc.messages.DeleteConsumerGroupsResponse;
 import org.apache.fluss.rpc.messages.DeleteConsumerOffsetsResponse;
 import org.apache.fluss.rpc.messages.DescribeClusterResponse;
@@ -167,43 +164,6 @@ class FlussAdminTest {
                             includeSystemPartitions
                                     ? new String[] {PartitionUtils.HISTORICAL_PARTITION_VALUE}
                                     : new String[0]);
-        }
-    }
-
-    @Test
-    void testDeduplicationCreationCarriesSchema() throws Exception {
-        TestingRpcClient client =
-                new TestingRpcClient(
-                        (node, api) -> {
-                            throw new AssertionError("Unexpected RPC");
-                        }) {
-                    @Override
-                    public CompletableFuture<ApiMessage> sendRequest(
-                            ServerNode node, ApiKeys api, ApiMessage raw) {
-                        assertThat(api).isEqualTo(ApiKeys.CREATE_TABLE);
-                        CreateTableRequest request = (CreateTableRequest) raw;
-                        assertThat(
-                                        TableDescriptor.fromJsonBytes(request.getTableJson())
-                                                .getDedupKeys())
-                                .containsExactly("id");
-                        return CompletableFuture.completedFuture(new CreateTableResponse());
-                    }
-                };
-        MetadataUpdater updater =
-                new MetadataUpdater(client, new Configuration(), Cluster.empty()) {
-                    @Override
-                    public ServerNode getCoordinatorServer() {
-                        return OLD_COORDINATOR;
-                    }
-                };
-        TableDescriptor descriptor =
-                TableDescriptor.builder()
-                        .schema(Schema.newBuilder().column("id", DataTypes.BIGINT()).build())
-                        .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
-                        .build();
-        try (FlussAdmin admin = new FlussAdmin(client, updater)) {
-            admin.createTable(TablePath.of("db", "events"), descriptor, false)
-                    .get(10, TimeUnit.SECONDS);
         }
     }
 

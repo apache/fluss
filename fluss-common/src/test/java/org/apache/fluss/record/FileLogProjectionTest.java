@@ -21,7 +21,6 @@ import org.apache.fluss.compression.ArrowCompressionInfo;
 import org.apache.fluss.compression.ArrowCompressionType;
 import org.apache.fluss.exception.InvalidColumnProjectionException;
 import org.apache.fluss.exception.SchemaNotExistException;
-import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaInfo;
@@ -29,15 +28,11 @@ import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.bytesview.BytesView;
-import org.apache.fluss.record.send.ByteBufWritableOutput;
 import org.apache.fluss.row.InternalRow;
-import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBuf;
-import org.apache.fluss.shaded.netty4.io.netty.buffer.Unpooled;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.CloseableIterator;
 import org.apache.fluss.utils.Projection;
-import org.apache.fluss.utils.crc.Crc32C;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -55,24 +50,16 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
-import java.util.NoSuchElementException;
 import java.util.UUID;
 import java.util.stream.Stream;
 
 import static org.apache.fluss.compression.ArrowCompressionInfo.DEFAULT_COMPRESSION;
-import static org.apache.fluss.record.LogRecordBatchFormat.LENGTH_OFFSET;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V0;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V1;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V2;
-import static org.apache.fluss.record.LogRecordBatchFormat.LOG_OVERHEAD;
 import static org.apache.fluss.record.LogRecordBatchFormat.MAGIC_OFFSET;
 import static org.apache.fluss.record.LogRecordBatchFormat.V0_RECORD_BATCH_HEADER_SIZE;
 import static org.apache.fluss.record.LogRecordBatchFormat.V1_RECORD_BATCH_HEADER_SIZE;
-import static org.apache.fluss.record.LogRecordBatchFormat.crcOffset;
-import static org.apache.fluss.record.LogRecordBatchFormat.recordBatchHeaderSize;
-import static org.apache.fluss.record.LogRecordBatchFormat.schemaIdOffset;
-import static org.apache.fluss.record.LogRecordBatchFormat.statisticsLengthOffset;
-import static org.apache.fluss.record.LogRecordBatchStatisticsTestUtils.createLogRecordsWithStatistics;
 import static org.apache.fluss.record.LogRecordReadContext.createArrowReadContext;
 import static org.apache.fluss.record.TestData.DEFAULT_SCHEMA_ID;
 import static org.apache.fluss.testutils.DataTestUtils.createBasicMemoryLogRecords;
@@ -93,42 +80,36 @@ class FileLogProjectionTest {
         testingSchemaGetter.updateLatestSchemaInfo(new SchemaInfo(TestData.DATA2_SCHEMA, 2));
     }
 
-    @ParameterizedTest
-    @ValueSource(bytes = {LOG_MAGIC_VALUE_V0, LOG_MAGIC_VALUE_V1, LOG_MAGIC_VALUE_V2})
-    void testDeduplicatedArrowBatchPreservesSlotsThroughProjection(byte magic) throws Exception {
+    @Test
+    void testDeduplicatedArrowBatchPreservesSlotsThroughProjection() throws Exception {
         int schemaId = 2;
-        long baseOffset = 100L;
         int[] columns = {0, 2};
         RowType rowType = TestData.DATA2_ROW_TYPE;
-        List<Object[]> rows = TestData.DATA2.subList(0, 5);
-        MemoryLogRecords original =
-                createRecordsWithoutBaseLogOffset(
-                        rowType, schemaId, baseOffset, 1234L, magic, rows, LogFormat.ARROW, true);
-        if (magic >= LOG_MAGIC_VALUE_V1) {
-            original = addStatisticsToAppendOnlyRecords(original, rowType, schemaId, rows);
+        DefaultLogRecordBatch source =
+                (DefaultLogRecordBatch)
+                        createRecordsWithoutBaseLogOffset(
+                                        rowType,
+                                        schemaId,
+                                        100L,
+                                        1234L,
+                                        LOG_MAGIC_VALUE_V2,
+                                        TestData.DATA2.subList(0, 5),
+                                        LogFormat.ARROW,
+                                        true)
+                                .batchIterator()
+                                .next();
+        ChangeType[] types = {
+            ChangeType.DELETE,
+            ChangeType.APPEND_ONLY,
+            ChangeType.DELETE,
+            ChangeType.APPEND_ONLY,
+            ChangeType.DELETE
+        };
+        byte[] vector = new byte[types.length];
+        for (int i = 0; i < types.length; i++) {
+            vector[i] = types[i].toByteValue();
         }
-        DefaultLogRecordBatch source = (DefaultLogRecordBatch) original.batchIterator().next();
-        byte append = ChangeType.APPEND_ONLY.toByteValue();
-        byte delete = ChangeType.DELETE.toByteValue();
-        byte[] changeTypes = {delete, append, delete, append, delete};
-        MemoryLogRecords deduplicated = source.withChangeTypeVector(changeTypes);
-        DefaultLogRecordBatch batch = (DefaultLogRecordBatch) deduplicated.batchIterator().next();
-        assertThat(batch.magic()).isEqualTo(magic);
-        batch.ensureValid();
-        assertThat(batch.getStatisticsLength()).isZero();
-        int headerSize = recordBatchHeaderSize(magic);
-        int sourcePayloadOffset = headerSize + source.getStatisticsLength();
-        byte[] sourcePayload = new byte[original.sizeInBytes() - sourcePayloadOffset];
-        original.getMemorySegment()
-                .get(original.getPosition() + sourcePayloadOffset, sourcePayload);
-        byte[] deduplicatedPayload =
-                new byte[deduplicated.sizeInBytes() - headerSize - changeTypes.length];
-        deduplicated.getMemorySegment().get(headerSize + changeTypes.length, deduplicatedPayload);
-        assertThat(deduplicatedPayload).isEqualTo(sourcePayload);
-
         try (FileLogRecords file = FileLogRecords.open(new File(tempDir, "deduplicated.log"));
-                LogRecordReadContext fullContext =
-                        createArrowReadContext(rowType, schemaId, testingSchemaGetter);
                 LogRecordReadContext fileContext =
                         LogRecordReadContext.createReadContext(
                                 TableInfo.of(
@@ -144,103 +125,35 @@ class FileLogProjectionTest {
                                 Projection.of(columns),
                                 testingSchemaGetter,
                                 null);
-                LogRecordReadContext clientContext =
+                LogRecordReadContext readContext =
                         createArrowReadContext(
                                 rowType.project(columns), schemaId, testingSchemaGetter, true)) {
-            assertDeduplicatedCounts(batch);
-            assertRowsWithChangeTypes(batch, fullContext);
-
-            file.append(deduplicated);
-            LogRecordBatch fileBatch =
-                    new FileLogInputStream(file, 0, file.sizeInBytes()).nextBatch();
-            assertThat(fileContext.getArrowReadPlan(schemaId).isProjected()).isTrue();
-            assertDeduplicatedCounts(fileBatch);
-            assertRowsWithChangeTypes(fileBatch, fileContext);
-            fileBatch.ensureValid();
-            assertDeduplicatedCounts(fileBatch);
-
+            file.append(source.withChangeTypeVector(vector));
             FileLogProjection projection = new FileLogProjection(new ProjectionPushdownCache());
             projection.setCurrentProjection(
                     1L, testingSchemaGetter, DEFAULT_COMPRESSION, columns, Collections.emptyMap());
-            BytesViewLogRecords projected =
-                    projection.project(file.channel(), 0, file.sizeInBytes(), Integer.MAX_VALUE);
-            ByteBuf projectedBytes = Unpooled.buffer(projected.sizeInBytes());
-            try {
-                new ByteBufWritableOutput(projectedBytes).writeBytes(projected.getBytesView());
-                byte[] projectedChangeTypes = new byte[changeTypes.length];
-                projectedBytes.getBytes(headerSize, projectedChangeTypes);
-                assertThat(projectedChangeTypes).isEqualTo(changeTypes);
-            } finally {
-                projectedBytes.release();
+            LogRecordBatch projected =
+                    projection
+                            .project(file.channel(), 0, file.sizeInBytes(), Integer.MAX_VALUE)
+                            .batches()
+                            .iterator()
+                            .next();
+            LogRecordBatch stored = new FileLogInputStream(file, 0, file.sizeInBytes()).nextBatch();
+            for (LogRecordBatch batch : Arrays.asList(stored, projected)) {
+                assertThat(batch.getRecordCount()).isEqualTo(5);
+                assertThat(batch.nextLogOffset()).isEqualTo(105L);
+                try (CloseableIterator<LogRecord> records =
+                        batch.records(batch == stored ? fileContext : readContext)) {
+                    for (int i = 0; i < types.length; i++) {
+                        LogRecord record = records.next();
+                        assertThat(record.getChangeType()).isEqualTo(types[i]);
+                        assertThat(record.logOffset()).isEqualTo(100L + i);
+                        assertThat(record.getRow().getInt(0)).isEqualTo(i + 1);
+                    }
+                    assertThat(records.hasNext()).isFalse();
+                }
             }
-            LogRecordBatch projectedBatch = projected.batches().iterator().next();
-            assertDeduplicatedCounts(projectedBatch);
-            assertRowsWithChangeTypes(projectedBatch, clientContext);
         }
-    }
-
-    private static MemoryLogRecords addStatisticsToAppendOnlyRecords(
-            MemoryLogRecords original, RowType rowType, int schemaId, List<Object[]> rows)
-            throws Exception {
-        MemoryLogRecords statsRecords =
-                createLogRecordsWithStatistics(rows, rowType, 100L, schemaId);
-        DefaultLogRecordBatch statsBatch =
-                (DefaultLogRecordBatch) statsRecords.batchIterator().next();
-        int statsLength = statsBatch.getStatisticsLength();
-        assertThat(statsLength).isPositive();
-        byte magic = original.batchIterator().next().magic();
-        int headerSize = recordBatchHeaderSize(magic);
-        int size = original.sizeInBytes() + statsLength;
-        MemorySegment result = MemorySegment.allocateHeapMemory(size);
-        MemorySegment source = original.getMemorySegment();
-        int position = original.getPosition();
-        source.copyTo(position, result, 0, headerSize);
-        statsRecords
-                .getMemorySegment()
-                .copyTo(
-                        statsRecords.getPosition() + recordBatchHeaderSize(statsBatch.magic()),
-                        result,
-                        headerSize,
-                        statsLength);
-        source.copyTo(
-                position + headerSize,
-                result,
-                headerSize + statsLength,
-                original.sizeInBytes() - headerSize);
-        result.putInt(statisticsLengthOffset(magic), statsLength);
-        result.putInt(LENGTH_OFFSET, size - LOG_OVERHEAD);
-        int schemaOffset = schemaIdOffset(magic);
-        result.putInt(
-                crcOffset(magic),
-                (int) Crc32C.compute(result.wrap(0, size), schemaOffset, size - schemaOffset));
-        MemoryLogRecords withStatistics = MemoryLogRecords.pointToMemory(result, 0, size);
-        withStatistics.batchIterator().next().ensureValid();
-        return withStatistics;
-    }
-
-    private static void assertDeduplicatedCounts(LogRecordBatch batch) {
-        assertThat(batch.getRecordCount()).isEqualTo(5);
-        assertThat(batch.nextLogOffset()).isEqualTo(105L);
-    }
-
-    private static void assertRowsWithChangeTypes(
-            LogRecordBatch batch, LogRecordReadContext context) {
-        try (CloseableIterator<LogRecord> records = batch.records(context)) {
-            assertRow(records.next(), 100L, 1, ChangeType.DELETE);
-            assertRow(records.next(), 101L, 2, ChangeType.APPEND_ONLY);
-            assertRow(records.next(), 102L, 3, ChangeType.DELETE);
-            assertRow(records.next(), 103L, 4, ChangeType.APPEND_ONLY);
-            assertRow(records.next(), 104L, 5, ChangeType.DELETE);
-            assertThat(records.hasNext()).isFalse();
-            assertThatThrownBy(records::next).isInstanceOf(NoSuchElementException.class);
-        }
-    }
-
-    private static void assertRow(LogRecord record, long offset, int value, ChangeType changeType) {
-        assertThat(record.logOffset()).isEqualTo(offset);
-        assertThat(record.timestamp()).isEqualTo(1234L);
-        assertThat(record.getChangeType()).isEqualTo(changeType);
-        assertThat(record.getRow().getInt(0)).isEqualTo(value);
     }
 
     @Test

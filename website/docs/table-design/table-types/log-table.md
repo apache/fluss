@@ -79,28 +79,13 @@ TableDescriptor descriptor = TableDescriptor.builder()
         .build();
 ```
 
-A successful `AppendResult` means that
-the request succeeded, including when all rows were duplicates. Writer retries,
-acknowledgments, and recovery follow the primary-key table's existing behavior.
-A fully filtered write can produce an empty log batch, which advances the log
-offset and writer sequence without producing rows for readers.
-Internally, the table uses first-row semantics with a presence marker per key;
-complete rows are stored only in the log. Local log cleanup retains the WAL
-needed to recover key state from the latest completed KV snapshot.
+### Compatibility & Limitations
 
-The Flink sink accepts insert-only input. Sources read only the retained rows
-through log scans. Updates, deletes, keyed lookups, full-row KV
-snapshots, lake tiering, historical writes, and Arrow record-batch
-polling (`pollRecordBatch`) are unsupported.
-Exact row-count metadata is unavailable; count queries scan retained log records.
-Deduplicating log tables require the `ARROW` log format and do not support Java
-`limit` batch scans; use `LogScanner` instead. Flink `LIMIT` queries use regular
-log scans and apply the limit in Flink.
-
-The key definition cannot be changed after creation. The required server API
-versions are `CREATE_TABLE` v1, `PRODUCE_LOG` v2, and `FETCH_LOG` v2. Readers must
-support `FETCH_LOG` v2. Existing append clients can still write native Arrow log
-batches.
+- Deduplication requires `ARROW` log format and a cluster that supports deduplicating tables. Readers require `FETCH_LOG` v2.
+- Flink writes are insert-only. A successful append may filter every row and still advance the log offset and writer sequence.
+- The deduplication key cannot change after creation. Local log cleanup retains the WAL needed to recover from the latest completed KV snapshot.
+- Updates, deletes, keyed lookups, full-row KV snapshots, lake tiering, historical writes, and `pollRecordBatch` are unsupported.
+- Use `LogScanner` instead of Java limit batch scans. Flink applies `LIMIT` and counts retained rows using regular log scans; exact row-count metadata is unavailable.
 
 ## Bucket Assigning
 Bucketing is the fundamental unit of parallelism and scalability in Fluss.  A single table in Fluss is divided into multiple buckets. A bucket is the smallest storage unit for reads and writes. See more details about [Bucketing](table-design/data-distribution/bucketing.md).

@@ -18,7 +18,6 @@
 package org.apache.fluss.server.log;
 
 import org.apache.fluss.annotation.VisibleForTesting;
-import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
 
 import javax.annotation.Nullable;
@@ -31,7 +30,6 @@ import static org.apache.fluss.server.log.FetchParams.DEFAULT_MIN_FETCH_BYTES;
 /** Builder of FetchParams. */
 public final class FetchParamsBuilder {
     private final int replicaId;
-    private short apiVersion = ApiKeys.FETCH_LOG.highestSupportedVersion;
     private boolean fetchOnlyLeader = true;
     private final int maxFetchBytes;
     @Nullable private Map<Long, FilterInfo> tableFilterInfoMap;
@@ -72,12 +70,6 @@ public final class FetchParamsBuilder {
         return this;
     }
 
-    /** Sets the FETCH_LOG version used for this request. */
-    public FetchParamsBuilder withApiVersion(short apiVersion) {
-        this.apiVersion = apiVersion;
-        return this;
-    }
-
     public FetchParams build() {
         return new FetchParams(
                 replicaId,
@@ -86,7 +78,6 @@ public final class FetchParamsBuilder {
                 minFetchBytes,
                 maxWaitMs,
                 tableFilterInfoMap,
-                readPreference,
-                apiVersion);
+                readPreference);
     }
 }

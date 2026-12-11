@@ -84,7 +84,6 @@ import org.apache.flink.table.connector.source.lookup.cache.LookupCache;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.expressions.AggregateExpression;
-import org.apache.flink.table.expressions.Expression;
 import org.apache.flink.table.expressions.ResolvedExpression;
 import org.apache.flink.table.functions.AsyncLookupFunction;
 import org.apache.flink.table.functions.LookupFunction;
@@ -396,8 +395,7 @@ public class FlinkTableSource
         RowType flussRowType = FlinkConversions.toFlussRowType(tableOutputType);
         // Log projection requires a physical column. COUNT(*) can still emit zero-field rows
         // through the source's output projection after scanning one physical column.
-        int[] scanProjectedFields =
-                FlinkConnectorOptionsUtils.normalizeLogScanProjection(projectedFields);
+        int[] scanProjectedFields = normalizeProjection(projectedFields);
         if (scanProjectedFields != null) {
             flussRowType = flussRowType.project(scanProjectedFields);
         }
@@ -512,9 +510,9 @@ public class FlinkTableSource
                         "LakeSource must not be null if enable datalake");
         if (projectedFields != null) {
             lakeSource.withProject(
-                    FlinkConnectorOptionsUtils.toNestedProjection(
-                            FlinkConnectorOptionsUtils.normalizeLogScanProjection(
-                                    projectedFields)));
+                    Arrays.stream(normalizeProjection(projectedFields))
+                            .mapToObj(field -> new int[] {field})
+                            .toArray(int[][]::new));
         }
         if (deferredLakeFilters != null) {
             // The planner kept these as remaining filters; applying them in the lake is also safe.
@@ -704,9 +702,7 @@ public class FlinkTableSource
         this.producedDataType = producedDataType.getLogicalType();
         if (lakeSource != null) {
             lakeSource.withProject(
-                    FlinkConnectorOptionsUtils.toNestedProjection(
-                            FlinkConnectorOptionsUtils.normalizeLogScanProjection(
-                                    this.projectedFields)));
+                    projectedFields.length == 0 ? new int[][] {{0}} : projectedFields);
         }
     }
 
@@ -895,13 +891,16 @@ public class FlinkTableSource
         return null;
     }
 
-    private boolean hasDedupKeys() {
-        return tableConfig.hasDedupKeys() || tableConfig.getDedupTTL().isPresent();
+    @Nullable
+    private static int[] normalizeProjection(@Nullable int[] projectedFields) {
+        return projectedFields != null && projectedFields.length == 0
+                ? new int[] {0}
+                : projectedFields;
     }
 
     @Override
     public void applyLimit(long limit) {
-        if (hasDedupKeys()) {
+        if (tableConfig.hasDedupKeys()) {
             return;
         }
         this.limit = limit;
@@ -914,6 +913,7 @@ public class FlinkTableSource
             DataType dataType) {
         // Only supports global count when an exact row count is available.
         if (streaming
+                || tableConfig.hasDedupKeys()
                 || aggregateExpressions.size() != 1
                 || groupingSets.size() > 1
                 || (groupingSets.size() == 1 && groupingSets.get(0).length > 0)
@@ -943,7 +943,7 @@ public class FlinkTableSource
 
         // For COUNT(column), reject if column is nullable (cannot handle NULL filtering)
         if (isCountAgg) {
-            List<Expression> args = aggExpr.getChildren();
+            List<org.apache.flink.table.expressions.Expression> args = aggExpr.getChildren();
             if (!args.isEmpty() && args.get(0) instanceof ResolvedExpression) {
                 ResolvedExpression arg = (ResolvedExpression) args.get(0);
                 if (arg.getOutputDataType().getLogicalType().isNullable()) {
@@ -952,9 +952,6 @@ public class FlinkTableSource
             }
         }
 
-        if (hasDedupKeys()) {
-            return false;
-        }
         selectRowCount = true;
         this.producedDataType = dataType.getLogicalType();
         return true;

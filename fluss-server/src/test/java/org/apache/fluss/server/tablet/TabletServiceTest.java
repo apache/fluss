@@ -23,32 +23,42 @@ import org.apache.fluss.exception.ConsumerGroupOwnerNotAvailableException;
 import org.apache.fluss.exception.InvalidConsumerGroupIdException;
 import org.apache.fluss.exception.InvalidPartitionException;
 import org.apache.fluss.exception.InvalidRequestException;
+import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.GroupId;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.LogFormat;
+import org.apache.fluss.metadata.PhysicalTablePath;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.rpc.entity.LookupResultForBucket;
+import org.apache.fluss.rpc.entity.ProduceLogResultForBucket;
 import org.apache.fluss.rpc.messages.CommitConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.CommitConsumerOffsetsResponse;
 import org.apache.fluss.rpc.messages.DeleteConsumerOffsetsRequest;
+import org.apache.fluss.rpc.messages.FetchLogRequest;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerRequest;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsResponse;
+import org.apache.fluss.rpc.messages.LimitScanRequest;
 import org.apache.fluss.rpc.messages.NotifyLakeTableOffsetRequest;
 import org.apache.fluss.rpc.messages.NotifyLakeTableOffsetResponse;
 import org.apache.fluss.rpc.messages.PbCommitConsumerOffsetsResponseBucket;
+import org.apache.fluss.rpc.messages.PbFetchLogRespForBucket;
 import org.apache.fluss.rpc.netty.server.Session;
+import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.security.acl.FlussPrincipal;
 import org.apache.fluss.server.coordinator.LakeCatalogDynamicLoader;
 import org.apache.fluss.server.coordinator.MetadataManager;
+import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.log.FetchParams;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.metadata.BucketMetadata;
@@ -58,8 +68,10 @@ import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.replica.ReplicaTestBase;
 import org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetSchema;
 import org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetTableConfig;
+import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.TableRegistration;
 import org.apache.fluss.testutils.common.ManuallyTriggeredScheduledExecutorService;
+import org.apache.fluss.types.DataTypes;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -80,6 +92,8 @@ import java.util.concurrent.TimeUnit;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_ID;
 import static org.apache.fluss.server.coordinator.CoordinatorContext.INITIAL_COORDINATOR_EPOCH;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getNotifyLakeTableOffset;
+import static org.apache.fluss.server.zk.data.LeaderAndIsr.INITIAL_BUCKET_EPOCH;
+import static org.apache.fluss.server.zk.data.LeaderAndIsr.INITIAL_LEADER_EPOCH;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -417,6 +431,101 @@ class TabletServiceTest extends ReplicaTestBase {
         executor.triggerAll();
         assertThat(find).isCompleted();
         return service;
+    }
+
+    @Test
+    void testDeduplicatingLogTableReadVersionGates() throws Exception {
+        TablePath path = TablePath.of("test_db", "dedup_read_versions");
+        Schema schema = Schema.newBuilder().column("id", DataTypes.INT()).build();
+        long tableId =
+                registerTableInZkClient(
+                        path,
+                        schema,
+                        150008L,
+                        Collections.emptyList(),
+                        Collections.singletonMap(ConfigOptions.TABLE_DEDUP_KEYS.key(), "id"));
+        TableBucket bucket = new TableBucket(tableId, 0);
+        int followerId = TABLET_SERVER_ID + 1;
+        List<Integer> replicas = Arrays.asList(TABLET_SERVER_ID, followerId);
+        makeLeaderAndFollower(
+                Collections.singletonList(
+                        new NotifyLeaderAndIsrData(
+                                PhysicalTablePath.of(path),
+                                bucket,
+                                replicas,
+                                new LeaderAndIsr(
+                                        TABLET_SERVER_ID,
+                                        INITIAL_LEADER_EPOCH,
+                                        replicas,
+                                        Collections.emptyList(),
+                                        INITIAL_COORDINATOR_EPOCH,
+                                        INITIAL_BUCKET_EPOCH),
+                                TEST_ROUTING_BUCKET_COUNT,
+                                0L)));
+
+        TabletService service = createService();
+        assertThat(fetchError(service, tableId, -1, (short) 1))
+                .isEqualTo(Errors.UNSUPPORTED_VERSION);
+        assertThat(fetchError(service, tableId, -1, (short) 2)).isEqualTo(Errors.NONE);
+        assertThat(fetchError(service, tableId, followerId, (short) 1)).isEqualTo(Errors.NONE);
+        assertThatThrownBy(
+                        () ->
+                                service.limitScan(
+                                                new LimitScanRequest()
+                                                        .setTableId(tableId)
+                                                        .setBucketId(0)
+                                                        .setLimit(1))
+                                        .get(10, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(InvalidTableException.class)
+                .hasRootCauseMessage(
+                        "Limit scan is not supported for deduplicating log table " + path + ".");
+    }
+
+    private static Errors fetchError(
+            TabletService service, long tableId, int follower, short version) throws Exception {
+        service.setCurrentSession(
+                new Session(
+                        version,
+                        "CLIENT",
+                        false,
+                        InetAddress.getLoopbackAddress(),
+                        FlussPrincipal.ANONYMOUS));
+        FetchLogRequest request =
+                new FetchLogRequest()
+                        .setFollowerServerId(follower)
+                        .setMaxBytes(1024)
+                        .setMinBytes(0)
+                        .setMaxWaitMs(0);
+        request.addTablesReq()
+                .setTableId(tableId)
+                .setProjectionPushdownEnabled(false)
+                .addBucketsReq()
+                .setBucketId(0)
+                .setFetchOffset(0L)
+                .setMaxFetchBytes(1024);
+        PbFetchLogRespForBucket bucketResp =
+                service.fetchLog(request)
+                        .get(10, TimeUnit.SECONDS)
+                        .getTablesRespAt(0)
+                        .getBucketsRespAt(0);
+        return bucketResp.hasErrorCode() ? Errors.forCode(bucketResp.getErrorCode()) : Errors.NONE;
+    }
+
+    @Test
+    void testProduceLogBackpressureTranslation() {
+        ProduceLogResultForBucket backpressure =
+                new ProduceLogResultForBucket(
+                        SOURCE_BUCKET, new ApiError(Errors.STORAGE_BACKPRESSURE_EXCEPTION, "busy"));
+        assertThat(
+                        TabletService.translateProduceLogResults(
+                                Collections.singletonList(backpressure), (short) 1))
+                .containsExactly(
+                        new ProduceLogResultForBucket(
+                                SOURCE_BUCKET, new ApiError(Errors.KV_STORAGE_EXCEPTION, "busy")));
+        assertThat(
+                        TabletService.translateProduceLogResults(
+                                Collections.singletonList(backpressure), (short) 2))
+                .containsExactly(backpressure);
     }
 
     private TabletService createService() throws Exception {

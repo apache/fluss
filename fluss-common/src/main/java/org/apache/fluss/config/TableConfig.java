@@ -30,6 +30,8 @@ import org.apache.fluss.metadata.MergeEngineType;
 import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.utils.AutoPartitionStrategy;
 
+import javax.annotation.Nullable;
+
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -130,13 +132,18 @@ public class TableConfig {
 
     /** Gets the deduplication key columns in declared order, including partition columns. */
     public List<String> getDedupKeys() {
-        String keys = config.get(ConfigOptions.TABLE_DEDUP_KEYS);
-        if (keys == null) {
+        return parseDedupKeys(config.getOptional(ConfigOptions.TABLE_DEDUP_KEYS).orElse(null));
+    }
+
+    /** Parses deduplication key columns in declared order. */
+    @Internal
+    public static List<String> parseDedupKeys(@Nullable String value) {
+        if (value == null) {
             return Collections.emptyList();
         }
         List<String> parsed = new ArrayList<>();
         Set<String> seen = new HashSet<>();
-        for (String entry : keys.split(",", -1)) {
+        for (String entry : value.split(",", -1)) {
             String column = entry.trim();
             checkArgument(
                     !column.isEmpty(), "table.dedup.keys must not contain blank column names.");

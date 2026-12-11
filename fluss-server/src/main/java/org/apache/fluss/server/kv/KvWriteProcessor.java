@@ -18,7 +18,6 @@
 package org.apache.fluss.server.kv;
 
 import org.apache.fluss.annotation.Internal;
-import org.apache.fluss.bucketing.BucketingFunction;
 import org.apache.fluss.compression.ArrowCompressionInfo;
 import org.apache.fluss.exception.DeletionDisabledException;
 import org.apache.fluss.exception.InvalidTableException;
@@ -32,23 +31,14 @@ import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableBucket;
-import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.record.BinaryValue;
 import org.apache.fluss.record.ChangeType;
-import org.apache.fluss.record.DefaultLogRecordBatch;
 import org.apache.fluss.record.KvRecord;
 import org.apache.fluss.record.KvRecordBatch;
 import org.apache.fluss.record.KvRecordReadContext;
-import org.apache.fluss.record.LogRecord;
-import org.apache.fluss.record.LogRecordBatch;
-import org.apache.fluss.record.LogRecordReadContext;
-import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.row.BinaryRow;
-import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.PaddingRow;
-import org.apache.fluss.row.RowPartitionGetter;
 import org.apache.fluss.row.arrow.ArrowWriterProvider;
-import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.encode.ValueDecoder;
@@ -70,8 +60,6 @@ import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.ByteArrayWrapper;
 import org.apache.fluss.utils.BytesUtils;
-import org.apache.fluss.utils.CloseableIterator;
-import org.apache.fluss.utils.Projection;
 import org.apache.fluss.utils.clock.Clock;
 
 import org.slf4j.Logger;
@@ -83,9 +71,7 @@ import javax.annotation.concurrent.NotThreadSafe;
 import java.nio.ByteBuffer;
 import java.util.Collections;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.List;
-import java.util.Objects;
 import java.util.Set;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -108,7 +94,7 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
  */
 @Internal
 @NotThreadSafe
-public final class KvWriteProcessor implements AutoCloseable {
+public final class KvWriteProcessor {
 
     private static final Logger LOG = LoggerFactory.getLogger(KvWriteProcessor.class);
 
@@ -120,7 +106,6 @@ public final class KvWriteProcessor implements AutoCloseable {
     private final KvFormat kvFormat;
     // defines how to merge rows on the same primary key
     private final RowMerger rowMerger;
-    private final boolean deduplicating;
     // Pre-created DefaultRowMerger for OVERWRITE mode (undo recovery scenarios)
     // This avoids creating a new instance on every putAsLeader call
     private final RowMerger overwriteRowMerger;
@@ -130,14 +115,12 @@ public final class KvWriteProcessor implements AutoCloseable {
     private final ChangelogImage changelogImage;
     private final AutoIncrementManager autoIncrementManager;
     private final KvStateValueEncoder stateValueEncoder;
-    private final KvValueLayout kvValueLayout;
     private final ValueDecoder valueDecoder;
     private final ValueDecoder lakeValueDecoder;
     @Nullable private final RowTtlTimestampProvider rowTtlTimestampProvider;
     private final Clock clock;
     private final boolean skipUnchangedUpsert;
     @Nullable private final SystemKvCodec systemCodec;
-    @Nullable private ArrowDeduplicationContext arrowDeduplicationContext;
 
     /** Creates a KV write processor. */
     public KvWriteProcessor(
@@ -152,13 +135,11 @@ public final class KvWriteProcessor implements AutoCloseable {
             ChangelogImage changelogImage,
             AutoIncrementManager autoIncrementManager,
             KvStateValueEncoder stateValueEncoder,
-            KvValueLayout kvValueLayout,
             ValueDecoder valueDecoder,
             @Nullable RowTtlTimestampProvider rowTtlTimestampProvider,
             Clock clock,
             boolean skipUnchangedUpsert,
-            KvKeyLayout keyLayout,
-            boolean deduplicating) {
+            KvKeyLayout keyLayout) {
         this.systemCodec = keyLayout == KvKeyLayout.NAMESPACED ? new SystemKvCodec() : null;
         this.tableBucket = tableBucket;
         this.logTablet = logTablet;
@@ -166,7 +147,6 @@ public final class KvWriteProcessor implements AutoCloseable {
         this.memorySegmentPool = memorySegmentPool;
         this.logFormat = logTablet.getLogFormat();
         this.kvFormat = kvFormat;
-        this.deduplicating = deduplicating;
         this.rowMerger = rowMerger;
         // Pre-create DefaultRowMerger for OVERWRITE mode to avoid creating new instances
         // on every putAsLeader call. Used for undo recovery scenarios.
@@ -176,7 +156,6 @@ public final class KvWriteProcessor implements AutoCloseable {
         this.changelogImage = changelogImage;
         this.autoIncrementManager = autoIncrementManager;
         this.stateValueEncoder = stateValueEncoder;
-        this.kvValueLayout = kvValueLayout;
         this.valueDecoder = valueDecoder;
         this.lakeValueDecoder = new ValueDecoder(schemaGetter, kvFormat, KvValueLayout.PLAIN);
         this.rowTtlTimestampProvider = rowTtlTimestampProvider;
@@ -194,9 +173,6 @@ public final class KvWriteProcessor implements AutoCloseable {
             @Nullable HistoricalValueLookup historicalValueLookup,
             List<SystemKvCodec.EncodedSystemRecord> systemRecords)
             throws Exception {
-        if (deduplicating) {
-            throw new InvalidTableException("Deduplicating log tables require ProduceLog.");
-        }
         SystemKvCodec codec =
                 systemRecords.isEmpty()
                         ? null
@@ -272,187 +248,6 @@ public final class KvWriteProcessor implements AutoCloseable {
             // deallocate the memory and arrow writer used by the wal builder
             walBuilder.deallocate();
         }
-    }
-
-    /** Filters a ProduceLog batch and appends only its accepted rows. */
-    public LogAppendInfo appendDeduplicatingLog(
-            MemoryLogRecords records,
-            TableInfo tableInfo,
-            int bucketCount,
-            String partitionName,
-            KvStateAccessor stateAccessor)
-            throws Exception {
-        if (!deduplicating || logFormat != LogFormat.ARROW) {
-            throw new InvalidTableException(
-                    "Deduplicating ProduceLog requires an ARROW deduplication table.");
-        }
-        Iterator<LogRecordBatch> batches = records.batches().iterator();
-        if (!batches.hasNext()) {
-            throw new InvalidTableException("ProduceLog requires one complete log batch.");
-        }
-        LogRecordBatch batch = batches.next();
-        if (batch.sizeInBytes() != records.sizeInBytes() || batch.getRecordCount() <= 0) {
-            throw new InvalidTableException("ProduceLog requires one complete log batch.");
-        }
-        if (batch.lastLogOffset() - batch.baseLogOffset() != (long) batch.getRecordCount() - 1) {
-            throw new InvalidTableException(
-                    "ProduceLog batch lastOffsetDelta must match record count.");
-        }
-        batch.ensureValid();
-
-        SchemaInfo latest = schemaGetter.getLatestSchemaInfo();
-        short latestSchemaId = (short) latest.getSchemaId();
-        validateSchemaId(batch.schemaId(), latestSchemaId);
-        if (!(batch instanceof DefaultLogRecordBatch)
-                || !((DefaultLogRecordBatch) batch).isAppendOnly()) {
-            throw new InvalidTableException(
-                    "ProduceLog requires a complete append-only Arrow log batch.");
-        }
-        return appendDeduplicatingArrowLog(
-                records,
-                (DefaultLogRecordBatch) batch,
-                tableInfo,
-                bucketCount,
-                partitionName,
-                stateAccessor);
-    }
-
-    /** Appends Arrow IPC unchanged; no Arrow writer or WAL builder is needed. */
-    private LogAppendInfo appendDeduplicatingArrowLog(
-            MemoryLogRecords records,
-            DefaultLogRecordBatch batch,
-            TableInfo tableInfo,
-            int bucketCount,
-            String partitionName,
-            KvStateAccessor stateAccessor)
-            throws Exception {
-        long startOffset = logTablet.localLogEndOffset();
-        Long commitTimestamp =
-                rowTtlTimestampProvider == null
-                        ? null
-                        : Math.max(logTablet.localMaxTimestamp(), clock.milliseconds());
-        byte[] marker =
-                KvStateValueEncoder.encodePresenceMarker(
-                        kvValueLayout, commitTimestamp == null ? 0L : commitTimestamp);
-        ArrowDeduplicationContext context = getArrowDeduplicationContext(tableInfo);
-        byte[] changeTypes = new byte[batch.getRecordCount()];
-
-        try {
-            int retainedCount =
-                    stageArrowRows(
-                            batch,
-                            context,
-                            bucketCount,
-                            partitionName,
-                            stateAccessor,
-                            startOffset,
-                            marker,
-                            changeTypes);
-            MemoryLogRecords outRecords;
-            if (retainedCount == changeTypes.length) {
-                outRecords = records;
-            } else if (retainedCount == 0) {
-                outRecords =
-                        DefaultLogRecordBatch.emptyRecordBatch(
-                                batch.magic(),
-                                batch.schemaId(),
-                                batch.writerId(),
-                                batch.batchSequence());
-            } else {
-                outRecords = batch.withChangeTypeVector(changeTypes);
-            }
-            return appendStagedRecords(outRecords, commitTimestamp, stateAccessor, startOffset);
-        } catch (Throwable t) {
-            stateAccessor.truncateTo(startOffset, TruncateReason.ERROR);
-            throw t;
-        }
-    }
-
-    /** Stages each retained key at its physical WAL slot, {@code startOffset + rowIndex}. */
-    private int stageArrowRows(
-            DefaultLogRecordBatch batch,
-            ArrowDeduplicationContext context,
-            int bucketCount,
-            String partitionName,
-            KvStateAccessor stateAccessor,
-            long startOffset,
-            byte[] marker,
-            byte[] changeTypes)
-            throws Exception {
-        int rowIndex = 0;
-        int retainedCount = 0;
-        try (CloseableIterator<LogRecord> rows = batch.records(context.readContext)) {
-            while (rows.hasNext()) {
-                LogRecord record = rows.next();
-                validateAppendOnlyRecord(record, rowIndex, changeTypes.length);
-                byte[] encodedKey =
-                        context.validateAndEncodeKey(
-                                record.getRow(),
-                                partitionName,
-                                bucketCount,
-                                tableBucket.getBucket());
-                KvPreWriteBuffer.Key key = stateAccessor.encodeKey(encodedKey, null);
-                if (!stateAccessor.lookupLocal(key).isPresent()) {
-                    stateAccessor.insert(key, marker, startOffset + rowIndex);
-                    changeTypes[rowIndex] = ChangeType.APPEND_ONLY.toByteValue();
-                    retainedCount++;
-                } else {
-                    changeTypes[rowIndex] = ChangeType.DELETE.toByteValue();
-                }
-                rowIndex++;
-            }
-        }
-        validateDecodedRowCount(rowIndex, changeTypes.length);
-        return retainedCount;
-    }
-
-    private ArrowDeduplicationContext getArrowDeduplicationContext(TableInfo tableInfo) {
-        if (arrowDeduplicationContext == null
-                || arrowDeduplicationContext.schemaId != tableInfo.getSchemaId()) {
-            close();
-            arrowDeduplicationContext = new ArrowDeduplicationContext(tableInfo, schemaGetter);
-        }
-        return arrowDeduplicationContext;
-    }
-
-    /** Releases the cached Arrow key reader. */
-    @Override
-    public void close() {
-        if (arrowDeduplicationContext != null) {
-            ArrowDeduplicationContext context = arrowDeduplicationContext;
-            arrowDeduplicationContext = null;
-            context.close();
-        }
-    }
-
-    private static void validateAppendOnlyRecord(LogRecord record, int rowIndex, int recordCount) {
-        if (rowIndex >= recordCount || record.getChangeType() != ChangeType.APPEND_ONLY) {
-            throw new InvalidTableException(
-                    "ProduceLog requires a complete append-only log batch.");
-        }
-    }
-
-    private static void validateDecodedRowCount(int rowCount, int recordCount) {
-        if (rowCount != recordCount) {
-            throw new InvalidTableException(
-                    "Decoded row count does not match the batch record count.");
-        }
-    }
-
-    private LogAppendInfo appendStagedRecords(
-            MemoryLogRecords records,
-            @Nullable Long commitTimestamp,
-            KvStateAccessor stateAccessor,
-            long startOffset)
-            throws Exception {
-        LogAppendInfo appendInfo =
-                commitTimestamp == null
-                        ? logTablet.appendAsLeader(records)
-                        : logTablet.appendAsLeader(records, commitTimestamp);
-        if (appendInfo.duplicated()) {
-            stateAccessor.truncateTo(startOffset, TruncateReason.DUPLICATED);
-        }
-        return appendInfo;
     }
 
     List<SystemKvCodec.EncodedSystemRecord> encodeSystemRecords(List<KvSystemRecord> records) {
@@ -817,67 +612,6 @@ public final class KvWriteProcessor implements AutoCloseable {
                         false);
             default:
                 throw new IllegalArgumentException("Unsupported log format: " + logFormat);
-        }
-    }
-
-    /** Reads only the key buffers, with row access at target-schema field indices. */
-    private static final class ArrowDeduplicationContext implements AutoCloseable {
-        private final int schemaId;
-        private final LogRecordReadContext readContext;
-        private final KeyEncoder keyEncoder;
-        private final KeyEncoder bucketKeyEncoder;
-        private final BucketingFunction bucketingFunction;
-        @Nullable private final RowPartitionGetter partitionGetter;
-
-        private ArrowDeduplicationContext(TableInfo tableInfo, SchemaGetter schemaGetter) {
-            this.schemaId = tableInfo.getSchemaId();
-            RowType rowType = tableInfo.getRowType();
-            this.keyEncoder =
-                    KeyEncoder.ofDedupKeyEncoder(rowType, tableInfo.getPhysicalDedupKeys());
-            this.bucketKeyEncoder =
-                    tableInfo.isDefaultBucketKey()
-                            ? keyEncoder
-                            : KeyEncoder.ofDedupKeyEncoder(rowType, tableInfo.getBucketKeys());
-            this.bucketingFunction = BucketingFunction.of(null);
-            List<String> partitionKeys = tableInfo.getPartitionKeys();
-            this.partitionGetter =
-                    partitionKeys.isEmpty() ? null : new RowPartitionGetter(rowType, partitionKeys);
-            int[] dedupKeyIndexes =
-                    tableInfo.getDedupKeys().stream().mapToInt(rowType::getFieldIndex).toArray();
-            this.readContext =
-                    LogRecordReadContext.createReadContext(
-                            tableInfo,
-                            true,
-                            LogRecordReadContext.SchemaResolution.TARGET,
-                            Projection.of(dedupKeyIndexes),
-                            schemaGetter,
-                            null);
-        }
-
-        private byte[] validateAndEncodeKey(
-                InternalRow row, String partitionName, int bucketCount, int bucketId) {
-            if (partitionGetter != null
-                    && !Objects.equals(partitionName, partitionGetter.getPartition(row))) {
-                throw new InvalidTableException("ProduceLog row does not match its partition.");
-            }
-            byte[] bucketKey = encodeKey(bucketKeyEncoder, row);
-            if (bucketingFunction.bucketing(bucketKey, bucketCount) != bucketId) {
-                throw new InvalidTableException("ProduceLog row does not match its bucket.");
-            }
-            return bucketKeyEncoder == keyEncoder ? bucketKey : encodeKey(keyEncoder, row);
-        }
-
-        private static byte[] encodeKey(KeyEncoder encoder, InternalRow row) {
-            try {
-                return encoder.encodeKey(row);
-            } catch (IllegalArgumentException e) {
-                throw new InvalidTableException(e.getMessage(), e);
-            }
-        }
-
-        @Override
-        public void close() {
-            readContext.close();
         }
     }
 

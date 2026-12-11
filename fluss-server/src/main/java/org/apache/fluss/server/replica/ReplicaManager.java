@@ -55,7 +55,6 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.metrics.MetricNames;
 import org.apache.fluss.metrics.groups.MetricGroup;
 import org.apache.fluss.plugin.PluginManager;
-import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.record.DefaultKvRecordBatch;
 import org.apache.fluss.record.KeyRecordBatch;
 import org.apache.fluss.record.KvRecordBatch;
@@ -198,12 +197,6 @@ public class ReplicaManager implements ServerReconfigurable {
      * safe.
      */
     private static final short PUT_KV_VERSION_WITH_STORAGE_BACKPRESSURE = 2;
-
-    /**
-     * First client read versions that can skip {@link ChangeType#DELETE} entries in deduplicating
-     * Arrow batches.
-     */
-    private static final short FETCH_LOG_DEDUPLICATION_MIN_VERSION = 2;
 
     private final Configuration conf;
     private final Scheduler scheduler;
@@ -1722,9 +1715,6 @@ public class ReplicaManager implements ServerReconfigurable {
                 tableMetrics.incLogBytesIn(appendInfo.validBytes());
                 tableMetrics.incLogMessageIn(appendInfo.numMessages());
             } catch (Exception e) {
-                if (e instanceof StorageBackpressureException && tableMetrics != null) {
-                    tableMetrics.incKvBackpressureRejectedRequests();
-                }
                 if (isUnexpectedException(e)) {
                     LOG.error("Error append records to local log on replica {}", tb, e);
                     // NOTE: Failed produce requests metric is not incremented for known exceptions
@@ -1755,8 +1745,8 @@ public class ReplicaManager implements ServerReconfigurable {
             try {
                 LOG.trace("Put records to local kv tablet for table bucket {}", tb);
                 Replica replica = getReplicaOrException(tb);
-                if (replica.getTableInfo().hasDedupKeys()) {
-                    throw new InvalidTableException("Deduplicating log tables require ProduceLog.");
+                if (!replica.getTableInfo().hasPrimaryKey()) {
+                    throw new InvalidTableException("PutKv requires a primary key table.");
                 }
                 validateClientVersionForPkTable(apiVersion, replica.getTableInfo());
                 tableMetrics = replica.tableMetrics();
@@ -1896,16 +1886,6 @@ public class ReplicaManager implements ServerReconfigurable {
             int adjustedMaxBytes = Math.min(limitBytes, fetchReqInfo.getMaxBytes());
             try {
                 replica = getReplicaOrException(tb);
-                if (!isFromFollower
-                        && replica.getTableInfo().hasDedupKeys()
-                        && fetchParams.apiVersion() < FETCH_LOG_DEDUPLICATION_MIN_VERSION) {
-                    throw new UnsupportedVersionException(
-                            String.format(
-                                    "Reading deduplicating log table %s requires FETCH_LOG version %d or higher, but got version %d.",
-                                    replica.getTablePath(),
-                                    FETCH_LOG_DEDUPLICATION_MIN_VERSION,
-                                    fetchParams.apiVersion()));
-                }
                 if (!isFromFollower
                         && replica.getTableInfo().getTableConfig().getKvKeyLayout()
                                 == KvKeyLayout.NAMESPACED) {

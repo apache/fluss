@@ -24,6 +24,7 @@ import org.apache.fluss.client.table.getter.PartitionGetter;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.flink.row.RowWithOp;
 import org.apache.fluss.flink.sink.ChannelComputer;
+import org.apache.fluss.flink.sink.FlinkRowDataChannelComputer;
 import org.apache.fluss.flink.sink.serializer.FlussSerializationSchema;
 import org.apache.fluss.flink.sink.serializer.SerializerInitContextImpl;
 import org.apache.fluss.metadata.DataLakeFormat;
@@ -80,23 +81,6 @@ public class StatisticsOrRecordChannelComputer<InputT>
             List<String> partitionKeys,
             int bucketNum,
             @Nullable DataLakeFormat lakeFormat,
-            FlussSerializationSchema<InputT> serializationSchema) {
-        this(
-                flussRowType,
-                bucketKeys,
-                partitionKeys,
-                bucketNum,
-                lakeFormat,
-                serializationSchema,
-                false);
-    }
-
-    public StatisticsOrRecordChannelComputer(
-            RowType flussRowType,
-            List<String> bucketKeys,
-            List<String> partitionKeys,
-            int bucketNum,
-            @Nullable DataLakeFormat lakeFormat,
             FlussSerializationSchema<InputT> serializationSchema,
             boolean nullableBucketKey) {
         checkArgument(
@@ -117,9 +101,8 @@ public class StatisticsOrRecordChannelComputer<InputT>
         this.downstreamNumChannels = numChannels;
         this.bucketingFunction = BucketingFunction.of(lakeFormat);
         this.bucketKeyEncoder =
-                nullableBucketKey
-                        ? KeyEncoder.ofDedupKeyEncoder(flussRowType, bucketKeys)
-                        : KeyEncoder.ofBucketKeyEncoder(flussRowType, bucketKeys, lakeFormat);
+                FlinkRowDataChannelComputer.createBucketKeyEncoder(
+                        flussRowType, bucketKeys, lakeFormat, nullableBucketKey);
         this.partitionGetter = new PartitionGetter(flussRowType, partitionKeys);
         try {
             this.serializationSchema.open(new SerializerInitContextImpl(flussRowType, false));

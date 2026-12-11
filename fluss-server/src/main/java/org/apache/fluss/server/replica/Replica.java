@@ -946,9 +946,7 @@ public final class Replica {
                     logManager.initializeEmptyLocalTail(tableBucket, restoreStartOffset);
                 }
                 rowCount =
-                        supportsExactRowCount(tableConfig) && !getTableInfo().hasDedupKeys()
-                                ? completedSnapshot.getRowCount()
-                                : null;
+                        supportsExactRowCount(tableConfig) ? completedSnapshot.getRowCount() : null;
                 // currently, we only support one auto-increment column.
                 autoIncIDRange = completedSnapshot.getFirstAutoIncIDRange();
             } else {
@@ -972,11 +970,7 @@ public final class Replica {
                                 this::onKvFlushComplete);
 
                 rowCount =
-                        !isHistoricalPartition()
-                                        && !getTableInfo().hasDedupKeys()
-                                        && supportsExactRowCount(tableConfig)
-                                ? 0L
-                                : null;
+                        !isHistoricalPartition() && supportsExactRowCount(tableConfig) ? 0L : null;
                 // TODO: it is possible that this is a recovered kv tablet without kv snapshot but
                 //  with changelogs, in this case, the kv tablet should also have the
                 //  autoIncIDRange, we may need to get it from the changelog in the future.
@@ -1283,7 +1277,7 @@ public final class Replica {
                                         tableBucket, localTabletServerId));
                     }
                     TableInfo tableInfo = getTableInfo();
-                    if (isKvTable() && !tableInfo.hasDedupKeys()) {
+                    if (tableInfo.hasPrimaryKey()) {
                         throw new InvalidPartitionException(
                                 "Produce-log request must not target a primary-key table.");
                     }
@@ -2014,6 +2008,7 @@ public final class Replica {
 
     private static boolean supportsExactRowCount(TableConfig tableConfig) {
         return tableConfig.getChangelogImage() != ChangelogImage.WAL
+                && !tableConfig.hasDedupKeys()
                 && !tableConfig.getKvTTL().isPresent();
     }
 

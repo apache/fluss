@@ -72,15 +72,6 @@ public class BucketBalanceChannelComputer<InputT> implements ChannelComputer<Inp
             List<String> bucketKeys,
             @Nullable DataLakeFormat lakeFormat,
             int numBucket,
-            FlussSerializationSchema<InputT> serializationSchema) {
-        this(flussRowType, bucketKeys, lakeFormat, numBucket, serializationSchema, false);
-    }
-
-    public BucketBalanceChannelComputer(
-            RowType flussRowType,
-            List<String> bucketKeys,
-            @Nullable DataLakeFormat lakeFormat,
-            int numBucket,
             FlussSerializationSchema<InputT> serializationSchema,
             boolean nullableBucketKey) {
         this.flussRowType = flussRowType;
@@ -95,9 +86,8 @@ public class BucketBalanceChannelComputer<InputT> implements ChannelComputer<Inp
     public void setup(int numChannels) {
         this.numChannels = numChannels;
         KeyEncoder bucketKeyEncoder =
-                nullableBucketKey
-                        ? KeyEncoder.ofDedupKeyEncoder(flussRowType, bucketKeys)
-                        : KeyEncoder.ofBucketKeyEncoder(flussRowType, bucketKeys, lakeFormat);
+                FlinkRowDataChannelComputer.createBucketKeyEncoder(
+                        flussRowType, bucketKeys, lakeFormat, nullableBucketKey);
         this.bucketBalanceRouter =
                 new BucketBalanceRouter(
                         bucketKeyEncoder, null, BucketingFunction.of(lakeFormat), numBucket);

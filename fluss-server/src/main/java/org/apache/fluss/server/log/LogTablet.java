@@ -500,18 +500,12 @@ public final class LogTablet {
      * Leader Epochs.
      */
     public LogAppendInfo appendAsLeader(MemoryLogRecords records) throws Exception {
-        return append(records, true, null);
-    }
-
-    /** Appends a leader batch with the timestamp already used for its KV state. */
-    public LogAppendInfo appendAsLeader(MemoryLogRecords records, long commitTimestamp)
-            throws Exception {
-        return append(records, true, commitTimestamp);
+        return append(records, true);
     }
 
     /** Append this message set to the active segment of the local log without assigning offsets. */
     public LogAppendInfo appendAsFollower(MemoryLogRecords records) throws Exception {
-        return append(records, false, null);
+        return append(records, false);
     }
 
     /** Read messages from the local log without projection or filter. */
@@ -928,8 +922,7 @@ public final class LogTablet {
      * if the appendAsLeader=false flag is passed we will only check that the existing offsets are
      * valid.
      */
-    private LogAppendInfo append(
-            MemoryLogRecords records, boolean appendAsLeader, @Nullable Long commitTimestamp)
+    private LogAppendInfo append(MemoryLogRecords records, boolean appendAsLeader)
             throws Exception {
         LogAppendInfo appendInfo = analyzeAndValidateRecords(records);
 
@@ -948,13 +941,11 @@ public final class LogTablet {
                 // assign offsets to the message set.
                 appendInfo.setFirstOffset(offset);
 
-                long maxTimestamp = localLog.getLocalMaxTimestamp();
-                long timestamp =
-                        commitTimestamp == null
-                                ? Math.max(maxTimestamp, clock.milliseconds())
-                                : commitTimestamp;
-                checkState(timestamp >= maxTimestamp, "Leader commit timestamp must be monotonic.");
-                AssignResult result = assignOffsetAndTimestamp(validRecords, offset, timestamp);
+                AssignResult result =
+                        assignOffsetAndTimestamp(
+                                validRecords,
+                                offset,
+                                Math.max(localLog.getLocalMaxTimestamp(), clock.milliseconds()));
                 appendInfo.setLastOffset(result.lastOffset);
                 appendInfo.setMaxTimestamp(result.maxTimestamp);
                 appendInfo.setStartOffsetOfMaxTimestamp(result.startOffsetOfMaxTimestampMs);

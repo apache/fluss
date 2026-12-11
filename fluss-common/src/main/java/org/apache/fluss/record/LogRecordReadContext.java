@@ -176,6 +176,28 @@ public class LogRecordReadContext
     //  Internal factory methods
     // -------------------------------------------------------------------------
 
+    /** Creates a local Arrow reader that owns the supplied allocator. */
+    @Internal
+    public static LogRecordReadContext createArrowReadContext(
+            TableInfo tableInfo,
+            @Nullable Projection projection,
+            SchemaGetter schemaGetter,
+            BufferAllocator bufferAllocator) {
+        RowType rowType = tableInfo.getRowType();
+        int[] fields =
+                projection == null
+                        ? IntStream.range(0, rowType.getFieldCount()).toArray()
+                        : projection.getProjection();
+        return new LogRecordReadContext(
+                tableInfo.getTableId(),
+                LogFormat.ARROW,
+                new ReadTarget(tableInfo.getSchemaId(), rowType, fields, LogFormat.ARROW),
+                bufferAllocator,
+                false,
+                schemaGetter,
+                tableInfo.hasDedupKeys());
+    }
+
     private static LogRecordReadContext createArrowReadContext(
             long tableId,
             @Nullable ReadTarget target,
@@ -299,12 +321,6 @@ public class LogRecordReadContext
     //  ReadContext interface methods
     // -------------------------------------------------------------------------
 
-    /** Returns whether this context reads a deduplicating log table. */
-    @Internal
-    public boolean isDeduplicating() {
-        return deduplicating;
-    }
-
     @Override
     public LogFormat getLogFormat() {
         return logFormat;
@@ -348,6 +364,12 @@ public class LogRecordReadContext
     /** Whether the projection is push downed to the server side and the returned data is pruned. */
     public boolean isProjectionPushDowned() {
         return projectionPushDowned;
+    }
+
+    /** Returns whether this context reads a deduplicating log table. */
+    @Internal
+    public boolean isDeduplicating() {
+        return deduplicating;
     }
 
     /** Get the schema getter. */

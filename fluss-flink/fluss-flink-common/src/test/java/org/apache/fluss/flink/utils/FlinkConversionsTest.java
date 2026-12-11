@@ -53,29 +53,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-import static org.apache.flink.table.api.DataTypes.ARRAY;
-import static org.apache.flink.table.api.DataTypes.BIGINT;
-import static org.apache.flink.table.api.DataTypes.BINARY;
-import static org.apache.flink.table.api.DataTypes.BOOLEAN;
-import static org.apache.flink.table.api.DataTypes.BYTES;
-import static org.apache.flink.table.api.DataTypes.CHAR;
-import static org.apache.flink.table.api.DataTypes.DATE;
-import static org.apache.flink.table.api.DataTypes.DECIMAL;
-import static org.apache.flink.table.api.DataTypes.DOUBLE;
-import static org.apache.flink.table.api.DataTypes.FIELD;
-import static org.apache.flink.table.api.DataTypes.FLOAT;
-import static org.apache.flink.table.api.DataTypes.INT;
-import static org.apache.flink.table.api.DataTypes.MAP;
-import static org.apache.flink.table.api.DataTypes.ROW;
-import static org.apache.flink.table.api.DataTypes.SMALLINT;
-import static org.apache.flink.table.api.DataTypes.STRING;
-import static org.apache.flink.table.api.DataTypes.TIME;
-import static org.apache.flink.table.api.DataTypes.TIMESTAMP;
-import static org.apache.flink.table.api.DataTypes.TIMESTAMP_LTZ;
-import static org.apache.flink.table.api.DataTypes.TINYINT;
 import static org.apache.flink.table.api.DataTypes.VARBINARY;
 import static org.apache.flink.table.api.DataTypes.VARCHAR;
-import static org.apache.flink.table.catalog.TableChange.set;
 import static org.apache.fluss.flink.FlinkConnectorOptions.BUCKET_KEY;
 import static org.apache.fluss.flink.FlinkConnectorOptions.BUCKET_NUMBER;
 import static org.apache.fluss.flink.FlinkConnectorOptions.MATERIALIZED_TABLE_DEFINITION_QUERY;
@@ -89,6 +68,7 @@ import static org.apache.fluss.flink.FlinkConnectorOptions.MATERIALIZED_TABLE_RE
 import static org.apache.fluss.flink.utils.CatalogTableTestUtils.addOptions;
 import static org.apache.fluss.flink.utils.CatalogTableTestUtils.checkEqualsIgnoreSchema;
 import static org.apache.fluss.record.TestData.DEFAULT_REMOTE_DATA_DIR;
+import static org.apache.fluss.types.DataTypes.FIELD;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -96,88 +76,72 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 public class FlinkConversionsTest {
 
     @Test
-    void testDeduplicationKeyRoundTripRemainsLogTable() {
+    void testDeduplicationKeyConversion() {
         Map<String, String> options = new HashMap<>();
         options.put(ConfigOptions.TABLE_DEDUP_KEYS.key(), "id");
         options.put(ConfigOptions.TABLE_DEDUP_TTL.key(), "24 h");
-        ResolvedSchema resolvedSchema =
-                ResolvedSchema.of(
-                        Column.physical("id", BIGINT().notNull()),
-                        Column.physical("payload", STRING()));
-        CatalogTable catalogTable =
-                CatalogTable.of(
-                        Schema.newBuilder().fromResolvedSchema(resolvedSchema).build(),
-                        null,
-                        Collections.emptyList(),
-                        options);
-        TableDescriptor descriptor =
-                FlinkConversions.toFlussTable(
-                        new ResolvedCatalogTable(catalogTable, resolvedSchema));
-
-        assertThat(descriptor.hasPrimaryKey()).isFalse();
-        assertThat(descriptor.getDedupKeys()).containsExactly("id");
-        assertThat(descriptor.getBucketKeys()).containsExactly("id");
-        assertThat(descriptor.getProperties())
-                .containsEntry(ConfigOptions.TABLE_DEDUP_KEYS.key(), "id");
-        assertThat(descriptor.getCustomProperties())
-                .doesNotContainKey(ConfigOptions.TABLE_DEDUP_KEYS.key());
-        assertThat(descriptor.getProperties())
-                .containsEntry(ConfigOptions.TABLE_DEDUP_TTL.key(), "24 h");
-        TableInfo tableInfo =
-                TableInfo.of(
-                        TablePath.of("db", "events"),
-                        1L,
-                        1,
-                        descriptor.withBucketCount(4),
-                        DEFAULT_REMOTE_DATA_DIR,
-                        0L,
-                        0L);
-        CatalogTable restored = (CatalogTable) FlinkConversions.toFlinkTable(tableInfo);
-        assertThat(restored.getOptions()).containsEntry(ConfigOptions.TABLE_DEDUP_KEYS.key(), "id");
-        assertThat(restored.getOptions())
-                .containsEntry(ConfigOptions.TABLE_DEDUP_TTL.key(), "24 h");
-        assertThat(new TestSchemaResolver().resolve(restored.getUnresolvedSchema()).getPrimaryKey())
-                .isEmpty();
-    }
-
-    @Test
-    void testDeduplicationPreservesNullablePhysicalColumn() {
-        ResolvedSchema schema = ResolvedSchema.of(Column.physical("id", BIGINT()));
-        TableDescriptor descriptor = FlinkConversions.toFlussTable(deduplicatingTable(schema));
-        assertThat(descriptor.getDedupKeys()).containsExactly("id");
-        assertThat(descriptor.getSchema().getColumn("id").getDataType().isNullable()).isTrue();
-    }
-
-    @Test
-    void testDeduplicationRejectsComputedColumn() {
-        ResolvedSchema schema =
-                ResolvedSchema.of(
-                        Column.physical("source_id", BIGINT()),
-                        Column.computed(
-                                "id", new ResolvedExpressionMock(BIGINT(), () -> "source_id")));
-        assertThatThrownBy(() -> FlinkConversions.toFlussTable(deduplicatingTable(schema)))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessage("Deduplication key column 'id' does not exist in the schema.");
-    }
-
-    private static ResolvedCatalogTable deduplicatingTable(ResolvedSchema schema) {
-        CatalogTable catalogTable =
+        org.apache.flink.table.types.DataType idType =
+                org.apache.flink.table.api.DataTypes.BIGINT();
+        ResolvedSchema schema = ResolvedSchema.of(Column.physical("id", idType));
+        CatalogTable catalog =
                 CatalogTable.of(
                         Schema.newBuilder().fromResolvedSchema(schema).build(),
                         null,
                         Collections.emptyList(),
-                        Collections.singletonMap(ConfigOptions.TABLE_DEDUP_KEYS.key(), "id"));
-        return new ResolvedCatalogTable(catalogTable, schema);
+                        options);
+        TableDescriptor descriptor =
+                FlinkConversions.toFlussTable(new ResolvedCatalogTable(catalog, schema));
+        assertThat(descriptor.hasPrimaryKey()).isFalse();
+        assertThat(descriptor.getDedupKeys()).containsExactly("id");
+        assertThat(descriptor.getBucketKeys()).containsExactly("id");
+        assertThat(descriptor.getProperties()).containsAllEntriesOf(options);
+        assertThat(descriptor.getCustomProperties())
+                .doesNotContainKeys(
+                        ConfigOptions.TABLE_DEDUP_KEYS.key(), ConfigOptions.TABLE_DEDUP_TTL.key());
+        assertThat(descriptor.getSchema().getColumn("id").getDataType().isNullable()).isTrue();
+        CatalogTable restored =
+                (CatalogTable)
+                        FlinkConversions.toFlinkTable(
+                                TableInfo.of(
+                                        TablePath.of("db", "events"),
+                                        1L,
+                                        1,
+                                        descriptor.withBucketCount(4),
+                                        DEFAULT_REMOTE_DATA_DIR,
+                                        0L,
+                                        0L));
+        assertThat(restored.getOptions()).containsAllEntriesOf(options);
+        assertThat(new TestSchemaResolver().resolve(restored.getUnresolvedSchema()).getPrimaryKey())
+                .isEmpty();
+        ResolvedSchema computed =
+                ResolvedSchema.of(
+                        Column.physical("source_id", idType),
+                        Column.computed(
+                                "id", new ResolvedExpressionMock(idType, () -> "source_id")));
+        assertThatThrownBy(
+                        () ->
+                                FlinkConversions.toFlussTable(
+                                        new ResolvedCatalogTable(catalog, computed)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Deduplication key column 'id' does not exist in the schema.");
     }
 
     @Test
     void testConvertBucketCountChange() {
-        assertThat(FlinkConversions.toFlussTableChanges(set(BUCKET_NUMBER.key(), "8")))
+        assertThat(
+                        FlinkConversions.toFlussTableChanges(
+                                org.apache.flink.table.catalog.TableChange.set(
+                                        BUCKET_NUMBER.key(), "8")))
                 .containsExactly(TableChange.modifyBucketCount(8));
-        assertThat(FlinkConversions.toFlussTableChanges(set("key", "value")))
+        assertThat(
+                        FlinkConversions.toFlussTableChanges(
+                                org.apache.flink.table.catalog.TableChange.set("key", "value")))
                 .containsExactly(TableChange.set("key", "value"));
         assertThatThrownBy(
-                        () -> FlinkConversions.toFlussTableChanges(set(BUCKET_NUMBER.key(), "0")))
+                        () ->
+                                FlinkConversions.toFlussTableChanges(
+                                        org.apache.flink.table.catalog.TableChange.set(
+                                                BUCKET_NUMBER.key(), "0")))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Bucket count must be positive");
     }
@@ -206,31 +170,39 @@ public class FlinkConversionsTest {
                         DataTypes.ARRAY(DataTypes.STRING()),
                         DataTypes.MAP(DataTypes.INT(), DataTypes.STRING()),
                         DataTypes.ROW(
-                                DataTypes.FIELD("a", DataTypes.STRING().copy(false)),
-                                DataTypes.FIELD("b", DataTypes.INT())));
+                                FIELD("a", DataTypes.STRING().copy(false)),
+                                FIELD("b", DataTypes.INT())));
 
         // flink types
         List<org.apache.flink.table.types.DataType> flinkTypes =
                 Arrays.asList(
-                        BOOLEAN().notNull(),
-                        TINYINT().notNull(),
-                        SMALLINT(),
-                        INT(),
-                        BIGINT(),
-                        FLOAT(),
-                        DOUBLE(),
-                        CHAR(1),
-                        STRING(),
-                        DECIMAL(10, 2),
-                        BINARY(10),
-                        BYTES(),
-                        DATE(),
-                        TIME(),
-                        TIMESTAMP(),
-                        TIMESTAMP_LTZ(),
-                        ARRAY(STRING()),
-                        MAP(INT().notNull(), STRING()),
-                        ROW(FIELD("a", STRING().notNull()), FIELD("b", INT())));
+                        org.apache.flink.table.api.DataTypes.BOOLEAN().notNull(),
+                        org.apache.flink.table.api.DataTypes.TINYINT().notNull(),
+                        org.apache.flink.table.api.DataTypes.SMALLINT(),
+                        org.apache.flink.table.api.DataTypes.INT(),
+                        org.apache.flink.table.api.DataTypes.BIGINT(),
+                        org.apache.flink.table.api.DataTypes.FLOAT(),
+                        org.apache.flink.table.api.DataTypes.DOUBLE(),
+                        org.apache.flink.table.api.DataTypes.CHAR(1),
+                        org.apache.flink.table.api.DataTypes.STRING(),
+                        org.apache.flink.table.api.DataTypes.DECIMAL(10, 2),
+                        org.apache.flink.table.api.DataTypes.BINARY(10),
+                        org.apache.flink.table.api.DataTypes.BYTES(),
+                        org.apache.flink.table.api.DataTypes.DATE(),
+                        org.apache.flink.table.api.DataTypes.TIME(),
+                        org.apache.flink.table.api.DataTypes.TIMESTAMP(),
+                        org.apache.flink.table.api.DataTypes.TIMESTAMP_LTZ(),
+                        org.apache.flink.table.api.DataTypes.ARRAY(
+                                org.apache.flink.table.api.DataTypes.STRING()),
+                        org.apache.flink.table.api.DataTypes.MAP(
+                                org.apache.flink.table.api.DataTypes.INT().notNull(),
+                                org.apache.flink.table.api.DataTypes.STRING()),
+                        org.apache.flink.table.api.DataTypes.ROW(
+                                org.apache.flink.table.api.DataTypes.FIELD(
+                                        "a",
+                                        org.apache.flink.table.api.DataTypes.STRING().notNull()),
+                                org.apache.flink.table.api.DataTypes.FIELD(
+                                        "b", org.apache.flink.table.api.DataTypes.INT())));
 
         // test from fluss types to flink types
         List<org.apache.flink.table.types.DataType> actualFlinkTypes = new ArrayList<>();
@@ -267,26 +239,48 @@ public class FlinkConversionsTest {
     void testTableConversion() {
         // test convert flink table to fluss table
         ResolvedExpression computeColExpr =
-                new ResolvedExpressionMock(TIMESTAMP(3), () -> "orig_ts");
+                new ResolvedExpressionMock(
+                        org.apache.flink.table.api.DataTypes.TIMESTAMP(3), () -> "orig_ts");
         ResolvedExpression watermarkExpr =
-                new ResolvedExpressionMock(TIMESTAMP(3), () -> "orig_ts");
+                new ResolvedExpressionMock(
+                        org.apache.flink.table.api.DataTypes.TIMESTAMP(3), () -> "orig_ts");
         ResolvedSchema schema =
                 new ResolvedSchema(
                         Arrays.asList(
-                                Column.physical("order_id", STRING().notNull()),
+                                Column.physical(
+                                        "order_id",
+                                        org.apache.flink.table.api.DataTypes.STRING().notNull()),
                                 Column.physical(
                                         "item",
-                                        ROW(
-                                                FIELD("item_id", STRING()),
-                                                FIELD("item_price", STRING()),
-                                                FIELD(
+                                        org.apache.flink.table.api.DataTypes.ROW(
+                                                org.apache.flink.table.api.DataTypes.FIELD(
+                                                        "item_id",
+                                                        org.apache.flink.table.api.DataTypes
+                                                                .STRING()),
+                                                org.apache.flink.table.api.DataTypes.FIELD(
+                                                        "item_price",
+                                                        org.apache.flink.table.api.DataTypes
+                                                                .STRING()),
+                                                org.apache.flink.table.api.DataTypes.FIELD(
                                                         "item_details",
-                                                        ROW(
-                                                                FIELD("category", STRING()),
-                                                                FIELD(
-                                                                        "specifications",
-                                                                        STRING()))))),
-                                Column.physical("orig_ts", TIMESTAMP()),
+                                                        org.apache.flink.table.api.DataTypes.ROW(
+                                                                org.apache.flink.table.api.DataTypes
+                                                                        .FIELD(
+                                                                                "category",
+                                                                                org.apache.flink
+                                                                                        .table.api
+                                                                                        .DataTypes
+                                                                                        .STRING()),
+                                                                org.apache.flink.table.api.DataTypes
+                                                                        .FIELD(
+                                                                                "specifications",
+                                                                                org.apache.flink
+                                                                                        .table.api
+                                                                                        .DataTypes
+                                                                                        .STRING()))))),
+                                Column.physical(
+                                        "orig_ts",
+                                        org.apache.flink.table.api.DataTypes.TIMESTAMP()),
                                 Column.computed("compute_ts", computeColExpr)),
                         Collections.singletonList(WatermarkSpec.of("orig_ts", watermarkExpr)),
                         UniqueConstraint.primaryKey(
@@ -327,13 +321,13 @@ public class FlinkConversionsTest {
         RowType rowType = (RowType) column.getDataType();
         assertThat(rowType.getFields())
                 .containsExactly(
-                        DataTypes.FIELD("item_id", DataTypes.STRING(), 2),
-                        DataTypes.FIELD("item_price", DataTypes.STRING(), 3),
-                        DataTypes.FIELD(
+                        FIELD("item_id", DataTypes.STRING(), 2),
+                        FIELD("item_price", DataTypes.STRING(), 3),
+                        FIELD(
                                 "item_details",
                                 DataTypes.ROW(
-                                        DataTypes.FIELD("category", DataTypes.STRING(), 5),
-                                        DataTypes.FIELD("specifications", DataTypes.STRING(), 6)),
+                                        FIELD("category", DataTypes.STRING(), 5),
+                                        FIELD("specifications", DataTypes.STRING(), 6)),
                                 4));
 
         // test convert fluss table to flink table
@@ -378,7 +372,10 @@ public class FlinkConversionsTest {
 
         ResolvedSchema schema =
                 new ResolvedSchema(
-                        Collections.singletonList(Column.physical("order_id", STRING().notNull())),
+                        Collections.singletonList(
+                                Column.physical(
+                                        "order_id",
+                                        org.apache.flink.table.api.DataTypes.STRING().notNull())),
                         Collections.emptyList(),
                         null);
         CatalogTable flinkTable =
@@ -410,7 +407,10 @@ public class FlinkConversionsTest {
 
         ResolvedSchema schema =
                 new ResolvedSchema(
-                        Collections.singletonList(Column.physical("order_id", STRING().notNull())),
+                        Collections.singletonList(
+                                Column.physical(
+                                        "order_id",
+                                        org.apache.flink.table.api.DataTypes.STRING().notNull())),
                         Collections.emptyList(),
                         null);
         CatalogTable flinkTable =
@@ -529,8 +529,12 @@ public class FlinkConversionsTest {
         ResolvedSchema schema =
                 new ResolvedSchema(
                         Arrays.asList(
-                                Column.physical("order_id", STRING().notNull()),
-                                Column.physical("orig_ts", TIMESTAMP())),
+                                Column.physical(
+                                        "order_id",
+                                        org.apache.flink.table.api.DataTypes.STRING().notNull()),
+                                Column.physical(
+                                        "orig_ts",
+                                        org.apache.flink.table.api.DataTypes.TIMESTAMP())),
                         Collections.emptyList(),
                         UniqueConstraint.primaryKey(
                                 "PK_order_id", Collections.singletonList("order_id")));
@@ -611,9 +615,12 @@ public class FlinkConversionsTest {
         ResolvedSchema schema =
                 new ResolvedSchema(
                         Arrays.asList(
-                                Column.physical("id", INT().notNull()),
-                                Column.physical("sum_val", INT()),
-                                Column.physical("tags", STRING())),
+                                Column.physical(
+                                        "id", org.apache.flink.table.api.DataTypes.INT().notNull()),
+                                Column.physical(
+                                        "sum_val", org.apache.flink.table.api.DataTypes.INT()),
+                                Column.physical(
+                                        "tags", org.apache.flink.table.api.DataTypes.STRING())),
                         Collections.emptyList(),
                         UniqueConstraint.primaryKey("PK_id", Collections.singletonList("id")));
 
@@ -689,7 +696,7 @@ public class FlinkConversionsTest {
 
         org.apache.fluss.metadata.Schema flussSchema =
                 org.apache.fluss.metadata.Schema.newBuilder()
-                        .column("order_id", DataTypes.STRING())
+                        .column("order_id", org.apache.fluss.types.DataTypes.STRING())
                         .build();
         TableDescriptor flussDescriptor =
                 TableDescriptor.builder()
@@ -741,8 +748,12 @@ public class FlinkConversionsTest {
         ResolvedSchema resolvedSchema =
                 new ResolvedSchema(
                         Arrays.asList(
-                                Column.physical("order_id", STRING().notNull()),
-                                Column.physical("orig_ts", TIMESTAMP())),
+                                Column.physical(
+                                        "order_id",
+                                        org.apache.flink.table.api.DataTypes.STRING().notNull()),
+                                Column.physical(
+                                        "orig_ts",
+                                        org.apache.flink.table.api.DataTypes.TIMESTAMP())),
                         Collections.emptyList(),
                         UniqueConstraint.primaryKey(
                                 "PK_order_id", Collections.singletonList("order_id")));

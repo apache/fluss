@@ -354,6 +354,9 @@ class MultiTableWriterImpl implements MultiTableWriter {
             RowType rowType = tableInfo.getRowType();
             if (tableInfo.getBucketKeys().isEmpty()) {
                 this.logBucketKeyEncoder = null;
+            } else if (tableInfo.hasDedupKeys()) {
+                this.logBucketKeyEncoder =
+                        KeyEncoder.ofDedupKeyEncoder(rowType, tableInfo.getBucketKeys());
             } else {
                 this.logBucketKeyEncoder =
                         KeyEncoder.ofBucketKeyEncoder(

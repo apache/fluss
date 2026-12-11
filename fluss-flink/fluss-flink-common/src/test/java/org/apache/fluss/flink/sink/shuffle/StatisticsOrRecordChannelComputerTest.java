@@ -189,7 +189,8 @@ class StatisticsOrRecordChannelComputerTest {
                         partitionKeys,
                         bucketNum,
                         null,
-                        serializationSchema);
+                        serializationSchema,
+                        false);
         channelComputer.setup(downstreamParallelism);
         channelComputer.setRandom(new MockRandom());
         return channelComputer;

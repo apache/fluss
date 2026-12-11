@@ -61,6 +61,12 @@ public class LogRecordBatchStatisticsTestUtils {
      */
     public static MemoryLogRecords createLogRecordsWithStatistics(
             List<Object[]> data, RowType rowType, long baseOffset, int schemaId) throws Exception {
+        return createLogRecordsWithStatistics(data, rowType, baseOffset, schemaId, false);
+    }
+
+    static MemoryLogRecords createLogRecordsWithStatistics(
+            List<Object[]> data, RowType rowType, long baseOffset, int schemaId, boolean appendOnly)
+            throws Exception {
 
         try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);
                 ArrowWriterPool writerPool = new ArrowWriterPool(allocator)) {
@@ -74,14 +80,19 @@ public class LogRecordBatchStatisticsTestUtils {
                     new LogRecordBatchStatisticsCollector(
                             writer.getSchema(), createAllColumnsStatsMapping(writer.getSchema()));
 
+            ManagedPagedOutputView output =
+                    new ManagedPagedOutputView(new TestingMemorySegmentPool(10 * 1024));
             MemoryLogRecordsArrowBuilder builder =
-                    MemoryLogRecordsArrowBuilder.builder(
-                            baseOffset,
-                            LOG_MAGIC_VALUE_V2,
-                            schemaId,
-                            writer,
-                            new ManagedPagedOutputView(new TestingMemorySegmentPool(10 * 1024)),
-                            statisticsCollector);
+                    appendOnly
+                            ? MemoryLogRecordsArrowBuilder.builder(
+                                    schemaId, writer, output, true, statisticsCollector)
+                            : MemoryLogRecordsArrowBuilder.builder(
+                                    baseOffset,
+                                    LOG_MAGIC_VALUE_V2,
+                                    schemaId,
+                                    writer,
+                                    output,
+                                    statisticsCollector);
 
             // Convert data to InternalRow and add to builder
             List<InternalRow> rows =
