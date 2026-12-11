@@ -29,6 +29,7 @@ import org.apache.fluss.utils.CloseableIterator;
 import org.apache.fluss.utils.CloseableRegistry;
 import org.apache.fluss.utils.FileUtils;
 import org.apache.fluss.utils.IOUtils;
+import org.apache.fluss.utils.concurrent.ExecutorThreadFactory;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -42,7 +43,8 @@ import java.nio.file.Paths;
 import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.Condition;
@@ -68,6 +70,7 @@ import static org.apache.fluss.utils.concurrent.LockUtils.inLock;
 public class KvSnapshotBatchScanner implements BatchScanner {
 
     private static final Logger LOG = LoggerFactory.getLogger(KvSnapshotBatchScanner.class);
+    private static final long INIT_SHUTDOWN_TIMEOUT_SECONDS = 1;
 
     public static final CloseableIterator<InternalRow> NO_DATA_AVAILABLE =
             CloseableIterator.emptyIterator();
@@ -88,6 +91,12 @@ public class KvSnapshotBatchScanner implements BatchScanner {
     private final Condition readerIsReady = lock.newCondition();
 
     private final AtomicBoolean closed;
+
+    private final CloseableRegistry downloadCloseableRegistry = new CloseableRegistry();
+    private final ExecutorService initExecutor =
+            Executors.newSingleThreadExecutor(
+                    new ExecutorThreadFactory("fluss-kv-snapshot-scanner-init"));
+    private final AtomicBoolean initFinished = new AtomicBoolean(false);
 
     private volatile SnapshotFilesReader snapshotFilesReader;
 
@@ -143,6 +152,13 @@ public class KvSnapshotBatchScanner implements BatchScanner {
                                 return NO_DATA_AVAILABLE;
                             }
                         }
+                        ensureNoException();
+                        if (closed.get()) {
+                            return NO_DATA_AVAILABLE;
+                        }
+                        if (snapshotFilesReader == null) {
+                            return NO_DATA_AVAILABLE;
+                        }
                         return snapshotFilesReader.hasNext() ? snapshotFilesReader : null;
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
@@ -168,45 +184,62 @@ public class KvSnapshotBatchScanner implements BatchScanner {
 
     @Override
     public void close() {
-        if (closed.compareAndSet(false, true)) {
-            IOUtils.closeQuietly(snapshotFilesReader);
+        inLock(
+                lock,
+                () -> {
+                    if (closed.compareAndSet(false, true)) {
+                        // Interrupt initialization; FileDownloadUtils closes its download streams.
+                        initExecutor.shutdownNow();
+                        IOUtils.closeQuietly(snapshotFilesReader);
+                        readerIsReady.signalAll();
+                    }
+                });
+        try {
+            initExecutor.awaitTermination(INIT_SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        if (initFinished.get()) {
             FileUtils.deleteDirectoryQuietly(snapshotLocalDirectory.toFile());
         }
     }
 
     private void initReaderAsynchronously() {
-        CompletableFuture.runAsync(
-                () ->
-                        inLock(
-                                lock,
-                                () -> {
-                                    CloseableRegistry closeableRegistry = new CloseableRegistry();
-                                    try {
-                                        if (!snapshotLocalDirectory.toFile().mkdirs()) {
-                                            throw new IOException(
-                                                    String.format(
-                                                            "Failed to create directory %s for storing kv snapshot files.",
-                                                            snapshotLocalDirectory));
+        initExecutor.execute(
+                () -> {
+                    try {
+                        if (closed.get()) {
+                            return;
+                        }
+                        try {
+                            if (!snapshotLocalDirectory.toFile().mkdirs()) {
+                                throw new IOException(
+                                        String.format(
+                                                "Failed to create directory %s for storing kv snapshot files.",
+                                                snapshotLocalDirectory));
+                            }
+                            if (closed.get()) {
+                                return;
+                            }
+                            LOG.info(
+                                    "Start to download kv snapshot files to local directory for bucket {}.",
+                                    tableBucket);
+                            long startTime = System.currentTimeMillis();
+                            remoteFileDownloader.transferAllToDirectory(
+                                    fsPathAndFileNames,
+                                    snapshotLocalDirectory,
+                                    downloadCloseableRegistry);
+                            LOG.info(
+                                    "Download kv snapshot files to local directory for bucket {} cost {} ms.",
+                                    tableBucket,
+                                    System.currentTimeMillis() - startTime);
+
+                            inLock(
+                                    lock,
+                                    () -> {
+                                        if (closed.get()) {
+                                            return;
                                         }
-                                        closeableRegistry.registerCloseable(
-                                                () ->
-                                                        FileUtils.deleteDirectoryQuietly(
-                                                                snapshotLocalDirectory.toFile()));
-                                        // todo: refactor transferAllToDirectory method to
-                                        // return a future so that we won't need to runAsync using
-                                        // the default thread pool
-                                        LOG.info(
-                                                "Start to download kv snapshot files to local directory for bucket {}.",
-                                                tableBucket);
-                                        long startTime = System.currentTimeMillis();
-                                        remoteFileDownloader.transferAllToDirectory(
-                                                fsPathAndFileNames,
-                                                snapshotLocalDirectory,
-                                                closeableRegistry);
-                                        LOG.info(
-                                                "Download kv snapshot files to local directory for bucket {} cost {} ms.",
-                                                tableBucket,
-                                                System.currentTimeMillis() - startTime);
                                         snapshotFilesReader =
                                                 new SnapshotFilesReader(
                                                         tableInfo,
@@ -214,12 +247,23 @@ public class KvSnapshotBatchScanner implements BatchScanner {
                                                         snapshotLocalDirectory,
                                                         projectedFields);
                                         readerIsReady.signalAll();
-                                    } catch (Throwable e) {
-                                        IOUtils.closeQuietly(closeableRegistry);
-                                        initSnapshotFilesReaderException = e;
-                                    } finally {
-                                        IOUtils.closeQuietly(closeableRegistry);
-                                    }
-                                }));
+                                    });
+                        } catch (Throwable e) {
+                            inLock(
+                                    lock,
+                                    () -> {
+                                        if (!closed.get()) {
+                                            initSnapshotFilesReaderException = e;
+                                            readerIsReady.signalAll();
+                                        }
+                                    });
+                        }
+                    } finally {
+                        initFinished.set(true);
+                        if (closed.get() || initSnapshotFilesReaderException != null) {
+                            FileUtils.deleteDirectoryQuietly(snapshotLocalDirectory.toFile());
+                        }
+                    }
+                });
     }
 }
