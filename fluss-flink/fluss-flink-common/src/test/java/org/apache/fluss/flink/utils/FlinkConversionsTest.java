@@ -620,7 +620,7 @@ public class FlinkConversionsTest {
                         Arrays.asList(
                                 Column.physical("id", org.apache.flink.table.api.DataTypes.INT()),
                                 Column.physical(
-                                        "amount", org.apache.flink.table.api.DataTypes.INT())),
+                                        "total", org.apache.flink.table.api.DataTypes.INT())),
                         Collections.emptyList(),
                         UniqueConstraint.primaryKey("PK_id", Collections.singletonList("id")));
         Map<String, String> options = new HashMap<>();
@@ -631,18 +631,25 @@ public class FlinkConversionsTest {
                 .hasMessageContaining("fields.missing.ignore-retract");
 
         options.remove("fields.missing.ignore-retract");
-        options.put("fields.amount.ignore-retract", "true");
+        options.put("fields.total.ignore-retract", "true");
         options.remove("table.merge-engine");
         assertThatThrownBy(() -> toFlussTableWithOptions(schema, options))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("fields.amount.ignore-retract");
+                .hasMessageContaining("fields.total.ignore-retract");
 
         options.put("table.merge-engine", "aggregation");
-        options.remove("fields.amount.ignore-retract");
+        options.remove("fields.total.ignore-retract");
         options.put("fields.id.ignore-retract", "true");
         assertThatThrownBy(() -> toFlussTableWithOptions(schema, options))
-                .isInstanceOf(RuntimeException.class)
-                .hasMessageContaining("id");
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("primary key column 'id'");
+
+        options.remove("fields.id.ignore-retract");
+        options.put("fields.total.agg", "sum");
+        options.put("fields.total.sum.ignore-retract", "true");
+        assertThatThrownBy(() -> toFlussTableWithOptions(schema, options))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Use 'fields.total.ignore-retract'");
     }
 
     private static TableDescriptor toFlussTableWithOptions(

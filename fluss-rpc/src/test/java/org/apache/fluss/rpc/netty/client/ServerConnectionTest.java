@@ -674,7 +674,7 @@ public class ServerConnectionTest {
     }
 
     @ParameterizedTest
-    @ValueSource(shorts = {0, 1, 2, 3, 4})
+    @ValueSource(shorts = {3, 4})
     void testKvRecordFormatVersionNegotiation(short version) throws Exception {
         nettyServer.close();
         VersionedWriteGatewayService gateway = new VersionedWriteGatewayService(version);

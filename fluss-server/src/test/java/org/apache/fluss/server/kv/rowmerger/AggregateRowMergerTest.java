@@ -20,6 +20,7 @@ package org.apache.fluss.server.kv.rowmerger;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
+import org.apache.fluss.exception.InvalidKvMutationException;
 import org.apache.fluss.exception.InvalidRecordException;
 import org.apache.fluss.metadata.AggFunction;
 import org.apache.fluss.metadata.AggFunctions;
@@ -1201,7 +1202,7 @@ class AggregateRowMergerTest {
             BinaryValue old = toBinaryValue(encoder.finishRow());
             if (!function.equals(AggFunctions.SUM())) {
                 assertThatThrownBy(() -> merger.retract(old, input))
-                        .isInstanceOf(InvalidRecordException.class)
+                        .isInstanceOf(InvalidKvMutationException.class)
                         .hasMessageContaining("amount")
                         .hasMessageContaining("NOT NULL");
                 continue;
@@ -1238,10 +1239,13 @@ class AggregateRowMergerTest {
                 new BinaryValue(
                         (short) 2, compactedRow(newSchema.getRowType(), new Object[] {1, 30L, 9}));
         assertThatThrownBy(() -> merger.retract(oldValue, newInput))
-                .isInstanceOf(InvalidRecordException.class)
+                .isInstanceOf(InvalidKvMutationException.class)
                 .hasMessageContaining("Column 'maximum' does not support RETRACT.");
-        merger.configureTargetColumns(new int[] {0, 1}, (short) 2, newSchema)
-                .retract(oldValue, newInput);
+        BinaryValue projectedResult =
+                merger.configureTargetColumns(new int[] {0, 1}, (short) 2, newSchema)
+                        .retract(oldValue, newInput);
+        assertThat(projectedResult.row.getLong(1)).isEqualTo(70L);
+        assertThat(projectedResult.row.getInt(2)).isEqualTo(9);
         BinaryValue result =
                 merger.retract(
                         new BinaryValue(

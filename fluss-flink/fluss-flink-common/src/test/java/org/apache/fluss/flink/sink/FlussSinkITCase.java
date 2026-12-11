@@ -57,6 +57,7 @@ import java.util.Objects;
 import static org.apache.fluss.flink.utils.FlinkConversions.toFlinkRowKind;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Integration tests for the Fluss sink connector in Flink. */
 public class FlussSinkITCase extends FlinkTestBase {
@@ -331,6 +332,9 @@ public class FlussSinkITCase extends FlinkTestBase {
                         .property("table.merge-engine", "aggregation")
                         .distributedBy(1)
                         .build());
+        try (Table table = conn.getTable(path)) {
+            table.newUpsert().createWriter().upsert(row(1, 0, 100)).get();
+        }
         FlussSinkBuilder<Integer> builder =
                 FlussSink.<Integer>builder()
                         .setBootstrapServers(bootstrapServers)
@@ -349,12 +353,24 @@ public class FlussSinkITCase extends FlinkTestBase {
             InternalRow actual =
                     table.newLookup().createLookuper().lookup(row(1)).get().getSingletonRow();
             assertThat(actual.getInt(1)).isEqualTo(2);
-            if (partial) {
-                assertThat(actual.isNullAt(2)).isTrue();
-            } else {
-                assertThat(actual.getInt(2)).isEqualTo(2);
-            }
+            assertThat(actual.getInt(2)).isEqualTo(partial ? 100 : 102);
         }
+    }
+
+    @Test
+    void testEnableRetractRequiresAggregationTable() throws Exception {
+        TablePath path = tableNames.tablePath(DEFAULT_DB, "non_aggregation_retract");
+        createTable(path, pkTableDescriptor);
+        FlussSinkBuilder<Integer> builder =
+                FlussSink.<Integer>builder()
+                        .setBootstrapServers(bootstrapServers)
+                        .setDatabase(DEFAULT_DB)
+                        .setTable(path.getTableName())
+                        .setSerializationSchema(new ContributionSerializer())
+                        .setEnableRetract(true);
+        assertThatThrownBy(builder::build)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("sink.enable-retract requires an aggregation table");
     }
 
     private static class ContributionSerializer implements FlussSerializationSchema<Integer> {

@@ -20,6 +20,7 @@ package org.apache.fluss.flink.sink.writer;
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.Admin;
+import org.apache.fluss.client.admin.OffsetSpec;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.ConfigOptions;
@@ -32,6 +33,7 @@ import org.apache.fluss.flink.utils.FlinkTestBase;
 import org.apache.fluss.metadata.AggFunctions;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
@@ -63,7 +65,10 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 
 import static org.apache.fluss.testutils.DataTestUtils.row;
@@ -225,8 +230,7 @@ public class FlinkSinkWriterTest extends FlinkTestBase {
 
         try (Table table = conn.getTable(sinkTablePath)) {
             UpsertWriter seed = table.newUpsert().createWriter();
-            seed.upsert(GenericRow.of(1, 10L, 7, 9));
-            seed.flush();
+            seed.upsert(GenericRow.of(1, 10L, 7, 9)).get();
             try (UpsertSinkWriter<RowData> writer =
                     new UpsertSinkWriter<>(
                             sinkTablePath,
@@ -256,11 +260,11 @@ public class FlinkSinkWriterTest extends FlinkTestBase {
     }
 
     @Test
-    void testExplicitRetractRequiresOptIn() {
+    void testExplicitRetractRequiresOptIn() throws Exception {
         Schema schema = Schema.newBuilder().column("id", DataTypes.INT()).primaryKey("id").build();
         MockWriterInitContext context =
                 new MockWriterInitContext(new InterceptingOperatorMetricGroup());
-        UpsertSinkWriter<RowData> writer =
+        try (UpsertSinkWriter<RowData> writer =
                 new UpsertSinkWriter<>(
                         sinkTablePath,
                         FLUSS_CLUSTER_EXTENSION.getClientConfig(),
@@ -269,10 +273,58 @@ public class FlinkSinkWriterTest extends FlinkTestBase {
                         context.getMailboxExecutor(),
                         new RowDataSerializationSchema(false, false),
                         null,
-                        false);
-        assertThatThrownBy(() -> writer.writeRow(OperationType.RETRACT, row(1)))
-                .isInstanceOf(UnsupportedOperationException.class)
-                .hasMessageContaining("sink.enable-retract");
+                        false)) {
+            assertThatThrownBy(() -> writer.writeRow(OperationType.RETRACT, row(1)))
+                    .isInstanceOf(UnsupportedOperationException.class)
+                    .hasMessageContaining("sink.enable-retract");
+        }
+    }
+
+    @Test
+    void testRetractReportsBucketAndLogEndOffset() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("total", DataTypes.BIGINT(), AggFunctions.SUM())
+                        .primaryKey("id")
+                        .build();
+        admin.createDatabase(sinkTablePath.getDatabaseName(), DatabaseDescriptor.EMPTY, true).get();
+        long tableId =
+                createTable(
+                        sinkTablePath,
+                        TableDescriptor.builder()
+                                .schema(schema)
+                                .property("table.merge-engine", "aggregation")
+                                .distributedBy(1)
+                                .build());
+        MockWriterInitContext context =
+                new MockWriterInitContext(new InterceptingOperatorMetricGroup());
+        Map<TableBucket, Long> reportedOffsets = new ConcurrentHashMap<>();
+        try (UpsertSinkWriter<RowData> writer =
+                new UpsertSinkWriter<>(
+                        sinkTablePath,
+                        FLUSS_CLUSTER_EXTENSION.getClientConfig(),
+                        FlinkConversions.toFlinkRowType(schema.getRowType()),
+                        null,
+                        context.getMailboxExecutor(),
+                        RowDataSerializationSchema.forRetract(false),
+                        reportedOffsets::put,
+                        true)) {
+            writer.initialize(context.metricGroup());
+            writer.writeRow(OperationType.RETRACT, row(1, 3L)).get(30, TimeUnit.SECONDS);
+            long logEndOffset =
+                    admin.listOffsets(
+                                    sinkTablePath,
+                                    Collections.singleton(0),
+                                    new OffsetSpec.LatestSpec())
+                            .all()
+                            .get()
+                            .get(0);
+            assertThat(logEndOffset).isPositive();
+            assertThat(reportedOffsets)
+                    .containsExactlyEntriesOf(
+                            Collections.singletonMap(new TableBucket(tableId, 0), logEndOffset));
+        }
     }
 
     @Test

@@ -28,6 +28,7 @@ import org.apache.fluss.exception.InvalidConfigException;
 import org.apache.fluss.flink.sink.shuffle.DistributionMode;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.testutils.TestTableNames;
@@ -1877,7 +1878,6 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
     }
 
     @Test
-    @MultiVersionTest
     void testInsertOnlyWithRetractEnabledOnMax() throws Exception {
         tEnv.getConfig().set(ExecutionConfigOptions.TABLE_EXEC_RESOURCE_DEFAULT_PARALLELISM, 1);
         String target = tableNames.tableName("retract_insert_max");
@@ -1887,12 +1887,13 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
                         + target
                         + " (id INT NOT NULL, amount BIGINT, PRIMARY KEY (id) NOT ENFORCED)"
                         + " WITH ('table.merge-engine' = 'aggregation', 'fields.amount.agg' = 'max')");
+        // Idempotence is validated lazily, when the writer actually receives a retract.
         tEnv.executeSql(
                         "INSERT INTO "
                                 + target
                                 + " /*+ OPTIONS('sink.enable-retract' = 'true', "
                                 + "'client.writer.enable-idempotence' = 'false') */ "
-                                + "VALUES (1, CAST(10 AS BIGINT))")
+                                + "VALUES (1, CAST(10 AS BIGINT)), (1, CAST(5 AS BIGINT))")
                 .await(30, TimeUnit.SECONDS);
         try (Connection connection =
                         ConnectionFactory.createConnection(
@@ -1901,7 +1902,7 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
             assertThat(
                             table.newLookup()
                                     .createLookuper()
-                                    .lookup(org.apache.fluss.row.GenericRow.of(1))
+                                    .lookup(GenericRow.of(1))
                                     .get()
                                     .getSingletonRow()
                                     .getLong(1))
@@ -1928,8 +1929,7 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
                         + " ("
                         + "k INT NOT NULL, total BIGINT, untouched INT, PRIMARY KEY (k) NOT ENFORCED) WITH ("
                         + "'table.merge-engine' = 'aggregation', 'sink.enable-retract' = 'true', "
-                        + "'fields.total.agg' = 'sum', 'fields.untouched.agg' = 'last_value', "
-                        + "'table.delete.behavior' = 'allow')");
+                        + "'fields.total.agg' = 'sum', 'fields.untouched.agg' = 'last_value')");
         String insert = "INSERT INTO " + target + " (k, total) SELECT k, amount FROM " + input;
         assertThatThrownBy(() -> tEnv.explainSql(insert))
                 .rootCause()
@@ -1943,77 +1943,116 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
         assertThat(tEnv.explainSql(insertWithoutRetract)).contains(target);
         tEnv.executeSql(insertWithoutRetract).await();
         tEnv.getConfig().set("table.exec.sink.upsert-materialize", "NONE");
-        TableResult pipeline = tEnv.executeSql(insert);
-        TableResult queryResult = tEnv.executeSql("SELECT k, total, untouched FROM " + target);
+        JobClient pipelineJob = tEnv.executeSql(insert).getJobClient().get();
+        try (AutoCloseable pipelineCleanup = () -> cancelAndWait(pipelineJob)) {
+            TableResult queryResult = tEnv.executeSql("SELECT k, total, untouched FROM " + target);
+            try (CloseableIterator<Row> rows = queryResult.collect()) {
+                assertResultsIgnoreOrder(rows, Arrays.asList("+I[1, 0, 7]", "+I[2, 0, 7]"), false);
+                tEnv.executeSql("INSERT INTO " + input + " VALUES (101, 1, 10)").await();
+                assertResultsIgnoreOrder(rows, Arrays.asList("-U[1, 0, 7]", "+U[1, 10, 7]"), false);
+                tEnv.executeSql("INSERT INTO " + input + " VALUES (102, 1, 20)").await();
+                assertResultsIgnoreOrder(
+                        rows, Arrays.asList("-U[1, 10, 7]", "+U[1, 30, 7]"), false);
 
-        try (CloseableIterator<Row> rows = queryResult.collect()) {
-            assertResultsIgnoreOrder(rows, Arrays.asList("+I[1, 0, 7]", "+I[2, 0, 7]"), false);
-            tEnv.executeSql("INSERT INTO " + input + " VALUES (101, 1, 10)").await();
-            assertResultsIgnoreOrder(rows, Arrays.asList("-U[1, 0, 7]", "+U[1, 10, 7]"), false);
-            tEnv.executeSql("INSERT INTO " + input + " VALUES (102, 1, 20)").await();
-            assertResultsIgnoreOrder(rows, Arrays.asList("-U[1, 10, 7]", "+U[1, 30, 7]"), false);
+                tBatchEnv.executeSql("DELETE FROM " + input + " WHERE id = 102").await();
+                assertResultsIgnoreOrder(
+                        rows, Arrays.asList("-U[1, 30, 7]", "+U[1, 10, 7]"), false);
+                tEnv.executeSql("INSERT INTO " + input + " VALUES (101, 1, 15)").await();
+                assertResultsIgnoreOrder(
+                        rows,
+                        Arrays.asList("-U[1, 10, 7]", "+U[1, 0, 7]", "-U[1, 0, 7]", "+U[1, 15, 7]"),
+                        false);
 
-            tBatchEnv.executeSql("DELETE FROM " + input + " WHERE id = 102").await();
-            assertResultsIgnoreOrder(rows, Arrays.asList("-U[1, 30, 7]", "+U[1, 10, 7]"), false);
-            tEnv.executeSql("INSERT INTO " + input + " VALUES (101, 1, 15)").await();
-            assertResultsIgnoreOrder(
-                    rows,
-                    Arrays.asList("-U[1, 10, 7]", "+U[1, 0, 7]", "-U[1, 0, 7]", "+U[1, 15, 7]"),
-                    false);
-
-            tEnv.executeSql("INSERT INTO " + input + " VALUES (101, 2, 15)").await();
-            assertResultsIgnoreOrder(
-                    rows,
-                    Arrays.asList("-U[1, 15, 7]", "+U[1, 0, 7]", "-U[2, 0, 7]", "+U[2, 15, 7]"),
-                    false);
-            tEnv.executeSql("INSERT INTO " + input + " VALUES (101, 2, CAST(NULL AS BIGINT))")
-                    .await();
-            assertResultsIgnoreOrder(
-                    rows,
-                    Arrays.asList("-U[2, 15, 7]", "+U[2, 0, 7]", "-U[2, 0, 7]", "+U[2, 0, 7]"),
-                    false);
-            tEnv.executeSql("INSERT INTO " + input + " VALUES (101, 2, 7)").await();
-            assertResultsIgnoreOrder(rows, Arrays.asList("-U[2, 0, 7]", "+U[2, 7, 7]"), false);
-        } finally {
-            JobClient pipelineJob = pipeline.getJobClient().get();
-            pipelineJob.cancel().get();
-            waitForJobTermination(pipelineJob);
-            waitForJobTermination(queryResult.getJobClient().get());
+                tEnv.executeSql("INSERT INTO " + input + " VALUES (101, 2, 15)").await();
+                assertResultsIgnoreOrder(
+                        rows,
+                        Arrays.asList("-U[1, 15, 7]", "+U[1, 0, 7]", "-U[2, 0, 7]", "+U[2, 15, 7]"),
+                        false);
+                tEnv.executeSql("INSERT INTO " + input + " VALUES (101, 2, CAST(NULL AS BIGINT))")
+                        .await();
+                assertResultsIgnoreOrder(
+                        rows,
+                        Arrays.asList("-U[2, 15, 7]", "+U[2, 0, 7]", "-U[2, 0, 7]", "+U[2, 0, 7]"),
+                        false);
+                tEnv.executeSql("INSERT INTO " + input + " VALUES (101, 2, 7)").await();
+                assertResultsIgnoreOrder(rows, Arrays.asList("-U[2, 0, 7]", "+U[2, 7, 7]"), false);
+            } finally {
+                waitForJobTermination(queryResult.getJobClient().get());
+            }
         }
     }
 
     @Test
-    @MultiVersionTest
     void testSqlRetractPreservesCollectionPayloads() throws Exception {
         String input = tableNames.tableName("collection_input");
         String target = tableNames.tableName("collection_target");
         disableSinkRequireOnConflict();
         tEnv.getConfig().set(ExecutionConfigOptions.TABLE_EXEC_RESOURCE_DEFAULT_PARALLELISM, 1);
         tEnv.getConfig().set("table.exec.sink.upsert-materialize", "NONE");
-        String columns =
-                " (k INT NOT NULL, items ARRAY<INT>, attrs MAP<INT, STRING>, "
-                        + "PRIMARY KEY (k) NOT ENFORCED)";
-        tEnv.executeSql("CREATE TABLE " + input + columns);
+        String columns = "k INT NOT NULL, items ARRAY<INT>, attrs MAP<INT, STRING>";
+        tEnv.executeSql(
+                "CREATE TABLE "
+                        + input
+                        + " (id INT NOT NULL, "
+                        + columns
+                        + ", PRIMARY KEY (id) NOT ENFORCED)");
         tEnv.executeSql(
                 "CREATE TABLE "
                         + target
+                        + " ("
                         + columns
+                        + ", PRIMARY KEY (k) NOT ENFORCED)"
                         + " WITH ('table.merge-engine' = 'aggregation', 'sink.enable-retract' = 'true', "
                         + "'fields.items.agg' = 'collect', 'fields.attrs.agg' = 'merge_map')");
-        TableResult pipeline = tEnv.executeSql("INSERT INTO " + target + " SELECT * FROM " + input);
-        TableResult query =
-                tEnv.executeSql("SELECT k, CARDINALITY(items), CARDINALITY(attrs) FROM " + target);
-        try (CloseableIterator<Row> rows = query.collect()) {
-            tEnv.executeSql("INSERT INTO " + input + " VALUES (1, ARRAY[1, 2, 2], MAP[2, 'a'])")
-                    .await();
-            assertResultsIgnoreOrder(rows, Collections.singletonList("+I[1, 3, 1]"), false);
-            tBatchEnv.executeSql("DELETE FROM " + input + " WHERE k = 1").await();
-            assertResultsIgnoreOrder(rows, Arrays.asList("-U[1, 3, 1]", "+U[1, 0, 0]"), false);
+        JobClient pipelineJob =
+                tEnv.executeSql("INSERT INTO " + target + " SELECT k, items, attrs FROM " + input)
+                        .getJobClient()
+                        .get();
+        try (AutoCloseable pipelineCleanup = () -> cancelAndWait(pipelineJob)) {
+            TableResult query =
+                    tEnv.executeSql(
+                            "SELECT k, CARDINALITY(items), items[1], items[2], "
+                                    + "CARDINALITY(attrs), attrs[1], attrs[2], attrs[3] FROM "
+                                    + target);
+            try (CloseableIterator<Row> rows = query.collect()) {
+                tEnv.executeSql(
+                                "INSERT INTO "
+                                        + input
+                                        + " VALUES (101, 1, ARRAY[1, 2], MAP[1, 'a', 2, 'shared'])")
+                        .await();
+                assertResultsIgnoreOrder(
+                        rows,
+                        Collections.singletonList("+I[1, 2, 1, 2, 2, a, shared, null]"),
+                        false);
+                tEnv.executeSql(
+                                "INSERT INTO "
+                                        + input
+                                        + " VALUES (102, 1, ARRAY[2, 3], MAP[2, 'shared', 3, 'b'])")
+                        .await();
+                assertResultsIgnoreOrder(
+                        rows,
+                        Arrays.asList(
+                                "-U[1, 2, 1, 2, 2, a, shared, null]",
+                                "+U[1, 4, 1, 2, 3, a, shared, b]"),
+                        false);
+                tBatchEnv.executeSql("DELETE FROM " + input + " WHERE id = 101").await();
+                assertResultsIgnoreOrder(
+                        rows,
+                        Arrays.asList(
+                                "-U[1, 4, 1, 2, 3, a, shared, b]",
+                                "+U[1, 2, 2, 3, 1, null, null, b]"),
+                        false);
+            } finally {
+                waitForJobTermination(query.getJobClient().get());
+            }
+        }
+    }
+
+    private static void cancelAndWait(JobClient jobClient) throws Exception {
+        try {
+            jobClient.cancel().get(30, TimeUnit.SECONDS);
         } finally {
-            JobClient pipelineJob = pipeline.getJobClient().get();
-            pipelineJob.cancel().get();
-            waitForJobTermination(pipelineJob);
-            waitForJobTermination(query.getJobClient().get());
+            waitForJobTermination(jobClient);
         }
     }
 

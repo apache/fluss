@@ -23,7 +23,12 @@ import org.apache.fluss.metadata.DeleteBehavior;
 import org.apache.fluss.metadata.MergeEngineType;
 import org.apache.fluss.metadata.TablePath;
 
+import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.connector.ChangelogMode;
+import org.apache.flink.table.connector.sink.DynamicTableSink;
+import org.apache.flink.table.types.logical.IntType;
+import org.apache.flink.table.types.logical.LogicalType;
+import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.types.RowKind;
 import org.junit.jupiter.api.Test;
 
@@ -31,6 +36,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link FlinkTableSink}. */
 class FlinkTableSinkTest {
@@ -46,26 +52,48 @@ class FlinkTableSinkTest {
     @Test
     void testIgnoreDeleteRetainsLegacyNegotiationWhenRetractEnabled() {
         FlinkTableSink sink = createPkTableSink(true, true);
-        assertThat(sink.getChangelogMode(ChangelogMode.all()).contains(RowKind.UPDATE_BEFORE))
-                .isFalse();
+        assertThat(sink.getChangelogMode(ChangelogMode.all()).getContainedKinds())
+                .containsExactlyInAnyOrder(RowKind.INSERT, RowKind.UPDATE_AFTER, RowKind.DELETE);
+    }
+
+    @Test
+    void testRetractPreservesRequestedChangelogMode() {
+        FlinkTableSink sink = createPkTableSink(false, true);
+        assertThat(sink.getChangelogMode(ChangelogMode.all())).isEqualTo(ChangelogMode.all());
+        assertThat(sink.getChangelogMode(ChangelogMode.insertOnly()))
+                .isEqualTo(ChangelogMode.insertOnly());
+    }
+
+    @Test
+    void testCopyPreservesRetract() {
+        DynamicTableSink copy = createPkTableSink(false, true).copy();
+        assertThat(copy.getChangelogMode(ChangelogMode.all())).isEqualTo(ChangelogMode.all());
+    }
+
+    @Test
+    void testRetractRequiresAggregationTable() {
+        assertThatThrownBy(() -> createPkTableSink(false, true, MergeEngineType.FIRST_ROW))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("sink.enable-retract requires an aggregation table");
     }
 
     private static FlinkTableSink createPkTableSink(
             boolean sinkIgnoreDelete, boolean enableRetract) {
+        return createPkTableSink(sinkIgnoreDelete, enableRetract, MergeEngineType.AGGREGATION);
+    }
+
+    private static FlinkTableSink createPkTableSink(
+            boolean sinkIgnoreDelete, boolean enableRetract, MergeEngineType mergeEngine) {
         return new FlinkTableSink(
                 TablePath.of("test_db", "test_table"),
                 new Configuration(),
-                org.apache.flink.table.types.logical.RowType.of(
-                        new org.apache.flink.table.types.logical.LogicalType[] {
-                            new org.apache.flink.table.types.logical.IntType(),
-                            new org.apache.flink.table.types.logical.IntType(),
-                            new org.apache.flink.table.types.logical.IntType()
-                        },
+                RowType.of(
+                        new LogicalType[] {new IntType(), new IntType(), new IntType()},
                         new String[] {"id", "value", "other"}),
                 new int[] {0}, // primary key on first column
                 Collections.emptyList(),
                 true, // streaming
-                MergeEngineType.AGGREGATION,
+                mergeEngine,
                 null, // lakeFormat
                 sinkIgnoreDelete,
                 DeleteBehavior.IGNORE,

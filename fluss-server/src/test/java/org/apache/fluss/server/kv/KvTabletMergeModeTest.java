@@ -20,7 +20,7 @@ package org.apache.fluss.server.kv;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
-import org.apache.fluss.exception.InvalidRecordException;
+import org.apache.fluss.exception.InvalidKvMutationException;
 import org.apache.fluss.memory.TestingMemorySegmentPool;
 import org.apache.fluss.metadata.AggFunctions;
 import org.apache.fluss.metadata.KvFormat;
@@ -83,6 +83,7 @@ import static org.apache.fluss.record.LogRecordBatchFormat.NO_BATCH_SEQUENCE;
 import static org.apache.fluss.record.LogRecordBatchFormat.NO_WRITER_ID;
 import static org.apache.fluss.testutils.DataTestUtils.createBasicMemoryLogRecords;
 import static org.apache.fluss.testutils.LogRecordsAssert.assertThatLogRecords;
+import static org.apache.fluss.utils.IOUtils.closeAll;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -106,6 +107,9 @@ class KvTabletMergeModeTest {
     private TestingSchemaGetter schemaGetter;
     private LogTablet logTablet;
     private KvTablet kvTablet;
+    private FlussScheduler scheduler;
+    private RootAllocator allocator;
+    private int initCounter;
 
     // Schema with aggregation functions for testing
     private static final Schema AGG_SCHEMA =
@@ -150,12 +154,7 @@ class KvTabletMergeModeTest {
      * Reinitialize tablets with a different schema and extra config. Closes existing tablets first.
      */
     private void initTablets(Schema schema, Map<String, String> extraConfig) throws Exception {
-        if (kvTablet != null) {
-            kvTablet.close();
-        }
-        if (logTablet != null) {
-            logTablet.close();
-        }
+        closeTablets();
 
         Map<String, String> config = new HashMap<>();
         config.put("table.merge-engine", "aggregation");
@@ -171,6 +170,7 @@ class KvTabletMergeModeTest {
                         physicalTablePath.getDatabaseName(),
                         0L,
                         physicalTablePath.getTableName());
+        scheduler = new FlussScheduler(1);
         logTablet =
                 LogTablet.create(
                         tempLogDir,
@@ -181,7 +181,7 @@ class KvTabletMergeModeTest {
                                 conf.get(ConfigOptions.LOG_RETENTION_ROLL_ACTIVE_SEGMENT_ENABLED)),
                         TestingMetricGroups.TABLET_SERVER_METRICS,
                         0,
-                        new FlussScheduler(1),
+                        scheduler,
                         LogFormat.ARROW,
                         1,
                         true,
@@ -198,15 +198,16 @@ class KvTabletMergeModeTest {
                         new TableConfig(new Configuration()),
                         new TestingSequenceGeneratorFactory());
 
+        allocator = new RootAllocator(Long.MAX_VALUE);
         kvTablet =
                 KvTablet.create(
                         physicalTablePath,
                         tableBucket,
                         logTablet,
-                        tmpKvDir,
+                        new File(tmpKvDir, "kv-" + initCounter++),
                         conf,
                         TestingMetricGroups.TABLET_SERVER_METRICS,
-                        new RootAllocator(Long.MAX_VALUE),
+                        allocator,
                         new TestingMemorySegmentPool(10 * 1024),
                         KvFormat.COMPACTED,
                         rowMerger,
@@ -218,12 +219,21 @@ class KvTabletMergeModeTest {
     }
 
     @AfterEach
-    void tearDown() throws Exception {
-        if (kvTablet != null) {
-            kvTablet.close();
-        }
-        if (logTablet != null) {
-            logTablet.close();
+    void closeTablets() throws Exception {
+        KvTablet currentKvTablet = kvTablet;
+        LogTablet currentLogTablet = logTablet;
+        FlussScheduler currentScheduler = scheduler;
+        try {
+            closeAll(
+                    currentKvTablet == null ? null : currentKvTablet::close,
+                    currentLogTablet == null ? null : currentLogTablet::close,
+                    currentScheduler == null ? null : currentScheduler::shutdown,
+                    allocator);
+        } finally {
+            kvTablet = null;
+            logTablet = null;
+            scheduler = null;
+            allocator = null;
         }
     }
 
@@ -624,7 +634,7 @@ class KvTabletMergeModeTest {
         KvRecordBatch batch = kvRecordBatchFactory.ofRecordsWithMutationType(entries);
 
         assertThatThrownBy(() -> kvTablet.putAsLeader(batch, null, MergeMode.DEFAULT))
-                .isInstanceOf(InvalidRecordException.class)
+                .isInstanceOf(InvalidKvMutationException.class)
                 .hasMessageContaining("RETRACT")
                 .hasMessageContaining("aggregation");
     }
@@ -633,13 +643,10 @@ class KvTabletMergeModeTest {
     void testRetractRejectedForNonRetractableFunction() throws Exception {
         // AGG_SCHEMA has MAX which does not support retract
         // Send a RETRACT record — should be rejected
-        KvRecordTestUtils.KvRecordFactory aggKvRecordFactory =
-                KvRecordTestUtils.KvRecordFactory.of(AGG_ROW_TYPE);
-
         // Insert initial record first
         KvRecordBatch initBatch =
                 kvRecordBatchFactory.ofRecords(
-                        aggKvRecordFactory.ofRecord(
+                        kvRecordFactory.ofRecord(
                                 "k1".getBytes(), new Object[] {1, 10L, 100, "Alice"}));
         kvTablet.putAsLeader(initBatch, null, MergeMode.DEFAULT);
 
@@ -648,16 +655,16 @@ class KvTabletMergeModeTest {
                 Arrays.asList(
                         MutationRecordEntry.of(
                                 MutationType.UPSERT,
-                                aggKvRecordFactory.ofRecord(
+                                kvRecordFactory.ofRecord(
                                         "k2".getBytes(), new Object[] {2, 7L, 9, "new"})),
                         MutationRecordEntry.of(
                                 MutationType.RETRACT,
-                                aggKvRecordFactory.ofRecord(
+                                kvRecordFactory.ofRecord(
                                         "k1".getBytes(), new Object[] {1, 5L, 50, "old"})));
         KvRecordBatch batch = kvRecordBatchFactory.ofRecordsWithMutationType(entries);
 
         assertThatThrownBy(() -> kvTablet.putAsLeader(batch, null, MergeMode.DEFAULT))
-                .isInstanceOf(InvalidRecordException.class)
+                .isInstanceOf(InvalidKvMutationException.class)
                 .hasMessageContaining("Column 'max_val' does not support RETRACT.");
         assertThat(logTablet.localLogEndOffset()).isEqualTo(endOffset);
         assertThat(kvTablet.getKvPreWriteBuffer().get(Key.of("k2".getBytes()))).isNull();
@@ -841,7 +848,7 @@ class KvTabletMergeModeTest {
                                         mutation,
                                         RETRACT_KV_RECORD_FACTORY.ofRecord("k1".getBytes(), row))));
         assertThatThrownBy(() -> kvTablet.putAsLeader(batch, null, MergeMode.DEFAULT))
-                .isInstanceOf(InvalidRecordException.class)
+                .isInstanceOf(InvalidKvMutationException.class)
                 .hasMessageContaining(mutation.name())
                 .hasMessageContaining("row value");
     }

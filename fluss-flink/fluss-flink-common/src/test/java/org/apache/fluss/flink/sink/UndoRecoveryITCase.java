@@ -305,18 +305,18 @@ abstract class UndoRecoveryITCase {
         String target = names.tableName("retract_recovery_target");
         TablePath sourcePath = TablePath.of(DEFAULT_DB, source);
         TablePath targetPath = TablePath.of(DEFAULT_DB, target);
-        File failMarker = new File(failureMarkerDir, "retract-recovery");
-        StreamTableEnvironment tEnv = initTableEnvironment(null, true);
+        File failMarker = new File(failureMarkerDir, names.tableName("retract-recovery"));
+        StreamTableEnvironment tEnv = initTableEnvironment(null, Duration.ofMinutes(10));
         tEnv.getConfig().set("table.exec.sink.upsert-materialize", "NONE");
         tEnv.createTemporarySystemFunction("fail_on_key_once", new FailOnKeyOnce(failMarker));
         String schema =
                 " (id BIGINT NOT NULL, total BIGINT NOT NULL, PRIMARY KEY (id) NOT ENFORCED)";
-        tEnv.executeSql("CREATE TABLE " + source + schema);
+        tEnv.executeSql("CREATE TABLE " + source + schema + " WITH ('bucket.num' = '1')");
         tEnv.executeSql(
                 "CREATE TABLE "
                         + target
                         + schema
-                        + " WITH ('table.merge-engine' = 'aggregation', "
+                        + " WITH ('bucket.num' = '1', 'table.merge-engine' = 'aggregation', "
                         + "'sink.enable-retract' = 'true', 'fields.total.agg' = 'sum')");
         JobClient job =
                 tEnv.executeSql(
@@ -330,22 +330,40 @@ abstract class UndoRecoveryITCase {
         try (Table sourceTable = conn.getTable(sourcePath)) {
             UpsertWriter writer = sourceTable.newUpsert().createWriter();
             writer.upsert(row(1L, 30L)).get();
+            writer.upsert(row(3L, 10L)).get();
             retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 1L)).isEqualTo(30L));
-            waitForCheckpoint(job.getJobID());
+            retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 3L)).isEqualTo(10L));
+            miniCluster
+                    .getMiniCluster()
+                    .triggerCheckpoint(job.getJobID())
+                    .get(60, TimeUnit.SECONDS);
 
-            writer.upsert(row(3L, 7L)).get();
-            retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 3L)).isEqualTo(7L));
+            writer.delete(row(3L, null)).get();
+            retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 3L)).isZero());
             writer.upsert(row(99L, 1L)).get();
             retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 99L)).isEqualTo(1L));
             assertThat(failMarker).exists();
+            assertThat(lookupSum(targetPath, 3L)).isZero();
+            assertThat(lookupSum(targetPath, 1L)).isEqualTo(30L);
 
-            writer.delete(row(3L, null)).get();
-            writer.upsert(row(2L, 15L)).get();
-            retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 3L)).isZero());
-            retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 2L)).isEqualTo(15L));
+            miniCluster
+                    .getMiniCluster()
+                    .triggerCheckpoint(job.getJobID())
+                    .get(60, TimeUnit.SECONDS);
+            writer.delete(row(1L, null)).get();
+            retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 1L)).isZero());
+            assertThat(lookupSum(targetPath, 3L)).isZero();
         } finally {
-            job.cancel().get();
-            waitForJobTermination(job, DEFAULT_TIMEOUT);
+            try {
+                if (!job.getJobStatus().get(30, TimeUnit.SECONDS).isTerminalState()) {
+                    job.cancel().get(30, TimeUnit.SECONDS);
+                }
+                waitForJobTermination(job, DEFAULT_TIMEOUT);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (Exception e) {
+                LOG.warn("Could not clean up retract recovery job", e);
+            }
         }
     }
 
@@ -1103,6 +1121,12 @@ abstract class UndoRecoveryITCase {
 
     protected StreamTableEnvironment initTableEnvironment(
             @Nullable String savepointPath, boolean enableCheckpointing) {
+        return initTableEnvironment(
+                savepointPath, enableCheckpointing ? Duration.ofSeconds(1) : null);
+    }
+
+    private StreamTableEnvironment initTableEnvironment(
+            @Nullable String savepointPath, @Nullable Duration checkpointInterval) {
         Configuration conf = new Configuration();
         if (savepointPath != null) {
             conf.setString("execution.savepoint.path", savepointPath);
@@ -1111,8 +1135,8 @@ abstract class UndoRecoveryITCase {
         StreamExecutionEnvironment execEnv =
                 StreamExecutionEnvironment.getExecutionEnvironment(conf);
         execEnv.setParallelism(1);
-        if (enableCheckpointing) {
-            execEnv.enableCheckpointing(1000);
+        if (checkpointInterval != null) {
+            execEnv.enableCheckpointing(checkpointInterval.toMillis());
         }
 
         StreamTableEnvironment tEnv =
