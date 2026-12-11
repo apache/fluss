@@ -37,7 +37,6 @@ class RowDataSerializationSchemaTest {
         "false,false,false,UPSERT,DELETE",
         "false,false,true,UPSERT,IGNORE",
         "false,true,false,UPSERT,RETRACT",
-        "false,true,true,UPSERT,IGNORE",
         "true,false,false,APPEND,APPEND",
         "true,false,true,APPEND,IGNORE"
     })
@@ -50,7 +49,7 @@ class RowDataSerializationSchemaTest {
             throws Exception {
         RowDataSerializationSchema schema =
                 retract
-                        ? RowDataSerializationSchema.forRetract(ignoreDelete)
+                        ? RowDataSerializationSchema.forRetract()
                         : new RowDataSerializationSchema(append, ignoreDelete);
         RowType rowType = RowType.of(new IntType());
         schema.open(

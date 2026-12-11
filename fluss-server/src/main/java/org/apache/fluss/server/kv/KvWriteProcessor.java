@@ -217,17 +217,21 @@ public final class KvWriteProcessor {
             if (t instanceof InvalidKvMutationException
                     && kvRecords.hasMutationType()
                     && kvRecords.writerId() != NO_WRITER_ID) {
-                Optional<LogAppendInfo> duplicate =
-                        logTablet.findDuplicateBatch(
-                                kvRecords.writerId(), kvRecords.batchSequence());
-                if (duplicate.isPresent()) {
-                    if (kvRecords.isValid()) {
-                        stateAccessor.truncateTo(
-                                logEndOffsetOfPrevBatch, TruncateReason.DUPLICATED);
-                        return duplicate.get();
+                Optional<LogAppendInfo> duplicate;
+                try {
+                    duplicate =
+                            logTablet.findDuplicateBatch(
+                                    kvRecords.writerId(), kvRecords.batchSequence());
+                    if (duplicate.isPresent()) {
+                        kvRecords.ensureValid();
                     }
+                } catch (Throwable duplicateCheckFailure) {
                     stateAccessor.truncateTo(logEndOffsetOfPrevBatch, TruncateReason.ERROR);
-                    kvRecords.ensureValid();
+                    throw duplicateCheckFailure;
+                }
+                if (duplicate.isPresent()) {
+                    stateAccessor.truncateTo(logEndOffsetOfPrevBatch, TruncateReason.DUPLICATED);
+                    return duplicate.get();
                 }
             }
             // While encounter error here, the CDC logs may fail writing to disk,
@@ -272,8 +276,10 @@ public final class KvWriteProcessor {
                 if (shouldIgnoreDeletion(writeContext.rowMerger)) {
                     continue;
                 }
-            } else if (canSkipOldValueLookup(
-                    writeContext.rowMerger, writeContext.autoIncrementUpdater)) {
+            } else if (kvRecord.getMutationType() == MutationType.UPSERT
+                    && kvRecord.getRow() != null
+                    && canSkipOldValueLookup(
+                            writeContext.rowMerger, writeContext.autoIncrementUpdater)) {
                 // A full-row WAL upsert establishes the state without reading its previous value.
                 probedKeys.add(wrappedKey);
                 continue;

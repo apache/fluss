@@ -219,6 +219,7 @@ Counts non-null input values for each primary key.
 - **Behavior**: Each non-null input contributes one, regardless of its numeric value. The first non-null input is stored as `1`.
 - **Null Handling**: Null inputs contribute zero. A null input initializes a `NULL` count to `0` and leaves an existing count unchanged.
 - **Partial Updates**: Only updates targeting this column contribute to the count. An untargeted count column retains its previous value, or remains `NULL` on the first write for a key. A targeted column follows the behavior above, including initialization to `0` for a null input.
+- **Retraction**: Not implemented. See [validation timing](#retract-validation-and-paimon-compatibility) and the field-level `ignore-retract` option.
 
 ```sql
 CREATE TABLE event_counts (
@@ -236,7 +237,7 @@ INSERT INTO event_counts VALUES (1, 100), (1, 0), (1, NULL);
 
 For the Java API, use `.column("cnt", DataTypes.BIGINT(), AggFunctions.COUNT())`.
 To count every input row, provide a non-null value for this column in every row.
-To accumulate counts already computed upstream, use `sum` instead. Native retraction is not implemented for `count`. See [Retract Validation and Paimon Compatibility](#retract-validation-and-paimon-compatibility) for validation timing and the field-level `ignore-retract` option.
+To accumulate counts already computed upstream, use `sum` instead.
 
 When `'table.delete.behavior' = 'allow'`, a partial delete targeting the count column clears it to `NULL` rather than decrementing it. A subsequent targeted update starts the count at `1` for a non-null input or `0` for a null input. If the count column is not targeted by the delete, its value is retained; a count of `0` is non-null and therefore prevents the entire record from being removed when deleting other columns. See [Delete Behavior](#delete-behavior) for the full and partial delete rules.
 
@@ -1034,7 +1035,7 @@ Aggregates serialized Apache DataSketches HLL sketch values by union.
 - **Supported Data Types**: `BYTES`
 - **Behavior**: Merges incoming HLL sketches with the accumulator and stores compact serialized sketch bytes
 - **Null Handling**: Null values are ignored
-- **Retraction**: Not supported. Set `fields.<column>.ignore-retract=true` to preserve the sketch on retract.
+- **Retraction**: Not supported. Set `fields.<column>.ignore-retract=true` to preserve the sketch on retract. See [validation timing](#retract-validation-and-paimon-compatibility).
 
 **Example:**
 <Tabs>
@@ -1103,7 +1104,7 @@ feature distributions.
 - **Supported Data Types**: `BYTES`
 - **Behavior**: Merges incoming KLL doubles sketches with the accumulator and stores serialized sketch bytes
 - **Null Handling**: Null values are ignored
-- **Retraction**: Not supported. Set `fields.<column>.ignore-retract=true` to preserve the sketch on retract.
+- **Retraction**: Not supported. Set `fields.<column>.ignore-retract=true` to preserve the sketch on retract. See [validation timing](#retract-validation-and-paimon-compatibility).
 
 **Example:**
 <Tabs>

@@ -219,17 +219,15 @@ public class FlinkConversions {
         boolean isAggregationEngine = isAggregationMergeEngine(flinkTableConf);
 
         // Build schema with physical columns
-        resolvedSchema.getColumns().stream()
-                .filter(Column::isPhysical)
-                .forEachOrdered(
-                        column ->
-                                addColumnToSchema(
-                                        schemBuilder, column, flinkTableConf, isAggregationEngine));
-
         Set<String> physicalColumns = new HashSet<>();
         resolvedSchema.getColumns().stream()
                 .filter(Column::isPhysical)
-                .forEach(column -> physicalColumns.add(column.getName()));
+                .forEachOrdered(
+                        column -> {
+                            physicalColumns.add(column.getName());
+                            addColumnToSchema(
+                                    schemBuilder, column, flinkTableConf, isAggregationEngine);
+                        });
         for (String key : flinkTableConf.keySet()) {
             if (FlinkAggFunctionParser.isIgnoreRetractOption(key)) {
                 String column = FlinkAggFunctionParser.ignoreRetractColumn(key);

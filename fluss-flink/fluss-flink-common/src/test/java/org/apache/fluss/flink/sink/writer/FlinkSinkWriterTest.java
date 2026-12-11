@@ -68,7 +68,6 @@ import java.util.Collections;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 
 import static org.apache.fluss.testutils.DataTestUtils.row;
@@ -210,27 +209,31 @@ public class FlinkSinkWriterTest extends FlinkTestBase {
                         false)
                 .get();
         RowType plannedRowType = FlinkConversions.toFlinkRowType(planned.getRowType());
-        MockWriterInitContext context =
+        MockWriterInitContext failingContext =
                 new MockWriterInitContext(new InterceptingOperatorMetricGroup());
-        try (UpsertSinkWriter<RowData> writer =
+        UpsertSinkWriter<RowData> failingWriter =
                 new UpsertSinkWriter<>(
                         sinkTablePath,
                         FLUSS_CLUSTER_EXTENSION.getClientConfig(),
                         plannedRowType,
                         null,
-                        context.getMailboxExecutor(),
-                        RowDataSerializationSchema.forRetract(false),
+                        failingContext.getMailboxExecutor(),
+                        RowDataSerializationSchema.forRetract(),
                         null,
-                        true)) {
-            assertThatThrownBy(() -> writer.initialize(context.metricGroup()))
-                    .isInstanceOf(ValidationException.class)
-                    .hasMessageContaining("ADD COLUMN")
-                    .hasMessageContaining("Recompile");
-        }
+                        true);
+        assertThatThrownBy(() -> failingWriter.initialize(failingContext.metricGroup()))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("ADD COLUMN")
+                .hasMessageContaining("Recompile");
+        assertThat(failingWriter.table).isNull();
+        assertThat(failingWriter.flinkMetricRegistry).isNull();
+        failingWriter.close();
 
         try (Table table = conn.getTable(sinkTablePath)) {
             UpsertWriter seed = table.newUpsert().createWriter();
             seed.upsert(GenericRow.of(1, 10L, 7, 9)).get();
+            MockWriterInitContext context =
+                    new MockWriterInitContext(new InterceptingOperatorMetricGroup());
             try (UpsertSinkWriter<RowData> writer =
                     new UpsertSinkWriter<>(
                             sinkTablePath,
@@ -238,7 +241,7 @@ public class FlinkSinkWriterTest extends FlinkTestBase {
                             plannedRowType,
                             new int[] {0, 1},
                             context.getMailboxExecutor(),
-                            RowDataSerializationSchema.forRetract(false),
+                            RowDataSerializationSchema.forRetract(),
                             null,
                             true)) {
                 writer.initialize(context.metricGroup());
@@ -307,11 +310,12 @@ public class FlinkSinkWriterTest extends FlinkTestBase {
                         FlinkConversions.toFlinkRowType(schema.getRowType()),
                         null,
                         context.getMailboxExecutor(),
-                        RowDataSerializationSchema.forRetract(false),
+                        RowDataSerializationSchema.forRetract(),
                         reportedOffsets::put,
                         true)) {
             writer.initialize(context.metricGroup());
-            writer.writeRow(OperationType.RETRACT, row(1, 3L)).get(30, TimeUnit.SECONDS);
+            writer.write(GenericRowData.ofKind(RowKind.DELETE, 1, 3L), new MockSinkWriterContext());
+            writer.flush(false);
             long logEndOffset =
                     admin.listOffsets(
                                     sinkTablePath,
@@ -324,6 +328,16 @@ public class FlinkSinkWriterTest extends FlinkTestBase {
             assertThat(reportedOffsets)
                     .containsExactlyEntriesOf(
                             Collections.singletonMap(new TableBucket(tableId, 0), logEndOffset));
+        }
+        try (Table table = conn.getTable(sinkTablePath)) {
+            InternalRow result =
+                    table.newLookup()
+                            .createLookuper()
+                            .lookup(GenericRow.of(1))
+                            .get()
+                            .getSingletonRow();
+            assertThat(result).isNotNull();
+            assertThat(result.getLong(1)).isEqualTo(-3L);
         }
     }
 

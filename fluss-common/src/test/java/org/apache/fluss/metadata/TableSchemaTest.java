@@ -54,6 +54,15 @@ class TableSchemaTest {
                 .isEqualTo(AggFunctions.SUM())
                 .hasSameHashCodeAs(AggFunctions.SUM());
         assertThat(explicitFalse.getParameters()).isEmpty();
+        AggFunction explicitTrue =
+                AggFunctions.of(
+                        AggFunctionType.SUM,
+                        Collections.singletonMap(AggFunctions.PARAM_IGNORE_RETRACT, "TRUE"));
+        AggFunction ignoreRetractSum = AggFunctions.SUM().withIgnoreRetract(true);
+        assertThat(explicitTrue.isIgnoreRetract()).isTrue();
+        assertThat(explicitTrue.getParameters())
+                .containsEntry(AggFunctions.PARAM_IGNORE_RETRACT, "true");
+        assertThat(explicitTrue).isEqualTo(ignoreRetractSum).hasSameHashCodeAs(ignoreRetractSum);
         assertThat(
                         TableChange.addColumn(
                                         "another",
