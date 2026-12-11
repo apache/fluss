@@ -67,22 +67,23 @@ USE fluss_catalog;
 
 -- Enable lakehouse storage with Paimon format
 CALL sys.set_cluster_configs(
-  config_pairs => 'datalake.enabled', 'true', 'datalake.format', 'paimon'
+  'datalake.enabled', 'true',
+  'datalake.format', 'paimon'
 );
 
 -- Disable lakehouse storage
 CALL sys.set_cluster_configs(
-  config_pairs => 'datalake.enabled', 'false'
+  'datalake.enabled', 'false'
 );
 
 -- Set RocksDB shared rate limiter to 200MB/sec
 CALL sys.set_cluster_configs(
-  config_pairs => 'kv.rocksdb.shared-rate-limiter.bytes-per-sec', '200MB'
+  'kv.rocksdb.shared-rate-limiter.bytes-per-sec', '200MB'
 );
 
 -- Allow expired active log segments to be rolled
 CALL sys.set_cluster_configs(
-  config_pairs => 'log.retention.roll-active-segment.enabled', 'true'
+  'log.retention.roll-active-segment.enabled', 'true'
 );
 ```
 
