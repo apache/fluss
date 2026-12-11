@@ -68,9 +68,8 @@ class TableDescriptorValidationTest {
         assertThat(plainTableInfo().getTableConfig().getKvKeyLayout()).isEqualTo(KvKeyLayout.PLAIN);
         assertThatCode(() -> validate(pkTableWithProperty(key, "PLAIN"), null))
                 .doesNotThrowAnyException();
-        assertThatThrownBy(() -> validate(pkTableWithProperty(key, "NAMESPACED"), null))
-                .isInstanceOf(InvalidTableException.class)
-                .hasMessageContaining("reserved for internal");
+        assertThatCode(() -> validate(pkTableWithProperty(key, "NAMESPACED"), null))
+                .doesNotThrowAnyException();
         assertThatThrownBy(() -> validate(pkTableWithProperty(key, "invalid"), null))
                 .isInstanceOf(InvalidConfigException.class)
                 .hasMessageContaining(key);
@@ -641,6 +640,44 @@ class TableDescriptorValidationTest {
                                                 ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION.key())))
                 .isInstanceOf(InvalidAlterTableException.class)
                 .hasMessageContaining(ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION.key());
+    }
+
+    @Test
+    void testKvValueEncodingIsInternalAndFixed() {
+        TableDescriptor descriptor =
+                pkTableWithProperty(ConfigOptions.TABLE_KV_VALUE_ENCODING.key(), "KEY_EXCLUDED");
+        assertThatCode(() -> validate(descriptor, null)).doesNotThrowAnyException();
+        assertThatThrownBy(
+                        () ->
+                                TableDescriptorValidation.validateAlterTableProperties(
+                                        plainTableInfo(),
+                                        Collections.singleton(
+                                                ConfigOptions.TABLE_KV_VALUE_ENCODING.key())))
+                .isInstanceOf(InvalidAlterTableException.class)
+                .hasMessageContaining(ConfigOptions.TABLE_KV_VALUE_ENCODING.key());
+    }
+
+    @Test
+    void testKeyExcludedRequiresNonLakeCompactedPrimaryKeyTable() {
+        TableDescriptor noPrimaryKey =
+                logTableWithProperty(ConfigOptions.TABLE_KV_VALUE_ENCODING.key(), "KEY_EXCLUDED");
+        TableDescriptor indexed =
+                pkTableWithProperties(
+                        ConfigOptions.TABLE_KV_VALUE_ENCODING.key(),
+                        "KEY_EXCLUDED",
+                        ConfigOptions.TABLE_KV_FORMAT.key(),
+                        "INDEXED");
+        TableDescriptor lake =
+                pkTableWithProperties(
+                        ConfigOptions.TABLE_KV_VALUE_ENCODING.key(),
+                        "KEY_EXCLUDED",
+                        ConfigOptions.TABLE_DATALAKE_FORMAT.key(),
+                        "PAIMON");
+        for (TableDescriptor descriptor : Arrays.asList(noPrimaryKey, indexed, lake)) {
+            assertThatThrownBy(() -> validate(descriptor, null))
+                    .isInstanceOf(InvalidConfigException.class)
+                    .hasMessageContaining("KEY_EXCLUDED requires");
+        }
     }
 
     @Test

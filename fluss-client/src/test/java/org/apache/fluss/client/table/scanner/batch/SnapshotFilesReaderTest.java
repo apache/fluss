@@ -25,6 +25,7 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvNamespace;
+import org.apache.fluss.row.encode.KvValueEncoding;
 import org.apache.fluss.row.encode.ValueEncoder;
 import org.apache.fluss.types.DataTypes;
 
@@ -33,7 +34,7 @@ import io.github.fluss_contrib.rocksdb.Options;
 import io.github.fluss_contrib.rocksdb.RocksDB;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.nio.file.Path;
 
@@ -46,8 +47,8 @@ class SnapshotFilesReaderTest {
     @TempDir private Path tempDir;
 
     @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void testScanDataNamespace(boolean includeData) throws Exception {
+    @CsvSource({"FULL_ROW,true", "FULL_ROW,false", "KEY_EXCLUDED,true", "KEY_EXCLUDED,false"})
+    void testScanDataNamespace(KvValueEncoding encoding, boolean includeData) throws Exception {
         KvKeyLayout keyLayout = KvKeyLayout.NAMESPACED;
         RocksDB.loadLibrary();
         Schema schema = Schema.newBuilder().column("id", DataTypes.INT()).primaryKey("id").build();
@@ -56,6 +57,7 @@ class SnapshotFilesReaderTest {
                         .schema(schema)
                         .distributedBy(1, "id")
                         .property(ConfigOptions.TABLE_KV_KEY_LAYOUT, keyLayout)
+                        .property(ConfigOptions.TABLE_KV_VALUE_ENCODING, encoding)
                         .build();
         TableInfo tableInfo =
                 TableInfo.of(TablePath.of("test_db", "snapshot"), 1L, 1, descriptor, null, 0L, 0L);
@@ -66,9 +68,12 @@ class SnapshotFilesReaderTest {
                 FlushOptions flushOptions = new FlushOptions().setWaitForFlush(true)) {
             if (includeData) {
                 db.put(
-                        keyLayout.encode(KvNamespace.DATA, new byte[] {1}),
-                        ValueEncoder.encodeValue(
-                                (short) 1, compactedRow(schema.getRowType(), new Object[] {42})));
+                        keyLayout.encode(KvNamespace.DATA, new byte[] {7}),
+                        encoding == KvValueEncoding.KEY_EXCLUDED
+                                ? new byte[] {1, 0}
+                                : ValueEncoder.encodeValue(
+                                        (short) 1,
+                                        compactedRow(schema.getRowType(), new Object[] {7})));
             }
             db.put(
                     keyLayout.encode(KvNamespace.INDEX_PROGRESS, new byte[] {1}),
@@ -80,7 +85,7 @@ class SnapshotFilesReaderTest {
                 new SnapshotFilesReader(tableInfo, schemaGetter, dbPath, null)) {
             if (includeData) {
                 assertThat(reader.hasNext()).isTrue();
-                assertThat(reader.next().getInt(0)).isEqualTo(42);
+                assertThat(reader.next().getInt(0)).isEqualTo(7);
             }
             assertThat(reader.hasNext()).isFalse();
         }

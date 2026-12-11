@@ -21,7 +21,6 @@ import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.record.BinaryValue;
 import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvNamespace;
-import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.server.kv.historical.HistoricalKvKeyEncoder;
 import org.apache.fluss.server.kv.historical.HistoricalKvTombstone;
 import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer;
@@ -108,25 +107,30 @@ public final class KvStateAccessor {
      * value is returned directly without reading RocksDB or decoding it again.
      *
      * <p>Callers must hold the KV lock. Write batches must keep the write lock throughout apply so
-     * their prewrite mutations remain visible to later records in the batch.
+     * their prewrite mutations remain visible to later records in the batch. A decoder may return a
+     * row backed by reusable storage; consume it before the next lookup.
      *
-     * @param key the encoded physical key to look up
-     * @param valueDecoder decodes values read from local state
+     * @param storageKey the local-state key, including the historical partition prefix when needed
+     * @param valueDecoder decodes values read from local state using the physical key
      * @param fallbackLookup an in-memory lookup of previously saved results, or null to read
      *     RocksDB on a prewrite buffer miss
      */
     @Nullable
     public BinaryValue lookup(
-            Key key, ValueDecoder valueDecoder, @Nullable Supplier<BinaryValue> fallbackLookup)
+            Key storageKey,
+            KvStateValueDecoder valueDecoder,
+            @Nullable Supplier<BinaryValue> fallbackLookup)
             throws IOException {
-        KvStateLookupResult localResult = lookupPreWriteBuffer(key);
+        KvStateLookupResult localResult = lookupPreWriteBuffer(storageKey);
         if (localResult.status() == KvStateLookupResult.Status.NOT_FOUND) {
             if (fallbackLookup != null) {
                 return fallbackLookup.get();
             }
-            localResult = lookupRocksDB(key);
+            localResult = lookupRocksDB(storageKey);
         }
-        return localResult.isPresent() ? valueDecoder.decodeValue(localResult.value()) : null;
+        return localResult.isPresent()
+                ? valueDecoder.decode(storageKey.get(), localResult.value())
+                : null;
     }
 
     /** Adds an insert mutation to the prewrite buffer. */

@@ -35,7 +35,8 @@ import java.util.List;
  */
 public class CompactedKeyDecoder implements KeyDecoder {
 
-    private final DataType[] keyDataTypes;
+    private final int keyFieldCount;
+    private final CompactedRowDeserializer deserializer;
 
     /**
      * Create a key decoder to decode the key bytes back to a row containing only key fields.
@@ -56,11 +57,12 @@ public class CompactedKeyDecoder implements KeyDecoder {
     }
 
     public CompactedKeyDecoder(RowType rowType, int[] keyFieldPos) {
-        // for decoding key fields
-        keyDataTypes = new DataType[keyFieldPos.length];
-        for (int i = 0; i < keyFieldPos.length; i++) {
+        keyFieldCount = keyFieldPos.length;
+        DataType[] keyDataTypes = new DataType[keyFieldCount];
+        for (int i = 0; i < keyFieldCount; i++) {
             keyDataTypes[i] = rowType.getTypeAt(keyFieldPos[i]).copy(false);
         }
+        deserializer = new CompactedRowDeserializer(keyDataTypes);
     }
 
     /**
@@ -71,14 +73,17 @@ public class CompactedKeyDecoder implements KeyDecoder {
      * @return a row containing only the decoded key fields
      */
     public InternalRow decodeKey(byte[] keyBytes) {
+        return decodeKey(MemorySegment.wrap(keyBytes), 0, keyBytes.length);
+    }
+
+    /** Decodes key fields directly from the given segment slice. */
+    public InternalRow decodeKey(MemorySegment segment, int offset, int sizeInBytes) {
         // Decode key fields directly into a GenericRow matching the decoded key size
         CompactedRowReader compactedRowReader = new CompactedRowReader(0);
-        compactedRowReader.pointTo(MemorySegment.wrap(keyBytes), 0, keyBytes.length);
+        compactedRowReader.pointTo(segment, offset, sizeInBytes);
 
-        CompactedRowDeserializer compactedRowDeserializer =
-                new CompactedRowDeserializer(keyDataTypes);
-        GenericRow genericRow = new GenericRow(keyDataTypes.length);
-        compactedRowDeserializer.deserialize(compactedRowReader, genericRow);
+        GenericRow genericRow = new GenericRow(keyFieldCount);
+        deserializer.deserialize(compactedRowReader, genericRow);
         return genericRow;
     }
 }

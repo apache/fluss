@@ -93,7 +93,7 @@ public class KvSnapshotBatchScanner implements BatchScanner {
 
     @Nullable private volatile Throwable initSnapshotFilesReaderException = null;
 
-    /** Creates a scanner for the given table bucket snapshot. */
+    /** Creates a snapshot scanner bound to the table's persisted storage encoding. */
     public KvSnapshotBatchScanner(
             TableInfo tableInfo,
             SchemaGetter schemaGetter,

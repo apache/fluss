@@ -1138,11 +1138,7 @@ public final class TabletService extends RpcServiceBase
             boolean appendedAny = false;
             while (context.isValid()
                     && (!appendedAny || builder.sizeInBytes() < effectiveBatchSize)) {
-                byte[] value = context.currentValue();
-                builder.append(
-                        value,
-                        context.getKvValueLayout().valueBodyOffset(),
-                        context.getKvValueLayout().valueBodyLength(value.length));
+                context.appendCurrentValue(builder);
                 context.advance();
                 appendedAny = true;
             }
