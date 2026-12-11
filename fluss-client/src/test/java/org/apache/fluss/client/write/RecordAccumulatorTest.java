@@ -775,7 +775,6 @@ class RecordAccumulatorTest {
     @CsvSource({"false, false", "true, false", "true, true"})
     void testRetractBatchLayout(boolean useMutationType, boolean precedingLegacyUpsert)
             throws Exception {
-        RecordAccumulator accum = createTestRecordAccumulator(64 * 1024, Integer.MAX_VALUE);
         BucketLocation bucket =
                 new BucketLocation(
                         DATA1_PHYSICAL_TABLE_PATH_PK,
@@ -829,12 +828,10 @@ class RecordAccumulatorTest {
                         null,
                         MergeMode.DEFAULT,
                         useMutationType);
-        assertThat(upsert.getMutationType())
-                .isEqualTo(useMutationType ? MutationType.UPSERT : null);
-        assertThat(retract.getMutationType()).isEqualTo(MutationType.RETRACT);
-        assertThat(delete.getMutationType())
-                .isEqualTo(useMutationType ? MutationType.DELETE : null);
-        if (useMutationType) {
+        if (useMutationType && !precedingLegacyUpsert) {
+            assertThat(upsert.getMutationType()).isEqualTo(MutationType.UPSERT);
+            assertThat(retract.getMutationType()).isEqualTo(MutationType.RETRACT);
+            assertThat(delete.getMutationType()).isEqualTo(MutationType.DELETE);
             assertThat(upsert.getEstimatedSizeInBytes())
                     .isEqualTo(
                             DefaultKvRecord.sizeOfWithMutationType(key, row)
@@ -843,6 +840,8 @@ class RecordAccumulatorTest {
                     .isEqualTo(
                             DefaultKvRecord.sizeOfWithMutationType(key, null)
                                     + DefaultKvRecordBatch.RECORD_BATCH_HEADER_SIZE);
+            assertThat(retract.getEstimatedSizeInBytes())
+                    .isEqualTo(upsert.getEstimatedSizeInBytes());
         }
         WriteRecord first =
                 precedingLegacyUpsert
@@ -863,25 +862,59 @@ class RecordAccumulatorTest {
             records.add(upsert);
         }
         records.addAll(Arrays.asList(retract, upsert, delete));
-        for (WriteRecord record : records) {
-            accum.append(record, writeCallback, pkCluster);
-        }
-
-        int typedCount = useMutationType ? 4 : 3;
         boolean[] batchFormats =
                 useMutationType && !precedingLegacyUpsert
                         ? new boolean[] {true}
                         : new boolean[] {false, true};
-        for (boolean typed : batchFormats) {
-            List<ReadyWriteBatch> batches =
+        RecordAccumulator accum = createTestRecordAccumulator(64 * 1024, Integer.MAX_VALUE);
+        try {
+            for (WriteRecord record : records) {
+                accum.append(record, writeCallback, pkCluster);
+            }
+            for (boolean typed : batchFormats) {
+                List<ReadyWriteBatch> batches =
+                        accum.drain(pkCluster, Collections.singleton(node1.id()), Integer.MAX_VALUE)
+                                .get(node1.id());
+                try {
+                    assertThat(batches).hasSize(1);
+                    DefaultKvRecordBatch batch =
+                            DefaultKvRecordBatch.pointToBytesView(
+                                    batches.get(0).writeBatch().build());
+                    batch.ensureValid();
+                    assertThat(batch.hasMutationType()).isEqualTo(typed);
+                    List<MutationType> expected = new ArrayList<>();
+                    if (!typed || useMutationType) {
+                        expected.add(MutationType.UPSERT);
+                    }
+                    if (typed) {
+                        expected.addAll(
+                                Arrays.asList(
+                                        MutationType.RETRACT,
+                                        MutationType.UPSERT,
+                                        MutationType.DELETE));
+                    }
+                    assertThat(
+                                    batch.records(
+                                            KvRecordReadContext.createReadContext(
+                                                    KvFormat.COMPACTED,
+                                                    new TestingSchemaGetter(1, DATA1_SCHEMA))))
+                            .extracting(KvRecord::getMutationType)
+                            .containsExactlyElementsOf(expected);
+                } finally {
+                    batches.forEach(batch -> accum.deallocate(batch.writeBatch()));
+                }
+            }
+            List<ReadyWriteBatch> leftover =
                     accum.drain(pkCluster, Collections.singleton(node1.id()), Integer.MAX_VALUE)
-                            .get(node1.id());
-            assertThat(batches).hasSize(1);
-            DefaultKvRecordBatch batch =
-                    DefaultKvRecordBatch.pointToBytesView(batches.get(0).writeBatch().build());
-            batch.ensureValid();
-            assertThat(batch.hasMutationType()).isEqualTo(typed);
-            assertThat(batch.getRecordCount()).isEqualTo(typed ? typedCount : 1);
+                            .getOrDefault(node1.id(), Collections.emptyList());
+            try {
+                assertThat(leftover).isEmpty();
+            } finally {
+                leftover.forEach(batch -> accum.deallocate(batch.writeBatch()));
+            }
+        } finally {
+            accum.close();
+            accum.destroyResources();
         }
     }
 

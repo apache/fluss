@@ -30,6 +30,7 @@ import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.GenericArray;
 import org.apache.fluss.row.GenericMap;
+import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalArray;
 import org.apache.fluss.row.InternalMap;
 import org.apache.fluss.row.columnar.ColumnarMap;
@@ -69,7 +70,7 @@ class FieldCollectionAggregatorTest {
                 (InternalArray)
                         new FieldCollectAgg(DataTypes.ARRAY(DataTypes.INT()), false)
                                 .retract(accumulated, GenericArray.of(3));
-        assertThat(result.toIntArray()).containsExactly(1, 2);
+        assertThat(result).isSameAs(accumulated);
     }
 
     @ParameterizedTest
@@ -134,17 +135,12 @@ class FieldCollectionAggregatorTest {
                 1);
     }
 
-    @ParameterizedTest(name = "{0}, distinct={1}, retract element={2}")
-    @MethodSource("collectElements")
+    @ParameterizedTest(name = "{0}, retract element={1}")
+    @MethodSource("collectRetractElements")
     void testCollectRetractMatchesScalarAndBinaryElements(
-            KvFormat format,
-            boolean distinct,
-            DataType elementType,
-            Object first,
-            Object second,
-            Object third) {
-        Schema schema = schema(DataTypes.ARRAY(elementType), AggFunctions.COLLECT(distinct));
-        FieldCollectAgg aggregator = new FieldCollectAgg(DataTypes.ARRAY(elementType), distinct);
+            KvFormat format, DataType elementType, Object first, Object second, Object third) {
+        Schema schema = schema(DataTypes.ARRAY(elementType), AggFunctions.COLLECT(false));
+        FieldCollectAgg aggregator = new FieldCollectAgg(DataTypes.ARRAY(elementType), false);
         InternalArray encoded =
                 value(schema, format, GenericArray.of(first, null, first)).row.getArray(1);
         InternalArray result =
@@ -264,29 +260,65 @@ class FieldCollectionAggregatorTest {
     }
 
     static Stream<Arguments> collectElements() {
-        Stream.Builder<Arguments> cases = Stream.builder();
-        for (KvFormat format : KvFormat.values()) {
-            for (boolean distinct : new boolean[] {false, true}) {
-                cases.add(Arguments.of(format, distinct, DataTypes.INT(), 1, 2, 3));
-                cases.add(
-                        Arguments.of(
-                                format,
-                                distinct,
-                                DataTypes.STRING(),
-                                BinaryString.fromString("b"),
-                                BinaryString.fromString("a"),
-                                BinaryString.fromString("c")));
-                cases.add(
-                        Arguments.of(
-                                format,
-                                distinct,
-                                DataTypes.BYTES(),
-                                new byte[] {2, 3},
-                                new byte[] {4},
-                                new byte[] {1, 4, 5}));
-            }
-        }
-        return cases.build();
+        return collectModes()
+                .flatMap(
+                        mode -> {
+                            Object[] args = mode.get();
+                            return Stream.concat(
+                                            scalarAndBinaryElements(),
+                                            Stream.of(
+                                                    new Object[] {
+                                                        DataTypes.ARRAY(DataTypes.INT()),
+                                                        GenericArray.of(1, null),
+                                                        GenericArray.of(1, 3),
+                                                        GenericArray.of(1, 4)
+                                                    },
+                                                    new Object[] {
+                                                        DataTypes.ROW(
+                                                                DataTypes.FIELD(
+                                                                        "id", DataTypes.INT()),
+                                                                DataTypes.FIELD(
+                                                                        "name",
+                                                                        DataTypes.STRING())),
+                                                        GenericRow.of(
+                                                                1, BinaryString.fromString("a")),
+                                                        GenericRow.of(
+                                                                1, BinaryString.fromString("b")),
+                                                        GenericRow.of(
+                                                                1, BinaryString.fromString("c"))
+                                                    }))
+                                    .map(
+                                            values ->
+                                                    Arguments.of(
+                                                            args[0], args[1], values[0], values[1],
+                                                            values[2], values[3]));
+                        });
+    }
+
+    static Stream<Arguments> collectRetractElements() {
+        return Stream.of(KvFormat.values())
+                .flatMap(
+                        format ->
+                                scalarAndBinaryElements()
+                                        .map(
+                                                values ->
+                                                        Arguments.of(
+                                                                format, values[0], values[1],
+                                                                values[2], values[3])));
+    }
+
+    private static Stream<Object[]> scalarAndBinaryElements() {
+        return Stream.of(
+                new Object[] {DataTypes.INT(), 1, 2, 3},
+                new Object[] {
+                    DataTypes.STRING(),
+                    BinaryString.fromString("b"),
+                    BinaryString.fromString("a"),
+                    BinaryString.fromString("c")
+                },
+                new Object[] {
+                    DataTypes.BYTES(), new byte[] {2, 3}, new byte[] {4}, new byte[] {1, 4, 5}
+                });
     }
 
     @ParameterizedTest

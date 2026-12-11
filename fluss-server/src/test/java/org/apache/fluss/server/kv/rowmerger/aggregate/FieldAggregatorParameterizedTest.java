@@ -243,18 +243,19 @@ class FieldAggregatorParameterizedTest {
                 Arguments.of(DataTypes.DOUBLE(), 0.0, 0.0, Double.NaN));
     }
 
-    @Test
-    void testProductRetractDivisionFailures() {
-        assertThatThrownBy(() -> new FieldProductAgg(DataTypes.INT()).retract(12, 0))
-                .isInstanceOf(ArithmeticException.class);
+    @ParameterizedTest
+    @ValueSource(strings = {"3.00", "0.00"})
+    void testProductRetractDecimalDivisionFailures(String divisor) {
         assertThatThrownBy(
                         () ->
                                 new FieldProductAgg(DataTypes.DECIMAL(10, 2))
-                                        .retract(
-                                                Decimal.fromBigDecimal(
-                                                        new BigDecimal("1.00"), 10, 2),
-                                                Decimal.fromBigDecimal(
-                                                        new BigDecimal("3.00"), 10, 2)))
+                                        .retract(decimal("1.00"), decimal(divisor)))
+                .isInstanceOf(ArithmeticException.class);
+    }
+
+    @Test
+    void testProductRetractIntegerDivisionByZero() {
+        assertThatThrownBy(() -> new FieldProductAgg(DataTypes.INT()).retract(12, 0))
                 .isInstanceOf(ArithmeticException.class);
     }
 
@@ -1019,10 +1020,13 @@ class FieldAggregatorParameterizedTest {
 
     private static Stream<Arguments> sumRetractions() {
         DataType decimal = DataTypes.DECIMAL(10, 2);
+        Decimal max = Decimal.fromBigDecimal(new BigDecimal("999999999999999999.99"), 20, 2);
+        Decimal min = Decimal.fromBigDecimal(new BigDecimal("-999999999999999999.99"), 20, 2);
         return Stream.of(
                 Arguments.of(DataTypes.TINYINT(), Byte.MIN_VALUE, (byte) 1, Byte.MAX_VALUE),
                 Arguments.of(DataTypes.SMALLINT(), Short.MAX_VALUE, (short) -1, Short.MIN_VALUE),
                 Arguments.of(DataTypes.INT(), Integer.MIN_VALUE, 1, Integer.MAX_VALUE),
+                Arguments.of(DataTypes.INT(), null, Integer.MIN_VALUE, Integer.MIN_VALUE),
                 Arguments.of(DataTypes.BIGINT(), Long.MAX_VALUE, -1L, Long.MIN_VALUE),
                 Arguments.of(
                         DataTypes.FLOAT(),
@@ -1031,6 +1035,7 @@ class FieldAggregatorParameterizedTest {
                         Float.NEGATIVE_INFINITY),
                 Arguments.of(DataTypes.DOUBLE(), 10.5, 2.0, 8.5),
                 Arguments.of(decimal, decimal("301.25"), decimal("100.50"), decimal("200.75")),
+                Arguments.of(DataTypes.DECIMAL(20, 2), max, min, null),
                 Arguments.of(DataTypes.TINYINT(), null, (byte) 10, (byte) -10),
                 Arguments.of(DataTypes.SMALLINT(), null, (short) 10, (short) -10),
                 Arguments.of(DataTypes.FLOAT(), null, 10.0f, -10.0f),
@@ -1038,12 +1043,6 @@ class FieldAggregatorParameterizedTest {
                 Arguments.of(decimal, null, decimal("10.00"), decimal("-10.00")),
                 Arguments.of(DataTypes.BIGINT(), 10L, null, 10L),
                 Arguments.of(DataTypes.BIGINT(), null, null, null));
-    }
-
-    @Test
-    void testRetractAtIntegerMinimumWrapsAtTypeWidth() {
-        FieldSumAgg sum = new FieldSumAgg(DataTypes.INT());
-        assertThat(sum.retract(null, Integer.MIN_VALUE)).isEqualTo(Integer.MIN_VALUE);
     }
 
     @ParameterizedTest
@@ -1076,6 +1075,7 @@ class FieldAggregatorParameterizedTest {
 
     private static void assertRetractResult(Object result, Object expected) {
         if (expected instanceof Decimal) {
+            assertThat(result).isInstanceOf(Decimal.class);
             assertThat(((Decimal) result).toBigDecimal())
                     .isEqualByComparingTo(((Decimal) expected).toBigDecimal());
         } else {
@@ -1170,13 +1170,5 @@ class FieldAggregatorParameterizedTest {
     private static TimestampLtz timestampLtz(String timestamp) {
         Instant instant = LocalDateTime.parse(timestamp).toInstant(ZoneOffset.UTC);
         return TimestampLtz.fromInstant(instant);
-    }
-
-    @Test
-    void testSumRetractDecimalOverflow() {
-        DataType type = DataTypes.DECIMAL(20, 2);
-        Decimal max = Decimal.fromBigDecimal(new BigDecimal("999999999999999999.99"), 20, 2);
-        Decimal min = Decimal.fromBigDecimal(new BigDecimal("-999999999999999999.99"), 20, 2);
-        assertThat(new FieldSumAgg(type).retract(max, min)).isNull();
     }
 }

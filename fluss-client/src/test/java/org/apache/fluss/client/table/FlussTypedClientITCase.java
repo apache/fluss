@@ -100,7 +100,6 @@ public class FlussTypedClientITCase extends ClientToServerITCaseBase {
                     table.newUpsert().enableRetract().createTypedWriter(ContributionPojo.class);
             writer.upsert(new ContributionPojo(1, 10L)).get();
             writer.retract(new ContributionPojo(1, 3L)).get();
-            writer.flush();
             assertThat(
                             table.newLookup()
                                     .createLookuper()
