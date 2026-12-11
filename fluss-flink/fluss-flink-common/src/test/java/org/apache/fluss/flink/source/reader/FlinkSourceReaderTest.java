@@ -1306,6 +1306,7 @@ class FlinkSourceReaderTest extends FlinkTestBase {
                     context,
                     null,
                     null,
+                    null,
                     flinkSourceReaderMetrics,
                     recordEmitter,
                     lakeSource);
