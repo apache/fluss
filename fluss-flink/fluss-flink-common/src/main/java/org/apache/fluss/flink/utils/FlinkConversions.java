@@ -78,7 +78,6 @@ import static org.apache.fluss.config.FlussConfigUtils.isTableStorageConfig;
 import static org.apache.fluss.flink.FlinkConnectorOptions.AUTO_INCREMENT_FIELDS;
 import static org.apache.fluss.flink.FlinkConnectorOptions.BUCKET_KEY;
 import static org.apache.fluss.flink.FlinkConnectorOptions.BUCKET_NUMBER;
-import static org.apache.fluss.flink.FlinkConnectorOptions.DEDUPLICATION_KEY;
 import static org.apache.fluss.flink.FlinkConnectorOptions.MATERIALIZED_TABLE_DEFINITION_QUERY;
 import static org.apache.fluss.flink.FlinkConnectorOptions.MATERIALIZED_TABLE_EXPANDED_QUERY;
 import static org.apache.fluss.flink.FlinkConnectorOptions.MATERIALIZED_TABLE_INTERVAL_FRESHNESS;
@@ -90,6 +89,7 @@ import static org.apache.fluss.flink.FlinkConnectorOptions.MATERIALIZED_TABLE_RE
 import static org.apache.fluss.flink.FlinkConnectorOptions.MATERIALIZED_TABLE_REFRESH_HANDLER_DESCRIPTION;
 import static org.apache.fluss.flink.FlinkConnectorOptions.MATERIALIZED_TABLE_REFRESH_MODE;
 import static org.apache.fluss.flink.FlinkConnectorOptions.MATERIALIZED_TABLE_REFRESH_STATUS;
+import static org.apache.fluss.flink.FlinkConnectorOptions.TABLE_DEDUP_KEYS;
 import static org.apache.fluss.flink.adapter.CatalogTableAdapter.toCatalogTable;
 import static org.apache.fluss.utils.PropertiesUtils.excludeByPrefix;
 
@@ -169,10 +169,10 @@ public class FlinkConversions {
 
         // now, put distribution information to options
         newOptions.put(BUCKET_NUMBER.key(), String.valueOf(tableInfo.getNumBuckets()));
-        newOptions.remove(DEDUPLICATION_KEY.key());
+        newOptions.remove(TABLE_DEDUP_KEYS.key());
         if (tableInfo.hasDeduplicationKey()) {
             newOptions.put(
-                    DEDUPLICATION_KEY.key(), String.join(",", tableInfo.getDeduplicationKeys()));
+                    TABLE_DEDUP_KEYS.key(), String.join(",", tableInfo.getDeduplicationKeys()));
         }
         if (!tableInfo.getBucketKeys().isEmpty()) {
             newOptions.put(BUCKET_KEY.key(), String.join(",", tableInfo.getBucketKeys()));
@@ -443,7 +443,7 @@ public class FlinkConversions {
         options.toMap()
                 .forEach(
                         (k, v) -> {
-                            if (isTableStorageConfig(k)) {
+                            if (isTableStorageConfig(k) && !TABLE_DEDUP_KEYS.key().equals(k)) {
                                 properties.put(k, v);
                             }
                         });
@@ -545,7 +545,7 @@ public class FlinkConversions {
 
     private static TableChange convertSetOption(
             org.apache.flink.table.catalog.TableChange.SetOption flinkSetOption) {
-        if (DEDUPLICATION_KEY.key().equals(flinkSetOption.getKey())) {
+        if (TABLE_DEDUP_KEYS.key().equals(flinkSetOption.getKey())) {
             throw new UnsupportedOperationException("The deduplication key cannot be changed.");
         }
         if (BUCKET_NUMBER.key().equals(flinkSetOption.getKey())) {
@@ -556,7 +556,7 @@ public class FlinkConversions {
 
     private static TableChange.ResetOption convertResetOption(
             org.apache.flink.table.catalog.TableChange.ResetOption flinkResetOption) {
-        if (DEDUPLICATION_KEY.key().equals(flinkResetOption.getKey())) {
+        if (TABLE_DEDUP_KEYS.key().equals(flinkResetOption.getKey())) {
             throw new UnsupportedOperationException("The deduplication key cannot be removed.");
         }
         return TableChange.reset(flinkResetOption.getKey());
@@ -838,7 +838,7 @@ public class FlinkConversions {
         // properties.
         customProperties.remove(BUCKET_KEY.key());
         customProperties.remove(BUCKET_NUMBER.key());
-        customProperties.remove(DEDUPLICATION_KEY.key());
+        customProperties.remove(TABLE_DEDUP_KEYS.key());
         return customProperties;
     }
 }

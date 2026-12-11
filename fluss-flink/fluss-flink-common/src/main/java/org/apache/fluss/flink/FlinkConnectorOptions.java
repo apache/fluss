@@ -72,8 +72,8 @@ public class FlinkConnectorOptions {
                                     + "If the table has no primary key and the bucket key is not specified, "
                                     + "the data will be distributed to each bucket randomly.");
 
-    public static final ConfigOption<String> DEDUPLICATION_KEY =
-            ConfigOptions.key("deduplication.key")
+    public static final ConfigOption<String> TABLE_DEDUP_KEYS =
+            ConfigOptions.key("table.dedup.keys")
                     .stringType()
                     .noDefaultValue()
                     .withDescription(

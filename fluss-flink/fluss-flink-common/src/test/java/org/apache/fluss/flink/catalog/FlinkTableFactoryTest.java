@@ -114,7 +114,7 @@ abstract class FlinkTableFactoryTest {
         ResolvedSchema schema =
                 ResolvedSchema.of(Column.physical("id", DataTypes.BIGINT().notNull()));
         Map<String, String> options = getBasicOptions();
-        options.put("deduplication.key", "id");
+        options.put("table.dedup.keys", "id");
         options.put("table.deduplication.ttl", "24 h");
         options.put(FlinkConnectorOptions.BUCKET_NUMBER.key(), "1");
         FlinkTableSink sink = (FlinkTableSink) createTableSink(schema, options);
@@ -167,7 +167,7 @@ abstract class FlinkTableFactoryTest {
                                 DataTypes.ROW(DataTypes.BIGINT())))
                 .isTrue();
 
-        options.put(FlinkConnectorOptions.DEDUPLICATION_KEY.key(), "id");
+        options.put(FlinkConnectorOptions.TABLE_DEDUP_KEYS.key(), "id");
         FlinkTableSource deduplicating =
                 (FlinkTableSource)
                         createTableSource(
@@ -187,7 +187,7 @@ abstract class FlinkTableFactoryTest {
         ResolvedSchema schema =
                 ResolvedSchema.of(Column.physical("id", DataTypes.BIGINT().notNull()));
         Map<String, String> options = getBasicOptions();
-        options.put(FlinkConnectorOptions.DEDUPLICATION_KEY.key(), "id");
+        options.put(FlinkConnectorOptions.TABLE_DEDUP_KEYS.key(), "id");
         FlinkTableSource deduplicating =
                 (FlinkTableSource)
                         createTableSource(

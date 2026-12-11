@@ -66,7 +66,7 @@ public class FlinkConnectorOptionsUtils {
 
     /** Returns the declared deduplication keys, or null when the option is absent. */
     public static @Nullable List<String> getDeduplicationKeys(Map<String, String> tableOptions) {
-        String declared = tableOptions.get(FlinkConnectorOptions.DEDUPLICATION_KEY.key());
+        String declared = tableOptions.get(FlinkConnectorOptions.TABLE_DEDUP_KEYS.key());
         if (declared == null) {
             return null;
         }

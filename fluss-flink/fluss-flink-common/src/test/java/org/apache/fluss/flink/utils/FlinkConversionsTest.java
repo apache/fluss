@@ -100,7 +100,7 @@ public class FlinkConversionsTest {
     @Test
     void testDeduplicationKeyRoundTripRemainsLogTable() {
         Map<String, String> options = new HashMap<>();
-        options.put("deduplication.key", "id");
+        options.put("table.dedup.keys", "id");
         options.put("table.deduplication.ttl", "24 h");
         ResolvedSchema resolvedSchema =
                 ResolvedSchema.of(
@@ -119,7 +119,8 @@ public class FlinkConversionsTest {
         assertThat(descriptor.hasPrimaryKey()).isFalse();
         assertThat(descriptor.getSchema().getDeduplicationKeyColumnNames()).containsExactly("id");
         assertThat(descriptor.getBucketKeys()).containsExactly("id");
-        assertThat(descriptor.getCustomProperties()).doesNotContainKey("deduplication.key");
+        assertThat(descriptor.getProperties()).doesNotContainKey("table.dedup.keys");
+        assertThat(descriptor.getCustomProperties()).doesNotContainKey("table.dedup.keys");
         assertThat(descriptor.getProperties()).containsEntry("table.deduplication.ttl", "24 h");
         TableInfo tableInfo =
                 TableInfo.of(
@@ -131,7 +132,7 @@ public class FlinkConversionsTest {
                         0L,
                         0L);
         CatalogTable restored = (CatalogTable) FlinkConversions.toFlinkTable(tableInfo);
-        assertThat(restored.getOptions()).containsEntry("deduplication.key", "id");
+        assertThat(restored.getOptions()).containsEntry("table.dedup.keys", "id");
         assertThat(restored.getOptions()).containsEntry("table.deduplication.ttl", "24 h");
         assertThat(new TestSchemaResolver().resolve(restored.getUnresolvedSchema()).getPrimaryKey())
                 .isEmpty();
@@ -163,16 +164,16 @@ public class FlinkConversionsTest {
                         Schema.newBuilder().fromResolvedSchema(schema).build(),
                         null,
                         Collections.emptyList(),
-                        Collections.singletonMap("deduplication.key", "id"));
+                        Collections.singletonMap("table.dedup.keys", "id"));
         return new ResolvedCatalogTable(catalogTable, schema);
     }
 
     @Test
     void testDeduplicationCannotBeChangedThroughOptions() {
         assertThatThrownBy(
-                        () -> FlinkConversions.toFlussTableChanges(set("deduplication.key", "id")))
+                        () -> FlinkConversions.toFlussTableChanges(set("table.dedup.keys", "id")))
                 .isInstanceOf(UnsupportedOperationException.class);
-        assertThatThrownBy(() -> FlinkConversions.toFlussTableChanges(reset("deduplication.key")))
+        assertThatThrownBy(() -> FlinkConversions.toFlussTableChanges(reset("table.dedup.keys")))
                 .isInstanceOf(UnsupportedOperationException.class);
     }
 

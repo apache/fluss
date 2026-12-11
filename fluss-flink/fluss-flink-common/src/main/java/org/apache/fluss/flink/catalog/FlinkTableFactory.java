@@ -280,7 +280,7 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
                                 FlinkConnectorOptions.AUTO_INCREMENT_FIELDS,
                                 FlinkConnectorOptions.BUCKET_KEY,
                                 FlinkConnectorOptions.BUCKET_NUMBER,
-                                FlinkConnectorOptions.DEDUPLICATION_KEY,
+                                FlinkConnectorOptions.TABLE_DEDUP_KEYS,
                                 FlinkConnectorOptions.SCAN_STARTUP_MODE,
                                 FlinkConnectorOptions.SCAN_STARTUP_TIMESTAMP,
                                 FlinkConnectorOptions.SCAN_COMMIT_OFFSET_ON_CHECKPOINT,

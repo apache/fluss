@@ -152,7 +152,7 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
     void testDeduplicatingLogTable() throws Exception {
         tEnv.executeSql(
                 "create table dedup_events (id int, payload string) with "
-                        + "('bucket.num' = '1', 'deduplication.key' = 'id')");
+                        + "('bucket.num' = '1', 'table.dedup.keys' = 'id')");
         tEnv.executeSql(
                         "insert into dedup_events values (cast(null as int), 'first'), (2, 'second')")
                 .await();

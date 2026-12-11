@@ -900,7 +900,7 @@ public class FlinkTableSource
     }
 
     private boolean hasDeduplicationKey() {
-        return tableOptions.containsKey(FlinkConnectorOptions.DEDUPLICATION_KEY.key())
+        return tableOptions.containsKey(FlinkConnectorOptions.TABLE_DEDUP_KEYS.key())
                 || tableConfig.getDeduplicationTTL().isPresent();
     }
 

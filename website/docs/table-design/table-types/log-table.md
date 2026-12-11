@@ -38,7 +38,7 @@ CREATE TABLE events (
   payload STRING
 ) WITH (
   'bucket.num' = '16',
-  'deduplication.key' = 'tenant_id,event_id'
+  'table.dedup.keys' = 'tenant_id,event_id'
 );
 ```
 
