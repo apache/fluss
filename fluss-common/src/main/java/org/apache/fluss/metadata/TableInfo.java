@@ -59,7 +59,8 @@ public final class TableInfo {
     private final RowType rowType;
     private final List<String> primaryKeys;
     private final List<String> physicalPrimaryKeys;
-    private final List<String> physicalDeduplicationKeys;
+    private final List<String> dedupKeys;
+    private final List<String> physicalDedupKeys;
     private final List<String> bucketKeys;
     private final List<String> partitionKeys;
     private final int numBuckets;
@@ -128,14 +129,14 @@ public final class TableInfo {
         this.rowType = schema.getRowType();
         this.primaryKeys = schema.getPrimaryKeyColumnNames();
         this.physicalPrimaryKeys = physicalKeyColumns(primaryKeys, partitionKeys);
-        this.physicalDeduplicationKeys =
-                Collections.unmodifiableList(
-                        physicalKeyColumns(getDeduplicationKeys(), partitionKeys));
         this.bucketKeys = bucketKeys;
         this.partitionKeys = partitionKeys;
         this.numBuckets = numBuckets;
         this.properties = properties;
         this.tableConfig = new TableConfig(properties);
+        this.dedupKeys = this.tableConfig.getDedupKeys();
+        this.physicalDedupKeys =
+                Collections.unmodifiableList(physicalKeyColumns(dedupKeys, partitionKeys));
         this.customProperties = customProperties;
         this.remoteDataDir = remoteDataDir;
         this.comment = comment;
@@ -218,25 +219,25 @@ public final class TableInfo {
     /**
      * Returns whether this log table filters subsequent records with the same deduplication key.
      */
-    public boolean hasDeduplicationKey() {
-        return schema.getDeduplicationKey().isPresent();
+    public boolean hasDedupKeys() {
+        return !dedupKeys.isEmpty();
     }
 
     /** Returns whether this table maintains bucket-local KV state. */
     @Internal
     public boolean hasKvState() {
-        return hasPrimaryKey() || hasDeduplicationKey();
+        return hasPrimaryKey() || hasDedupKeys();
     }
 
     /** Returns the logical deduplication key columns, including partition columns. */
-    public List<String> getDeduplicationKeys() {
-        return schema.getDeduplicationKeyColumnNames();
+    public List<String> getDedupKeys() {
+        return dedupKeys;
     }
 
     /** Returns the deduplication key in declared order, excluding partition columns. */
     @Internal
-    public List<String> getPhysicalDeduplicationKeys() {
-        return physicalDeduplicationKeys;
+    public List<String> getPhysicalDedupKeys() {
+        return physicalDedupKeys;
     }
 
     /**
@@ -282,8 +283,8 @@ public final class TableInfo {
     public boolean isDefaultBucketKey() {
         if (hasPrimaryKey()) {
             return bucketKeys.equals(physicalPrimaryKeys);
-        } else if (hasDeduplicationKey()) {
-            return bucketKeys.equals(physicalDeduplicationKeys);
+        } else if (hasDedupKeys()) {
+            return bucketKeys.equals(physicalDedupKeys);
         } else {
             return bucketKeys.isEmpty();
         }

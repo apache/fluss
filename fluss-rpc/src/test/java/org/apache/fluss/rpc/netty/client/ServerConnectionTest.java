@@ -20,6 +20,7 @@ package org.apache.fluss.rpc.netty.client;
 import org.apache.fluss.cluster.Endpoint;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.ServerType;
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.AuthenticationException;
 import org.apache.fluss.exception.DisconnectException;
@@ -479,8 +480,8 @@ public class ServerConnectionTest {
                                             .schema(
                                                     Schema.newBuilder()
                                                             .column("id", DataTypes.INT())
-                                                            .deduplicationKey("id")
                                                             .build())
+                                            .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
                                             .distributedBy(1)
                                             .build()
                                             .toJsonBytes());

@@ -106,7 +106,7 @@ public interface KeyEncoder {
 
     /** Creates a nullable key encoder for a deduplicating log table. */
     @Internal
-    static KeyEncoder ofDeduplicationKeyEncoder(RowType rowType, List<String> keyFields) {
+    static KeyEncoder ofDedupKeyEncoder(RowType rowType, List<String> keyFields) {
         return new NullableCompactedKeyEncoder(rowType, keyFields);
     }
 

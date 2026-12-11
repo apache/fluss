@@ -232,7 +232,7 @@ public class TableScan implements Scan {
                             "BatchScanner over a Log Table requires limit to be set. Table: %s, bucket: %s",
                             tableInfo.getTablePath(), tableBucket));
         }
-        if (tableInfo.hasDeduplicationKey()) {
+        if (tableInfo.hasDedupKeys()) {
             throw new UnsupportedOperationException(
                     "Deduplicating log tables do not support limit batch scans; use LogScanner instead.");
         }
@@ -263,7 +263,7 @@ public class TableScan implements Scan {
     @Override
     public BatchScanner createBatchScanner(TableBucket tableBucket, long snapshotId) {
         checkNoVariantProjection();
-        if (tableInfo.hasDeduplicationKey()) {
+        if (tableInfo.hasDedupKeys()) {
             throw new UnsupportedOperationException(
                     "Deduplicating log tables do not support KV snapshot row scans.");
         }

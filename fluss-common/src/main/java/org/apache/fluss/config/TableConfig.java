@@ -31,10 +31,16 @@ import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.utils.AutoPartitionStrategy;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Collectors;
+
+import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /**
  * Helper class to get table configs (prefixed with "table.*" properties).
@@ -118,15 +124,36 @@ public class TableConfig {
 
     /** Gets the TTL of KV state, including deduplication key state. */
     public Optional<Duration> getKvTTL() {
-        Optional<Duration> deduplicationTTL = getDeduplicationTTL();
-        return deduplicationTTL.isPresent()
-                ? deduplicationTTL
-                : config.getOptional(ConfigOptions.TABLE_KV_TTL);
+        Optional<Duration> dedupTTL = getDedupTTL();
+        return dedupTTL.isPresent() ? dedupTTL : config.getOptional(ConfigOptions.TABLE_KV_TTL);
+    }
+
+    /** Gets the deduplication key columns in declared order, including partition columns. */
+    public List<String> getDedupKeys() {
+        String keys = config.get(ConfigOptions.TABLE_DEDUP_KEYS);
+        if (keys == null) {
+            return Collections.emptyList();
+        }
+        List<String> parsed = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        for (String entry : keys.split(",", -1)) {
+            String column = entry.trim();
+            checkArgument(
+                    !column.isEmpty(), "table.dedup.keys must not contain blank column names.");
+            checkArgument(seen.add(column), "Duplicate deduplication key column '%s'.", column);
+            parsed.add(column);
+        }
+        return Collections.unmodifiableList(parsed);
+    }
+
+    /** Returns whether deduplication keys are configured. */
+    public boolean hasDedupKeys() {
+        return !getDedupKeys().isEmpty();
     }
 
     /** Gets the retention of deduplication keys in a log table. */
-    public Optional<Duration> getDeduplicationTTL() {
-        return config.getOptional(ConfigOptions.TABLE_DEDUPLICATION_TTL);
+    public Optional<Duration> getDedupTTL() {
+        return config.getOptional(ConfigOptions.TABLE_DEDUP_TTL);
     }
 
     /** Gets the optional row-level TTL time column of the table. */

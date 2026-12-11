@@ -2329,8 +2329,17 @@ public class ConfigOptions {
                                     + "Disabled if not configured, including for tables created before this option was introduced. "
                                     + "Can be dynamically enabled via ALTER TABLE.");
 
-    public static final ConfigOption<Duration> TABLE_DEDUPLICATION_TTL =
-            key("table.deduplication.ttl")
+    public static final ConfigOption<String> TABLE_DEDUP_KEYS =
+            key("table.dedup.keys")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Comma-separated names of physical columns that identify records for first-write deduplication in a log table. "
+                                    + "Nullable columns are supported. The keys must include all partition columns "
+                                    + "and cannot be combined with a primary key or altered after table creation.");
+
+    public static final ConfigOption<Duration> TABLE_DEDUP_TTL =
+            key("table.dedup.ttl")
                     .durationType()
                     .noDefaultValue()
                     .withDescription(

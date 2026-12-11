@@ -89,7 +89,6 @@ import static org.apache.fluss.flink.FlinkConnectorOptions.MATERIALIZED_TABLE_RE
 import static org.apache.fluss.flink.FlinkConnectorOptions.MATERIALIZED_TABLE_REFRESH_HANDLER_DESCRIPTION;
 import static org.apache.fluss.flink.FlinkConnectorOptions.MATERIALIZED_TABLE_REFRESH_MODE;
 import static org.apache.fluss.flink.FlinkConnectorOptions.MATERIALIZED_TABLE_REFRESH_STATUS;
-import static org.apache.fluss.flink.FlinkConnectorOptions.TABLE_DEDUP_KEYS;
 import static org.apache.fluss.flink.adapter.CatalogTableAdapter.toCatalogTable;
 import static org.apache.fluss.utils.PropertiesUtils.excludeByPrefix;
 
@@ -169,11 +168,6 @@ public class FlinkConversions {
 
         // now, put distribution information to options
         newOptions.put(BUCKET_NUMBER.key(), String.valueOf(tableInfo.getNumBuckets()));
-        newOptions.remove(TABLE_DEDUP_KEYS.key());
-        if (tableInfo.hasDeduplicationKey()) {
-            newOptions.put(
-                    TABLE_DEDUP_KEYS.key(), String.join(",", tableInfo.getDeduplicationKeys()));
-        }
         if (!tableInfo.getBucketKeys().isEmpty()) {
             newOptions.put(BUCKET_KEY.key(), String.join(",", tableInfo.getBucketKeys()));
         }
@@ -229,26 +223,6 @@ public class FlinkConversions {
                         column ->
                                 addColumnToSchema(
                                         schemBuilder, column, flinkTableConf, isAggregationEngine));
-
-        List<String> keyColumns =
-                FlinkConnectorOptionsUtils.getDeduplicationKeys(catalogBaseTable.getOptions());
-        if (keyColumns != null) {
-            for (String keyColumn : keyColumns) {
-                Column column =
-                        resolvedSchema
-                                .getColumn(keyColumn)
-                                .orElseThrow(
-                                        () ->
-                                                new CatalogException(
-                                                        "Deduplication key column does not exist: "
-                                                                + keyColumn));
-                if (!column.isPhysical()) {
-                    throw new CatalogException(
-                            "Deduplication key column must be a physical column: " + keyColumn);
-                }
-            }
-            schemBuilder.deduplicationKey(keyColumns);
-        }
 
         // Configure auto-increment columns based on the 'auto-increment.fields' option.
         if (flinkTableConf.containsKey(AUTO_INCREMENT_FIELDS.key())) {
@@ -443,7 +417,7 @@ public class FlinkConversions {
         options.toMap()
                 .forEach(
                         (k, v) -> {
-                            if (isTableStorageConfig(k) && !TABLE_DEDUP_KEYS.key().equals(k)) {
+                            if (isTableStorageConfig(k)) {
                                 properties.put(k, v);
                             }
                         });
@@ -545,9 +519,6 @@ public class FlinkConversions {
 
     private static TableChange convertSetOption(
             org.apache.flink.table.catalog.TableChange.SetOption flinkSetOption) {
-        if (TABLE_DEDUP_KEYS.key().equals(flinkSetOption.getKey())) {
-            throw new UnsupportedOperationException("The deduplication key cannot be changed.");
-        }
         if (BUCKET_NUMBER.key().equals(flinkSetOption.getKey())) {
             return TableChange.modifyBucketCount(Integer.parseInt(flinkSetOption.getValue()));
         }
@@ -556,9 +527,6 @@ public class FlinkConversions {
 
     private static TableChange.ResetOption convertResetOption(
             org.apache.flink.table.catalog.TableChange.ResetOption flinkResetOption) {
-        if (TABLE_DEDUP_KEYS.key().equals(flinkResetOption.getKey())) {
-            throw new UnsupportedOperationException("The deduplication key cannot be removed.");
-        }
         return TableChange.reset(flinkResetOption.getKey());
     }
 
@@ -838,7 +806,6 @@ public class FlinkConversions {
         // properties.
         customProperties.remove(BUCKET_KEY.key());
         customProperties.remove(BUCKET_NUMBER.key());
-        customProperties.remove(TABLE_DEDUP_KEYS.key());
         return customProperties;
     }
 }

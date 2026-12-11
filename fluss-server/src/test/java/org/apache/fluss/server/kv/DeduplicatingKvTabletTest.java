@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.kv;
 
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.exception.InvalidTableException;
@@ -80,8 +81,7 @@ class DeduplicatingKvTabletTest {
     void setUp() throws Exception {
         TablePath path = TablePath.of("testDb", "dedup");
         PhysicalTablePath physicalPath = PhysicalTablePath.of(path);
-        Schema schema =
-                Schema.newBuilder().column("id", DataTypes.INT()).deduplicationKey("id").build();
+        Schema schema = Schema.newBuilder().column("id", DataTypes.INT()).build();
         Configuration conf = new Configuration();
         TableBucket bucket = new TableBucket(0L, 0);
         File tabletDir = FlussPaths.logTabletDir(logDir, physicalPath, bucket);
@@ -106,7 +106,11 @@ class DeduplicatingKvTabletTest {
                         path,
                         log.getTableBucket().getTableId(),
                         SCHEMA_ID,
-                        TableDescriptor.builder().schema(schema).distributedBy(1).build(),
+                        TableDescriptor.builder()
+                                .schema(schema)
+                                .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
+                                .distributedBy(1)
+                                .build(),
                         null,
                         0L,
                         0L);
@@ -129,7 +133,9 @@ class DeduplicatingKvTabletTest {
                         tableConfig.getChangelogImage(),
                         KvManager.getDefaultRateLimiter(),
                         new AutoIncrementManager(
-                                schemas, path, tableConfig, new TestingSequenceGeneratorFactory()));
+                                schemas, path, tableConfig, new TestingSequenceGeneratorFactory()),
+                        SystemClock.getInstance(),
+                        tableConfig);
     }
 
     @AfterEach

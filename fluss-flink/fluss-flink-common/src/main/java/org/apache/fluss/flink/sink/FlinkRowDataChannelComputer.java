@@ -96,7 +96,7 @@ public class FlinkRowDataChannelComputer<InputT> implements ChannelComputer<Inpu
         this.bucketingFunction = BucketingFunction.of(lakeFormat);
         this.bucketKeyEncoder =
                 nullableBucketKey
-                        ? KeyEncoder.ofDeduplicationKeyEncoder(flussRowType, bucketKeys)
+                        ? KeyEncoder.ofDedupKeyEncoder(flussRowType, bucketKeys)
                         : KeyEncoder.ofBucketKeyEncoder(flussRowType, bucketKeys, lakeFormat);
         if (partitionKeys.isEmpty()) {
             this.partitionGetter = null;

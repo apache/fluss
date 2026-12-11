@@ -58,7 +58,7 @@ Consequently, a duplicate may refer to a row that is no longer readable, and key
 state grows with the number of distinct keys. Dropping the table or partition
 removes that scope's keys.
 
-Set `'table.deduplication.ttl' = '24 h'` to limit key retention. The TTL starts
+Set `'table.dedup.ttl' = '24 h'` to limit key retention. The TTL starts
 when the first record is accepted; duplicates do not refresh it. Cleanup uses
 the same best-effort RocksDB compaction mechanism as primary-key row TTL.
 An expired key can remain present until compaction removes it, after which a
@@ -68,8 +68,18 @@ by `table.log.ttl`. If the option is omitted, keys remain until their table or
 partition is dropped. The TTL must be at least one millisecond and cannot be
 changed after table creation.
 
-Java applications define the key with `Schema.Builder.deduplicationKey(...)`
-and write through the normal append API. A successful `AppendResult` means that
+Java applications set the key on `TableDescriptor` and write through the normal
+append API. To set a retention period, use `ConfigOptions.TABLE_DEDUP_TTL`:
+
+```java
+TableDescriptor descriptor = TableDescriptor.builder()
+        .schema(schema)
+        .property(ConfigOptions.TABLE_DEDUP_KEYS, "event_id")
+        .property(ConfigOptions.TABLE_DEDUP_TTL, Duration.ofHours(24))
+        .build();
+```
+
+A successful `AppendResult` means that
 the request succeeded, including when all rows were duplicates. Writer retries,
 acknowledgments, and recovery follow the primary-key table's existing behavior.
 A fully filtered write can produce an empty log batch, which advances the log

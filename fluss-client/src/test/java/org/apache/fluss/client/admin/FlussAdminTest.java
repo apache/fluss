@@ -23,6 +23,7 @@ import org.apache.fluss.client.utils.TestingRpcClient;
 import org.apache.fluss.cluster.Cluster;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.ServerType;
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.AuthorizationException;
 import org.apache.fluss.exception.ConsumerOffsetMetadataTooLargeException;
@@ -183,8 +184,7 @@ class FlussAdminTest {
                         CreateTableRequest request = (CreateTableRequest) raw;
                         assertThat(
                                         TableDescriptor.fromJsonBytes(request.getTableJson())
-                                                .getSchema()
-                                                .getDeduplicationKeyColumnNames())
+                                                .getDedupKeys())
                                 .containsExactly("id");
                         return CompletableFuture.completedFuture(new CreateTableResponse());
                     }
@@ -198,11 +198,8 @@ class FlussAdminTest {
                 };
         TableDescriptor descriptor =
                 TableDescriptor.builder()
-                        .schema(
-                                Schema.newBuilder()
-                                        .column("id", DataTypes.BIGINT())
-                                        .deduplicationKey("id")
-                                        .build())
+                        .schema(Schema.newBuilder().column("id", DataTypes.BIGINT()).build())
+                        .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
                         .build();
         try (FlussAdmin admin = new FlussAdmin(client, updater)) {
             admin.createTable(TablePath.of("db", "events"), descriptor, false)

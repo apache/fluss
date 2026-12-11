@@ -326,11 +326,8 @@ class TableDescriptorValidationTest {
     void testDeduplicationRejectsNonArrowFormat(String format) {
         TableDescriptor descriptor =
                 TableDescriptor.builder()
-                        .schema(
-                                Schema.newBuilder()
-                                        .column("id", DataTypes.BIGINT())
-                                        .deduplicationKey("id")
-                                        .build())
+                        .schema(Schema.newBuilder().column("id", DataTypes.BIGINT()).build())
+                        .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
                         .distributedBy(4)
                         .logFormat(LogFormat.valueOf(format))
                         .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 3)
@@ -344,13 +341,10 @@ class TableDescriptorValidationTest {
     void testDeduplicationTtl() {
         TableDescriptor descriptor =
                 TableDescriptor.builder()
-                        .schema(
-                                Schema.newBuilder()
-                                        .column("id", DataTypes.BIGINT())
-                                        .deduplicationKey("id")
-                                        .build())
+                        .schema(Schema.newBuilder().column("id", DataTypes.BIGINT()).build())
+                        .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
                         .distributedBy(4)
-                        .property("table.deduplication.ttl", "1 h")
+                        .property(ConfigOptions.TABLE_DEDUP_TTL.key(), "1 h")
                         .property(ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION, 2)
                         .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 3)
                         .build();
@@ -362,11 +356,8 @@ class TableDescriptorValidationTest {
     void testDeduplicationRejectsPrimaryKeyTtlOption() {
         TableDescriptor descriptor =
                 TableDescriptor.builder()
-                        .schema(
-                                Schema.newBuilder()
-                                        .column("id", DataTypes.BIGINT())
-                                        .deduplicationKey("id")
-                                        .build())
+                        .schema(Schema.newBuilder().column("id", DataTypes.BIGINT()).build())
+                        .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
                         .distributedBy(4)
                         .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 3)
                         .build();
@@ -394,12 +385,17 @@ class TableDescriptorValidationTest {
         assertThatThrownBy(
                         () ->
                                 validate(
-                                        logTableWithProperty("table.deduplication.ttl", "1 h"),
+                                        logTableWithProperty(
+                                                ConfigOptions.TABLE_DEDUP_TTL.key(), "1 h"),
                                         null))
                 .isInstanceOf(InvalidTableException.class)
                 .hasMessageContaining("deduplication key");
         assertThatThrownBy(
-                        () -> validate(pkTableWithProperty("table.deduplication.ttl", "1 h"), null))
+                        () ->
+                                validate(
+                                        pkTableWithProperty(
+                                                ConfigOptions.TABLE_DEDUP_TTL.key(), "1 h"),
+                                        null))
                 .isInstanceOf(InvalidTableException.class)
                 .hasMessageContaining("deduplication key");
     }
@@ -409,30 +405,27 @@ class TableDescriptorValidationTest {
     void testDeduplicationTtlRejectsInvalidDuration(String ttl) {
         TableDescriptor descriptor =
                 TableDescriptor.builder()
-                        .schema(
-                                Schema.newBuilder()
-                                        .column("id", DataTypes.BIGINT())
-                                        .deduplicationKey("id")
-                                        .build())
+                        .schema(Schema.newBuilder().column("id", DataTypes.BIGINT()).build())
+                        .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
                         .distributedBy(4)
-                        .property("table.deduplication.ttl", ttl)
+                        .property(ConfigOptions.TABLE_DEDUP_TTL.key(), ttl)
                         .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 3)
                         .build();
 
         assertThatThrownBy(() -> validate(descriptor, null))
                 .isInstanceOf(InvalidConfigException.class)
-                .hasMessageContaining("table.deduplication.ttl");
+                .hasMessageContaining(ConfigOptions.TABLE_DEDUP_TTL.key());
     }
 
-    @Test
-    void testDeduplicationTtlCannotBeAltered() {
+    @ParameterizedTest
+    @ValueSource(strings = {"table.dedup.keys", "table.dedup.ttl"})
+    void testDeduplicationOptionsCannotBeAltered(String option) {
         assertThatThrownBy(
                         () ->
                                 TableDescriptorValidation.validateAlterTableProperties(
-                                        plainTableInfo(),
-                                        Collections.singleton("table.deduplication.ttl")))
+                                        plainTableInfo(), Collections.singleton(option)))
                 .isInstanceOf(InvalidAlterTableException.class)
-                .hasMessageContaining("table.deduplication.ttl");
+                .hasMessageContaining(option);
     }
 
     @Test

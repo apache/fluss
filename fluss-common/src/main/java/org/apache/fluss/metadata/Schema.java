@@ -64,7 +64,6 @@ public final class Schema implements Serializable {
 
     private final List<Column> columns;
     private final @Nullable PrimaryKey primaryKey;
-    private final @Nullable DeduplicationKey deduplicationKey;
     private final List<String> autoIncrementColumnNames;
     private final RowType rowType;
     private final List<Index> indexes;
@@ -78,27 +77,12 @@ public final class Schema implements Serializable {
     private Schema(
             List<Column> columns,
             @Nullable PrimaryKey primaryKey,
-            @Nullable DeduplicationKey deduplicationKey,
             int highestFieldId,
             List<String> autoIncrementColumnNames,
             List<Index> indexes) {
-        checkState(
-                primaryKey == null || deduplicationKey == null,
-                "Primary key and deduplication key are mutually exclusive.");
-        if (deduplicationKey != null) {
-            checkArgument(
-                    columns.stream().noneMatch(column -> column.getAggFunction().isPresent()),
-                    "Aggregation functions are not supported for log tables with deduplication.");
-        }
         this.columns =
-                normalizeColumns(
-                        columns,
-                        primaryKey,
-                        deduplicationKey,
-                        autoIncrementColumnNames,
-                        highestFieldId);
+                normalizeColumns(columns, primaryKey, autoIncrementColumnNames, highestFieldId);
         this.primaryKey = primaryKey;
-        this.deduplicationKey = deduplicationKey;
         validateIndexes(indexes, primaryKey, this.columns);
         this.indexes =
                 indexes.isEmpty()
@@ -142,18 +126,6 @@ public final class Schema implements Serializable {
 
     public Optional<PrimaryKey> getPrimaryKey() {
         return Optional.ofNullable(primaryKey);
-    }
-
-    /** Returns the key used to retain only the first committed record, if configured. */
-    public Optional<DeduplicationKey> getDeduplicationKey() {
-        return Optional.ofNullable(deduplicationKey);
-    }
-
-    /** Returns the deduplication key columns in their declared order, or an empty list. */
-    public List<String> getDeduplicationKeyColumnNames() {
-        return getDeduplicationKey()
-                .map(DeduplicationKey::getColumnNames)
-                .orElse(Collections.emptyList());
     }
 
     public List<String> getAutoIncrementColumnNames() {
@@ -271,7 +243,6 @@ public final class Schema implements Serializable {
                 + columns
                 + ", primaryKey="
                 + primaryKey
-                + (deduplicationKey == null ? "" : ", deduplicationKey=" + deduplicationKey)
                 + ", autoIncrementColumnNames="
                 + autoIncrementColumnNames
                 + (indexes.isEmpty() ? "" : ", indexes=" + indexes)
@@ -293,19 +264,12 @@ public final class Schema implements Serializable {
                 && Objects.equals(autoIncrementColumnNames, schema.autoIncrementColumnNames)
                 && Objects.equals(primaryKey, schema.primaryKey)
                 && Objects.equals(indexes, schema.indexes)
-                && Objects.equals(deduplicationKey, schema.deduplicationKey)
                 && highestFieldId == schema.highestFieldId;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(
-                columns,
-                primaryKey,
-                deduplicationKey,
-                autoIncrementColumnNames,
-                highestFieldId,
-                indexes);
+        return Objects.hash(columns, primaryKey, autoIncrementColumnNames, highestFieldId, indexes);
     }
 
     // --------------------------------------------------------------------------------------------
@@ -324,7 +288,6 @@ public final class Schema implements Serializable {
     public static final class Builder {
         private final List<Column> columns;
         private @Nullable PrimaryKey primaryKey;
-        private @Nullable DeduplicationKey deduplicationKey;
         private final List<String> autoIncrementColumnNames;
         private final List<Index> indexes;
         private AtomicInteger highestFieldId;
@@ -343,8 +306,7 @@ public final class Schema implements Serializable {
                     columns.isEmpty()
                             && autoIncrementColumnNames.isEmpty()
                             && primaryKey == null
-                            && indexes.isEmpty()
-                            && deduplicationKey == null,
+                            && indexes.isEmpty(),
                     "Schema.Builder#fromSchema should be the first API to be called on the builder.");
 
             // Adopt columns while preserving their original IDs
@@ -357,7 +319,6 @@ public final class Schema implements Serializable {
             this.autoIncrementColumnNames.addAll(schema.getAutoIncrementColumnNames());
             this.indexes.addAll(schema.getIndexes());
             schema.getPrimaryKey().ifPresent(pk -> this.primaryKey = pk);
-            schema.getDeduplicationKey().ifPresent(key -> this.deduplicationKey = key);
 
             return this;
         }
@@ -601,34 +562,6 @@ public final class Schema implements Serializable {
         }
 
         /**
-         * Declares a log-table deduplication key. Key columns retain their declared nullability.
-         * Only the first committed record for a key is retained, independently of log retention.
-         * Partition columns must be included when this schema is used for a partitioned table. A
-         * deduplication key does not provide primary-key lookup or update capabilities.
-         */
-        @PublicEvolving
-        public Builder deduplicationKey(String... columnNames) {
-            checkNotNull(columnNames, "Deduplication key column names must not be null.");
-            return deduplicationKey(Arrays.asList(columnNames));
-        }
-
-        /** Declares a deduplication key; see {@link #deduplicationKey(String...)}. */
-        @PublicEvolving
-        public Builder deduplicationKey(List<String> columnNames) {
-            checkState(deduplicationKey == null, "Multiple deduplication keys are not supported.");
-            checkArgument(
-                    columnNames != null && !columnNames.isEmpty(),
-                    "Deduplication key must contain at least one column.");
-            for (String columnName : columnNames) {
-                checkArgument(
-                        !StringUtils.isNullOrWhitespaceOnly(columnName),
-                        "Deduplication key column name must not be empty.");
-            }
-            deduplicationKey = new DeduplicationKey(columnNames);
-            return this;
-        }
-
-        /**
          * Declares a column to be auto-incremented. With an auto-increment column in the table,
          * whenever a new row is inserted into the table, the new row will be assigned with the next
          * available value from the auto-increment sequence. A table can have at most one auto
@@ -718,12 +651,7 @@ public final class Schema implements Serializable {
         /** Returns an instance of an {@link Schema}. */
         public Schema build() {
             return new Schema(
-                    columns,
-                    primaryKey,
-                    deduplicationKey,
-                    highestFieldId.get(),
-                    autoIncrementColumnNames,
-                    indexes);
+                    columns, primaryKey, highestFieldId.get(), autoIncrementColumnNames, indexes);
         }
     }
 
@@ -1000,39 +928,6 @@ public final class Schema implements Serializable {
         }
     }
 
-    /** The ordered columns identifying records for first-write deduplication in a log table. */
-    @PublicEvolving
-    public static final class DeduplicationKey implements Serializable {
-        private static final long serialVersionUID = 1L;
-
-        private final List<String> columnNames;
-
-        private DeduplicationKey(List<String> columnNames) {
-            this.columnNames = Collections.unmodifiableList(new ArrayList<>(columnNames));
-        }
-
-        /** Returns the key columns in their declared order. */
-        public List<String> getColumnNames() {
-            return columnNames;
-        }
-
-        @Override
-        public boolean equals(Object other) {
-            return other instanceof DeduplicationKey
-                    && columnNames.equals(((DeduplicationKey) other).columnNames);
-        }
-
-        @Override
-        public int hashCode() {
-            return columnNames.hashCode();
-        }
-
-        @Override
-        public String toString() {
-            return "DeduplicationKey" + columnNames;
-        }
-    }
-
     // ----------------------------------------------------------------------------------------
     // Helper methods
     // ----------------------------------------------------------------------------------------
@@ -1055,10 +950,10 @@ public final class Schema implements Serializable {
         }
     }
 
+    /** Normalize columns and primary key. */
     private static List<Column> normalizeColumns(
             List<Column> columns,
             @Nullable PrimaryKey primaryKey,
-            @Nullable DeduplicationKey deduplicationKey,
             List<String> autoIncrementColumnNames,
             int highestFieldId) {
 
@@ -1078,31 +973,23 @@ public final class Schema implements Serializable {
             checkState(
                     autoIncrementColumnNames.isEmpty(),
                     "Auto increment column can only be used in primary-key table.");
-        }
-        if (primaryKey == null && deduplicationKey == null) {
             return Collections.unmodifiableList(columns);
         }
 
-        List<String> keyColumnNames =
-                primaryKey != null
-                        ? primaryKey.getColumnNames()
-                        : deduplicationKey.getColumnNames();
-        String keyKind = primaryKey != null ? "Primary key" : "Deduplication key";
-        duplicateColumns = duplicate(keyColumnNames);
+        List<String> primaryKeyNames = primaryKey.getColumnNames();
+        duplicateColumns = duplicate(primaryKeyNames);
         checkState(
                 duplicateColumns.isEmpty(),
-                "%s constraint %s must not contain duplicate columns. Found: %s",
-                keyKind,
-                primaryKey != null ? primaryKey : deduplicationKey,
+                "Primary key constraint %s must not contain duplicate columns. Found: %s",
+                primaryKey,
                 duplicateColumns);
         checkState(
-                allFields.containsAll(keyColumnNames),
-                "Table column %s should include all %s constraint %s",
+                allFields.containsAll(primaryKeyNames),
+                "Table column %s should include all primary key constraint %s",
                 columnNames,
-                primaryKey != null ? "primary key" : "deduplication key",
-                keyColumnNames);
+                primaryKeyNames);
 
-        Set<String> keyColumns = new HashSet<>(keyColumnNames);
+        Set<String> pkSet = new HashSet<>(primaryKeyNames);
         for (String autoIncrementColumn : autoIncrementColumnNames) {
             checkState(
                     allFields.contains(autoIncrementColumn),
@@ -1110,14 +997,14 @@ public final class Schema implements Serializable {
                     autoIncrementColumn,
                     columnNames);
             checkState(
-                    !keyColumns.contains(autoIncrementColumn),
+                    !pkSet.contains(autoIncrementColumn),
                     "Auto increment column can not be used as the primary key.");
         }
 
         // Validate that aggregation functions are only set for non-primary key columns
         for (Column column : columns) {
             // check presentation first for better performance
-            if (column.getAggFunction().isPresent() && keyColumns.contains(column.getName())) {
+            if (column.getAggFunction().isPresent() && pkSet.contains(column.getName())) {
                 throw new IllegalArgumentException(
                         String.format(
                                 "Cannot set aggregation function for primary key column '%s'. "
@@ -1135,10 +1022,8 @@ public final class Schema implements Serializable {
                         "The data type of auto increment column must be INT or BIGINT.");
             }
 
-            // Only primary key columns are made non-nullable.
-            if (primaryKey != null
-                    && keyColumns.contains(column.getName())
-                    && column.getDataType().isNullable()) {
+            // primary key and auto increment column should not nullable
+            if (pkSet.contains(column.getName()) && column.getDataType().isNullable()) {
                 newColumns.add(
                         new Column(
                                 column.getName(),

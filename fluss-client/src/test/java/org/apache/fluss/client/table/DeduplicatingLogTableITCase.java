@@ -101,13 +101,13 @@ class DeduplicatingLogTableITCase extends ClientToServerITCaseBase {
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
                         .column("payload", DataTypes.STRING())
-                        .deduplicationKey("id")
                         .build();
         long id =
                 createTable(
                         path,
                         TableDescriptor.builder()
                                 .schema(schema)
+                                .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
                                 .distributedBy(1)
                                 .logFormat(LogFormat.ARROW)
                                 .build(),
@@ -226,13 +226,13 @@ class DeduplicatingLogTableITCase extends ClientToServerITCaseBase {
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
                         .column("payload", DataTypes.STRING())
-                        .deduplicationKey("id")
                         .build();
         long tableId =
                 createTable(
                         path,
                         TableDescriptor.builder()
                                 .schema(schema)
+                                .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
                                 .distributedBy(1)
                                 .logFormat(LogFormat.ARROW)
                                 .build(),
@@ -273,11 +273,8 @@ class DeduplicatingLogTableITCase extends ClientToServerITCaseBase {
                 createTable(
                         path,
                         TableDescriptor.builder()
-                                .schema(
-                                        Schema.newBuilder()
-                                                .column("id", DataTypes.INT())
-                                                .deduplicationKey("id")
-                                                .build())
+                                .schema(Schema.newBuilder().column("id", DataTypes.INT()).build())
+                                .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
                                 .logFormat(LogFormat.ARROW)
                                 .distributedBy(1)
                                 .build(),
@@ -314,13 +311,13 @@ class DeduplicatingLogTableITCase extends ClientToServerITCaseBase {
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
                         .column("payload", DataTypes.STRING())
-                        .deduplicationKey("id")
                         .build();
         long tableId =
                 createTable(
                         path,
                         TableDescriptor.builder()
                                 .schema(schema)
+                                .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
                                 .distributedBy(1)
                                 .logFormat(LogFormat.ARROW)
                                 .build(),
@@ -465,10 +462,14 @@ class DeduplicatingLogTableITCase extends ClientToServerITCaseBase {
                 tableNames.tablePath("dedup_format", format.name().toLowerCase(Locale.ROOT));
         admin.createDatabase(path.getDatabaseName(), DatabaseDescriptor.EMPTY, true)
                 .get(30, TimeUnit.SECONDS);
-        Schema schema =
-                Schema.newBuilder().column("id", DataTypes.INT()).deduplicationKey("id").build();
+        Schema schema = Schema.newBuilder().column("id", DataTypes.INT()).build();
         TableDescriptor descriptor =
-                TableDescriptor.builder().schema(schema).distributedBy(1).logFormat(format).build();
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
+                        .distributedBy(1)
+                        .logFormat(format)
+                        .build();
         assertThatThrownBy(
                         () -> admin.createTable(path, descriptor, false).get(30, TimeUnit.SECONDS))
                 .hasCauseInstanceOf(InvalidConfigException.class)
@@ -484,12 +485,15 @@ class DeduplicatingLogTableITCase extends ClientToServerITCaseBase {
                         .column("id", DataTypes.INT())
                         .column("k2", DataTypes.STRING())
                         .column("payload", DataTypes.STRING())
-                        .deduplicationKey("id", "k2")
                         .build();
         long id =
                 createTable(
                         path,
-                        TableDescriptor.builder().schema(schema).distributedBy(1).build(),
+                        TableDescriptor.builder()
+                                .schema(schema)
+                                .property(ConfigOptions.TABLE_DEDUP_KEYS, "id, k2")
+                                .distributedBy(1)
+                                .build(),
                         false);
         TableBucket bucket = new TableBucket(id, null, 0);
         GenericRow first = nullableKeyRow(null, "a", "p1");
@@ -528,12 +532,15 @@ class DeduplicatingLogTableITCase extends ClientToServerITCaseBase {
                 Schema.newBuilder()
                         .column("id", DataTypes.INT().copy(false))
                         .column("payload", DataTypes.STRING().copy(false))
-                        .deduplicationKey("id")
                         .build();
         long tableId =
                 createTable(
                         path,
-                        TableDescriptor.builder().schema(schema).distributedBy(1).build(),
+                        TableDescriptor.builder()
+                                .schema(schema)
+                                .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
+                                .distributedBy(1)
+                                .build(),
                         false);
         TableBucket bucket = new TableBucket(tableId, null, 0);
         try (Table table = conn.getTable(path)) {

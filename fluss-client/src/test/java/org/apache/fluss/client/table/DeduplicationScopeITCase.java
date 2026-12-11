@@ -23,6 +23,7 @@ import org.apache.fluss.client.admin.ClientToServerITCaseBase;
 import org.apache.fluss.client.table.writer.AppendResult;
 import org.apache.fluss.client.table.writer.AppendWriter;
 import org.apache.fluss.client.table.writer.TypedAppendWriter;
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
@@ -60,12 +61,12 @@ class DeduplicationScopeITCase extends ClientToServerITCaseBase {
                 Schema.newBuilder()
                         .column("dt", DataTypes.STRING())
                         .column("id", DataTypes.INT())
-                        .deduplicationKey("dt", "id")
                         .build();
         createTable(
                 path,
                 TableDescriptor.builder()
                         .schema(schema)
+                        .property(ConfigOptions.TABLE_DEDUP_KEYS, "dt, id")
                         .partitionedBy("dt")
                         .distributedBy(1)
                         .build(),
@@ -136,12 +137,12 @@ class DeduplicationScopeITCase extends ClientToServerITCaseBase {
                         .column("tenant", DataTypes.STRING())
                         .column("id", DataTypes.INT())
                         .column("payload", DataTypes.STRING())
-                        .deduplicationKey("tenant", "id")
                         .build();
         createTable(
                 path,
                 TableDescriptor.builder()
                         .schema(schema)
+                        .property(ConfigOptions.TABLE_DEDUP_KEYS, "tenant, id")
                         .distributedBy(
                                 4, subset ? new String[] {"tenant"} : new String[] {"tenant", "id"})
                         .build(),
@@ -196,9 +197,15 @@ class DeduplicationScopeITCase extends ClientToServerITCaseBase {
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
                         .column("payload", DataTypes.STRING())
-                        .deduplicationKey("id")
                         .build();
-        createTable(path, TableDescriptor.builder().schema(schema).distributedBy(1).build(), false);
+        createTable(
+                path,
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
+                        .distributedBy(1)
+                        .build(),
+                false);
         try (Connection other = ConnectionFactory.createConnection(clientConf);
                 Table first = conn.getTable(path);
                 Table second = other.getTable(path)) {

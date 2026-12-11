@@ -79,8 +79,8 @@ class DeduplicationRetentionITCase {
                                     .schema(
                                             Schema.newBuilder()
                                                     .column("id", DataTypes.INT())
-                                                    .deduplicationKey("id")
                                                     .build())
+                                    .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
                                     .distributedBy(1)
                                     .property(ConfigOptions.TABLE_LOG_TTL, Duration.ofMillis(1))
                                     .build(),

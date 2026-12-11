@@ -162,7 +162,7 @@ public class LogRecordReadContext
                     projectionPushDowned,
                     schemaGetter,
                     allocationManagerFactory,
-                    tableInfo.hasDeduplicationKey());
+                    tableInfo.hasDedupKeys());
         } else if (logFormat == LogFormat.INDEXED) {
             return createIndexedReadContext(tableInfo.getTableId(), target, schemaGetter);
         } else if (logFormat == LogFormat.COMPACTED) {

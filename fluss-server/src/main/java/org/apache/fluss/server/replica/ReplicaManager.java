@@ -1755,7 +1755,7 @@ public class ReplicaManager implements ServerReconfigurable {
             try {
                 LOG.trace("Put records to local kv tablet for table bucket {}", tb);
                 Replica replica = getReplicaOrException(tb);
-                if (replica.getTableInfo().hasDeduplicationKey()) {
+                if (replica.getTableInfo().hasDedupKeys()) {
                     throw new InvalidTableException("Deduplicating log tables require ProduceLog.");
                 }
                 validateClientVersionForPkTable(apiVersion, replica.getTableInfo());
@@ -1848,7 +1848,7 @@ public class ReplicaManager implements ServerReconfigurable {
         TableMetricGroup tableMetrics = null;
         try {
             Replica replica = getReplicaOrException(tableBucket);
-            if (replica.getTableInfo().hasDeduplicationKey()) {
+            if (replica.getTableInfo().hasDedupKeys()) {
                 throw new InvalidTableException(
                         "Limit scan is not supported for deduplicating log table "
                                 + replica.getTablePath()
@@ -1897,7 +1897,7 @@ public class ReplicaManager implements ServerReconfigurable {
             try {
                 replica = getReplicaOrException(tb);
                 if (!isFromFollower
-                        && replica.getTableInfo().hasDeduplicationKey()
+                        && replica.getTableInfo().hasDedupKeys()
                         && fetchParams.apiVersion() < FETCH_LOG_DEDUPLICATION_MIN_VERSION) {
                     throw new UnsupportedVersionException(
                             String.format(

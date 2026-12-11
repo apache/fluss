@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.replica;
 
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
@@ -51,11 +52,14 @@ class ReplicaManagerReadVersionTest extends ReplicaTestBase {
     @Test
     void testDeduplicatingLogTableReadVersionGates() throws Exception {
         TablePath path = TablePath.of("test_db", "dedup_read_versions");
-        Schema schema =
-                Schema.newBuilder().column("id", DataTypes.INT()).deduplicationKey("id").build();
+        Schema schema = Schema.newBuilder().column("id", DataTypes.INT()).build();
         long tableId =
                 registerTableInZkClient(
-                        path, schema, 150008L, Collections.emptyList(), Collections.emptyMap());
+                        path,
+                        schema,
+                        150008L,
+                        Collections.emptyList(),
+                        Collections.singletonMap(ConfigOptions.TABLE_DEDUP_KEYS.key(), "id"));
         TableBucket bucket = new TableBucket(tableId, 0);
         int followerId = TABLET_SERVER_ID + 1;
         List<Integer> replicas = Arrays.asList(TABLET_SERVER_ID, followerId);

@@ -101,8 +101,8 @@ class DeduplicationRemoteRetentionITCase {
                                     .schema(
                                             Schema.newBuilder()
                                                     .column("id", DataTypes.INT())
-                                                    .deduplicationKey("id")
                                                     .build())
+                                    .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
                                     .distributedBy(1)
                                     .property(ConfigOptions.TABLE_LOG_TTL, Duration.ofHours(1))
                                     .property(
@@ -183,8 +183,8 @@ class DeduplicationRemoteRetentionITCase {
                                             Schema.newBuilder()
                                                     .column("id", DataTypes.INT())
                                                     .column("payload", DataTypes.STRING())
-                                                    .deduplicationKey("id")
                                                     .build())
+                                    .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
                                     .distributedBy(1)
                                     .property(ConfigOptions.TABLE_LOG_TTL, Duration.ofSeconds(1))
                                     .property(

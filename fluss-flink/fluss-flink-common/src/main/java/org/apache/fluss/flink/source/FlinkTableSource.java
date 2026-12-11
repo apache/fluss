@@ -165,7 +165,6 @@ public class FlinkTableSource
     private LogicalType producedDataType;
 
     // projection push down
-    @Nullable private final List<String> declaredDeduplicationKeys;
     @Nullable private int[] projectedFields;
 
     @Nullable private GenericRowData singleRowFilter;
@@ -233,8 +232,6 @@ public class FlinkTableSource
         this.leaseContext = leaseContext;
         this.mergeEngineType = mergeEngineType;
         this.tableOptions = tableOptions;
-        this.declaredDeduplicationKeys =
-                FlinkConnectorOptionsUtils.getDeduplicationKeys(tableOptions);
         // A FULL lookup reads Fluss snapshots and logs, without requiring a lake reader plugin.
         // Defer creating the lake source until this instance is actually used for a full scan.
         if (lakeUnionReadEnabled && lookupCacheType != LookupOptions.LookupCacheType.FULL) {
@@ -253,7 +250,6 @@ public class FlinkTableSource
 
     private FlinkTableSource(FlinkTableSource source) {
         this.tablePath = source.tablePath;
-        this.declaredDeduplicationKeys = source.declaredDeduplicationKeys;
         this.flussConfig = new Configuration(source.flussConfig);
         this.tableOutputType = source.tableOutputType;
         this.primaryKeyIndexes = source.primaryKeyIndexes.clone();
@@ -899,14 +895,13 @@ public class FlinkTableSource
         return null;
     }
 
-    private boolean hasDeduplicationKey() {
-        return tableOptions.containsKey(FlinkConnectorOptions.TABLE_DEDUP_KEYS.key())
-                || tableConfig.getDeduplicationTTL().isPresent();
+    private boolean hasDedupKeys() {
+        return tableConfig.hasDedupKeys() || tableConfig.getDedupTTL().isPresent();
     }
 
     @Override
     public void applyLimit(long limit) {
-        if (hasDeduplicationKey()) {
+        if (hasDedupKeys()) {
             return;
         }
         this.limit = limit;
@@ -957,7 +952,7 @@ public class FlinkTableSource
             }
         }
 
-        if (hasDeduplicationKey()) {
+        if (hasDedupKeys()) {
             return false;
         }
         selectRowCount = true;

@@ -116,7 +116,7 @@ public final class BucketCalculator {
     /** Returns the bucketing function of the table, shared by writers and readers. */
     public static BucketingFunction bucketingFunctionFor(TableInfo tableInfo) {
         checkNotNull(tableInfo, "tableInfo is null");
-        if (tableInfo.hasDeduplicationKey()) {
+        if (tableInfo.hasDedupKeys()) {
             return BucketingFunction.of(null);
         }
         return BucketingFunction.of(tableInfo.getTableConfig().getDataLakeFormat().orElse(null));
@@ -128,9 +128,8 @@ public final class BucketCalculator {
                 tableInfo.hasBucketKey(), "Table %s has no bucket key", tableInfo.getTablePath());
         DataLakeFormat lakeFormat = tableInfo.getTableConfig().getDataLakeFormat().orElse(null);
         KeyEncoder bucketKeyEncoder;
-        if (tableInfo.hasDeduplicationKey()) {
-            bucketKeyEncoder =
-                    KeyEncoder.ofDeduplicationKeyEncoder(rowType, tableInfo.getBucketKeys());
+        if (tableInfo.hasDedupKeys()) {
+            bucketKeyEncoder = KeyEncoder.ofDedupKeyEncoder(rowType, tableInfo.getBucketKeys());
         } else if (tableInfo.hasPrimaryKey() && tableInfo.isDefaultBucketKey()) {
             bucketKeyEncoder =
                     KeyEncoder.ofBucketKeyEncoder(

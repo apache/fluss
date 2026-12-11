@@ -89,11 +89,11 @@ class DeduplicationTtlITCase {
                                             Schema.newBuilder()
                                                     .column("id", DataTypes.STRING())
                                                     .column("payload", DataTypes.STRING())
-                                                    .deduplicationKey("id")
                                                     .build())
+                                    .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
                                     .distributedBy(1)
                                     .property(ConfigOptions.TABLE_LOG_FORMAT, LogFormat.ARROW)
-                                    .property("table.deduplication.ttl", "1 h")
+                                    .property(ConfigOptions.TABLE_DEDUP_TTL, Duration.ofHours(1))
                                     .build(),
                             false)
                     .get();

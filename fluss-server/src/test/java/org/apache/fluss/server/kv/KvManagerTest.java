@@ -213,10 +213,6 @@ final class KvManagerTest {
                                 "payload",
                                 partitionedAndEvolved ? DataTypes.STRING() : DataTypes.VARIANT())
                         .column("key_id", DataTypes.INT())
-                        .deduplicationKey(
-                                partitionedAndEvolved
-                                        ? Arrays.asList("pt", "key_id")
-                                        : Collections.singletonList("key_id"))
                         .build();
         Schema targetSchema =
                 partitionedAndEvolved
@@ -232,6 +228,9 @@ final class KvManagerTest {
         TableDescriptor descriptor =
                 TableDescriptor.builder()
                         .schema(targetSchema)
+                        .property(
+                                ConfigOptions.TABLE_DEDUP_KEYS,
+                                partitionedAndEvolved ? "pt, key_id" : "key_id")
                         .kvFormat(partitionedAndEvolved ? KvFormat.COMPACTED : KvFormat.INDEXED)
                         .partitionedBy(
                                 partitionedAndEvolved
@@ -298,7 +297,7 @@ final class KvManagerTest {
 
         KeyEncoder keyEncoder =
                 new NullableCompactedKeyEncoder(
-                        targetSchema.getRowType(), table.getPhysicalDeduplicationKeys());
+                        targetSchema.getRowType(), table.getPhysicalDedupKeys());
         GenericRow targetRow =
                 partitionedAndEvolved
                         ? GenericRow.of(

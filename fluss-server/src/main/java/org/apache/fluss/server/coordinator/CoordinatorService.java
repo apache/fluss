@@ -736,7 +736,7 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         LakeCatalogDynamicLoader.LakeCatalogContainer lakeCatalogContainer =
                 lakeCatalogDynamicLoader.getLakeCatalogContainer();
 
-        boolean deduplicating = tableDescriptor.getSchema().getDeduplicationKey().isPresent();
+        boolean deduplicating = tableDescriptor.hasDedupKeys();
         if (deduplicating && currentSession().getApiVersion() < 1) {
             throw new UnsupportedVersionException(
                     "Deduplicating tables require CREATE_TABLE version 1.");
@@ -1072,8 +1072,7 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
     }
 
     private long getNewKvLeaderReplicaCount(TableDescriptor tableDescriptor) {
-        if (!tableDescriptor.hasPrimaryKey()
-                && !tableDescriptor.getSchema().getDeduplicationKey().isPresent()) {
+        if (!tableDescriptor.hasKvState()) {
             return 0;
         }
         if (tableDescriptor.isPartitioned() && !isHistoricalPartitionEnabled(tableDescriptor)) {
@@ -1358,10 +1357,10 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         }
 
         if (newDescriptor.hasPrimaryKey()
-                || (newDescriptor.getSchema().getDeduplicationKey().isPresent()
+                || (newDescriptor.hasDedupKeys()
                         && newDescriptor
                                 .getProperties()
-                                .containsKey(ConfigOptions.TABLE_DEDUPLICATION_TTL.key()))) {
+                                .containsKey(ConfigOptions.TABLE_DEDUP_TTL.key()))) {
             Map<String, String> newProperties = new HashMap<>(newDescriptor.getProperties());
             Configuration newTableConf = Configuration.fromMap(newProperties);
             Integer formatVersion = newTableConf.get(ConfigOptions.TABLE_KV_FORMAT_VERSION);

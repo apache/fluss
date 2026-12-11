@@ -946,7 +946,7 @@ public final class Replica {
                     logManager.initializeEmptyLocalTail(tableBucket, restoreStartOffset);
                 }
                 rowCount =
-                        supportsExactRowCount(tableConfig) && !getTableInfo().hasDeduplicationKey()
+                        supportsExactRowCount(tableConfig) && !getTableInfo().hasDedupKeys()
                                 ? completedSnapshot.getRowCount()
                                 : null;
                 // currently, we only support one auto-increment column.
@@ -973,7 +973,7 @@ public final class Replica {
 
                 rowCount =
                         !isHistoricalPartition()
-                                        && !getTableInfo().hasDeduplicationKey()
+                                        && !getTableInfo().hasDedupKeys()
                                         && supportsExactRowCount(tableConfig)
                                 ? 0L
                                 : null;
@@ -1283,7 +1283,7 @@ public final class Replica {
                                         tableBucket, localTabletServerId));
                     }
                     TableInfo tableInfo = getTableInfo();
-                    if (isKvTable() && !tableInfo.hasDeduplicationKey()) {
+                    if (isKvTable() && !tableInfo.hasDedupKeys()) {
                         throw new InvalidPartitionException(
                                 "Produce-log request must not target a primary-key table.");
                     }
@@ -1291,7 +1291,7 @@ public final class Replica {
 
                     LogAppendInfo appendInfo;
                     try {
-                        if (tableInfo.hasDeduplicationKey()) {
+                        if (tableInfo.hasDedupKeys()) {
                             KvTablet kv =
                                     checkNotNull(kvTablet, "Deduplication tablet is not ready");
                             Integer bucketCount = getRoutingBucketCount();
@@ -1994,7 +1994,7 @@ public final class Replica {
     }
 
     public long getRowCount() {
-        if (getTableInfo().hasDeduplicationKey()) {
+        if (getTableInfo().hasDedupKeys()) {
             throw new InvalidTableException(
                     "Exact row-count statistics are unavailable for deduplicating log tables.");
         }

@@ -370,7 +370,7 @@ public class KvRecoverHelper {
     private LogRecordReadContext createLogRecordReadContext() {
         if (isDeduplicating && logFormat == LogFormat.ARROW && systemCodec == null) {
             int[] dedupColumnIndexes =
-                    tableInfo.getPhysicalDeduplicationKeys().stream()
+                    tableInfo.getPhysicalDedupKeys().stream()
                             .mapToInt(currentRowType::getFieldIndex)
                             .toArray();
             return LogRecordReadContext.createReadContext(
@@ -420,7 +420,7 @@ public class KvRecoverHelper {
         // todo, may need a cache,
         // but now, we get the schema from zk
         tableInfo = getTableInfo(recoverContext.zkClient, recoverContext.tablePath);
-        isDeduplicating = tableInfo.hasDeduplicationKey();
+        isDeduplicating = tableInfo.hasDedupKeys();
         // todo: we need to check the schema's table id is equal to the
         // kv tablet's table id or not. If not equal, it means other table with same
         // table path has been created, so the kv tablet's table is consider to be
@@ -435,8 +435,8 @@ public class KvRecoverHelper {
 
         keyEncoder =
                 isDeduplicating
-                        ? KeyEncoder.ofDeduplicationKeyEncoder(
-                                currentRowType, tableInfo.getPhysicalDeduplicationKeys())
+                        ? KeyEncoder.ofDedupKeyEncoder(
+                                currentRowType, tableInfo.getPhysicalDedupKeys())
                         : KeyEncoder.ofPrimaryKeyEncoder(
                                 currentRowType,
                                 tableInfo.getPhysicalPrimaryKeys(),

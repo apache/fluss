@@ -17,14 +17,10 @@
 
 package org.apache.fluss.metadata;
 
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
-
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Collections;
-import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -33,87 +29,60 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class DeduplicationTableTest {
 
     @Test
-    void testSchemaRoundTripPreservesDeduplicationWithoutPrimaryKey() {
-        Schema schema = schemaBuilder().deduplicationKey("dt", "tenant", "id").build();
-        Schema restored = Schema.fromJsonBytes(schema.toJsonBytes());
+    void testDescriptorRoundTripPreservesNullableDedupKeysWithoutPrimaryKey() {
+        TableDescriptor descriptor = deduplicatingTable("tenant, id").build();
+        TableDescriptor restored = TableDescriptor.fromJsonBytes(descriptor.toJsonBytes());
 
-        assertThat(restored).isEqualTo(schema);
-        assertThat(restored.getPrimaryKey()).isEmpty();
-        assertThat(restored.getDeduplicationKeyColumnNames()).containsExactly("dt", "tenant", "id");
-        assertThat(restored.getColumn("id").getDataType().isNullable()).isTrue();
-        assertThat(restored.getColumn("tenant").getDataType().isNullable()).isFalse();
-        assertThat(restored.getColumn("payload").getDataType().isNullable()).isTrue();
-        assertThat(restored.getRowType().equalsWithFieldId(schema.getRowType())).isTrue();
-        assertThat(Schema.newBuilder().fromSchema(schema).build()).isEqualTo(schema);
-    }
-
-    @Test
-    void testDeduplicationKeyIsImmutable() {
-        List<String> columns = new ArrayList<>(Arrays.asList("tenant", "id"));
-        Schema schema = schemaBuilder().deduplicationKey(columns).build();
-        columns.clear();
-
-        assertThat(schema.getDeduplicationKeyColumnNames()).containsExactly("tenant", "id");
-        assertThatThrownBy(() -> schema.getDeduplicationKeyColumnNames().clear())
-                .isInstanceOf(UnsupportedOperationException.class);
+        assertThat(restored).isEqualTo(descriptor);
+        assertThat(restored.hasPrimaryKey()).isFalse();
+        assertThat(restored.hasDedupKeys()).isTrue();
+        assertThat(restored.getDedupKeys()).containsExactly("tenant", "id");
+        assertThat(restored.getSchema().getColumn("id").getDataType().isNullable()).isTrue();
+        assertThat(restored.getSchema().getColumn("tenant").getDataType().isNullable()).isFalse();
     }
 
     @Test
     void testRejectsInvalidDeduplicationKeys() {
-        assertThatThrownBy(() -> schemaBuilder().deduplicationKey(Collections.emptyList()).build())
-                .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> schemaBuilder().deduplicationKey("id", "id").build())
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("duplicate");
-        assertThatThrownBy(() -> schemaBuilder().deduplicationKey("missing").build())
-                .isInstanceOf(IllegalStateException.class)
+        assertThatThrownBy(() -> deduplicatingTable("id, ").build())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("blank");
+        assertThatThrownBy(() -> deduplicatingTable("id, id").build())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Duplicate");
+        assertThatThrownBy(() -> deduplicatingTable("missing").build())
+                .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("missing");
-        assertThatThrownBy(() -> schemaBuilder().primaryKey("id").deduplicationKey("id").build())
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("mutually exclusive");
-        assertThatThrownBy(() -> schemaBuilder().deduplicationKey("id").primaryKey("id").build())
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("mutually exclusive");
-        assertThatThrownBy(() -> schemaBuilder().deduplicationKey("id").deduplicationKey("tenant"))
-                .isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(
                         () ->
-                                Schema.newBuilder()
-                                        .column("id", DataTypes.BIGINT())
-                                        .column("amount", DataTypes.BIGINT(), AggFunctions.SUM())
-                                        .deduplicationKey("id")
+                                TableDescriptor.builder()
+                                        .schema(schemaBuilder().primaryKey("tenant").build())
+                                        .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
                                         .build())
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Aggregation functions");
+                .hasMessageContaining("cannot be combined");
     }
 
     @Test
     void testDefaultRoutingUsesNonPartitionDeduplicationColumns() {
         TableDescriptor descriptor =
-                TableDescriptor.builder()
-                        .schema(schemaBuilder().deduplicationKey("dt", "tenant", "id").build())
-                        .partitionedBy("dt")
-                        .distributedBy(8)
-                        .build();
+                deduplicatingTable("dt, tenant, id").partitionedBy("dt").distributedBy(8).build();
 
         assertThat(descriptor.hasPrimaryKey()).isFalse();
         assertThat(descriptor.isDefaultBucketKey()).isTrue();
         assertThat(descriptor.getBucketKeys()).containsExactly("tenant", "id");
-        assertThat(TableDescriptor.fromJsonBytes(descriptor.toJsonBytes())).isEqualTo(descriptor);
         TableInfo tableInfo =
                 TableInfo.of(TablePath.of("db", "events"), 1L, 1, descriptor, null, 0L, 0L);
         assertThat(tableInfo.hasPrimaryKey()).isFalse();
-        assertThat(tableInfo.hasDeduplicationKey()).isTrue();
+        assertThat(tableInfo.hasDedupKeys()).isTrue();
         assertThat(tableInfo.isDefaultBucketKey()).isTrue();
-        assertThat(tableInfo.getDeduplicationKeys()).containsExactly("dt", "tenant", "id");
+        assertThat(tableInfo.getDedupKeys()).containsExactly("dt", "tenant", "id");
+        assertThat(tableInfo.getPhysicalDedupKeys()).containsExactly("tenant", "id");
     }
 
     @Test
     void testAllowsBucketKeySubsetButRejectsUnrelatedRouting() {
-        Schema schema = schemaBuilder().deduplicationKey("dt", "tenant", "id").build();
         assertThat(
-                        TableDescriptor.builder()
-                                .schema(schema)
+                        deduplicatingTable("dt, tenant, id")
                                 .partitionedBy("dt")
                                 .distributedBy(8, "tenant")
                                 .build()
@@ -121,8 +90,7 @@ class DeduplicationTableTest {
                 .containsExactly("tenant");
         assertThatThrownBy(
                         () ->
-                                TableDescriptor.builder()
-                                        .schema(schema)
+                                deduplicatingTable("dt, tenant, id")
                                         .partitionedBy("dt")
                                         .distributedBy(8, "payload")
                                         .build())
@@ -132,22 +100,18 @@ class DeduplicationTableTest {
 
     @Test
     void testPartitionColumnsMustBelongToDeduplicationKey() {
-        assertThatThrownBy(
-                        () ->
-                                TableDescriptor.builder()
-                                        .schema(schemaBuilder().deduplicationKey("id").build())
-                                        .partitionedBy("dt")
-                                        .build())
+        assertThatThrownBy(() -> deduplicatingTable("id").partitionedBy("dt").build())
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Partition");
-        assertThatThrownBy(
-                        () ->
-                                TableDescriptor.builder()
-                                        .schema(schemaBuilder().deduplicationKey("dt").build())
-                                        .partitionedBy("dt")
-                                        .build())
+        assertThatThrownBy(() -> deduplicatingTable("dt").partitionedBy("dt").build())
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("non-partition");
+    }
+
+    private static TableDescriptor.Builder deduplicatingTable(String keys) {
+        return TableDescriptor.builder()
+                .schema(schemaBuilder().build())
+                .property(ConfigOptions.TABLE_DEDUP_KEYS, keys);
     }
 
     private static Schema.Builder schemaBuilder() {

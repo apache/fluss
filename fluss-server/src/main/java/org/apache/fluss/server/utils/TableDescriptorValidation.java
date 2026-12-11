@@ -133,7 +133,7 @@ public class TableDescriptorValidation {
                     "Namespaced KV layout is reserved for internal tables.");
         }
 
-        if (schema.getDeduplicationKey().isPresent()) {
+        if (tableDescriptor.hasDedupKeys()) {
             if (tableConf.get(ConfigOptions.TABLE_DATALAKE_ENABLED)
                     || tableConf.getOptional(ConfigOptions.TABLE_MERGE_ENGINE).isPresent()
                     || tableConf.get(ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED)
@@ -142,7 +142,7 @@ public class TableDescriptorValidation {
                 throw new InvalidTableException(
                         "Deduplicating log tables do not support merge engines, lake storage, historical partitions or standby KV replicas.");
             }
-            for (String key : schema.getDeduplicationKeyColumnNames()) {
+            for (String key : tableDescriptor.getDedupKeys()) {
                 if (KEY_UNSUPPORTED_TYPES.contains(
                         schema.getColumn(key).getDataType().getTypeRoot())) {
                     throw new InvalidTableException(
@@ -159,14 +159,14 @@ public class TableDescriptorValidation {
         checkReplicationFactor(tableConf);
         checkMinInSyncReplicas(tableConf);
         checkVariantStorageFormat(tableConf, schema);
-        checkLogFormat(tableConf, hasPrimaryKey, schema.getDeduplicationKey().isPresent());
+        checkLogFormat(tableConf, hasPrimaryKey, tableDescriptor.hasDedupKeys());
         checkArrowCompression(tableConf);
         checkMergeEngine(tableConf, hasPrimaryKey, schema);
         checkUpsertSkipUnchanged(tableConf, hasPrimaryKey);
         checkDeleteBehavior(tableConf, hasPrimaryKey);
         checkTieredLog(tableConf);
         checkHistoricalPartition(tableDescriptor, tableConf);
-        checkDeduplicationTTL(tableConf, schema);
+        checkDedupTTL(tableConf, tableDescriptor.hasDedupKeys());
         checkKvTTL(tableConf, schema, hasPrimaryKey);
         checkKvFormatVersion(tableConf);
         checkKvValueLayout(tableConf, tableDescriptor.hasKvState());
@@ -181,12 +181,12 @@ public class TableDescriptorValidation {
     /** Validates the schema after altering table columns. */
     @Internal
     public static void validateAlterTableSchema(TableInfo table, Schema newSchema) {
-        if (!table.getSchema().getDeduplicationKey().equals(newSchema.getDeduplicationKey())) {
-            throw new InvalidAlterTableException(
-                    "The deduplication key cannot be enabled, changed or removed.");
-        }
-        for (String key : table.getDeduplicationKeys()) {
+        for (String key : table.getDedupKeys()) {
             Schema.Column before = table.getSchema().getColumn(key);
+            if (!newSchema.getColumnNames().contains(key)) {
+                throw new InvalidAlterTableException(
+                        "Deduplication key column '" + key + "' cannot be removed or renamed.");
+            }
             Schema.Column after = newSchema.getColumn(key);
             if (before.getColumnId() != after.getColumnId()
                     || !before.getDataType().equals(after.getDataType())) {
@@ -328,7 +328,7 @@ public class TableDescriptorValidation {
 
     public static void validateAlterTableProperties(
             TableInfo currentTable, Set<String> tableKeysToChange) {
-        if (currentTable.hasDeduplicationKey()
+        if (currentTable.hasDedupKeys()
                 && tableKeysToChange.stream().anyMatch(key -> key.startsWith("table.datalake."))) {
             throw new InvalidAlterTableException(
                     "Lake storage is not supported for deduplicating log tables.");
@@ -406,13 +406,13 @@ public class TableDescriptorValidation {
         }
     }
 
-    private static void checkDeduplicationTTL(Configuration tableConf, Schema schema) {
-        Optional<Duration> ttl = tableConf.getOptional(ConfigOptions.TABLE_DEDUPLICATION_TTL);
+    private static void checkDedupTTL(Configuration tableConf, boolean hasDedupKeys) {
+        Optional<Duration> ttl = tableConf.getOptional(ConfigOptions.TABLE_DEDUP_TTL);
         if (!ttl.isPresent()) {
             return;
         }
-        String option = ConfigOptions.TABLE_DEDUPLICATION_TTL.key();
-        if (!schema.getDeduplicationKey().isPresent()) {
+        String option = ConfigOptions.TABLE_DEDUP_TTL.key();
+        if (!hasDedupKeys) {
             throw new InvalidTableException(
                     String.format("'%s' requires a log table with a deduplication key.", option));
         }
@@ -506,8 +506,8 @@ public class TableDescriptorValidation {
     private static void checkKvValueLayout(Configuration tableConf, boolean hasKvState) {
         boolean rowTtlEnabled = new TableConfig(tableConf).getKvTTL().isPresent();
         String ttlOption =
-                tableConf.contains(ConfigOptions.TABLE_DEDUPLICATION_TTL)
-                        ? ConfigOptions.TABLE_DEDUPLICATION_TTL.key()
+                tableConf.contains(ConfigOptions.TABLE_DEDUP_TTL)
+                        ? ConfigOptions.TABLE_DEDUP_TTL.key()
                         : ConfigOptions.TABLE_KV_TTL.key();
         Optional<Integer> layoutVersion =
                 tableConf.getOptional(ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION);
@@ -669,11 +669,11 @@ public class TableDescriptorValidation {
     }
 
     private static void checkLogFormat(
-            Configuration tableConf, boolean hasPrimaryKey, boolean hasDeduplicationKey) {
+            Configuration tableConf, boolean hasPrimaryKey, boolean hasDedupKeys) {
         KvFormat kvFormat = tableConf.get(ConfigOptions.TABLE_KV_FORMAT);
         LogFormat logFormat = tableConf.get(ConfigOptions.TABLE_LOG_FORMAT);
 
-        if (hasDeduplicationKey && logFormat != LogFormat.ARROW) {
+        if (hasDedupKeys && logFormat != LogFormat.ARROW) {
             throw new InvalidConfigException(
                     "Deduplicating log tables currently only support ARROW log format.");
         }

@@ -485,9 +485,7 @@ final class ServerConnection {
         if (apiKey == ApiKeys.CREATE_TABLE
                 && version < CREATE_TABLE_DEDUPLICATION_MIN_VERSION
                 && TableDescriptor.fromJsonBytes(((CreateTableRequest) rawRequest).getTableJson())
-                        .getSchema()
-                        .getDeduplicationKey()
-                        .isPresent()) {
+                        .hasDedupKeys()) {
             throw new UnsupportedVersionException(
                     "Deduplicating log tables require CREATE_TABLE version "
                             + CREATE_TABLE_DEDUPLICATION_MIN_VERSION

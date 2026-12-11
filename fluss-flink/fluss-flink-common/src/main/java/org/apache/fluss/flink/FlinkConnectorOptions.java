@@ -72,15 +72,6 @@ public class FlinkConnectorOptions {
                                     + "If the table has no primary key and the bucket key is not specified, "
                                     + "the data will be distributed to each bucket randomly.");
 
-    public static final ConfigOption<String> TABLE_DEDUP_KEYS =
-            ConfigOptions.key("table.dedup.keys")
-                    .stringType()
-                    .noDefaultValue()
-                    .withDescription(
-                            "Comma-separated physical columns identifying records for "
-                                    + "first-write deduplication in a log table. Nullable columns are supported, "
-                                    + "and all partition columns must be included. Mutually exclusive with a primary key.");
-
     public static final ConfigOption<String> BOOTSTRAP_SERVERS =
             ConfigOptions.key("bootstrap.servers")
                     .stringType()

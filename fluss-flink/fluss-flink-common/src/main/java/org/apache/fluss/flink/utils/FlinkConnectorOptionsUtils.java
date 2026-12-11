@@ -64,19 +64,6 @@ import static org.apache.fluss.flink.utils.FlinkConversions.toFlinkOption;
 /** Utility class for {@link FlinkConnectorOptions}. */
 public class FlinkConnectorOptionsUtils {
 
-    /** Returns the declared deduplication keys, or null when the option is absent. */
-    public static @Nullable List<String> getDeduplicationKeys(Map<String, String> tableOptions) {
-        String declared = tableOptions.get(FlinkConnectorOptions.TABLE_DEDUP_KEYS.key());
-        if (declared == null) {
-            return null;
-        }
-        List<String> keys = new ArrayList<>();
-        for (String key : declared.split(",", -1)) {
-            keys.add(key.trim());
-        }
-        return keys;
-    }
-
     /** Reads one physical column for a logical zero-column log scan. */
     public static @Nullable int[] normalizeLogScanProjection(@Nullable int[] projectedFields) {
         return projectedFields != null && projectedFields.length == 0

@@ -244,7 +244,8 @@ public final class KvTablet {
             @Nullable RowTtlTimestampProvider rowTtlTimestampProvider,
             Clock clock,
             boolean rowTtlEnabled,
-            boolean skipUnchangedUpsert) {
+            boolean skipUnchangedUpsert,
+            boolean deduplicating) {
         this.keyLayout = keyLayout;
         this.physicalPath = physicalPath;
         this.tableBucket = tableBucket;
@@ -261,8 +262,7 @@ public final class KvTablet {
         this.kvStateAccessor =
                 new KvStateAccessor(kvPreWriteBuffer, rocksDBKv, historicalPartition, keyLayout);
         this.kvValueLayout = kvValueLayout;
-        this.deduplicating =
-                schemaGetter.getLatestSchemaInfo().getSchema().getDeduplicationKey().isPresent();
+        this.deduplicating = deduplicating;
         this.stateValueEncoder =
                 historicalPartition
                         ? valueEncoder::encodeValue
@@ -288,7 +288,8 @@ public final class KvTablet {
                         rowTtlTimestampProvider,
                         clock,
                         skipUnchangedUpsert,
-                        keyLayout);
+                        keyLayout,
+                        deduplicating);
         this.rocksDBStatistics = rocksDBStatistics;
         this.autoIncrementManager = autoIncrementManager;
         this.flushCompleteListener = flushCompleteListener;
@@ -592,7 +593,8 @@ public final class KvTablet {
                 rowTtlTimestampProvider,
                 clock,
                 rowTtl.isPresent(),
-                tableConfig.isUpsertSkipUnchanged());
+                tableConfig.isUpsertSkipUnchanged(),
+                tableConfig.hasDedupKeys());
     }
 
     @VisibleForTesting

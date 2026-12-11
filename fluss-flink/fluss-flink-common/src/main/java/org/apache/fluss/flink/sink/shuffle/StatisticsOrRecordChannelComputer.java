@@ -118,7 +118,7 @@ public class StatisticsOrRecordChannelComputer<InputT>
         this.bucketingFunction = BucketingFunction.of(lakeFormat);
         this.bucketKeyEncoder =
                 nullableBucketKey
-                        ? KeyEncoder.ofDeduplicationKeyEncoder(flussRowType, bucketKeys)
+                        ? KeyEncoder.ofDedupKeyEncoder(flussRowType, bucketKeys)
                         : KeyEncoder.ofBucketKeyEncoder(flussRowType, bucketKeys, lakeFormat);
         this.partitionGetter = new PartitionGetter(flussRowType, partitionKeys);
         try {

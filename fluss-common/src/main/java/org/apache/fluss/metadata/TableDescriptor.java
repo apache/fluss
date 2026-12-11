@@ -22,7 +22,9 @@ import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.annotation.PublicStable;
 import org.apache.fluss.config.ConfigOption;
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.ConfigurationUtils;
+import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.utils.json.JsonSerdeUtils;
 import org.apache.fluss.utils.json.TableDescriptorJsonSerde;
 
@@ -73,6 +75,7 @@ public final class TableDescriptor implements Serializable {
     private final Schema schema;
     private final @Nullable String comment;
     private final List<String> partitionKeys;
+    private final List<String> dedupKeys;
     private final @Nullable TableDistribution tableDistribution;
     private final Map<String, String> properties;
     private final Map<String, String> customProperties;
@@ -92,14 +95,27 @@ public final class TableDescriptor implements Serializable {
                 unmodifiableMap(
                         checkNotNull(customProperties, "customProperties must not be null."));
 
-        // validate and normalize bucket keys.
-        this.tableDistribution = normalizeDistribution(schema, partitionKeys, tableDistribution);
+        checkArgument(
+                properties.entrySet().stream()
+                        .allMatch(e -> e.getKey() != null && e.getValue() != null),
+                "options cannot have null keys or values.");
+        this.dedupKeys = new TableConfig(Configuration.fromMap(this.properties)).getDedupKeys();
+        checkArgument(
+                !(schema.getPrimaryKey().isPresent() && !dedupKeys.isEmpty()),
+                "Primary key and deduplication keys cannot be combined on the same table.");
 
-        // validate partition keys and bucket keys
         Set<String> columnNames =
                 schema.getColumns().stream()
                         .map(Schema.Column::getName)
                         .collect(Collectors.toSet());
+        for (String column : dedupKeys) {
+            checkArgument(
+                    columnNames.contains(column),
+                    "Deduplication key column '%s' does not exist in the schema.",
+                    column);
+        }
+        this.tableDistribution =
+                normalizeDistribution(schema, partitionKeys, dedupKeys, tableDistribution);
         if (schema.getPrimaryKey().isPresent()) {
             List<String> pkColumns = schema.getPrimaryKey().get().getColumnNames();
             partitionKeys.forEach(
@@ -128,11 +144,6 @@ public final class TableDescriptor implements Serializable {
                                             "Bucket key '%s' does not exist in the schema.",
                                             f));
         }
-
-        checkArgument(
-                properties.entrySet().stream()
-                        .allMatch(e -> e.getKey() != null && e.getValue() != null),
-                "options cannot have null keys or values.");
 
         // we don't check property validation here, it will be checked in server,
         // as the property may be supported in future version.
@@ -171,11 +182,8 @@ public final class TableDescriptor implements Serializable {
     public boolean isDefaultBucketKey() {
         if (schema.getPrimaryKey().isPresent()) {
             return getBucketKeys().equals(defaultBucketKeyOfPrimaryKeyTable(schema, partitionKeys));
-        } else if (schema.getDeduplicationKey().isPresent()) {
-            return getBucketKeys()
-                    .equals(
-                            physicalKeyColumns(
-                                    schema.getDeduplicationKeyColumnNames(), partitionKeys));
+        } else if (hasDedupKeys()) {
+            return getBucketKeys().equals(physicalKeyColumns(dedupKeys, partitionKeys));
         } else {
             return getBucketKeys().isEmpty();
         }
@@ -195,10 +203,22 @@ public final class TableDescriptor implements Serializable {
         return schema.getPrimaryKey().isPresent();
     }
 
+    /** Returns whether this log table filters records with an existing deduplication key. */
+    @PublicEvolving
+    public boolean hasDedupKeys() {
+        return !dedupKeys.isEmpty();
+    }
+
+    /** Returns the deduplication key columns, including partition columns. */
+    @PublicEvolving
+    public List<String> getDedupKeys() {
+        return dedupKeys;
+    }
+
     /** Returns whether this table maintains bucket-local KV state. */
     @Internal
     public boolean hasKvState() {
-        return hasPrimaryKey() || schema.getDeduplicationKey().isPresent();
+        return hasPrimaryKey() || hasDedupKeys();
     }
 
     /**
@@ -393,9 +413,10 @@ public final class TableDescriptor implements Serializable {
     private static TableDistribution normalizeDistribution(
             Schema schema,
             List<String> partitionKeys,
+            List<String> dedupKeys,
             @Nullable TableDistribution originDistribution) {
-        if (schema.getDeduplicationKey().isPresent()) {
-            return normalizeDeduplicationDistribution(schema, partitionKeys, originDistribution);
+        if (!dedupKeys.isEmpty()) {
+            return normalizeDedupDistribution(dedupKeys, partitionKeys, originDistribution);
         }
         if (originDistribution != null) {
             // we may need to check and normalize bucket key
@@ -461,15 +482,16 @@ public final class TableDescriptor implements Serializable {
         return bucketKeys;
     }
 
-    private static TableDistribution normalizeDeduplicationDistribution(
-            Schema schema, List<String> partitionKeys, @Nullable TableDistribution distribution) {
-        List<String> keyColumns = schema.getDeduplicationKeyColumnNames();
+    private static TableDistribution normalizeDedupDistribution(
+            List<String> dedupKeys,
+            List<String> partitionKeys,
+            @Nullable TableDistribution distribution) {
         checkArgument(
-                keyColumns.containsAll(partitionKeys),
+                dedupKeys.containsAll(partitionKeys),
                 "Partition columns %s must be included in deduplication key %s.",
                 partitionKeys,
-                keyColumns);
-        List<String> physicalKeys = physicalKeyColumns(keyColumns, partitionKeys);
+                dedupKeys);
+        List<String> physicalKeys = physicalKeyColumns(dedupKeys, partitionKeys);
         checkArgument(
                 !physicalKeys.isEmpty(),
                 "Deduplication key must contain at least one non-partition column.");

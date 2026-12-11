@@ -24,9 +24,40 @@ import org.junit.jupiter.api.Test;
 import java.time.Duration;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link TableConfig}. */
 class TableConfigTest {
+
+    @Test
+    void testDedupKeys() {
+        Configuration config = new Configuration();
+        TableConfig tableConfig = new TableConfig(config);
+        assertThat(tableConfig.getDedupKeys()).isEmpty();
+        assertThat(tableConfig.hasDedupKeys()).isFalse();
+
+        config.set(ConfigOptions.TABLE_DEDUP_KEYS, " tenant , id ");
+        assertThat(tableConfig.hasDedupKeys()).isTrue();
+        assertThat(tableConfig.getDedupKeys()).containsExactly("tenant", "id");
+        assertThatThrownBy(() -> tableConfig.getDedupKeys().clear())
+                .isInstanceOf(UnsupportedOperationException.class);
+    }
+
+    @Test
+    void testRejectsMalformedDedupKeys() {
+        Configuration config = new Configuration();
+        TableConfig tableConfig = new TableConfig(config);
+        for (String keys : new String[] {"", " ", ",id", "id,,tenant", "id,"}) {
+            config.set(ConfigOptions.TABLE_DEDUP_KEYS, keys);
+            assertThatThrownBy(tableConfig::getDedupKeys)
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("blank");
+        }
+        config.set(ConfigOptions.TABLE_DEDUP_KEYS, "id, id ");
+        assertThatThrownBy(tableConfig::getDedupKeys)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Duplicate deduplication key column 'id'");
+    }
 
     @Test
     void testDataLakeBranch() {
@@ -90,16 +121,16 @@ class TableConfigTest {
     void testDeduplicationTtlUsesKvStateRetention() {
         Configuration conf = new Configuration();
         TableConfig tableConfig = new TableConfig(conf);
-        assertThat(tableConfig.getDeduplicationTTL()).isEmpty();
+        assertThat(tableConfig.getDedupTTL()).isEmpty();
         assertThat(tableConfig.getKvTTL()).isEmpty();
 
-        conf.set(ConfigOptions.TABLE_DEDUPLICATION_TTL, Duration.ofDays(1));
-        assertThat(tableConfig.getDeduplicationTTL()).hasValue(Duration.ofDays(1));
+        conf.set(ConfigOptions.TABLE_DEDUP_TTL, Duration.ofDays(1));
+        assertThat(tableConfig.getDedupTTL()).hasValue(Duration.ofDays(1));
         assertThat(tableConfig.getKvTTL()).hasValue(Duration.ofDays(1));
 
-        conf.removeConfig(ConfigOptions.TABLE_DEDUPLICATION_TTL);
+        conf.removeConfig(ConfigOptions.TABLE_DEDUP_TTL);
         conf.set(ConfigOptions.TABLE_KV_TTL, Duration.ofHours(1));
-        assertThat(tableConfig.getDeduplicationTTL()).isEmpty();
+        assertThat(tableConfig.getDedupTTL()).isEmpty();
         assertThat(tableConfig.getKvTTL()).hasValue(Duration.ofHours(1));
     }
 

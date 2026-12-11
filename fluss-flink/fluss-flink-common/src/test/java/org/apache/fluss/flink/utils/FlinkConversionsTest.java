@@ -41,7 +41,6 @@ import org.apache.flink.table.catalog.ResolvedCatalogTable;
 import org.apache.flink.table.catalog.ResolvedSchema;
 import org.apache.flink.table.catalog.UniqueConstraint;
 import org.apache.flink.table.catalog.WatermarkSpec;
-import org.apache.flink.table.catalog.exceptions.CatalogException;
 import org.apache.flink.table.expressions.ResolvedExpression;
 import org.apache.flink.table.expressions.utils.ResolvedExpressionMock;
 import org.apache.flink.table.refresh.RefreshHandler;
@@ -76,7 +75,6 @@ import static org.apache.flink.table.api.DataTypes.TIMESTAMP_LTZ;
 import static org.apache.flink.table.api.DataTypes.TINYINT;
 import static org.apache.flink.table.api.DataTypes.VARBINARY;
 import static org.apache.flink.table.api.DataTypes.VARCHAR;
-import static org.apache.flink.table.catalog.TableChange.reset;
 import static org.apache.flink.table.catalog.TableChange.set;
 import static org.apache.fluss.flink.FlinkConnectorOptions.BUCKET_KEY;
 import static org.apache.fluss.flink.FlinkConnectorOptions.BUCKET_NUMBER;
@@ -100,8 +98,8 @@ public class FlinkConversionsTest {
     @Test
     void testDeduplicationKeyRoundTripRemainsLogTable() {
         Map<String, String> options = new HashMap<>();
-        options.put("table.dedup.keys", "id");
-        options.put("table.deduplication.ttl", "24 h");
+        options.put(ConfigOptions.TABLE_DEDUP_KEYS.key(), "id");
+        options.put(ConfigOptions.TABLE_DEDUP_TTL.key(), "24 h");
         ResolvedSchema resolvedSchema =
                 ResolvedSchema.of(
                         Column.physical("id", BIGINT().notNull()),
@@ -117,11 +115,14 @@ public class FlinkConversionsTest {
                         new ResolvedCatalogTable(catalogTable, resolvedSchema));
 
         assertThat(descriptor.hasPrimaryKey()).isFalse();
-        assertThat(descriptor.getSchema().getDeduplicationKeyColumnNames()).containsExactly("id");
+        assertThat(descriptor.getDedupKeys()).containsExactly("id");
         assertThat(descriptor.getBucketKeys()).containsExactly("id");
-        assertThat(descriptor.getProperties()).doesNotContainKey("table.dedup.keys");
-        assertThat(descriptor.getCustomProperties()).doesNotContainKey("table.dedup.keys");
-        assertThat(descriptor.getProperties()).containsEntry("table.deduplication.ttl", "24 h");
+        assertThat(descriptor.getProperties())
+                .containsEntry(ConfigOptions.TABLE_DEDUP_KEYS.key(), "id");
+        assertThat(descriptor.getCustomProperties())
+                .doesNotContainKey(ConfigOptions.TABLE_DEDUP_KEYS.key());
+        assertThat(descriptor.getProperties())
+                .containsEntry(ConfigOptions.TABLE_DEDUP_TTL.key(), "24 h");
         TableInfo tableInfo =
                 TableInfo.of(
                         TablePath.of("db", "events"),
@@ -132,8 +133,9 @@ public class FlinkConversionsTest {
                         0L,
                         0L);
         CatalogTable restored = (CatalogTable) FlinkConversions.toFlinkTable(tableInfo);
-        assertThat(restored.getOptions()).containsEntry("table.dedup.keys", "id");
-        assertThat(restored.getOptions()).containsEntry("table.deduplication.ttl", "24 h");
+        assertThat(restored.getOptions()).containsEntry(ConfigOptions.TABLE_DEDUP_KEYS.key(), "id");
+        assertThat(restored.getOptions())
+                .containsEntry(ConfigOptions.TABLE_DEDUP_TTL.key(), "24 h");
         assertThat(new TestSchemaResolver().resolve(restored.getUnresolvedSchema()).getPrimaryKey())
                 .isEmpty();
     }
@@ -142,7 +144,7 @@ public class FlinkConversionsTest {
     void testDeduplicationPreservesNullablePhysicalColumn() {
         ResolvedSchema schema = ResolvedSchema.of(Column.physical("id", BIGINT()));
         TableDescriptor descriptor = FlinkConversions.toFlussTable(deduplicatingTable(schema));
-        assertThat(descriptor.getSchema().getDeduplicationKeyColumnNames()).containsExactly("id");
+        assertThat(descriptor.getDedupKeys()).containsExactly("id");
         assertThat(descriptor.getSchema().getColumn("id").getDataType().isNullable()).isTrue();
     }
 
@@ -154,8 +156,8 @@ public class FlinkConversionsTest {
                         Column.computed(
                                 "id", new ResolvedExpressionMock(BIGINT(), () -> "source_id")));
         assertThatThrownBy(() -> FlinkConversions.toFlussTable(deduplicatingTable(schema)))
-                .isInstanceOf(CatalogException.class)
-                .hasMessage("Deduplication key column must be a physical column: id");
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Deduplication key column 'id' does not exist in the schema.");
     }
 
     private static ResolvedCatalogTable deduplicatingTable(ResolvedSchema schema) {
@@ -164,17 +166,8 @@ public class FlinkConversionsTest {
                         Schema.newBuilder().fromResolvedSchema(schema).build(),
                         null,
                         Collections.emptyList(),
-                        Collections.singletonMap("table.dedup.keys", "id"));
+                        Collections.singletonMap(ConfigOptions.TABLE_DEDUP_KEYS.key(), "id"));
         return new ResolvedCatalogTable(catalogTable, schema);
-    }
-
-    @Test
-    void testDeduplicationCannotBeChangedThroughOptions() {
-        assertThatThrownBy(
-                        () -> FlinkConversions.toFlussTableChanges(set("table.dedup.keys", "id")))
-                .isInstanceOf(UnsupportedOperationException.class);
-        assertThatThrownBy(() -> FlinkConversions.toFlussTableChanges(reset("table.dedup.keys")))
-                .isInstanceOf(UnsupportedOperationException.class);
     }
 
     @Test

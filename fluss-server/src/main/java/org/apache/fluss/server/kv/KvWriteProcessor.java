@@ -157,7 +157,8 @@ public final class KvWriteProcessor implements AutoCloseable {
             @Nullable RowTtlTimestampProvider rowTtlTimestampProvider,
             Clock clock,
             boolean skipUnchangedUpsert,
-            KvKeyLayout keyLayout) {
+            KvKeyLayout keyLayout,
+            boolean deduplicating) {
         this.systemCodec = keyLayout == KvKeyLayout.NAMESPACED ? new SystemKvCodec() : null;
         this.tableBucket = tableBucket;
         this.logTablet = logTablet;
@@ -165,8 +166,7 @@ public final class KvWriteProcessor implements AutoCloseable {
         this.memorySegmentPool = memorySegmentPool;
         this.logFormat = logTablet.getLogFormat();
         this.kvFormat = kvFormat;
-        this.deduplicating =
-                schemaGetter.getLatestSchemaInfo().getSchema().getDeduplicationKey().isPresent();
+        this.deduplicating = deduplicating;
         this.rowMerger = rowMerger;
         // Pre-create DefaultRowMerger for OVERWRITE mode to avoid creating new instances
         // on every putAsLeader call. Used for undo recovery scenarios.
@@ -833,21 +833,17 @@ public final class KvWriteProcessor implements AutoCloseable {
             this.schemaId = tableInfo.getSchemaId();
             RowType rowType = tableInfo.getRowType();
             this.keyEncoder =
-                    KeyEncoder.ofDeduplicationKeyEncoder(
-                            rowType, tableInfo.getPhysicalDeduplicationKeys());
+                    KeyEncoder.ofDedupKeyEncoder(rowType, tableInfo.getPhysicalDedupKeys());
             this.bucketKeyEncoder =
                     tableInfo.isDefaultBucketKey()
                             ? keyEncoder
-                            : KeyEncoder.ofDeduplicationKeyEncoder(
-                                    rowType, tableInfo.getBucketKeys());
+                            : KeyEncoder.ofDedupKeyEncoder(rowType, tableInfo.getBucketKeys());
             this.bucketingFunction = BucketingFunction.of(null);
             List<String> partitionKeys = tableInfo.getPartitionKeys();
             this.partitionGetter =
                     partitionKeys.isEmpty() ? null : new RowPartitionGetter(rowType, partitionKeys);
             int[] dedupKeyIndexes =
-                    tableInfo.getDeduplicationKeys().stream()
-                            .mapToInt(rowType::getFieldIndex)
-                            .toArray();
+                    tableInfo.getDedupKeys().stream().mapToInt(rowType::getFieldIndex).toArray();
             this.readContext =
                     LogRecordReadContext.createReadContext(
                             tableInfo,

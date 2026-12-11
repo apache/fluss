@@ -96,7 +96,7 @@ public class BucketBalanceChannelComputer<InputT> implements ChannelComputer<Inp
         this.numChannels = numChannels;
         KeyEncoder bucketKeyEncoder =
                 nullableBucketKey
-                        ? KeyEncoder.ofDeduplicationKeyEncoder(flussRowType, bucketKeys)
+                        ? KeyEncoder.ofDedupKeyEncoder(flussRowType, bucketKeys)
                         : KeyEncoder.ofBucketKeyEncoder(flussRowType, bucketKeys, lakeFormat);
         this.bucketBalanceRouter =
                 new BucketBalanceRouter(
