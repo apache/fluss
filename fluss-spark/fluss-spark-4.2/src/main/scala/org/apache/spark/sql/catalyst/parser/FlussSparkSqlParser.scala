@@ -17,16 +17,14 @@
 
 package org.apache.spark.sql.catalyst.parser
 
-import org.apache.fluss.spark.catalog.SupportsProcedures
-import org.apache.fluss.spark.catalyst.plans.logical.{FlussCallStatement, FlussNamedArgument, FlussPositionalArgument}
+import org.apache.fluss.spark.extensions.PendingProcedureName
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.{FunctionIdentifier, TableIdentifier}
-import org.apache.spark.sql.catalyst.analysis.{BindParameters, GeneralParameterizedQuery, NameParameterizedQuery, PosParameterizedQuery, UnresolvedProcedure}
-import org.apache.spark.sql.catalyst.expressions.{Expression, NamedArgumentExpression}
+import org.apache.spark.sql.catalyst.analysis.{BindParameters, NameParameterizedQuery, PlanWithUnresolvedIdentifier, UnresolvedProcedure}
+import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.plans.logical.{Call, CompoundBody, CompoundPlanStatement, ExceptionHandler, IfElseStatement, LogicalPlan, SearchedCaseStatement, SimpleCaseStatement, SingleStatement, SupervisingCommand}
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin => SparkCurrentOrigin}
-import org.apache.spark.sql.connector.catalog.CatalogNotFoundException
 import org.apache.spark.sql.types.{DataType, StructType}
 
 /** Preserves Spark parsing and parameter context while routing Fluss procedure calls. */
@@ -38,10 +36,14 @@ class FlussSparkSqlParser(delegate: ParserInterface, spark: SparkSession) extend
       sqlText: String,
       parameterContext: ParameterContext): LogicalPlan = {
     val parsed = delegate.parsePlanWithParameters(sqlText, parameterContext)
-    val legacyParams =
-      Option.when(spark.sessionState.conf.legacyParameterSubstitutionConstantsOnly)(
-        parameterContext)
-    routeCall(parsed, legacyParams)
+    (parsed, parameterContext) match {
+      // SparkSession passes a legacy named parameter map to the analyzer for ordinary statements,
+      // but discards it for a CompoundBody. Bind these markers while the script still has the map.
+      case (body: CompoundBody, NamedParameterContext(params))
+          if params.nonEmpty && spark.sessionState.conf.legacyParameterSubstitutionConstantsOnly =>
+        routeCall(body, params)
+      case _ => routeCall(parsed)
+    }
   }
 
   override def parseQuery(sqlText: String): LogicalPlan = delegate.parseQuery(sqlText)
@@ -65,20 +67,21 @@ class FlussSparkSqlParser(delegate: ParserInterface, spark: SparkSession) extend
 
   private def routeCall(
       plan: LogicalPlan,
-      legacyParams: Option[ParameterContext] = None): LogicalPlan = {
+      scriptParams: Map[String, Expression] = Map.empty): LogicalPlan = {
     def route(node: LogicalPlan): LogicalPlan = SparkCurrentOrigin.withOrigin(node.origin) {
       node match {
-        case call @ Call(UnresolvedProcedure(name), _, _) if isFlussCatalog(name) =>
-          // Bind native arguments before hiding their markers inside Fluss argument wrappers.
-          legacyParams.fold[LogicalPlan](call)(bindCallParameters(call, _)) match {
-            case Call(_, args, _) =>
-              val arguments = args.map {
-                case NamedArgumentExpression(key, value) => FlussNamedArgument(key, value)
-                case expression => FlussPositionalArgument(expression)
-              }
-              FlussCallStatement(name, arguments)
+        case call: Call =>
+          // Spark resolves IDENTIFIER expressions during analysis. Use the same name placeholder
+          // for both forms so the resolution rule can choose the catalog after binding.
+          val procedure = call.procedure match {
+            case UnresolvedProcedure(parts) => PendingProcedureName(parts)
+            case identifier: PlanWithUnresolvedIdentifier =>
+              identifier.copy(planBuilder = (parts, _) => PendingProcedureName(parts))
             case other => other
           }
+          val pending = call.copy(procedure = procedure)
+          if (scriptParams.isEmpty) pending
+          else BindParameters(NameParameterizedQuery(pending, scriptParams))
         case command: SupervisingCommand => command.withTransformedSupervisedPlan(route)
         case statement: SingleStatement => statement.copy(parsedPlan = route(statement.parsedPlan))
         case body: CompoundBody => routeBody(body)
@@ -109,31 +112,5 @@ class FlussSparkSqlParser(delegate: ParserInterface, spark: SparkSession) extend
     }
 
     route(plan)
-  }
-
-  private def bindCallParameters(call: Call, context: ParameterContext): LogicalPlan = {
-    context match {
-      case NamedParameterContext(params) if params.nonEmpty =>
-        BindParameters(NameParameterizedQuery(call, params))
-      case PositionalParameterContext(params) if params.nonEmpty =>
-        BindParameters(PosParameterizedQuery(call, params))
-      case HybridParameterContext(args, names) if args.nonEmpty =>
-        BindParameters(GeneralParameterizedQuery(call, args, names))
-      case _ => call
-    }
-  }
-
-  private def isFlussCatalog(name: Seq[String]): Boolean = {
-    // Existing Fluss procedure names are catalog.procedure or catalog.namespace.procedure.
-    if (name.length != 2 && name.length != 3) {
-      false
-    } else {
-      try {
-        spark.sessionState.catalogManager.catalog(name.head).isInstanceOf[SupportsProcedures]
-      } catch {
-        // An unknown catalog belongs to Spark's native resolution/error path.
-        case _: CatalogNotFoundException => false
-      }
-    }
   }
 }

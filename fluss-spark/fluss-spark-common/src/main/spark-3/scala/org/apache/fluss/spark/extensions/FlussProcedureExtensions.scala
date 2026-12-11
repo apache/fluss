@@ -17,11 +17,11 @@
 
 package org.apache.fluss.spark.extensions
 
-import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.parser.{FlussSparkSqlParser, ParserInterface}
+import org.apache.spark.sql.SparkSessionExtensions
+import org.apache.spark.sql.catalyst.parser.FlussSparkSqlParser
 
-/** Constructs the parser using the API of this Spark version. */
-object FlussParserFactory {
-  def create(spark: SparkSession, delegate: ParserInterface): ParserInterface =
-    new FlussSparkSqlParser(delegate)
+object FlussProcedureExtensions {
+  def inject(extensions: SparkSessionExtensions): Unit = {
+    extensions.injectParser { case (_, parser) => new FlussSparkSqlParser(parser) }
+  }
 }

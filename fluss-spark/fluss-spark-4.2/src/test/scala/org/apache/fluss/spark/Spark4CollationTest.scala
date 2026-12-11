@@ -95,19 +95,20 @@ class Spark4CollationTest extends FlussSparkTestBase {
   test("explicit collated filters remain residual for log and primary-key partitioned tables") {
     Seq(false, true).foreach {
       primaryKey =>
-        withTable("collation_rows") {
+        val table = scopedTableName(if (primaryKey) "collation_pk" else "collation_log")
+        withTable(table) {
           val properties = if (primaryKey) "TBLPROPERTIES ('primary.key' = 'id,part')" else ""
-          sql(s"""CREATE TABLE collation_rows (id INT, value STRING, part STRING)
+          sql(s"""CREATE TABLE $table (id INT, value STRING, part STRING)
                  |PARTITIONED BY (part) $properties""".stripMargin)
           // Separate writes make a bytewise pushdown capable of losing the uppercase batch.
-          sql("INSERT INTO collation_rows VALUES (1, 'A', 'P')")
-          sql("INSERT INTO collation_rows VALUES (2, 'a', 'p')")
-          sql("INSERT INTO collation_rows VALUES (3, 'B', 'Q')")
+          sql(s"INSERT INTO $table VALUES (1, 'A', 'P')")
+          sql(s"INSERT INTO $table VALUES (2, 'a', 'p')")
+          sql(s"INSERT INTO $table VALUES (3, 'B', 'Q')")
 
-          val dataFilter = sql("SELECT id FROM collation_rows WHERE value COLLATE UTF8_LCASE = 'a'")
+          val dataFilter = sql(s"SELECT id FROM $table WHERE value COLLATE UTF8_LCASE = 'a'")
           checkAnswer(dataFilter, Row(1) :: Row(2) :: Nil)
           val partitionFilter =
-            sql("SELECT id FROM collation_rows WHERE part COLLATE UTF8_LCASE = 'p'")
+            sql(s"SELECT id FROM $table WHERE part COLLATE UTF8_LCASE = 'p'")
           checkAnswer(partitionFilter, Row(1) :: Row(2) :: Nil)
 
           Seq(dataFilter, partitionFilter).foreach {

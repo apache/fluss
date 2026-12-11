@@ -20,7 +20,7 @@ package org.apache.fluss.spark
 import org.apache.fluss.spark.catalyst.analysis.{FlussProcedureResolver, FlussTableValuedFunctionResolver}
 import org.apache.fluss.spark.catalyst.plans.logical.FlussTableValuedFunctions
 import org.apache.fluss.spark.execution.FlussStrategy
-import org.apache.fluss.spark.extensions.FlussParserFactory
+import org.apache.fluss.spark.extensions.FlussProcedureExtensions
 
 import org.apache.spark.sql.SparkSessionExtensions
 
@@ -28,8 +28,7 @@ import org.apache.spark.sql.SparkSessionExtensions
 class FlussSparkSessionExtensions extends (SparkSessionExtensions => Unit) {
 
   override def apply(extensions: SparkSessionExtensions): Unit = {
-    // parser extensions
-    extensions.injectParser { case (spark, parser) => FlussParserFactory.create(spark, parser) }
+    FlussProcedureExtensions.inject(extensions)
 
     // analyzer extensions
     extensions.injectResolutionRule(spark => FlussProcedureResolver(spark))

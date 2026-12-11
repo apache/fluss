@@ -91,6 +91,35 @@ class Spark4SqlExtensionTest extends FlussSparkTestBase {
     }
   }
 
+  test("a skipped CALL does not initialize its catalog") {
+    withSQLConf("spark.sql.catalog.offline" -> classOf[SparkCatalog].getName) {
+      checkAnswer(
+        sql("""BEGIN
+              |  IF false THEN CALL offline.sys.get_cluster_configs(); END IF;
+              |  SELECT 1;
+              |END""".stripMargin),
+        Row(1) :: Nil
+      )
+    }
+  }
+
+  test("IDENTIFIER resolves Fluss procedure names in both parameter binding modes") {
+    val key = ConfigOptions.KV_SNAPSHOT_INTERVAL.key()
+    inBothBindingModes {
+      checkAnswer(
+        spark.sql(
+          s"CALL IDENTIFIER('$DEFAULT_CATALOG.sys.' || 'get_cluster_configs')(array(:key))",
+          Map("key" -> key)),
+        Row(key, "1 s", "STATIC") :: Nil)
+      checkAnswer(
+        spark.sql(
+          "CALL IDENTIFIER(:proc)(config_keys => array(:key))",
+          Map("proc" -> s"`$DEFAULT_CATALOG`.`get_cluster_configs`", "key" -> key)),
+        Row(key, "1 s", "STATIC") :: Nil
+      )
+    }
+  }
+
   test("other catalogs retain native CALL parsing, binding and execution") {
     spark.conf.set("spark.sql.catalog.native_call", classOf[Spark4NativeCallTestCatalog].getName)
     val parser = spark.sessionState.sqlParser
@@ -102,6 +131,11 @@ class Spark4SqlExtensionTest extends FlussSparkTestBase {
       checkAnswer(
         spark.sql("CALL native_call.sys.increment(input => :value)", Map("value" -> 9)),
         Row(10) :: Nil)
+      checkAnswer(
+        spark.sql(
+          "CALL IDENTIFIER(:proc)(:value)",
+          Map("proc" -> "native_call.sys.increment", "value" -> 6)),
+        Row(7) :: Nil)
     }
   }
 
