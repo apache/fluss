@@ -19,6 +19,7 @@ package org.apache.fluss.server.kv;
 
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.record.BinaryValue;
+import org.apache.fluss.record.DefaultValueRecordBatch;
 import org.apache.fluss.row.encode.KeyExcludedValueCodec;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.encode.ValueEncoder;
@@ -27,6 +28,7 @@ import org.apache.fluss.utils.ByteArraySlice;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
+import java.io.IOException;
 import java.util.function.Supplier;
 
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
@@ -51,6 +53,23 @@ public final class KvValueReader {
     /** Creates a session reader for values whose key fields must be restored. */
     public static KvValueReader keyExcluded(KeyExcludedValueCodec.Decoder decoder) {
         return new KvValueReader(KvValueLayout.PLAIN, decoder);
+    }
+
+    /** Appends the logical value directly to the scan batch. */
+    public void appendValueBody(
+            Supplier<byte[]> keySupplier,
+            byte[] storedValue,
+            DefaultValueRecordBatch.Builder builder)
+            throws IOException {
+        if (decoder == null) {
+            builder.append(
+                    storedValue,
+                    layout.valueBodyOffset(),
+                    layout.valueBodyLength(storedValue.length));
+            return;
+        }
+        BinaryValue restored = decoder.decode(checkNotNull(keySupplier.get()), storedValue);
+        builder.append(restored.schemaId, restored.row);
     }
 
     /** Reads owned reconstructed bytes or a slice of stored full-row bytes. */

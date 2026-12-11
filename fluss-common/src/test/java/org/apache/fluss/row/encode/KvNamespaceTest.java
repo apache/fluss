@@ -46,15 +46,21 @@ class KvNamespaceTest {
         assertThat(KvKeyLayout.PLAIN.encode(KvNamespace.DATA, logical)).isSameAs(logical);
         assertThat(KvKeyLayout.PLAIN.decodeDataKey(logical)).isSameAs(logical);
         assertThat(KvKeyLayout.PLAIN.dataUpperBound()).isNull();
+        assertThat(KvKeyLayout.PLAIN.dataPrefix()).isEmpty();
+        assertThat(KvKeyLayout.PLAIN.dataKeyOffset(logical)).isZero();
         byte[] data = KvKeyLayout.NAMESPACED.encode(KvNamespace.DATA, logical);
         assertThat(data).containsExactly((byte) 0, (byte) 7);
         assertThat(KvKeyLayout.NAMESPACED.decodeDataKey(data)).containsExactly(logical);
         assertThat(KvKeyLayout.NAMESPACED.dataUpperBound()).containsExactly((byte) 1);
+        assertThat(KvKeyLayout.NAMESPACED.dataPrefix()).containsExactly((byte) 0);
+        assertThat(KvKeyLayout.NAMESPACED.dataKeyOffset(data)).isOne();
         assertThat(KvKeyLayout.NAMESPACED.encode(KvNamespace.INDEX_PROGRESS, logical))
                 .containsExactly((byte) 1, (byte) 7);
         KvKeyLayout.NAMESPACED.validateDataKey(new byte[] {0});
         for (byte[] invalid : new byte[][] {new byte[0], new byte[] {1}, new byte[] {2}}) {
             assertThatThrownBy(() -> KvKeyLayout.NAMESPACED.decodeDataKey(invalid))
+                    .isInstanceOf(InvalidRequestException.class);
+            assertThatThrownBy(() -> KvKeyLayout.NAMESPACED.dataKeyOffset(invalid))
                     .isInstanceOf(InvalidRequestException.class);
         }
         assertThatThrownBy(() -> KvKeyLayout.PLAIN.encode(KvNamespace.INDEX_PROGRESS, logical))

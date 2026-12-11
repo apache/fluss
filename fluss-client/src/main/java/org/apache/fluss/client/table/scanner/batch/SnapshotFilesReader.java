@@ -89,10 +89,9 @@ class SnapshotFilesReader implements CloseableIterator<InternalRow> {
         this.targetSchemaId = tableInfo.getSchemaId();
         this.targetSchema = tableInfo.getSchema();
         this.schemaGetter = schemaGetter;
-        KvKeyLayout kvKeyLayout = tableInfo.getTableConfig().getKvKeyLayout();
         if (tableInfo.getTableConfig().getKvValueEncoding() == KvValueEncoding.KEY_EXCLUDED) {
             this.keyExcludedDecoder =
-                    new KeyExcludedValueCodec(tableInfo, schemaGetter).newDecoder();
+                    KeyExcludedValueCodec.create(tableInfo, schemaGetter).newDecoder();
             this.fullRowDecoder = null;
         } else {
             this.keyExcludedDecoder = null;
@@ -106,7 +105,7 @@ class SnapshotFilesReader implements CloseableIterator<InternalRow> {
         closeableRegistry = new CloseableRegistry();
         try {
             initRocksDB(rocksDbPath);
-            initRocksIterator(kvKeyLayout);
+            initRocksIterator(tableInfo.getTableConfig().getKvKeyLayout());
         } catch (Throwable t) {
             releaseSnapshot();
             // If anything goes wrong, clean up our stuff. If things went smoothly the
@@ -212,7 +211,7 @@ class SnapshotFilesReader implements CloseableIterator<InternalRow> {
 
     private BinaryValue decodeCurrentEntry() {
         byte[] value = rocksIteratorWrapper.value();
-        if (keyExcludedDecoder == null) {
+        if (fullRowDecoder != null) {
             return fullRowDecoder.decodeValue(value);
         }
         BinaryValue decoded = keyExcludedDecoder.decode(rocksIteratorWrapper.key(), value);

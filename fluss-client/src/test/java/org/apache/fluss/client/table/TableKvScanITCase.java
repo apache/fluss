@@ -39,6 +39,8 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.CompactedKeyEncoder;
+import org.apache.fluss.row.encode.KvKeyLayout;
+import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.row.encode.KvValueEncoding;
 import org.apache.fluss.row.encode.ValueEncoder;
 import org.apache.fluss.server.kv.KvTablet;
@@ -46,6 +48,7 @@ import org.apache.fluss.server.kv.snapshot.CompletedSnapshot;
 import org.apache.fluss.server.kv.snapshot.PeriodicSnapshotManager;
 import org.apache.fluss.server.kv.snapshot.ZooKeeperCompletedSnapshotHandleStore;
 import org.apache.fluss.server.replica.Replica;
+import org.apache.fluss.server.zk.data.BucketAssignment;
 import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
@@ -55,7 +58,7 @@ import org.apache.fluss.utils.CloseableIterator;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -96,23 +99,29 @@ class TableKvScanITCase extends ClientToServerITCaseBase {
     private final TestTableNames tableNames = new TestTableNames();
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void keyExcludedReadPathsSurviveRecovery(boolean snapshotRecovery) throws Exception {
-        TablePath path = tableNames.tablePath(DB, "key-excluded-recovery-" + snapshotRecovery);
-        TableDescriptor descriptor = keyExcludedDescriptor();
+    @CsvSource({"false,PLAIN", "true,PLAIN", "false,NAMESPACED", "true,NAMESPACED"})
+    void keyExcludedReadPathsSurviveRecovery(boolean snapshotRecovery, KvKeyLayout keyLayout)
+            throws Exception {
+        TablePath path =
+                tableNames.tablePath(
+                        DB, "key-excluded-recovery-" + snapshotRecovery + "-" + keyLayout);
+        TableDescriptor descriptor = keyExcludedDescriptor(keyLayout);
         TableBucket bucket = createKeyExcludedBucket(path, descriptor);
         Replica replica = FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(bucket);
         assertThat(replica.getLogFormat()).isEqualTo(LogFormat.ARROW);
         replica.getKvSnapshotManager().close();
         Configuration smallFetch = new Configuration(clientConf);
         smallFetch.setString(ConfigOptions.CLIENT_SCANNER_KV_FETCH_MAX_BYTES.key(), "1b");
-        GenericRow initial = row(12, "a-variable-length-key", "initial");
+        String updatedId = "a-variable-length-key";
+        GenericRow initial = row(12, updatedId, "initial");
         GenericRow untouched = row(12, "z-variable-length-key", "snapshot-only");
         byte[] key =
-                CompactedKeyEncoder.createKeyEncoder(
-                                descriptor.getSchema().getRowType(),
-                                Collections.singletonList("id"))
-                        .encodeKey(initial);
+                keyLayout.encode(
+                        KvNamespace.DATA,
+                        CompactedKeyEncoder.createKeyEncoder(
+                                        descriptor.getSchema().getRowType(),
+                                        Collections.singletonList("id"))
+                                .encodeKey(initial));
         CompletedSnapshot snapshot = null;
         try (Connection connection = ConnectionFactory.createConnection(smallFetch);
                 Table table = connection.getTable(path)) {
@@ -150,7 +159,7 @@ class TableKvScanITCase extends ClientToServerITCaseBase {
                                         TableChange.ColumnPosition.last())),
                         false)
                 .get();
-        GenericRow updated = row(12, "a-variable-length-key", null, 99);
+        GenericRow updated = row(12, updatedId, null, 99);
         GenericRow retained = row(12, "z-variable-length-key", "snapshot-only", null);
         long tailEnd;
         byte[] persisted;
@@ -158,22 +167,27 @@ class TableKvScanITCase extends ClientToServerITCaseBase {
                 Table table = connection.getTable(path)) {
             if (snapshot != null) {
                 try (BatchScanner scanner =
-                        table.newScan().createBatchScanner(bucket, snapshot.getSnapshotID())) {
-                    assertThat(BatchScanUtils.collectRows(scanner))
+                                table.newScan()
+                                        .createBatchScanner(bucket, snapshot.getSnapshotID());
+                        BatchScanner live = table.newScan().createBatchScanner(bucket)) {
+                    List<InternalRow> snapshotRows = BatchScanUtils.collectRows(scanner);
+                    assertThat(snapshotRows)
                             .satisfiesExactly(
                                     actual ->
                                             assertThatRow(actual)
                                                     .withSchema(table.getTableInfo().getRowType())
-                                                    .isEqualTo(
-                                                            row(
-                                                                    12,
-                                                                    "a-variable-length-key",
-                                                                    "initial",
-                                                                    null)),
+                                                    .isEqualTo(row(12, updatedId, "initial", null)),
                                     actual ->
                                             assertThatRow(actual)
                                                     .withSchema(table.getTableInfo().getRowType())
                                                     .isEqualTo(retained));
+                    assertThat(BatchScanUtils.collectRows(live))
+                            .zipSatisfy(
+                                    snapshotRows,
+                                    (actual, expected) ->
+                                            assertThatRow(actual)
+                                                    .withSchema(table.getTableInfo().getRowType())
+                                                    .isEqualTo(expected));
                 }
             }
             UpsertWriter writer = table.newUpsert().createWriter();
@@ -221,7 +235,7 @@ class TableKvScanITCase extends ClientToServerITCaseBase {
             assertThatRow(
                             table.newLookup()
                                     .createLookuper()
-                                    .lookup(row(12, "a-variable-length-key"))
+                                    .lookup(lookupKey(descriptor, 12, updatedId))
                                     .get()
                                     .getSingletonRow())
                     .withSchema(table.getTableInfo().getRowType())
@@ -231,7 +245,7 @@ class TableKvScanITCase extends ClientToServerITCaseBase {
                             (short) 2,
                             compactedRow(
                                     table.getTableInfo().getRowType(),
-                                    new Object[] {12, "a-variable-length-key", null, 99}));
+                                    new Object[] {12, updatedId, null, 99}));
             byte[] expectedRetained =
                     snapshotRecovery
                             ? ValueEncoder.encodeValue(
@@ -279,8 +293,17 @@ class TableKvScanITCase extends ClientToServerITCaseBase {
     @Test
     void keyExcludedCreationAndAlterRules() throws Exception {
         TablePath path = tableNames.tablePath(DB, "key-excluded-config");
-        TableDescriptor descriptor = keyExcludedDescriptor();
+        TableDescriptor descriptor = keyExcludedDescriptor(KvKeyLayout.PLAIN);
         admin.createDatabase(DB, DatabaseDescriptor.EMPTY, true).get();
+        assertThatThrownBy(
+                        () ->
+                                admin.createTable(
+                                                path,
+                                                keyExcludedDescriptor(KvKeyLayout.NAMESPACED),
+                                                false)
+                                        .get())
+                .hasRootCauseInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("Namespaced KV layout is reserved for internal tables.");
         assertThatThrownBy(() -> admin.createTable(path, descriptor, false).get())
                 .hasRootCauseInstanceOf(InvalidTableException.class)
                 .hasMessageContaining("reserved for internal tables");
@@ -295,35 +318,57 @@ class TableKvScanITCase extends ClientToServerITCaseBase {
                 .isEqualTo(KvValueEncoding.KEY_EXCLUDED);
     }
 
-    private static TableDescriptor keyExcludedDescriptor() {
-        return TableDescriptor.builder()
-                .schema(
-                        Schema.newBuilder()
-                                .column("dt", DataTypes.INT())
-                                .column("id", DataTypes.STRING())
-                                .column("payload", DataTypes.STRING())
-                                .primaryKey("dt", "id")
-                                .build())
-                .partitionedBy("dt")
-                .distributedBy(1, "id")
-                .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 1)
-                .property(ConfigOptions.TABLE_KV_VALUE_ENCODING, KvValueEncoding.KEY_EXCLUDED)
+    private static TableDescriptor keyExcludedDescriptor(KvKeyLayout keyLayout) {
+        Schema.Builder schema =
+                Schema.newBuilder()
+                        .column("dt", DataTypes.INT().copy(false))
+                        .column("id", DataTypes.STRING())
+                        .column("payload", DataTypes.STRING());
+        TableDescriptor.Builder builder =
+                TableDescriptor.builder()
+                        .schema(
+                                (keyLayout == KvKeyLayout.NAMESPACED
+                                                ? schema.primaryKey("id")
+                                                : schema.primaryKey("dt", "id"))
+                                        .build())
+                        .distributedBy(1, "id")
+                        .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 1)
+                        .property(
+                                ConfigOptions.TABLE_KV_VALUE_ENCODING,
+                                KvValueEncoding.KEY_EXCLUDED);
+        return (keyLayout == KvKeyLayout.NAMESPACED
+                        ? builder.property(ConfigOptions.TABLE_KV_KEY_LAYOUT, keyLayout)
+                        : builder.partitionedBy("dt"))
                 .build();
     }
 
     private TableBucket createKeyExcludedBucket(TablePath path, TableDescriptor descriptor)
             throws Exception {
         admin.createDatabase(DB, DatabaseDescriptor.EMPTY, true).get();
+        TableAssignment.Builder assignment = TableAssignment.builder();
+        if (!descriptor.isPartitioned()) {
+            assignment.add(
+                    0,
+                    BucketAssignment.of(
+                            FLUSS_CLUSTER_EXTENSION.getTabletServerNodes().get(0).id()));
+        }
         long tableId =
                 registerInternalTable(
-                        FLUSS_CLUSTER_EXTENSION,
-                        path,
-                        descriptor,
-                        TableAssignment.builder().build());
-        admin.createPartition(path, newPartitionSpec("dt", "12"), false).get();
-        long partitionId = admin.listPartitionInfos(path).get().get(0).getPartitionId();
+                        FLUSS_CLUSTER_EXTENSION, path, descriptor, assignment.build());
+        TableBucket bucket;
+        if (descriptor.isPartitioned()) {
+            admin.createPartition(path, newPartitionSpec("dt", "12"), false).get();
+            long partitionId = admin.listPartitionInfos(path).get().get(0).getPartitionId();
+            bucket = new TableBucket(tableId, partitionId, 0);
+        } else {
+            bucket = new TableBucket(tableId, 0);
+        }
         FLUSS_CLUSTER_EXTENSION.waitUntilTableReady(path);
-        return new TableBucket(tableId, partitionId, 0);
+        return bucket;
+    }
+
+    private static InternalRow lookupKey(TableDescriptor descriptor, int partition, String id) {
+        return descriptor.isPartitioned() ? row(partition, id) : row(id);
     }
 
     @Test

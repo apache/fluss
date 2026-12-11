@@ -11,6 +11,7 @@
 
 package org.apache.fluss.row.compacted;
 
+import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.decode.CompactedKeyDecoder;
 import org.apache.fluss.row.decode.KeyDecoder;
@@ -45,7 +46,7 @@ class NullableCompactedKeyCodecTest {
         RowType type = RowType.of(types, new String[] {"id", "b", "a"});
         List<String> keys = Arrays.asList("a", "b", "id");
         KeyEncoder encoder = new NullableCompactedKeyEncoder(type, keys);
-        KeyDecoder decoder = new NullableCompactedKeyDecoder(type, keys);
+        NullableCompactedKeyDecoder decoder = new NullableCompactedKeyDecoder(type, keys);
         InternalRow nullRow = row(42, null, 7);
         byte[] nullKey = encoder.encodeKey(nullRow);
         byte[] emptyKey = encoder.encodeKey(row(42, "", 7));
@@ -53,6 +54,10 @@ class NullableCompactedKeyCodecTest {
         assertThat(emptyKey).containsExactly(7, 1, 0, 42);
         assertThat(decoder.decodeKey(nullKey)).isEqualTo(row(7, null, 42));
         assertThat(decoder.decodeKey(emptyKey)).isEqualTo(row(7, "", 42));
+        assertThat(
+                        decoder.decodeKey(
+                                MemorySegment.wrap(new byte[] {0x7f, 7, 1, 0, 42, 0x7e}), 1, 4))
+                .isEqualTo(row(7, "", 42));
         for (int size = 1; size <= 2; size++) {
             KeyEncoder prefix = new NullableCompactedKeyEncoder(type, keys.subList(0, size));
             assertThat(nullKey).startsWith(prefix.encodeKey(nullRow));
@@ -74,7 +79,7 @@ class NullableCompactedKeyCodecTest {
         RowType type = RowType.of(types, new String[] {"bool", "num", "raw", "str"});
         List<String> keys = type.getFieldNames();
         KeyEncoder encoder = new NullableCompactedKeyEncoder(type, keys);
-        KeyDecoder decoder = new NullableCompactedKeyDecoder(type, keys);
+        NullableCompactedKeyDecoder decoder = new NullableCompactedKeyDecoder(type, keys);
         InternalRow nulls = row((Object) null, null, null, null);
         assertThat(encoder.encodeKey(nulls)).containsExactly(0, 0, 0, 0);
         InternalRow zero = row(false, 0, new byte[0], "");
@@ -94,7 +99,7 @@ class NullableCompactedKeyCodecTest {
         RowType type = RowType.of(new DataType[] {INT(), STRING()}, new String[] {"a", "b"});
         List<String> keys = type.getFieldNames();
         KeyEncoder encoder = new NullableCompactedKeyEncoder(type, keys);
-        KeyDecoder decoder = new NullableCompactedKeyDecoder(type, keys);
+        NullableCompactedKeyDecoder decoder = new NullableCompactedKeyDecoder(type, keys);
         InternalRow[] rows = {row((Object) null, null), row((Object) null, "x"), row(7, null)};
         byte[][] bytes = {{0, 0}, {0, 1, 1, 0x78}, {1, 7, 0}};
         for (int i = 0; i < rows.length; i++) {

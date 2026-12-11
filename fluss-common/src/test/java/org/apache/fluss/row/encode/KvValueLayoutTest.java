@@ -18,6 +18,7 @@
 package org.apache.fluss.row.encode;
 
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.KvFormat;
@@ -37,6 +38,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -164,7 +166,7 @@ class KvValueLayoutTest {
                         0L);
         assertThatThrownBy(
                         () ->
-                                new KeyExcludedValueCodec(
+                                KeyExcludedValueCodec.create(
                                         info, new TestingSchemaGetter(1, info.getSchema())))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining(message);
@@ -238,6 +240,12 @@ class KvValueLayoutTest {
                         tagged ? new byte[] {0, 0, 0, 0, 0, 0, 0, 42, 1, 0} : new byte[] {1, 0});
         byte[] key = CompactedKeyEncoder.createKeyEncoder(schema.getRowType(), keys).encodeKey(row);
         assertThat(codec.newDecoder().decode(key, bytes).row).isEqualTo(row);
+        assertThatThrownBy(
+                        () ->
+                                codec.newDecoder()
+                                        .decode(key, Arrays.copyOf(bytes, bytes.length + 1)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Expected empty value payload");
         assertThat(ValueEncoder.encodeValue((short) 1, row)).containsExactly(1, 0, 0, 7);
     }
 
@@ -265,5 +273,43 @@ class KvValueLayoutTest {
                     CompactedKeyEncoder.createKeyEncoder(schema.getRowType(), keys).encodeKey(row);
             assertThat(decoder.decode(key, bytes)).isEqualTo(new BinaryValue(id, row));
         }
+    }
+
+    @Test
+    void testNamespacedNullableKeysAcrossSchemas() {
+        Schema first =
+                Schema.newBuilder()
+                        .column("part", DataTypes.STRING())
+                        .column("id", DataTypes.INT().copy(false))
+                        .build();
+        Schema second =
+                Schema.newBuilder().fromSchema(first).column("amount", DataTypes.INT()).build();
+        TestingSchemaGetter schemas = new TestingSchemaGetter(1, first);
+        schemas.updateLatestSchemaInfo(new SchemaInfo(second, 2));
+        KeyExcludedValueCodec.Decoder decoder =
+                new KeyExcludedValueCodec(
+                                schemas,
+                                KvValueLayout.PLAIN,
+                                Arrays.asList("id", "part"),
+                                KvKeyLayout.NAMESPACED)
+                        .newDecoder();
+        byte[] allKeyValue = {1, 0};
+        assertThat(decoder.decode(new byte[] {0x00, 7, 0}, allKeyValue))
+                .isEqualTo(
+                        new BinaryValue(
+                                (short) 1,
+                                compactedRow(first.getRowType(), new Object[] {null, 7})));
+        assertThat(decoder.decode(new byte[] {0x00, 7, 1, 0}, new byte[] {2, 0, 0, 42}))
+                .isEqualTo(
+                        new BinaryValue(
+                                (short) 2,
+                                compactedRow(second.getRowType(), new Object[] {"", 7, 42})));
+        assertThat(decoder.decode(new byte[] {0x00, 7, 1, 1, 'x'}, allKeyValue))
+                .isEqualTo(
+                        new BinaryValue(
+                                (short) 1,
+                                compactedRow(first.getRowType(), new Object[] {"x", 7})));
+        assertThatThrownBy(() -> decoder.decode(new byte[] {1, 7, 0}, allKeyValue))
+                .isInstanceOf(InvalidRequestException.class);
     }
 }

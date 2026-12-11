@@ -68,9 +68,8 @@ class TableDescriptorValidationTest {
         assertThat(plainTableInfo().getTableConfig().getKvKeyLayout()).isEqualTo(KvKeyLayout.PLAIN);
         assertThatCode(() -> validate(pkTableWithProperty(key, "PLAIN"), null))
                 .doesNotThrowAnyException();
-        assertThatThrownBy(() -> validate(pkTableWithProperty(key, "NAMESPACED"), null))
-                .isInstanceOf(InvalidTableException.class)
-                .hasMessageContaining("reserved for internal");
+        assertThatCode(() -> validate(pkTableWithProperty(key, "NAMESPACED"), null))
+                .doesNotThrowAnyException();
         assertThatThrownBy(() -> validate(pkTableWithProperty(key, "invalid"), null))
                 .isInstanceOf(InvalidConfigException.class)
                 .hasMessageContaining(key);

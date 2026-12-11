@@ -433,26 +433,6 @@ public class RocksDBKv implements AutoCloseable {
         }
     }
 
-    /** Returns values below the exclusive upper bound, or the full key range when null. */
-    public List<byte[]> limitScan(Integer limit, @Nullable byte[] exclusiveUpperBound) {
-        List<byte[]> values = new ArrayList<>();
-        try (Slice upperBound =
-                        exclusiveUpperBound == null ? null : new Slice(exclusiveUpperBound);
-                ReadOptions readOptions = new ReadOptions()) {
-            if (upperBound != null) {
-                readOptions.setTotalOrderSeek(true).setIterateUpperBound(upperBound);
-            }
-            try (RocksIterator iterator = db.newIterator(defaultColumnFamilyHandle, readOptions)) {
-                iterator.seekToFirst();
-                while (iterator.isValid() && values.size() < limit) {
-                    values.add(iterator.value());
-                    iterator.next();
-                }
-            }
-        }
-        return values;
-    }
-
     public void put(byte[] key, byte[] value) throws IOException {
         try {
             db.put(writeOptions, key, value);

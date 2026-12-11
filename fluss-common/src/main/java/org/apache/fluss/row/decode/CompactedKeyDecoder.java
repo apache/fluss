@@ -73,9 +73,14 @@ public class CompactedKeyDecoder implements KeyDecoder {
      * @return a row containing only the decoded key fields
      */
     public InternalRow decodeKey(byte[] keyBytes) {
+        return decodeKey(MemorySegment.wrap(keyBytes), 0, keyBytes.length);
+    }
+
+    /** Decodes key fields directly from the given segment slice. */
+    public InternalRow decodeKey(MemorySegment segment, int offset, int sizeInBytes) {
         // Decode key fields directly into a GenericRow matching the decoded key size
         CompactedRowReader compactedRowReader = new CompactedRowReader(0);
-        compactedRowReader.pointTo(MemorySegment.wrap(keyBytes), 0, keyBytes.length);
+        compactedRowReader.pointTo(segment, offset, sizeInBytes);
 
         GenericRow genericRow = new GenericRow(keyFieldCount);
         deserializer.deserialize(compactedRowReader, genericRow);

@@ -58,6 +58,7 @@ import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.server.TabletManagerBase;
 import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
+import org.apache.fluss.server.kv.rocksdb.RocksDBKv;
 import org.apache.fluss.server.kv.scan.ScannerContext;
 import org.apache.fluss.server.kv.snapshot.CompletedSnapshot;
 import org.apache.fluss.server.kv.snapshot.TestingCompletedKvSnapshotCommitter;
@@ -800,6 +801,10 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
         assertThat(tablet.lookupPhysicalKey(new byte[] {1, 1}).isDeleted()).isTrue();
         flushNamespaced(replica);
         assertThat(tablet.getRowCount()).isEqualTo(1);
-        assertThat(tablet.getRocksDBKv().limitScan(10, null)).hasSize(1);
+        List<byte[]> values = new ArrayList<>();
+        try (RocksDBKv.PrefixLookup lookup = tablet.getRocksDBKv().openPrefixLookup(new byte[0])) {
+            lookup.forEachUpTo(10, (key, value) -> values.add(value));
+        }
+        assertThat(values).hasSize(1);
     }
 }

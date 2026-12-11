@@ -234,7 +234,6 @@ public final class KvTablet {
             ChangelogImage changelogImage,
             KvKeyLayout keyLayout,
             KvValueLayout kvValueLayout,
-            @Nullable ValueDecoder historicalLocalValueDecoder,
             AtomicLong historicalCleanupOffset,
             @Nullable RocksDBStatistics rocksDBStatistics,
             KvFlushScheduler kvFlushScheduler,
@@ -262,6 +261,7 @@ public final class KvTablet {
         this.kvStateAccessor =
                 new KvStateAccessor(kvPreWriteBuffer, rocksDBKv, historicalPartition, keyLayout);
         this.kvValueLayout = kvValueLayout;
+        @Nullable ValueDecoder historicalLocalValueDecoder = null;
         KvStateValueDecoder localValueDecoder;
         if (projectedValueCodec == null) {
             ValueEncoder valueEncoder =
@@ -270,7 +270,10 @@ public final class KvTablet {
                             : ValueEncoder.forLayout(kvValueLayout, rowTtlTimestampProvider);
             KvValueReader fullRowReader = KvValueReader.fullRow(kvValueLayout);
             this.valueReaderFactory = () -> fullRowReader;
-            localValueDecoder = (key, value) -> historicalLocalValueDecoder.decodeValue(value);
+            ValueDecoder fullRowValueDecoder =
+                    new ValueDecoder(schemaGetter, kvFormat, kvValueLayout);
+            localValueDecoder = (key, value) -> fullRowValueDecoder.decodeValue(value);
+            historicalLocalValueDecoder = historicalPartition ? fullRowValueDecoder : null;
             this.stateValueEncoder =
                     historicalPartition
                             ? valueEncoder::encodeValue
@@ -422,7 +425,7 @@ public final class KvTablet {
                 sharedWriteBufferManager,
                 statisticsRegistry,
                 tableConfig.getKvValueEncoding() == KvValueEncoding.KEY_EXCLUDED
-                        ? new KeyExcludedValueCodec(tableInfo, schemaGetter)
+                        ? KeyExcludedValueCodec.create(tableInfo, schemaGetter)
                         : null,
                 kvFlushScheduler,
                 false,
@@ -545,10 +548,6 @@ public final class KvTablet {
                         ? RowTtlTimestampProvider.create(
                                 tableConfig, schemaGetter, ZoneId.systemDefault())
                         : null;
-        ValueDecoder historicalLocalValueDecoder =
-                projectedValueCodec == null
-                        ? new ValueDecoder(schemaGetter, kvFormat, kvValueLayout)
-                        : null;
         AtomicLong historicalCleanupOffset = new AtomicLong(0L);
         @Nullable
         AbstractCompactionFilterFactory<? extends AbstractCompactionFilter<?>>
@@ -603,7 +602,6 @@ public final class KvTablet {
                 changelogImage,
                 tableConfig.getKvKeyLayout(),
                 kvValueLayout,
-                historicalLocalValueDecoder,
                 historicalCleanupOffset,
                 rocksDBStatistics,
                 kvFlushScheduler,
@@ -1447,7 +1445,7 @@ public final class KvTablet {
     }
 
     public List<ByteArraySlice> limitScan(int limit) throws IOException {
-        try (RocksDBKv.PrefixLookup lookup = openPrefixLookup(new byte[0])) {
+        try (RocksDBKv.PrefixLookup lookup = openPrefixLookup(keyLayout.dataPrefix())) {
             KvValueReader reader = valueReaderFactory.get();
             List<ByteArraySlice> results = new ArrayList<>();
             lookup.forEachUpTo(

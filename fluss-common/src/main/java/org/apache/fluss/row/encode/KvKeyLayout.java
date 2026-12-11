@@ -54,6 +54,16 @@ public enum KvKeyLayout {
         public void validateDataKey(byte[] physicalKey) {}
 
         @Override
+        public byte[] dataPrefix() {
+            return EMPTY_BYTES;
+        }
+
+        @Override
+        public int dataKeyOffset(byte[] physicalKey) {
+            return 0;
+        }
+
+        @Override
         public byte[] decodeDataKey(byte[] physicalKey) {
             return physicalKey;
         }
@@ -81,6 +91,17 @@ public enum KvKeyLayout {
         }
 
         @Override
+        public byte[] dataPrefix() {
+            return new byte[] {KvNamespace.DATA.id()};
+        }
+
+        @Override
+        public int dataKeyOffset(byte[] physicalKey) {
+            validateDataKey(physicalKey);
+            return 1;
+        }
+
+        @Override
         public void validateDataKey(byte[] physicalKey) {
             if (physicalKey.length == 0 || physicalKey[0] != KvNamespace.DATA.id()) {
                 throw new InvalidRequestException(
@@ -94,6 +115,14 @@ public enum KvKeyLayout {
             return Arrays.copyOfRange(physicalKey, 1, physicalKey.length);
         }
     };
+
+    private static final byte[] EMPTY_BYTES = new byte[0];
+
+    /** Physical prefix shared by all DATA keys. */
+    public abstract byte[] dataPrefix();
+
+    /** Validates a physical DATA key and returns the start of its logical key. */
+    public abstract int dataKeyOffset(byte[] physicalKey);
 
     /** Encodes a logical key, reusing the input array for the PLAIN layout. */
     public abstract byte[] encode(KvNamespace namespace, byte[] logicalKey);

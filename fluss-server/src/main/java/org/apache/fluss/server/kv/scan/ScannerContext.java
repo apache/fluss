@@ -23,7 +23,6 @@ import org.apache.fluss.record.DefaultValueRecordBatch;
 import org.apache.fluss.server.kv.KvValueReader;
 import org.apache.fluss.server.kv.rocksdb.RocksDBKv;
 import org.apache.fluss.server.utils.ResourceGuard;
-import org.apache.fluss.utils.ByteArraySlice;
 import org.apache.fluss.utils.IOUtils;
 
 import io.github.fluss_contrib.rocksdb.ReadOptions;
@@ -136,8 +135,7 @@ public class ScannerContext implements Closeable {
      * ensure {@link #isValid()} is {@code true}.
      */
     public void appendCurrentValue(DefaultValueRecordBatch.Builder builder) throws IOException {
-        ByteArraySlice slice = valueReader.readValueBody(iterator::key, iterator.value());
-        builder.append(slice.array(), slice.offset(), slice.length());
+        valueReader.appendValueBody(iterator::key, iterator.value(), builder);
     }
 
     /** Advances the cursor; must be called only when {@link #isValid()} is {@code true}. */

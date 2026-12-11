@@ -66,6 +66,7 @@ import org.apache.fluss.server.kv.KvStateLookupResult;
 import org.apache.fluss.server.kv.KvTablet;
 import org.apache.fluss.server.kv.historical.HistoricalKvKeyEncoder;
 import org.apache.fluss.server.kv.historical.HistoricalKvTombstone;
+import org.apache.fluss.server.kv.rocksdb.RocksDBKv;
 import org.apache.fluss.server.log.FetchParams;
 import org.apache.fluss.server.log.LogAppendInfo;
 import org.apache.fluss.server.log.LogSegment;
@@ -988,7 +989,12 @@ class HistoricalPartitionManagerTest extends ReplicaTestBase {
             assertThat(replica.getKvSnapshotManager()).isNull();
             assertThat(recoveredKvTablet.getFlushedLogOffset())
                     .isEqualTo(replica.getLogHighWatermark());
-            assertThat(recoveredKvTablet.getRocksDBKv().limitScan(10, null)).hasSize(2);
+            List<byte[]> recoveredValues = new ArrayList<>();
+            try (RocksDBKv.PrefixLookup lookup =
+                    recoveredKvTablet.getRocksDBKv().openPrefixLookup(new byte[0])) {
+                lookup.forEachUpTo(10, (key, value) -> recoveredValues.add(value));
+            }
+            assertThat(recoveredValues).hasSize(2);
             // The lake-only value is not replayed locally; newer WAL values and tombstones are.
             assertThat(
                             recoveredKvTablet.lookupHistoricalLocal(
