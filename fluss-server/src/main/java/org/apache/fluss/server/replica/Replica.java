@@ -490,6 +490,12 @@ public final class Replica {
         return remoteDataDir;
     }
 
+    /** Returns the remote directory assigned to this replica's log tablet. */
+    public FsPath getRemoteLogTabletDir() {
+        return FlussPaths.remoteLogTabletDir(
+                FlussPaths.remoteLogDir(getRemoteDataDir()), physicalPath, tableBucket);
+    }
+
     boolean requiresLeaderActivation(int requestLeaderEpoch) {
         return requestLeaderEpoch > leaderEpoch
                 || (requestLeaderEpoch == leaderEpoch

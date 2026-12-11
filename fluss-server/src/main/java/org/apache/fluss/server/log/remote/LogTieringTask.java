@@ -310,7 +310,7 @@ public class LogTieringTask implements Runnable {
                             .build();
             try {
                 remoteLogStorage.copyLogSegmentFiles(
-                        remoteLog.getRemoteLogDir(), copyRemoteLogSegment, logSegmentFiles);
+                        remoteLog.getRemoteLogTabletDir(), copyRemoteLogSegment, logSegmentFiles);
             } catch (RemoteStorageException e) {
                 metricGroup.remoteLogCopyErrors().inc();
                 LOG.warn(
@@ -356,7 +356,7 @@ public class LogTieringTask implements Runnable {
             // 1. upload the remote log manifest file to remote storage.
             remoteLogManifestPath =
                     remoteLogStorage.writeRemoteLogManifestSnapshot(
-                            remoteLog.getRemoteLogDir(), newRemoteLogManifest);
+                            remoteLog.getRemoteLogTabletDir(), newRemoteLogManifest);
         } catch (Exception e) {
             LOG.error(
                     "Write remote log manifest file to remote storage failed for bucket {}.",
@@ -540,7 +540,7 @@ public class LogTieringTask implements Runnable {
         for (RemoteLogSegment remoteLogSegment : remoteLogSegmentList) {
             try {
                 remoteLogStorage.deleteLogSegmentFiles(
-                        remoteLog.getRemoteLogDir(), remoteLogSegment);
+                        remoteLog.getRemoteLogTabletDir(), remoteLogSegment);
                 metricGroup.remoteLogDeleteRequests().inc();
             } catch (Exception e) {
                 LOG.error(

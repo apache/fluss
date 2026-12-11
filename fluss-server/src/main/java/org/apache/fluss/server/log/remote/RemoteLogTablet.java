@@ -91,13 +91,15 @@ public class RemoteLogTablet {
      */
     private volatile long remoteLogEndOffset;
 
-    private final FsPath remoteLogDir;
+    private final FsPath remoteLogTabletDir;
 
     private volatile boolean closed = false;
 
     public RemoteLogTablet(
-            PhysicalTablePath physicalTablePath, TableBucket tableBucket, FsPath remoteLogDir) {
-        this.remoteLogDir = remoteLogDir;
+            PhysicalTablePath physicalTablePath,
+            TableBucket tableBucket,
+            FsPath remoteLogTabletDir) {
+        this.remoteLogTabletDir = remoteLogTabletDir;
         this.currentManifest =
                 new RemoteLogManifest(physicalTablePath, tableBucket, new ArrayList<>());
         reset();
@@ -295,8 +297,8 @@ public class RemoteLogTablet {
                 : OptionalLong.of(remoteLogEndOffset);
     }
 
-    public FsPath getRemoteLogDir() {
-        return remoteLogDir;
+    public FsPath getRemoteLogTabletDir() {
+        return remoteLogTabletDir;
     }
 
     /** Returns the highest exclusive offset successfully copied to remote storage. */

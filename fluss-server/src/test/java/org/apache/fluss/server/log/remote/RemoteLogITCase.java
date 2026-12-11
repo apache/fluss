@@ -187,11 +187,7 @@ public class RemoteLogITCase {
         assertThat(manifest.getRemoteLogSegmentList().size()).isGreaterThan(0);
 
         // test create: verify remote log created
-        FsPath fsPath =
-                FlussPaths.remoteLogTabletDir(
-                        remoteLogTablet.getRemoteLogDir(),
-                        PhysicalTablePath.of(data1TablePath),
-                        tb);
+        FsPath fsPath = remoteLogTablet.getRemoteLogTabletDir();
         FileSystem fileSystem = fsPath.getFileSystem();
         assertThat(fileSystem.exists(fsPath)).isTrue();
         assertThat(fileSystem.listStatus(fsPath).length).isGreaterThan(0);

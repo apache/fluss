@@ -644,8 +644,7 @@ final class ReplicaFetcherThread extends ShutdownableThread {
             File snapshotFile = FlussPaths.writerSnapshotFile(log.getLogDir(), nextFetchOffset);
             buildWriterIdSnapshotFile(
                     snapshotFile,
-                    FlussPaths.remoteLogDirFromTabletDir(
-                            new FsPath(rlFetchInfo.remoteLogTabletDir()), tb),
+                    new FsPath(rlFetchInfo.remoteLogTabletDir()),
                     remoteLogSegmentWithMaxStartOffset,
                     rlm);
 
@@ -673,7 +672,7 @@ final class ReplicaFetcherThread extends ShutdownableThread {
 
     private void buildWriterIdSnapshotFile(
             File snapshotFile,
-            FsPath remoteLogDir,
+            FsPath remoteLogTabletDir,
             RemoteLogSegment remoteLogSegment,
             RemoteLogManager rlm)
             throws RemoteStorageException, IOException {
@@ -681,7 +680,10 @@ final class ReplicaFetcherThread extends ShutdownableThread {
         // Copy it to snapshot file in atomic manner.
         try (InputStream input =
                 rlm.getRemoteLogStorage()
-                        .fetchIndex(remoteLogDir, remoteLogSegment, IndexType.WRITER_ID_SNAPSHOT)) {
+                        .fetchIndex(
+                                remoteLogTabletDir,
+                                remoteLogSegment,
+                                IndexType.WRITER_ID_SNAPSHOT)) {
             Files.copy(input, tmpSnapshotFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
         }
         FileUtils.atomicMoveWithFallback(tmpSnapshotFile.toPath(), snapshotFile.toPath(), false);
