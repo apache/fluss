@@ -231,6 +231,13 @@ The source data remains in Paimon.
 With the default `table.dml-sync = false`, the call returns `JobID=<id>`; wait for that job to
 finish successfully before writing to Fluss. Tables without a Paimon snapshot need no load job.
 
+:::note
+If the Load job fails before registering the lake snapshot, datalake stays disabled
+on the Fluss table and the procedure rejects another `CALL` on that table.
+
+To restart initialization, drop the Fluss table created by the procedure and rerun `CALL`.
+:::
+
 For regular partitioned tables, all source partitions are loaded. For auto-partitioned tables,
 only partitions within the configured retention window and future partitions are loaded.
 Older partitions remain in Paimon and are available through union reads.
