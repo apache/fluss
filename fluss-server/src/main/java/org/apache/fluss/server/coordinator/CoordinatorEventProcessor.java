@@ -153,6 +153,7 @@ import org.apache.fluss.server.zk.data.lake.LakeTableHelper;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
 import org.apache.fluss.utils.AutoPartitionStrategy;
 import org.apache.fluss.utils.clock.Clock;
+import org.apache.fluss.utils.concurrent.FutureUtils;
 import org.apache.fluss.utils.concurrent.Scheduler;
 import org.apache.fluss.utils.types.Tuple2;
 
@@ -348,15 +349,13 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         this.lakeTableHelper = new LakeTableHelper(zooKeeperClient);
     }
 
-    /** Requires every currently online tablet server to support deduplicating append. */
-    public java.util.concurrent.CompletableFuture<Void> requireDeduplicatingAppend(
-            int[] serverIds) {
-        java.util.List<java.util.concurrent.CompletableFuture<Void>> checks =
-                new java.util.ArrayList<>();
+    /** Requires every currently online tablet server to support deduplicating log tables. */
+    public CompletableFuture<Void> requireDeduplicatingLogSupport(int[] serverIds) {
+        List<CompletableFuture<Void>> checks = new ArrayList<>();
         for (int id : serverIds) {
-            checks.add(coordinatorChannelManager.requireDeduplicatingAppend(id));
+            checks.add(coordinatorChannelManager.requireDeduplicatingLogSupport(id));
         }
-        return org.apache.fluss.utils.concurrent.FutureUtils.completeAll(checks);
+        return FutureUtils.completeAll(checks);
     }
 
     public CoordinatorEventManager getCoordinatorEventManager() {

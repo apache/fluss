@@ -161,6 +161,15 @@ public interface LogRecordBatch {
     int getRecordCount();
 
     /**
+     * Returns the number of non-skipped records in this batch for the given log format.
+     *
+     * <p>For {@link LogFormat#ARROW} batches carrying a change-type vector, internal skipped
+     * entries produced by log deduplication are excluded; for all other batches this equals {@link
+     * #getRecordCount()}.
+     */
+    int validRecordCount(LogFormat logFormat);
+
+    /**
      * Returns a closeable iterator of records for this batch which basically delays deserialization
      * of the record stream until the records are actually asked for using {@link Iterator#next()}.
      * Callers should ensure that the iterator is closed.

@@ -36,9 +36,13 @@ import org.apache.fluss.metrics.MetricNames;
 import org.apache.fluss.metrics.groups.AbstractMetricGroup;
 import org.apache.fluss.metrics.groups.MetricGroup;
 import org.apache.fluss.record.ChangeType;
+import org.apache.fluss.record.ChangeTypeVector;
+import org.apache.fluss.record.DefaultLogRecordBatch;
 import org.apache.fluss.record.KvRecordBatch;
 import org.apache.fluss.record.KvRecordTestUtils;
+import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.record.LogRecordBatch;
+import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.record.LogRecords;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.record.ProjectionPushdownCache;
@@ -64,6 +68,7 @@ import org.apache.fluss.testutils.DataTestUtils;
 import org.apache.fluss.testutils.common.ManuallyTriggeredScheduledExecutorService;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.ByteArraySlice;
+import org.apache.fluss.utils.CloseableIterator;
 import org.apache.fluss.utils.CloseableRegistry;
 import org.apache.fluss.utils.concurrent.Executors;
 import org.apache.fluss.utils.function.FunctionWithException;
@@ -292,6 +297,47 @@ final class ReplicaTest extends ReplicaTestBase {
         assertThat(replica.limitLogScan(3).batches())
                 .extracting(LogRecordBatch::baseLogOffset)
                 .containsExactly(first.firstOffset(), second.firstOffset());
+    }
+
+    @Test
+    void testLimitLogScanReturnsLastRetainedRowsFromPartialBatches() throws Exception {
+        Replica replica =
+                makeLogReplica(DATA1_PHYSICAL_TABLE_PATH, new TableBucket(DATA1_TABLE_ID, 1));
+        makeLogReplicaAsLeader(replica);
+        LogTablet log = replica.getLogTablet();
+        byte skip = ChangeTypeVector.SKIP_BYTE;
+        byte[] changeTypes = {skip, ChangeType.INSERT.toByteValue(), skip, skip};
+        for (int batchIndex = 0; batchIndex < 5; batchIndex++) {
+            MemoryLogRecords input =
+                    DataTestUtils.createRecordsWithoutBaseLogOffset(
+                            DATA1_ROW_TYPE,
+                            DEFAULT_SCHEMA_ID,
+                            0L,
+                            System.currentTimeMillis(),
+                            LogRecordBatch.CURRENT_LOG_MAGIC_VALUE,
+                            DATA1.subList(0, 4),
+                            LogFormat.ARROW,
+                            true);
+            DefaultLogRecordBatch batch = (DefaultLogRecordBatch) input.batchIterator().next();
+            log.appendAsLeader(batch.withChangeTypeVector(changeTypes));
+        }
+        log.updateHighWatermark(20L);
+
+        LogRecords result = replica.limitLogScan(3);
+        assertThat(result.batches())
+                .extracting(LogRecordBatch::baseLogOffset)
+                .containsExactly(8L, 12L, 16L);
+        List<Long> offsets = new ArrayList<>();
+        try (LogRecordReadContext context =
+                LogRecordReadContext.createArrowReadContext(
+                        DATA1_ROW_TYPE, DEFAULT_SCHEMA_ID, replica.getSchemaGetter())) {
+            for (LogRecordBatch batch : result.batches()) {
+                try (CloseableIterator<LogRecord> rows = batch.records(context)) {
+                    rows.forEachRemaining(record -> offsets.add(record.logOffset()));
+                }
+            }
+        }
+        assertThat(offsets).containsExactly(9L, 13L, 17L);
     }
 
     @Test

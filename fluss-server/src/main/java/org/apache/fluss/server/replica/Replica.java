@@ -1948,6 +1948,7 @@ public final class Replica {
                                 logTablet,
                                 "LogTablet for the replica to limit scan shouldn't be null.");
                         long highWatermark = logTablet.getHighWatermark();
+                        LogFormat logFormat = logTablet.getLogFormat();
                         // client can only read under high watermark.
                         long readOffset =
                                 Math.max(logTablet.localLogStartOffset(), highWatermark - limit);
@@ -1964,7 +1965,7 @@ public final class Replica {
                         long scannedUpTo = readOffset;
                         boolean withinHighWatermark = true;
                         for (LogRecordBatch batch : records.batches()) {
-                            recordCount += batch.getRecordCount();
+                            recordCount += batch.validRecordCount(logFormat);
                             scannedUpTo = batch.nextLogOffset();
                             withinHighWatermark &= batch.lastLogOffset() < highWatermark;
                         }
@@ -1973,7 +1974,8 @@ public final class Replica {
                                 && recordCount >= limit) {
                             return records;
                         }
-                        // Empty control batches consume offsets without contributing rows.
+                        // Control batches and skipped slots consume offsets without contributing
+                        // rows.
                         return readLastLogRecords(limit, highWatermark);
                     } catch (IOException e) {
                         String errorMsg =
@@ -1987,6 +1989,7 @@ public final class Replica {
     }
 
     private LogRecords readLastLogRecords(int limit, long highWatermark) throws IOException {
+        LogFormat logFormat = logTablet.getLogFormat();
         List<LogSegment> segments = logTablet.getSegments();
         List<FileChannelChunk> selected = new ArrayList<>();
         long recordCount = 0;
@@ -2003,43 +2006,49 @@ public final class Replica {
                                     highWatermark, segments.get(segmentIndex + 1).getBaseOffset());
             long lowerBound = Math.max(logStartOffset, segment.getBaseOffset());
             long window = limit - recordCount;
-            List<LogRecordBatch> batches = new ArrayList<>();
-            while (end > lowerBound) {
+            List<SelectedBatch> batches = new ArrayList<>();
+            while (end > lowerBound && recordCount < limit) {
                 long start = Math.max(lowerBound, end - window);
                 FileLogRecords.LogOffsetPosition position = segment.translateOffset(start);
                 batches.clear();
-                long rows = 0;
+                long firstBatchBaseOffset = end;
                 if (position != null) {
                     for (LogRecordBatch batch :
                             records.slice(position.position, Integer.MAX_VALUE).batches()) {
                         if (batch.lastLogOffset() >= end) {
                             break;
                         }
-                        if (batch.getRecordCount() > 0) {
-                            batches.add(batch);
-                            rows += batch.getRecordCount();
+                        if (firstBatchBaseOffset == end) {
+                            firstBatchBaseOffset = batch.baseLogOffset();
+                        }
+                        int validCount = batch.validRecordCount(logFormat);
+                        if (validCount > 0) {
+                            batches.add(
+                                    new SelectedBatch(
+                                            (FileChannelLogRecordBatch) batch, validCount));
                         }
                     }
                 }
-                if (rows >= limit - recordCount || start == lowerBound) {
-                    break;
+                for (int batchIndex = batches.size() - 1;
+                        batchIndex >= 0 && recordCount < limit;
+                        batchIndex--) {
+                    SelectedBatch candidate = batches.get(batchIndex);
+                    FileChannelLogRecordBatch batch = candidate.batch;
+                    selected.add(
+                            new FileChannelChunk(
+                                    records.toChunk().getFileChannel(),
+                                    batch.position(),
+                                    batch.sizeInBytes()));
+                    recordCount += candidate.validCount;
                 }
+                // Advance end past every batch scanned in this window (including batches before
+                // start reached through a sparse offset index or straddling start) so no batch is
+                // selected twice.
+                end = Math.min(start, firstBatchBaseOffset);
                 window =
                         Math.min(
                                 end - lowerBound,
                                 window > Long.MAX_VALUE / 2 ? Long.MAX_VALUE : window * 2);
-            }
-            for (int batchIndex = batches.size() - 1;
-                    batchIndex >= 0 && recordCount < limit;
-                    batchIndex--) {
-                FileChannelLogRecordBatch batch =
-                        (FileChannelLogRecordBatch) batches.get(batchIndex);
-                selected.add(
-                        new FileChannelChunk(
-                                records.toChunk().getFileChannel(),
-                                batch.position(),
-                                batch.sizeInBytes()));
-                recordCount += batch.getRecordCount();
             }
         }
         long earliestOffset = logTablet.logStartOffset();
@@ -2058,6 +2067,16 @@ public final class Replica {
             result.addBytes(chunk.getFileChannel(), chunk.getPosition(), chunk.getSize());
         }
         return new BytesViewLogRecords(result.build());
+    }
+
+    private static final class SelectedBatch {
+        private final FileChannelLogRecordBatch batch;
+        private final int validCount;
+
+        private SelectedBatch(FileChannelLogRecordBatch batch, int validCount) {
+            this.batch = batch;
+            this.validCount = validCount;
+        }
     }
 
     /**
@@ -2093,7 +2112,7 @@ public final class Replica {
 
     public long getRowCount() {
         if (getTableInfo().hasDeduplicationKey()) {
-            throw new org.apache.fluss.exception.InvalidTableException(
+            throw new InvalidTableException(
                     "Exact row-count statistics are unavailable for deduplicating log tables.");
         }
         return inReadLock(

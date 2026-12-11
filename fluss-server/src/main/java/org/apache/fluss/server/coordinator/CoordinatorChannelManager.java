@@ -21,11 +21,14 @@ import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.metrics.MetricNames;
 import org.apache.fluss.metrics.groups.MetricGroup;
 import org.apache.fluss.rpc.RpcClient;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.messages.ApiMessage;
+import org.apache.fluss.rpc.messages.ApiVersionsRequest;
+import org.apache.fluss.rpc.messages.ApiVersionsResponse;
 import org.apache.fluss.rpc.messages.NotifyKvSnapshotOffsetRequest;
 import org.apache.fluss.rpc.messages.NotifyKvSnapshotOffsetResponse;
 import org.apache.fluss.rpc.messages.NotifyLakeTableOffsetRequest;
@@ -343,8 +346,10 @@ public class CoordinatorChannelManager {
         }
     }
 
-    /** Checks that an online tablet server can persist deduplicating append batches. */
-    public CompletableFuture<Void> requireDeduplicatingAppend(int serverId) {
+    /**
+     * Checks that an online tablet server supports deduplicating writes and gates older readers.
+     */
+    public CompletableFuture<Void> requireDeduplicatingLogSupport(int serverId) {
         TabletServerGateway gateway =
                 getTabletServerGateway(serverId)
                         .orElseThrow(
@@ -352,29 +357,27 @@ public class CoordinatorChannelManager {
                                         new IllegalStateException(
                                                 "Tablet server went offline: " + serverId));
         return gateway.apiVersions(
-                        new org.apache.fluss.rpc.messages.ApiVersionsRequest()
+                        new ApiVersionsRequest()
                                 .setClientSoftwareName("fluss")
                                 .setClientSoftwareVersion("0.1.0"))
                 .thenAccept(
                         response -> {
-                            boolean supported =
-                                    response.getApiVersionsList().stream()
-                                            .anyMatch(
-                                                    api ->
-                                                            api.getApiKey()
-                                                                            == org.apache.fluss.rpc
-                                                                                    .protocol
-                                                                                    .ApiKeys
-                                                                                    .PRODUCE_LOG
-                                                                                    .id
-                                                                    && api.getMaxVersion() >= 2);
-                            if (!supported) {
-                                throw new org.apache.fluss.exception.UnsupportedVersionException(
+                            if (!supportsVersion(response, ApiKeys.PRODUCE_LOG, 2)
+                                    || !supportsVersion(response, ApiKeys.FETCH_LOG, 2)
+                                    || !supportsVersion(response, ApiKeys.LIMIT_SCAN, 1)) {
+                                throw new UnsupportedVersionException(
                                         "Tablet server "
                                                 + serverId
-                                                + " does not support deduplicating append.");
+                                                + " does not support deduplicating log tables "
+                                                + "(requires PRODUCE_LOG v2, FETCH_LOG v2, and LIMIT_SCAN v1).");
                             }
                         });
+    }
+
+    private static boolean supportsVersion(
+            ApiVersionsResponse response, ApiKeys apiKey, int minVersion) {
+        return response.getApiVersionsList().stream()
+                .anyMatch(api -> api.getApiKey() == apiKey.id && api.getMaxVersion() >= minVersion);
     }
 
     protected Optional<TabletServerGateway> getTabletServerGateway(int targetServerId) {

@@ -23,6 +23,7 @@ import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.record.FileLogProjection;
 import org.apache.fluss.record.ProjectionPushdownCache;
 import org.apache.fluss.rpc.messages.FetchLogRequest;
+import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
 
 import javax.annotation.Nullable;
@@ -52,6 +53,7 @@ public final class FetchParams {
     public static final long DEFAULT_MAX_WAIT_MS_WHEN_MIN_BYTES_ENABLE = 100L;
 
     private final int replicaId;
+    private final short apiVersion;
     // Currently, FetchOnlyLeader can be set to false only for test,
     // which indicate that the client can read log data from follower.
     private final boolean fetchOnlyLeader;
@@ -105,7 +107,28 @@ public final class FetchParams {
             long maxWaitMs,
             @Nullable Map<Long, FilterInfo> tableFilterInfoMap,
             FetchLogReadPreference readPreference) {
+        this(
+                replicaId,
+                fetchOnlyLeader,
+                maxFetchBytes,
+                minFetchBytes,
+                maxWaitMs,
+                tableFilterInfoMap,
+                readPreference,
+                ApiKeys.FETCH_LOG.highestSupportedVersion);
+    }
+
+    FetchParams(
+            int replicaId,
+            boolean fetchOnlyLeader,
+            int maxFetchBytes,
+            int minFetchBytes,
+            long maxWaitMs,
+            @Nullable Map<Long, FilterInfo> tableFilterInfoMap,
+            FetchLogReadPreference readPreference,
+            short apiVersion) {
         this.replicaId = replicaId;
+        this.apiVersion = apiVersion;
         this.fetchOnlyLeader = fetchOnlyLeader;
         this.maxFetchBytes = maxFetchBytes;
         this.fetchIsolation = FetchIsolation.of(replicaId >= 0);
@@ -133,6 +156,11 @@ public final class FetchParams {
                 maxWaitMs,
                 tableFilterInfoMap,
                 FetchLogReadPreference.LOCAL_FIRST);
+    }
+
+    /** Returns the FETCH_LOG version used for this request. */
+    public short apiVersion() {
+        return apiVersion;
     }
 
     public void setCurrentFetch(
@@ -247,6 +275,7 @@ public final class FetchParams {
         }
         FetchParams that = (FetchParams) o;
         return replicaId == that.replicaId
+                && apiVersion == that.apiVersion
                 && maxFetchBytes == that.maxFetchBytes
                 && minFetchBytes == that.minFetchBytes
                 && maxWaitMs == that.maxWaitMs
@@ -258,6 +287,7 @@ public final class FetchParams {
     public int hashCode() {
         return Objects.hash(
                 replicaId,
+                apiVersion,
                 maxFetchBytes,
                 minFetchBytes,
                 maxWaitMs,
@@ -270,6 +300,8 @@ public final class FetchParams {
         return "FetchParams("
                 + "replicaId="
                 + replicaId
+                + ", apiVersion="
+                + apiVersion
                 + ", maxFetchBytes="
                 + maxFetchBytes
                 + ", minFetchBytes="

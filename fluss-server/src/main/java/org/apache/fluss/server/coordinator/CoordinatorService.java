@@ -48,6 +48,7 @@ import org.apache.fluss.exception.TableNotPartitionedException;
 import org.apache.fluss.exception.TimeoutException;
 import org.apache.fluss.exception.UnknownServerException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
+import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.committer.TieringStats;
@@ -739,16 +740,16 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
 
         if (tableDescriptor.getSchema().getDeduplicationKey().isPresent()) {
             if (currentSession().getApiVersion() < 1) {
-                throw new org.apache.fluss.exception.UnsupportedVersionException(
+                throw new UnsupportedVersionException(
                         "Deduplicating tables require CREATE_TABLE version 1.");
             }
             int[] servers =
-                    java.util.Arrays.stream(metadataCache.getLiveServers())
+                    Arrays.stream(metadataCache.getLiveServers())
                             .mapToInt(TabletServerInfo::getId)
                             .toArray();
             return eventProcessorSupplier
                     .get()
-                    .requireDeduplicatingAppend(servers)
+                    .requireDeduplicatingLogSupport(servers)
                     .thenApplyAsync(
                             ignored -> {
                                 createTableInternal(

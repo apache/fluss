@@ -49,6 +49,7 @@ import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypeRoot;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.CloseableIterator;
+import org.apache.fluss.utils.Projection;
 import org.apache.fluss.utils.function.ThrowingConsumer;
 
 import org.slf4j.Logger;
@@ -56,6 +57,7 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.apache.fluss.server.TabletManagerBase.getTableInfo;
@@ -80,6 +82,8 @@ public class KvRecoverHelper {
     // will be initialized when first encounter a log record during recovering from log
     private Integer currentSchemaId;
     private RowType currentRowType;
+    private TableInfo tableInfo;
+    private boolean isDeduplicating;
 
     private KeyEncoder keyEncoder;
     private final KvKeyLayout keyLayout;
@@ -307,6 +311,13 @@ public class KvRecoverHelper {
                         continue;
                     }
                 }
+                if (isDeduplicating) {
+                    if (changeType != ChangeType.INSERT && changeType != ChangeType.APPEND_ONLY) {
+                        throw new IllegalStateException(
+                                "Invalid change in deduplicating append log: " + changeType);
+                    }
+                    changeType = ChangeType.INSERT;
+                }
                 rowCountUpdater.applyChange(changeType);
 
                 if (changeType != ChangeType.UPDATE_BEFORE) {
@@ -324,15 +335,7 @@ public class KvRecoverHelper {
                         key = keyLayout.encode(KvNamespace.DATA, key);
                     }
                     byte[] value = null;
-                    if (schemaGetter
-                            .getLatestSchemaInfo()
-                            .getSchema()
-                            .getDeduplicationKey()
-                            .isPresent()) {
-                        if (changeType != ChangeType.INSERT) {
-                            throw new IllegalStateException(
-                                    "Invalid change in deduplicating append log.");
-                        }
+                    if (isDeduplicating) {
                         value =
                                 KvStateValueEncoder.encodePresenceMarker(
                                         kvTablet.getKvValueLayout(),
@@ -363,6 +366,19 @@ public class KvRecoverHelper {
     }
 
     private LogRecordReadContext createLogRecordReadContext() {
+        if (isDeduplicating && logFormat == LogFormat.ARROW && systemCodec == null) {
+            int[] dedupColumnIndexes =
+                    tableInfo.getDeduplicationKeys().stream()
+                            .mapToInt(currentRowType::getFieldIndex)
+                            .toArray();
+            return LogRecordReadContext.createReadContext(
+                    tableInfo,
+                    true,
+                    LogRecordReadContext.SchemaResolution.TARGET,
+                    Projection.of(dedupColumnIndexes),
+                    schemaGetter,
+                    null);
+        }
         SchemaGetter walSchemas =
                 systemCodec == null ? schemaGetter : SystemKvCodec.walSchemaGetter(schemaGetter);
         RowType walRowType =
@@ -404,24 +420,30 @@ public class KvRecoverHelper {
     private void initSchema(int schemaId) throws Exception {
         // todo, may need a cache,
         // but now, we get the schema from zk
-        TableInfo tableInfo = getTableInfo(recoverContext.zkClient, recoverContext.tablePath);
+        tableInfo = getTableInfo(recoverContext.zkClient, recoverContext.tablePath);
+        isDeduplicating = tableInfo.hasDeduplicationKey();
         // todo: we need to check the schema's table id is equal to the
         // kv tablet's table id or not. If not equal, it means other table with same
         // table path has been created, so the kv tablet's table is consider to be
         // deleted. We can ignore the restore operation
-        currentRowType = schemaGetter.getSchema(schemaId).getRowType();
+        if (isDeduplicating && logFormat == LogFormat.ARROW && systemCodec == null) {
+            schemaId = tableInfo.getSchemaId();
+            currentRowType = tableInfo.getRowType();
+        } else {
+            currentRowType = schemaGetter.getSchema(schemaId).getRowType();
+        }
         DataType[] dataTypes = currentRowType.getChildren().toArray(new DataType[0]);
         currentSchemaId = schemaId;
 
         List<String> stateKeys =
-                new java.util.ArrayList<>(
-                        tableInfo.hasDeduplicationKey()
+                new ArrayList<>(
+                        isDeduplicating
                                 ? tableInfo.getDeduplicationKeys()
                                 : tableInfo.getPrimaryKeys());
         stateKeys.removeAll(tableInfo.getPartitionKeys());
         keyEncoder =
                 KeyEncoder.ofPrimaryKeyEncoder(
-                        tableInfo.getRowType(),
+                        currentRowType,
                         stateKeys,
                         tableInfo.getTableConfig(),
                         tableInfo.isDefaultBucketKey());

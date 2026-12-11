@@ -40,7 +40,6 @@ import java.util.concurrent.CompletableFuture;
 /** The writer to write data to the log table. */
 class AppendWriterImpl extends AbstractTableWriter implements AppendWriter {
     private static final AppendResult APPEND_SUCCESS = new AppendResult();
-    // Keep the previous path available for paired POC benchmarks.
     private final @Nullable BucketCalculator bucketCalculator;
 
     private final LogFormat logFormat;

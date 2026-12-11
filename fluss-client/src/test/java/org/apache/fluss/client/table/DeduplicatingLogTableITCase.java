@@ -23,12 +23,14 @@ import org.apache.fluss.client.admin.ClientToServerITCaseBase;
 import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.metrics.TestingWriterMetricGroup;
 import org.apache.fluss.client.table.scanner.log.LogScanner;
+import org.apache.fluss.client.table.scanner.log.ScanRecords;
 import org.apache.fluss.client.table.writer.AppendResult;
 import org.apache.fluss.client.table.writer.AppendWriter;
 import org.apache.fluss.client.table.writer.TableAppend;
 import org.apache.fluss.client.write.WriterClient;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.metadata.LogFormat;
@@ -50,6 +52,7 @@ import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.server.kv.rocksdb.RocksDBKv;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.testutils.InternalRowListAssert;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
 
 import io.github.fluss_contrib.rocksdb.RocksIterator;
@@ -77,6 +80,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** End-to-end first-write filtering through the public append interface. */
 class DeduplicatingLogTableITCase extends ClientToServerITCaseBase {
+    private final TestTableNames tableNames = new TestTableNames();
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void testRetryPreservesAcceptedRows(boolean rejectedBeforeAppend) throws Exception {
@@ -263,8 +268,7 @@ class DeduplicatingLogTableITCase extends ClientToServerITCaseBase {
 
     @Test
     void testResumeFromOffsetInsideMixedBatch() throws Exception {
-        clientConf.set(ConfigOptions.CLIENT_WRITER_BATCH_TIMEOUT, Duration.ofSeconds(30));
-        TablePath path = TablePath.of("dedup_offsets", "events");
+        TablePath path = tableNames.tablePath("dedup_offsets", "events");
         Schema schema =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
@@ -281,7 +285,10 @@ class DeduplicatingLogTableITCase extends ClientToServerITCaseBase {
                                 .build(),
                         false);
         TableBucket bucket = new TableBucket(tableId, 0);
-        try (Table table = conn.getTable(path)) {
+        Configuration batchConf = new Configuration(clientConf);
+        batchConf.set(ConfigOptions.CLIENT_WRITER_BATCH_TIMEOUT, Duration.ofSeconds(30));
+        try (Connection batchConn = ConnectionFactory.createConnection(batchConf);
+                Table table = batchConn.getTable(path)) {
             AppendWriter writer = table.newAppend().createWriter();
             flushRows(writer, row(2, "seed"));
             flushRows(writer, row(1, "first"), row(2, "duplicate"), row(3, "last"));
@@ -301,9 +308,105 @@ class DeduplicatingLogTableITCase extends ClientToServerITCaseBase {
                     }
                 }
             }
-            assertThat(offsets).containsExactly(2L, 4L);
+            assertThat(offsets).containsExactly(3L, 5L);
             assertThat(keys).containsExactly(3, 4);
         }
+    }
+
+    @Test
+    void testReadPartialArrowBatches() throws Exception {
+        TablePath path = tableNames.tablePath("dedup_offsets", "partial_arrow_reads");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("payload", DataTypes.STRING())
+                        .deduplicationKey("id")
+                        .build();
+        long tableId =
+                createTable(
+                        path,
+                        TableDescriptor.builder()
+                                .schema(schema)
+                                .distributedBy(1)
+                                .logFormat(LogFormat.ARROW)
+                                .build(),
+                        false);
+        TableBucket bucket = new TableBucket(tableId, 0);
+        Configuration batchConf = new Configuration(clientConf);
+        batchConf.set(ConfigOptions.CLIENT_WRITER_BATCH_TIMEOUT, Duration.ofSeconds(30));
+        try (Connection batchConn = ConnectionFactory.createConnection(batchConf);
+                Table table = batchConn.getTable(path)) {
+            AppendWriter oldWriter = table.newAppend().createWriter();
+            flushRows(oldWriter, row(2, "seed"));
+            flushRows(
+                    oldWriter,
+                    row(2, "leading"),
+                    row(1, "first"),
+                    row(2, "middle"),
+                    row(3, "last"),
+                    row(2, "trailing"));
+
+            try (LogScanner scanner = table.newScan().createLogScanner()) {
+                scanner.subscribe(0, 3L);
+                assertThat(pollThrough(scanner, bucket, 6L))
+                        .extracting(LogRecord::logOffset)
+                        .containsExactly(4L);
+            }
+            try (LogScanner scanner = table.newScan().createLogScanner()) {
+                scanner.subscribe(0, 5L);
+                assertThat(pollThrough(scanner, bucket, 6L)).isEmpty();
+            }
+            try (LogScanner scanner = table.newScan().project(new int[] {1}).createLogScanner()) {
+                scanner.subscribe(0, 1L);
+                assertThat(pollThrough(scanner, bucket, 6L))
+                        .allSatisfy(record -> assertThat(record.getRow().getFieldCount()).isOne())
+                        .extracting(record -> record.getRow().getString(0).toString())
+                        .containsExactly("first", "last");
+            }
+
+            admin.alterTable(
+                            path,
+                            Collections.singletonList(
+                                    TableChange.addColumn(
+                                            "extra",
+                                            DataTypes.STRING(),
+                                            null,
+                                            TableChange.ColumnPosition.last())),
+                            false)
+                    .get(30, TimeUnit.SECONDS);
+            flushRows(oldWriter, row(4, "old schema"), row(2, "duplicate"));
+            try (Connection fresh = ConnectionFactory.createConnection(clientConf);
+                    Table evolved = fresh.getTable(path);
+                    LogScanner scanner = evolved.newScan().createLogScanner()) {
+                scanner.subscribe(0, 6L);
+                assertThat(pollThrough(scanner, bucket, 8L))
+                        .singleElement()
+                        .satisfies(
+                                record -> {
+                                    assertThat(record.logOffset()).isEqualTo(6L);
+                                    assertThat(record.getRow().getFieldCount()).isEqualTo(3);
+                                    assertThat(record.getRow().getInt(0)).isEqualTo(4);
+                                    assertThat(record.getRow().getString(1).toString())
+                                            .isEqualTo("old schema");
+                                    assertThat(record.getRow().isNullAt(2)).isTrue();
+                                });
+            }
+        }
+    }
+
+    private static List<LogRecord> pollThrough(LogScanner scanner, TableBucket bucket, long end) {
+        List<LogRecord> records = new ArrayList<>();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (System.nanoTime() < deadline) {
+            ScanRecords polled = scanner.poll(Duration.ofSeconds(1));
+            records.addAll(polled.records(bucket));
+            Long consumed = polled.consumedUpToOffset(bucket);
+            if (consumed != null && consumed >= end) {
+                assertThat(consumed).isEqualTo(end);
+                return records;
+            }
+        }
+        throw new AssertionError("Scanner did not consume up to offset " + end + " for " + bucket);
     }
 
     private static void flushRows(AppendWriter writer, GenericRow... rows) throws Exception {

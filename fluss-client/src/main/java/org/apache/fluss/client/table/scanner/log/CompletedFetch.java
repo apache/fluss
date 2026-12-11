@@ -315,6 +315,9 @@ public abstract class CompletedFetch {
         // Per-record offset is a best-effort value; the authoritative offset
         // comes from the batch's nextLogOffset once the batch is fully consumed.
         nextFetchOffset = lastRecord.logOffset() + 1;
+        if (records != null && !records.hasNext() && currentBatch != null) {
+            nextFetchOffset = Math.max(nextFetchOffset, currentBatch.nextLogOffset());
+        }
         cachedFetchException = null;
     }
 

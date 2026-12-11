@@ -18,6 +18,7 @@
 package org.apache.fluss.record;
 
 import org.apache.fluss.memory.UnmanagedPagedOutputView;
+import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.SchemaInfo;
@@ -27,6 +28,7 @@ import org.apache.fluss.testutils.DataTestUtils;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.CloseableIterator;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -36,11 +38,52 @@ import java.util.List;
 
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V0;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V1;
+import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V2;
+import static org.apache.fluss.record.LogRecordBatchFormat.NO_LEADER_EPOCH;
 import static org.apache.fluss.record.LogRecordBatchFormat.recordBatchHeaderSize;
+import static org.apache.fluss.record.LogRecordReadContext.createArrowReadContext;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link DefaultLogRecordBatch}. */
 public class DefaultLogRecordBatchTest extends LogTestBase {
+
+    @ParameterizedTest
+    @ValueSource(bytes = {LOG_MAGIC_VALUE_V0, LOG_MAGIC_VALUE_V1, LOG_MAGIC_VALUE_V2})
+    void testEmptyControlBatchPreservesWriterStateAndConsumesOneOffset(byte magic) {
+        short schemaId = TestData.DEFAULT_SCHEMA_ID;
+        DefaultLogRecordBatch batch =
+                (DefaultLogRecordBatch)
+                        DefaultLogRecordBatch.emptyControlBatch(magic, schemaId, 42L, 7)
+                                .batchIterator()
+                                .next();
+        assertThat(batch.magic()).isEqualTo(magic);
+        assertThat(batch.sizeInBytes()).isEqualTo(recordBatchHeaderSize(magic));
+        assertThat(batch.baseLogOffset()).isZero();
+        assertThat(batch.commitTimestamp()).isZero();
+        assertThat(batch.leaderEpoch()).isEqualTo(NO_LEADER_EPOCH);
+        batch.setBaseLogOffset(100L);
+        batch.ensureValid();
+        assertThat(batch.getRecordCount()).isZero();
+        assertThat(batch.validRecordCount(LogFormat.ARROW)).isZero();
+        assertThat(batch.lastLogOffset()).isEqualTo(100L);
+        assertThat(batch.nextLogOffset()).isEqualTo(101L);
+        assertThat(batch.writerId()).isEqualTo(42L);
+        assertThat(batch.batchSequence()).isEqualTo(7);
+        assertThat(batch.schemaId()).isEqualTo(schemaId);
+        try (LogRecordReadContext context =
+                        createArrowReadContext(
+                                TestData.DATA1_ROW_TYPE, schemaId, TestData.TEST_SCHEMA_GETTER);
+                CloseableIterator<LogRecord> records = batch.records(context)) {
+            assertThat(records.hasNext()).isFalse();
+        }
+    }
+
+    @Test
+    void testSkipMarkerIsNotAPublicChangeType() {
+        assertThatThrownBy(() -> ChangeType.fromByteValue(ChangeTypeVector.SKIP_BYTE))
+                .isInstanceOf(UnsupportedOperationException.class);
+    }
 
     @ParameterizedTest
     @ValueSource(bytes = {LOG_MAGIC_VALUE_V0, LOG_MAGIC_VALUE_V1})

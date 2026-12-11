@@ -23,13 +23,18 @@ import org.apache.fluss.testutils.DataTestUtils;
 import org.apache.fluss.testutils.LogRecordsAssert;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.ByteBuffer;
 import java.nio.channels.GatheringByteChannel;
 import java.util.Arrays;
 import java.util.function.Function;
 
-import static org.apache.fluss.record.LogRecordBatchFormat.V0_RECORD_BATCH_HEADER_SIZE;
+import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V0;
+import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V1;
+import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V2;
+import static org.apache.fluss.record.LogRecordBatchFormat.recordBatchHeaderSize;
 import static org.apache.fluss.record.TestData.DATA1;
 import static org.apache.fluss.record.TestData.DATA1_ROW_TYPE;
 import static org.apache.fluss.record.TestData.TEST_SCHEMA_GETTER;
@@ -70,14 +75,14 @@ class MemoryLogRecordsTest {
                 });
     }
 
-    @Test
-    void testGatherWritePreservesHeaderAndPayloadAcrossPartialWrites() throws Exception {
-        MemoryLogRecords original =
-                DataTestUtils.genMemoryLogRecordsWithWriterId(DATA1, 1000, 6, 0);
+    @ParameterizedTest
+    @ValueSource(bytes = {LOG_MAGIC_VALUE_V0, LOG_MAGIC_VALUE_V1, LOG_MAGIC_VALUE_V2})
+    void testGatherWritePreservesHeaderAndPayloadAcrossPartialWrites(byte magic) throws Exception {
+        MemoryLogRecords original = DataTestUtils.genMemoryLogRecordsByObject(magic, DATA1);
         MemorySegment segment = original.getMemorySegment();
         int position = original.getPosition();
         int size = original.sizeInBytes();
-        int firstLength = V0_RECORD_BATCH_HEADER_SIZE;
+        int firstLength = recordBatchHeaderSize(magic);
         int payloadLength = size - firstLength;
         int payloadPosition = 7;
         MemorySegment payload =

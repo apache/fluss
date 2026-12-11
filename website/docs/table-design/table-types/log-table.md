@@ -75,13 +75,14 @@ offset and writer sequence without producing rows for readers.
 Internally, the table uses first-row semantics with a presence marker per key;
 complete rows are stored only in the log.
 
-The Flink sink accepts insert-only input. Sources read the accepted INSERT
-records through normal log scans. Updates, deletes, keyed lookups, full-row KV
+The Flink sink accepts insert-only input. Sources read only the retained rows
+through log scans. Updates, deletes, keyed lookups, full-row KV
 snapshots, multi-table writes, lake tiering, and historical writes are unsupported.
 Exact row-count metadata is unavailable; count queries scan retained log records.
 The key definition cannot be changed after creation. Upgrade the Coordinator and
 TabletServers before creating a deduplicating table. Existing append clients can
-send native log batches to a table created by an upgraded client.
+still send native log batches. Reading requires an upgraded client that supports
+`FETCH_LOG` v2 for log scans and `LIMIT_SCAN` v1 for limit scans.
 
 For Arrow writes to a deduplicating table without a key TTL, set
 `client.writer.batch-deduplication.mode` on the writer to skip exact duplicates

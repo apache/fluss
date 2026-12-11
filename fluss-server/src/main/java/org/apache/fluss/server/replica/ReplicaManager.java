@@ -31,6 +31,7 @@ import org.apache.fluss.exception.InvalidCoordinatorException;
 import org.apache.fluss.exception.InvalidPartitionException;
 import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.exception.InvalidRequiredAcksException;
+import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.KvStorageException;
 import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.LogOffsetOutOfRangeException;
@@ -196,6 +197,11 @@ public class ReplicaManager implements ServerReconfigurable {
      * safe.
      */
     private static final short PUT_KV_VERSION_WITH_STORAGE_BACKPRESSURE = 2;
+
+    /** First client read versions that can skip suppressed Arrow WAL slots. */
+    private static final short FETCH_LOG_DEDUPLICATION_MIN_VERSION = 2;
+
+    private static final short LIMIT_SCAN_DEDUPLICATION_MIN_VERSION = 1;
 
     private final Configuration conf;
     private final Scheduler scheduler;
@@ -1745,8 +1751,7 @@ public class ReplicaManager implements ServerReconfigurable {
                 LOG.trace("Put records to local kv tablet for table bucket {}", tb);
                 Replica replica = getReplicaOrException(tb);
                 if (replica.getTableInfo().hasDeduplicationKey()) {
-                    throw new org.apache.fluss.exception.InvalidTableException(
-                            "Deduplicating log tables require ProduceLog.");
+                    throw new InvalidTableException("Deduplicating log tables require ProduceLog.");
                 }
                 validateClientVersionForPkTable(apiVersion, replica.getTableInfo());
                 tableMetrics = replica.tableMetrics();
@@ -1833,11 +1838,21 @@ public class ReplicaManager implements ServerReconfigurable {
     public void limitScan(
             TableBucket tableBucket,
             int limit,
+            short apiVersion,
             Consumer<LimitScanResultForBucket> responseCallback) {
         LimitScanResultForBucket limitScanResultForBucket;
         TableMetricGroup tableMetrics = null;
         try {
             Replica replica = getReplicaOrException(tableBucket);
+            if (replica.getTableInfo().hasDeduplicationKey()
+                    && apiVersion < LIMIT_SCAN_DEDUPLICATION_MIN_VERSION) {
+                throw new UnsupportedVersionException(
+                        String.format(
+                                "Limit scan on deduplicating log table %s requires LIMIT_SCAN version %d or higher, but got version %d.",
+                                replica.getTablePath(),
+                                LIMIT_SCAN_DEDUPLICATION_MIN_VERSION,
+                                apiVersion));
+            }
             tableMetrics = replica.tableMetrics();
             tableMetrics.totalLimitScanRequests().inc();
             if (replica.getTableInfo().hasPrimaryKey()) {
@@ -1880,6 +1895,16 @@ public class ReplicaManager implements ServerReconfigurable {
             int adjustedMaxBytes = Math.min(limitBytes, fetchReqInfo.getMaxBytes());
             try {
                 replica = getReplicaOrException(tb);
+                if (!isFromFollower
+                        && replica.getTableInfo().hasDeduplicationKey()
+                        && fetchParams.apiVersion() < FETCH_LOG_DEDUPLICATION_MIN_VERSION) {
+                    throw new UnsupportedVersionException(
+                            String.format(
+                                    "Reading deduplicating log table %s requires FETCH_LOG version %d or higher, but got version %d.",
+                                    replica.getTablePath(),
+                                    FETCH_LOG_DEDUPLICATION_MIN_VERSION,
+                                    fetchParams.apiVersion()));
+                }
                 if (!isFromFollower
                         && replica.getTableInfo().getTableConfig().getKvKeyLayout()
                                 == KvKeyLayout.NAMESPACED) {

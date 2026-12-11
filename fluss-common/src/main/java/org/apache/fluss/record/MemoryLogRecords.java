@@ -33,9 +33,12 @@ import java.nio.channels.GatheringByteChannel;
 import java.util.ArrayList;
 import java.util.List;
 
+import static org.apache.fluss.record.LogRecordBatchFormat.HEADER_SIZE_UP_TO_MAGIC;
+import static org.apache.fluss.record.LogRecordBatchFormat.LENGTH_OFFSET;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V0;
+import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V2;
+import static org.apache.fluss.record.LogRecordBatchFormat.LOG_OVERHEAD;
 import static org.apache.fluss.record.LogRecordBatchFormat.MAGIC_OFFSET;
-import static org.apache.fluss.record.LogRecordBatchFormat.V0_RECORD_BATCH_HEADER_SIZE;
 import static org.apache.fluss.record.LogRecordBatchFormat.recordBatchHeaderSize;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
@@ -172,9 +175,9 @@ public class MemoryLogRecords implements LogRecords {
     }
 
     /**
-     * Wraps one complete V0 batch for synchronous append. The first segment contains the mutable
-     * batch header. The caller owns the backing memory until the append completes. Callers that
-     * require a contiguous view receive a copy.
+     * Wraps one complete batch for synchronous append. The first segment contains the mutable batch
+     * header. The caller owns the backing memory until the append completes. Callers that require a
+     * contiguous view receive a copy.
      */
     @Internal
     public static MemoryLogRecords pointToSingleBatch(List<MemorySegmentBytesView> segments) {
@@ -183,17 +186,22 @@ public class MemoryLogRecords implements LogRecords {
         MemorySegment header = first.getMemorySegment();
         int position = first.getPosition();
         checkArgument(
-                first.getBytesLength() >= V0_RECORD_BATCH_HEADER_SIZE
-                        && header.get(position + MAGIC_OFFSET) == LOG_MAGIC_VALUE_V0,
-                "Expected a complete V0 batch header in the first segment");
+                first.getBytesLength() >= HEADER_SIZE_UP_TO_MAGIC,
+                "Expected a batch header in the first segment");
+        byte magic = header.get(position + MAGIC_OFFSET);
+        checkArgument(
+                magic >= LOG_MAGIC_VALUE_V0 && magic <= LOG_MAGIC_VALUE_V2,
+                "Unsupported log batch magic: %s",
+                magic);
+        checkArgument(
+                first.getBytesLength() >= recordBatchHeaderSize(magic),
+                "Expected a complete batch header in the first segment");
         int size = 0;
         for (MemorySegmentBytesView segment : segments) {
             size = Math.addExact(size, segment.getBytesLength());
         }
         checkArgument(
-                (long) header.getInt(position + LogRecordBatchFormat.LENGTH_OFFSET)
-                                + LogRecordBatchFormat.LOG_OVERHEAD
-                        == size,
+                (long) header.getInt(position + LENGTH_OFFSET) + LOG_OVERHEAD == size,
                 "Batch length does not match the supplied segments");
         if (segments.size() == 1) {
             return pointToMemory(header, position, size);

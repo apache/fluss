@@ -40,6 +40,7 @@ import org.apache.flink.metrics.Gauge;
 import org.apache.flink.metrics.Metric;
 import org.apache.flink.runtime.metrics.MetricNames;
 import org.apache.flink.runtime.metrics.util.InterceptingOperatorMetricGroup;
+import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.StringData;
@@ -110,14 +111,14 @@ public class FlinkSinkWriterTest extends FlinkTestBase {
 
     @Test
     void testAuthoritativeDeduplicationRejectsIgnoreDeleteWithoutDeclaredKey() throws Exception {
-        admin.createDatabase(DEFAULT_SINK_DB, DatabaseDescriptor.EMPTY, true).get();
+        admin.createDatabase(sinkTablePath.getDatabaseName(), DatabaseDescriptor.EMPTY, true).get();
         createTable(
-                DEFAULT_SINK_TABLE_PATH,
+                sinkTablePath,
                 TableDescriptor.builder()
                         .schema(
                                 Schema.newBuilder()
-                                        .column("id", org.apache.fluss.types.DataTypes.INT())
-                                        .column("name", org.apache.fluss.types.DataTypes.CHAR(10))
+                                        .column("id", DataTypes.INT())
+                                        .column("name", DataTypes.CHAR(10))
                                         .deduplicationKey("id")
                                         .build())
                         .build());
@@ -128,7 +129,7 @@ public class FlinkSinkWriterTest extends FlinkTestBase {
         try (FlinkSinkWriter<RowData> writer =
                 createSinkWriter(config, context.getMailboxExecutor())) {
             assertThatThrownBy(() -> writer.initialize(context.metricGroup()))
-                    .isInstanceOf(org.apache.flink.table.api.ValidationException.class)
+                    .isInstanceOf(ValidationException.class)
                     .hasMessageContaining("insert-only");
         }
     }

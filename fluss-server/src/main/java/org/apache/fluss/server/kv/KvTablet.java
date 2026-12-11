@@ -1585,6 +1585,7 @@ public final class KvTablet {
                         });
         if (shouldClose) {
             try {
+                kvWriteProcessor.close();
                 if (closeFlushScheduler) {
                     kvFlushScheduler.close();
                 }

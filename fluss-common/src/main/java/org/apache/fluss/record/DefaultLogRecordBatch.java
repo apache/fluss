@@ -17,6 +17,7 @@
 
 package org.apache.fluss.record;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.exception.CorruptMessageException;
@@ -47,6 +48,7 @@ import java.util.Optional;
 import static org.apache.fluss.record.LogRecordBatchFormat.BASE_OFFSET_OFFSET;
 import static org.apache.fluss.record.LogRecordBatchFormat.COMMIT_TIMESTAMP_OFFSET;
 import static org.apache.fluss.record.LogRecordBatchFormat.LENGTH_OFFSET;
+import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V0;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V1;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V2;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_OVERHEAD;
@@ -252,6 +254,19 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
         return segment.getInt(position + recordsCountOffset(magic));
     }
 
+    @Override
+    public int validRecordCount(LogFormat logFormat) {
+        int recordCount = getRecordCount();
+        if (recordCount == 0 || logFormat != LogFormat.ARROW || isAppendOnly()) {
+            return recordCount;
+        }
+        if (batchSegments != null) {
+            return contiguousBatch().validRecordCount(logFormat);
+        }
+        return new ChangeTypeVector(segment, position + recordsDataOffset(), recordCount)
+                .countValidRecords();
+    }
+
     public int getStatisticsLength() {
         if (magic < LOG_MAGIC_VALUE_V1) {
             return 0;
@@ -333,33 +348,81 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
     }
 
     /**
-     * Wraps a fully retained append-only Arrow payload in the existing INSERT WAL format. The
-     * source payload must remain readable until the synchronous WAL append finishes.
+     * Adds a change-type vector to a non-empty append-only Arrow batch without re-encoding its IPC
+     * payload. Drops statistics because they describe the original, unfiltered rows. The source
+     * payload must remain readable until the synchronous WAL append finishes.
      */
-    public MemoryLogRecords asArrowInsertBatch() {
+    public MemoryLogRecords withChangeTypeVector(byte[] changeTypes) {
+        checkArgument(isAppendOnly(), "Expected an append-only Arrow batch");
+        validateSupportedMagic(magic);
+        int recordCount = getRecordCount();
+        checkArgument(recordCount > 0, "Expected a non-empty Arrow batch");
         checkArgument(
-                magic == LogRecordBatchFormat.LOG_MAGIC_VALUE_V0 && isAppendOnly(),
-                "Expected an append-only Arrow batch in the original log format");
+                changeTypes != null && changeTypes.length == recordCount,
+                "Expected one change-type entry per record");
         if (batchSegments != null) {
-            return contiguousBatch().asArrowInsertBatch();
+            return contiguousBatch().withChangeTypeVector(changeTypes);
         }
         int headerSize = recordBatchHeaderSize(magic);
-        int count = getRecordCount();
-        int originalSize = sizeInBytes();
-        int insertSize = Math.addExact(originalSize, count);
-        byte[] prefix = new byte[Math.addExact(headerSize, count)];
+        int oldRecordsOffset = recordsDataOffset();
+        int arrowPayloadLength = sizeInBytes() - oldRecordsOffset;
+        byte[] prefix = new byte[Math.addExact(headerSize, changeTypes.length)];
         segment.get(position, prefix, 0, headerSize);
-        Arrays.fill(prefix, headerSize, prefix.length, ChangeType.INSERT.toByteValue());
         MemorySegment header = MemorySegment.wrap(prefix);
+        if (magic >= LOG_MAGIC_VALUE_V1) {
+            header.putInt(statisticsLengthOffset(magic), 0);
+        }
+        System.arraycopy(changeTypes, 0, prefix, headerSize, changeTypes.length);
         header.put(attributeOffset(magic), (byte) (attributes() & ~APPEND_ONLY_FLAG_MASK));
-        header.putInt(LENGTH_OFFSET, insertSize - LOG_OVERHEAD);
+        header.putInt(
+                LENGTH_OFFSET, Math.addExact(prefix.length, arrowPayloadLength) - LOG_OVERHEAD);
         List<MemorySegmentBytesView> segments =
                 Arrays.asList(
                         new MemorySegmentBytesView(header, 0, prefix.length),
                         new MemorySegmentBytesView(
-                                segment, position + headerSize, originalSize - headerSize));
+                                segment, position + oldRecordsOffset, arrowPayloadLength));
         header.putInt(crcOffset(magic), (int) Crc32C.compute(segments, schemaIdOffset(magic)));
         return MemoryLogRecords.pointToSingleBatch(segments);
+    }
+
+    /** Creates a header-only batch that preserves writer state and occupies one log offset. */
+    public static MemoryLogRecords emptyControlBatch(
+            byte magic, short schemaId, long writerId, int batchSequence) {
+        validateSupportedMagic(magic);
+        int headerSize = recordBatchHeaderSize(magic);
+        MemorySegment segment = MemorySegment.allocateHeapMemory(headerSize);
+        segment.putLong(BASE_OFFSET_OFFSET, 0L);
+        segment.putInt(LENGTH_OFFSET, headerSize - LOG_OVERHEAD);
+        segment.put(MAGIC_OFFSET, magic);
+        segment.putLong(COMMIT_TIMESTAMP_OFFSET, 0L);
+        if (magic >= LOG_MAGIC_VALUE_V2) {
+            segment.putInt(leaderEpochOffset(magic), NO_LEADER_EPOCH);
+        }
+        int schemaOffset = schemaIdOffset(magic);
+        segment.putShort(schemaOffset, schemaId);
+        segment.put(attributeOffset(magic), (byte) 0);
+        segment.putInt(lastOffsetDeltaOffset(magic), 0);
+        segment.putLong(writeClientIdOffset(magic), writerId);
+        segment.putInt(batchSequenceOffset(magic), batchSequence);
+        segment.putInt(recordsCountOffset(magic), 0);
+        if (magic >= LOG_MAGIC_VALUE_V1) {
+            segment.putInt(statisticsLengthOffset(magic), 0);
+        }
+        int crc =
+                (int)
+                        Crc32C.compute(
+                                segment.wrap(0, headerSize),
+                                schemaOffset,
+                                headerSize - schemaOffset);
+        segment.putInt(crcOffset(magic), crc);
+        return MemoryLogRecords.pointToMemory(segment, 0, headerSize);
+    }
+
+    private static void validateSupportedMagic(byte magic) {
+        checkArgument(
+                magic >= LOG_MAGIC_VALUE_V0 && magic <= LOG_MAGIC_VALUE_V2,
+                "Unsupported log batch magic: %s",
+                magic);
     }
 
     @Override
@@ -490,64 +553,73 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
             plan.clear();
             throw new IllegalArgumentException(ARROW_ROW_COUNT_MISMATCH);
         }
-        return new ArrowLogRecordIterator(plan, reader, commitTimestamp(), plan.createOutputRow()) {
-            @Override
-            protected ChangeType getChangeType(int rowId) {
-                return changeTypes == null
-                        ? ChangeType.APPEND_ONLY
-                        : changeTypes.getChangeType(rowId);
-            }
-        };
+        return new ArrowLogRecordIterator(
+                baseLogOffset(), plan, reader, commitTimestamp(), changeTypes);
     }
 
-    boolean isAppendOnly() {
+    /** Returns whether the batch uses append-only encoding. */
+    @Internal
+    public boolean isAppendOnly() {
         return (attributes() & APPEND_ONLY_FLAG_MASK) > 0;
     }
 
-    /** The basic implementation for Arrow log record iterator. */
-    private abstract class ArrowLogRecordIterator extends LogRecordIterator {
+    /** Iterates over retained Arrow rows using their physical slot offsets. */
+    private static final class ArrowLogRecordIterator implements CloseableIterator<LogRecord> {
+        private final long baseOffset;
         private final ArrowReadPlan plan;
         private final ArrowReader reader;
         private final long timestamp;
-        private int rowId = 0;
+        private final int rowCount;
+        @Nullable private final ChangeTypeVector changeTypes;
         @Nullable private final ProjectedRow outputProjection;
+        private int rowId;
 
         private ArrowLogRecordIterator(
+                long baseOffset,
                 ArrowReadPlan plan,
                 ArrowReader reader,
                 long timestamp,
-                @Nullable ProjectedRow outputProjection) {
+                @Nullable ChangeTypeVector changeTypes) {
+            this.baseOffset = baseOffset;
             this.plan = plan;
             this.reader = reader;
             this.timestamp = timestamp;
-            this.outputProjection = outputProjection;
+            this.rowCount = reader.getRowCount();
+            this.changeTypes = changeTypes;
+            this.outputProjection = plan.createOutputRow();
+            advanceToNextValidRow();
         }
 
-        protected abstract ChangeType getChangeType(int rowId);
+        private void advanceToNextValidRow() {
+            while (rowId < rowCount && changeTypes != null && changeTypes.isSkipped(rowId)) {
+                rowId++;
+            }
+        }
 
         @Override
         public boolean hasNext() {
-            return rowId < reader.getRowCount();
+            return rowId < rowCount;
         }
 
         @Override
-        protected LogRecord readNext(long baseOffset) {
+        public LogRecord next() {
+            if (!hasNext()) {
+                throw new NoSuchElementException();
+            }
             ColumnarRow originalRow = reader.read(rowId);
             LogRecord record =
                     new GenericRecord(
                             baseOffset + rowId,
                             timestamp,
-                            getChangeType(rowId),
+                            changeTypes == null
+                                    ? ChangeType.APPEND_ONLY
+                                    : changeTypes.getChangeType(rowId),
                             outputProjection == null
                                     ? originalRow
                                     : outputProjection.replaceRow(originalRow));
             rowId++;
+            advanceToNextValidRow();
             return record;
-        }
-
-        @Override
-        protected boolean ensureNoneRemaining() {
-            return true;
         }
 
         @Override
