@@ -216,7 +216,9 @@ class KvTabletKeyExcludedTest {
         byte[] dataPrefix = KvKeyLayout.NAMESPACED.encode(KvNamespace.DATA, new byte[] {7});
         List<KvSystemRecord> systemRecords =
                 Collections.singletonList(
-                        KvSystemRecord.upsert(KvNamespace.INDEX_PROGRESS, row(1, 10L)));
+                        KvSystemRecord.upsert(
+                                KvNamespace.INDEX_PROGRESS,
+                                row(SystemKvCodec.NO_PARTITION_ID, 1, 10L)));
         SystemKvCodec.EncodedSystemRecord indexProgress =
                 new SystemKvCodec().encodeSystemRecords(systemRecords).get(0);
         KvRecordFactory records = KvRecordFactory.of(schema.getRowType());
@@ -294,7 +296,7 @@ class KvTabletKeyExcludedTest {
                         .extracting(ByteArraySlice::toByteArray)
                         .containsExactly(first, second);
                 assertThat(tablet.getRocksDBKv().get(indexProgress.key))
-                        .isEqualTo(indexProgress.payload);
+                        .isEqualTo(indexProgress.kvValue());
                 assertThat(tablet.prefixLookup(dataPrefix, 3))
                         .extracting(ByteArraySlice::toByteArray)
                         .containsExactly(first, second);
@@ -373,6 +375,7 @@ class KvTabletKeyExcludedTest {
                         tableConfig,
                         new TestingSequenceGeneratorFactory()),
                 SystemClock.getInstance(),
-                info);
+                info,
+                null);
     }
 }

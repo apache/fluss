@@ -24,6 +24,9 @@ import org.apache.fluss.cluster.rebalance.RebalancePlanForBucket;
 import org.apache.fluss.cluster.rebalance.ServerTag;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.CoordinatorEpochFencedException;
+import org.apache.fluss.exception.DatabaseNotExistException;
+import org.apache.fluss.exception.TableAlreadyExistException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.DatabaseSummary;
@@ -56,6 +59,8 @@ import org.apache.fluss.server.zk.ZooKeeperClient.VersionedData;
 import org.apache.fluss.server.zk.data.BucketAssignment;
 import org.apache.fluss.server.zk.data.BucketSnapshot;
 import org.apache.fluss.server.zk.data.CoordinatorAddress;
+import org.apache.fluss.server.zk.data.DatabaseRegistration;
+import org.apache.fluss.server.zk.data.IndexRegistration;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
@@ -70,6 +75,7 @@ import org.apache.fluss.server.zk.data.ZkData.BucketSnapshotIdZNode;
 import org.apache.fluss.server.zk.data.ZkData.LeaderAndIsrZNode;
 import org.apache.fluss.server.zk.data.ZkData.PartitionIdZNode;
 import org.apache.fluss.server.zk.data.ZkData.TableIdZNode;
+import org.apache.fluss.server.zk.data.ZkData.TableZNode;
 import org.apache.fluss.server.zk.data.lease.KvSnapshotLeaseMetadata;
 import org.apache.fluss.shaded.curator5.org.apache.curator.CuratorZookeeperClient;
 import org.apache.fluss.shaded.curator5.org.apache.curator.framework.CuratorFramework;
@@ -122,6 +128,81 @@ import static org.mockito.Mockito.verify;
 
 /** Test for {@link ZooKeeperClient}. */
 class ZooKeeperClientTest {
+
+    @Test
+    void testRegisterTableWithIndexesIsAtomicAndFenced() throws Exception {
+        TablePath path = TablePath.of("db", "indexed");
+        DatabaseRegistration database = DatabaseRegistration.of(DatabaseDescriptor.EMPTY);
+        zookeeperClient.registerDatabase("db", database);
+        int staleDbVersion = zookeeperClient.getDatabaseWithVersion("db").get().zkVersion();
+        zookeeperClient.updateDatabase("db", database);
+        int dbVersion = zookeeperClient.getDatabaseWithVersion("db").get().zkVersion();
+        int staleEpoch = zkEpoch.getCoordinatorEpochZkVersion();
+        int epoch =
+                zookeeperClient.fenceBecomeCoordinatorLeader("next").getCoordinatorEpochZkVersion();
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("p", DataTypes.STRING())
+                        .column("value", DataTypes.STRING())
+                        .primaryKey("id", "p")
+                        .index("idx_value", "value")
+                        .build();
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .partitionedBy("p")
+                        .distributedBy(1, "id")
+                        .build();
+        TableRegistration main = TableRegistration.newTable(42, remoteDataDir, descriptor);
+        IndexRegistration index = new IndexRegistration(42, 43, 1, Collections.emptyMap(), null);
+        Map<String, IndexRegistration> indexes = Collections.singletonMap("idx_value", index);
+        TableAssignment assignment =
+                TableAssignment.builder().add(0, BucketAssignment.of(0)).build();
+        Map<Long, TableAssignment> assignments = Collections.singletonMap(43L, assignment);
+        RegisterIndexedTable register =
+                (databaseVersion, coordinatorEpoch) ->
+                        zookeeperClient.registerTableWithIndexes(
+                                path,
+                                databaseVersion,
+                                coordinatorEpoch,
+                                schema,
+                                main,
+                                null,
+                                indexes,
+                                assignments,
+                                true);
+        CuratorFramework curator = zookeeperClient.getCuratorClient();
+        String tableZNode = TableZNode.path(path);
+
+        assertThatThrownBy(() -> register.run(staleDbVersion, epoch))
+                .isInstanceOf(DatabaseNotExistException.class);
+        assertThatThrownBy(() -> register.run(dbVersion, staleEpoch))
+                .isInstanceOf(CoordinatorEpochFencedException.class);
+        assertThat(curator.checkExists().forPath(tableZNode)).isNull();
+        assertThat(zookeeperClient.getTableAssignment(43)).isEmpty();
+
+        zookeeperClient.registerTableAssignment(43, assignment);
+        assertThatThrownBy(() -> register.run(dbVersion, epoch))
+                .isInstanceOf(KeeperException.NodeExistsException.class);
+        assertThat(curator.checkExists().forPath(tableZNode)).isNull();
+        curator.delete().forPath(TableIdZNode.path(43));
+
+        register.run(dbVersion, epoch);
+        assertThat(zookeeperClient.getSchemaById(path, 1)).isPresent();
+        assertThat(zookeeperClient.getIndexRegistrations(path))
+                .containsEntry("idx_value", index.newRemoteDataDir(remoteDataDir));
+        assertThat(zookeeperClient.getTableAssignment(43)).contains(assignment);
+        assertThat(zookeeperClient.getPartitionTombstones(Collections.singletonMap(42L, path)))
+                .containsEntry(42L, PartitionTombstone.EMPTY);
+        assertThatThrownBy(() -> register.run(dbVersion, epoch))
+                .isInstanceOf(TableAlreadyExistException.class);
+    }
+
+    @FunctionalInterface
+    private interface RegisterIndexedTable {
+        void run(int databaseVersion, int coordinatorEpoch) throws Exception;
+    }
 
     @RegisterExtension
     public static final AllCallbackWrapper<ZooKeeperExtension> ZOO_KEEPER_EXTENSION_WRAPPER =

@@ -25,6 +25,7 @@ import org.apache.fluss.utils.UnsafeUtils;
 
 import javax.annotation.Nullable;
 
+import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkState;
 
 /**
@@ -187,6 +188,14 @@ public final class KvValueLayout {
      */
     public long readValueTag(MemorySegment value, int valueOffset) {
         return value.getLongBigEndian(valueOffset + valueTagOffset());
+    }
+
+    /** Reads the big-endian value tag directly from the stored bytes. */
+    public long readValueTag(byte[] rawValue) {
+        int offset = valueTagOffset();
+        checkArgument(rawValue.length >= offset + VALUE_TAG_LENGTH, "Value tag is incomplete");
+        long raw = UnsafeUtils.getLong(rawValue, offset);
+        return MemorySegment.LITTLE_ENDIAN ? Long.reverseBytes(raw) : raw;
     }
 
     /**

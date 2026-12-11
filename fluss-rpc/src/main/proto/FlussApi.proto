@@ -1146,6 +1146,17 @@ message PbTableMetadata {
 
   // Internal deleted-partition baseline; serialized empty bitmap differs from absent.
   optional bytes deleted_partition_ids_bitmap = 12;
+  repeated PbIndexMetadata index_metadata = 13;
+}
+
+message PbIndexMetadata {
+  required int64 index_table_id = 1;
+  optional string index_name = 2;
+  optional int32 bucket_count = 3;
+  repeated PbBucketMetadata bucket_metadata = 4;
+  // Like PbTableMetadata.deleted, evicts cached metadata in incremental
+  // UpdateMetadataRequest broadcasts; this is not soft deletion.
+  optional bool deleted = 5;
 }
 
 message PbPartitionMetadata {

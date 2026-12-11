@@ -226,6 +226,52 @@ public final class ZkData {
         }
     }
 
+    /** Parent znode for a table's index registrations. */
+    public static final class IndexesZNode {
+        /** Returns the path of the index registration directory. */
+        public static String path(TablePath tablePath) {
+            return TableZNode.path(tablePath) + "/indexes";
+        }
+    }
+
+    /** Znode for one declared index's registration. */
+    public static final class IndexZNode {
+        /** Returns the path of one index registration. */
+        public static String path(TablePath tablePath, String indexName) {
+            return IndexesZNode.path(tablePath) + "/" + indexName;
+        }
+
+        /** Returns the table and index name for an exact index registration path, or null. */
+        @Nullable
+        public static Tuple2<TablePath, String> parsePath(String zkPath) {
+            String[] segments = zkPath.split("/", -1);
+            if (segments.length != 8
+                    || !segments[0].isEmpty()
+                    || !"metadata".equals(segments[1])
+                    || !"databases".equals(segments[2])
+                    || !"tables".equals(segments[4])
+                    || !"indexes".equals(segments[6])) {
+                return null;
+            }
+            TablePath tablePath = TablePath.of(segments[3], segments[5]);
+            String name = segments[7];
+            return tablePath.isValid() && Schema.Index.isValidIndexName(name)
+                    ? Tuple2.of(tablePath, name)
+                    : null;
+        }
+
+        /** Serializes the registration for storage in ZooKeeper. */
+        public static byte[] encode(IndexRegistration registration) {
+            return JsonSerdeUtils.writeValueAsBytes(
+                    registration, IndexRegistrationJsonSerde.INSTANCE);
+        }
+
+        /** Decodes the registration, failing on invalid data. */
+        public static IndexRegistration decode(byte[] bytes) {
+            return JsonSerdeUtils.readValue(bytes, IndexRegistrationJsonSerde.INSTANCE);
+        }
+    }
+
     /**
      * The znode for a table which stores the partitions information. The znode path is:
      *

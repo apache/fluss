@@ -20,7 +20,9 @@ package org.apache.fluss.server.coordinator.remote;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
+import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.PhysicalTablePath;
+import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePartition;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.utils.FlussPaths;
@@ -42,9 +44,29 @@ public class RemoteStorageCleaner {
         this.ioExecutor = ioExecutor;
     }
 
-    public void asyncDeleteTableRemoteDir(
-            String remoteDataDir, TablePath tablePath, boolean isKvTable, long tableId) {
-        if (isKvTable) {
+    public void asyncDeleteTableRemoteDir(TableInfo tableInfo) {
+        String remoteDataDir = tableInfo.getRemoteDataDir();
+        TablePath tablePath = tableInfo.getTablePath();
+        long tableId = tableInfo.getTableId();
+        if (tableInfo instanceof IndexTableInfo) {
+            IndexTableInfo index = (IndexTableInfo) tableInfo;
+            asyncDeleteDir(
+                    FlussPaths.remoteIndexDir(
+                            FlussPaths.remoteKvDir(remoteDataDir),
+                            tablePath,
+                            index.getMainTableId(),
+                            index.getIndexName(),
+                            tableId));
+            asyncDeleteDir(
+                    FlussPaths.remoteIndexDir(
+                            FlussPaths.remoteLogDir(remoteDataDir),
+                            tablePath,
+                            index.getMainTableId(),
+                            index.getIndexName(),
+                            tableId));
+            return;
+        }
+        if (tableInfo.hasPrimaryKey()) {
             FsPath remoteKvDir = FlussPaths.remoteKvDir(remoteDataDir);
             asyncDeleteDir(FlussPaths.remoteTableDir(remoteKvDir, tablePath, tableId));
         }

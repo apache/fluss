@@ -89,6 +89,7 @@ import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.server.zk.data.TabletServerRegistration;
 import org.apache.fluss.server.zk.data.ZkData;
+import org.apache.fluss.server.zk.data.ZkData.IndexZNode;
 import org.apache.fluss.server.zk.data.ZkVersion;
 import org.apache.fluss.testutils.common.ManuallyTriggeredScheduledExecutorService;
 import org.apache.fluss.types.DataTypes;
@@ -212,6 +213,48 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
                     return null;
                 });
         assertThat(fromCtx(CoordinatorContext::getKvBucketCount)).isZero();
+    }
+
+    @Test
+    void testFailoverDoesNotDeleteAssignmentWithUnreadableIndexRegistration() throws Exception {
+        initCoordinatorChannel();
+        TablePath path = TablePath.of(defaultDatabase, "failover_index");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .primaryKey("id")
+                        .index("by_value", "v")
+                        .build();
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .distributedBy(1)
+                        .build()
+                        .withReplicationFactor(1);
+        TableAssignment assignment =
+                TableAssignment.builder().add(0, BucketAssignment.of(0)).build();
+        metadataManager.createTableWithIndexes(
+                path,
+                remoteDataDir,
+                descriptor,
+                assignment,
+                Collections.singletonMap("by_value", assignment),
+                null,
+                false);
+        long indexId =
+                zookeeperClient.getIndexRegistrations(path).get("by_value").getIndexTableId();
+        verifyTableCreated(indexId, assignment, 1, 1);
+        eventProcessor.shutdown();
+        zookeeperClient
+                .getCuratorClient()
+                .setData()
+                .forPath(IndexZNode.path(path, "by_value"), new byte[] {'{'});
+        eventProcessor = buildCoordinatorEventProcessor();
+        initCoordinatorChannel();
+        assertThatThrownBy(eventProcessor::startup)
+                .hasMessageContaining("Fail to initialize coordinator context");
+        assertThat(zookeeperClient.getTableAssignment(indexId)).isPresent();
     }
 
     @Test

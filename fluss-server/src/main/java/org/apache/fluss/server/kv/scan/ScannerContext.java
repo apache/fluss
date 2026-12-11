@@ -21,6 +21,7 @@ import org.apache.fluss.exception.KvStorageException;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.record.DefaultValueRecordBatch;
 import org.apache.fluss.server.kv.KvValueReader;
+import org.apache.fluss.server.kv.KvVisibilityFilter;
 import org.apache.fluss.server.kv.rocksdb.RocksDBKv;
 import org.apache.fluss.server.utils.ResourceGuard;
 import org.apache.fluss.utils.IOUtils;
@@ -59,6 +60,8 @@ public class ScannerContext implements Closeable {
     private final ReadOptions readOptions;
     private final Snapshot snapshot;
     private final ResourceGuard.Lease resourceLease;
+    @Nullable private final KvVisibilityFilter visibilityFilter;
+    @Nullable private byte[] currentValue;
 
     /** Log offset captured when the snapshot was opened. */
     private final long logOffset;
@@ -88,7 +91,8 @@ public class ScannerContext implements Closeable {
             long logOffset,
             long initialAccessTimeMs,
             KvValueReader valueReader,
-            @Nullable Slice upperBound) {
+            @Nullable Slice upperBound,
+            @Nullable KvVisibilityFilter visibilityFilter) {
         this.upperBound = upperBound;
         this.valueReader = valueReader;
         this.scannerId = scannerId;
@@ -102,6 +106,8 @@ public class ScannerContext implements Closeable {
         this.remainingLimit = limit <= 0 ? -1L : limit;
         this.logOffset = logOffset;
         this.lastAccessTime = initialAccessTimeMs;
+        this.visibilityFilter = visibilityFilter;
+        advanceToNextVisible();
     }
 
     /** Log offset captured when the snapshot was opened. */
@@ -127,7 +133,7 @@ public class ScannerContext implements Closeable {
     }
 
     public byte[] currentValue() {
-        return iterator.value();
+        return visibilityFilter == null ? iterator.value() : currentValue;
     }
 
     /**
@@ -135,7 +141,7 @@ public class ScannerContext implements Closeable {
      * ensure {@link #isValid()} is {@code true}.
      */
     public void appendCurrentValue(DefaultValueRecordBatch.Builder builder) throws IOException {
-        valueReader.appendValueBody(iterator::key, iterator.value(), builder);
+        valueReader.appendValueBody(iterator::key, currentValue(), builder);
     }
 
     /** Advances the cursor; must be called only when {@link #isValid()} is {@code true}. */
@@ -143,6 +149,22 @@ public class ScannerContext implements Closeable {
         iterator.next();
         if (remainingLimit > 0) {
             remainingLimit--;
+        }
+        advanceToNextVisible();
+    }
+
+    private void advanceToNextVisible() {
+        if (visibilityFilter == null) {
+            return;
+        }
+        currentValue = null;
+        while (isValid()) {
+            byte[] value = iterator.value();
+            if (visibilityFilter.isVisible(value)) {
+                currentValue = value;
+                return;
+            }
+            iterator.next();
         }
     }
 

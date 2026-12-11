@@ -89,6 +89,8 @@ public class FlussPaths {
     /** The directory name for storing remote kv snapshot files. */
     public static final String REMOTE_KV_DIR_NAME = "kv";
 
+    public static final String REMOTE_INDEXES_DIR_NAME = "indexes";
+
     /** The prefix of directory containing the remote kv snapshot data exclusive to a snapshot. */
     public static final String REMOTE_KV_SNAPSHOT_DIR_PREFIX = "snap-";
 
@@ -664,6 +666,18 @@ public class FlussPaths {
                 String.format(
                         "%s/%s-%d",
                         tablePath.getDatabaseName(), tablePath.getTableName(), tableId));
+    }
+
+    /** Returns the index root under its owning main-table directory. */
+    public static FsPath remoteIndexDir(
+            FsPath remoteKvOrLogBaseDir,
+            TablePath mainTablePath,
+            long mainTableId,
+            String indexName,
+            long indexTableId) {
+        return new FsPath(
+                remoteTableDir(remoteKvOrLogBaseDir, mainTablePath, mainTableId),
+                REMOTE_INDEXES_DIR_NAME + "/" + indexName + "-" + indexTableId);
     }
 
     /**

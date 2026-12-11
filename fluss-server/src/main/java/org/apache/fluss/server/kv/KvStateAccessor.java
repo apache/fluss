@@ -46,16 +46,27 @@ public final class KvStateAccessor {
     private final RocksDBKv rocksDBKv;
     private final boolean historicalPartition;
     private final KvKeyLayout keyLayout;
+    @Nullable private final KvVisibilityFilter visibilityFilter;
 
     KvStateAccessor(
             KvPreWriteBuffer preWriteBuffer,
             RocksDBKv rocksDBKv,
             boolean historicalPartition,
             KvKeyLayout keyLayout) {
+        this(preWriteBuffer, rocksDBKv, historicalPartition, keyLayout, null);
+    }
+
+    KvStateAccessor(
+            KvPreWriteBuffer preWriteBuffer,
+            RocksDBKv rocksDBKv,
+            boolean historicalPartition,
+            KvKeyLayout keyLayout,
+            @Nullable KvVisibilityFilter visibilityFilter) {
         this.keyLayout = keyLayout;
         this.preWriteBuffer = preWriteBuffer;
         this.rocksDBKv = rocksDBKv;
         this.historicalPartition = historicalPartition;
+        this.visibilityFilter = visibilityFilter;
     }
 
     /**
@@ -94,9 +105,10 @@ public final class KvStateAccessor {
     /** Looks up local state, preserving the distinction between missing keys and deletes. */
     public KvStateLookupResult lookupLocal(Key key) throws IOException {
         KvStateLookupResult preWriteResult = lookupPreWriteBuffer(key);
-        return preWriteResult.status() == KvStateLookupResult.Status.NOT_FOUND
-                ? lookupRocksDB(key)
-                : preWriteResult;
+        return filterInvisible(
+                preWriteResult.status() == KvStateLookupResult.Status.NOT_FOUND
+                        ? lookupRocksDB(key)
+                        : preWriteResult);
     }
 
     /**
@@ -128,6 +140,7 @@ public final class KvStateAccessor {
             }
             localResult = lookupRocksDB(storageKey);
         }
+        localResult = filterInvisible(localResult);
         return localResult.isPresent()
                 ? valueDecoder.decode(storageKey.get(), localResult.value())
                 : null;
@@ -185,5 +198,13 @@ public final class KvStateAccessor {
         return historicalPartition && HistoricalKvTombstone.isTombstone(value)
                 ? KvStateLookupResult.deleted()
                 : KvStateLookupResult.present(value);
+    }
+
+    private KvStateLookupResult filterInvisible(KvStateLookupResult result) {
+        return visibilityFilter != null
+                        && result.isPresent()
+                        && !visibilityFilter.isVisible(result.value())
+                ? KvStateLookupResult.notFound()
+                : result;
     }
 }

@@ -1233,7 +1233,7 @@ public final class TabletService extends RpcServiceBase
                                     + "metadata cache in the server is not updated yet.",
                             serviceName, tableId));
         }
-        return metadataManager.getTable(tablePath);
+        return metadataManager.resolvePhysicalTableInfo(tablePath, tableId);
     }
 
     private void authorizeAnyTable(OperationType operationType, List<TablePath> tablePaths) {

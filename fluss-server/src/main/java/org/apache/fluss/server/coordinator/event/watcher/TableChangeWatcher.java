@@ -19,6 +19,7 @@ package org.apache.fluss.server.coordinator.event.watcher;
 
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
+import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableInfo;
@@ -30,11 +31,13 @@ import org.apache.fluss.server.coordinator.event.EventManager;
 import org.apache.fluss.server.coordinator.event.SchemaChangeEvent;
 import org.apache.fluss.server.coordinator.event.TableRegistrationChangeEvent;
 import org.apache.fluss.server.zk.ZooKeeperClient;
+import org.apache.fluss.server.zk.data.IndexRegistration;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
 import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.server.zk.data.TableRegistration;
 import org.apache.fluss.server.zk.data.ZkData.DatabasesZNode;
+import org.apache.fluss.server.zk.data.ZkData.IndexZNode;
 import org.apache.fluss.server.zk.data.ZkData.PartitionZNode;
 import org.apache.fluss.server.zk.data.ZkData.SchemaZNode;
 import org.apache.fluss.server.zk.data.ZkData.TableZNode;
@@ -46,6 +49,9 @@ import org.apache.fluss.utils.types.Tuple2;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 /** A watcher to watch the table changes(create/delete) in zookeeper. */
@@ -165,6 +171,12 @@ public class TableChangeWatcher {
                     }
                 case NODE_DELETED:
                     {
+                        if (IndexZNode.parsePath(oldData.getPath()) != null) {
+                            IndexRegistration index = IndexZNode.decode(oldData.getData());
+                            lifecycleThrottler.submitTableDrop(
+                                    index.getIndexTableId(), false, false, false);
+                            break;
+                        }
                         // maybe it's for deletion of a partition
                         // try to parse the path as a table partition node
                         PhysicalTablePath physicalTablePath =
@@ -242,7 +254,31 @@ public class TableChangeWatcher {
                 return;
             }
             TableInfo tableInfo = table.toTableInfo(tablePath, schemaInfo);
-            eventManager.put(new CreateTableEvent(tableInfo, assignment));
+            List<CreateTableEvent> creates = new ArrayList<>();
+            creates.add(new CreateTableEvent(tableInfo, assignment));
+            try {
+                for (Map.Entry<String, IndexRegistration> entry :
+                        zooKeeperClient.getIndexRegistrations(tablePath).entrySet()) {
+                    Optional<IndexTableInfo> index =
+                            entry.getValue().toIndexTableInfo(tableInfo, entry.getKey());
+                    if (index.isPresent()) {
+                        long indexId = index.get().getTableId();
+                        TableAssignment indexAssignment =
+                                zooKeeperClient
+                                        .getTableAssignment(indexId)
+                                        .orElseThrow(
+                                                () ->
+                                                        new IllegalStateException(
+                                                                "Missing assignment for index "
+                                                                        + indexId));
+                        creates.add(new CreateTableEvent(index.get(), indexAssignment));
+                    }
+                }
+            } catch (Exception e) {
+                LOG.error("Failed to load indexes for table {}.", tablePath, e);
+                return;
+            }
+            creates.forEach(eventManager::put);
         }
 
         private void processCreatePartition(

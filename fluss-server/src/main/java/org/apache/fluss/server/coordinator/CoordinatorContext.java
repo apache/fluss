@@ -19,6 +19,7 @@ package org.apache.fluss.server.coordinator;
 
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.cluster.rebalance.ServerTag;
+import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
@@ -48,6 +49,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -425,11 +427,28 @@ public class CoordinatorContext {
 
     public void putTablePath(long tableId, TablePath tablePath) {
         this.tablePathById.put(tableId, tablePath);
-        this.tableIdByPath.put(tablePath, tableId);
+        TableInfo info = tableInfoById.get(tableId);
+        if (info == null || !info.isIndexTable()) {
+            this.tableIdByPath.put(tablePath, tableId);
+        }
     }
 
     public void putTableInfo(TableInfo tableInfo) {
-        this.tableInfoById.put(tableInfo.getTableId(), tableInfo);
+        long tableId = tableInfo.getTableId();
+        tableInfoById.put(tableId, tableInfo);
+        if (tableInfo instanceof IndexTableInfo) {
+            IndexTableInfo index = (IndexTableInfo) tableInfo;
+            TablePath tablePath = tableInfo.getTablePath();
+            tablePathById.put(tableId, tablePath);
+            if (Objects.equals(tableIdByPath.get(tablePath), tableId)) {
+                long mainTableId = index.getMainTableId();
+                if (tableInfoById.containsKey(mainTableId)) {
+                    tableIdByPath.put(tablePath, mainTableId);
+                } else {
+                    tableIdByPath.remove(tablePath, tableId);
+                }
+            }
+        }
     }
 
     public void putPartition(
