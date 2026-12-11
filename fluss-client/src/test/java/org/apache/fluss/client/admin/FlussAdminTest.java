@@ -28,6 +28,7 @@ import org.apache.fluss.exception.AuthorizationException;
 import org.apache.fluss.exception.ConsumerOffsetMetadataTooLargeException;
 import org.apache.fluss.exception.InvalidConsumerGroupIdException;
 import org.apache.fluss.exception.InvalidRequestException;
+import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.exception.StaleMetadataException;
 import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.metadata.PartitionInfo;
@@ -44,6 +45,7 @@ import org.apache.fluss.rpc.messages.DeleteConsumerOffsetsResponse;
 import org.apache.fluss.rpc.messages.DescribeClusterResponse;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerResponse;
 import org.apache.fluss.rpc.messages.ListConsumerGroupsResponse;
+import org.apache.fluss.rpc.messages.ListDatabasesResponse;
 import org.apache.fluss.rpc.messages.ListPartitionInfosRequest;
 import org.apache.fluss.rpc.messages.ListPartitionInfosResponse;
 import org.apache.fluss.rpc.messages.MetadataResponse;
@@ -328,6 +330,73 @@ class FlussAdminTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testReadOnlyRetryAvoidsFailedAddressWhenAlternativeExists(boolean hasAlternative)
+            throws Exception {
+        ServerNode failedNode = TABLET_SERVER;
+        ServerNode metadataPeer = new ServerNode(3, "other-tablet", 9125, ServerType.TABLET_SERVER);
+        ServerNode movedNode =
+                new ServerNode(
+                        failedNode.id(),
+                        metadataPeer.host(),
+                        metadataPeer.port(),
+                        ServerType.TABLET_SERVER);
+        ServerNode sameAddress =
+                new ServerNode(2, failedNode.host(), failedNode.port(), ServerType.TABLET_SERVER);
+        Map<Integer, ServerNode> initialNodes = new HashMap<>();
+        initialNodes.put(failedNode.id(), failedNode);
+        initialNodes.put(metadataPeer.id(), metadataPeer);
+        List<ServerNode> attempts = new ArrayList<>();
+        NetworkException disconnected = new NetworkException("TabletServer RPC stopped");
+        TestingRpcClient client =
+                new TestingRpcClient(
+                        (node, api) -> {
+                            if (api == ApiKeys.GET_METADATA) {
+                                if (node.equals(failedNode)) {
+                                    return failed(disconnected);
+                                }
+                                assertThat(node).isEqualTo(metadataPeer);
+                                MetadataResponse response = new MetadataResponse();
+                                response.addTabletServer()
+                                        .setNodeId(sameAddress.id())
+                                        .setHost(sameAddress.host())
+                                        .setPort(sameAddress.port());
+                                if (hasAlternative) {
+                                    response.addTabletServer()
+                                            .setNodeId(movedNode.id())
+                                            .setHost(movedNode.host())
+                                            .setPort(movedNode.port());
+                                }
+                                return CompletableFuture.completedFuture(response);
+                            }
+                            assertThat(api).isEqualTo(ApiKeys.LIST_DATABASES);
+                            attempts.add(node);
+                            return node.equals(movedNode)
+                                    ? CompletableFuture.completedFuture(new ListDatabasesResponse())
+                                    : failed(disconnected);
+                        });
+        MetadataUpdater updater =
+                new MetadataUpdater(client, new Configuration(), clusterWithTablets(initialNodes)) {
+                    @Override
+                    public ServerNode getRandomTabletServer() {
+                        return getCluster()
+                                .getAliveTabletServers()
+                                .getOrDefault(sameAddress.id(), failedNode);
+                    }
+                };
+        try (FlussAdmin admin = new FlussAdmin(client, updater)) {
+            if (hasAlternative) {
+                assertThat(admin.listDatabases().get(10, TimeUnit.SECONDS)).isEmpty();
+                assertThat(attempts).containsExactly(failedNode, movedNode);
+            } else {
+                assertThatThrownBy(() -> admin.listDatabases().get(10, TimeUnit.SECONDS))
+                        .hasCause(disconnected);
+                assertThat(attempts).containsExactly(failedNode, sameAddress);
+            }
+        }
+    }
+
     @Test
     void testListConsumerGroupsDoesNotTreatEmptyMetadataAsNoGroups() {
         TestingRpcClient client =
@@ -515,15 +584,19 @@ class FlussAdminTest {
 
     private static FlussAdmin createAdmin(TestingRpcClient client, ServerNode cachedServer) {
         Cluster cluster =
-                new Cluster(
-                        Collections.singletonMap(cachedServer.id(), cachedServer),
-                        null,
-                        Collections.emptyMap(),
-                        Collections.emptyMap(),
-                        Collections.emptyMap(),
-                        Collections.emptyMap(),
-                        Collections.emptyMap());
+                clusterWithTablets(Collections.singletonMap(cachedServer.id(), cachedServer));
         return new FlussAdmin(client, new MetadataUpdater(client, new Configuration(), cluster));
+    }
+
+    private static Cluster clusterWithTablets(Map<Integer, ServerNode> nodes) {
+        return new Cluster(
+                nodes,
+                null,
+                Collections.emptyMap(),
+                Collections.emptyMap(),
+                Collections.emptyMap(),
+                Collections.emptyMap(),
+                Collections.emptyMap());
     }
 
     private static CompletableFuture<ApiMessage> foundOwner(ServerNode owner) {
