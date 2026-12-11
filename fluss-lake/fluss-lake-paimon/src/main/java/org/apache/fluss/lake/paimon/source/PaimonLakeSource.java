@@ -122,7 +122,8 @@ public class PaimonLakeSource implements LakeSource<PaimonSplit> {
 
     @Override
     public Planner<PaimonSplit> createPlanner(PlannerContext plannerContext) {
-        return new PaimonSplitPlanner(tableLoader, predicate, plannerContext.snapshotId());
+        return new PaimonSplitPlanner(
+                tableLoader, predicate, plannerContext.snapshotId(), plannerContext.isStreaming());
     }
 
     @Override

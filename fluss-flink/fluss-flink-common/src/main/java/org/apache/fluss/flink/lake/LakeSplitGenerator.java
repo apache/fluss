@@ -26,6 +26,7 @@ import org.apache.fluss.flink.lake.split.LakeSnapshotSplit;
 import org.apache.fluss.flink.source.split.LogSplit;
 import org.apache.fluss.flink.source.split.SourceSplitBase;
 import org.apache.fluss.lake.source.LakeSource;
+import org.apache.fluss.lake.source.LakeSource.PlannerContext;
 import org.apache.fluss.lake.source.LakeSplit;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.TableBucket;
@@ -84,7 +85,7 @@ public class LakeSplitGenerator {
      * snapshot. Return null if no lake snapshot exists.
      */
     @Nullable
-    public List<SourceSplitBase> generateHybridLakeFlussSplits() throws Exception {
+    public List<SourceSplitBase> generateHybridLakeFlussSplits(boolean streaming) throws Exception {
         LakeSnapshot lakeSnapshotInfo;
         try {
             lakeSnapshotInfo = flussAdmin.getReadableLakeSnapshot(tableInfo.getTablePath()).get();
@@ -99,12 +100,10 @@ public class LakeSplitGenerator {
         boolean isLogTable = !tableInfo.hasPrimaryKey();
         boolean isPartitioned = tableInfo.isPartitioned();
 
+        PlannerContext plannerContext =
+                PlannerContext.of(lakeSnapshotInfo.getSnapshotId(), streaming);
         Map<String, Map<Integer, List<LakeSplit>>> lakeSplits =
-                groupLakeSplits(
-                        lakeSource
-                                .createPlanner(
-                                        (LakeSource.PlannerContext) lakeSnapshotInfo::getSnapshotId)
-                                .plan());
+                groupLakeSplits(lakeSource.createPlanner(plannerContext).plan());
 
         Map<TableBucket, Long> tableBucketsOffset = lakeSnapshotInfo.getTableBucketsOffset();
         if (isPartitioned) {
