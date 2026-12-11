@@ -17,6 +17,7 @@
 
 package org.apache.fluss.metadata;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.StatisticsColumnsConfig;
@@ -28,6 +29,7 @@ import org.apache.fluss.types.RowType;
 import javax.annotation.Nullable;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -57,6 +59,7 @@ public final class TableInfo {
     private final RowType rowType;
     private final List<String> primaryKeys;
     private final List<String> physicalPrimaryKeys;
+    private final List<String> physicalDeduplicationKeys;
     private final List<String> bucketKeys;
     private final List<String> partitionKeys;
     private final int numBuckets;
@@ -124,7 +127,10 @@ public final class TableInfo {
         this.schema = schema;
         this.rowType = schema.getRowType();
         this.primaryKeys = schema.getPrimaryKeyColumnNames();
-        this.physicalPrimaryKeys = generatePhysicalPrimaryKey(primaryKeys, partitionKeys);
+        this.physicalPrimaryKeys = physicalKeyColumns(primaryKeys, partitionKeys);
+        this.physicalDeduplicationKeys =
+                Collections.unmodifiableList(
+                        physicalKeyColumns(getDeduplicationKeys(), partitionKeys));
         this.bucketKeys = bucketKeys;
         this.partitionKeys = partitionKeys;
         this.numBuckets = numBuckets;
@@ -216,9 +222,21 @@ public final class TableInfo {
         return schema.getDeduplicationKey().isPresent();
     }
 
+    /** Returns whether this table maintains bucket-local KV state. */
+    @Internal
+    public boolean hasKvState() {
+        return hasPrimaryKey() || hasDeduplicationKey();
+    }
+
     /** Returns the logical deduplication key columns, including partition columns. */
     public List<String> getDeduplicationKeys() {
         return schema.getDeduplicationKeyColumnNames();
+    }
+
+    /** Returns the deduplication key in declared order, excluding partition columns. */
+    @Internal
+    public List<String> getPhysicalDeduplicationKeys() {
+        return physicalDeduplicationKeys;
     }
 
     /**
@@ -265,9 +283,7 @@ public final class TableInfo {
         if (hasPrimaryKey()) {
             return bucketKeys.equals(physicalPrimaryKeys);
         } else if (hasDeduplicationKey()) {
-            List<String> physicalKeys = new ArrayList<>(getDeduplicationKeys());
-            physicalKeys.removeAll(partitionKeys);
-            return bucketKeys.equals(physicalKeys);
+            return bucketKeys.equals(physicalDeduplicationKeys);
         } else {
             return bucketKeys.isEmpty();
         }
@@ -623,10 +639,9 @@ public final class TableInfo {
 
     // --------------------------------------------------------------------------------------------
 
-    private static List<String> generatePhysicalPrimaryKey(
-            List<String> primaryKeys, List<String> partitionKeys) {
-        return primaryKeys.stream()
-                .filter(pk -> !partitionKeys.contains(pk))
+    private static List<String> physicalKeyColumns(List<String> keys, List<String> partitionKeys) {
+        return keys.stream()
+                .filter(key -> !partitionKeys.contains(key))
                 .collect(Collectors.toList());
     }
 }

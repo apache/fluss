@@ -329,7 +329,6 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
     private final CoordinatorLeaderElection coordinatorLeaderElection;
     private final RemoteDirDynamicLoader remoteDirDynamicLoader;
     private final ReplicaCapacityController replicaCapacityController;
-    private final Supplier<CoordinatorEventProcessor> eventProcessorSupplier;
 
     public CoordinatorService(
             Configuration conf,
@@ -355,7 +354,6 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
                 authorizer,
                 dynamicConfigManager,
                 ioExecutor);
-        this.eventProcessorSupplier = coordinatorEventProcessorSupplier;
         this.defaultBucketNumber = conf.getInt(ConfigOptions.DEFAULT_BUCKET_NUMBER);
         this.coordinatorEventProcessorSupplier = coordinatorEventProcessorSupplier;
         this.defaultReplicationFactor = conf.getInt(ConfigOptions.DEFAULT_REPLICATION_FACTOR);
@@ -738,24 +736,32 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         LakeCatalogDynamicLoader.LakeCatalogContainer lakeCatalogContainer =
                 lakeCatalogDynamicLoader.getLakeCatalogContainer();
 
-        if (tableDescriptor.getSchema().getDeduplicationKey().isPresent()) {
-            if (currentSession().getApiVersion() < 1) {
-                throw new UnsupportedVersionException(
-                        "Deduplicating tables require CREATE_TABLE version 1.");
-            }
+        boolean deduplicating = tableDescriptor.getSchema().getDeduplicationKey().isPresent();
+        if (deduplicating && currentSession().getApiVersion() < 1) {
+            throw new UnsupportedVersionException(
+                    "Deduplicating tables require CREATE_TABLE version 1.");
+        }
+        TableDescriptor preparedDescriptor =
+                prepareTableDescriptor(tablePath, tableDescriptor, lakeCatalogContainer);
+        boolean ignoreIfExists = request.isIgnoreIfExists();
+        if (ignoreIfExists && metadataManager.tableExists(tablePath)) {
+            return CompletableFuture.completedFuture(new CreateTableResponse());
+        }
+
+        if (deduplicating) {
             int[] servers =
                     Arrays.stream(metadataCache.getLiveServers())
                             .mapToInt(TabletServerInfo::getId)
                             .toArray();
-            return eventProcessorSupplier
+            return coordinatorEventProcessorSupplier
                     .get()
                     .requireDeduplicatingLogSupport(servers)
                     .thenApplyAsync(
                             ignored -> {
                                 createTableInternal(
                                         tablePath,
-                                        tableDescriptor,
-                                        request.isIgnoreIfExists(),
+                                        preparedDescriptor,
+                                        ignoreIfExists,
                                         true,
                                         lakeCatalogContainer);
                                 return new CreateTableResponse();
@@ -763,7 +769,7 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
                             ioExecutor);
         }
         createTableInternal(
-                tablePath, tableDescriptor, request.isIgnoreIfExists(), true, lakeCatalogContainer);
+                tablePath, preparedDescriptor, ignoreIfExists, true, lakeCatalogContainer);
 
         return CompletableFuture.completedFuture(new CreateTableResponse());
     }
@@ -810,7 +816,9 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
             metadataManager.createDatabase(
                     databaseName, DatabaseDescriptor.builder().build(), true);
         }
-        createTableInternal(tablePath, tableDescriptor, false, false, lakeCatalogContainer);
+        TableDescriptor preparedDescriptor =
+                prepareTableDescriptor(tablePath, tableDescriptor, lakeCatalogContainer);
+        createTableInternal(tablePath, preparedDescriptor, false, false, lakeCatalogContainer);
 
         TableInfo tableInfo = metadataManager.getTable(tablePath);
         PbTableInfo pbTableInfo =
@@ -850,11 +858,9 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         }
     }
 
-    private void createTableInternal(
+    private TableDescriptor prepareTableDescriptor(
             TablePath tablePath,
             TableDescriptor tableDescriptor,
-            boolean ignoreIfExists,
-            boolean createLakeTable,
             LakeCatalogDynamicLoader.LakeCatalogContainer lakeCatalogContainer) {
 
         // Check table creation permissions based on table type
@@ -866,6 +872,18 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         // validate table descriptor before creating table in lake or fluss metadata,
         // to avoid orphaned lake tables when validation fails
         metadataManager.validateTableDescriptor(tablePath, tableDescriptor);
+        return tableDescriptor;
+    }
+
+    private void createTableInternal(
+            TablePath tablePath,
+            TableDescriptor tableDescriptor,
+            boolean ignoreIfExists,
+            boolean createLakeTable,
+            LakeCatalogDynamicLoader.LakeCatalogContainer lakeCatalogContainer) {
+        if (ignoreIfExists && metadataManager.tableExists(tablePath)) {
+            return;
+        }
 
         // the distribution and bucket count must be set now
         //noinspection OptionalGetWithoutIsPresent
@@ -880,10 +898,6 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
             int replicaFactor = tableDescriptor.getReplicationFactor();
             TabletServerInfo[] servers = metadataCache.getLiveServers();
             tableAssignment = generateAssignment(bucketCount, replicaFactor, servers);
-        }
-
-        if (ignoreIfExists && metadataManager.tableExists(tablePath)) {
-            return;
         }
 
         replicaCapacityController.checkCanCreateKvLeaderReplicas(newKvLeaderReplicaCount);
@@ -1424,10 +1438,7 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
             return CompletableFuture.completedFuture(response);
         }
 
-        long newKvLeaderReplicaCount =
-                (tableInfo.hasPrimaryKey() || tableInfo.hasDeduplicationKey())
-                        ? tableInfo.getNumBuckets()
-                        : 0;
+        long newKvLeaderReplicaCount = tableInfo.hasKvState() ? tableInfo.getNumBuckets() : 0;
         replicaCapacityController.checkCanCreateKvLeaderReplicas(newKvLeaderReplicaCount);
 
         // third, generate the PartitionAssignment.

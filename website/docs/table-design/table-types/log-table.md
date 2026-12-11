@@ -77,7 +77,8 @@ complete rows are stored only in the log.
 
 The Flink sink accepts insert-only input. Sources read only the retained rows
 through log scans. Updates, deletes, keyed lookups, full-row KV
-snapshots, multi-table writes, lake tiering, and historical writes are unsupported.
+snapshots, multi-table writes, lake tiering, historical writes, and Arrow record-batch
+polling (`pollRecordBatch`) are unsupported.
 Exact row-count metadata is unavailable; count queries scan retained log records.
 The key definition cannot be changed after creation. Upgrade the Coordinator and
 TabletServers before creating a deduplicating table. Existing append clients can
@@ -97,7 +98,7 @@ Bucketing is the fundamental unit of parallelism and scalability in Fluss.  A si
 When writing records into log table, Fluss will assign each record to a specific bucket based on the bucket assigning strategy. There are 3 strategies for bucket assigning in Fluss:
 1. **Sticky Bucket Strategy**: As the default strategy, randomly select a bucket and consistently write into that bucket until a record batch is full. Sets `client.writer.bucket.no-key-assigner=sticky` to the table property to enable this strategy.
 2. **Round-Robin Strategy**: Select a bucket in round-robin for each record before writing it in. Sets `client.writer.bucket.no-key-assigner=round_robin` to the table property to enable this strategy.
-3. **Hash-based Bucketing**: If `bucket.key` property is set in the table property, Fluss will determine to assign records to bucket based on the hash value of the specified bucket keys, and the property `client.writer.bucket.no-key-assigner` will be ignored. For example, setting `'bucket.key' = 'c1,c2'` will assign buckets based on the values of columns `c1` and `c2`. Different column names should be separated by commas.
+3. **Hash-based Bucketing**: If the table has a bucket key, Fluss assigns records to buckets by hashing the bucket key columns and ignores `client.writer.bucket.no-key-assigner`. Deduplicating log tables default to the non-partition columns of the deduplication key. To set an explicit bucket key, use comma-separated columns, for example `'bucket.key' = 'c1,c2'`.
 
 
 ## Data Consumption

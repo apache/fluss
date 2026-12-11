@@ -50,6 +50,7 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 
 /** Base class for Flink {@link SinkWriter} implementations in Fluss. */
@@ -74,14 +75,8 @@ public abstract class FlinkSinkWriter<InputT> implements SinkWriter<InputT> {
     private transient Counter numRecordsOutErrorsCounter;
     private volatile Throwable asyncWriterException;
 
-    public FlinkSinkWriter(
-            TablePath tablePath,
-            Configuration flussConfig,
-            RowType tableRowType,
-            MailboxExecutor mailboxExecutor,
-            FlussSerializationSchema<InputT> serializationSchema) {
-        this(tablePath, flussConfig, tableRowType, null, mailboxExecutor, serializationSchema);
-    }
+    private final boolean ignoreDelete;
+    @Nullable private final List<String> declaredDeduplicationKeys;
 
     public FlinkSinkWriter(
             TablePath tablePath,
@@ -89,13 +84,17 @@ public abstract class FlinkSinkWriter<InputT> implements SinkWriter<InputT> {
             RowType tableRowType,
             @Nullable int[] targetColumns,
             MailboxExecutor mailboxExecutor,
-            FlussSerializationSchema<InputT> serializationSchema) {
+            FlussSerializationSchema<InputT> serializationSchema,
+            boolean ignoreDelete,
+            @Nullable List<String> declaredDeduplicationKeys) {
         this.tablePath = tablePath;
         this.flussConfig = flussConfig;
         this.targetColumnIndexes = targetColumns;
         this.tableRowType = tableRowType;
         this.mailboxExecutor = mailboxExecutor;
         this.serializationSchema = serializationSchema;
+        this.ignoreDelete = ignoreDelete;
+        this.declaredDeduplicationKeys = declaredDeduplicationKeys;
     }
 
     public void initialize(SinkWriterMetricGroup metricGroup) {
@@ -208,21 +207,14 @@ public abstract class FlinkSinkWriter<InputT> implements SinkWriter<InputT> {
     }
 
     private void sanityCheck(TableInfo flussTableInfo) {
-        if (flussTableInfo.hasDeduplicationKey()
-                && Boolean.parseBoolean(flussConfig.toMap().get("sink.ignore-delete"))) {
+        if (flussTableInfo.hasDeduplicationKey() && ignoreDelete) {
             throw new ValidationException(
                     "Deduplicating log tables require insert-only input and reject sink.ignore-delete.");
         }
-        String declared = flussConfig.toMap().get("deduplication.key");
-        if (declared != null) {
-            java.util.List<String> keys =
-                    java.util.Arrays.stream(declared.split(",", -1))
-                            .map(String::trim)
-                            .collect(java.util.stream.Collectors.toList());
-            if (!keys.equals(flussTableInfo.getDeduplicationKeys())) {
-                throw new ValidationException(
-                        "Deduplication key does not match the authoritative Fluss table.");
-            }
+        if (declaredDeduplicationKeys != null
+                && !declaredDeduplicationKeys.equals(flussTableInfo.getDeduplicationKeys())) {
+            throw new ValidationException(
+                    "Deduplication key does not match the authoritative Fluss table.");
         }
 
         // when it's UpsertSinkWriter, it means it has primary key got from Flink's metadata

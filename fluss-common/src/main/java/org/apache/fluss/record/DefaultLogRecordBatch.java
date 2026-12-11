@@ -352,11 +352,15 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
      * payload. Drops statistics because they describe the original, unfiltered rows. The source
      * payload must remain readable until the synchronous WAL append finishes.
      */
+    @Internal
     public MemoryLogRecords withChangeTypeVector(byte[] changeTypes) {
         checkArgument(isAppendOnly(), "Expected an append-only Arrow batch");
         validateSupportedMagic(magic);
         int recordCount = getRecordCount();
         checkArgument(recordCount > 0, "Expected a non-empty Arrow batch");
+        checkArgument(
+                lastLogOffset() - baseLogOffset() == (long) recordCount - 1,
+                "Expected dense offset delta matching record count");
         checkArgument(
                 changeTypes != null && changeTypes.length == recordCount,
                 "Expected one change-type entry per record");
@@ -365,6 +369,9 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
         }
         int headerSize = recordBatchHeaderSize(magic);
         int oldRecordsOffset = recordsDataOffset();
+        checkArgument(
+                oldRecordsOffset >= headerSize && oldRecordsOffset <= sizeInBytes(),
+                "Invalid records data offset");
         int arrowPayloadLength = sizeInBytes() - oldRecordsOffset;
         byte[] prefix = new byte[Math.addExact(headerSize, changeTypes.length)];
         segment.get(position, prefix, 0, headerSize);
@@ -386,6 +393,7 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
     }
 
     /** Creates a header-only batch that preserves writer state and occupies one log offset. */
+    @Internal
     public static MemoryLogRecords emptyControlBatch(
             byte magic, short schemaId, long writerId, int batchSequence) {
         validateSupportedMagic(magic);
@@ -708,6 +716,9 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
             int statisticsLength = segment.getInt(position + statisticsLengthOffset(magic));
             if (statisticsLength == 0) {
                 return Optional.empty();
+            }
+            if (statisticsLength > 0 && batchSegments != null) {
+                return contiguousBatch().parseStatistics(context);
             }
 
             RowType rowType = context.getRowType(schemaId());

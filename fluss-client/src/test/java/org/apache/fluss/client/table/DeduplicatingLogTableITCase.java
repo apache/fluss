@@ -23,9 +23,12 @@ import org.apache.fluss.client.admin.ClientToServerITCaseBase;
 import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.metrics.TestingWriterMetricGroup;
 import org.apache.fluss.client.table.scanner.log.LogScanner;
+import org.apache.fluss.client.table.scanner.log.LogScannerImpl;
 import org.apache.fluss.client.table.scanner.log.ScanRecords;
 import org.apache.fluss.client.table.writer.AppendResult;
 import org.apache.fluss.client.table.writer.AppendWriter;
+import org.apache.fluss.client.table.writer.MultiTableWriteRecord;
+import org.apache.fluss.client.table.writer.MultiTableWriter;
 import org.apache.fluss.client.table.writer.TableAppend;
 import org.apache.fluss.client.write.WriterClient;
 import org.apache.fluss.cluster.ServerNode;
@@ -86,7 +89,7 @@ class DeduplicatingLogTableITCase extends ClientToServerITCaseBase {
     @ValueSource(booleans = {false, true})
     void testRetryPreservesAcceptedRows(boolean rejectedBeforeAppend) throws Exception {
         clientConf.set(ConfigOptions.CLIENT_WRITER_BATCH_TIMEOUT, Duration.ofSeconds(30));
-        TablePath path = TablePath.of("dedup_retry", "events_" + rejectedBeforeAppend);
+        TablePath path = tableNames.tablePath("dedup_retry", "events_" + rejectedBeforeAppend);
         Schema schema =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
@@ -212,11 +215,11 @@ class DeduplicatingLogTableITCase extends ClientToServerITCaseBase {
     @ParameterizedTest
     @EnumSource(ConfigOptions.BatchDeduplicationMode.class)
     void testClientBatchDeduplication(ConfigOptions.BatchDeduplicationMode mode) throws Exception {
-        org.apache.fluss.config.Configuration config =
-                new org.apache.fluss.config.Configuration(clientConf);
+        Configuration config = new Configuration(clientConf);
         config.set(ConfigOptions.CLIENT_WRITER_BATCH_DEDUPLICATION_MODE, mode);
         config.set(ConfigOptions.CLIENT_WRITER_BATCH_TIMEOUT, Duration.ofSeconds(30));
-        TablePath path = TablePath.of("dedup_client_modes", mode.name().toLowerCase(Locale.ROOT));
+        TablePath path =
+                tableNames.tablePath("dedup_client_modes", mode.name().toLowerCase(Locale.ROOT));
         Schema schema =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
@@ -310,6 +313,42 @@ class DeduplicatingLogTableITCase extends ClientToServerITCaseBase {
             }
             assertThat(offsets).containsExactly(3L, 5L);
             assertThat(keys).containsExactly(3, 4);
+        }
+    }
+
+    @Test
+    void testUnsupportedReadAndWriteApis() throws Exception {
+        TablePath path = tableNames.tablePath("dedup_api", "events");
+        createTable(
+                path,
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .deduplicationKey("id")
+                                        .build())
+                        .logFormat(LogFormat.ARROW)
+                        .distributedBy(1)
+                        .build(),
+                false);
+        try (Table table = conn.getTable(path);
+                LogScanner scanner = table.newScan().createLogScanner();
+                MultiTableWriter writer =
+                        conn.getMultiTable().newMultiTableWrite().createWriter()) {
+            assertThatThrownBy(() -> ((LogScannerImpl) scanner).pollRecordBatch(Duration.ZERO))
+                    .isInstanceOf(UnsupportedOperationException.class)
+                    .hasMessage(
+                            "Arrow record batch polling is not supported for deduplicating log tables.");
+            assertThatThrownBy(
+                            () ->
+                                    writer.write(
+                                                    MultiTableWriteRecord.forAppend(
+                                                            path,
+                                                            row(1),
+                                                            table.getTableInfo().getSchemaId()))
+                                            .get(30, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(UnsupportedOperationException.class)
+                    .hasRootCauseMessage("Use AppendWriter for tables with deduplication.");
         }
     }
 
@@ -423,7 +462,8 @@ class DeduplicatingLogTableITCase extends ClientToServerITCaseBase {
     @ParameterizedTest
     @EnumSource(LogFormat.class)
     void testSchemaEvolutionAndFilteredBatches(LogFormat format) throws Exception {
-        TablePath path = TablePath.of("dedup_evolution", format.name().toLowerCase(Locale.ROOT));
+        TablePath path =
+                tableNames.tablePath("dedup_evolution", format.name().toLowerCase(Locale.ROOT));
         Schema schema =
                 Schema.newBuilder().column("id", DataTypes.INT()).deduplicationKey("id").build();
         long id =
@@ -474,7 +514,8 @@ class DeduplicatingLogTableITCase extends ClientToServerITCaseBase {
     @ParameterizedTest
     @EnumSource(LogFormat.class)
     void testFirstWriteAndSnapshotRecovery(LogFormat format) throws Exception {
-        TablePath path = TablePath.of("dedup_" + format.name().toLowerCase(Locale.ROOT), "events");
+        TablePath path =
+                tableNames.tablePath("dedup_" + format.name().toLowerCase(Locale.ROOT), "events");
         Schema schema =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())

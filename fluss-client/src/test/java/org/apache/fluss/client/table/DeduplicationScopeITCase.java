@@ -31,6 +31,7 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.testutils.InternalRowListAssert;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
@@ -50,10 +51,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Deduplication scope and contention contracts through independent public writers. */
 class DeduplicationScopeITCase extends ClientToServerITCaseBase {
+    private final TestTableNames tableNames = new TestTableNames();
 
     @Test
     void testPartitionInstancesHaveIndependentKeys() throws Exception {
-        TablePath path = TablePath.of("dedup_scope", "partitioned");
+        TablePath path = tableNames.tablePath("dedup_scope", "partitioned");
         Schema schema =
                 Schema.newBuilder()
                         .column("dt", DataTypes.STRING())
@@ -130,7 +132,7 @@ class DeduplicationScopeITCase extends ClientToServerITCaseBase {
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void testBucketKeyCanEqualOrBeSubsetOfDeduplicationKey(boolean subset) throws Exception {
-        TablePath path = TablePath.of("dedup_scope", "bucket_keys_" + subset);
+        TablePath path = tableNames.tablePath("dedup_scope", "bucket_keys_" + subset);
         Schema schema =
                 Schema.newBuilder()
                         .column("tenant", DataTypes.STRING())
@@ -194,7 +196,7 @@ class DeduplicationScopeITCase extends ClientToServerITCaseBase {
 
     @Test
     void testIndependentWritersChooseOneWinner() throws Exception {
-        TablePath path = TablePath.of("dedup_scope", "concurrent");
+        TablePath path = tableNames.tablePath("dedup_scope", "concurrent");
         Schema schema =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())

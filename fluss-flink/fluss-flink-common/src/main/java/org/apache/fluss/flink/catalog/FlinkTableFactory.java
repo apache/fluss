@@ -39,6 +39,7 @@ import org.apache.flink.api.common.RuntimeExecutionMode;
 import org.apache.flink.configuration.ConfigOption;
 import org.apache.flink.configuration.ExecutionOptions;
 import org.apache.flink.configuration.ReadableConfig;
+import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.api.config.TableConfigOptions;
 import org.apache.flink.table.catalog.ObjectIdentifier;
 import org.apache.flink.table.catalog.ResolvedCatalogTable;
@@ -223,9 +224,11 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
 
         RowType rowType = (RowType) context.getPhysicalRowDataType().getLogicalType();
 
-        if (tableOptions.getOptional(FlinkConnectorOptions.DEDUPLICATION_KEY).isPresent()
+        List<String> declaredDeduplicationKeys =
+                FlinkConnectorOptionsUtils.getDeduplicationKeys(resolvedCatalogTable.getOptions());
+        if (declaredDeduplicationKeys != null
                 && tableOptions.get(FlinkConnectorOptions.SINK_IGNORE_DELETE)) {
-            throw new org.apache.flink.table.api.ValidationException(
+            throw new ValidationException(
                     "Deduplicating log tables require insert-only input; sink.ignore-delete is unsupported.");
         }
         MergeEngineType mergeEngineType =
@@ -251,6 +254,7 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
                 tableOptions.get(toFlinkOption(ConfigOptions.TABLE_MERGE_ENGINE)),
                 tableOptions.get(toFlinkOption(TABLE_DATALAKE_FORMAT)),
                 tableOptions.get(FlinkConnectorOptions.SINK_IGNORE_DELETE),
+                declaredDeduplicationKeys,
                 tableOptions.get(toFlinkOption(TABLE_DELETE_BEHAVIOR)),
                 tableOptions.get(FlinkConnectorOptions.BUCKET_NUMBER),
                 getBucketKeys(tableOptions),
@@ -330,20 +334,9 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
     private static Configuration toFlussClientConfig(
             Map<String, String> tableOptions, ReadableConfig flinkConfig) {
         Configuration flussConfig = new Configuration();
-        if (tableOptions.containsKey(FlinkConnectorOptions.SINK_IGNORE_DELETE.key())) {
-            flussConfig.setString(
-                    FlinkConnectorOptions.SINK_IGNORE_DELETE.key(),
-                    tableOptions.get(FlinkConnectorOptions.SINK_IGNORE_DELETE.key()));
-        }
         flussConfig.setString(
                 ConfigOptions.BOOTSTRAP_SERVERS.key(),
                 tableOptions.get(FlinkConnectorOptions.BOOTSTRAP_SERVERS.key()));
-
-        if (tableOptions.containsKey(FlinkConnectorOptions.DEDUPLICATION_KEY.key())) {
-            flussConfig.setString(
-                    FlinkConnectorOptions.DEDUPLICATION_KEY.key(),
-                    tableOptions.get(FlinkConnectorOptions.DEDUPLICATION_KEY.key()));
-        }
 
         tableOptions.forEach(
                 (key, value) -> {

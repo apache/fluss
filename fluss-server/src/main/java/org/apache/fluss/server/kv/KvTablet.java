@@ -952,6 +952,10 @@ public final class KvTablet {
         return inWriteLock(
                 kvLock,
                 () -> {
+                    if (isClosed) {
+                        throw new KvStorageException(
+                                "KV tablet " + tableBucket + " is already closed.");
+                    }
                     rocksDBKv.checkIfRocksDBClosed();
 
                     List<SystemKvCodec.EncodedSystemRecord> encodedSystemRecords =
@@ -1584,18 +1588,31 @@ public final class KvTablet {
                             return true;
                         });
         if (shouldClose) {
+            Throwable failure = null;
             try {
                 kvWriteProcessor.close();
-                if (closeFlushScheduler) {
+            } catch (Throwable t) {
+                failure = t;
+            }
+            if (closeFlushScheduler) {
+                try {
                     kvFlushScheduler.close();
+                } catch (Throwable t) {
+                    failure = ExceptionUtils.firstOrSuppressed(t, failure);
                 }
-                if (rocksDBKv != null) {
+            }
+            if (rocksDBKv != null) {
+                try {
                     // Close outside kvLock so active reads and async flushes can release leases.
                     rocksDBKv.close(closeMode);
+                } catch (Throwable t) {
+                    failure = ExceptionUtils.firstOrSuppressed(t, failure);
                 }
+            }
+            if (failure == null) {
                 closeCompletion.complete(null);
-            } catch (Throwable t) {
-                closeCompletion.completeExceptionally(t);
+            } else {
+                closeCompletion.completeExceptionally(failure);
             }
         }
         try {

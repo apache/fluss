@@ -25,7 +25,6 @@ import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.SchemaNotExistException;
 import org.apache.fluss.memory.MemorySegmentPool;
 import org.apache.fluss.metadata.ChangelogImage;
-import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.DeleteBehavior;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.LogFormat;
@@ -83,7 +82,6 @@ import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
 import java.nio.ByteBuffer;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -260,6 +258,10 @@ public final class KvWriteProcessor implements AutoCloseable {
         if (batch.sizeInBytes() != records.sizeInBytes() || batch.getRecordCount() <= 0) {
             throw new InvalidTableException("ProduceLog requires one complete log batch.");
         }
+        if (batch.lastLogOffset() - batch.baseLogOffset() != (long) batch.getRecordCount() - 1) {
+            throw new InvalidTableException(
+                    "ProduceLog batch lastOffsetDelta must match record count.");
+        }
         batch.ensureValid();
 
         SchemaInfo latest = schemaGetter.getLatestSchemaInfo();
@@ -400,28 +402,12 @@ public final class KvWriteProcessor implements AutoCloseable {
             KvStateAccessor stateAccessor)
             throws Exception {
         Schema input = schemaGetter.getSchema(batch.schemaId());
-        RowType inputRowType = input.getRowType();
-        List<String> stateKeys = new ArrayList<>(tableInfo.getDeduplicationKeys());
-        stateKeys.removeAll(tableInfo.getPartitionKeys());
-        boolean defaultBucketKey = tableInfo.isDefaultBucketKey();
-        KeyEncoder keyEncoder =
-                KeyEncoder.ofPrimaryKeyEncoder(
-                        inputRowType, stateKeys, tableInfo.getTableConfig(), defaultBucketKey);
-        DataLakeFormat lakeFormat = tableInfo.getTableConfig().getDataLakeFormat().orElse(null);
-        KeyEncoder bucketKeyEncoder =
-                KeyEncoder.ofBucketKeyEncoder(
-                        inputRowType,
-                        tableInfo.getBucketKeys(),
-                        tableInfo.getTableConfig(),
-                        defaultBucketKey,
-                        keyEncoder);
-        boolean reuseBucketKey = bucketKeyEncoder == keyEncoder;
-        BucketingFunction bucketing = BucketingFunction.of(lakeFormat);
-        RowPartitionGetter partitionGetter =
-                tableInfo.getPartitionKeys().isEmpty()
+        DeduplicationKeyValidator keyValidator =
+                new DeduplicationKeyValidator(tableInfo, input.getRowType());
+        PaddingRow latestRow =
+                batch.schemaId() == latest.getSchemaId()
                         ? null
-                        : new RowPartitionGetter(inputRowType, tableInfo.getPartitionKeys());
-        PaddingRow latestRow = new PaddingRow(latest.getSchema().getRowType().getFieldCount());
+                        : new PaddingRow(latest.getSchema().getRowType().getFieldCount());
         return appendWal(
                 (short) latest.getSchemaId(),
                 latest.getSchema().getRowType(),
@@ -446,23 +432,13 @@ public final class KvWriteProcessor implements AutoCloseable {
                                         record, rowCount++, batch.getRecordCount());
                                 InternalRow row = record.getRow();
                                 validateDeduplicationRow(input, row);
-                                if (partitionGetter != null
-                                        && !Objects.equals(
-                                                partitionName, partitionGetter.getPartition(row))) {
-                                    throw new InvalidTableException(
-                                            "ProduceLog row does not match its partition.");
-                                }
-                                byte[] bucketKey = bucketKeyEncoder.encodeKey(row);
-                                if (bucketing.bucketing(bucketKey, bucketCount)
-                                        != tableBucket.getBucket()) {
-                                    throw new InvalidTableException(
-                                            "ProduceLog row does not match its bucket.");
-                                }
                                 KvPreWriteBuffer.Key key =
                                         stateAccessor.encodeKey(
-                                                reuseBucketKey
-                                                        ? bucketKey
-                                                        : keyEncoder.encodeKey(row),
+                                                keyValidator.validateRoutingAndEncodeKey(
+                                                        row,
+                                                        partitionName,
+                                                        bucketCount,
+                                                        tableBucket.getBucket()),
                                                 null);
                                 offset =
                                         appendDeduplicatedRow(
@@ -832,7 +808,7 @@ public final class KvWriteProcessor implements AutoCloseable {
             KvPreWriteBuffer.Key key,
             InternalRow row,
             WalBuilder walBuilder,
-            PaddingRow latestSchemaRow,
+            @Nullable PaddingRow latestSchemaRow,
             long logOffset,
             byte[] marker,
             KvStateAccessor stateAccessor)
@@ -840,7 +816,8 @@ public final class KvWriteProcessor implements AutoCloseable {
         if (stateAccessor.lookupLocal(key).isPresent()) {
             return logOffset;
         }
-        walBuilder.append(ChangeType.INSERT, latestSchemaRow.replaceRow(row));
+        walBuilder.append(
+                ChangeType.INSERT, latestSchemaRow == null ? row : latestSchemaRow.replaceRow(row));
         stateAccessor.insert(key, marker, logOffset);
         return logOffset + 1;
     }
@@ -964,28 +941,22 @@ public final class KvWriteProcessor implements AutoCloseable {
         }
     }
 
-    /** Reads only the key buffers, with row access at target-schema field indices. */
-    private static final class ArrowDeduplicationContext implements AutoCloseable {
-        private final int schemaId;
-        private final LogRecordReadContext readContext;
+    /** Validates routing and encodes the bucket-local key in the supplied schema coordinates. */
+    private static final class DeduplicationKeyValidator {
         private final KeyEncoder keyEncoder;
         private final KeyEncoder bucketKeyEncoder;
-        private final boolean reuseBucketKey;
         private final BucketingFunction bucketingFunction;
         @Nullable private final RowPartitionGetter partitionGetter;
-        private final int[] dedupKeyIndexes;
-        private final String[] dedupKeyNames;
 
-        private ArrowDeduplicationContext(TableInfo tableInfo, SchemaGetter schemaGetter) {
-            this.schemaId = tableInfo.getSchemaId();
-            RowType rowType = tableInfo.getRowType();
+        private DeduplicationKeyValidator(TableInfo tableInfo, RowType rowType) {
             List<String> partitionKeys = tableInfo.getPartitionKeys();
-            List<String> stateKeys = new ArrayList<>(tableInfo.getDeduplicationKeys());
-            stateKeys.removeAll(partitionKeys);
             boolean defaultBucketKey = tableInfo.isDefaultBucketKey();
             this.keyEncoder =
                     KeyEncoder.ofPrimaryKeyEncoder(
-                            rowType, stateKeys, tableInfo.getTableConfig(), defaultBucketKey);
+                            rowType,
+                            tableInfo.getPhysicalDeduplicationKeys(),
+                            tableInfo.getTableConfig(),
+                            defaultBucketKey);
             this.bucketKeyEncoder =
                     KeyEncoder.ofBucketKeyEncoder(
                             rowType,
@@ -993,12 +964,39 @@ public final class KvWriteProcessor implements AutoCloseable {
                             tableInfo.getTableConfig(),
                             defaultBucketKey,
                             keyEncoder);
-            this.reuseBucketKey = bucketKeyEncoder == keyEncoder;
             this.bucketingFunction =
                     BucketingFunction.of(
                             tableInfo.getTableConfig().getDataLakeFormat().orElse(null));
             this.partitionGetter =
                     partitionKeys.isEmpty() ? null : new RowPartitionGetter(rowType, partitionKeys);
+        }
+
+        private byte[] validateRoutingAndEncodeKey(
+                InternalRow row, String partitionName, int bucketCount, int bucketId) {
+            if (partitionGetter != null
+                    && !Objects.equals(partitionName, partitionGetter.getPartition(row))) {
+                throw new InvalidTableException("ProduceLog row does not match its partition.");
+            }
+            byte[] bucketKey = bucketKeyEncoder.encodeKey(row);
+            if (bucketingFunction.bucketing(bucketKey, bucketCount) != bucketId) {
+                throw new InvalidTableException("ProduceLog row does not match its bucket.");
+            }
+            return bucketKeyEncoder == keyEncoder ? bucketKey : keyEncoder.encodeKey(row);
+        }
+    }
+
+    /** Reads only the key buffers, with row access at target-schema field indices. */
+    private static final class ArrowDeduplicationContext implements AutoCloseable {
+        private final int schemaId;
+        private final LogRecordReadContext readContext;
+        private final DeduplicationKeyValidator keyValidator;
+        private final int[] dedupKeyIndexes;
+        private final String[] dedupKeyNames;
+
+        private ArrowDeduplicationContext(TableInfo tableInfo, SchemaGetter schemaGetter) {
+            this.schemaId = tableInfo.getSchemaId();
+            RowType rowType = tableInfo.getRowType();
+            this.keyValidator = new DeduplicationKeyValidator(tableInfo, rowType);
             this.dedupKeyNames = tableInfo.getDeduplicationKeys().toArray(new String[0]);
             this.dedupKeyIndexes =
                     tableInfo.getDeduplicationKeys().stream()
@@ -1022,15 +1020,8 @@ public final class KvWriteProcessor implements AutoCloseable {
                             "Column must not be null: " + dedupKeyNames[index]);
                 }
             }
-            if (partitionGetter != null
-                    && !Objects.equals(partitionName, partitionGetter.getPartition(row))) {
-                throw new InvalidTableException("ProduceLog row does not match its partition.");
-            }
-            byte[] bucketKey = bucketKeyEncoder.encodeKey(row);
-            if (bucketingFunction.bucketing(bucketKey, bucketCount) != bucketId) {
-                throw new InvalidTableException("ProduceLog row does not match its bucket.");
-            }
-            return reuseBucketKey ? bucketKey : keyEncoder.encodeKey(row);
+            return keyValidator.validateRoutingAndEncodeKey(
+                    row, partitionName, bucketCount, bucketId);
         }
 
         @Override

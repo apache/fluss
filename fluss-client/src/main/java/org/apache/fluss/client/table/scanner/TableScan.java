@@ -240,9 +240,15 @@ public class TableScan implements Scan {
                 conn.getMetadataUpdater(),
                 projectedColumns,
                 limit,
-                tableInfo.hasPrimaryKey()
-                        ? null
-                        : () -> new TableScan(conn, tableInfo, schemaGetter).createLogScanner());
+                tableInfo.hasDeduplicationKey() ? this::createRetainedTailScanner : null);
+    }
+
+    private LogScanner createRetainedTailScanner() {
+        Scan scan = new TableScan(conn, tableInfo, schemaGetter);
+        if (projectedColumns != null) {
+            scan = scan.project(projectedColumns.length == 0 ? new int[] {0} : projectedColumns);
+        }
+        return scan.createLogScanner();
     }
 
     private void checkNoVariantProjection() {

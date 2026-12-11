@@ -1093,7 +1093,7 @@ public final class Schema implements Serializable {
                 duplicateColumns.isEmpty(),
                 "%s constraint %s must not contain duplicate columns. Found: %s",
                 keyKind,
-                primaryKey != null ? primaryKey : keyColumnNames,
+                primaryKey != null ? primaryKey : deduplicationKey,
                 duplicateColumns);
         checkState(
                 allFields.containsAll(keyColumnNames),

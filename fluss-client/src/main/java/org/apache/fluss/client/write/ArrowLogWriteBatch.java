@@ -18,10 +18,12 @@
 package org.apache.fluss.client.write;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.config.ConfigOptions.BatchDeduplicationMode;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.memory.AbstractPagedOutputView;
 import org.apache.fluss.memory.MemorySegment;
+import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.record.ChangeType;
@@ -38,7 +40,6 @@ import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
@@ -56,6 +57,8 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
 @NotThreadSafe
 @Internal
 public class ArrowLogWriteBatch extends WriteBatch {
+    @VisibleForTesting static final int MAX_DEDUPLICATED_CALLBACKS = 65_536;
+
     private final MemoryLogRecordsArrowBuilder recordsBuilder;
     private final AbstractPagedOutputView outputView;
     private final BatchDeduplicationMode deduplicationMode;
@@ -111,7 +114,10 @@ public class ArrowLogWriteBatch extends WriteBatch {
         checkArgument(writeRecord.getKey() == null, "key must be null for log record");
         checkNotNull(row, "row must not be null for log record");
         checkNotNull(callback, "write callback must be not null");
-        if (recordsBuilder.isClosed() || recordsBuilder.isFull()) {
+        if (recordsBuilder.isClosed()
+                || recordsBuilder.isFull()
+                || (deduplicationMode != BatchDeduplicationMode.NONE
+                        && callbacks.size() >= MAX_DEDUPLICATED_CALLBACKS)) {
             return false;
         } else {
             if (deduplicationMode == BatchDeduplicationMode.NONE) {
@@ -125,18 +131,7 @@ public class ArrowLogWriteBatch extends WriteBatch {
     }
 
     private void appendDistinct(WriteRecord writeRecord, InternalRow row) throws Exception {
-        if (keyEncoder == null) {
-            TableInfo table = writeRecord.getTableInfo();
-            List<String> keyColumns = new ArrayList<>(table.getDeduplicationKeys());
-            keyColumns.removeAll(table.getPartitionKeys());
-            keyEncoder =
-                    KeyEncoder.ofPrimaryKeyEncoder(
-                            table.getRowType(),
-                            keyColumns,
-                            table.getTableConfig(),
-                            table.isDefaultBucketKey());
-        }
-        byte[] key = keyEncoder.encodeKey(row);
+        byte[] key = encodeDeduplicationKey(writeRecord, row);
         if (deduplicationMode == BatchDeduplicationMode.ADJACENT) {
             if (Arrays.equals(previousKey, key)) {
                 return;
@@ -154,6 +149,25 @@ public class ArrowLogWriteBatch extends WriteBatch {
             appendRow(row);
             seenKeys.add(wrapped);
         }
+    }
+
+    private byte[] encodeDeduplicationKey(WriteRecord writeRecord, InternalRow row) {
+        TableInfo table = writeRecord.getTableInfo();
+        byte[] bucketKey = writeRecord.getBucketKey();
+        if (bucketKey != null
+                && table.isDefaultBucketKey()
+                && table.getTableConfig().getDataLakeFormat().orElse(null) != DataLakeFormat.HUDI) {
+            return bucketKey;
+        }
+        if (keyEncoder == null) {
+            keyEncoder =
+                    KeyEncoder.ofPrimaryKeyEncoder(
+                            table.getRowType(),
+                            table.getPhysicalDeduplicationKeys(),
+                            table.getTableConfig(),
+                            table.isDefaultBucketKey());
+        }
+        return keyEncoder.encodeKey(row);
     }
 
     private void appendRow(InternalRow row) throws Exception {

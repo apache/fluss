@@ -17,6 +17,7 @@
 
 package org.apache.fluss.metadata;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.annotation.PublicStable;
 import org.apache.fluss.config.ConfigOption;
@@ -171,9 +172,10 @@ public final class TableDescriptor implements Serializable {
         if (schema.getPrimaryKey().isPresent()) {
             return getBucketKeys().equals(defaultBucketKeyOfPrimaryKeyTable(schema, partitionKeys));
         } else if (schema.getDeduplicationKey().isPresent()) {
-            List<String> physicalKeys = new ArrayList<>(schema.getDeduplicationKeyColumnNames());
-            physicalKeys.removeAll(partitionKeys);
-            return getBucketKeys().equals(physicalKeys);
+            return getBucketKeys()
+                    .equals(
+                            physicalKeyColumns(
+                                    schema.getDeduplicationKeyColumnNames(), partitionKeys));
         } else {
             return getBucketKeys().isEmpty();
         }
@@ -191,6 +193,12 @@ public final class TableDescriptor implements Serializable {
     /** Check if the table has primary key or not. */
     public boolean hasPrimaryKey() {
         return schema.getPrimaryKey().isPresent();
+    }
+
+    /** Returns whether this table maintains bucket-local KV state. */
+    @Internal
+    public boolean hasKvState() {
+        return hasPrimaryKey() || schema.getDeduplicationKey().isPresent();
     }
 
     /**
@@ -461,8 +469,7 @@ public final class TableDescriptor implements Serializable {
                 "Partition columns %s must be included in deduplication key %s.",
                 partitionKeys,
                 keyColumns);
-        List<String> physicalKeys = new ArrayList<>(keyColumns);
-        physicalKeys.removeAll(partitionKeys);
+        List<String> physicalKeys = physicalKeyColumns(keyColumns, partitionKeys);
         checkArgument(
                 !physicalKeys.isEmpty(),
                 "Deduplication key must contain at least one non-partition column.");
@@ -478,6 +485,12 @@ public final class TableDescriptor implements Serializable {
         return new TableDistribution(
                 distribution == null ? null : distribution.getBucketCount().orElse(null),
                 bucketKeys);
+    }
+
+    private static List<String> physicalKeyColumns(List<String> keys, List<String> partitionKeys) {
+        List<String> physicalKeys = new ArrayList<>(keys);
+        physicalKeys.removeAll(partitionKeys);
+        return physicalKeys;
     }
 
     // ----------------------------------------------------------------------------------------

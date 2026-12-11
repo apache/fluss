@@ -29,22 +29,28 @@ import org.apache.fluss.flink.source.FlinkTableSource;
 import org.apache.fluss.flink.source.lookup.FlinkAsyncLookupFunction;
 import org.apache.fluss.flink.source.lookup.FlinkFullCacheLookupFunction;
 import org.apache.fluss.flink.source.lookup.FlinkLookupFunction;
+import org.apache.fluss.lake.source.TestingLakeSource;
+import org.apache.fluss.lake.values.TestingValuesLakeStorage;
 import org.apache.fluss.metadata.DataLakeFormat;
+import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.testutils.common.MultiVersionTest;
 
 import org.apache.flink.api.common.RuntimeExecutionMode;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.ExecutionOptions;
 import org.apache.flink.table.api.DataTypes;
+import org.apache.flink.table.api.EnvironmentSettings;
 import org.apache.flink.table.api.Schema;
 import org.apache.flink.table.api.TableException;
 import org.apache.flink.table.api.ValidationException;
+import org.apache.flink.table.api.internal.TableEnvironmentImpl;
 import org.apache.flink.table.catalog.Column;
 import org.apache.flink.table.catalog.CommonCatalogOptions;
 import org.apache.flink.table.catalog.ObjectIdentifier;
 import org.apache.flink.table.catalog.ResolvedCatalogTable;
 import org.apache.flink.table.catalog.ResolvedSchema;
 import org.apache.flink.table.catalog.UniqueConstraint;
+import org.apache.flink.table.connector.ChangelogMode;
 import org.apache.flink.table.connector.sink.DynamicTableSink;
 import org.apache.flink.table.connector.source.DynamicTableSource;
 import org.apache.flink.table.connector.source.LookupTableSource;
@@ -53,9 +59,11 @@ import org.apache.flink.table.connector.source.SourceProvider;
 import org.apache.flink.table.connector.source.lookup.AsyncLookupFunctionProvider;
 import org.apache.flink.table.connector.source.lookup.LookupFunctionProvider;
 import org.apache.flink.table.connector.source.lookup.cache.DefaultLookupCache;
+import org.apache.flink.table.expressions.AggregateExpression;
 import org.apache.flink.table.factories.Factory;
 import org.apache.flink.table.factories.FactoryUtil;
 import org.apache.flink.table.functions.AsyncLookupFunction;
+import org.apache.flink.table.functions.FunctionDefinition;
 import org.apache.flink.table.functions.LookupFunction;
 import org.apache.flink.table.runtime.connector.source.LookupRuntimeProviderContext;
 import org.junit.jupiter.api.Test;
@@ -63,6 +71,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -109,14 +118,100 @@ abstract class FlinkTableFactoryTest {
         options.put("table.deduplication.ttl", "24 h");
         options.put(FlinkConnectorOptions.BUCKET_NUMBER.key(), "1");
         FlinkTableSink sink = (FlinkTableSink) createTableSink(schema, options);
-        assertThat(
-                        sink.getChangelogMode(
-                                org.apache.flink.table.connector.ChangelogMode.insertOnly()))
-                .isEqualTo(org.apache.flink.table.connector.ChangelogMode.insertOnly());
+        assertThat(sink.getChangelogMode(ChangelogMode.insertOnly()))
+                .isEqualTo(ChangelogMode.insertOnly());
         options.put(FlinkConnectorOptions.SINK_IGNORE_DELETE.key(), "true");
         assertThatThrownBy(() -> createTableSink(schema, options))
                 .isInstanceOf(ValidationException.class)
                 .hasMessageContaining("insert-only");
+    }
+
+    @Test
+    void testCountPushdownUsesOnlyDeclaredTableMetadata() throws Exception {
+        ClassLoader plannerLoader =
+                TableEnvironmentImpl.create(EnvironmentSettings.inBatchMode())
+                        .getPlanner()
+                        .getClass()
+                        .getClassLoader();
+        FunctionDefinition count =
+                Class.forName(
+                                "org.apache.flink.table.planner.functions.aggfunctions.Count1AggFunction",
+                                true,
+                                plannerLoader)
+                        .asSubclass(FunctionDefinition.class)
+                        .getConstructor()
+                        .newInstance();
+        AggregateExpression aggregate =
+                new AggregateExpression(
+                        count,
+                        Collections.emptyList(),
+                        null,
+                        DataTypes.BIGINT(),
+                        false,
+                        false,
+                        false);
+        Configuration batch = new Configuration();
+        batch.set(ExecutionOptions.RUNTIME_MODE, RuntimeExecutionMode.BATCH);
+        ResolvedSchema schema =
+                ResolvedSchema.of(Column.physical("id", DataTypes.BIGINT().notNull()));
+        Map<String, String> options = getBasicOptions();
+        options.put(BOOTSTRAP_SERVERS.key(), "");
+        FlinkTableSource ordinary =
+                (FlinkTableSource)
+                        createTableSource(
+                                OBJECT_IDENTIFIER, schema, options, Collections.emptyMap(), batch);
+        assertThat(
+                        ordinary.applyAggregates(
+                                Collections.emptyList(),
+                                Collections.singletonList(aggregate),
+                                DataTypes.ROW(DataTypes.BIGINT())))
+                .isTrue();
+
+        options.put(FlinkConnectorOptions.DEDUPLICATION_KEY.key(), "id");
+        FlinkTableSource deduplicating =
+                (FlinkTableSource)
+                        createTableSource(
+                                OBJECT_IDENTIFIER, schema, options, Collections.emptyMap(), batch);
+        assertThat(
+                        deduplicating.applyAggregates(
+                                Collections.emptyList(),
+                                Collections.singletonList(aggregate),
+                                DataTypes.ROW(DataTypes.BIGINT())))
+                .isFalse();
+    }
+
+    @Test
+    void testEmptyProjectionReadsOnePhysicalLakeColumn() throws Exception {
+        ObjectIdentifier identifier = ObjectIdentifier.of("catalog", "test_db", "empty_projection");
+        TablePath path = TablePath.of(identifier.getDatabaseName(), identifier.getObjectName());
+        List<int[][]> projections = new ArrayList<>();
+        TestingLakeSource lakeSource =
+                new TestingLakeSource() {
+                    @Override
+                    public void withProject(int[][] project) {
+                        projections.add(project);
+                    }
+                };
+        try (AutoCloseable registration =
+                TestingValuesLakeStorage.registerSource(path, lakeSource)) {
+            Map<String, String> options = getBasicOptions();
+            options.put(ConfigOptions.TABLE_DATALAKE_ENABLED.key(), "true");
+            options.put(ConfigOptions.TABLE_DATALAKE_FORMAT.key(), "lance");
+            ResolvedSchema schema = ResolvedSchema.of(Column.physical("id", DataTypes.BIGINT()));
+            FlinkTableSource source =
+                    (FlinkTableSource)
+                            createTableSource(
+                                    identifier,
+                                    schema,
+                                    options,
+                                    Collections.emptyMap(),
+                                    new Configuration());
+            source.applyProjection(new int[0][], DataTypes.ROW());
+            assertThat(projections)
+                    .singleElement()
+                    .satisfies(
+                            projection -> assertThat(projection).isDeepEqualTo(new int[][] {{0}}));
+        }
     }
 
     @Test

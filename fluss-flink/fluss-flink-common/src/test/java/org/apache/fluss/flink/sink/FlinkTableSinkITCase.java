@@ -162,7 +162,7 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
                 true);
         assertResultsIgnoreOrder(
                 tBatchEnv.executeSql("select count(*) from dedup_events").collect(),
-                java.util.Collections.singletonList("+I[3]"),
+                Collections.singletonList("+I[3]"),
                 true);
         try (CloseableIterator<Row> rows =
                 tBatchEnv.executeSql("select * from dedup_events limit 1").collect()) {
@@ -172,7 +172,7 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
         }
         assertResultsIgnoreOrder(
                 tBatchEnv.executeSql("select 1 from dedup_events limit 1").collect(),
-                java.util.Collections.singletonList("+I[1]"),
+                Collections.singletonList("+I[1]"),
                 true);
     }
 
@@ -666,16 +666,8 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
         org.apache.flink.table.api.Table changeLogTable =
                 tEnv.fromChangelogStream(
                         env.fromElements(
-                                        Row.ofKind(
-                                                org.apache.flink.types.RowKind.INSERT,
-                                                1,
-                                                333L,
-                                                "c11"),
-                                        Row.ofKind(
-                                                org.apache.flink.types.RowKind.DELETE,
-                                                1,
-                                                333L,
-                                                "c11"))
+                                        Row.ofKind(RowKind.INSERT, 1, 333L, "c11"),
+                                        Row.ofKind(RowKind.DELETE, 1, 333L, "c11"))
                                 .returns(Types.ROW(Types.INT, Types.LONG, Types.STRING)));
         tEnv.createTemporaryView("changeLog", changeLogTable);
 

@@ -34,6 +34,7 @@ import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
@@ -50,6 +51,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** Permanent key state survives expiration of the accepted log record. */
 class DeduplicationRetentionITCase {
+    private final TestTableNames tableNames = new TestTableNames();
+
     @RegisterExtension
     static final FlussClusterExtension CLUSTER =
             FlussClusterExtension.builder()
@@ -66,7 +69,7 @@ class DeduplicationRetentionITCase {
 
     @Test
     void testLogCleanupWaitsForSnapshotAndKeepsKeysAfterFailover() throws Exception {
-        TablePath path = TablePath.of("dedup_retention", "events");
+        TablePath path = tableNames.tablePath("dedup_retention", "events");
         try (Connection conn = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
                 Admin admin = conn.getAdmin()) {
             admin.createDatabase(path.getDatabaseName(), DatabaseDescriptor.EMPTY, false).get();

@@ -23,6 +23,7 @@ import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.metadata.DataLakeFormat;
+import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
@@ -38,6 +39,7 @@ import org.apache.fluss.metrics.registry.NOPMetricRegistry;
 import org.apache.fluss.record.KvRecord;
 import org.apache.fluss.record.KvRecordBatch;
 import org.apache.fluss.record.KvRecordTestUtils;
+import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.record.TestData;
 import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.BinaryString;
@@ -99,9 +101,11 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
+import static org.apache.fluss.record.LogRecordBatch.CURRENT_LOG_MAGIC_VALUE;
 import static org.apache.fluss.record.TestData.DATA1_SCHEMA_PK;
 import static org.apache.fluss.record.TestData.DATA2_SCHEMA;
 import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
+import static org.apache.fluss.testutils.DataTestUtils.createRecordsWithoutBaseLogOffset;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -192,6 +196,118 @@ final class KvManagerTest {
         if (localDiskManager != null) {
             localDiskManager.close();
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testRecoverDeduplicatingArrowWal(boolean partitionedAndEvolved) throws Exception {
+        Schema.Builder schemaBuilder = Schema.newBuilder();
+        if (partitionedAndEvolved) {
+            schemaBuilder.column("pt", DataTypes.STRING());
+        }
+        Schema sourceSchema =
+                schemaBuilder
+                        .column(
+                                "payload",
+                                partitionedAndEvolved ? DataTypes.STRING() : DataTypes.VARIANT())
+                        .column("key_id", DataTypes.INT())
+                        .deduplicationKey(
+                                partitionedAndEvolved
+                                        ? Arrays.asList("pt", "key_id")
+                                        : Collections.singletonList("key_id"))
+                        .build();
+        Schema targetSchema =
+                partitionedAndEvolved
+                        ? Schema.newBuilder()
+                                .fromSchema(sourceSchema)
+                                .column("extra", DataTypes.INT())
+                                .build()
+                        : sourceSchema;
+        int targetSchemaId = partitionedAndEvolved ? schemaId + 1 : schemaId;
+        TablePath path = TablePath.of("db1", "dedup_wal_recovery_" + partitionedAndEvolved);
+        String partitionName = partitionedAndEvolved ? "p1" : null;
+        TableBucket bucket = new TableBucket(15003L, partitionedAndEvolved ? 12L : null, 0);
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(targetSchema)
+                        .kvFormat(partitionedAndEvolved ? KvFormat.COMPACTED : KvFormat.INDEXED)
+                        .partitionedBy(
+                                partitionedAndEvolved
+                                        ? Collections.singletonList("pt")
+                                        : Collections.emptyList())
+                        .distributedBy(1)
+                        .build();
+        zkClient.registerSchema(path, sourceSchema, schemaId);
+        if (partitionedAndEvolved) {
+            zkClient.registerSchema(path, targetSchema, targetSchemaId);
+        }
+        zkClient.registerTable(
+                path,
+                new TableRegistration(
+                        bucket.getTableId(),
+                        null,
+                        descriptor.getPartitionKeys(),
+                        descriptor.getTableDistribution().get(),
+                        descriptor.getProperties(),
+                        Collections.emptyMap(),
+                        null,
+                        0L,
+                        0L),
+                false);
+        TestingSchemaGetter getter = new TestingSchemaGetter(schemaId, sourceSchema);
+        getter.updateLatestSchemaInfo(new SchemaInfo(targetSchema, targetSchemaId));
+        TableInfo table = KvManager.getTableInfo(zkClient, path);
+        PhysicalTablePath physicalPath = PhysicalTablePath.of(path, partitionName);
+        LogTablet log =
+                logManager.getOrCreateLog(tempDir, physicalPath, bucket, LogFormat.ARROW, 1, true);
+        Object[] row =
+                partitionedAndEvolved
+                        ? new Object[] {partitionName, "payload", 42}
+                        : new Object[] {null, 42};
+        MemoryLogRecords batch =
+                createRecordsWithoutBaseLogOffset(
+                        sourceSchema.getRowType(),
+                        schemaId,
+                        0L,
+                        0L,
+                        CURRENT_LOG_MAGIC_VALUE,
+                        Collections.singletonList(row),
+                        LogFormat.ARROW,
+                        true);
+        log.appendAsLeader(batch);
+        log.updateHighWatermark(1L);
+        KvTablet tablet = kvManager.getOrCreateKv(physicalPath, bucket, log, table, getter, null);
+        try (RemoteLogFetcher remoteFetcher =
+                new RemoteLogFetcher(null, bucket, log.getLogDir(), 1, 1)) {
+            new KvRecoverHelper(
+                            tablet,
+                            log,
+                            0L,
+                            null,
+                            null,
+                            new KvRecoverHelper.KvRecoverContext(path, zkClient, 1024 * 1024),
+                            table.getTableConfig(),
+                            getter,
+                            remoteFetcher,
+                            false)
+                    .recover();
+        }
+
+        KeyEncoder keyEncoder =
+                KeyEncoder.ofPrimaryKeyEncoder(
+                        targetSchema.getRowType(),
+                        Collections.singletonList("key_id"),
+                        table.getTableConfig(),
+                        true);
+        GenericRow targetRow =
+                partitionedAndEvolved
+                        ? GenericRow.of(
+                                BinaryString.fromString(partitionName),
+                                BinaryString.fromString("payload"),
+                                42,
+                                null)
+                        : GenericRow.of(null, 42);
+        assertThat(tablet.getRocksDBKv().get(keyEncoder.encodeKey(targetRow))).isNotNull();
     }
 
     @ParameterizedTest

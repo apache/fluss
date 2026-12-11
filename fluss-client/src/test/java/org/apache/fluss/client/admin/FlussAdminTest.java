@@ -39,6 +39,8 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.predicate.PredicateBuilder;
 import org.apache.fluss.rpc.messages.ApiMessage;
 import org.apache.fluss.rpc.messages.CommitConsumerOffsetsResponse;
+import org.apache.fluss.rpc.messages.CreateTableRequest;
+import org.apache.fluss.rpc.messages.CreateTableResponse;
 import org.apache.fluss.rpc.messages.DeleteConsumerGroupsResponse;
 import org.apache.fluss.rpc.messages.DeleteConsumerOffsetsResponse;
 import org.apache.fluss.rpc.messages.DescribeClusterResponse;
@@ -178,15 +180,13 @@ class FlussAdminTest {
                     public CompletableFuture<ApiMessage> sendRequest(
                             ServerNode node, ApiKeys api, ApiMessage raw) {
                         assertThat(api).isEqualTo(ApiKeys.CREATE_TABLE);
-                        org.apache.fluss.rpc.messages.CreateTableRequest request =
-                                (org.apache.fluss.rpc.messages.CreateTableRequest) raw;
+                        CreateTableRequest request = (CreateTableRequest) raw;
                         assertThat(
                                         TableDescriptor.fromJsonBytes(request.getTableJson())
                                                 .getSchema()
                                                 .getDeduplicationKeyColumnNames())
                                 .containsExactly("id");
-                        return CompletableFuture.completedFuture(
-                                new org.apache.fluss.rpc.messages.CreateTableResponse());
+                        return CompletableFuture.completedFuture(new CreateTableResponse());
                     }
                 };
         MetadataUpdater updater =

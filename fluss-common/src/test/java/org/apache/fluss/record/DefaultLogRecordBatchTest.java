@@ -17,11 +17,13 @@
 
 package org.apache.fluss.record;
 
+import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.memory.UnmanagedPagedOutputView;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.SchemaInfo;
+import org.apache.fluss.record.bytesview.MemorySegmentBytesView;
 import org.apache.fluss.row.TestInternalRowGenerator;
 import org.apache.fluss.row.indexed.IndexedRow;
 import org.apache.fluss.testutils.DataTestUtils;
@@ -33,6 +35,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 
@@ -40,6 +43,7 @@ import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V0;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V1;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V2;
 import static org.apache.fluss.record.LogRecordBatchFormat.NO_LEADER_EPOCH;
+import static org.apache.fluss.record.LogRecordBatchFormat.lastOffsetDeltaOffset;
 import static org.apache.fluss.record.LogRecordBatchFormat.recordBatchHeaderSize;
 import static org.apache.fluss.record.LogRecordReadContext.createArrowReadContext;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -47,6 +51,64 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link DefaultLogRecordBatch}. */
 public class DefaultLogRecordBatchTest extends LogTestBase {
+
+    @Test
+    void testChangeTypeVectorRejectsNonDenseOffsets() throws Exception {
+        MemoryLogRecords records =
+                DataTestUtils.createRecordsWithoutBaseLogOffset(
+                        TestData.DATA1_ROW_TYPE,
+                        TestData.DEFAULT_SCHEMA_ID,
+                        0L,
+                        0L,
+                        LOG_MAGIC_VALUE_V2,
+                        TestData.DATA1,
+                        LogFormat.ARROW,
+                        true);
+        records.getMemorySegment()
+                .putInt(records.getPosition() + lastOffsetDeltaOffset(LOG_MAGIC_VALUE_V2), 0);
+        DefaultLogRecordBatch batch = (DefaultLogRecordBatch) records.batchIterator().next();
+
+        assertThatThrownBy(() -> batch.withChangeTypeVector(new byte[TestData.DATA1.size()]))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Expected dense offset delta matching record count");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testSegmentedBatchStatistics(boolean withStatistics) throws Exception {
+        MemoryLogRecords records =
+                withStatistics
+                        ? LogRecordBatchStatisticsTestUtils.createLogRecordsWithStatistics(
+                                TestData.DATA1,
+                                TestData.DATA1_ROW_TYPE,
+                                0L,
+                                TestData.DEFAULT_SCHEMA_ID)
+                        : DataTestUtils.genMemoryLogRecordsByObject(
+                                LOG_MAGIC_VALUE_V1, TestData.DATA1);
+        int headerSize = recordBatchHeaderSize(records.batchIterator().next().magic());
+        int position = records.getPosition();
+        MemorySegment segment = records.getMemorySegment();
+        byte[] header = new byte[headerSize];
+        segment.get(position, header);
+        MemoryLogRecords segmented =
+                MemoryLogRecords.pointToSingleBatch(
+                        Arrays.asList(
+                                new MemorySegmentBytesView(
+                                        MemorySegment.wrap(header), 0, headerSize),
+                                new MemorySegmentBytesView(
+                                        segment,
+                                        position + headerSize,
+                                        records.sizeInBytes() - headerSize)));
+
+        try (LogRecordReadContext context =
+                createArrowReadContext(
+                        TestData.DATA1_ROW_TYPE,
+                        TestData.DEFAULT_SCHEMA_ID,
+                        TestData.TEST_SCHEMA_GETTER)) {
+            assertThat(segmented.batchIterator().next().getStatistics(context).isPresent())
+                    .isEqualTo(withStatistics);
+        }
+    }
 
     @ParameterizedTest
     @ValueSource(bytes = {LOG_MAGIC_VALUE_V0, LOG_MAGIC_VALUE_V1, LOG_MAGIC_VALUE_V2})

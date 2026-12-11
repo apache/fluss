@@ -26,6 +26,8 @@ import org.apache.fluss.exception.DisconnectException;
 import org.apache.fluss.exception.InvalidServerTypeException;
 import org.apache.fluss.exception.RetriableAuthenticationException;
 import org.apache.fluss.exception.UnsupportedVersionException;
+import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metrics.Gauge;
 import org.apache.fluss.metrics.Metric;
 import org.apache.fluss.metrics.MetricType;
@@ -40,6 +42,7 @@ import org.apache.fluss.rpc.messages.ApiMessage;
 import org.apache.fluss.rpc.messages.ApiVersionsRequest;
 import org.apache.fluss.rpc.messages.ApiVersionsResponse;
 import org.apache.fluss.rpc.messages.CommitKvSnapshotRequest;
+import org.apache.fluss.rpc.messages.CreateTableRequest;
 import org.apache.fluss.rpc.messages.FetchLogRequest;
 import org.apache.fluss.rpc.messages.FetchLogResponse;
 import org.apache.fluss.rpc.messages.GetTableSchemaRequest;
@@ -75,6 +78,7 @@ import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.DelegatingSslContext;
 import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.SslContext;
 import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.SslContextBuilder;
 import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.SslHandshakeCompletionEvent;
+import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.utils.NetUtils;
 
 import org.junit.jupiter.api.AfterEach;
@@ -468,16 +472,13 @@ public class ServerConnectionTest {
                         null,
                         (con, ignore) -> {});
         try {
-            org.apache.fluss.rpc.messages.CreateTableRequest create =
-                    new org.apache.fluss.rpc.messages.CreateTableRequest()
+            CreateTableRequest create =
+                    new CreateTableRequest()
                             .setTableJson(
-                                    org.apache.fluss.metadata.TableDescriptor.builder()
+                                    TableDescriptor.builder()
                                             .schema(
-                                                    org.apache.fluss.metadata.Schema.newBuilder()
-                                                            .column(
-                                                                    "id",
-                                                                    org.apache.fluss.types.DataTypes
-                                                                            .INT())
+                                                    Schema.newBuilder()
+                                                            .column("id", DataTypes.INT())
                                                             .deduplicationKey("id")
                                                             .build())
                                             .distributedBy(1)

@@ -82,6 +82,7 @@ import org.apache.fluss.rpc.messages.NotifyLeaderAndIsrResponse;
 import org.apache.fluss.rpc.messages.NotifyRemoteLogOffsetsRequest;
 import org.apache.fluss.rpc.messages.NotifyRemoteLogOffsetsResponse;
 import org.apache.fluss.rpc.messages.PbFetchLogReqForTable;
+import org.apache.fluss.rpc.messages.PbProduceLogRespForBucket;
 import org.apache.fluss.rpc.messages.PbScanReqForBucket;
 import org.apache.fluss.rpc.messages.PrefixLookupRequest;
 import org.apache.fluss.rpc.messages.PrefixLookupResponse;
@@ -277,6 +278,7 @@ public final class TabletService extends RpcServiceBase
     @Override
     public CompletableFuture<ProduceLogResponse> produceLog(ProduceLogRequest request) {
         authorizeTable(WRITE, request.getTableId());
+        short apiVersion = currentSession().getApiVersion();
         long tableId = request.getTableId();
         Map<TableBucket, ProduceLogResultForBucket> routingErrors = new HashMap<>();
         collectRoutingErrors(
@@ -303,9 +305,21 @@ public final class TabletService extends RpcServiceBase
         CompletableFuture<ProduceLogResponse> response = new CompletableFuture<>();
         UserContext userContext = new UserContext(currentSession().getPrincipal());
         Consumer<List<ProduceLogResultForBucket>> responseCallback =
-                results ->
-                        response.complete(
-                                makeProduceLogResponse(withRoutingErrors(results, routingErrors)));
+                results -> {
+                    ProduceLogResponse produceLogResponse =
+                            makeProduceLogResponse(withRoutingErrors(results, routingErrors));
+                    if (apiVersion < 2) {
+                        for (PbProduceLogRespForBucket bucket :
+                                produceLogResponse.getBucketsRespsList()) {
+                            if (bucket.hasErrorCode()
+                                    && bucket.getErrorCode()
+                                            == Errors.STORAGE_BACKPRESSURE_EXCEPTION.code()) {
+                                bucket.setErrorCode(Errors.KV_STORAGE_EXCEPTION.code());
+                            }
+                        }
+                    }
+                    response.complete(produceLogResponse);
+                };
         if (hasHistoricalProduce(request)) {
             replicaManager.appendHistoricalRecordsToLog(
                     request.getTimeoutMs(),

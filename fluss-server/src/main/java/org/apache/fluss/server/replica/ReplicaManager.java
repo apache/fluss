@@ -904,7 +904,7 @@ public class ReplicaManager implements ServerReconfigurable {
             Replica replica = getReplicaOrException(putData.tableBucket());
             tableMetrics = replica.tableMetrics();
             tableMetrics.totalHistoricalPutKvRequests().inc();
-            if (!replica.isKvTable()) {
+            if (!replica.getTableInfo().hasPrimaryKey()) {
                 throw new NonPrimaryKeyTableException(
                         "Historical writes are only supported for primary key tables.");
             }
@@ -1054,7 +1054,7 @@ public class ReplicaManager implements ServerReconfigurable {
             try {
                 replica = getReplicaOrException(data.tableBucket());
                 replica.tableMetrics().totalHistoricalLookupRequests().inc();
-                if (!replica.isKvTable()) {
+                if (!replica.getTableInfo().hasPrimaryKey()) {
                     throw new NonPrimaryKeyTableException(
                             "Historical lookup is only supported for primary key tables, but "
                                     + replica.getTablePath()
@@ -1720,6 +1720,9 @@ public class ReplicaManager implements ServerReconfigurable {
                 tableMetrics.incLogBytesIn(appendInfo.validBytes());
                 tableMetrics.incLogMessageIn(appendInfo.numMessages());
             } catch (Exception e) {
+                if (e instanceof StorageBackpressureException && tableMetrics != null) {
+                    tableMetrics.incKvBackpressureRejectedRequests();
+                }
                 if (isUnexpectedException(e)) {
                     LOG.error("Error append records to local log on replica {}", tb, e);
                     // NOTE: Failed produce requests metric is not incremented for known exceptions
@@ -2635,7 +2638,7 @@ public class ReplicaManager implements ServerReconfigurable {
 
                 String remoteDataDir = getRemoteDataDir(tb, physicalTablePath, tableRegistration);
 
-                boolean isKvTable = tableInfo.hasPrimaryKey() || tableInfo.hasDeduplicationKey();
+                boolean isKvTable = tableInfo.hasKvState();
                 Optional<LogTablet> existingLogTabletOpt = logManager.getLog(tb);
                 File dataDir =
                         existingLogTabletOpt

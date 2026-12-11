@@ -35,7 +35,9 @@ import org.apache.fluss.types.DataType;
 
 import javax.annotation.Nullable;
 
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.stream.IntStream;
 
 /** The writer to write data to the log table. */
 class AppendWriterImpl extends AbstractTableWriter implements AppendWriter {
@@ -47,6 +49,8 @@ class AppendWriterImpl extends AbstractTableWriter implements AppendWriter {
     private final @Nullable CompactedRowEncoder compactedRowEncoder;
     private final FieldGetter[] fieldGetters;
     private final TableInfo tableInfo;
+    private final int[] nonNullableColumnIndexes;
+    private final String[] nonNullableColumnNames;
 
     AppendWriterImpl(TablePath tablePath, TableInfo tableInfo, WriterClient writerClient) {
         super(tablePath, tableInfo, writerClient);
@@ -65,6 +69,17 @@ class AppendWriterImpl extends AbstractTableWriter implements AppendWriter {
                 logFormat == LogFormat.COMPACTED ? new CompactedRowEncoder(fieldDataTypes) : null;
         this.fieldGetters = InternalRow.createFieldGetters(tableInfo.getRowType());
         this.tableInfo = tableInfo;
+        List<Schema.Column> columns = tableInfo.getSchema().getColumns();
+        this.nonNullableColumnIndexes =
+                tableInfo.hasDeduplicationKey()
+                        ? IntStream.range(0, columns.size())
+                                .filter(index -> !columns.get(index).getDataType().isNullable())
+                                .toArray()
+                        : new int[0];
+        this.nonNullableColumnNames =
+                IntStream.of(nonNullableColumnIndexes)
+                        .mapToObj(index -> columns.get(index).getName())
+                        .toArray(String[]::new);
     }
 
     /**
@@ -76,13 +91,10 @@ class AppendWriterImpl extends AbstractTableWriter implements AppendWriter {
     public CompletableFuture<AppendResult> append(InternalRow row) {
         checkFieldCount(row);
 
-        if (tableInfo.hasDeduplicationKey()) {
-            for (int field = 0; field < tableInfo.getSchema().getColumns().size(); field++) {
-                Schema.Column column = tableInfo.getSchema().getColumns().get(field);
-                if (!column.getDataType().isNullable() && row.isNullAt(field)) {
-                    throw new IllegalArgumentException(
-                            "Column must not be null: " + column.getName());
-                }
+        for (int index = 0; index < nonNullableColumnIndexes.length; index++) {
+            if (row.isNullAt(nonNullableColumnIndexes[index])) {
+                throw new IllegalArgumentException(
+                        "Column must not be null: " + nonNullableColumnNames[index]);
             }
         }
 

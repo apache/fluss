@@ -17,12 +17,18 @@
 
 package org.apache.fluss.client.write;
 
+import org.apache.fluss.client.table.BucketCalculator;
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.config.ConfigOptions.BatchDeduplicationMode;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.memory.PreAllocatedPagedOutputView;
 import org.apache.fluss.memory.TestingMemorySegmentPool;
 import org.apache.fluss.memory.UnmanagedPagedOutputView;
+import org.apache.fluss.metadata.DataLakeFormat;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.record.LogRecordBatch;
 import org.apache.fluss.record.LogRecordReadContext;
@@ -33,12 +39,15 @@ import org.apache.fluss.row.arrow.ArrowWriter;
 import org.apache.fluss.row.arrow.ArrowWriterPool;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocator;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.RootAllocator;
+import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.utils.CloseableIterator;
 
 import org.apache.commons.lang3.RandomStringUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -50,6 +59,7 @@ import static org.apache.fluss.record.TestData.DATA1_PHYSICAL_TABLE_PATH;
 import static org.apache.fluss.record.TestData.DATA1_ROW_TYPE;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_ID;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_INFO;
+import static org.apache.fluss.record.TestData.DEFAULT_REMOTE_DATA_DIR;
 import static org.apache.fluss.record.TestData.TEST_SCHEMA_GETTER;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -305,6 +315,116 @@ public class ArrowLogWriteBatchTest {
                     .isInstanceOf(RuntimeException.class)
                     .hasMessageContaining("close with record batch abort");
         }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"ADJACENT, 3", "BATCH, 2"})
+    void testDeduplicationModes(BatchDeduplicationMode mode, int expectedRows) throws Exception {
+        TableInfo table = deduplicationTable(null);
+        ArrowLogWriteBatch batch = createDeduplicationBatch(table, mode);
+        BucketCalculator calculator = BucketCalculator.forAppendRow(table);
+        for (String key : new String[] {"first", "first", "second", "first"}) {
+            GenericRow record = row(key);
+            assertThat(
+                            batch.tryAppend(
+                                    WriteRecord.forArrowAppend(
+                                            table,
+                                            DATA1_PHYSICAL_TABLE_PATH,
+                                            record,
+                                            calculator.encodeKey(record)),
+                                    newWriteCallback()))
+                    .isTrue();
+        }
+        batch.close();
+        assertThat(builtBatch(batch).getRecordCount()).isEqualTo(expectedRows);
+    }
+
+    @Test
+    void testDuplicateBurstReachesCallbackCap() throws Exception {
+        TableInfo table = deduplicationTable(null);
+        ArrowLogWriteBatch batch = createDeduplicationBatch(table, BatchDeduplicationMode.BATCH);
+        WriteRecord record =
+                WriteRecord.forArrowAppend(
+                        table, DATA1_PHYSICAL_TABLE_PATH, row("duplicate"), null);
+        WriteCallback callback = newWriteCallback();
+        for (int index = 0; index < ArrowLogWriteBatch.MAX_DEDUPLICATED_CALLBACKS; index++) {
+            assertThat(batch.tryAppend(record, callback)).isTrue();
+        }
+        assertThat(batch.tryAppend(record, callback)).isFalse();
+        batch.close();
+        assertThat(builtBatch(batch).getRecordCount()).isOne();
+    }
+
+    @Test
+    void testHudiBucketKeyCollisionDoesNotDropDistinctRows() throws Exception {
+        TableInfo table = deduplicationTable(DataLakeFormat.HUDI);
+        ArrowLogWriteBatch batch = createDeduplicationBatch(table, BatchDeduplicationMode.BATCH);
+        BucketCalculator calculator = BucketCalculator.forAppendRow(table);
+        GenericRow first = row("Aa");
+        GenericRow second = row("BB");
+        assertThat(table.isDefaultBucketKey()).isTrue();
+        assertThat(calculator.encodeKey(first)).isEqualTo(calculator.encodeKey(second));
+        for (GenericRow record : new GenericRow[] {first, second}) {
+            assertThat(
+                            batch.tryAppend(
+                                    WriteRecord.forArrowAppend(
+                                            table,
+                                            DATA1_PHYSICAL_TABLE_PATH,
+                                            record,
+                                            calculator.encodeKey(record)),
+                                    newWriteCallback()))
+                    .isTrue();
+        }
+        batch.close();
+        assertThat(builtBatch(batch).getRecordCount()).isEqualTo(2);
+    }
+
+    private static LogRecordBatch builtBatch(ArrowLogWriteBatch batch) {
+        return MemoryLogRecords.pointToBytesView(batch.build()).batches().iterator().next();
+    }
+
+    private static TableInfo deduplicationTable(DataLakeFormat format) {
+        TableDescriptor.Builder descriptor =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.STRING())
+                                        .deduplicationKey("id")
+                                        .build())
+                        .distributedBy(1);
+        if (format != null) {
+            descriptor.property(ConfigOptions.TABLE_DATALAKE_FORMAT, format);
+        }
+        return TableInfo.of(
+                DATA1_TABLE_INFO.getTablePath(),
+                DATA1_TABLE_ID,
+                DATA1_TABLE_INFO.getSchemaId(),
+                descriptor.build(),
+                DEFAULT_REMOTE_DATA_DIR,
+                0,
+                0);
+    }
+
+    private ArrowLogWriteBatch createDeduplicationBatch(
+            TableInfo table, BatchDeduplicationMode mode) {
+        return new ArrowLogWriteBatch(
+                table.getTableId(),
+                0,
+                table.getNumBuckets(),
+                DATA1_PHYSICAL_TABLE_PATH,
+                table.getSchemaId(),
+                writerProvider.getOrCreateWriter(
+                        table.getTableId(),
+                        table.getSchemaId(),
+                        1024,
+                        table.getRowType(),
+                        DEFAULT_COMPRESSION),
+                new UnmanagedPagedOutputView(128),
+                false,
+                0,
+                null,
+                null,
+                mode);
     }
 
     private WriteRecord createWriteRecord(GenericRow row) {

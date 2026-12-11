@@ -26,8 +26,19 @@ import org.apache.fluss.lake.values.tiering.TestingValuesLakeTieringFactory;
 import org.apache.fluss.lake.writer.LakeTieringFactory;
 import org.apache.fluss.metadata.TablePath;
 
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
 /** Implementation of {@link LakeStorage} for values lake. */
 public class TestingValuesLakeStorage implements LakeStorage {
+    private static final Map<TablePath, LakeSource<?>> SOURCES = new ConcurrentHashMap<>();
+
+    /** Registers a lake source for the lifetime of a test. */
+    public static AutoCloseable registerSource(TablePath path, LakeSource<?> source) {
+        SOURCES.put(path, source);
+        return () -> SOURCES.remove(path, source);
+    }
+
     @Override
     public LakeTieringFactory<?, ?> createLakeTieringFactory() {
         return new TestingValuesLakeTieringFactory();
@@ -40,6 +51,10 @@ public class TestingValuesLakeStorage implements LakeStorage {
 
     @Override
     public LakeSource<?> createLakeSource(TablePath tablePath, TableConfig tableConfig) {
+        LakeSource<?> source = SOURCES.get(tablePath);
+        if (source != null) {
+            return source;
+        }
         throw new UnsupportedOperationException("Not impl.");
     }
 }

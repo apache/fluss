@@ -36,6 +36,7 @@ import org.apache.flink.table.types.logical.RowType;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 
 /** An upsert sink writer or fluss primary key table. */
@@ -72,14 +73,18 @@ public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
             @Nullable int[] targetColumnIndexes,
             MailboxExecutor mailboxExecutor,
             FlussSerializationSchema<InputT> flussSerializationSchema,
-            @Nullable ProducerOffsetReporter offsetReporter) {
+            @Nullable ProducerOffsetReporter offsetReporter,
+            boolean ignoreDelete,
+            @Nullable List<String> declaredDeduplicationKeys) {
         super(
                 tablePath,
                 flussConfig,
                 tableRowType,
                 targetColumnIndexes,
                 mailboxExecutor,
-                flussSerializationSchema);
+                flussSerializationSchema,
+                ignoreDelete,
+                declaredDeduplicationKeys);
         this.offsetReporter = offsetReporter;
     }
 

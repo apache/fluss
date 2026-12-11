@@ -46,6 +46,7 @@ import org.apache.fluss.row.ProjectedRow;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.messages.LimitScanRequest;
 import org.apache.fluss.rpc.messages.LimitScanResponse;
+import org.apache.fluss.rpc.messages.ListOffsetsResponse;
 import org.apache.fluss.rpc.messages.PbListOffsetsRespForBucket;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.ChunkedAllocationManager;
@@ -72,14 +73,18 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
 
+import static org.apache.fluss.utils.Preconditions.checkArgument;
+
 /** A {@link BatchScanner} implementation that scans a limited number of records from a table. */
 public class LimitBatchScanner implements BatchScanner {
+
+    private static final InternalRow EMPTY_ROW = new GenericRow(0);
 
     private final TableInfo tableInfo;
     @Nullable private final int[] projectedFields;
     private final int limit;
     private final InternalRow.FieldGetter[] fieldGetters;
-    private final CompletableFuture<LimitScanResponse> scanFuture;
+    @Nullable private final CompletableFuture<LimitScanResponse> scanFuture;
     private final SchemaGetter schemaGetter;
     private final KvFormat kvFormat;
     private final int targetSchemaId;
@@ -97,8 +102,8 @@ public class LimitBatchScanner implements BatchScanner {
     @Nullable private final Supplier<LogScanner> logScannerFactory;
     private final TabletServerGateway gateway;
     private final Cluster cluster;
-    @Nullable private CompletableFuture<Long> endOffset;
-    @Nullable private CompletableFuture<Long> startOffset;
+    @Nullable private CompletableFuture<ListOffsetsResponse> endOffset;
+    @Nullable private CompletableFuture<ListOffsetsResponse> startOffset;
     @Nullable private LogScanner fallbackScanner;
     private final Deque<InternalRow> tail = new ArrayDeque<>();
     private long nextOffset;
@@ -113,6 +118,7 @@ public class LimitBatchScanner implements BatchScanner {
             @Nullable int[] projectedFields,
             int limit,
             @Nullable Supplier<LogScanner> logScannerFactory) {
+        checkArgument(limit >= 0, "limit must be non-negative, but got %s.", limit);
         this.tableBucket = tableBucket;
         this.logScannerFactory = logScannerFactory;
         this.tableInfo = tableInfo;
@@ -120,6 +126,18 @@ public class LimitBatchScanner implements BatchScanner {
         this.limit = limit;
         this.targetSchemaId = tableInfo.getSchemaId();
         this.schemaGetter = schemaGetter;
+        this.kvFormat = tableInfo.getTableConfig().getKvFormat();
+        this.chunkedFactory =
+                new ChunkedAllocationManager.ChunkedFactory(
+                        conf.get(ConfigOptions.CLIENT_ARROW_USE_DIRECT_MEMORY));
+        if (limit == 0) {
+            this.fieldGetters = new InternalRow.FieldGetter[0];
+            this.gateway = null;
+            this.cluster = null;
+            this.endOfInput = true;
+            this.scanFuture = null;
+            return;
+        }
         RowType rowType = tableInfo.getRowType();
         this.fieldGetters = new InternalRow.FieldGetter[rowType.getFieldCount()];
         for (int i = 0; i < rowType.getFieldCount(); i++) {
@@ -152,12 +170,6 @@ public class LimitBatchScanner implements BatchScanner {
                     "Server " + leader + " is not found in metadata cache.");
         }
         this.scanFuture = gateway.limitScan(limitScanRequest);
-
-        this.kvFormat = tableInfo.getTableConfig().getKvFormat();
-        this.endOfInput = false;
-        this.chunkedFactory =
-                new ChunkedAllocationManager.ChunkedFactory(
-                        conf.get(ConfigOptions.CLIENT_ARROW_USE_DIRECT_MEMORY));
     }
 
     @Nullable
@@ -211,33 +223,34 @@ public class LimitBatchScanner implements BatchScanner {
         return CloseableIterator.emptyIterator();
     }
 
-    private CompletableFuture<Long> requestOffset(OffsetSpec spec) {
+    private CompletableFuture<ListOffsetsResponse> requestOffset(OffsetSpec spec) {
         return gateway.listOffsets(
-                        ClientRpcMessageUtils.makeListOffsetsRequest(
-                                tableBucket.getTableId(),
-                                tableBucket.getPartitionId(),
-                                Collections.singletonList(tableBucket.getBucket()),
-                                spec,
-                                cluster))
-                .thenApply(
-                        response -> {
-                            PbListOffsetsRespForBucket offset =
-                                    response.getBucketsRespsList().get(0);
-                            if (offset.hasErrorCode()) {
-                                throw ApiError.fromErrorMessage(offset).exception();
-                            }
-                            return offset.getOffset();
-                        });
+                ClientRpcMessageUtils.makeListOffsetsRequest(
+                        tableBucket.getTableId(),
+                        tableBucket.getPartitionId(),
+                        Collections.singletonList(tableBucket.getBucket()),
+                        spec,
+                        cluster));
+    }
+
+    private static long readOffset(ListOffsetsResponse response) {
+        PbListOffsetsRespForBucket offset = response.getBucketsRespsList().get(0);
+        if (offset.hasErrorCode()) {
+            throw ApiError.fromErrorMessage(offset).exception();
+        }
+        return offset.getOffset();
     }
 
     private CloseableIterator<InternalRow> pollRetainedTail(Duration timeout) throws IOException {
         long deadline = System.nanoTime() + timeout.toNanos();
         try {
-            long end = endOffset.get(timeout.toNanos(), TimeUnit.NANOSECONDS);
+            long end = readOffset(endOffset.get(timeout.toNanos(), TimeUnit.NANOSECONDS));
             if (fallbackScanner == null) {
                 nextOffset =
-                        startOffset.get(
-                                Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+                        readOffset(
+                                startOffset.get(
+                                        Math.max(0, deadline - System.nanoTime()),
+                                        TimeUnit.NANOSECONDS));
                 if (nextOffset < end) {
                     fallbackScanner = logScannerFactory.get();
                     if (tableBucket.getPartitionId() == null) {
@@ -259,7 +272,10 @@ public class LimitBatchScanner implements BatchScanner {
                     if (tail.size() == limit) {
                         tail.removeFirst();
                     }
-                    tail.addLast(maybeProject(record.getRow()));
+                    tail.addLast(
+                            projectedFields != null && projectedFields.length == 0
+                                    ? EMPTY_ROW
+                                    : record.getRow());
                 }
                 Long consumed = records.consumedUpToOffset(tableBucket);
                 if (consumed != null) {
@@ -267,6 +283,7 @@ public class LimitBatchScanner implements BatchScanner {
                 }
             }
             if (nextOffset >= end) {
+                closeFallbackScanner();
                 endOfInput = true;
                 return CloseableIterator.wrap(tail.iterator());
             }
@@ -352,15 +369,29 @@ public class LimitBatchScanner implements BatchScanner {
 
     @Override
     public void close() throws IOException {
-        scanFuture.cancel(true);
+        if (scanFuture != null) {
+            scanFuture.cancel(true);
+        }
+        if (endOffset != null) {
+            endOffset.cancel(true);
+        }
+        if (startOffset != null) {
+            startOffset.cancel(true);
+        }
         try {
-            if (fallbackScanner != null) {
-                fallbackScanner.close();
-            }
+            closeFallbackScanner();
         } catch (Exception e) {
             throw new IOException(e);
         } finally {
             chunkedFactory.close();
+        }
+    }
+
+    private void closeFallbackScanner() throws Exception {
+        if (fallbackScanner != null) {
+            LogScanner scanner = fallbackScanner;
+            fallbackScanner = null;
+            scanner.close();
         }
     }
 }

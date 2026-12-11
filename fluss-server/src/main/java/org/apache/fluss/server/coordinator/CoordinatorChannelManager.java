@@ -21,6 +21,7 @@ import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.metrics.MetricNames;
 import org.apache.fluss.metrics.groups.MetricGroup;
@@ -46,6 +47,7 @@ import org.apache.fluss.server.coordinator.channel.ControlRequestSendThread;
 import org.apache.fluss.server.coordinator.channel.QueueItem;
 import org.apache.fluss.server.coordinator.channel.TabletServerChannelState;
 import org.apache.fluss.server.utils.RpcGatewayManager;
+import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -350,13 +352,13 @@ public class CoordinatorChannelManager {
      * Checks that an online tablet server supports deduplicating writes and gates older readers.
      */
     public CompletableFuture<Void> requireDeduplicatingLogSupport(int serverId) {
-        TabletServerGateway gateway =
-                getTabletServerGateway(serverId)
-                        .orElseThrow(
-                                () ->
-                                        new IllegalStateException(
-                                                "Tablet server went offline: " + serverId));
-        return gateway.apiVersions(
+        Optional<TabletServerGateway> gateway = getTabletServerGateway(serverId);
+        if (!gateway.isPresent()) {
+            return FutureUtils.completedExceptionally(
+                    new NetworkException("Tablet server went offline: " + serverId));
+        }
+        return gateway.get()
+                .apiVersions(
                         new ApiVersionsRequest()
                                 .setClientSoftwareName("fluss")
                                 .setClientSoftwareVersion("0.1.0"))

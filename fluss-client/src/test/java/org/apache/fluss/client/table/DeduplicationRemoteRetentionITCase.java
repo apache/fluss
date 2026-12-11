@@ -20,6 +20,7 @@ package org.apache.fluss.client.table;
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.Admin;
+import org.apache.fluss.client.table.scanner.batch.BatchScanUtils;
 import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.scanner.log.ScanRecords;
 import org.apache.fluss.client.table.writer.AppendWriter;
@@ -49,6 +50,7 @@ import org.apache.fluss.server.log.remote.RemoteLogManager;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.tablet.TabletServer;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.clock.ManualClock;
@@ -69,6 +71,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Deduplication keys survive remote log expiration and snapshot-based failover. */
 class DeduplicationRemoteRetentionITCase {
+    private final TestTableNames tableNames = new TestTableNames();
     private static final ManualClock CLOCK = new ManualClock(System.currentTimeMillis());
 
     @RegisterExtension
@@ -90,7 +93,7 @@ class DeduplicationRemoteRetentionITCase {
 
     @Test
     void testLimitFindsRemoteRowBehindEmptyLocalBatch() throws Exception {
-        TablePath path = TablePath.of("dedup_remote_limit", "events");
+        TablePath path = tableNames.tablePath("dedup_remote_limit", "events");
         try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
                 Admin admin = connection.getAdmin()) {
             admin.createDatabase(path.getDatabaseName(), DatabaseDescriptor.EMPTY, false).get();
@@ -149,11 +152,8 @@ class DeduplicationRemoteRetentionITCase {
                             .hasCauseInstanceOf(LogOffsetOutOfRangeException.class);
                 }
                 assertThat(
-                                org.apache.fluss.client.table.scanner.batch.BatchScanUtils
-                                        .collectRows(
-                                                table.newScan()
-                                                        .limit(1)
-                                                        .createBatchScanner(bucket)))
+                                BatchScanUtils.collectRows(
+                                        table.newScan().limit(1).createBatchScanner(bucket)))
                         .singleElement()
                         .satisfies(row -> assertThat(row.getInt(0)).isEqualTo(42));
             }
@@ -162,7 +162,7 @@ class DeduplicationRemoteRetentionITCase {
 
     @Test
     void testRemoteCleanupWaitsForSnapshotAndKeepsKeysAfterFailover() throws Exception {
-        TablePath path = TablePath.of("dedup_remote_retention", "events");
+        TablePath path = tableNames.tablePath("dedup_remote_retention", "events");
         try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
                 Admin admin = connection.getAdmin()) {
             admin.createDatabase(path.getDatabaseName(), DatabaseDescriptor.EMPTY, false).get();

@@ -202,7 +202,8 @@ public class BinlogFlinkTableSource
                         null,
                         null,
                         LeaseContext.DEFAULT,
-                        FlinkConnectorOptionsUtils.commitOffsetsOnCheckpoint(tableOptions));
+                        FlinkConnectorOptionsUtils.commitOffsetsOnCheckpoint(tableOptions),
+                        null);
 
         return SourceProvider.of(source);
     }

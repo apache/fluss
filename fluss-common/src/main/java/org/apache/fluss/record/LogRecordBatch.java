@@ -17,6 +17,7 @@
 
 package org.apache.fluss.record;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.row.ProjectedRow;
@@ -167,6 +168,7 @@ public interface LogRecordBatch {
      * entries produced by log deduplication are excluded; for all other batches this equals {@link
      * #getRecordCount()}.
      */
+    @Internal
     int validRecordCount(LogFormat logFormat);
 
     /**

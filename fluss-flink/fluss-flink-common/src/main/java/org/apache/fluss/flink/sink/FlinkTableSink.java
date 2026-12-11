@@ -86,6 +86,7 @@ public class FlinkTableSink
     private final DistributionMode distributionMode;
     private final @Nullable DataLakeFormat lakeFormat;
     @Nullable private final String producerId;
+    @Nullable private final List<String> declaredDeduplicationKeys;
 
     private boolean appliedUpdates = false;
     @Nullable private GenericRow deleteRow;
@@ -100,6 +101,7 @@ public class FlinkTableSink
             @Nullable MergeEngineType mergeEngineType,
             @Nullable DataLakeFormat lakeFormat,
             boolean sinkIgnoreDelete,
+            @Nullable List<String> declaredDeduplicationKeys,
             DeleteBehavior tableDeleteBehavior,
             int numBucket,
             List<String> bucketKeys,
@@ -119,6 +121,7 @@ public class FlinkTableSink
         this.distributionMode = distributionMode;
         this.lakeFormat = lakeFormat;
         this.producerId = producerId;
+        this.declaredDeduplicationKeys = declaredDeduplicationKeys;
     }
 
     @Override
@@ -232,7 +235,8 @@ public class FlinkTableSink
                                 distributionMode,
                                 new RowDataSerializationSchema(true, sinkIgnoreDelete));
 
-        return new FlinkSink<>(flinkSinkWriterBuilder, tablePath);
+        return new FlinkSink<>(
+                flinkSinkWriterBuilder, tablePath, sinkIgnoreDelete, declaredDeduplicationKeys);
     }
 
     private List<String> columns(int[] columnIndexes) {
@@ -256,6 +260,7 @@ public class FlinkTableSink
                         mergeEngineType,
                         lakeFormat,
                         sinkIgnoreDelete,
+                        declaredDeduplicationKeys,
                         tableDeleteBehavior,
                         numBucket,
                         bucketKeys,

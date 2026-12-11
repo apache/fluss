@@ -55,6 +55,7 @@ import org.apache.flink.table.runtime.typeutils.InternalTypeInfo;
 
 import javax.annotation.Nullable;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
@@ -87,6 +88,7 @@ public class FlinkSource<OUT>
     private final boolean commitOffsetOnCheckpoint;
 
     @Nullable private final Predicate logRecordBatchFilter;
+    @Nullable private final List<String> declaredDeduplicationKeys;
 
     /** Creates a source with the resolved scan and checkpoint settings. */
     public FlinkSource(
@@ -108,7 +110,8 @@ public class FlinkSource<OUT>
             @Nullable Predicate partitionFilters,
             @Nullable LakeSource<LakeSplit> lakeSource,
             LeaseContext leaseContext,
-            boolean commitOffsetOnCheckpoint) {
+            boolean commitOffsetOnCheckpoint,
+            @Nullable List<String> declaredDeduplicationKeys) {
         this.flussConf = flussConf;
         this.tablePath = tablePath;
         this.hasPrimaryKey = hasPrimaryKey;
@@ -129,6 +132,10 @@ public class FlinkSource<OUT>
         this.lakeSource = lakeSource;
         this.leaseContext = leaseContext;
         this.commitOffsetOnCheckpoint = commitOffsetOnCheckpoint;
+        this.declaredDeduplicationKeys =
+                declaredDeduplicationKeys == null
+                        ? null
+                        : new ArrayList<>(declaredDeduplicationKeys);
     }
 
     @Override
@@ -160,6 +167,9 @@ public class FlinkSource<OUT>
                 hasPrimaryKey,
                 isPartitioned,
                 splitEnumeratorContext,
+                Collections.emptySet(),
+                Collections.emptyMap(),
+                null,
                 offsetsInitializer,
                 stoppingOffsetsInitializer,
                 boundedness,
@@ -169,7 +179,10 @@ public class FlinkSource<OUT>
                 partitionFilters,
                 lakeSource,
                 leaseContext,
-                false);
+                false,
+                false,
+                Collections.emptyList(),
+                declaredDeduplicationKeys);
     }
 
     @Override
@@ -206,7 +219,8 @@ public class FlinkSource<OUT>
                         leaseContext.getKvSnapshotLeaseDurationMs()),
                 true,
                 sourceEnumeratorState.isInitialDiscoveryFinished(),
-                sourceEnumeratorState.getUnassignedSplits());
+                sourceEnumeratorState.getUnassignedSplits(),
+                declaredDeduplicationKeys);
     }
 
     @Override

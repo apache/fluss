@@ -25,8 +25,6 @@ import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.memory.MemorySegmentPool;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.record.ChangeType;
-import org.apache.fluss.record.FileLogRecords;
-import org.apache.fluss.record.LogRecordBatch;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.row.arrow.ArrowWriterPool;
 import org.apache.fluss.row.arrow.ArrowWriterProvider;
@@ -37,10 +35,8 @@ import org.apache.fluss.utils.types.Tuple2;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -72,7 +68,7 @@ class ArrowWalBuilderTest {
     }
 
     @Test
-    void testArrowWalBuilderCrossSeveralMemoryPages(@TempDir Path logDirectory) throws Exception {
+    void testArrowWalBuilderCrossSeveralMemoryPages() throws Exception {
         conf.set(ConfigOptions.CLIENT_WRITER_BUFFER_MEMORY_SIZE, MemorySize.parse("2kb"));
         conf.set(ConfigOptions.CLIENT_WRITER_BUFFER_PAGE_SIZE, MemorySize.parse("128b"));
         conf.set(ConfigOptions.CLIENT_WRITER_BATCH_SIZE, MemorySize.parse("128b"));
@@ -92,29 +88,23 @@ class ArrowWalBuilderTest {
         }
 
         long totalPages = memorySegmentPool.totalSize() / memorySegmentPool.pageSize();
-        try (FileLogRecords fileRecords =
-                FileLogRecords.open(logDirectory.resolve("records.log").toFile())) {
-            try {
-                MemoryLogRecords logRecords = walBuilder.build();
-                assertThat(totalPages - memorySegmentPool.freePages()).isGreaterThan(1);
-                logRecords.batches().iterator().next().ensureValid();
-                assertLogRecordsEqualsWithRowKind(DATA1_ROW_TYPE, logRecords, expectedResult);
-                walBuilder.setWriterState(1000L, 6);
-                logRecords = walBuilder.build();
-                assertThat(fileRecords.append(logRecords)).isEqualTo(logRecords.sizeInBytes());
-            } finally {
-                walBuilder.deallocate();
-            }
-            assertThat(memorySegmentPool.freePages()).isEqualTo(totalPages);
-            for (MemorySegment segment : memorySegmentPool.getAllCachePages()) {
-                segment.put(50, (byte) 4);
-            }
-            LogRecordBatch persisted = fileRecords.batches().iterator().next();
-            persisted.ensureValid();
-            assertThat(persisted.writerId()).isEqualTo(1000L);
-            assertThat(persisted.batchSequence()).isEqualTo(6);
-            assertLogRecordsEqualsWithRowKind(DATA1_ROW_TYPE, fileRecords, expectedResult);
+        MemoryLogRecords logRecords;
+        try {
+            assertLogRecordsEqualsWithRowKind(DATA1_ROW_TYPE, walBuilder.build(), expectedResult);
+            assertThat(totalPages - memorySegmentPool.freePages()).isGreaterThan(1);
+            walBuilder.setWriterState(1000L, 6);
+            logRecords = walBuilder.build();
+        } finally {
+            walBuilder.deallocate();
         }
+        assertThat(memorySegmentPool.freePages()).isEqualTo(totalPages);
+        for (MemorySegment segment : memorySegmentPool.getAllCachePages()) {
+            segment.put(50, (byte) 4);
+        }
+        assertThat(logRecords.batchIterator().next().isValid()).isTrue();
+        assertThat(logRecords.batchIterator().next().writerId()).isEqualTo(1000L);
+        assertThat(logRecords.batchIterator().next().batchSequence()).isEqualTo(6);
+        assertLogRecordsEqualsWithRowKind(DATA1_ROW_TYPE, logRecords, expectedResult);
     }
 
     @Test
@@ -170,7 +160,6 @@ class ArrowWalBuilderTest {
                         DATA1_ROW_TYPE,
                         DEFAULT_COMPRESSION),
                 memorySegmentPool,
-                false,
-                true);
+                false);
     }
 }

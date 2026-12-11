@@ -980,12 +980,11 @@ public final class Replica {
                                 this::onKvFlushComplete);
 
                 rowCount =
-                        isHistoricalPartition()
-                                        || getTableInfo().hasDeduplicationKey()
-                                        || tableConfig.getChangelogImage() == ChangelogImage.WAL
-                                        || tableConfig.getKvTTL().isPresent()
-                                ? null
-                                : 0L;
+                        !isHistoricalPartition()
+                                        && !getTableInfo().hasDeduplicationKey()
+                                        && supportsExactRowCount(tableConfig)
+                                ? 0L
+                                : null;
                 // TODO: it is possible that this is a recovered kv tablet without kv snapshot but
                 //  with changelogs, in this case, the kv tablet should also have the
                 //  autoIncIDRange, we may need to get it from the changelog in the future.
@@ -1964,14 +1963,19 @@ public final class Replica {
                         long recordCount = 0;
                         long scannedUpTo = readOffset;
                         boolean withinHighWatermark = true;
+                        boolean hasNonEmptyBatchesOnly = true;
                         for (LogRecordBatch batch : records.batches()) {
-                            recordCount += batch.validRecordCount(logFormat);
+                            int validCount = batch.validRecordCount(logFormat);
+                            recordCount += validCount;
+                            hasNonEmptyBatchesOnly &= validCount > 0;
                             scannedUpTo = batch.nextLogOffset();
                             withinHighWatermark &= batch.lastLogOffset() < highWatermark;
                         }
                         if (withinHighWatermark
                                 && scannedUpTo >= highWatermark
-                                && recordCount >= limit) {
+                                && (recordCount >= limit
+                                        || (hasNonEmptyBatchesOnly
+                                                && readOffset <= logTablet.logStartOffset()))) {
                             return records;
                         }
                         // Control batches and skipped slots consume offsets without contributing
@@ -2036,9 +2040,7 @@ public final class Replica {
                     FileChannelLogRecordBatch batch = candidate.batch;
                     selected.add(
                             new FileChannelChunk(
-                                    records.toChunk().getFileChannel(),
-                                    batch.position(),
-                                    batch.sizeInBytes()));
+                                    records.channel(), batch.position(), batch.sizeInBytes()));
                     recordCount += candidate.validCount;
                 }
                 // Advance end past every batch scanned in this window (including batches before
@@ -2119,7 +2121,7 @@ public final class Replica {
                 leaderIsrUpdateLock,
                 () -> {
                     KvTablet kv = this.kvTablet;
-                    if (kv != null && !getTableInfo().hasDeduplicationKey()) {
+                    if (kv != null) {
                         // return materialized row count for primary key table
                         return kv.getRowCount();
                     } else {

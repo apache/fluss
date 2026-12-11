@@ -93,6 +93,7 @@ import static org.apache.fluss.utils.IOUtils.closeQuietly;
 final class ServerConnection {
     private static final Logger LOG = LoggerFactory.getLogger(ServerConnection.class);
     private static final short HISTORICAL_PRODUCE_LOG_MIN_VERSION = 1;
+    private static final short CREATE_TABLE_DEDUPLICATION_MIN_VERSION = 1;
     private static final short HISTORICAL_PUT_KV_MIN_VERSION = 3;
     private static final short ALTER_BUCKET_COUNT_MIN_VERSION = 1;
     private static final short BOUNDED_PREFIX_LOOKUP_MIN_VERSION = 2;
@@ -482,13 +483,19 @@ final class ServerConnection {
         }
 
         if (apiKey == ApiKeys.CREATE_TABLE
-                && version < 1
+                && version < CREATE_TABLE_DEDUPLICATION_MIN_VERSION
                 && TableDescriptor.fromJsonBytes(((CreateTableRequest) rawRequest).getTableJson())
                         .getSchema()
                         .getDeduplicationKey()
                         .isPresent()) {
             throw new UnsupportedVersionException(
-                    "Deduplicating log tables require CREATE_TABLE version 1.");
+                    "Deduplicating log tables require CREATE_TABLE version "
+                            + CREATE_TABLE_DEDUPLICATION_MIN_VERSION
+                            + " or newer, but server "
+                            + node
+                            + " negotiated version "
+                            + version
+                            + '.');
         }
 
         if (apiKey == ApiKeys.PRODUCE_LOG && version < HISTORICAL_PRODUCE_LOG_MIN_VERSION) {

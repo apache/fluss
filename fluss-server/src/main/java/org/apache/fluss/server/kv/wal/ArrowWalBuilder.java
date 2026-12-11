@@ -33,7 +33,6 @@ public class ArrowWalBuilder implements WalBuilder {
     private final MemorySegmentPool memorySegmentPool;
     private final ManagedPagedOutputView outputView;
     private final MemoryLogRecordsArrowBuilder recordsBuilder;
-    private final boolean gatherWrites;
 
     /** Creates a WAL builder with optional append-only encoding (without a change-type vector). */
     public ArrowWalBuilder(
@@ -42,19 +41,7 @@ public class ArrowWalBuilder implements WalBuilder {
             MemorySegmentPool memorySegmentPool,
             boolean appendOnly)
             throws IOException {
-        this(schemaId, writer, memorySegmentPool, appendOnly, false);
-    }
-
-    /** Creates a WAL builder that can write the output pages directly during synchronous append. */
-    public ArrowWalBuilder(
-            int schemaId,
-            ArrowWriter writer,
-            MemorySegmentPool memorySegmentPool,
-            boolean appendOnly,
-            boolean gatherWrites)
-            throws IOException {
         this.memorySegmentPool = memorySegmentPool;
-        this.gatherWrites = gatherWrites;
         this.outputView = new ManagedPagedOutputView(memorySegmentPool);
         this.recordsBuilder =
                 MemoryLogRecordsArrowBuilder.builder(
@@ -66,20 +53,11 @@ public class ArrowWalBuilder implements WalBuilder {
         recordsBuilder.append(changeType, row);
     }
 
-    /** Builds the WAL batch using pages owned by this builder until {@link #deallocate()}. */
+    /** Builds a contiguous WAL batch; a single-page batch may share the builder's page. */
     @Override
     public MemoryLogRecords build() throws Exception {
-        boolean alreadyBuilt = recordsBuilder.isClosed();
         recordsBuilder.close();
-        if (!gatherWrites) {
-            return MemoryLogRecords.pointToByteBuffer(
-                    recordsBuilder.build().getByteBuf().nioBuffer());
-        }
-        if (alreadyBuilt) {
-            // A later build can refresh the writer state on the same pages.
-            recordsBuilder.build();
-        }
-        return MemoryLogRecords.pointToSingleBatch(outputView.getWrittenSegments());
+        return MemoryLogRecords.pointToByteBuffer(recordsBuilder.build().getByteBuf().nioBuffer());
     }
 
     @Override

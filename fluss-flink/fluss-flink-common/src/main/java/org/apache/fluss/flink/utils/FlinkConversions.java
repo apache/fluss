@@ -230,11 +230,9 @@ public class FlinkConversions {
                                 addColumnToSchema(
                                         schemBuilder, column, flinkTableConf, isAggregationEngine));
 
-        if (flinkTableConf.containsKey(DEDUPLICATION_KEY.key())) {
-            List<String> keyColumns =
-                    Arrays.stream(flinkTableConf.get(DEDUPLICATION_KEY).split(",", -1))
-                            .map(String::trim)
-                            .collect(Collectors.toList());
+        List<String> keyColumns =
+                FlinkConnectorOptionsUtils.getDeduplicationKeys(catalogBaseTable.getOptions());
+        if (keyColumns != null) {
             for (String keyColumn : keyColumns) {
                 Column column =
                         resolvedSchema

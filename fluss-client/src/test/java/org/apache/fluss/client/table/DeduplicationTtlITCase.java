@@ -22,6 +22,7 @@ import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.scanner.log.ScanRecords;
+import org.apache.fluss.client.table.writer.AppendResult;
 import org.apache.fluss.client.table.writer.AppendWriter;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
@@ -35,6 +36,7 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.server.kv.KvTablet;
 import org.apache.fluss.server.kv.rocksdb.RocksDBKv;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.utils.clock.ManualClock;
 
@@ -47,6 +49,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 import static org.apache.fluss.testutils.DataTestUtils.row;
@@ -55,6 +58,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** Deduplication TTL preserves first-write age through snapshots and WAL recovery. */
 class DeduplicationTtlITCase {
+    private final TestTableNames tableNames = new TestTableNames();
     private static final ManualClock CLOCK = new ManualClock(System.currentTimeMillis());
 
     @RegisterExtension
@@ -77,7 +81,8 @@ class DeduplicationTtlITCase {
     @EnumSource(LogFormat.class)
     void testKeyExpiryDoesNotRefreshOnDuplicatesOrFailover(LogFormat format) throws Exception {
         TablePath path =
-                TablePath.of("dedup_ttl", "events_" + format.name().toLowerCase(Locale.ROOT));
+                tableNames.tablePath(
+                        "dedup_ttl", "events_" + format.name().toLowerCase(Locale.ROOT));
         try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
                 Admin admin = connection.getAdmin()) {
             admin.createDatabase(path.getDatabaseName(), DatabaseDescriptor.EMPTY, true).get();
@@ -187,10 +192,14 @@ class DeduplicationTtlITCase {
             AppendWriter writer, TablePath path, TableBucket bucket, int firstKey)
             throws Exception {
         // Cross the native filter's 1000-entry clock refresh before visiting the target keys.
+        List<CompletableFuture<AppendResult>> appends = new ArrayList<>();
         for (int i = firstKey; i < firstKey + 1001; i++) {
-            writer.append(row(String.format(Locale.ROOT, "aa-key-%04d", i), "fresh"));
+            appends.add(writer.append(row(String.format(Locale.ROOT, "aa-key-%04d", i), "fresh")));
         }
         writer.flush();
+        for (CompletableFuture<AppendResult> append : appends) {
+            append.get(30, TimeUnit.SECONDS);
+        }
         CLUSTER.triggerAndWaitSnapshot(path);
         CLUSTER.waitAndGetLeaderReplica(bucket).getKvTablet().getRocksDBKv().getDb().compactRange();
     }

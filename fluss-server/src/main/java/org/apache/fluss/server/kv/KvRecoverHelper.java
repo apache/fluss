@@ -57,7 +57,6 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
-import java.util.ArrayList;
 import java.util.List;
 
 import static org.apache.fluss.server.TabletManagerBase.getTableInfo;
@@ -368,7 +367,7 @@ public class KvRecoverHelper {
     private LogRecordReadContext createLogRecordReadContext() {
         if (isDeduplicating && logFormat == LogFormat.ARROW && systemCodec == null) {
             int[] dedupColumnIndexes =
-                    tableInfo.getDeduplicationKeys().stream()
+                    tableInfo.getPhysicalDeduplicationKeys().stream()
                             .mapToInt(currentRowType::getFieldIndex)
                             .toArray();
             return LogRecordReadContext.createReadContext(
@@ -432,15 +431,12 @@ public class KvRecoverHelper {
         } else {
             currentRowType = schemaGetter.getSchema(schemaId).getRowType();
         }
-        DataType[] dataTypes = currentRowType.getChildren().toArray(new DataType[0]);
         currentSchemaId = schemaId;
 
         List<String> stateKeys =
-                new ArrayList<>(
-                        isDeduplicating
-                                ? tableInfo.getDeduplicationKeys()
-                                : tableInfo.getPrimaryKeys());
-        stateKeys.removeAll(tableInfo.getPartitionKeys());
+                isDeduplicating
+                        ? tableInfo.getPhysicalDeduplicationKeys()
+                        : tableInfo.getPhysicalPrimaryKeys();
         keyEncoder =
                 KeyEncoder.ofPrimaryKeyEncoder(
                         currentRowType,
@@ -456,10 +452,14 @@ public class KvRecoverHelper {
         } else {
             historicalPartitionGetter = null;
         }
-        rowEncoder = RowEncoder.create(kvFormat, dataTypes);
-        currentFieldGetters = new InternalRow.FieldGetter[currentRowType.getFieldCount()];
-        for (int i = 0; i < currentRowType.getFieldCount(); i++) {
-            currentFieldGetters[i] = InternalRow.createFieldGetter(currentRowType.getTypeAt(i), i);
+        if (!isDeduplicating) {
+            DataType[] dataTypes = currentRowType.getChildren().toArray(new DataType[0]);
+            rowEncoder = RowEncoder.create(kvFormat, dataTypes);
+            currentFieldGetters = new InternalRow.FieldGetter[currentRowType.getFieldCount()];
+            for (int i = 0; i < currentRowType.getFieldCount(); i++) {
+                currentFieldGetters[i] =
+                        InternalRow.createFieldGetter(currentRowType.getTypeAt(i), i);
+            }
         }
     }
 

@@ -259,7 +259,8 @@ public class ChangelogFlinkTableSource
                         partitionFilters,
                         null,
                         LeaseContext.DEFAULT, // Lake source not supported
-                        FlinkConnectorOptionsUtils.commitOffsetsOnCheckpoint(tableOptions));
+                        FlinkConnectorOptionsUtils.commitOffsetsOnCheckpoint(tableOptions),
+                        null);
 
         return SourceProvider.of(source);
     }

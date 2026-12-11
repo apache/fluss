@@ -84,6 +84,7 @@ import org.apache.flink.table.connector.source.lookup.cache.LookupCache;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.expressions.AggregateExpression;
+import org.apache.flink.table.expressions.Expression;
 import org.apache.flink.table.expressions.ResolvedExpression;
 import org.apache.flink.table.functions.AsyncLookupFunction;
 import org.apache.flink.table.functions.LookupFunction;
@@ -164,6 +165,7 @@ public class FlinkTableSource
     private LogicalType producedDataType;
 
     // projection push down
+    @Nullable private final List<String> declaredDeduplicationKeys;
     @Nullable private int[] projectedFields;
 
     @Nullable private GenericRowData singleRowFilter;
@@ -231,6 +233,8 @@ public class FlinkTableSource
         this.leaseContext = leaseContext;
         this.mergeEngineType = mergeEngineType;
         this.tableOptions = tableOptions;
+        this.declaredDeduplicationKeys =
+                FlinkConnectorOptionsUtils.getDeduplicationKeys(tableOptions);
         // A FULL lookup reads Fluss snapshots and logs, without requiring a lake reader plugin.
         // Defer creating the lake source until this instance is actually used for a full scan.
         if (lakeUnionReadEnabled && lookupCacheType != LookupOptions.LookupCacheType.FULL) {
@@ -249,6 +253,7 @@ public class FlinkTableSource
 
     private FlinkTableSource(FlinkTableSource source) {
         this.tablePath = source.tablePath;
+        this.declaredDeduplicationKeys = source.declaredDeduplicationKeys;
         this.flussConfig = new Configuration(source.flussConfig);
         this.tableOutputType = source.tableOutputType;
         this.primaryKeyIndexes = source.primaryKeyIndexes.clone();
@@ -396,9 +401,7 @@ public class FlinkTableSource
         // Log projection requires a physical column. COUNT(*) can still emit zero-field rows
         // through the source's output projection after scanning one physical column.
         int[] scanProjectedFields =
-                projectedFields != null && projectedFields.length == 0
-                        ? new int[] {0}
-                        : projectedFields;
+                FlinkConnectorOptionsUtils.normalizeLogScanProjection(projectedFields);
         if (scanProjectedFields != null) {
             flussRowType = flussRowType.project(scanProjectedFields);
         }
@@ -460,7 +463,8 @@ public class FlinkTableSource
                         partitionFilters,
                         enableLakeSource ? lakeSource : null,
                         leaseContext,
-                        FlinkConnectorOptionsUtils.commitOffsetsOnCheckpoint(tableOptions));
+                        FlinkConnectorOptionsUtils.commitOffsetsOnCheckpoint(tableOptions),
+                        declaredDeduplicationKeys);
 
         if (!streaming) {
             // return a bounded source provide to make planner happy,
@@ -513,9 +517,9 @@ public class FlinkTableSource
                         "LakeSource must not be null if enable datalake");
         if (projectedFields != null) {
             lakeSource.withProject(
-                    Arrays.stream(projectedFields)
-                            .mapToObj(field -> new int[] {field})
-                            .toArray(int[][]::new));
+                    FlinkConnectorOptionsUtils.toNestedProjection(
+                            FlinkConnectorOptionsUtils.normalizeLogScanProjection(
+                                    projectedFields)));
         }
         if (deferredLakeFilters != null) {
             // The planner kept these as remaining filters; applying them in the lake is also safe.
@@ -704,7 +708,10 @@ public class FlinkTableSource
         this.projectedFields = Arrays.stream(projectedFields).mapToInt(value -> value[0]).toArray();
         this.producedDataType = producedDataType.getLogicalType();
         if (lakeSource != null) {
-            lakeSource.withProject(projectedFields);
+            lakeSource.withProject(
+                    FlinkConnectorOptionsUtils.toNestedProjection(
+                            FlinkConnectorOptionsUtils.normalizeLogScanProjection(
+                                    this.projectedFields)));
         }
     }
 
@@ -934,7 +941,7 @@ public class FlinkTableSource
 
         // For COUNT(column), reject if column is nullable (cannot handle NULL filtering)
         if (isCountAgg) {
-            List<org.apache.flink.table.expressions.Expression> args = aggExpr.getChildren();
+            List<Expression> args = aggExpr.getChildren();
             if (!args.isEmpty() && args.get(0) instanceof ResolvedExpression) {
                 ResolvedExpression arg = (ResolvedExpression) args.get(0);
                 if (arg.getOutputDataType().getLogicalType().isNullable()) {
@@ -943,24 +950,9 @@ public class FlinkTableSource
             }
         }
 
-        if (flussConfig.toMap().containsKey(FlinkConnectorOptions.DEDUPLICATION_KEY.key())) {
+        if (tableOptions.containsKey(FlinkConnectorOptions.DEDUPLICATION_KEY.key())
+                || tableConfig.getDeduplicationTTL().isPresent()) {
             return false;
-        }
-        // A connector table can omit the deduplication key from its declaration.
-        if (!hasPrimaryKey()) {
-            try (org.apache.fluss.client.Connection connection =
-                            org.apache.fluss.client.ConnectionFactory.createConnection(
-                                    flussConfig);
-                    org.apache.fluss.client.admin.Admin admin = connection.getAdmin()) {
-                if (admin.getTableInfo(tablePath).get().hasDeduplicationKey()) {
-                    return false;
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return false;
-            } catch (Exception e) {
-                return false;
-            }
         }
         selectRowCount = true;
         this.producedDataType = dataType.getLogicalType();

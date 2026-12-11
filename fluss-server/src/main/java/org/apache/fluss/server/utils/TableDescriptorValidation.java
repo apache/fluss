@@ -169,7 +169,7 @@ public class TableDescriptorValidation {
         checkDeduplicationTTL(tableConf, schema);
         checkKvTTL(tableConf, schema, hasPrimaryKey);
         checkKvFormatVersion(tableConf);
-        checkKvValueLayout(tableConf, hasPrimaryKey || schema.getDeduplicationKey().isPresent());
+        checkKvValueLayout(tableConf, tableDescriptor.hasKvState());
         checkPartition(tableConf, tableDescriptor.getPartitionKeys(), schema.getRowType());
         checkSystemColumns(schema.getRowType());
         validateStatisticsConfig(tableDescriptor);

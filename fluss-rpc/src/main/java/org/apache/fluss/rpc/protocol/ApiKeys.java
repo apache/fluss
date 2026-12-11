@@ -44,7 +44,9 @@ public enum ApiKeys {
     // Version 1: table deletions carry the actual table ID and an explicit deletion flag.
     UPDATE_METADATA(1013, 0, 1, PRIVATE),
     // Version 1: Supports original_partition_name in requests and responses for historical writes.
-    // Version 2: Supports writing to deduplicating log tables via ProduceLog.
+    // Version 2: Supports writing to deduplicating log tables and understands
+    // STORAGE_BACKPRESSURE_EXCEPTION (72) under KV flush pressure. Older versions receive
+    // retriable KV_STORAGE_EXCEPTION instead.
     PRODUCE_LOG(1014, 0, 2, PUBLIC),
     // Version 1: Supports Variant field projection hints in fetch requests.
     // Version 2: Supports reading deduplicating log batches with internal skipped change-type
