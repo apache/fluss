@@ -119,7 +119,7 @@ public class FieldCollectAgg extends FieldAggregator {
     }
 
     @Override
-    public void validateRetract(String columnName, DataType targetType, DataType inputType) {}
+    public void validateRetract(String columnName, DataType inputType) {}
 
     /**
      * Removes one matching accumulated occurrence for each supplied element, including null.
@@ -131,11 +131,11 @@ public class FieldCollectAgg extends FieldAggregator {
             return accumulator;
         }
         InternalArray input = (InternalArray) retractField;
-        if (input.size() == 0) {
+        InternalArray accumulated = (InternalArray) accumulator;
+        if (input.size() == 0 || accumulated.size() == 0) {
             return accumulator;
         }
         Predicate<Object> retractOccurrence = retractMatcher(input);
-        InternalArray accumulated = (InternalArray) accumulator;
         List<Object> result = null;
         for (int i = 0; i < accumulated.size(); i++) {
             Object element = elementGetter.getElementOrNull(accumulated, i);

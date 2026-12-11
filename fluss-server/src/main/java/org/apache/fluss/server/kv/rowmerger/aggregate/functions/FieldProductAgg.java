@@ -88,7 +88,7 @@ public class FieldProductAgg extends FieldAggregator {
     }
 
     @Override
-    public void validateRetract(String columnName, DataType targetType, DataType inputType) {}
+    public void validateRetract(String columnName, DataType inputType) {}
 
     /**
      * Divides by the retracted contribution without reconstructing earlier values. A null
@@ -96,14 +96,14 @@ public class FieldProductAgg extends FieldAggregator {
      * numeric type's rules, including integer truncation and decimal division failures.
      */
     @Override
-    public Object retract(Object accumulator, Object inputField) {
-        if (accumulator == null || inputField == null) {
+    public Object retract(Object accumulator, Object retractField) {
+        if (accumulator == null || retractField == null) {
             return accumulator;
         }
         switch (typeRoot) {
             case DECIMAL:
                 Decimal acc = (Decimal) accumulator;
-                Decimal input = (Decimal) inputField;
+                Decimal input = (Decimal) retractField;
                 assert acc.scale() == input.scale() : "Inconsistent scale of aggregate Decimal!";
                 assert acc.precision() == input.precision()
                         : "Inconsistent precision of aggregate Decimal!";
@@ -112,17 +112,17 @@ public class FieldProductAgg extends FieldAggregator {
                         acc.precision(),
                         acc.scale());
             case TINYINT:
-                return (byte) ((byte) accumulator / (byte) inputField);
+                return (byte) ((byte) accumulator / (byte) retractField);
             case SMALLINT:
-                return (short) ((short) accumulator / (short) inputField);
+                return (short) ((short) accumulator / (short) retractField);
             case INTEGER:
-                return (int) accumulator / (int) inputField;
+                return (int) accumulator / (int) retractField;
             case BIGINT:
-                return (long) accumulator / (long) inputField;
+                return (long) accumulator / (long) retractField;
             case FLOAT:
-                return (float) accumulator / (float) inputField;
+                return (float) accumulator / (float) retractField;
             case DOUBLE:
-                return (double) accumulator / (double) inputField;
+                return (double) accumulator / (double) retractField;
             default:
                 throw new IllegalArgumentException(
                         String.format(

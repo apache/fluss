@@ -273,7 +273,7 @@ public class AggregationContext {
                                 type));
             }
             aggregators[i] = factory.create(fieldType, aggFunc);
-            if (!primaryKeys.contains(fieldName) && aggFunc.isIgnoreRetract()) {
+            if (aggFunc.isIgnoreRetract()) {
                 aggregators[i] = new FieldIgnoreRetractAgg(aggregators[i]);
             }
         }

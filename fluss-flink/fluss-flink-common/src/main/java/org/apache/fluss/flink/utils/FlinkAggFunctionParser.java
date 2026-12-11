@@ -41,6 +41,7 @@ import java.util.stream.Collectors;
  * <pre>
  * fields.&lt;column&gt;.agg = &lt;function_name&gt;
  * fields.&lt;column&gt;.&lt;function_name&gt;.&lt;param_name&gt; = &lt;param_value&gt;
+ * fields.&lt;column&gt;.ignore-retract = true|false
  * </pre>
  *
  * <p>Examples:
@@ -127,6 +128,7 @@ public class FlinkAggFunctionParser {
      * <pre>
      * fields.&lt;column&gt;.agg = &lt;function_name&gt;
      * fields.&lt;column&gt;.&lt;function_name&gt;.&lt;param&gt; = &lt;value&gt;
+     * fields.&lt;column&gt;.ignore-retract = true|false (omitted when false)
      * </pre>
      */
     public static void formatAggFunctionToOptions(

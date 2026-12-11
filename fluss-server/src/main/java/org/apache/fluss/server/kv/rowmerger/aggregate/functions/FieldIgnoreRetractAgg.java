@@ -57,7 +57,7 @@ public final class FieldIgnoreRetractAgg extends FieldAggregator {
     }
 
     @Override
-    public void validateRetract(String columnName, DataType targetType, DataType inputType) {}
+    public void validateRetract(String columnName, DataType inputType) {}
 
     @Override
     public void reset() {

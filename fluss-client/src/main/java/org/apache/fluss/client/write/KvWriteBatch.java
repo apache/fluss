@@ -128,14 +128,9 @@ public class KvWriteBatch extends WriteBatch {
         if (!recordsBuilder.hasRoomFor(key, row) || isClosed()) {
             return false;
         } else {
-            if (hasMutationType) {
-                MutationType mutationType = writeRecord.getMutationType();
-                recordsBuilder.append(
-                        mutationType != null
-                                ? mutationType
-                                : row == null ? MutationType.DELETE : MutationType.UPSERT,
-                        key,
-                        row);
+            MutationType mutationType = writeRecord.getMutationType();
+            if (mutationType != null) {
+                recordsBuilder.append(mutationType, key, row);
             } else {
                 recordsBuilder.append(key, row);
             }

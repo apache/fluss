@@ -429,18 +429,29 @@ public final class AggregateFieldsProcessor {
             @Nullable BitSet targetColumnIds,
             RowEncoder encoder) {
         List<Schema.Column> columns = target.getSchema().getColumns();
+        InternalRow.FieldGetter[] inputGetters = inputContext.getFieldGetters();
+        BitSet primaryKeyPositions = target.getPrimaryKeyColsBitSet();
+        FieldAggregator[] aggregators = target.getAggregators();
         for (int i = 0; i < columns.size(); i++) {
             int id = columns.get(i).getColumnId();
-            Integer pos = inputContext.getFieldIndex(id);
-            if (pos == null || (targetColumnIds != null && !targetColumnIds.get(id))) {
+            if (targetColumnIds != null && !targetColumnIds.get(id)) {
                 encodeRetractNull(i, target, encoder);
-            } else {
-                Object field = inputContext.getFieldGetters()[pos].getFieldOrNull(input);
-                if (target.getPrimaryKeyColsBitSet().get(i)) {
-                    encoder.encodeField(i, field);
-                } else {
-                    retractAndEncode(null, field, target.getAggregators()[i], i, encoder, target);
+                continue;
+            }
+            int pos = i;
+            if (inputContext != target) {
+                Integer inputPos = inputContext.getFieldIndex(id);
+                if (inputPos == null) {
+                    encodeRetractNull(i, target, encoder);
+                    continue;
                 }
+                pos = inputPos;
+            }
+            Object field = inputGetters[pos].getFieldOrNull(input);
+            if (primaryKeyPositions.get(i)) {
+                encoder.encodeField(i, field);
+            } else {
+                retractAndEncode(null, field, aggregators[i], i, encoder, target);
             }
         }
     }

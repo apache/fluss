@@ -161,7 +161,6 @@ public class DefaultKvRecordBatch implements KvRecordBatch {
         return segment.getInt(position + RECORDS_COUNT_OFFSET);
     }
 
-    @Internal
     @Override
     public boolean hasMutationType() {
         return (segment.get(position + ATTRIBUTES_OFFSET) & HAS_MUTATION_TYPE_FLAG) != 0;

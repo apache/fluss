@@ -38,10 +38,7 @@ import static org.apache.fluss.record.LogRecordBatchFormat.recordBatchHeaderSize
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
-/**
- * A record to write to a table. It can represent an upsert operation, a delete operation, or an
- * append operation.
- */
+/** A record representing an upsert, retract, delete, or append operation on a table. */
 @Internal
 public final class WriteRecord {
 
@@ -135,24 +132,6 @@ public final class WriteRecord {
                 targetColumns,
                 mergeMode,
                 MutationType.RETRACT);
-    }
-
-    /** Creates a delete using the original KV batch format. */
-    public static WriteRecord forDelete(
-            TableInfo tableInfo,
-            PhysicalTablePath tablePath,
-            byte[] key,
-            byte[] bucketKey,
-            WriteFormat writeFormat,
-            @Nullable int[] targetColumns) {
-        return forDelete(
-                tableInfo,
-                tablePath,
-                key,
-                bucketKey,
-                writeFormat,
-                targetColumns,
-                MergeMode.DEFAULT);
     }
 
     /** Creates a delete using the original KV batch format and the selected merge mode. */
@@ -399,11 +378,6 @@ public final class WriteRecord {
     @Nullable
     public MutationType getMutationType() {
         return mutationType;
-    }
-
-    /** Returns whether this write retracts a contribution. */
-    public boolean isRetract() {
-        return mutationType == MutationType.RETRACT;
     }
 
     /** Returns whether this record starts a batch carrying mutation types. */

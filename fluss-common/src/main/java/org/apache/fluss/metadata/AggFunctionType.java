@@ -203,17 +203,13 @@ public enum AggFunctionType {
      * @throws IllegalArgumentException if the parameter value is invalid
      */
     public void validateParameter(String parameterName, String parameterValue) {
-        // Check if parameter is supported
-        if (!getSupportedParameters().contains(parameterName)) {
+        Set<String> supported = getSupportedParameters();
+        if (!supported.contains(parameterName)) {
             throw new IllegalArgumentException(
                     String.format(
                             "Parameter '%s' is not supported for aggregation function '%s'. "
                                     + "Supported parameters: %s",
-                            parameterName,
-                            this,
-                            getSupportedParameters().isEmpty()
-                                    ? "none"
-                                    : getSupportedParameters()));
+                            parameterName, this, supported));
         }
 
         if (PARAM_IGNORE_RETRACT.equals(parameterName)) {
@@ -268,7 +264,7 @@ public enum AggFunctionType {
                 }
                 break;
             default:
-                // No validation needed for other functions (they don't have parameters)
+                // No additional validation needed for other functions
                 break;
         }
     }

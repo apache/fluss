@@ -40,8 +40,8 @@ public class FieldLastValueAgg extends FieldAggregator {
     }
 
     @Override
-    public void validateRetract(String columnName, DataType targetType, DataType inputType) {
-        if (!targetType.isNullable()) {
+    public void validateRetract(String columnName, DataType inputType) {
+        if (!this.fieldType.isNullable()) {
             throw new InvalidKvMutationException(
                     "Cannot retract field '"
                             + columnName

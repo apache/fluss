@@ -1034,6 +1034,7 @@ Aggregates serialized Apache DataSketches HLL sketch values by union.
 - **Supported Data Types**: `BYTES`
 - **Behavior**: Merges incoming HLL sketches with the accumulator and stores compact serialized sketch bytes
 - **Null Handling**: Null values are ignored
+- **Retraction**: Not supported. Set `fields.<column>.ignore-retract=true` to preserve the sketch on retract.
 
 **Example:**
 <Tabs>
@@ -1102,6 +1103,7 @@ feature distributions.
 - **Supported Data Types**: `BYTES`
 - **Behavior**: Merges incoming KLL doubles sketches with the accumulator and stores serialized sketch bytes
 - **Null Handling**: Null values are ignored
+- **Retraction**: Not supported. Set `fields.<column>.ignore-retract=true` to preserve the sketch on retract.
 
 **Example:**
 <Tabs>
@@ -1501,7 +1503,7 @@ Zero, a product of one, empty arrays or maps, and all-null aggregate fields do n
 
 ### Arithmetic Failures
 
-An arithmetic failure while retracting a field rejects the write batch with `InvalidRecordException`. The error identifies the field, aggregation function, table ID, bucket and encoded primary key, and includes the arithmetic failure reason. Valid writes to other keys in the same batch also fail.
+An arithmetic failure while retracting a field rejects the write batch with `InvalidKvMutationException`, a subclass of `InvalidRecordException`. The error identifies the field, aggregation function, table ID, bucket and encoded primary key, and includes the arithmetic failure reason. Valid writes to other keys in the same batch also fail.
 
 For example, a `DECIMAL(10, 2)` PRODUCT accumulator stores `1.33 * 1.33` as `1.77`. Retracting `1.33` then requires the non-terminating division `1.77 / 1.33`, which fails under the exact division rules shared with Paimon 2.1.0.
 
@@ -1513,7 +1515,7 @@ In a Flink job, the failed write causes task failure. Recovery can replay the sa
 | --- | --- | --- |
 | `fields.<column>.ignore-retract` | `false` | Preserve this field on retract while retaining its configured upsert aggregation. This also permits a function without a retract implementation, such as MAX, to coexist with retractable fields. |
 
-Configure `fields.<column>.ignore-retract=true` on value columns of the aggregation table. Primary key columns always identify the row and cannot enable this option. Field retraction is independent of `table.delete.behavior`, which controls explicit delete operations.
+Configure `fields.<column>.ignore-retract=true` on value columns of the aggregation table. In Java, set the same rule with `AggFunction.withIgnoreRetract(true)`. Primary key columns always identify the row and cannot enable this option. Field retraction is independent of `table.delete.behavior`, which controls explicit delete operations.
 
 For example, an aggregation table can configure `fields.maximum.ignore-retract=true` alongside a SUM field. Retracting a row subtracts its SUM contribution and preserves the existing maximum. Upserting a row still applies MAX to that field. A field missing from an older input schema is preserved, rather than treated as an explicit null retract.
 
@@ -1523,7 +1525,7 @@ For example, an aggregation table can configure `fields.maximum.ignore-retract=t
 
 Use SQL `OPTIONS` to set job options such as `sink.enable-retract` and `sink.ignore-delete`. Configure `fields.<column>.ignore-retract` in the table definition: it is stored with the column's aggregation function and is not a job option. The TabletServer applies the persisted field rules.
 
-Flink SQL aggregation sinks with `sink.enable-retract=true` require the sink upsert materializer to be disabled. Set the following option in the session before planning the INSERT.
+Flink SQL aggregation sinks with `sink.enable-retract=true` and `sink.ignore-delete=false` require the sink upsert materializer to be disabled. Set the following option in the session before planning the INSERT.
 
 ```sql
 SET 'table.exec.sink.upsert-materialize' = 'NONE';
@@ -1531,7 +1533,7 @@ SET 'table.exec.sink.upsert-materialize' = 'NONE';
 
 The materializer maintains an upsert view for each target primary key. It can suppress the original retraction and emit an older row as a new contribution. For example, if two source keys contribute 10 and 20 to the same target key, deleting the second source row should leave a SUM of 10. Restoring the earlier row as another contribution can produce 40. With retract disabled, the sink follows Flink's existing planning rules.
 
-For an aggregation sink with `sink.enable-retract=true`:
+For an aggregation sink with `sink.enable-retract=true` and `sink.ignore-delete=false`:
 
 | Changelog kind | Operation |
 | --- | --- |
@@ -1539,7 +1541,7 @@ For an aggregation sink with `sink.enable-retract=true`:
 | UPDATE_BEFORE | Retract the input contribution. |
 | DELETE | Retract the input contribution. |
 
-`sink.ignore-delete=true` drops both UPDATE_BEFORE and DELETE before applying these rules, matching Paimon's `ignore-delete=true` input filtering. Explicit deletes follow `table.delete.behavior`. `allow` permits deletion, `ignore` skips it, and `disable` rejects it.
+`sink.ignore-delete=true` drops both UPDATE_BEFORE and DELETE, disabling sink retraction even if `sink.enable-retract=true`. Explicit deletes follow `table.delete.behavior`. `allow` permits deletion, `ignore` skips it, and `disable` rejects it.
 
 Java callers can use `retract(row)` in the default merge mode independently of the sink option. `table.newUpsert().enableRetract()` creates a writer that uses mutation-typed batches from its first record; the option also applies to typed POJO writers. An `OVERWRITE` writer rejects retract calls before enqueueing them. DataStream applications with custom serializers choose their operation types explicitly; `FlussSinkBuilder.setEnableRetract(true)` enables their RETRACT operations, and both UPSERT and RETRACT use the target columns configured on the writer. The table's field rules apply to each retract.
 
@@ -1547,19 +1549,20 @@ Java callers can use `retract(row)` in the default merge mode independently of t
 
 #### Fluss Validation
 
-The Flink SQL sink validates its job options during planning. Field rules are validated when the table is created and stored in its schema; statement hints cannot change them. The writer checks idempotence when it receives a RETRACT. The server checks participating fields against the record's input schema, the writer's target columns and the persisted aggregation rules. An unsupported participating field produces an `InvalidRecordException` that identifies the column.
+The Flink SQL sink validates its job options during planning. Field rules are validated when the table is created and stored in its schema; statement hints cannot change them. The writer checks idempotence when it receives a RETRACT. The server checks participating fields against the record's input schema, the writer's target columns and the persisted aggregation rules. An unsupported participating field produces an `InvalidKvMutationException` that identifies the column.
 
 For example, a table with a SUM field and a MAX field accepts forward contributions to both, even with retract enabled. An actual retract targeting both fields fails for MAX. Targeting only the SUM field, or configuring the MAX field with `ignore-retract=true`, permits the retract while preserving MAX. Ignoring retract does not recompute the maximum after a historical maximum is removed.
 
 #### Paimon Validation
 
-Paimon 2.1.0 also validates field retract support at runtime. Its [aggregation merge function](https://github.com/apache/paimon/blob/release-2.1.0/paimon-core/src/main/java/org/apache/paimon/mergetree/compact/aggregate/AggregateMergeFunction.java) dispatches an actual retract to the corresponding field aggregator. For a function without a retract implementation, the [default implementation](https://github.com/apache/paimon/blob/release-2.1.0/paimon-core/src/main/java/org/apache/paimon/mergetree/compact/aggregate/FieldAggregator.java) throws `UnsupportedOperationException` during merging unless the field ignores retract.
+Paimon 2.1.0 also checks field retract support at runtime. Retracting a field whose function does not implement retract throws `UnsupportedOperationException` unless the field ignores retract.
 
 The following table compares native field retract support, before applying `ignore-retract`. It does not imply that corresponding functions have identical forward aggregation or configuration options.
 
 | Fluss function | Fluss native retract | Paimon 2.1.0 counterpart and native retract |
 | --- | --- | --- |
 | `sum` | Supported; subtraction | `sum`: supported; subtraction |
+| `count` | Not implemented | No built-in `count`; use `sum` over numeric contributions |
 | `product` | Supported; division with numeric division constraints | `product`: supported; division with numeric division constraints |
 | `max` | Not implemented | `max`: not implemented |
 | `min` | Not implemented | `min`: not implemented |
@@ -1571,6 +1574,8 @@ The following table compares native field retract support, before applying `igno
 | `string_agg` | Not implemented | No separate built-in under this name; the related `listagg` does not implement retract |
 | `rbm32` | Not implemented | `rbm32`: not implemented |
 | `rbm64` | Not implemented | `rbm64`: not implemented |
+| `hll_sketch` | Not implemented | `hll_sketch`: not implemented |
+| `kll_double_sketch` | Not implemented | No built-in counterpart |
 | `bool_and` | Not implemented | `bool_and`: not implemented |
 | `bool_or` | Not implemented | `bool_or`: not implemented |
 | `last_n` | Not implemented | No built-in counterpart |
@@ -1585,13 +1590,9 @@ Each retract is processed independently in the order received. An adjacent retra
 
 Retract is not idempotent: applying a SUM retract twice subtracts the contribution twice. The client requires `client.writer.enable-idempotence` so transport retries can use writer-batch deduplication. This deduplication applies within a writer session; application replay with a new writer requires a recovery protocol. Flink undo recovery restores checkpoint state using OVERWRITE and is distinct from normal retract processing.
 
-KV batches retain magic 0. Attributes bit 0 indicates that each record carries an explicit MutationType byte, and the batch CRC covers that attribute. This extension leaves the persisted KV and changelog encodings unchanged.
+Upgrade all TabletServers to support `PUT_KV` v4 or later before enabling retract. A Flink sink with retract enabled and deletes not ignored, and a Java writer created with `table.newUpsert().enableRetract()`, use mutation-typed batches from the first record, even for insert-only input. A default Java `UpsertWriter` created without `enableRetract()` uses the original format until its first `retract()` call.
 
-Upgrade all TabletServers before enabling retract. A Flink sink with `sink.enable-retract=true` uses batches carrying mutation types from its first record, including insert-only input. A Java `UpsertWriter` initially uses the original batch format and switches to batches carrying mutation types after its first retract. A batch carrying mutation types requires PUT_KV API version 4 or later. If version negotiation selects a version below 4, the connection rejects the entire request containing the typed batch before transmission. Writers that do not enable or call retract continue to use the original format.
-
-The SQL writer uses the table schema available when it opens. Writers already running before `ADD COLUMN` keep encoding with their older schema ID, so the server distinguishes absent fields from explicit nulls and skips absent fields during retract. Sinks with an explicit target-column list (`INSERT INTO table_name (k, col1, ...)`) can also restart across `ADD COLUMN` because both upserts and retracts remain scoped to those columns. However, restarting a full-row retract-enabled sink after `ADD COLUMN` fails fast during initialization with a `ValidationException`, preventing newly added columns from being silently treated as explicit nulls or altering write semantics. To evolve a full-row retract job across `ADD COLUMN`, stop the job with a savepoint (`STOP JOB WITH SAVEPOINT`), recompile it against the latest table schema (or switch to an explicit target-column list), and restore from the savepoint.
-
-A KV batch carries one encoding schema ID. Records encoded with different schemas require separate batches.
+SQL writers already running before `ADD COLUMN` keep using their original schema, so retract skips newly added fields. A sink can restart across `ADD COLUMN` with an explicit target-column list that is a strict subset of the planned table columns (for example, `INSERT INTO table_name (k, col1)` on a table planned with `k`, `col1`, and `col2`). Upserts and retracts remain scoped to that list. Listing every planned column is a full-row write: the retract-enabled sink fails to initialize with a `ValidationException` after `ADD COLUMN`. To evolve a full-row job, stop it with a savepoint, replan against the new schema or use a partial target-column list, and restore from the savepoint.
 
 Integer SUM uses the same fixed-width arithmetic as forward aggregation, including wraparound at the type boundary.
 

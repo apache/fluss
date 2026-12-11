@@ -61,7 +61,7 @@ public class TableUpsert implements Upsert {
 
     @Override
     public Upsert partialUpdate(@Nullable int[] targetColumns) {
-        validateTargetColumns(tableInfo, targetColumns);
+        validateTargetColumns(targetColumns);
         return new TableUpsert(
                 tablePath, tableInfo, writerClient, targetColumns, mergeMode, retractEnabled);
     }
@@ -98,11 +98,11 @@ public class TableUpsert implements Upsert {
         return new TableUpsert(tablePath, tableInfo, writerClient, targetColumns, mergeMode, true);
     }
 
-    private void validateTargetColumns(TableInfo selectedTableInfo, @Nullable int[] columns) {
+    private void validateTargetColumns(@Nullable int[] columns) {
         if (columns == null) {
             return;
         }
-        int numColumns = selectedTableInfo.getRowType().getFieldCount();
+        int numColumns = this.tableInfo.getRowType().getFieldCount();
         for (int column : columns) {
             if (column < 0 || column >= numColumns) {
                 throw new IllegalArgumentException(

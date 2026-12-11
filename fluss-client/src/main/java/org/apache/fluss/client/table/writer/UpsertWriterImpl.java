@@ -60,24 +60,7 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
     /** Whether this table supports retract (only AGGREGATION merge engine). */
     private final boolean supportsRetract;
 
-    private boolean useMutationType;
-
-    UpsertWriterImpl(
-            TablePath tablePath,
-            TableInfo tableInfo,
-            @Nullable int[] partialUpdateColumns,
-            WriterClient writerClient) {
-        this(tablePath, tableInfo, partialUpdateColumns, writerClient, MergeMode.DEFAULT);
-    }
-
-    UpsertWriterImpl(
-            TablePath tablePath,
-            TableInfo tableInfo,
-            @Nullable int[] partialUpdateColumns,
-            WriterClient writerClient,
-            MergeMode mergeMode) {
-        this(tablePath, tableInfo, partialUpdateColumns, writerClient, mergeMode, false);
-    }
+    private volatile boolean useMutationType;
 
     UpsertWriterImpl(
             TablePath tablePath,

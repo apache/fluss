@@ -151,19 +151,13 @@ public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
             return future;
         }
         return future.thenAccept(
-                result ->
-                        reportOffsetIfAvailable(
-                                bucket.apply(result), logEndOffset.applyAsLong(result)));
-    }
-
-    /**
-     * Reports the offset to the upstream UndoRecoveryOperator if the bucket and offset are
-     * available.
-     */
-    private void reportOffsetIfAvailable(@Nullable TableBucket bucket, long logEndOffset) {
-        if (offsetReporter != null && bucket != null && logEndOffset >= 0) {
-            offsetReporter.reportOffset(bucket, logEndOffset);
-        }
+                result -> {
+                    TableBucket resultBucket = bucket.apply(result);
+                    long resultOffset = logEndOffset.applyAsLong(result);
+                    if (resultBucket != null && resultOffset >= 0) {
+                        offsetReporter.reportOffset(resultBucket, resultOffset);
+                    }
+                });
     }
 
     @Override

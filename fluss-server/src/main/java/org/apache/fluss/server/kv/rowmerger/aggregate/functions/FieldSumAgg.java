@@ -86,7 +86,7 @@ public class FieldSumAgg extends FieldAggregator {
     }
 
     @Override
-    public void validateRetract(String columnName, DataType targetType, DataType inputType) {}
+    public void validateRetract(String columnName, DataType inputType) {}
 
     @Override
     public Object retract(Object accumulator, Object retractField) {
