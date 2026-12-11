@@ -92,7 +92,7 @@ class SparkAsFlussRowTest extends FlussSparkTestBase {
   test("Fluss SparkAsFlussRow with arrays of rows, arrays and maps") {
     val schema = new StructType()
       .add("rows", ArrayType(new StructType().add("id", LongType).add("name", StringType)))
-      .add("arrays", ArrayType(ArrayType(IntegerType)))
+      .add("arrays", ArrayType(ArrayType(new StructType().add("id", LongType))))
       .add("maps", ArrayType(MapType(StringType, IntegerType)))
     val data = InternalRow(
       new GenericArrayData(
@@ -100,7 +100,9 @@ class SparkAsFlussRowTest extends FlussSparkTestBase {
           InternalRow(1L, UTF8String.fromString("a")),
           InternalRow(2L, UTF8String.fromString("b")))),
       new GenericArrayData(
-        Array[Any](new GenericArrayData(Array(1, 2)), new GenericArrayData(Array(3)))),
+        Array[Any](
+          new GenericArrayData(Array[Any](InternalRow(10L), InternalRow(11L))),
+          new GenericArrayData(Array[Any](InternalRow(12L))))),
       new GenericArrayData(
         Array[Any](ArrayBasedMapData.apply(Array[Any](UTF8String.fromString("k")), Array[Any](7))))
     )
@@ -112,8 +114,9 @@ class SparkAsFlussRowTest extends FlussSparkTestBase {
     assertThat(rows.getRow(1, 2).getString(1).toString).isEqualTo("b")
 
     val arrays = nested.getArray(1)
-    assertThat(arrays.getArray(0).toIntArray).containsExactly(Array(1, 2): _*)
-    assertThat(arrays.getArray(1).toIntArray).containsExactly(Array(3): _*)
+    assertThat(arrays.getArray(0).size()).isEqualTo(2)
+    assertThat(arrays.getArray(0).getRow(1, 1).getLong(0)).isEqualTo(11L)
+    assertThat(arrays.getArray(1).getRow(0, 1).getLong(0)).isEqualTo(12L)
 
     val map = nested.getArray(2).getMap(0)
     assertThat(map.keyArray().getString(0).toString).isEqualTo("k")
