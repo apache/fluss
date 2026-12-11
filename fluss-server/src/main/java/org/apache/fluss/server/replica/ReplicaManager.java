@@ -1509,10 +1509,14 @@ public class ReplicaManager implements ServerReconfigurable {
                 // register replica to remote log manager first.
                 remoteLogManager.registerReplica(replica);
 
-                // Load the latest lake progress before leader activation. Historical KV recovery
-                // requires its lake log end offset, while failures remain best effort for normal
-                // replicas.
-                if (replica.isDataLakeEnabled()) {
+                // Freezing the current leader only needs its local log end offset. It receives
+                // lake progress through NotifyLakeTableOffset. Keep the refresh for activation
+                // because historical KV recovery needs the latest lake log end offset.
+                boolean freezeCurrentLeader =
+                        data.isFrozen()
+                                && replica.isLeader()
+                                && data.getLeaderEpoch() == replica.getLeaderEpoch();
+                if (replica.isDataLakeEnabled() && !freezeCurrentLeader) {
                     updateWithLakeTableSnapshot(replica);
                 }
                 // An import always advances the leader epoch. Observe that publication before
