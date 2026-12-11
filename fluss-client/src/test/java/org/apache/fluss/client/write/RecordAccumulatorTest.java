@@ -842,6 +842,9 @@ class RecordAccumulatorTest {
                                     + DefaultKvRecordBatch.RECORD_BATCH_HEADER_SIZE);
             assertThat(retract.getEstimatedSizeInBytes())
                     .isEqualTo(upsert.getEstimatedSizeInBytes());
+        } else if (!useMutationType) {
+            assertThat(upsert.getMutationType()).isNull();
+            assertThat(delete.getMutationType()).isNull();
         }
         WriteRecord first =
                 precedingLegacyUpsert
@@ -874,7 +877,7 @@ class RecordAccumulatorTest {
             for (boolean typed : batchFormats) {
                 List<ReadyWriteBatch> batches =
                         accum.drain(pkCluster, Collections.singleton(node1.id()), Integer.MAX_VALUE)
-                                .get(node1.id());
+                                .getOrDefault(node1.id(), Collections.emptyList());
                 try {
                     assertThat(batches).hasSize(1);
                     DefaultKvRecordBatch batch =

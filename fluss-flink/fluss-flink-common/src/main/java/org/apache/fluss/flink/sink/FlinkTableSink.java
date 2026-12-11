@@ -235,7 +235,7 @@ public class FlinkTableSink
                                 lakeFormat,
                                 distributionMode,
                                 effectiveEnableRetract
-                                        ? RowDataSerializationSchema.forRetract(false)
+                                        ? RowDataSerializationSchema.forRetract()
                                         : new RowDataSerializationSchema(false, sinkIgnoreDelete),
                                 enableUndoRecovery,
                                 producerId,

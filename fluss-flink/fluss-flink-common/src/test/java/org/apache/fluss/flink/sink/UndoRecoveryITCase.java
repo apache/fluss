@@ -305,10 +305,12 @@ abstract class UndoRecoveryITCase {
         String target = names.tableName("retract_recovery_target");
         TablePath sourcePath = TablePath.of(DEFAULT_DB, source);
         TablePath targetPath = TablePath.of(DEFAULT_DB, target);
-        File failMarker = new File(failureMarkerDir, names.tableName("retract-recovery"));
+        File failMarker1 = new File(failureMarkerDir, names.tableName("retract-recovery-1"));
+        File failMarker2 = new File(failureMarkerDir, names.tableName("retract-recovery-2"));
         StreamTableEnvironment tEnv = initTableEnvironment(null, Duration.ofMinutes(10));
         tEnv.getConfig().set("table.exec.sink.upsert-materialize", "NONE");
-        tEnv.createTemporarySystemFunction("fail_on_key_once", new FailOnKeyOnce(failMarker));
+        tEnv.createTemporarySystemFunction(
+                "fail_on_key_once", new FailOnKeyOnce(failMarker1, failMarker2));
         String schema =
                 " (id BIGINT NOT NULL, total BIGINT NOT NULL, PRIMARY KEY (id) NOT ENFORCED)";
         tEnv.executeSql("CREATE TABLE " + source + schema + " WITH ('bucket.num' = '1')");
@@ -342,16 +344,20 @@ abstract class UndoRecoveryITCase {
             retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 3L)).isZero());
             writer.upsert(row(99L, 1L)).get();
             retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 99L)).isEqualTo(1L));
-            assertThat(failMarker).exists();
+            assertThat(failMarker1).exists();
             assertThat(lookupSum(targetPath, 3L)).isZero();
             assertThat(lookupSum(targetPath, 1L)).isEqualTo(30L);
 
+            writer.delete(row(1L, null)).get();
+            retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 1L)).isZero());
             miniCluster
                     .getMiniCluster()
                     .triggerCheckpoint(job.getJobID())
                     .get(60, TimeUnit.SECONDS);
-            writer.delete(row(1L, null)).get();
-            retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 1L)).isZero());
+            writer.upsert(row(98L, 1L)).get();
+            retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 98L)).isEqualTo(1L));
+            assertThat(failMarker2).exists();
+            assertThat(lookupSum(targetPath, 1L)).isZero();
             assertThat(lookupSum(targetPath, 3L)).isZero();
         } finally {
             try {
@@ -367,16 +373,19 @@ abstract class UndoRecoveryITCase {
         }
     }
 
-    /** Injects a single task failure after the test submits the marker key. */
+    /** Injects one task failure for each marker key. */
     public static class FailOnKeyOnce extends ScalarFunction {
-        private final String markerPath;
+        private final String markerPath1;
+        private final String markerPath2;
 
-        public FailOnKeyOnce(File marker) {
-            this.markerPath = marker.getAbsolutePath();
+        public FailOnKeyOnce(File marker1, File marker2) {
+            this.markerPath1 = marker1.getAbsolutePath();
+            this.markerPath2 = marker2.getAbsolutePath();
         }
 
         public boolean eval(long key) throws IOException {
-            if (key == 99L && !Files.exists(Paths.get(markerPath))) {
+            String markerPath = key == 99L ? markerPath1 : key == 98L ? markerPath2 : null;
+            if (markerPath != null && !Files.exists(Paths.get(markerPath))) {
                 Files.createFile(Paths.get(markerPath));
                 throw new IllegalStateException("Injected failure after checkpoint");
             }

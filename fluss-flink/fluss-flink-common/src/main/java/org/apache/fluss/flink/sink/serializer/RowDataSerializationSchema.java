@@ -127,8 +127,8 @@ public class RowDataSerializationSchema implements FlussSerializationSchema<RowD
 
     /** Creates a serializer that maps DELETE and UPDATE_BEFORE to field retractions. */
     @Internal
-    public static RowDataSerializationSchema forRetract(boolean ignoreDelete) {
-        return new RowDataSerializationSchema(false, ignoreDelete, true);
+    public static RowDataSerializationSchema forRetract() {
+        return new RowDataSerializationSchema(false, false, true);
     }
 
     private RowDataSerializationSchema(

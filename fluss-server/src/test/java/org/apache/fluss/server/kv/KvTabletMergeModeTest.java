@@ -20,7 +20,9 @@ package org.apache.fluss.server.kv;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
+import org.apache.fluss.exception.CorruptMessageException;
 import org.apache.fluss.exception.InvalidKvMutationException;
+import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.memory.TestingMemorySegmentPool;
 import org.apache.fluss.metadata.AggFunctions;
 import org.apache.fluss.metadata.KvFormat;
@@ -31,6 +33,7 @@ import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.ChangeType;
+import org.apache.fluss.record.DefaultKvRecordBatch;
 import org.apache.fluss.record.KvRecord;
 import org.apache.fluss.record.KvRecordBatch;
 import org.apache.fluss.record.KvRecordTestUtils;
@@ -50,6 +53,7 @@ import org.apache.fluss.server.kv.autoinc.TestingSequenceGeneratorFactory;
 import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer.Key;
 import org.apache.fluss.server.kv.rowmerger.RowMerger;
 import org.apache.fluss.server.log.FetchIsolation;
+import org.apache.fluss.server.log.LogAppendInfo;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.log.LogTestUtils;
 import org.apache.fluss.server.metrics.group.TestingMetricGroups;
@@ -698,7 +702,9 @@ class KvTabletMergeModeTest {
         long committedOffset = kvTablet.putAsLeader(retract, null, MergeMode.DEFAULT).lastOffset();
         long afterRetract = logTablet.localLogEndOffset();
 
-        assertThat(kvTablet.putAsLeader(retract, null, MergeMode.DEFAULT).duplicated()).isTrue();
+        LogAppendInfo duplicateInfo = kvTablet.putAsLeader(retract, null, MergeMode.DEFAULT);
+        assertThat(duplicateInfo.duplicated()).isTrue();
+        assertThat(duplicateInfo.shallowCount()).isEqualTo(1);
         assertThat(committedOffset).isEqualTo(afterRetract - 1);
         assertThat(logTablet.localLogEndOffset()).isEqualTo(afterRetract);
         byte[] value = kvTablet.getKvPreWriteBuffer().get(Key.of(key)).get();
@@ -708,6 +714,58 @@ class KvTabletMergeModeTest {
                                 .row
                                 .getDecimal(1, 10, 2))
                 .isEqualTo(Decimal.fromBigDecimal(new BigDecimal("1.00"), 10, 2));
+    }
+
+    @Test
+    void testCorruptDuplicateTypedBatchRollsBackAndThrowsCorruptMessage() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("factor", DataTypes.DECIMAL(10, 2), AggFunctions.PRODUCT())
+                        .primaryKey("id")
+                        .build();
+        initTablets(schema);
+        KvRecordTestUtils.KvRecordFactory factory =
+                KvRecordTestUtils.KvRecordFactory.of(schema.getRowType());
+        Decimal three = Decimal.fromBigDecimal(new BigDecimal("3.00"), 10, 2);
+        Decimal two = Decimal.fromBigDecimal(new BigDecimal("2.00"), 10, 2);
+        byte[] retractKey = "k1".getBytes();
+        byte[] upsertKey = "k2".getBytes();
+        KvRecord initial = factory.ofRecord(retractKey, new Object[] {1, three});
+        kvTablet.putAsLeader(kvRecordBatchFactory.ofRecords(initial), null, MergeMode.DEFAULT);
+        List<MutationRecordEntry> entries =
+                Arrays.asList(
+                        MutationRecordEntry.of(
+                                MutationType.UPSERT,
+                                factory.ofRecord(upsertKey, new Object[] {2, three})),
+                        MutationRecordEntry.of(MutationType.RETRACT, initial));
+        kvTablet.putAsLeader(
+                kvRecordBatchFactory.ofRecordsWithMutationType(entries, 17L, 0),
+                null,
+                MergeMode.DEFAULT);
+        long endOffset = logTablet.localLogEndOffset();
+        DefaultKvRecordBatch corrupt =
+                (DefaultKvRecordBatch)
+                        kvRecordBatchFactory.ofRecordsWithMutationType(entries, 17L, 0);
+        MemorySegment segment = corrupt.getMemorySegment();
+        int crcOffset = corrupt.getPosition() + Integer.BYTES + Byte.BYTES;
+        segment.put(crcOffset, (byte) (segment.get(crcOffset) ^ 1));
+
+        assertThatThrownBy(() -> kvTablet.putAsLeader(corrupt, null, MergeMode.DEFAULT))
+                .isInstanceOf(CorruptMessageException.class);
+        assertThat(logTablet.localLogEndOffset()).isEqualTo(endOffset);
+
+        kvTablet.putAsLeader(
+                kvRecordBatchFactory.ofRecords(factory.ofRecord(upsertKey, new Object[] {2, two})),
+                null,
+                MergeMode.DEFAULT);
+        byte[] value = kvTablet.getKvPreWriteBuffer().get(Key.of(upsertKey)).get();
+        assertThat(
+                        new ValueDecoder(schemaGetter, KvFormat.COMPACTED)
+                                .decodeValue(value)
+                                .row
+                                .getDecimal(1, 10, 2))
+                .isEqualTo(Decimal.fromBigDecimal(new BigDecimal("6.00"), 10, 2));
     }
 
     @Test
