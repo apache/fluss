@@ -89,6 +89,7 @@ public class FlussSource<OUT> extends FlinkSource<OUT> {
                 isPartitioned,
                 sourceOutputType,
                 projectedFields,
+                null,
                 logRecordBatchFilter,
                 validateBatchStartupMode(offsetsInitializer, hasPrimaryKey, streaming, tablePath),
                 stoppingOffsetsInitializer,

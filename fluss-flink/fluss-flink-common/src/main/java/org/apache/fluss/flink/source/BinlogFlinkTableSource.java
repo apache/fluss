@@ -189,6 +189,7 @@ public class BinlogFlinkTableSource
                         flussRowType,
                         null,
                         null,
+                        null,
                         offsetsInitializer,
                         stoppingOffsetsInitializer,
                         FlinkConnectorOptionsUtils.toBoundedness(streaming, boundedOptions),
