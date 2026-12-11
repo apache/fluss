@@ -65,9 +65,8 @@ public interface UpsertWriter extends TableWriter {
      * applied independently of adjacent writes. Atomicity is not provided across separate requests.
      *
      * <p>An arithmetic failure, such as integer or decimal division by zero or non-terminating
-     * decimal division, rejects the write batch with {@link
-     * org.apache.fluss.exception.InvalidRecordException}. The error identifies the field,
-     * aggregation function, table bucket and encoded primary key.
+     * decimal division, rejects the write batch. The error identifies the field, aggregation
+     * function, table bucket and encoded primary key.
      *
      * <p><b>Retract is NOT idempotent.</b> Applying the same retract twice subtracts the
      * contribution twice (e.g., for SUM). Correctness under retries relies on the server-side
@@ -80,9 +79,12 @@ public interface UpsertWriter extends TableWriter {
      * replaying).
      *
      * @param row the input contribution to retract, including primary key fields
-     * @return A {@link CompletableFuture} that returns retract result when complete normally.
-     * @throws org.apache.fluss.exception.InvalidKvMutationException if a participating field cannot
-     *     be retracted or the payload is invalid
+     * @return a future with the retract result, or one that completes exceptionally with {@link
+     *     org.apache.fluss.exception.InvalidKvMutationException} on server-side retract validation
+     *     or arithmetic failure
+     * @throws IllegalStateException if the table does not use the AGGREGATION merge engine, the
+     *     writer uses OVERWRITE merge mode, or writer idempotence is disabled
+     * @throws IllegalArgumentException if the row's field count does not match the writer schema
      */
     CompletableFuture<RetractResult> retract(InternalRow row);
 

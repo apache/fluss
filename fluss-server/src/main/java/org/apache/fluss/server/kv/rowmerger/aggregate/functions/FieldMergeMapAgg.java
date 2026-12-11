@@ -85,7 +85,7 @@ public class FieldMergeMapAgg extends FieldAggregator {
     }
 
     @Override
-    public void validateRetract(String columnName, DataType targetType, DataType inputType) {}
+    public void validateRetract(String columnName, DataType inputType) {}
 
     /**
      * Removes entries by the supplied keys regardless of their values. Overwritten values are not
@@ -97,7 +97,8 @@ public class FieldMergeMapAgg extends FieldAggregator {
             return accumulator;
         }
         InternalMap input = (InternalMap) retractField;
-        if (input.size() == 0) {
+        InternalMap accumulated = (InternalMap) accumulator;
+        if (input.size() == 0 || accumulated.size() == 0) {
             return accumulator;
         }
         Set<Object> retractKeys = new HashSet<>();
@@ -105,7 +106,6 @@ public class FieldMergeMapAgg extends FieldAggregator {
         for (int i = 0; i < input.size(); i++) {
             retractKeys.add(readMapKey(inputKeys, i));
         }
-        InternalMap accumulated = (InternalMap) accumulator;
         InternalArray keys = accumulated.keyArray();
         InternalArray values = accumulated.valueArray();
         Map<Object, Object> result = null;
@@ -149,9 +149,7 @@ public class FieldMergeMapAgg extends FieldAggregator {
         InternalArray keyArray = mapData.keyArray();
         InternalArray valueArray = mapData.valueArray();
         for (int i = 0; i < keyArray.size(); i++) {
-            Object key = keyGetter.getElementOrNull(keyArray, i);
-            Object value = valueGetter.getElementOrNull(valueArray, i);
-            map.put(binaryKeys ? new ByteArrayWrapper((byte[]) key) : key, value);
+            map.put(readMapKey(keyArray, i), valueGetter.getElementOrNull(valueArray, i));
         }
     }
 
@@ -160,8 +158,7 @@ public class FieldMergeMapAgg extends FieldAggregator {
         InternalArray valueArray = mapData.valueArray();
         // Scan backwards so duplicate stored keys retain their last value.
         for (int i = keyArray.size() - 1; i >= 0; i--) {
-            Object key = keyGetter.getElementOrNull(keyArray, i);
-            Object mapKey = binaryKeys ? new ByteArrayWrapper((byte[]) key) : key;
+            Object mapKey = readMapKey(keyArray, i);
             if (!map.containsKey(mapKey)) {
                 map.put(mapKey, valueGetter.getElementOrNull(valueArray, i));
             }

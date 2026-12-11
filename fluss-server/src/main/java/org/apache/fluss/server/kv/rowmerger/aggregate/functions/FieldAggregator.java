@@ -82,7 +82,7 @@ public abstract class FieldAggregator implements Serializable {
     }
 
     /** Validates whether this field may participate in a retract. */
-    public void validateRetract(String columnName, DataType targetType, DataType inputType) {
+    public void validateRetract(String columnName, DataType inputType) {
         throw new InvalidKvMutationException(
                 String.format("Column '%s' does not support RETRACT.", columnName));
     }

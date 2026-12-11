@@ -229,8 +229,7 @@ public class AggregateRowMerger implements RowMerger {
         for (int i = 0; i < aggregators.length; i++) {
             Schema.Column column = columns.get(i);
             FieldAggregator aggregator = aggregators[i];
-            if (aggregator == null
-                    || primaryKeyColumns.get(i)
+            if (primaryKeyColumns.get(i)
                     || (targetColumnIds != null && !targetColumnIds.get(column.getColumnId()))) {
                 continue;
             }
@@ -240,7 +239,6 @@ public class AggregateRowMerger implements RowMerger {
             }
             aggregator.validateRetract(
                     column.getName(),
-                    column.getDataType(),
                     inputContext.getSchema().getColumns().get(inputIndex).getDataType());
         }
     }

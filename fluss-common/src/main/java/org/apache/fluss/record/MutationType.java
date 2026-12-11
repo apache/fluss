@@ -42,10 +42,16 @@ public enum MutationType {
         this.value = value;
     }
 
+    /** Returns the serialized byte value of this mutation type. */
     public byte getValue() {
         return value;
     }
 
+    /**
+     * Returns the mutation type represented by the serialized byte value.
+     *
+     * @throws IllegalArgumentException if the value is unknown
+     */
     public static MutationType fromValue(byte value) {
         switch (value) {
             case 0:

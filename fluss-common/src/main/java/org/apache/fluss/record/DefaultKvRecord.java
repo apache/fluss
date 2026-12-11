@@ -282,7 +282,6 @@ public class DefaultKvRecord implements KvRecord {
         return value;
     }
 
-    @Internal
     @Override
     public MutationType getMutationType() {
         if (mutationType != null) {

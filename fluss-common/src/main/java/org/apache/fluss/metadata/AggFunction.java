@@ -67,6 +67,8 @@ public final class AggFunction implements Serializable {
             String ignoreRetract = normalized.get(AggFunctions.PARAM_IGNORE_RETRACT);
             if ("false".equalsIgnoreCase(ignoreRetract)) {
                 normalized.remove(AggFunctions.PARAM_IGNORE_RETRACT);
+            } else if ("true".equalsIgnoreCase(ignoreRetract)) {
+                normalized.put(AggFunctions.PARAM_IGNORE_RETRACT, "true");
             }
             this.parameters =
                     normalized.isEmpty()

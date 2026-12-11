@@ -38,6 +38,7 @@ import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.record.KvRecord;
 import org.apache.fluss.record.KvRecordBatch;
 import org.apache.fluss.record.KvRecordReadContext;
+import org.apache.fluss.record.MutationType;
 import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.PaddingRow;
 import org.apache.fluss.row.arrow.ArrowWriterProvider;
@@ -220,9 +221,13 @@ public final class KvWriteProcessor {
                         logTablet.findDuplicateBatch(
                                 kvRecords.writerId(), kvRecords.batchSequence());
                 if (duplicate.isPresent()) {
-                    stateAccessor.truncateTo(logEndOffsetOfPrevBatch, TruncateReason.DUPLICATED);
+                    if (kvRecords.isValid()) {
+                        stateAccessor.truncateTo(
+                                logEndOffsetOfPrevBatch, TruncateReason.DUPLICATED);
+                        return duplicate.get();
+                    }
+                    stateAccessor.truncateTo(logEndOffsetOfPrevBatch, TruncateReason.ERROR);
                     kvRecords.ensureValid();
-                    return duplicate.get();
                 }
             }
             // While encounter error here, the CDC logs may fail writing to disk,
@@ -263,7 +268,7 @@ public final class KvWriteProcessor {
         for (KvRecord kvRecord : kvRecords.records(readContext)) {
             byte[] primaryKey = BytesUtils.toArray(kvRecord.getKey());
             ByteArrayWrapper wrappedKey = new ByteArrayWrapper(primaryKey);
-            if (kvRecord.getRow() == null) {
+            if (kvRecord.getMutationType() == MutationType.DELETE && kvRecord.getRow() == null) {
                 if (shouldIgnoreDeletion(writeContext.rowMerger)) {
                     continue;
                 }

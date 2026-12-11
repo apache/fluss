@@ -218,6 +218,14 @@ public class FlinkConversions {
         // Check if aggregation merge engine is enabled to optimize parsing
         boolean isAggregationEngine = isAggregationMergeEngine(flinkTableConf);
 
+        // Build schema with physical columns
+        resolvedSchema.getColumns().stream()
+                .filter(Column::isPhysical)
+                .forEachOrdered(
+                        column ->
+                                addColumnToSchema(
+                                        schemBuilder, column, flinkTableConf, isAggregationEngine));
+
         Set<String> physicalColumns = new HashSet<>();
         resolvedSchema.getColumns().stream()
                 .filter(Column::isPhysical)
@@ -231,14 +239,6 @@ public class FlinkConversions {
                 }
             }
         }
-
-        // Build schema with physical columns
-        resolvedSchema.getColumns().stream()
-                .filter(Column::isPhysical)
-                .forEachOrdered(
-                        column ->
-                                addColumnToSchema(
-                                        schemBuilder, column, flinkTableConf, isAggregationEngine));
 
         // Configure auto-increment columns based on the 'auto-increment.fields' option.
         if (flinkTableConf.containsKey(AUTO_INCREMENT_FIELDS.key())) {

@@ -382,7 +382,7 @@ public final class LogTablet {
                                                 batch.lastOffset,
                                                 batch.timestamp,
                                                 batch.firstOffset(),
-                                                batch.offsetDelta + 1,
+                                                1,
                                                 0,
                                                 true);
                                 info.setDuplicated(true);
