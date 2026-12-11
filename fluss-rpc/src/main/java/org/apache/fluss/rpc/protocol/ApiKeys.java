@@ -49,8 +49,7 @@ public enum ApiKeys {
     // retriable KV_STORAGE_EXCEPTION instead.
     PRODUCE_LOG(1014, 0, 2, PUBLIC),
     // Version 1: Supports Variant field projection hints in fetch requests.
-    // Version 2: Supports reading deduplicating log batches with internal skipped change-type
-    // entries.
+    // Version 2: Supports reading ChangeType.DELETE entries in deduplicating Arrow batches.
     FETCH_LOG(1015, 0, 2, PUBLIC),
 
     // Version 0: Uses lake's encoder for primary key encoding (legacy behavior).

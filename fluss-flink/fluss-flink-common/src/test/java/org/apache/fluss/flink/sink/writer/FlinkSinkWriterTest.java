@@ -40,7 +40,6 @@ import org.apache.flink.metrics.Gauge;
 import org.apache.flink.metrics.Metric;
 import org.apache.flink.runtime.metrics.MetricNames;
 import org.apache.flink.runtime.metrics.util.InterceptingOperatorMetricGroup;
-import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.StringData;
@@ -54,7 +53,6 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
 import java.util.Collections;
-import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.BiConsumer;
 
@@ -108,42 +106,6 @@ public class FlinkSinkWriterTest extends FlinkTestBase {
         assertThat(((Counter) numRecordSend).getCount()).isGreaterThan(0);
 
         flinkSinkWriter.close();
-    }
-
-    @Test
-    void testAuthoritativeDeduplicationRejectsIgnoreDeleteWithoutDeclaredKey() throws Exception {
-        assertInvalidDeduplicationOptions(true, null, "insert-only");
-    }
-
-    @Test
-    void testDeclaredDeduplicationKeyMustMatchTable() throws Exception {
-        assertInvalidDeduplicationOptions(
-                false, Collections.singletonList("other_id"), "does not match");
-    }
-
-    private void assertInvalidDeduplicationOptions(
-            boolean ignoreDelete, List<String> declaredKeys, String message) throws Exception {
-        admin.createDatabase(sinkTablePath.getDatabaseName(), DatabaseDescriptor.EMPTY, true).get();
-        createTable(
-                sinkTablePath,
-                TableDescriptor.builder()
-                        .schema(
-                                Schema.newBuilder()
-                                        .column("id", DataTypes.INT())
-                                        .column("name", DataTypes.CHAR(10))
-                                        .deduplicationKey("id")
-                                        .build())
-                        .build());
-        Configuration config = FLUSS_CLUSTER_EXTENSION.getClientConfig();
-        MockWriterInitContext context =
-                new MockWriterInitContext(new InterceptingOperatorMetricGroup());
-        try (FlinkSinkWriter<RowData> writer =
-                createSinkWriter(
-                        config, context.getMailboxExecutor(), ignoreDelete, declaredKeys)) {
-            assertThatThrownBy(() -> writer.initialize(context.metricGroup()))
-                    .isInstanceOf(ValidationException.class)
-                    .hasMessageContaining(message);
-        }
     }
 
     @Test
@@ -342,14 +304,6 @@ public class FlinkSinkWriterTest extends FlinkTestBase {
 
     private FlinkSinkWriter<RowData> createSinkWriter(
             Configuration configuration, MailboxExecutor mailboxExecutor) throws Exception {
-        return createSinkWriter(configuration, mailboxExecutor, false, null);
-    }
-
-    private FlinkSinkWriter<RowData> createSinkWriter(
-            Configuration configuration,
-            MailboxExecutor mailboxExecutor,
-            boolean ignoreDelete,
-            List<String> declaredKeys) {
         RowType tableRowType =
                 RowType.of(
                         new LogicalType[] {new IntType(), new CharType(10)},
@@ -357,13 +311,7 @@ public class FlinkSinkWriterTest extends FlinkTestBase {
         RowDataSerializationSchema serializationSchema =
                 new RowDataSerializationSchema(true, false);
         return new AppendSinkWriter<>(
-                sinkTablePath,
-                configuration,
-                tableRowType,
-                mailboxExecutor,
-                serializationSchema,
-                ignoreDelete,
-                declaredKeys);
+                sinkTablePath, configuration, tableRowType, mailboxExecutor, serializationSchema);
     }
 
     static class MockSinkWriterContext implements SinkWriter.Context {

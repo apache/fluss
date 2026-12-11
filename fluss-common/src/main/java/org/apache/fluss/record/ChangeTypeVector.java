@@ -17,7 +17,6 @@
 
 package org.apache.fluss.record;
 
-import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.row.columnar.ByteColumnVector;
 
@@ -25,12 +24,6 @@ import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /** An on-memory change type vector. */
 public class ChangeTypeVector implements ByteColumnVector {
-
-    /**
-     * Marks a row filtered out by log deduplication in an Arrow batch's change-type vector. Older
-     * readers fail fast via {@link ChangeType#fromByteValue(byte)}.
-     */
-    @Internal public static final byte SKIP_BYTE = (byte) 5;
 
     private final MemorySegment segment;
     private final int position;
@@ -53,12 +46,6 @@ public class ChangeTypeVector implements ByteColumnVector {
     /** Get the change type at i-th position. */
     public ChangeType getChangeType(int i) {
         return ChangeType.fromByteValue(getByte(i));
-    }
-
-    /** Returns whether the row at position {@code i} was filtered out. */
-    @Internal
-    public boolean isSkipped(int i) {
-        return getByte(i) == SKIP_BYTE;
     }
 
     public int sizeInBytes() {

@@ -214,7 +214,7 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
     public ArrowScanRecords pollRecordBatch(Duration timeout) {
         if (hasDeduplicationKey) {
             throw new UnsupportedOperationException(
-                    "Arrow record batch polling is not supported for deduplicating log tables.");
+                    "Raw Arrow batch polling (pollRecordBatch) is not supported for deduplicating log tables; use poll() instead.");
         }
         if (variantProjection != null) {
             throw new UnsupportedOperationException(

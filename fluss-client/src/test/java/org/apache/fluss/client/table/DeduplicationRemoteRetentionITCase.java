@@ -62,7 +62,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
-import java.util.stream.Collectors;
 
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -172,7 +171,7 @@ class DeduplicationRemoteRetentionITCase {
     }
 
     @Test
-    void testRemoteCleanupWaitsForSnapshotAndKeepsKeysAfterFailover() throws Exception {
+    void testLocalCleanupWaitsForSnapshotAndKeepsKeysAfterFailover() throws Exception {
         TablePath path = tableNames.tablePath("dedup_remote_retention", "events");
         try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
                 Admin admin = connection.getAdmin()) {
@@ -236,22 +235,15 @@ class DeduplicationRemoteRetentionITCase {
                                         >= 2L,
                         Duration.ofSeconds(30),
                         "Second remote segment must be committed");
-                RemoteLogManifest beforeSnapshot = committedManifest(remote, bucket);
-                assertThat(beforeSnapshot.getRemoteLogSegmentList())
-                        .as(
-                                "Expired segments must remain until the key-state snapshot is committed")
-                        .contains(first)
-                        .hasSize(2);
-                List<FsPath> files =
-                        beforeSnapshot.getRemoteLogSegmentList().stream()
-                                .map(
-                                        segment ->
-                                                FlussPaths.remoteLogSegmentDir(
-                                                        directory, segment.remoteLogSegmentId()))
-                                .collect(Collectors.toList());
-                for (FsPath file : files) {
-                    assertThat(file.getFileSystem().exists(file)).isTrue();
-                }
+                RemoteLogSegment second =
+                        committedManifest(remote, bucket).getRemoteLogSegmentList().stream()
+                                .filter(segment -> segment.logicalStartOffset() == 1L)
+                                .findFirst()
+                                .orElseThrow(AssertionError::new);
+                FsPath firstFile =
+                        FlussPaths.remoteLogSegmentDir(directory, first.remoteLogSegmentId());
+                FsPath secondFile =
+                        FlussPaths.remoteLogSegmentDir(directory, second.remoteLogSegmentId());
                 log.deleteExpiredSegments();
                 assertThat(log.localLogStartOffset()).isZero();
                 assertThat(log.getMinRetainOffset()).isZero();
@@ -270,15 +262,11 @@ class DeduplicationRemoteRetentionITCase {
                                             .isEmpty()) {
                                 return false;
                             }
-                            for (FsPath file : files) {
-                                if (file.getFileSystem().exists(file)) {
-                                    return false;
-                                }
-                            }
-                            return true;
+                            return !firstFile.getFileSystem().exists(firstFile)
+                                    && !secondFile.getFileSystem().exists(secondFile);
                         },
                         Duration.ofSeconds(30),
-                        "Snapshot-covered remote files must expire");
+                        "Remote files must expire");
                 waitUntil(
                         () -> {
                             for (TabletServer server : CLUSTER.getTabletServers()) {

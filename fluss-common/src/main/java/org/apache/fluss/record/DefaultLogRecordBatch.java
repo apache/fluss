@@ -23,7 +23,6 @@ import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.exception.CorruptMessageException;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.LogFormat;
-import org.apache.fluss.record.bytesview.MemorySegmentBytesView;
 import org.apache.fluss.row.ProjectedRow;
 import org.apache.fluss.row.arrow.ArrowReader;
 import org.apache.fluss.row.columnar.ColumnarRow;
@@ -40,8 +39,6 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.nio.ByteBuffer;
-import java.util.Arrays;
-import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 
@@ -97,7 +94,6 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
     private MemorySegment segment;
     private int position;
     private byte magic;
-    @Nullable private List<MemorySegmentBytesView> batchSegments;
 
     // Cache for statistics to avoid repeated parsing
     private Optional<LogRecordBatchStatistics> cachedStatistics = null;
@@ -106,23 +102,8 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
         this.segment = segment;
         this.position = position;
         this.magic = segment.get(position + MAGIC_OFFSET);
-        this.batchSegments = null;
         // Reset cache when pointing to new memory segment
         this.cachedStatistics = null;
-    }
-
-    static DefaultLogRecordBatch pointToBatchSegments(List<MemorySegmentBytesView> segments) {
-        DefaultLogRecordBatch batch = new DefaultLogRecordBatch();
-        MemorySegmentBytesView header = segments.get(0);
-        batch.pointTo(header.getMemorySegment(), header.getPosition());
-        batch.batchSegments = segments;
-        return batch;
-    }
-
-    private DefaultLogRecordBatch contiguousBatch() {
-        DefaultLogRecordBatch batch = new DefaultLogRecordBatch();
-        batch.pointTo(MemoryLogRecords.copyBatchSegments(batchSegments, sizeInBytes()), 0);
-        return batch;
     }
 
     public void setBaseLogOffset(long baseLogOffset) {
@@ -202,11 +183,8 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
     }
 
     private long computeChecksum() {
-        int schemaIdOffset = schemaIdOffset(magic);
-        if (batchSegments != null) {
-            return Crc32C.compute(batchSegments, schemaIdOffset);
-        }
         ByteBuffer buffer = segment.wrap(position, sizeInBytes());
+        int schemaIdOffset = schemaIdOffset(magic);
         return Crc32C.compute(buffer, schemaIdOffset, sizeInBytes() - schemaIdOffset);
     }
 
@@ -270,9 +248,6 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
             return CloseableIterator.emptyIterator();
         }
 
-        if (batchSegments != null) {
-            return contiguousBatch().records(context);
-        }
         int schemaId = schemaId();
         long timestamp = commitTimestamp();
         LogFormat logFormat = context.getLogFormat();
@@ -297,9 +272,6 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
 
     @Override
     public ArrowBatchData loadArrowBatch(ReadContext context) {
-        if (batchSegments != null) {
-            return contiguousBatch().loadArrowBatch(context);
-        }
         if (context.getLogFormat() != LogFormat.ARROW) {
             throw new UnsupportedOperationException(
                     "loadArrowBatch is only supported for ARROW log format.");
@@ -334,11 +306,7 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
         }
     }
 
-    /**
-     * Adds a change-type vector to a non-empty append-only Arrow batch without re-encoding its IPC
-     * payload. Drops statistics because they describe the original, unfiltered rows. The source
-     * payload must remain readable until the synchronous WAL append finishes.
-     */
+    /** Adds change types to an append-only Arrow batch, dropping its original statistics. */
     @Internal
     public MemoryLogRecords withChangeTypeVector(byte[] changeTypes) {
         checkArgument(isAppendOnly(), "Expected an append-only Arrow batch");
@@ -351,8 +319,8 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
         checkArgument(
                 changeTypes != null && changeTypes.length == recordCount,
                 "Expected one change-type entry per record");
-        if (batchSegments != null) {
-            return contiguousBatch().withChangeTypeVector(changeTypes);
+        for (byte changeType : changeTypes) {
+            ChangeType.fromByteValue(changeType);
         }
         int headerSize = recordBatchHeaderSize(magic);
         int oldRecordsOffset = recordsDataOffset();
@@ -360,32 +328,35 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
                 oldRecordsOffset >= headerSize && oldRecordsOffset <= sizeInBytes(),
                 "Invalid records data offset");
         int arrowPayloadLength = sizeInBytes() - oldRecordsOffset;
-        byte[] prefix = new byte[Math.addExact(headerSize, changeTypes.length)];
-        segment.get(position, prefix, 0, headerSize);
-        MemorySegment header = MemorySegment.wrap(prefix);
+        byte[] bytes = new byte[headerSize + changeTypes.length + arrowPayloadLength];
+        segment.get(position, bytes, 0, headerSize);
+        MemorySegment header = MemorySegment.wrap(bytes);
+        header.put(attributeOffset(magic), (byte) (attributes() & ~APPEND_ONLY_FLAG_MASK));
         if (magic >= LOG_MAGIC_VALUE_V1) {
             header.putInt(statisticsLengthOffset(magic), 0);
         }
-        System.arraycopy(changeTypes, 0, prefix, headerSize, changeTypes.length);
-        header.put(attributeOffset(magic), (byte) (attributes() & ~APPEND_ONLY_FLAG_MASK));
+        header.putInt(LENGTH_OFFSET, bytes.length - LOG_OVERHEAD);
+        System.arraycopy(changeTypes, 0, bytes, headerSize, changeTypes.length);
+        segment.get(
+                position + oldRecordsOffset,
+                bytes,
+                headerSize + changeTypes.length,
+                arrowPayloadLength);
+        int schemaOffset = schemaIdOffset(magic);
         header.putInt(
-                LENGTH_OFFSET, Math.addExact(prefix.length, arrowPayloadLength) - LOG_OVERHEAD);
-        List<MemorySegmentBytesView> segments =
-                Arrays.asList(
-                        new MemorySegmentBytesView(header, 0, prefix.length),
-                        new MemorySegmentBytesView(
-                                segment, position + oldRecordsOffset, arrowPayloadLength));
-        header.putInt(crcOffset(magic), (int) Crc32C.compute(segments, schemaIdOffset(magic)));
-        return MemoryLogRecords.pointToSingleBatch(segments);
+                crcOffset(magic),
+                (int) Crc32C.compute(bytes, schemaOffset, bytes.length - schemaOffset));
+        return MemoryLogRecords.pointToBytes(bytes);
     }
 
     /** Creates a header-only batch that preserves writer state and occupies one log offset. */
     @Internal
-    public static MemoryLogRecords emptyControlBatch(
+    public static MemoryLogRecords emptyRecordBatch(
             byte magic, short schemaId, long writerId, int batchSequence) {
         validateSupportedMagic(magic);
         int headerSize = recordBatchHeaderSize(magic);
-        MemorySegment segment = MemorySegment.allocateHeapMemory(headerSize);
+        byte[] bytes = new byte[headerSize];
+        MemorySegment segment = MemorySegment.wrap(bytes);
         segment.putLong(BASE_OFFSET_OFFSET, 0L);
         segment.putInt(LENGTH_OFFSET, headerSize - LOG_OVERHEAD);
         segment.put(MAGIC_OFFSET, magic);
@@ -410,7 +381,7 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
                                 schemaOffset,
                                 headerSize - schemaOffset);
         segment.putInt(crcOffset(magic), crc);
-        return MemoryLogRecords.pointToMemory(segment, 0, headerSize);
+        return MemoryLogRecords.pointToBytes(bytes);
     }
 
     private static void validateSupportedMagic(byte magic) {
@@ -431,20 +402,14 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
         }
 
         DefaultLogRecordBatch that = (DefaultLogRecordBatch) o;
-        int size = sizeInBytes();
-        if (size != that.sizeInBytes()) {
-            return false;
-        }
-        DefaultLogRecordBatch left = batchSegments == null ? this : contiguousBatch();
-        DefaultLogRecordBatch right = that.batchSegments == null ? that : that.contiguousBatch();
-        return left.segment.equalTo(right.segment, left.position, right.position, size);
+        int sizeInBytes = sizeInBytes();
+        return sizeInBytes == that.sizeInBytes()
+                && segment.equalTo(that.segment, position, that.position, sizeInBytes);
     }
 
     @Override
     public int hashCode() {
-        return batchSegments == null
-                ? MurmurHashUtils.hashBytes(segment, position, sizeInBytes())
-                : contiguousBatch().hashCode();
+        return MurmurHashUtils.hashBytes(segment, position, sizeInBytes());
     }
 
     private CloseableIterator<LogRecord> rowRecordIterator(
@@ -548,8 +513,14 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
             plan.clear();
             throw new IllegalArgumentException(ARROW_ROW_COUNT_MISMATCH);
         }
-        return new ArrowLogRecordIterator(
-                baseLogOffset(), plan, reader, commitTimestamp(), changeTypes);
+        return new ArrowLogRecordIterator(plan, reader, commitTimestamp(), plan.createOutputRow()) {
+            @Override
+            protected ChangeType getChangeType(int rowId) {
+                return changeTypes == null
+                        ? ChangeType.APPEND_ONLY
+                        : changeTypes.getChangeType(rowId);
+            }
+        };
     }
 
     /** Returns whether the batch uses append-only encoding. */
@@ -558,63 +529,50 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
         return (attributes() & APPEND_ONLY_FLAG_MASK) > 0;
     }
 
-    /** Iterates over retained Arrow rows using their physical slot offsets. */
-    private static final class ArrowLogRecordIterator implements CloseableIterator<LogRecord> {
-        private final long baseOffset;
+    /** The basic implementation for Arrow log record iterator. */
+    private abstract class ArrowLogRecordIterator extends LogRecordIterator {
         private final ArrowReadPlan plan;
         private final ArrowReader reader;
         private final long timestamp;
-        private final int rowCount;
-        @Nullable private final ChangeTypeVector changeTypes;
+        private int rowId = 0;
         @Nullable private final ProjectedRow outputProjection;
-        private int rowId;
 
         private ArrowLogRecordIterator(
-                long baseOffset,
                 ArrowReadPlan plan,
                 ArrowReader reader,
                 long timestamp,
-                @Nullable ChangeTypeVector changeTypes) {
-            this.baseOffset = baseOffset;
+                @Nullable ProjectedRow outputProjection) {
             this.plan = plan;
             this.reader = reader;
             this.timestamp = timestamp;
-            this.rowCount = reader.getRowCount();
-            this.changeTypes = changeTypes;
-            this.outputProjection = plan.createOutputRow();
-            advanceToNextValidRow();
+            this.outputProjection = outputProjection;
         }
 
-        private void advanceToNextValidRow() {
-            while (rowId < rowCount && changeTypes != null && changeTypes.isSkipped(rowId)) {
-                rowId++;
-            }
-        }
+        protected abstract ChangeType getChangeType(int rowId);
 
         @Override
         public boolean hasNext() {
-            return rowId < rowCount;
+            return rowId < reader.getRowCount();
         }
 
         @Override
-        public LogRecord next() {
-            if (!hasNext()) {
-                throw new NoSuchElementException();
-            }
+        protected LogRecord readNext(long baseOffset) {
             ColumnarRow originalRow = reader.read(rowId);
             LogRecord record =
                     new GenericRecord(
                             baseOffset + rowId,
                             timestamp,
-                            changeTypes == null
-                                    ? ChangeType.APPEND_ONLY
-                                    : changeTypes.getChangeType(rowId),
+                            getChangeType(rowId),
                             outputProjection == null
                                     ? originalRow
                                     : outputProjection.replaceRow(originalRow));
             rowId++;
-            advanceToNextValidRow();
             return record;
+        }
+
+        @Override
+        protected boolean ensureNoneRemaining() {
+            return true;
         }
 
         @Override
@@ -703,9 +661,6 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
             int statisticsLength = segment.getInt(position + statisticsLengthOffset(magic));
             if (statisticsLength == 0) {
                 return Optional.empty();
-            }
-            if (statisticsLength > 0 && batchSegments != null) {
-                return contiguousBatch().parseStatistics(context);
             }
 
             RowType rowType = context.getRowType(schemaId());

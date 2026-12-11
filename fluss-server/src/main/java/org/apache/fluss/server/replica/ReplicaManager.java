@@ -55,6 +55,7 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.metrics.MetricNames;
 import org.apache.fluss.metrics.groups.MetricGroup;
 import org.apache.fluss.plugin.PluginManager;
+import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.record.DefaultKvRecordBatch;
 import org.apache.fluss.record.KeyRecordBatch;
 import org.apache.fluss.record.KvRecordBatch;
@@ -198,7 +199,10 @@ public class ReplicaManager implements ServerReconfigurable {
      */
     private static final short PUT_KV_VERSION_WITH_STORAGE_BACKPRESSURE = 2;
 
-    /** First client read versions that can skip suppressed Arrow WAL slots. */
+    /**
+     * First client read versions that can skip {@link ChangeType#DELETE} entries in deduplicating
+     * Arrow batches.
+     */
     private static final short FETCH_LOG_DEDUPLICATION_MIN_VERSION = 2;
 
     private final Configuration conf;

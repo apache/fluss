@@ -75,11 +75,12 @@ acknowledgments, and recovery follow the primary-key table's existing behavior.
 A fully filtered write can produce an empty log batch, which advances the log
 offset and writer sequence without producing rows for readers.
 Internally, the table uses first-row semantics with a presence marker per key;
-complete rows are stored only in the log.
+complete rows are stored only in the log. Local log cleanup retains the WAL
+needed to recover key state from the latest completed KV snapshot.
 
 The Flink sink accepts insert-only input. Sources read only the retained rows
 through log scans. Updates, deletes, keyed lookups, full-row KV
-snapshots, multi-table writes, lake tiering, historical writes, and Arrow record-batch
+snapshots, lake tiering, historical writes, and Arrow record-batch
 polling (`pollRecordBatch`) are unsupported.
 Exact row-count metadata is unavailable; count queries scan retained log records.
 Deduplicating log tables require the `ARROW` log format and do not support Java

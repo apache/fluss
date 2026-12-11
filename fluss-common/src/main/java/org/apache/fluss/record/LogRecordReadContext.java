@@ -17,6 +17,7 @@
 
 package org.apache.fluss.record;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.LogFormat;
@@ -85,6 +86,7 @@ public class LogRecordReadContext
     // importing unshaded Arrow classes in this module (they are provided-scope)
     @Nullable private volatile AutoCloseable unshadedBufferAllocator;
     private final boolean projectionPushDowned;
+    private final boolean deduplicating;
     private final SchemaGetter schemaGetter;
     private final ConcurrentHashMap<Integer, ArrowReadPlan> arrowReadPlans =
             new ConcurrentHashMap<>();
@@ -159,7 +161,8 @@ public class LogRecordReadContext
                     target,
                     projectionPushDowned,
                     schemaGetter,
-                    allocationManagerFactory);
+                    allocationManagerFactory,
+                    tableInfo.hasDeduplicationKey());
         } else if (logFormat == LogFormat.INDEXED) {
             return createIndexedReadContext(tableInfo.getTableId(), target, schemaGetter);
         } else if (logFormat == LogFormat.COMPACTED) {
@@ -178,26 +181,33 @@ public class LogRecordReadContext
             @Nullable ReadTarget target,
             boolean projectionPushDowned,
             SchemaGetter schemaGetter,
-            @Nullable AllocationManager.Factory allocationManagerFactory) {
+            @Nullable AllocationManager.Factory allocationManagerFactory,
+            boolean deduplicating) {
         // TODO: use a more reasonable memory limit
         // When allocationManagerFactory is null, the RootAllocator falls back to Arrow's default
         // Netty-based allocator, so the context owns nothing beyond the allocator it closes.
         BufferAllocator allocator =
                 BufferAllocatorUtil.createBufferAllocator(allocationManagerFactory);
         return new LogRecordReadContext(
-                tableId, LogFormat.ARROW, target, allocator, projectionPushDowned, schemaGetter);
+                tableId,
+                LogFormat.ARROW,
+                target,
+                allocator,
+                projectionPushDowned,
+                schemaGetter,
+                deduplicating);
     }
 
     private static LogRecordReadContext createIndexedReadContext(
             long tableId, @Nullable ReadTarget target, SchemaGetter schemaGetter) {
         return new LogRecordReadContext(
-                tableId, LogFormat.INDEXED, target, null, false, schemaGetter);
+                tableId, LogFormat.INDEXED, target, null, false, schemaGetter, false);
     }
 
     private static LogRecordReadContext createCompactedRowReadContext(
             long tableId, @Nullable ReadTarget target, @Nullable SchemaGetter schemaGetter) {
         return new LogRecordReadContext(
-                tableId, LogFormat.COMPACTED, target, null, false, schemaGetter);
+                tableId, LogFormat.COMPACTED, target, null, false, schemaGetter, false);
     }
 
     // -------------------------------------------------------------------------
@@ -218,7 +228,7 @@ public class LogRecordReadContext
             RowType rowType, int schemaId, SchemaGetter schemaGetter) {
         int[] selectedFields = IntStream.range(0, rowType.getFieldCount()).toArray();
         ReadTarget target = new ReadTarget(schemaId, rowType, selectedFields, LogFormat.ARROW);
-        return createArrowReadContext(-1L, target, false, schemaGetter, null);
+        return createArrowReadContext(-1L, target, false, schemaGetter, null, false);
     }
 
     @VisibleForTesting
@@ -238,7 +248,7 @@ public class LogRecordReadContext
                         : null;
         ReadTarget target =
                 new ReadTarget(schemaId, rowType, selectedFields, LogFormat.ARROW, sourceFields);
-        return createArrowReadContext(-1L, target, projectionPushDowned, schemaGetter, null);
+        return createArrowReadContext(-1L, target, projectionPushDowned, schemaGetter, null, false);
     }
 
     /**
@@ -274,18 +284,26 @@ public class LogRecordReadContext
             @Nullable ReadTarget target,
             @Nullable BufferAllocator bufferAllocator,
             boolean projectionPushDowned,
-            SchemaGetter schemaGetter) {
+            SchemaGetter schemaGetter,
+            boolean deduplicating) {
         this.tableId = tableId;
         this.logFormat = logFormat;
         this.target = target;
         this.bufferAllocator = bufferAllocator;
         this.projectionPushDowned = projectionPushDowned;
         this.schemaGetter = schemaGetter;
+        this.deduplicating = deduplicating;
     }
 
     // -------------------------------------------------------------------------
     //  ReadContext interface methods
     // -------------------------------------------------------------------------
+
+    /** Returns whether this context reads a deduplicating log table. */
+    @Internal
+    public boolean isDeduplicating() {
+        return deduplicating;
+    }
 
     @Override
     public LogFormat getLogFormat() {

@@ -60,7 +60,6 @@ import java.util.UUID;
 import java.util.stream.Stream;
 
 import static org.apache.fluss.compression.ArrowCompressionInfo.DEFAULT_COMPRESSION;
-import static org.apache.fluss.record.ChangeTypeVector.SKIP_BYTE;
 import static org.apache.fluss.record.LogRecordBatchFormat.LENGTH_OFFSET;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V0;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V1;
@@ -109,8 +108,9 @@ class FileLogProjectionTest {
             original = addStatisticsToAppendOnlyRecords(original, rowType, schemaId, rows);
         }
         DefaultLogRecordBatch source = (DefaultLogRecordBatch) original.batchIterator().next();
-        byte insert = ChangeType.INSERT.toByteValue();
-        byte[] changeTypes = {SKIP_BYTE, insert, SKIP_BYTE, insert, SKIP_BYTE};
+        byte append = ChangeType.APPEND_ONLY.toByteValue();
+        byte delete = ChangeType.DELETE.toByteValue();
+        byte[] changeTypes = {delete, append, delete, append, delete};
         MemoryLogRecords deduplicated = source.withChangeTypeVector(changeTypes);
         DefaultLogRecordBatch batch = (DefaultLogRecordBatch) deduplicated.batchIterator().next();
         assertThat(batch.magic()).isEqualTo(magic);
@@ -148,14 +148,14 @@ class FileLogProjectionTest {
                         createArrowReadContext(
                                 rowType.project(columns), schemaId, testingSchemaGetter, true)) {
             assertDeduplicatedCounts(batch);
-            assertRetainedRows(batch, fullContext);
+            assertRowsWithChangeTypes(batch, fullContext);
 
             file.append(deduplicated);
             LogRecordBatch fileBatch =
                     new FileLogInputStream(file, 0, file.sizeInBytes()).nextBatch();
             assertThat(fileContext.getArrowReadPlan(schemaId).isProjected()).isTrue();
             assertDeduplicatedCounts(fileBatch);
-            assertRetainedRows(fileBatch, fileContext);
+            assertRowsWithChangeTypes(fileBatch, fileContext);
             fileBatch.ensureValid();
             assertDeduplicatedCounts(fileBatch);
 
@@ -175,7 +175,7 @@ class FileLogProjectionTest {
             }
             LogRecordBatch projectedBatch = projected.batches().iterator().next();
             assertDeduplicatedCounts(projectedBatch);
-            assertRetainedRows(projectedBatch, clientContext);
+            assertRowsWithChangeTypes(projectedBatch, clientContext);
         }
     }
 
@@ -223,19 +223,23 @@ class FileLogProjectionTest {
         assertThat(batch.nextLogOffset()).isEqualTo(105L);
     }
 
-    private static void assertRetainedRows(LogRecordBatch batch, LogRecordReadContext context) {
+    private static void assertRowsWithChangeTypes(
+            LogRecordBatch batch, LogRecordReadContext context) {
         try (CloseableIterator<LogRecord> records = batch.records(context)) {
-            assertRetainedRow(records.next(), 101L, 2);
-            assertRetainedRow(records.next(), 103L, 4);
+            assertRow(records.next(), 100L, 1, ChangeType.DELETE);
+            assertRow(records.next(), 101L, 2, ChangeType.APPEND_ONLY);
+            assertRow(records.next(), 102L, 3, ChangeType.DELETE);
+            assertRow(records.next(), 103L, 4, ChangeType.APPEND_ONLY);
+            assertRow(records.next(), 104L, 5, ChangeType.DELETE);
             assertThat(records.hasNext()).isFalse();
             assertThatThrownBy(records::next).isInstanceOf(NoSuchElementException.class);
         }
     }
 
-    private static void assertRetainedRow(LogRecord record, long offset, int value) {
+    private static void assertRow(LogRecord record, long offset, int value, ChangeType changeType) {
         assertThat(record.logOffset()).isEqualTo(offset);
         assertThat(record.timestamp()).isEqualTo(1234L);
-        assertThat(record.getChangeType()).isEqualTo(ChangeType.INSERT);
+        assertThat(record.getChangeType()).isEqualTo(changeType);
         assertThat(record.getRow().getInt(0)).isEqualTo(value);
     }
 

@@ -23,7 +23,6 @@ import org.apache.fluss.bucketing.BucketingFunction;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.row.InternalRow;
-import org.apache.fluss.row.compacted.NullableCompactedKeyEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.types.RowType;
 
@@ -130,7 +129,8 @@ public final class BucketCalculator {
         DataLakeFormat lakeFormat = tableInfo.getTableConfig().getDataLakeFormat().orElse(null);
         KeyEncoder bucketKeyEncoder;
         if (tableInfo.hasDeduplicationKey()) {
-            bucketKeyEncoder = new NullableCompactedKeyEncoder(rowType, tableInfo.getBucketKeys());
+            bucketKeyEncoder =
+                    KeyEncoder.ofDeduplicationKeyEncoder(rowType, tableInfo.getBucketKeys());
         } else if (tableInfo.hasPrimaryKey() && tableInfo.isDefaultBucketKey()) {
             bucketKeyEncoder =
                     KeyEncoder.ofBucketKeyEncoder(

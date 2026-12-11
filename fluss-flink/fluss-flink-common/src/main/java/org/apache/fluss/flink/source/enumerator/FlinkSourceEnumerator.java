@@ -199,8 +199,6 @@ public class FlinkSourceEnumerator
      */
     private final Collection<SourceSplitBase> unassignedSplits;
 
-    @Nullable private final List<String> declaredDeduplicationKeys;
-
     private final LeaseContext leaseContext;
 
     /** checkpointId -> tableBuckets who finished consume kv snapshots. */
@@ -355,8 +353,7 @@ public class FlinkSourceEnumerator
                 leaseContext,
                 checkpointTriggeredBefore,
                 false,
-                Collections.emptyList(),
-                null);
+                Collections.emptyList());
     }
 
     public FlinkSourceEnumerator(
@@ -438,8 +435,7 @@ public class FlinkSourceEnumerator
                 leaseContext,
                 checkpointTriggeredBefore,
                 initialDiscoveryFinished,
-                unassignedSplits,
-                null);
+                unassignedSplits);
     }
 
     public FlinkSourceEnumerator(
@@ -462,8 +458,7 @@ public class FlinkSourceEnumerator
             LeaseContext leaseContext,
             boolean checkpointTriggeredBefore,
             boolean initialDiscoveryFinished,
-            Collection<SourceSplitBase> unassignedSplits,
-            @Nullable List<String> declaredDeduplicationKeys) {
+            Collection<SourceSplitBase> unassignedSplits) {
         this(
                 tablePath,
                 flussConf,
@@ -485,8 +480,7 @@ public class FlinkSourceEnumerator
                 leaseContext,
                 checkpointTriggeredBefore,
                 initialDiscoveryFinished,
-                unassignedSplits,
-                declaredDeduplicationKeys);
+                unassignedSplits);
     }
 
     FlinkSourceEnumerator(
@@ -527,8 +521,7 @@ public class FlinkSourceEnumerator
                 leaseContext,
                 checkpointTriggeredBefore,
                 false,
-                Collections.emptyList(),
-                null);
+                Collections.emptyList());
     }
 
     FlinkSourceEnumerator(
@@ -572,8 +565,7 @@ public class FlinkSourceEnumerator
                 leaseContext,
                 checkpointTriggeredBefore,
                 initialDiscoveryFinished,
-                unassignedSplits,
-                null);
+                unassignedSplits);
     }
 
     FlinkSourceEnumerator(
@@ -597,15 +589,13 @@ public class FlinkSourceEnumerator
             LeaseContext leaseContext,
             boolean checkpointTriggeredBefore,
             boolean initialDiscoveryFinished,
-            Collection<SourceSplitBase> unassignedSplits,
-            @Nullable List<String> declaredDeduplicationKeys) {
+            Collection<SourceSplitBase> unassignedSplits) {
         checkArgument(
                 splitPerAssignmentBatchSize > 0,
                 "Split assignment batch size must be positive, but was %s.",
                 splitPerAssignmentBatchSize);
         this.tablePath = checkNotNull(tablePath);
         this.flussConf = checkNotNull(flussConf);
-        this.declaredDeduplicationKeys = declaredDeduplicationKeys;
         this.hasPrimaryKey = hasPrimaryKey;
         this.isPartitioned = isPartitioned;
         this.context = checkNotNull(context);
@@ -657,18 +647,12 @@ public class FlinkSourceEnumerator
         bucketOffsetsRetriever = new BucketOffsetsRetrieverImpl(flussAdmin, tablePath);
         try {
             tableInfo = flussAdmin.getTableInfo(tablePath).get();
+            lakeEnabled = tableInfo.getTableConfig().isDataLakeEnabled();
         } catch (Exception e) {
             throw new FlinkRuntimeException(
                     String.format("Failed to get table info for %s", tablePath),
                     ExceptionUtils.stripCompletionException(e));
         }
-
-        if (declaredDeduplicationKeys != null
-                && !declaredDeduplicationKeys.equals(tableInfo.getDeduplicationKeys())) {
-            throw new IllegalArgumentException(
-                    "Deduplication key does not match the authoritative Fluss table.");
-        }
-        lakeEnabled = tableInfo.getTableConfig().isDataLakeEnabled();
 
         // Find splits where the start offset has been initialized but not yet assigned to readers.
         // These splits must not be reinitialized to keep offsets consistent with first discovery.

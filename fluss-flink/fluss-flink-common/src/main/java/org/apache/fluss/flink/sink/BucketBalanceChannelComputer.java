@@ -26,7 +26,6 @@ import org.apache.fluss.flink.sink.serializer.FlussSerializationSchema;
 import org.apache.fluss.flink.sink.serializer.SerializerInitContextImpl;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.row.InternalRow;
-import org.apache.fluss.row.compacted.NullableCompactedKeyEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.types.RowType;
 
@@ -97,7 +96,7 @@ public class BucketBalanceChannelComputer<InputT> implements ChannelComputer<Inp
         this.numChannels = numChannels;
         KeyEncoder bucketKeyEncoder =
                 nullableBucketKey
-                        ? new NullableCompactedKeyEncoder(flussRowType, bucketKeys)
+                        ? KeyEncoder.ofDeduplicationKeyEncoder(flussRowType, bucketKeys)
                         : KeyEncoder.ofBucketKeyEncoder(flussRowType, bucketKeys, lakeFormat);
         this.bucketBalanceRouter =
                 new BucketBalanceRouter(

@@ -29,10 +29,7 @@ import org.apache.flink.api.common.operators.MailboxExecutor;
 import org.apache.flink.metrics.groups.SinkWriterMetricGroup;
 import org.apache.flink.table.types.logical.RowType;
 
-import javax.annotation.Nullable;
-
 import java.io.IOException;
-import java.util.List;
 import java.util.concurrent.CompletableFuture;
 
 import static org.apache.fluss.utils.Preconditions.checkState;
@@ -47,18 +44,8 @@ public class AppendSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
             Configuration flussConfig,
             RowType tableRowType,
             MailboxExecutor mailboxExecutor,
-            FlussSerializationSchema<InputT> serializationSchema,
-            boolean ignoreDelete,
-            @Nullable List<String> declaredDeduplicationKeys) {
-        super(
-                tablePath,
-                flussConfig,
-                tableRowType,
-                null,
-                mailboxExecutor,
-                serializationSchema,
-                ignoreDelete,
-                declaredDeduplicationKeys);
+            FlussSerializationSchema<InputT> serializationSchema) {
+        super(tablePath, flussConfig, tableRowType, mailboxExecutor, serializationSchema);
     }
 
     @Override

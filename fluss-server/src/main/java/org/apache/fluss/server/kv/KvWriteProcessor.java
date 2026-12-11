@@ -35,7 +35,6 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.record.BinaryValue;
 import org.apache.fluss.record.ChangeType;
-import org.apache.fluss.record.ChangeTypeVector;
 import org.apache.fluss.record.DefaultLogRecordBatch;
 import org.apache.fluss.record.KvRecord;
 import org.apache.fluss.record.KvRecordBatch;
@@ -49,7 +48,6 @@ import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.PaddingRow;
 import org.apache.fluss.row.RowPartitionGetter;
 import org.apache.fluss.row.arrow.ArrowWriterProvider;
-import org.apache.fluss.row.compacted.NullableCompactedKeyEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvValueLayout;
@@ -355,7 +353,7 @@ public final class KvWriteProcessor implements AutoCloseable {
                 outRecords = records;
             } else if (retainedCount == 0) {
                 outRecords =
-                        DefaultLogRecordBatch.emptyControlBatch(
+                        DefaultLogRecordBatch.emptyRecordBatch(
                                 batch.magic(),
                                 batch.schemaId(),
                                 batch.writerId(),
@@ -396,10 +394,10 @@ public final class KvWriteProcessor implements AutoCloseable {
                 KvPreWriteBuffer.Key key = stateAccessor.encodeKey(encodedKey, null);
                 if (!stateAccessor.lookupLocal(key).isPresent()) {
                     stateAccessor.insert(key, marker, startOffset + rowIndex);
-                    changeTypes[rowIndex] = ChangeType.INSERT.toByteValue();
+                    changeTypes[rowIndex] = ChangeType.APPEND_ONLY.toByteValue();
                     retainedCount++;
                 } else {
-                    changeTypes[rowIndex] = ChangeTypeVector.SKIP_BYTE;
+                    changeTypes[rowIndex] = ChangeType.DELETE.toByteValue();
                 }
                 rowIndex++;
             }
@@ -835,12 +833,13 @@ public final class KvWriteProcessor implements AutoCloseable {
             this.schemaId = tableInfo.getSchemaId();
             RowType rowType = tableInfo.getRowType();
             this.keyEncoder =
-                    new NullableCompactedKeyEncoder(
+                    KeyEncoder.ofDeduplicationKeyEncoder(
                             rowType, tableInfo.getPhysicalDeduplicationKeys());
             this.bucketKeyEncoder =
                     tableInfo.isDefaultBucketKey()
                             ? keyEncoder
-                            : new NullableCompactedKeyEncoder(rowType, tableInfo.getBucketKeys());
+                            : KeyEncoder.ofDeduplicationKeyEncoder(
+                                    rowType, tableInfo.getBucketKeys());
             this.bucketingFunction = BucketingFunction.of(null);
             List<String> partitionKeys = tableInfo.getPartitionKeys();
             this.partitionGetter =

@@ -47,6 +47,7 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.row.BinaryString;
@@ -266,20 +267,21 @@ class DeduplicatingLogTableITCase extends ClientToServerITCaseBase {
     }
 
     @Test
-    void testUnsupportedReadAndWriteApis() throws Exception {
+    void testMultiTableAppendAndRawArrowPollingRejection() throws Exception {
         TablePath path = tableNames.tablePath("dedup_api", "events");
-        createTable(
-                path,
-                TableDescriptor.builder()
-                        .schema(
-                                Schema.newBuilder()
-                                        .column("id", DataTypes.INT())
-                                        .deduplicationKey("id")
-                                        .build())
-                        .logFormat(LogFormat.ARROW)
-                        .distributedBy(1)
-                        .build(),
-                false);
+        long tableId =
+                createTable(
+                        path,
+                        TableDescriptor.builder()
+                                .schema(
+                                        Schema.newBuilder()
+                                                .column("id", DataTypes.INT())
+                                                .deduplicationKey("id")
+                                                .build())
+                                .logFormat(LogFormat.ARROW)
+                                .distributedBy(1)
+                                .build(),
+                        false);
         try (Table table = conn.getTable(path);
                 LogScanner scanner = table.newScan().createLogScanner();
                 MultiTableWriter writer =
@@ -287,17 +289,21 @@ class DeduplicatingLogTableITCase extends ClientToServerITCaseBase {
             assertThatThrownBy(() -> ((LogScannerImpl) scanner).pollRecordBatch(Duration.ZERO))
                     .isInstanceOf(UnsupportedOperationException.class)
                     .hasMessage(
-                            "Arrow record batch polling is not supported for deduplicating log tables.");
-            assertThatThrownBy(
-                            () ->
-                                    writer.write(
-                                                    MultiTableWriteRecord.forAppend(
-                                                            path,
-                                                            row(1),
-                                                            table.getTableInfo().getSchemaId()))
-                                            .get(30, TimeUnit.SECONDS))
-                    .hasCauseInstanceOf(UnsupportedOperationException.class)
-                    .hasRootCauseMessage("Use AppendWriter for tables with deduplication.");
+                            "Raw Arrow batch polling (pollRecordBatch) is not supported for deduplicating log tables; use poll() instead.");
+            int schemaId = table.getTableInfo().getSchemaId();
+            table.newAppend().createWriter().append(row(1)).get(30, TimeUnit.SECONDS);
+            writer.write(MultiTableWriteRecord.forAppend(path, row(1), schemaId))
+                    .get(30, TimeUnit.SECONDS);
+            writer.write(MultiTableWriteRecord.forAppend(path, row(2), schemaId))
+                    .get(30, TimeUnit.SECONDS);
+            scanner.subscribe(0, 0L);
+            assertThat(pollThrough(scanner, new TableBucket(tableId, 0), 3L))
+                    .allSatisfy(
+                            record ->
+                                    assertThat(record.getChangeType())
+                                            .isEqualTo(ChangeType.APPEND_ONLY))
+                    .extracting(record -> record.getRow().getInt(0))
+                    .containsExactly(1, 2);
         }
     }
 
@@ -347,7 +353,12 @@ class DeduplicatingLogTableITCase extends ClientToServerITCaseBase {
             try (LogScanner scanner = table.newScan().project(new int[] {1}).createLogScanner()) {
                 scanner.subscribe(0, 1L);
                 assertThat(pollThrough(scanner, bucket, 6L))
-                        .allSatisfy(record -> assertThat(record.getRow().getFieldCount()).isOne())
+                        .allSatisfy(
+                                record -> {
+                                    assertThat(record.getChangeType())
+                                            .isEqualTo(ChangeType.APPEND_ONLY);
+                                    assertThat(record.getRow().getFieldCount()).isOne();
+                                })
                         .extracting(record -> record.getRow().getString(0).toString())
                         .containsExactly("first", "last");
             }

@@ -463,8 +463,7 @@ public class FlinkTableSource
                         partitionFilters,
                         enableLakeSource ? lakeSource : null,
                         leaseContext,
-                        FlinkConnectorOptionsUtils.commitOffsetsOnCheckpoint(tableOptions),
-                        declaredDeduplicationKeys);
+                        FlinkConnectorOptionsUtils.commitOffsetsOnCheckpoint(tableOptions));
 
         if (!streaming) {
             // return a bounded source provide to make planner happy,

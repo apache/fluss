@@ -50,7 +50,6 @@ import org.apache.flink.table.types.logical.RowType;
 import javax.annotation.Nullable;
 
 import java.io.Serializable;
-import java.util.ArrayList;
 import java.util.List;
 
 import static org.apache.fluss.flink.sink.FlinkStreamPartitioner.partition;
@@ -71,35 +70,19 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
 
     protected final SinkWriterBuilder<? extends FlinkSinkWriter<InputT>, InputT> builder;
     private final TablePath tablePath;
-    private final boolean ignoreDelete;
-    @Nullable private final List<String> declaredDeduplicationKeys;
 
     FlinkSink(
             SinkWriterBuilder<? extends FlinkSinkWriter<InputT>, InputT> builder,
             TablePath tablePath) {
-        this(builder, tablePath, false, null);
-    }
-
-    FlinkSink(
-            SinkWriterBuilder<? extends FlinkSinkWriter<InputT>, InputT> builder,
-            TablePath tablePath,
-            boolean ignoreDelete,
-            @Nullable List<String> declaredDeduplicationKeys) {
         this.builder = builder;
         this.tablePath = tablePath;
-        this.ignoreDelete = ignoreDelete;
-        this.declaredDeduplicationKeys =
-                declaredDeduplicationKeys == null
-                        ? null
-                        : new ArrayList<>(declaredDeduplicationKeys);
     }
 
     @Override
     protected SinkWriter<InputT> createWriter(
             MailboxExecutor mailboxExecutor, SinkWriterMetricGroup metricGroup, int subtaskIndex) {
         FlinkSinkWriter<InputT> flinkSinkWriter =
-                builder.createWriter(
-                        mailboxExecutor, subtaskIndex, ignoreDelete, declaredDeduplicationKeys);
+                builder.createWriter(mailboxExecutor, subtaskIndex);
         flinkSinkWriter.initialize(metricGroup);
         return flinkSinkWriter;
     }
@@ -124,11 +107,7 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
 
     @Internal
     interface SinkWriterBuilder<W extends FlinkSinkWriter<InputT>, InputT> extends Serializable {
-        W createWriter(
-                MailboxExecutor mailboxExecutor,
-                int subtaskIndex,
-                boolean ignoreDelete,
-                @Nullable List<String> declaredDeduplicationKeys);
+        W createWriter(MailboxExecutor mailboxExecutor, int subtaskIndex);
 
         DataStream<InputT> addPreWriteTopology(DataStream<InputT> input);
     }
@@ -198,18 +177,13 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
 
         @Override
         public AppendSinkWriter<InputT> createWriter(
-                MailboxExecutor mailboxExecutor,
-                int subtaskIndex,
-                boolean ignoreDelete,
-                @Nullable List<String> declaredDeduplicationKeys) {
+                MailboxExecutor mailboxExecutor, int subtaskIndex) {
             return new AppendSinkWriter<>(
                     tablePath,
                     flussConfig,
                     tableRowType,
                     mailboxExecutor,
-                    flussSerializationSchema,
-                    ignoreDelete,
-                    declaredDeduplicationKeys);
+                    flussSerializationSchema);
         }
 
         @Override
@@ -370,10 +344,7 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
 
         @Override
         public UpsertSinkWriter<InputT> createWriter(
-                MailboxExecutor mailboxExecutor,
-                int subtaskIndex,
-                boolean ignoreDelete,
-                @Nullable List<String> declaredDeduplicationKeys) {
+                MailboxExecutor mailboxExecutor, int subtaskIndex) {
             checkState(
                     !enableUndoRecovery || undoRecoveryOperatorFactory != null,
                     "Undo Recovery operator factory must be initialized before creating an upsert sink writer with Undo Recovery enabled");
@@ -389,9 +360,7 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
                     targetColumnIndexes,
                     mailboxExecutor,
                     flussSerializationSchema,
-                    offsetReporter,
-                    ignoreDelete,
-                    declaredDeduplicationKeys);
+                    offsetReporter);
         }
 
         @Override

@@ -86,7 +86,7 @@ public class FlinkTableSink
     private final DistributionMode distributionMode;
     private final @Nullable DataLakeFormat lakeFormat;
     @Nullable private final String producerId;
-    @Nullable private final List<String> declaredDeduplicationKeys;
+    private final boolean deduplicating;
 
     private boolean appliedUpdates = false;
     @Nullable private GenericRow deleteRow;
@@ -101,7 +101,7 @@ public class FlinkTableSink
             @Nullable MergeEngineType mergeEngineType,
             @Nullable DataLakeFormat lakeFormat,
             boolean sinkIgnoreDelete,
-            @Nullable List<String> declaredDeduplicationKeys,
+            boolean deduplicating,
             DeleteBehavior tableDeleteBehavior,
             int numBucket,
             List<String> bucketKeys,
@@ -121,7 +121,7 @@ public class FlinkTableSink
         this.distributionMode = distributionMode;
         this.lakeFormat = lakeFormat;
         this.producerId = producerId;
-        this.declaredDeduplicationKeys = declaredDeduplicationKeys;
+        this.deduplicating = deduplicating;
     }
 
     @Override
@@ -231,13 +231,12 @@ public class FlinkTableSink
                                 numBucket,
                                 bucketKeys,
                                 partitionKeys,
-                                declaredDeduplicationKeys != null ? null : lakeFormat,
+                                deduplicating ? null : lakeFormat,
                                 distributionMode,
                                 new RowDataSerializationSchema(true, sinkIgnoreDelete),
-                                declaredDeduplicationKeys != null);
+                                deduplicating);
 
-        return new FlinkSink<>(
-                flinkSinkWriterBuilder, tablePath, sinkIgnoreDelete, declaredDeduplicationKeys);
+        return new FlinkSink<>(flinkSinkWriterBuilder, tablePath);
     }
 
     private List<String> columns(int[] columnIndexes) {
@@ -261,7 +260,7 @@ public class FlinkTableSink
                         mergeEngineType,
                         lakeFormat,
                         sinkIgnoreDelete,
-                        declaredDeduplicationKeys,
+                        deduplicating,
                         tableDeleteBehavior,
                         numBucket,
                         bucketKeys,

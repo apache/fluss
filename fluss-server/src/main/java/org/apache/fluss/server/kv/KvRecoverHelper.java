@@ -34,7 +34,6 @@ import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.RowPartitionGetter;
-import org.apache.fluss.row.compacted.NullableCompactedKeyEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvNamespace;
@@ -312,6 +311,9 @@ public class KvRecoverHelper {
                     }
                 }
                 if (isDeduplicating) {
+                    if (changeType == ChangeType.DELETE) {
+                        continue;
+                    }
                     if (changeType != ChangeType.INSERT && changeType != ChangeType.APPEND_ONLY) {
                         throw new IllegalStateException(
                                 "Invalid change in deduplicating append log: " + changeType);
@@ -433,7 +435,7 @@ public class KvRecoverHelper {
 
         keyEncoder =
                 isDeduplicating
-                        ? new NullableCompactedKeyEncoder(
+                        ? KeyEncoder.ofDeduplicationKeyEncoder(
                                 currentRowType, tableInfo.getPhysicalDeduplicationKeys())
                         : KeyEncoder.ofPrimaryKeyEncoder(
                                 currentRowType,

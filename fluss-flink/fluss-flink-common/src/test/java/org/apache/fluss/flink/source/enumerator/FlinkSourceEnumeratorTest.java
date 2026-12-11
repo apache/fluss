@@ -1851,8 +1851,7 @@ class FlinkSourceEnumeratorTest extends FlinkTestBase {
                 null,
                 lakeSource,
                 LeaseContext.DEFAULT,
-                false,
-                null);
+                false);
     }
 
     private void registerReader(

@@ -181,8 +181,7 @@ class FlinkSourceEnumeratorLakeTest extends TieringTestBase {
                         predicate,
                         null,
                         LeaseContext.DEFAULT,
-                        false,
-                        null);
+                        false);
         try (MockSplitEnumeratorContext<SourceSplitBase> context =
                         new MockSplitEnumeratorContext<>(1);
                 SplitEnumerator<SourceSplitBase, SourceEnumeratorState> restored =
