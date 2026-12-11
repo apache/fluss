@@ -17,12 +17,19 @@
 
 package org.apache.fluss.server.replica;
 
+import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.PartitionFrozenException;
+import org.apache.fluss.metadata.DataLakeFormat;
+import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrResultForBucket;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
+import org.apache.fluss.server.zk.data.lake.LakeTableHelper;
+import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
 import org.apache.fluss.utils.types.Tuple2;
 
 import org.junit.jupiter.api.Test;
@@ -36,6 +43,7 @@ import java.util.concurrent.CompletableFuture;
 import static org.apache.fluss.record.TestData.DATA1;
 import static org.apache.fluss.record.TestData.DATA1_PHYSICAL_TABLE_PATH_PA_2024;
 import static org.apache.fluss.record.TestData.DATA1_PHYSICAL_TABLE_PATH_PK_PA_2024;
+import static org.apache.fluss.record.TestData.DATA1_SCHEMA;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_ID_PK;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH_PK;
 import static org.apache.fluss.server.coordinator.CoordinatorContext.INITIAL_COORDINATOR_EPOCH;
@@ -73,6 +81,41 @@ class FrozenPartitionTest extends ReplicaTestBase {
     }
 
     @Test
+    void testFreezeRefreshesLakeSnapshotOnlyWhenActivatingLeader() throws Exception {
+        TablePath tablePath = TablePath.of("test_db", "freeze_current_leader_lake_snapshot");
+        Configuration lakeConfig = new Configuration();
+        lakeConfig.set(ConfigOptions.TABLE_DATALAKE_ENABLED, true);
+        lakeConfig.set(ConfigOptions.TABLE_DATALAKE_FORMAT, DataLakeFormat.PAIMON);
+        long tableId =
+                registerTableInZkClient(
+                        tablePath,
+                        DATA1_SCHEMA,
+                        2998234L,
+                        Collections.emptyList(),
+                        lakeConfig.toMap());
+        TableBucket bucket = new TableBucket(tableId, 0);
+        PhysicalTablePath path = PhysicalTablePath.of(tablePath);
+        notifyRole(path, bucket, TABLET_SERVER_ID, INITIAL_LEADER_EPOCH, false);
+        Replica replica = replicaManager.getReplicaOrException(bucket);
+        replica.appendRecordsToLeader(genMemoryLogRecordsByObject(DATA1), 1);
+        long logEndOffset = replica.getLocalLogEndOffset();
+
+        // Publish lake progress without delivering its notification to the existing leader.
+        new LakeTableHelper(zkClient)
+                .registerLakeTableSnapshotV1(
+                        tableId,
+                        new LakeTableSnapshot(1L, Collections.singletonMap(bucket, logEndOffset)));
+
+        assertThat(notifyRole(path, bucket, TABLET_SERVER_ID, INITIAL_LEADER_EPOCH, true))
+                .isEqualTo(logEndOffset);
+        assertThat(replica.getLogTablet().getLakeTableSnapshotId()).isEqualTo(-1L);
+
+        assertThat(notifyRole(path, bucket, TABLET_SERVER_ID, INITIAL_LEADER_EPOCH + 1, true))
+                .isEqualTo(logEndOffset);
+        assertThat(replica.getLogTablet().getLakeTableSnapshotId()).isEqualTo(1L);
+    }
+
+    @Test
     void testFrozenPrimaryKeyPartitionRejectsUpserts() throws Exception {
         TableBucket bucket = makeTableBucket(true, true);
         makeKvTableAsLeader(bucket, DATA1_TABLE_PATH_PK, INITIAL_LEADER_EPOCH, true);
@@ -100,11 +143,18 @@ class FrozenPartitionTest extends ReplicaTestBase {
     }
 
     private Long notifyRole(TableBucket bucket, int leader, int epoch, boolean frozen) {
+        PhysicalTablePath path =
+                bucket.getTableId() == DATA1_TABLE_ID_PK
+                        ? DATA1_PHYSICAL_TABLE_PATH_PK_PA_2024
+                        : DATA1_PHYSICAL_TABLE_PATH_PA_2024;
+        return notifyRole(path, bucket, leader, epoch, frozen);
+    }
+
+    private Long notifyRole(
+            PhysicalTablePath path, TableBucket bucket, int leader, int epoch, boolean frozen) {
         NotifyLeaderAndIsrData data =
                 new NotifyLeaderAndIsrData(
-                        bucket.getTableId() == DATA1_TABLE_ID_PK
-                                ? DATA1_PHYSICAL_TABLE_PATH_PK_PA_2024
-                                : DATA1_PHYSICAL_TABLE_PATH_PA_2024,
+                        path,
                         bucket,
                         Collections.singletonList(TABLET_SERVER_ID),
                         new LeaderAndIsr(
