@@ -19,12 +19,14 @@ package org.apache.fluss.rpc;
 
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.rpc.messages.ApiMessage;
+import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.ApiManager;
 import org.apache.fluss.rpc.protocol.ApiMethod;
 
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.Supplier;
 
 /** Proxy for a {@link RpcGateway} that forwards all method calls to the remote gateway service. */
@@ -62,21 +64,24 @@ public class GatewayClientProxy implements InvocationHandler {
 
     @Override
     public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
-        if (args.length == 1) {
-            Object arg = args[0];
-            if (arg instanceof ApiMessage) {
-                return invokeRpc(method.getName(), (ApiMessage) arg);
-            }
-        }
-        throw new IllegalArgumentException(
-                "RpcGateway methods must have exactly one argument of type ApiMessage");
+        return invokeRpc(client, nodeSupplier.get(), method, args);
     }
 
-    private Object invokeRpc(String methodName, ApiMessage request) {
-        ApiMethod apiMethod = ApiManager.forMethodName(methodName);
-        if (apiMethod == null) {
-            throw new IllegalArgumentException("Unknown RPC method: " + methodName);
+    static CompletableFuture<ApiMessage> invokeRpc(
+            RpcClient client, ServerNode node, Method method, Object[] args) {
+        ApiKeys apiKey = getApiKey(method, args);
+        return client.sendRequest(node, apiKey, (ApiMessage) args[0]);
+    }
+
+    private static ApiKeys getApiKey(Method method, Object[] args) {
+        if (args == null || args.length != 1 || !(args[0] instanceof ApiMessage)) {
+            throw new IllegalArgumentException(
+                    "RpcGateway methods must have exactly one argument of type ApiMessage");
         }
-        return client.sendRequest(nodeSupplier.get(), apiMethod.getApiKey(), request);
+        ApiMethod apiMethod = ApiManager.forMethodName(method.getName());
+        if (apiMethod == null) {
+            throw new IllegalArgumentException("Unknown RPC method: " + method.getName());
+        }
+        return apiMethod.getApiKey();
     }
 }
