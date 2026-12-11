@@ -36,6 +36,7 @@ import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.GenericRow;
+import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.types.DataTypes;
 
@@ -46,6 +47,7 @@ import org.apache.flink.metrics.Gauge;
 import org.apache.flink.metrics.Metric;
 import org.apache.flink.runtime.metrics.MetricNames;
 import org.apache.flink.runtime.metrics.util.InterceptingOperatorMetricGroup;
+import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.StringData;
@@ -171,7 +173,7 @@ public class FlinkSinkWriterTest extends FlinkTestBase {
     }
 
     @Test
-    void testRetractAfterAddColumnKeepsNewFields() throws Exception {
+    void testRetractSinkRestartAfterAddColumn() throws Exception {
         Schema planned =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
@@ -202,18 +204,35 @@ public class FlinkSinkWriterTest extends FlinkTestBase {
                                         AggFunctions.MAX())),
                         false)
                 .get();
+        RowType plannedRowType = FlinkConversions.toFlinkRowType(planned.getRowType());
+        MockWriterInitContext context =
+                new MockWriterInitContext(new InterceptingOperatorMetricGroup());
+        try (UpsertSinkWriter<RowData> writer =
+                new UpsertSinkWriter<>(
+                        sinkTablePath,
+                        FLUSS_CLUSTER_EXTENSION.getClientConfig(),
+                        plannedRowType,
+                        null,
+                        context.getMailboxExecutor(),
+                        RowDataSerializationSchema.forRetract(false),
+                        null,
+                        true)) {
+            assertThatThrownBy(() -> writer.initialize(context.metricGroup()))
+                    .isInstanceOf(ValidationException.class)
+                    .hasMessageContaining("ADD COLUMN")
+                    .hasMessageContaining("Recompile");
+        }
+
         try (Table table = conn.getTable(sinkTablePath)) {
             UpsertWriter seed = table.newUpsert().createWriter();
             seed.upsert(GenericRow.of(1, 10L, 7, 9));
             seed.flush();
-            MockWriterInitContext context =
-                    new MockWriterInitContext(new InterceptingOperatorMetricGroup());
             try (UpsertSinkWriter<RowData> writer =
                     new UpsertSinkWriter<>(
                             sinkTablePath,
                             FLUSS_CLUSTER_EXTENSION.getClientConfig(),
-                            FlinkConversions.toFlinkRowType(planned.getRowType()),
-                            null,
+                            plannedRowType,
+                            new int[] {0, 1},
                             context.getMailboxExecutor(),
                             RowDataSerializationSchema.forRetract(false),
                             null,
@@ -224,7 +243,7 @@ public class FlinkSinkWriterTest extends FlinkTestBase {
                         new MockSinkWriterContext());
                 writer.flush(false);
             }
-            org.apache.fluss.row.InternalRow result =
+            InternalRow result =
                     table.newLookup()
                             .createLookuper()
                             .lookup(GenericRow.of(1))

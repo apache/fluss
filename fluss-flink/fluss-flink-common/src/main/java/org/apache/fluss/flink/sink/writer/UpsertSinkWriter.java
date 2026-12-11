@@ -29,11 +29,13 @@ import org.apache.fluss.flink.row.OperationType;
 import org.apache.fluss.flink.sink.serializer.FlussSerializationSchema;
 import org.apache.fluss.flink.sink.undo.ProducerOffsetReporter;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
 
 import org.apache.flink.api.common.operators.MailboxExecutor;
 import org.apache.flink.metrics.groups.SinkWriterMetricGroup;
+import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.types.logical.RowType;
 
 import javax.annotation.Nullable;
@@ -86,36 +88,39 @@ public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
     @Override
     public void initialize(SinkWriterMetricGroup metricGroup) {
         super.initialize(metricGroup);
+        if (retractEnabled && targetColumnIndexes == null) {
+            int plannedFieldCount = tableRowType.getFieldCount();
+            TableInfo tableInfo = table.getTableInfo();
+            int currentFieldCount = tableInfo.getRowType().getFieldCount();
+            if (plannedFieldCount < currentFieldCount) {
+                try {
+                    close();
+                } catch (Exception closeException) {
+                    LOG.warn(
+                            "Failed to close {} after schema mismatch.",
+                            this.getClass().getSimpleName(),
+                            closeException);
+                }
+                throw new ValidationException(
+                        String.format(
+                                "Table %s currently has %d columns, but this retract-enabled full-row sink "
+                                        + "was planned with %d columns. Restarting a full-row retract sink "
+                                        + "after ADD COLUMN is not supported because absent columns cannot be "
+                                        + "distinguished from explicit NULLs. Recompile the job against the "
+                                        + "latest schema, or use explicit target columns "
+                                        + "(INSERT INTO ... (col1, ...)).",
+                                tableInfo.getTablePath(), currentFieldCount, plannedFieldCount));
+            }
+        }
         Upsert upsert = table.newUpsert();
-        int[] effectiveTargetColumns = resolveTargetColumns();
-        if (effectiveTargetColumns != null) {
-            upsert = upsert.partialUpdate(effectiveTargetColumns);
+        if (targetColumnIndexes != null) {
+            upsert = upsert.partialUpdate(targetColumnIndexes);
         }
         if (retractEnabled) {
             upsert = upsert.enableRetract();
         }
         upsertWriter = upsert.createWriter();
         LOG.info("Finished opening Fluss {}.", this.getClass().getSimpleName());
-    }
-
-    private @Nullable int[] resolveTargetColumns() {
-        if (targetColumnIndexes != null || !retractEnabled) {
-            return targetColumnIndexes;
-        }
-        org.apache.fluss.types.RowType latestRowType = table.getTableInfo().getRowType();
-        if (tableRowType.getFieldCount() >= latestRowType.getFieldCount()) {
-            return null;
-        }
-        int[] columns = new int[tableRowType.getFieldCount()];
-        for (int i = 0; i < columns.length; i++) {
-            String name = tableRowType.getFieldNames().get(i);
-            columns[i] = latestRowType.getFieldIndex(name);
-            if (columns[i] < 0) {
-                throw new IllegalStateException(
-                        "Planned column is absent from Fluss table: " + name);
-            }
-        }
-        return columns;
     }
 
     @Override
