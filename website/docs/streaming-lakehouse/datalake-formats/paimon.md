@@ -39,39 +39,6 @@ Verify downloaded JARs using the [verification instructions](/downloads#verifyin
 | Historical SST Lookup | Paimon 2.1.0 or later (required for concurrent lookup)             |
 | Java Runtime          | Java 11 or later; Paimon 2.1 adds no higher requirement             |
 
-## VARIANT support
-
-VARIANT columns can be tiered to Paimon and read back through the lake connector. Use Paimon
-2.1.0 for this integration, with matching `paimon-bundle` and `paimon-arrow` versions in the tiering
-plugin. Flink SQL reads of VARIANT require the Fluss Flink 2.2 connector and Paimon's matching
-Flink 2.2 connector. The tiering job itself can run on Flink 1.20 because it transfers Fluss records
-without converting them to Flink's native VARIANT type.
-
-Tables containing VARIANT, including nested VARIANT fields, must use Paimon's Parquet format
-(`'paimon.file.format' = 'parquet'`, the default). Paimon 2.1.0 does not support writing VARIANT
-columns to ORC; setting `'paimon.file.format' = 'orc'` causes writes to fail.
-
-Fluss tables must use ARROW or COMPACTED log storage and COMPACTED key-value storage for primary
-key tables. VARIANT can occur in rows, arrays, and maps, but cannot be a primary key, bucket key,
-or partition key. SQL NULL remains distinct from a non-null VARIANT containing JSON null.
-
-The connector transfers binary metadata and complete binary values without a JSON round trip.
-For Arrow batches with shredding enabled, it reconstructs each complete value using that batch's
-layout, including residual fields and binary fallbacks. Paimon manages its own physical layout;
-Fluss's batch-local layout is not installed as a Paimon schema. Existing Fluss limits still apply,
-including the 16 MiB limit per Variant metadata/value component and the supported Variant scalar
-types. Paimon-specific Variant scalar extensions are not added by this integration.
-
-Flink union reads can combine tiered values with recent Fluss records. This integration reads
-complete Variant values from Paimon; Variant field projection and predicate pushdown into Paimon
-are not yet supported. Union reads combining Paimon data with recent Fluss records have been
-manually verified with Flink 2.2 and Paimon 2.1.0. This VARIANT union-read scenario is not yet
-covered by the default CI lake stage: it uses Flink 1.20, where the test is skipped because native
-VARIANT is unavailable.
-
-Shredding remains disabled by default; see the
-[Flink connector options](../../engine-flink/options.md) for the writer configuration.
-
 ## Configure Paimon as LakeHouse Storage
 
 For general guidance on configuring Paimon as the lakehouse storage, you can refer to [Deploying Lakestream](../../install-deploy/deploying-streaming-lakehouse.md) documentation. When starting the tiering service, make sure to use Paimon-specific configurations as parameters.
@@ -328,9 +295,17 @@ The following table shows the mapping between [Fluss data types](../../table-des
 | TIMESTAMP WITH LOCAL TIMEZONE                                   | TIMESTAMP WITH LOCAL TIMEZONE                                   |
 | BINARY                                                          | BINARY                                                          |
 | BYTES                                                           | BYTES                                                           |
+| VARIANT                                                         | VARIANT                                                         |
 | ARRAY\<t\>                                                      | ARRAY\<t\>                                                      |
 | MAP\<kt, vt\>                                                   | MAP\<kt, vt\>                                                   |
 | ROW\<n0 t0, n1 t1, ...\><br/>ROW\<n0 t0 'd0', n1 t1 'd1', ...\> | ROW\<n0 t0, n1 t1, ...\><br/>ROW\<n0 t0 'd0', n1 t1 'd1', ...\> |
+
+VARIANT fields, including nested fields, require Paimon 2.1.0 with matching `paimon-bundle` and
+`paimon-arrow` versions, and Parquet storage (`paimon.file.format = parquet`); ORC is not supported.
+Flink SQL reads, including union reads, require the Fluss and Paimon Flink 2.2 connectors; the
+tiering job itself can run on Flink 1.20. Complete binary values are preserved, including the
+distinction between SQL NULL and JSON null. Variant field projection and predicate pushdown
+into Paimon are not supported yet.
 
 ## Snapshot Metadata
 
