@@ -441,6 +441,7 @@ impl<'a> TableScan<'a> {
             self.fixed_schema,
             self.filter,
             admin,
+            self.conn.security_token_manager(),
         )?;
         inner.auto_commit = self
             .consumer_group
@@ -502,6 +503,7 @@ impl<'a> TableScan<'a> {
             self.fixed_schema,
             self.filter,
             admin,
+            self.conn.security_token_manager(),
         )?;
         inner.auto_commit = self
             .consumer_group
@@ -724,6 +726,7 @@ impl LogScannerInner {
         fixed_schema: bool,
         filter: Option<PbPredicate>,
         admin: Arc<crate::client::admin::FlussAdmin>,
+        security_token_manager: Arc<SecurityTokenManager>,
     ) -> Result<Self> {
         let log_scanner_status = Arc::new(LogScannerStatus::new());
 
@@ -777,6 +780,7 @@ impl LogScannerInner {
                 filter,
                 Arc::clone(&metrics),
                 schema_getter,
+                security_token_manager,
             )?,
             arrow_schema,
             reader_active: std::sync::atomic::AtomicBool::new(false),
@@ -1562,10 +1566,6 @@ struct LogFetcher {
     log_scanner_status: Arc<LogScannerStatus>,
     resolver: Arc<ReadContextResolver>,
     remote_log_downloader: Arc<RemoteLogDownloader>,
-    /// Background security token manager for remote filesystem access.
-    /// Kept alive to run the background refresh task; stopped on drop.
-    #[allow(dead_code)]
-    security_token_manager: Arc<SecurityTokenManager>,
     log_fetch_buffer: Arc<LogFetchBuffer>,
     nodes_with_pending_fetch_requests: Arc<Mutex<HashSet<i32>>>,
     metadata_refresh_task: Mutex<Option<JoinHandle<()>>>,
@@ -1617,6 +1617,7 @@ impl LogFetcher {
         filter: Option<PbPredicate>,
         metrics: Arc<ScannerMetrics>,
         schema_getter: Arc<ClientSchemaGetter>,
+        security_token_manager: Arc<SecurityTokenManager>,
     ) -> Result<Self> {
         let full_row_type = table_info.get_row_type();
         let full_arrow_schema = to_arrow_schema(full_row_type)?;
@@ -1665,24 +1666,14 @@ impl LogFetcher {
         let tmp_dir = RemoteLogDirectory::new(config);
         let log_fetch_buffer = Arc::new(LogFetchBuffer::new(Arc::clone(&resolver)));
 
-        // Create security token manager for background token refresh
-        let security_token_manager =
-            Arc::new(SecurityTokenManager::new(conns.clone(), metadata.clone()));
-
-        // Subscribe to credentials updates and pass to remote log downloader
-        let credentials = security_token_manager.subscribe_for_download();
-
         let remote_log_downloader = Arc::new(RemoteLogDownloader::new(
             tmp_dir,
             config.scanner_remote_log_prefetch_num,
             config.remote_file_download_thread_num,
             config.scanner_remote_log_read_concurrency,
-            credentials,
+            security_token_manager,
             Arc::clone(&metrics),
         )?);
-
-        // Start the background token refresh task
-        security_token_manager.start();
 
         Ok(LogFetcher {
             conns: conns.clone(),
@@ -1692,7 +1683,6 @@ impl LogFetcher {
             log_scanner_status,
             resolver,
             remote_log_downloader,
-            security_token_manager,
             log_fetch_buffer,
             nodes_with_pending_fetch_requests: Arc::new(Mutex::new(HashSet::new())),
             metadata_refresh_task: Mutex::new(None),
@@ -2130,7 +2120,6 @@ impl LogFetcher {
                 // Check if this is a remote log fetch
                 if let Some(ref remote_log_fetch_info) = fetch_log_for_bucket.remote_log_fetch_info
                 {
-                    // Remote fs props are already set by the background SecurityTokenManager
                     let remote_fetch_info =
                         RemoteLogFetchInfo::from_proto(remote_log_fetch_info, table_bucket.clone());
 
@@ -3022,6 +3011,13 @@ mod tests {
 
     use futures::FutureExt;
 
+    fn test_token_manager(metadata: &Arc<Metadata>) -> Arc<SecurityTokenManager> {
+        Arc::new(SecurityTokenManager::new(
+            Arc::new(RpcClient::new()),
+            Arc::clone(metadata),
+        ))
+    }
+
     fn test_admin(metadata: &Arc<Metadata>) -> Arc<FlussAdmin> {
         Arc::new(FlussAdmin::new(
             Arc::new(RpcClient::new()),
@@ -3301,6 +3297,7 @@ mod tests {
                 None,
                 test_scanner_metrics(&table_path),
                 test_schema_getter(&source, &metadata),
+                conn.security_token_manager(),
             )?;
             let fetcher = &inner.log_fetcher;
             assert!(fetcher.resolver.resolve(1, true).is_none());
@@ -3423,6 +3420,7 @@ mod tests {
             None,
             test_scanner_metrics(&table_path),
             test_schema_getter(&table_info, &metadata),
+            test_token_manager(&metadata),
         )?;
 
         let bucket = TableBucket::new(1, 0);
@@ -3468,6 +3466,7 @@ mod tests {
             false,
             None,
             test_admin(&metadata),
+            test_token_manager(&metadata),
         )?);
         let data = build_records(&info, Arc::new(path))?;
         Ok((inner, info, data))
@@ -3798,10 +3797,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scanners_share_credentials_and_start_the_manager_on_remote_download() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let response = MetadataResponse {
+            tablet_servers: vec![PbServerNode {
+                node_id: 1,
+                host: "127.0.0.1".into(),
+                port: i32::from(listener.local_addr()?.port()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let cluster = Arc::new(Cluster::from_metadata_response(response, None)?);
+        let metadata = Arc::new(Metadata::new_for_test(cluster));
+        let table_info = build_table_info(TablePath::new("db", "tbl"), 1, 1);
+        let conn = FlussConnection::new_for_test(metadata.clone());
+        let manager = conn.security_token_manager();
+        let scan = || TableScan::new(&conn, table_info.clone(), metadata.clone());
+        let record_scanner = scan().create_log_scanner()?;
+        let batch_scanner = scan().create_record_batch_log_scanner()?;
+        assert!(!manager.is_started());
+
+        let token_api = ApiKey::GetFileSystemSecurityToken;
+        let segment = RemoteLogSegment {
+            segment_id: "segment".into(),
+            table_bucket: TableBucket::new(1, 0),
+            start_offset: 0,
+            end_offset: 1,
+            size_in_bytes: 1,
+            max_timestamp: 0,
+        };
+        let request_download = |scanner: &LogScannerInner| {
+            let download = scanner
+                .log_fetcher
+                .remote_log_downloader
+                .request_remote_log("", &segment);
+            let (done, completed) = tokio::sync::oneshot::channel();
+            let done = Mutex::new(Some(done));
+            download.on_complete(move || {
+                if let Some(done) = done.lock().take() {
+                    let _ = done.send(());
+                }
+            });
+            (download, completed)
+        };
+        let (record_download, record_done) = request_download(&record_scanner.inner);
+        let (batch_download, batch_done) = request_download(&batch_scanner.inner);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let handshake = read_scanner_rpc(&mut stream, ApiKey::ApiVersion).await;
+            let versions = ApiVersionsResponse {
+                api_versions: vec![PbApiVersion {
+                    api_key: i32::from(i16::from(token_api)),
+                    min_version: 0,
+                    max_version: 0,
+                }],
+                server_type: Some(ServerType::TabletServer.to_type_id()),
+            };
+            reply_scanner_rpc(&mut stream, &handshake, versions, false).await;
+            let request = read_scanner_rpc(&mut stream, token_api).await;
+            reply_scanner_rpc(
+                &mut stream,
+                &request,
+                crate::proto::ErrorResponse {
+                    error_code: FlussError::SecurityTokenException.code(),
+                    error_message: Some("test token failure".into()),
+                },
+                true,
+            )
+            .await;
+
+            // A single token response must unblock downloads from both scanners.
+            record_done.await.unwrap();
+            batch_done.await.unwrap();
+        })
+        .await
+        .expect("both scanners should observe the same token response");
+        for download in [record_download, batch_download] {
+            let Err(error) = download.take_remote_log_file() else {
+                panic!("expected the token failure");
+            };
+            assert!(error.to_string().contains("test token failure"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn public_polls_refresh_missing_leaders_while_other_partitions_stay_busy() -> Result<()> {
         tokio::time::timeout(Duration::from_secs(10), async {
             for batch_mode in [false, true] {
-                for (fail_first, drop_while_refreshing) in [(false, false), (true, false), (false, true)] {
+                for (fail_first, drop_while_refreshing) in
+                    [(false, false), (true, false), (false, true)]
+                {
                     let listener = TcpListener::bind("127.0.0.1:0").await?;
                     let path = TablePath::new("db", "tbl");
                     let descriptor = TableDescriptor::builder()
@@ -3861,6 +3949,7 @@ mod tests {
                         false,
                         None,
                         test_admin(&metadata),
+                        test_token_manager(&metadata),
                     )?);
                     let fetcher = &inner.log_fetcher;
                     let busy = TableBucket::new_with_partition(1, Some(10), 0);
@@ -3881,25 +3970,18 @@ mod tests {
                         let (mut stream, _) = listener.accept().await.unwrap();
                         let request = read_scanner_rpc(&mut stream, ApiKey::ApiVersion).await;
                         let versions = ApiVersionsResponse {
-                                api_versions: [ApiKey::MetaData, ApiKey::FetchLog]
-                                    .into_iter()
-                                    .map(|api| PbApiVersion {
-                                        api_key: i32::from(i16::from(api)),
-                                        min_version: 0,
-                                        max_version: 0,
-                                    })
-                                    .collect(),
-                                server_type: Some(ServerType::TabletServer.to_type_id()),
-                            };
-                        reply_scanner_rpc(&mut stream, &request, versions.clone(), false).await;
-                        // Token initialization may open the scanner connection first.
-                        let (mut other, _) = listener.accept().await.unwrap();
-                        let handshake = read_scanner_rpc(&mut other, ApiKey::ApiVersion).await;
-                        reply_scanner_rpc(&mut other, &handshake, versions, false).await;
-                        let (mut stream, mut scanner_stream, request) = tokio::select! {
-                            request = read_scanner_rpc(&mut stream, ApiKey::MetaData) => (stream, other, request),
-                            request = read_scanner_rpc(&mut other, ApiKey::MetaData) => (other, stream, request),
+                            api_versions: [ApiKey::MetaData, ApiKey::FetchLog]
+                                .into_iter()
+                                .map(|api| PbApiVersion {
+                                    api_key: i32::from(i16::from(api)),
+                                    min_version: 0,
+                                    max_version: 0,
+                                })
+                                .collect(),
+                            server_type: Some(ServerType::TabletServer.to_type_id()),
                         };
+                        reply_scanner_rpc(&mut stream, &request, versions.clone(), false).await;
+                        let request = read_scanner_rpc(&mut stream, ApiKey::MetaData).await;
                         let decoded = MetadataRequest::decode(&request[8..]).unwrap();
                         assert_eq!(decoded.partitions_id, vec![20]);
                         started_tx.send(()).unwrap();
@@ -3922,8 +4004,11 @@ mod tests {
                         } else {
                             reply_scanner_rpc(&mut stream, &request, response, false).await;
                         }
-                        let stream = &mut scanner_stream;
-                        let request = read_scanner_rpc(stream, ApiKey::FetchLog).await;
+                        let (mut scanner_stream, _) = listener.accept().await.unwrap();
+                        let handshake =
+                            read_scanner_rpc(&mut scanner_stream, ApiKey::ApiVersion).await;
+                        reply_scanner_rpc(&mut scanner_stream, &handshake, versions, false).await;
+                        let request = read_scanner_rpc(&mut scanner_stream, ApiKey::FetchLog).await;
                         let decoded = FetchLogRequest::decode(&request[8..]).unwrap();
                         assert!(
                             decoded
@@ -3933,7 +4018,7 @@ mod tests {
                                 .any(|b| b.partition_id == Some(20) && b.fetch_offset == 0)
                         );
                         reply_scanner_rpc(
-                            stream,
+                            &mut scanner_stream,
                             &request,
                             FetchLogResponse {
                                 tables_resp: vec![PbFetchLogRespForTable {
@@ -3982,7 +4067,10 @@ mod tests {
                         }
                     };
                     poll_busy(0).await?;
-                    assert!(fetcher.metadata_refresh_task.lock().is_some(), "missing leader must trigger background refresh");
+                    assert!(
+                        fetcher.metadata_refresh_task.lock().is_some(),
+                        "missing leader must trigger background refresh"
+                    );
                     started_rx.await.unwrap();
                     let task_id = fetcher.metadata_refresh_task.lock().as_ref().unwrap().id();
                     for offset in 1..5 {
@@ -3994,7 +4082,12 @@ mod tests {
                         tokio::task::yield_now().await;
                     }
                     if drop_while_refreshing {
-                        let refresh = fetcher.metadata_refresh_task.lock().as_ref().unwrap().abort_handle();
+                        let refresh = fetcher
+                            .metadata_refresh_task
+                            .lock()
+                            .as_ref()
+                            .unwrap()
+                            .abort_handle();
                         drop(inner);
                         // The server still withholds its response: completion must come from cancellation.
                         while !refresh.is_finished() {
@@ -4123,13 +4216,14 @@ mod tests {
         ));
         let inner = Arc::new(LogScannerInner::new(
             &table_info,
-            metadata,
+            metadata.clone(),
             rpc_client,
             &Config::default(),
             None,
             false,
             None,
             admin,
+            test_token_manager(&metadata),
         )?);
         let scanner = RecordBatchLogScanner { inner };
         let bucket = TableBucket::new(1, 0);
@@ -4249,6 +4343,7 @@ mod tests {
             None,
             test_scanner_metrics(&table_path),
             test_schema_getter(&table_info, &metadata),
+            test_token_manager(&metadata),
         )?;
         let data_bucket = TableBucket::new(1, 0);
         let error_bucket = TableBucket::new(1, i32::from(!same_bucket));
@@ -4454,6 +4549,7 @@ mod tests {
             None,
             test_scanner_metrics(&table_path),
             test_schema_getter(&table_info, &metadata),
+            test_token_manager(&metadata),
         )?;
         let data_bucket = TableBucket::new(1, 0);
         let error_bucket = TableBucket::new(1, 1);
@@ -4586,6 +4682,7 @@ mod tests {
                 None,
                 test_scanner_metrics(&table_path),
                 test_schema_getter(&table_info, &metadata),
+                test_token_manager(&metadata),
             )?;
             let bucket = TableBucket::new(1, 0);
             status.assign_scan_bucket(bucket.clone(), 0);
@@ -4703,6 +4800,7 @@ mod tests {
             None,
             test_scanner_metrics(&table_path),
             test_schema_getter(&table_info, &metadata),
+            test_token_manager(&metadata),
         )?;
 
         let bucket = TableBucket::new(1, 0);
@@ -4744,6 +4842,7 @@ mod tests {
             None,
             test_scanner_metrics(&table_path),
             test_schema_getter(&table_info, &metadata),
+            test_token_manager(&metadata),
         )?;
 
         fetcher.nodes_with_pending_fetch_requests.lock().insert(1);
@@ -4775,6 +4874,7 @@ mod tests {
             filter,
             test_scanner_metrics(&table_info.table_path),
             test_schema_getter(table_info, metadata),
+            test_token_manager(metadata),
         )
     }
 
@@ -5109,6 +5209,7 @@ mod tests {
             None,
             test_scanner_metrics(&table_path),
             test_schema_getter(&table_info, &metadata),
+            test_token_manager(&metadata),
         )?;
 
         let response = FetchLogResponse {
@@ -5167,6 +5268,7 @@ mod tests {
             None,
             test_scanner_metrics(&table_path),
             test_schema_getter(&table_info, &metadata),
+            test_token_manager(&metadata),
         )?;
 
         let bucket = TableBucket::new(1, 0);
@@ -5304,6 +5406,7 @@ mod tests {
             None,
             test_scanner_metrics(&table_path),
             test_schema_getter(&table_info, &metadata),
+            test_token_manager(&metadata),
         )?;
 
         let requests = fetcher.prepare_fetch_log_requests();
@@ -5344,13 +5447,14 @@ mod tests {
             ));
             let inner = LogScannerInner::new(
                 &table_info,
-                metadata,
+                metadata.clone(),
                 rpc_client,
                 &Config::default(),
                 None,
                 false,
                 None,
                 admin,
+                test_token_manager(&metadata),
             )
             .expect("build LogScannerInner");
             body(&inner);
@@ -5520,6 +5624,7 @@ mod tests {
                     None,
                     test_scanner_metrics(&table_path),
                     test_schema_getter(&table_info, &metadata),
+                    test_token_manager(&metadata),
                 )
                 .expect("build LogFetcher");
 
@@ -5864,13 +5969,14 @@ mod tests {
             ));
             let inner = LogScannerInner::new(
                 &table_info,
-                metadata,
+                metadata.clone(),
                 rpc_client,
                 &Config::default(),
                 None,
                 false,
                 None,
                 admin,
+                test_token_manager(&metadata),
             )
             .expect("build LogScannerInner");
 

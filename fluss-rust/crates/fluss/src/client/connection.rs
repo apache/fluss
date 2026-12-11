@@ -17,6 +17,7 @@
 
 use crate::client::WriterClient;
 use crate::client::admin::FlussAdmin;
+use crate::client::credentials::SecurityTokenManager;
 use crate::client::lookup::LookupClient;
 use crate::client::metadata::Metadata;
 use crate::client::table::FlussTable;
@@ -34,6 +35,7 @@ use std::time::Duration;
 pub struct FlussConnection {
     metadata: Arc<Metadata>,
     network_connects: Arc<RpcClient>,
+    security_token_manager: Arc<SecurityTokenManager>,
     args: Config,
     writer_client: RwLock<Option<Arc<WriterClient>>>,
     admin_client: RwLock<Option<Arc<FlussAdmin>>>,
@@ -47,9 +49,14 @@ pub struct FlussConnection {
 impl FlussConnection {
     #[cfg(test)]
     pub(crate) fn new_for_test(metadata: Arc<Metadata>) -> Self {
+        let network_connects = Arc::new(RpcClient::new());
         Self {
+            security_token_manager: Arc::new(SecurityTokenManager::new(
+                Arc::clone(&network_connects),
+                Arc::clone(&metadata),
+            )),
             metadata,
-            network_connects: Arc::new(RpcClient::new()),
+            network_connects,
             args: Config::default(),
             writer_client: Default::default(),
             admin_client: RwLock::new(None),
@@ -86,11 +93,16 @@ impl FlussConnection {
             );
         }
         let connections = Arc::new(connections);
-        let metadata = Metadata::new(arg.bootstrap_servers.as_str(), connections.clone()).await?;
+        let metadata =
+            Arc::new(Metadata::new(arg.bootstrap_servers.as_str(), connections.clone()).await?);
 
         Ok(FlussConnection {
-            metadata: Arc::new(metadata),
-            network_connects: connections.clone(),
+            security_token_manager: Arc::new(SecurityTokenManager::new(
+                Arc::clone(&connections),
+                Arc::clone(&metadata),
+            )),
+            metadata,
+            network_connects: connections,
             args: arg.clone(),
             writer_client: Default::default(),
             admin_client: RwLock::new(None),
@@ -126,6 +138,10 @@ impl FlussConnection {
 
     pub fn config(&self) -> &Config {
         &self.args
+    }
+
+    pub(super) fn security_token_manager(&self) -> Arc<SecurityTokenManager> {
+        Arc::clone(&self.security_token_manager)
     }
 
     #[cfg(feature = "kv-snapshot")]
