@@ -41,9 +41,8 @@ import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.utils.clock.ManualClock;
 
 import io.github.fluss_contrib.rocksdb.RocksIterator;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.EnumSource;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -77,12 +76,9 @@ class DeduplicationTtlITCase {
         return conf;
     }
 
-    @ParameterizedTest
-    @EnumSource(LogFormat.class)
-    void testKeyExpiryDoesNotRefreshOnDuplicatesOrFailover(LogFormat format) throws Exception {
-        TablePath path =
-                tableNames.tablePath(
-                        "dedup_ttl", "events_" + format.name().toLowerCase(Locale.ROOT));
+    @Test
+    void testKeyExpiryDoesNotRefreshOnDuplicatesOrFailover() throws Exception {
+        TablePath path = tableNames.tablePath("dedup_ttl", "events");
         try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
                 Admin admin = connection.getAdmin()) {
             admin.createDatabase(path.getDatabaseName(), DatabaseDescriptor.EMPTY, true).get();
@@ -96,7 +92,7 @@ class DeduplicationTtlITCase {
                                                     .deduplicationKey("id")
                                                     .build())
                                     .distributedBy(1)
-                                    .property(ConfigOptions.TABLE_LOG_FORMAT, format)
+                                    .property(ConfigOptions.TABLE_LOG_FORMAT, LogFormat.ARROW)
                                     .property("table.deduplication.ttl", "1 h")
                                     .build(),
                             false)

@@ -49,6 +49,7 @@ import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.PaddingRow;
 import org.apache.fluss.row.RowPartitionGetter;
 import org.apache.fluss.row.arrow.ArrowWriterProvider;
+import org.apache.fluss.row.compacted.NullableCompactedKeyEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvValueLayout;
@@ -195,47 +196,84 @@ public final class KvWriteProcessor implements AutoCloseable {
             @Nullable HistoricalValueLookup historicalValueLookup,
             List<SystemKvCodec.EncodedSystemRecord> systemRecords)
             throws Exception {
-        if (!systemRecords.isEmpty()) {
-            checkNotNull(systemCodec, "System records require NAMESPACED layout");
+        if (deduplicating) {
+            throw new InvalidTableException("Deduplicating log tables require ProduceLog.");
         }
+        SystemKvCodec codec =
+                systemRecords.isEmpty()
+                        ? null
+                        : checkNotNull(systemCodec, "System records require NAMESPACED layout");
         WriteContext writeContext = createWriteContext(kvRecords, targetColumns, mergeMode);
         RowType walRowType =
                 systemCodec != null
                         ? SystemKvCodec.walSchema(writeContext.latestSchema).getRowType()
                         : writeContext.latestSchema.getRowType();
+        WalBuilder walBuilder = createWalBuilder(writeContext.latestSchemaId, walRowType);
         // we only support ADD COLUMN LAST, so the BinaryRow after RowMerger is
         // only has fewer ending columns than latest schema, so we pad nulls to
         // the end of the BinaryRow to get the latest schema row.
         PaddingRow latestSchemaRow = new PaddingRow(walRowType.getFieldCount());
-        return appendWal(
-                writeContext.latestSchemaId,
-                walRowType,
-                kvRecords.writerId(),
-                kvRecords.batchSequence(),
-                stateAccessor,
-                (walBuilder, startOffset, marker) -> {
-                    long nextLogOffset =
-                            processKvRecords(
-                                    kvRecords,
-                                    kvRecords.schemaId(),
-                                    writeContext.rowMerger,
-                                    writeContext.autoIncrementUpdater,
-                                    walBuilder,
-                                    latestSchemaRow,
-                                    startOffset,
-                                    stateAccessor,
-                                    originalPartitionName,
-                                    historicalValueLookup);
-                    for (SystemKvCodec.EncodedSystemRecord record : systemRecords) {
-                        walBuilder.append(
-                                record.changeType,
-                                SystemKvCodec.toSystemWalRow(walRowType.getFieldCount(), record));
-                        stateAccessor.putSystemRecord(
-                                KvPreWriteBuffer.Key.of(record.key),
-                                record.kvValue(),
-                                nextLogOffset++);
-                    }
-                });
+        // get offset to track the offset corresponded to the kv record
+        long logEndOffsetOfPrevBatch = logTablet.localLogEndOffset();
+
+        try {
+            walBuilder.setWriterState(kvRecords.writerId(), kvRecords.batchSequence());
+            if (rowTtlTimestampProvider != null) {
+                rowTtlTimestampProvider.prepareForBatch(clock.milliseconds());
+            }
+            long nextLogOffset =
+                    processKvRecords(
+                            kvRecords,
+                            kvRecords.schemaId(),
+                            writeContext.rowMerger,
+                            writeContext.autoIncrementUpdater,
+                            walBuilder,
+                            latestSchemaRow,
+                            logEndOffsetOfPrevBatch,
+                            stateAccessor,
+                            originalPartitionName,
+                            historicalValueLookup);
+            if (codec != null) {
+                int walFieldCount = walRowType.getFieldCount();
+                for (SystemKvCodec.EncodedSystemRecord record : systemRecords) {
+                    walBuilder.append(
+                            record.changeType, SystemKvCodec.toSystemWalRow(walFieldCount, record));
+                    stateAccessor.putSystemRecord(
+                            KvPreWriteBuffer.Key.of(record.key), record.kvValue(), nextLogOffset++);
+                }
+            }
+
+            // There will be a situation that these batches of kvRecordBatch have not
+            // generated any CDC logs, for example, when client attempts to delete
+            // some non-existent keys or MergeEngineType set to FIRST_ROW. In this case,
+            // we cannot simply return, as doing so would cause a
+            // OutOfOrderSequenceException problem. Therefore, here we will build an
+            // empty batch with lastLogOffset to 0L as the baseLogOffset is 0L. As doing
+            // that, the logOffsetDelta in logRecordBatch will be set to 0L. So, we will
+            // put a batch into file with recordCount 0 and offset plus 1L, it will
+            // update the batchSequence corresponding to the writerId and also increment
+            // the CDC log offset by 1.
+            LogAppendInfo logAppendInfo = logTablet.appendAsLeader(walBuilder.build());
+
+            // if the batch is duplicated, we should truncate the state pre-write
+            // buffer already written.
+            if (logAppendInfo.duplicated()) {
+                stateAccessor.truncateTo(logEndOffsetOfPrevBatch, TruncateReason.DUPLICATED);
+            }
+            return logAppendInfo;
+        } catch (Throwable t) {
+            // While encounter error here, the CDC logs may fail writing to disk,
+            // and the client probably will resend the batch. If we do not remove the
+            // values generated by the erroneous batch from the state pre-write buffer,
+            // the retry-send batch will produce incorrect CDC logs.
+            // TODO for some errors, the cdc logs may already be written to disk, for
+            //  those errors, we should not truncate the state pre-write buffer.
+            stateAccessor.truncateTo(logEndOffsetOfPrevBatch, TruncateReason.ERROR);
+            throw t;
+        } finally {
+            // deallocate the memory and arrow writer used by the wal builder
+            walBuilder.deallocate();
+        }
     }
 
     /** Filters a ProduceLog batch and appends only its accepted rows. */
@@ -246,9 +284,9 @@ public final class KvWriteProcessor implements AutoCloseable {
             String partitionName,
             KvStateAccessor stateAccessor)
             throws Exception {
-        if (!deduplicating) {
+        if (!deduplicating || logFormat != LogFormat.ARROW) {
             throw new InvalidTableException(
-                    "Deduplicating ProduceLog requires a deduplication table.");
+                    "Deduplicating ProduceLog requires an ARROW deduplication table.");
         }
         Iterator<LogRecordBatch> batches = records.batches().iterator();
         if (!batches.hasNext()) {
@@ -267,22 +305,18 @@ public final class KvWriteProcessor implements AutoCloseable {
         SchemaInfo latest = schemaGetter.getLatestSchemaInfo();
         short latestSchemaId = (short) latest.getSchemaId();
         validateSchemaId(batch.schemaId(), latestSchemaId);
-        if (logFormat == LogFormat.ARROW) {
-            if (!(batch instanceof DefaultLogRecordBatch)
-                    || !((DefaultLogRecordBatch) batch).isAppendOnly()) {
-                throw new InvalidTableException(
-                        "ProduceLog requires a complete append-only log batch.");
-            }
-            return appendDeduplicatingArrowLog(
-                    records,
-                    (DefaultLogRecordBatch) batch,
-                    tableInfo,
-                    bucketCount,
-                    partitionName,
-                    stateAccessor);
+        if (!(batch instanceof DefaultLogRecordBatch)
+                || !((DefaultLogRecordBatch) batch).isAppendOnly()) {
+            throw new InvalidTableException(
+                    "ProduceLog requires a complete append-only Arrow log batch.");
         }
-        return appendDeduplicatingRowLog(
-                batch, latest, tableInfo, bucketCount, partitionName, stateAccessor);
+        return appendDeduplicatingArrowLog(
+                records,
+                (DefaultLogRecordBatch) batch,
+                tableInfo,
+                bucketCount,
+                partitionName,
+                stateAccessor);
     }
 
     /** Appends Arrow IPC unchanged; no Arrow writer or WAL builder is needed. */
@@ -393,69 +427,6 @@ public final class KvWriteProcessor implements AutoCloseable {
         }
     }
 
-    private LogAppendInfo appendDeduplicatingRowLog(
-            LogRecordBatch batch,
-            SchemaInfo latest,
-            TableInfo tableInfo,
-            int bucketCount,
-            String partitionName,
-            KvStateAccessor stateAccessor)
-            throws Exception {
-        Schema input = schemaGetter.getSchema(batch.schemaId());
-        DeduplicationKeyValidator keyValidator =
-                new DeduplicationKeyValidator(tableInfo, input.getRowType());
-        PaddingRow latestRow =
-                batch.schemaId() == latest.getSchemaId()
-                        ? null
-                        : new PaddingRow(latest.getSchema().getRowType().getFieldCount());
-        return appendWal(
-                (short) latest.getSchemaId(),
-                latest.getSchema().getRowType(),
-                batch.writerId(),
-                batch.batchSequence(),
-                stateAccessor,
-                (walBuilder, startOffset, marker) -> {
-                    try (LogRecordReadContext readContext =
-                            LogRecordReadContext.createReadContext(
-                                    tableInfo,
-                                    false,
-                                    LogRecordReadContext.SchemaResolution.DYNAMIC,
-                                    null,
-                                    schemaGetter,
-                                    null)) {
-                        long offset = startOffset;
-                        int rowCount = 0;
-                        try (CloseableIterator<LogRecord> rows = batch.records(readContext)) {
-                            while (rows.hasNext()) {
-                                LogRecord record = rows.next();
-                                validateAppendOnlyRecord(
-                                        record, rowCount++, batch.getRecordCount());
-                                InternalRow row = record.getRow();
-                                validateDeduplicationRow(input, row);
-                                KvPreWriteBuffer.Key key =
-                                        stateAccessor.encodeKey(
-                                                keyValidator.validateRoutingAndEncodeKey(
-                                                        row,
-                                                        partitionName,
-                                                        bucketCount,
-                                                        tableBucket.getBucket()),
-                                                null);
-                                offset =
-                                        appendDeduplicatedRow(
-                                                key,
-                                                row,
-                                                walBuilder,
-                                                latestRow,
-                                                offset,
-                                                marker,
-                                                stateAccessor);
-                            }
-                        }
-                        validateDecodedRowCount(rowCount, batch.getRecordCount());
-                    }
-                });
-    }
-
     private static void validateAppendOnlyRecord(LogRecord record, int rowIndex, int recordCount) {
         if (rowIndex >= recordCount || record.getChangeType() != ChangeType.APPEND_ONLY) {
             throw new InvalidTableException(
@@ -467,60 +438,6 @@ public final class KvWriteProcessor implements AutoCloseable {
         if (rowCount != recordCount) {
             throw new InvalidTableException(
                     "Decoded row count does not match the batch record count.");
-        }
-    }
-
-    private LogAppendInfo appendWal(
-            short schemaId,
-            RowType rowType,
-            long writerId,
-            int batchSequence,
-            KvStateAccessor stateAccessor,
-            WalBatchWriter writer)
-            throws Exception {
-        WalBuilder walBuilder = createWalBuilder(schemaId, rowType);
-        walBuilder.setWriterState(writerId, batchSequence);
-        long logEndOffsetOfPrevBatch = logTablet.localLogEndOffset();
-
-        try {
-            Long commitTimestamp =
-                    deduplicating && rowTtlTimestampProvider != null
-                            ? Math.max(logTablet.localMaxTimestamp(), clock.milliseconds())
-                            : null;
-            if (!deduplicating && rowTtlTimestampProvider != null) {
-                rowTtlTimestampProvider.prepareForBatch(clock.milliseconds());
-            }
-            byte[] marker =
-                    deduplicating
-                            ? KvStateValueEncoder.encodePresenceMarker(
-                                    kvValueLayout, commitTimestamp == null ? 0L : commitTimestamp)
-                            : null;
-            writer.write(walBuilder, logEndOffsetOfPrevBatch, marker);
-
-            // There will be a situation that these batches of kvRecordBatch have not
-            // generated any CDC logs, for example, when client attempts to delete
-            // some non-existent keys or MergeEngineType set to FIRST_ROW. In this case,
-            // we cannot simply return, as doing so would cause a
-            // OutOfOrderSequenceException problem. Therefore, here we will build an
-            // empty batch with lastLogOffset to 0L as the baseLogOffset is 0L. As doing
-            // that, the logOffsetDelta in logRecordBatch will be set to 0L. So, we will
-            // put a batch into file with recordCount 0 and offset plus 1L, it will
-            // update the batchSequence corresponding to the writerId and also increment
-            // the CDC log offset by 1.
-            return appendStagedRecords(
-                    walBuilder.build(), commitTimestamp, stateAccessor, logEndOffsetOfPrevBatch);
-        } catch (Throwable t) {
-            // While encounter error here, the CDC logs may fail writing to disk,
-            // and the client probably will resend the batch. If we do not remove the
-            // values generated by the erroneous batch from the state pre-write buffer,
-            // the retry-send batch will produce incorrect CDC logs.
-            // TODO for some errors, the cdc logs may already be written to disk, for
-            //  those errors, we should not truncate the state pre-write buffer.
-            stateAccessor.truncateTo(logEndOffsetOfPrevBatch, TruncateReason.ERROR);
-            throw t;
-        } finally {
-            // deallocate the memory and arrow writer used by the wal builder
-            walBuilder.deallocate();
         }
     }
 
@@ -603,9 +520,6 @@ public final class KvWriteProcessor implements AutoCloseable {
                     "MergeMode.OVERWRITE cannot be used with table.upsert.skip-unchanged enabled.");
         }
 
-        if (deduplicating) {
-            throw new InvalidTableException("Deduplicating log tables require ProduceLog.");
-        }
         SchemaInfo schemaInfo = schemaGetter.getLatestSchemaInfo();
         Schema latestSchema = schemaInfo.getSchema();
         short latestSchemaId = (short) schemaInfo.getSchemaId();
@@ -624,20 +538,6 @@ public final class KvWriteProcessor implements AutoCloseable {
                                 targetColumns, latestSchemaId, latestSchema);
         return new WriteContext(
                 latestSchema, latestSchemaId, autoIncrementUpdater, configuredRowMerger);
-    }
-
-    private static void validateDeduplicationRow(Schema schema, InternalRow row) {
-        for (int field = 0; field < schema.getColumns().size(); field++) {
-            Schema.Column column = schema.getColumns().get(field);
-            if (!column.getDataType().isNullable() && row.isNullAt(field)) {
-                throw new InvalidTableException("Column must not be null: " + column.getName());
-            }
-        }
-    }
-
-    @FunctionalInterface
-    private interface WalBatchWriter {
-        void write(WalBuilder builder, long startOffset, @Nullable byte[] marker) throws Exception;
     }
 
     private void validateSchemaId(short schemaIdOfNewData, short latestSchemaId) {
@@ -672,8 +572,9 @@ public final class KvWriteProcessor implements AutoCloseable {
             ByteBuffer primaryKey = kvRecord.getKey();
             KvPreWriteBuffer.Key key = stateAccessor.encodeKey(primaryKey, originalPartitionName);
             BinaryRow row = kvRecord.getRow();
+            BinaryValue currentValue = row == null ? null : new BinaryValue(schemaIdOfNewData, row);
 
-            if (row == null) {
+            if (currentValue == null) {
                 logOffset =
                         processDeletion(
                                 key,
@@ -688,7 +589,7 @@ public final class KvWriteProcessor implements AutoCloseable {
                 logOffset =
                         processUpsert(
                                 key,
-                                new BinaryValue(schemaIdOfNewData, row),
+                                currentValue,
                                 currentMerger,
                                 autoIncrementUpdater,
                                 walBuilder,
@@ -804,24 +705,6 @@ public final class KvWriteProcessor implements AutoCloseable {
         return logOffset + 1;
     }
 
-    private long appendDeduplicatedRow(
-            KvPreWriteBuffer.Key key,
-            InternalRow row,
-            WalBuilder walBuilder,
-            @Nullable PaddingRow latestSchemaRow,
-            long logOffset,
-            byte[] marker,
-            KvStateAccessor stateAccessor)
-            throws Exception {
-        if (stateAccessor.lookupLocal(key).isPresent()) {
-            return logOffset;
-        }
-        walBuilder.append(
-                ChangeType.INSERT, latestSchemaRow == null ? row : latestSchemaRow.replaceRow(row));
-        stateAccessor.insert(key, marker, logOffset);
-        return logOffset + 1;
-    }
-
     private long applyInsert(
             KvPreWriteBuffer.Key key,
             BinaryValue currentValue,
@@ -910,7 +793,7 @@ public final class KvWriteProcessor implements AutoCloseable {
     private WalBuilder createWalBuilder(int schemaId, RowType rowType) throws Exception {
         switch (logFormat) {
             case INDEXED:
-                if (kvFormat == KvFormat.COMPACTED && !deduplicating) {
+                if (kvFormat == KvFormat.COMPACTED) {
                     // convert from compacted row to indexed row is time cost, and gain
                     // less benefits, currently we won't support compacted as kv format and
                     // indexed as cdc log format.
@@ -918,9 +801,7 @@ public final class KvWriteProcessor implements AutoCloseable {
                     throw new IllegalArgumentException(
                             "Primary Key Table with COMPACTED kv format doesn't support INDEXED cdc log format.");
                 }
-                return deduplicating
-                        ? new IndexWalBuilder(schemaId, memorySegmentPool, rowType)
-                        : new IndexWalBuilder(schemaId, memorySegmentPool);
+                return new IndexWalBuilder(schemaId, memorySegmentPool);
             case COMPACTED:
                 return new CompactedWalBuilder(schemaId, rowType, memorySegmentPool);
             case ARROW:
@@ -941,64 +822,30 @@ public final class KvWriteProcessor implements AutoCloseable {
         }
     }
 
-    /** Validates routing and encodes the bucket-local key in the supplied schema coordinates. */
-    private static final class DeduplicationKeyValidator {
+    /** Reads only the key buffers, with row access at target-schema field indices. */
+    private static final class ArrowDeduplicationContext implements AutoCloseable {
+        private final int schemaId;
+        private final LogRecordReadContext readContext;
         private final KeyEncoder keyEncoder;
         private final KeyEncoder bucketKeyEncoder;
         private final BucketingFunction bucketingFunction;
         @Nullable private final RowPartitionGetter partitionGetter;
 
-        private DeduplicationKeyValidator(TableInfo tableInfo, RowType rowType) {
-            List<String> partitionKeys = tableInfo.getPartitionKeys();
-            boolean defaultBucketKey = tableInfo.isDefaultBucketKey();
-            this.keyEncoder =
-                    KeyEncoder.ofPrimaryKeyEncoder(
-                            rowType,
-                            tableInfo.getPhysicalDeduplicationKeys(),
-                            tableInfo.getTableConfig(),
-                            defaultBucketKey);
-            this.bucketKeyEncoder =
-                    KeyEncoder.ofBucketKeyEncoder(
-                            rowType,
-                            tableInfo.getBucketKeys(),
-                            tableInfo.getTableConfig(),
-                            defaultBucketKey,
-                            keyEncoder);
-            this.bucketingFunction =
-                    BucketingFunction.of(
-                            tableInfo.getTableConfig().getDataLakeFormat().orElse(null));
-            this.partitionGetter =
-                    partitionKeys.isEmpty() ? null : new RowPartitionGetter(rowType, partitionKeys);
-        }
-
-        private byte[] validateRoutingAndEncodeKey(
-                InternalRow row, String partitionName, int bucketCount, int bucketId) {
-            if (partitionGetter != null
-                    && !Objects.equals(partitionName, partitionGetter.getPartition(row))) {
-                throw new InvalidTableException("ProduceLog row does not match its partition.");
-            }
-            byte[] bucketKey = bucketKeyEncoder.encodeKey(row);
-            if (bucketingFunction.bucketing(bucketKey, bucketCount) != bucketId) {
-                throw new InvalidTableException("ProduceLog row does not match its bucket.");
-            }
-            return bucketKeyEncoder == keyEncoder ? bucketKey : keyEncoder.encodeKey(row);
-        }
-    }
-
-    /** Reads only the key buffers, with row access at target-schema field indices. */
-    private static final class ArrowDeduplicationContext implements AutoCloseable {
-        private final int schemaId;
-        private final LogRecordReadContext readContext;
-        private final DeduplicationKeyValidator keyValidator;
-        private final int[] dedupKeyIndexes;
-        private final String[] dedupKeyNames;
-
         private ArrowDeduplicationContext(TableInfo tableInfo, SchemaGetter schemaGetter) {
             this.schemaId = tableInfo.getSchemaId();
             RowType rowType = tableInfo.getRowType();
-            this.keyValidator = new DeduplicationKeyValidator(tableInfo, rowType);
-            this.dedupKeyNames = tableInfo.getDeduplicationKeys().toArray(new String[0]);
-            this.dedupKeyIndexes =
+            this.keyEncoder =
+                    new NullableCompactedKeyEncoder(
+                            rowType, tableInfo.getPhysicalDeduplicationKeys());
+            this.bucketKeyEncoder =
+                    tableInfo.isDefaultBucketKey()
+                            ? keyEncoder
+                            : new NullableCompactedKeyEncoder(rowType, tableInfo.getBucketKeys());
+            this.bucketingFunction = BucketingFunction.of(null);
+            List<String> partitionKeys = tableInfo.getPartitionKeys();
+            this.partitionGetter =
+                    partitionKeys.isEmpty() ? null : new RowPartitionGetter(rowType, partitionKeys);
+            int[] dedupKeyIndexes =
                     tableInfo.getDeduplicationKeys().stream()
                             .mapToInt(rowType::getFieldIndex)
                             .toArray();
@@ -1014,14 +861,23 @@ public final class KvWriteProcessor implements AutoCloseable {
 
         private byte[] validateAndEncodeKey(
                 InternalRow row, String partitionName, int bucketCount, int bucketId) {
-            for (int index = 0; index < dedupKeyIndexes.length; index++) {
-                if (row.isNullAt(dedupKeyIndexes[index])) {
-                    throw new InvalidTableException(
-                            "Column must not be null: " + dedupKeyNames[index]);
-                }
+            if (partitionGetter != null
+                    && !Objects.equals(partitionName, partitionGetter.getPartition(row))) {
+                throw new InvalidTableException("ProduceLog row does not match its partition.");
             }
-            return keyValidator.validateRoutingAndEncodeKey(
-                    row, partitionName, bucketCount, bucketId);
+            byte[] bucketKey = encodeKey(bucketKeyEncoder, row);
+            if (bucketingFunction.bucketing(bucketKey, bucketCount) != bucketId) {
+                throw new InvalidTableException("ProduceLog row does not match its bucket.");
+            }
+            return bucketKeyEncoder == keyEncoder ? bucketKey : encodeKey(keyEncoder, row);
+        }
+
+        private static byte[] encodeKey(KeyEncoder encoder, InternalRow row) {
+            try {
+                return encoder.encodeKey(row);
+            } catch (IllegalArgumentException e) {
+                throw new InvalidTableException(e.getMessage(), e);
+            }
         }
 
         @Override

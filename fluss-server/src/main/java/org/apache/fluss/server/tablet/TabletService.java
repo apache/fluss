@@ -618,13 +618,10 @@ public final class TabletService extends RpcServiceBase
                         request.hasPartitionId() ? request.getPartitionId() : null,
                         request.getBucketId()),
                 request.getLimit(),
-                currentSession().getApiVersion(),
                 value -> {
                     LimitScanResponse reply = makeLimitScanResponse(value);
                     if (reply.hasErrorCode()
-                            && (reply.getErrorCode()
-                                            == Errors.LOG_OFFSET_OUT_OF_RANGE_EXCEPTION.code()
-                                    || reply.getErrorCode() == Errors.UNSUPPORTED_VERSION.code())) {
+                            && reply.getErrorCode() == Errors.INVALID_TABLE_EXCEPTION.code()) {
                         // Older clients interpret a normal response without records as end of
                         // input.
                         response.completeExceptionally(

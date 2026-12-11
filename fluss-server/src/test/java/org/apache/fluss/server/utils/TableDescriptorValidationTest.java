@@ -321,6 +321,25 @@ class TableDescriptorValidationTest {
                 .hasMessageContaining(ConfigOptions.TABLE_MIN_IN_SYNC_REPLICAS.key());
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"COMPACTED", "INDEXED"})
+    void testDeduplicationRejectsNonArrowFormat(String format) {
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.BIGINT())
+                                        .deduplicationKey("id")
+                                        .build())
+                        .distributedBy(4)
+                        .logFormat(LogFormat.valueOf(format))
+                        .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 3)
+                        .build();
+        assertThatThrownBy(() -> validate(descriptor, null))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessage("Deduplicating log tables currently only support ARROW log format.");
+    }
+
     @Test
     void testDeduplicationTtl() {
         TableDescriptor descriptor =

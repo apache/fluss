@@ -29,7 +29,6 @@ import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.InvalidTimestampException;
 import org.apache.fluss.exception.InvalidUpdateVersionException;
 import org.apache.fluss.exception.KvStorageException;
-import org.apache.fluss.exception.LogOffsetOutOfRangeException;
 import org.apache.fluss.exception.LogStorageException;
 import org.apache.fluss.exception.NonPrimaryKeyTableException;
 import org.apache.fluss.exception.NotEnoughReplicasException;
@@ -49,17 +48,11 @@ import org.apache.fluss.metrics.Counter;
 import org.apache.fluss.metrics.MetricNames;
 import org.apache.fluss.metrics.groups.MetricGroup;
 import org.apache.fluss.predicate.Predicate;
-import org.apache.fluss.record.BytesViewLogRecords;
 import org.apache.fluss.record.DefaultValueRecordBatch;
-import org.apache.fluss.record.FileChannelChunk;
-import org.apache.fluss.record.FileLogInputStream.FileChannelLogRecordBatch;
-import org.apache.fluss.record.FileLogRecords;
 import org.apache.fluss.record.KvRecordBatch;
-import org.apache.fluss.record.LogRecordBatch;
 import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.record.LogRecords;
 import org.apache.fluss.record.MemoryLogRecords;
-import org.apache.fluss.record.bytesview.MultiBytesView;
 import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
@@ -100,7 +93,6 @@ import org.apache.fluss.server.log.LogManager;
 import org.apache.fluss.server.log.LogOffsetMetadata;
 import org.apache.fluss.server.log.LogOffsetSnapshot;
 import org.apache.fluss.server.log.LogReadInfo;
-import org.apache.fluss.server.log.LogSegment;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.log.checkpoint.OffsetCheckpointFile;
 import org.apache.fluss.server.log.remote.RemoteLogManager;
@@ -1947,10 +1939,9 @@ public final class Replica {
                                 logTablet,
                                 "LogTablet for the replica to limit scan shouldn't be null.");
                         long highWatermark = logTablet.getHighWatermark();
-                        LogFormat logFormat = logTablet.getLogFormat();
                         // client can only read under high watermark.
                         long readOffset =
-                                Math.max(logTablet.localLogStartOffset(), highWatermark - limit);
+                                Math.max(logTablet.logStartOffset(), highWatermark - limit);
                         FetchDataInfo dataInfo =
                                 logTablet.read(
                                         readOffset,
@@ -1959,28 +1950,7 @@ public final class Replica {
                                         true,
                                         null,
                                         null);
-                        LogRecords records = dataInfo.getRecords();
-                        long recordCount = 0;
-                        long scannedUpTo = readOffset;
-                        boolean withinHighWatermark = true;
-                        boolean hasNonEmptyBatchesOnly = true;
-                        for (LogRecordBatch batch : records.batches()) {
-                            int validCount = batch.validRecordCount(logFormat);
-                            recordCount += validCount;
-                            hasNonEmptyBatchesOnly &= validCount > 0;
-                            scannedUpTo = batch.nextLogOffset();
-                            withinHighWatermark &= batch.lastLogOffset() < highWatermark;
-                        }
-                        if (withinHighWatermark
-                                && scannedUpTo >= highWatermark
-                                && (recordCount >= limit
-                                        || (hasNonEmptyBatchesOnly
-                                                && readOffset <= logTablet.logStartOffset()))) {
-                            return records;
-                        }
-                        // Control batches and skipped slots consume offsets without contributing
-                        // rows.
-                        return readLastLogRecords(limit, highWatermark);
+                        return dataInfo.getRecords();
                     } catch (IOException e) {
                         String errorMsg =
                                 String.format(
@@ -1990,95 +1960,6 @@ public final class Replica {
                         throw new LogStorageException(errorMsg, e);
                     }
                 });
-    }
-
-    private LogRecords readLastLogRecords(int limit, long highWatermark) throws IOException {
-        LogFormat logFormat = logTablet.getLogFormat();
-        List<LogSegment> segments = logTablet.getSegments();
-        List<FileChannelChunk> selected = new ArrayList<>();
-        long recordCount = 0;
-        long logStartOffset = logTablet.localLogStartOffset();
-        for (int segmentIndex = segments.size() - 1;
-                segmentIndex >= 0 && recordCount < limit;
-                segmentIndex--) {
-            LogSegment segment = segments.get(segmentIndex);
-            FileLogRecords records = segment.getFileLogRecords();
-            long end =
-                    segmentIndex + 1 == segments.size()
-                            ? highWatermark
-                            : Math.min(
-                                    highWatermark, segments.get(segmentIndex + 1).getBaseOffset());
-            long lowerBound = Math.max(logStartOffset, segment.getBaseOffset());
-            long window = limit - recordCount;
-            List<SelectedBatch> batches = new ArrayList<>();
-            while (end > lowerBound && recordCount < limit) {
-                long start = Math.max(lowerBound, end - window);
-                FileLogRecords.LogOffsetPosition position = segment.translateOffset(start);
-                batches.clear();
-                long firstBatchBaseOffset = end;
-                if (position != null) {
-                    for (LogRecordBatch batch :
-                            records.slice(position.position, Integer.MAX_VALUE).batches()) {
-                        if (batch.lastLogOffset() >= end) {
-                            break;
-                        }
-                        if (firstBatchBaseOffset == end) {
-                            firstBatchBaseOffset = batch.baseLogOffset();
-                        }
-                        int validCount = batch.validRecordCount(logFormat);
-                        if (validCount > 0) {
-                            batches.add(
-                                    new SelectedBatch(
-                                            (FileChannelLogRecordBatch) batch, validCount));
-                        }
-                    }
-                }
-                for (int batchIndex = batches.size() - 1;
-                        batchIndex >= 0 && recordCount < limit;
-                        batchIndex--) {
-                    SelectedBatch candidate = batches.get(batchIndex);
-                    FileChannelLogRecordBatch batch = candidate.batch;
-                    selected.add(
-                            new FileChannelChunk(
-                                    records.channel(), batch.position(), batch.sizeInBytes()));
-                    recordCount += candidate.validCount;
-                }
-                // Advance end past every batch scanned in this window (including batches before
-                // start reached through a sparse offset index or straddling start) so no batch is
-                // selected twice.
-                end = Math.min(start, firstBatchBaseOffset);
-                window =
-                        Math.min(
-                                end - lowerBound,
-                                window > Long.MAX_VALUE / 2 ? Long.MAX_VALUE : window * 2);
-            }
-        }
-        long earliestOffset = logTablet.logStartOffset();
-        if (recordCount < limit && earliestOffset < Math.min(logStartOffset, highWatermark)) {
-            throw new LogOffsetOutOfRangeException(
-                    String.format(
-                            "LIMIT %d for bucket %s requires reading before local offset %d (earliest available offset %d).",
-                            limit, tableBucket, logStartOffset, earliestOffset));
-        }
-        if (selected.isEmpty()) {
-            return MemoryLogRecords.EMPTY;
-        }
-        MultiBytesView.Builder result = MultiBytesView.builder();
-        for (int index = selected.size() - 1; index >= 0; index--) {
-            FileChannelChunk chunk = selected.get(index);
-            result.addBytes(chunk.getFileChannel(), chunk.getPosition(), chunk.getSize());
-        }
-        return new BytesViewLogRecords(result.build());
-    }
-
-    private static final class SelectedBatch {
-        private final FileChannelLogRecordBatch batch;
-        private final int validCount;
-
-        private SelectedBatch(FileChannelLogRecordBatch batch, int validCount) {
-            this.batch = batch;
-            this.validCount = validCount;
-        }
     }
 
     /**

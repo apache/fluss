@@ -26,6 +26,7 @@ import org.apache.fluss.flink.sink.serializer.FlussSerializationSchema;
 import org.apache.fluss.flink.sink.serializer.SerializerInitContextImpl;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.row.compacted.NullableCompactedKeyEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.types.RowType;
 
@@ -62,6 +63,7 @@ public class BucketBalanceChannelComputer<InputT> implements ChannelComputer<Inp
     private final RowType flussRowType;
     private final List<String> bucketKeys;
     private final FlussSerializationSchema<InputT> serializationSchema;
+    private final boolean nullableBucketKey;
 
     private transient int numChannels;
     private transient BucketBalanceRouter bucketBalanceRouter;
@@ -72,22 +74,34 @@ public class BucketBalanceChannelComputer<InputT> implements ChannelComputer<Inp
             @Nullable DataLakeFormat lakeFormat,
             int numBucket,
             FlussSerializationSchema<InputT> serializationSchema) {
+        this(flussRowType, bucketKeys, lakeFormat, numBucket, serializationSchema, false);
+    }
+
+    public BucketBalanceChannelComputer(
+            RowType flussRowType,
+            List<String> bucketKeys,
+            @Nullable DataLakeFormat lakeFormat,
+            int numBucket,
+            FlussSerializationSchema<InputT> serializationSchema,
+            boolean nullableBucketKey) {
         this.flussRowType = flussRowType;
         this.bucketKeys = bucketKeys;
         this.lakeFormat = lakeFormat;
         this.numBucket = numBucket;
         this.serializationSchema = serializationSchema;
+        this.nullableBucketKey = nullableBucketKey;
     }
 
     @Override
     public void setup(int numChannels) {
         this.numChannels = numChannels;
+        KeyEncoder bucketKeyEncoder =
+                nullableBucketKey
+                        ? new NullableCompactedKeyEncoder(flussRowType, bucketKeys)
+                        : KeyEncoder.ofBucketKeyEncoder(flussRowType, bucketKeys, lakeFormat);
         this.bucketBalanceRouter =
                 new BucketBalanceRouter(
-                        KeyEncoder.ofBucketKeyEncoder(flussRowType, bucketKeys, lakeFormat),
-                        null,
-                        BucketingFunction.of(lakeFormat),
-                        numBucket);
+                        bucketKeyEncoder, null, BucketingFunction.of(lakeFormat), numBucket);
 
         try {
             this.serializationSchema.open(new SerializerInitContextImpl(flussRowType, false));

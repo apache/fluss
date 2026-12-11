@@ -254,19 +254,6 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
         return segment.getInt(position + recordsCountOffset(magic));
     }
 
-    @Override
-    public int validRecordCount(LogFormat logFormat) {
-        int recordCount = getRecordCount();
-        if (recordCount == 0 || logFormat != LogFormat.ARROW || isAppendOnly()) {
-            return recordCount;
-        }
-        if (batchSegments != null) {
-            return contiguousBatch().validRecordCount(logFormat);
-        }
-        return new ChangeTypeVector(segment, position + recordsDataOffset(), recordCount)
-                .countValidRecords();
-    }
-
     public int getStatisticsLength() {
         if (magic < LOG_MAGIC_VALUE_V1) {
             return 0;

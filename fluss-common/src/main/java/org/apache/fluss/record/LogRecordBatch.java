@@ -17,7 +17,6 @@
 
 package org.apache.fluss.record;
 
-import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.row.ProjectedRow;
@@ -160,16 +159,6 @@ public interface LogRecordBatch {
      * @return The number of records in the batch.
      */
     int getRecordCount();
-
-    /**
-     * Returns the number of non-skipped records in this batch for the given log format.
-     *
-     * <p>For {@link LogFormat#ARROW} batches carrying a change-type vector, internal skipped
-     * entries produced by log deduplication are excluded; for all other batches this equals {@link
-     * #getRecordCount()}.
-     */
-    @Internal
-    int validRecordCount(LogFormat logFormat);
 
     /**
      * Returns a closeable iterator of records for this batch which basically delays deserialization

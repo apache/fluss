@@ -151,14 +151,18 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
     @MultiVersionTest
     void testDeduplicatingLogTable() throws Exception {
         tEnv.executeSql(
-                "create table dedup_events (id int not null, payload string) with "
+                "create table dedup_events (id int, payload string) with "
                         + "('bucket.num' = '1', 'deduplication.key' = 'id')");
-        tEnv.executeSql("insert into dedup_events values (1, 'first'), (2, 'second')").await();
-        tEnv.executeSql("insert into dedup_events values (1, 'replacement'), (3, 'third')").await();
-        tEnv.executeSql("insert into dedup_events values (1, 'ignored')").await();
+        tEnv.executeSql(
+                        "insert into dedup_events values (cast(null as int), 'first'), (2, 'second')")
+                .await();
+        tEnv.executeSql(
+                        "insert into dedup_events values (cast(null as int), 'replacement'), (3, 'third')")
+                .await();
+        tEnv.executeSql("insert into dedup_events values (cast(null as int), 'ignored')").await();
         assertResultsIgnoreOrder(
                 tEnv.executeSql("select * from dedup_events").collect(),
-                Arrays.asList("+I[1, first]", "+I[2, second]", "+I[3, third]"),
+                Arrays.asList("+I[null, first]", "+I[2, second]", "+I[3, third]"),
                 true);
         assertResultsIgnoreOrder(
                 tBatchEnv.executeSql("select count(*) from dedup_events").collect(),

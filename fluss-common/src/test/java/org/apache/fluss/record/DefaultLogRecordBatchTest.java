@@ -127,7 +127,6 @@ public class DefaultLogRecordBatchTest extends LogTestBase {
         batch.setBaseLogOffset(100L);
         batch.ensureValid();
         assertThat(batch.getRecordCount()).isZero();
-        assertThat(batch.validRecordCount(LogFormat.ARROW)).isZero();
         assertThat(batch.lastLogOffset()).isEqualTo(100L);
         assertThat(batch.nextLogOffset()).isEqualTo(101L);
         assertThat(batch.writerId()).isEqualTo(42L);

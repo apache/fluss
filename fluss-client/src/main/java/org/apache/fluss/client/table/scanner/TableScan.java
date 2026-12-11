@@ -232,6 +232,10 @@ public class TableScan implements Scan {
                             "BatchScanner over a Log Table requires limit to be set. Table: %s, bucket: %s",
                             tableInfo.getTablePath(), tableBucket));
         }
+        if (tableInfo.hasDeduplicationKey()) {
+            throw new UnsupportedOperationException(
+                    "Deduplicating log tables do not support limit batch scans; use LogScanner instead.");
+        }
         return new LimitBatchScanner(
                 conn.getConfiguration(),
                 tableInfo,

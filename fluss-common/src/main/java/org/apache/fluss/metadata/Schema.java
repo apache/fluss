@@ -601,10 +601,10 @@ public final class Schema implements Serializable {
         }
 
         /**
-         * Declares a log-table deduplication key. Key columns are made non-nullable. Only the first
-         * committed record for a key is retained, independently of log retention. Partition columns
-         * must be included when this schema is used for a partitioned table. A deduplication key
-         * does not provide primary-key lookup or update capabilities.
+         * Declares a log-table deduplication key. Key columns retain their declared nullability.
+         * Only the first committed record for a key is retained, independently of log retention.
+         * Partition columns must be included when this schema is used for a partitioned table. A
+         * deduplication key does not provide primary-key lookup or update capabilities.
          */
         @PublicEvolving
         public Builder deduplicationKey(String... columnNames) {
@@ -1135,8 +1135,10 @@ public final class Schema implements Serializable {
                         "The data type of auto increment column must be INT or BIGINT.");
             }
 
-            // Both primary and deduplication key columns must be non-nullable.
-            if (keyColumns.contains(column.getName()) && column.getDataType().isNullable()) {
+            // Only primary key columns are made non-nullable.
+            if (primaryKey != null
+                    && keyColumns.contains(column.getName())
+                    && column.getDataType().isNullable()) {
                 newColumns.add(
                         new Column(
                                 column.getName(),

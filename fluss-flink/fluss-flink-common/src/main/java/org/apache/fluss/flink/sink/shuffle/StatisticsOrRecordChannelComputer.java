@@ -28,6 +28,7 @@ import org.apache.fluss.flink.sink.serializer.FlussSerializationSchema;
 import org.apache.fluss.flink.sink.serializer.SerializerInitContextImpl;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.row.compacted.NullableCompactedKeyEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.types.RowType;
 
@@ -64,6 +65,7 @@ public class StatisticsOrRecordChannelComputer<InputT>
     private final List<String> partitionKeys;
     private final FlussSerializationSchema<InputT> serializationSchema;
     private final int bucketNum;
+    private final boolean nullableBucketKey;
 
     private transient int downstreamNumChannels;
     private transient KeyEncoder bucketKeyEncoder;
@@ -80,6 +82,24 @@ public class StatisticsOrRecordChannelComputer<InputT>
             int bucketNum,
             @Nullable DataLakeFormat lakeFormat,
             FlussSerializationSchema<InputT> serializationSchema) {
+        this(
+                flussRowType,
+                bucketKeys,
+                partitionKeys,
+                bucketNum,
+                lakeFormat,
+                serializationSchema,
+                false);
+    }
+
+    public StatisticsOrRecordChannelComputer(
+            RowType flussRowType,
+            List<String> bucketKeys,
+            List<String> partitionKeys,
+            int bucketNum,
+            @Nullable DataLakeFormat lakeFormat,
+            FlussSerializationSchema<InputT> serializationSchema,
+            boolean nullableBucketKey) {
         checkArgument(
                 partitionKeys != null && !partitionKeys.isEmpty(),
                 "Partition keys cannot be empty.");
@@ -89,6 +109,7 @@ public class StatisticsOrRecordChannelComputer<InputT>
         this.bucketNum = bucketNum;
         this.lakeFormat = lakeFormat;
         this.serializationSchema = serializationSchema;
+        this.nullableBucketKey = nullableBucketKey;
     }
 
     @Override
@@ -96,7 +117,10 @@ public class StatisticsOrRecordChannelComputer<InputT>
         LOG.info("Setting up with {} downstream channels", numChannels);
         this.downstreamNumChannels = numChannels;
         this.bucketingFunction = BucketingFunction.of(lakeFormat);
-        this.bucketKeyEncoder = KeyEncoder.ofBucketKeyEncoder(flussRowType, bucketKeys, lakeFormat);
+        this.bucketKeyEncoder =
+                nullableBucketKey
+                        ? new NullableCompactedKeyEncoder(flussRowType, bucketKeys)
+                        : KeyEncoder.ofBucketKeyEncoder(flussRowType, bucketKeys, lakeFormat);
         this.partitionGetter = new PartitionGetter(flussRowType, partitionKeys);
         try {
             this.serializationSchema.open(new SerializerInitContextImpl(flussRowType, false));

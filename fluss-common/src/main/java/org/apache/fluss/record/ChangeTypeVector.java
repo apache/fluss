@@ -21,8 +21,6 @@ import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.row.columnar.ByteColumnVector;
 
-import java.nio.ByteBuffer;
-
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /** An on-memory change type vector. */
@@ -61,30 +59,6 @@ public class ChangeTypeVector implements ByteColumnVector {
     @Internal
     public boolean isSkipped(int i) {
         return getByte(i) == SKIP_BYTE;
-    }
-
-    /** Returns the number of entries not marked as skipped. */
-    @Internal
-    public int countValidRecords() {
-        int validCount = 0;
-        for (int index = 0; index < recordCount; index++) {
-            if (!isSkipped(index)) {
-                validCount++;
-            }
-        }
-        return validCount;
-    }
-
-    /** Counts non-skipped vector entries without changing the buffer's position or limit. */
-    @Internal
-    public static int countValidRecords(ByteBuffer buffer, int offset, int recordCount) {
-        int validCount = 0;
-        for (int index = 0; index < recordCount; index++) {
-            if (buffer.get(offset + index) != SKIP_BYTE) {
-                validCount++;
-            }
-        }
-        return validCount;
     }
 
     public int sizeInBytes() {

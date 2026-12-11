@@ -22,7 +22,6 @@ import org.apache.fluss.client.write.WriteRecord;
 import org.apache.fluss.client.write.WriterClient;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
-import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
@@ -35,13 +34,12 @@ import org.apache.fluss.types.DataType;
 
 import javax.annotation.Nullable;
 
-import java.util.List;
 import java.util.concurrent.CompletableFuture;
-import java.util.stream.IntStream;
 
 /** The writer to write data to the log table. */
 class AppendWriterImpl extends AbstractTableWriter implements AppendWriter {
     private static final AppendResult APPEND_SUCCESS = new AppendResult();
+
     private final @Nullable BucketCalculator bucketCalculator;
 
     private final LogFormat logFormat;
@@ -49,8 +47,6 @@ class AppendWriterImpl extends AbstractTableWriter implements AppendWriter {
     private final @Nullable CompactedRowEncoder compactedRowEncoder;
     private final FieldGetter[] fieldGetters;
     private final TableInfo tableInfo;
-    private final int[] nonNullableColumnIndexes;
-    private final String[] nonNullableColumnNames;
 
     AppendWriterImpl(TablePath tablePath, TableInfo tableInfo, WriterClient writerClient) {
         super(tablePath, tableInfo, writerClient);
@@ -69,34 +65,16 @@ class AppendWriterImpl extends AbstractTableWriter implements AppendWriter {
                 logFormat == LogFormat.COMPACTED ? new CompactedRowEncoder(fieldDataTypes) : null;
         this.fieldGetters = InternalRow.createFieldGetters(tableInfo.getRowType());
         this.tableInfo = tableInfo;
-        List<Schema.Column> columns = tableInfo.getSchema().getColumns();
-        this.nonNullableColumnIndexes =
-                tableInfo.hasDeduplicationKey()
-                        ? IntStream.range(0, columns.size())
-                                .filter(index -> !columns.get(index).getDataType().isNullable())
-                                .toArray()
-                        : new int[0];
-        this.nonNullableColumnNames =
-                IntStream.of(nonNullableColumnIndexes)
-                        .mapToObj(index -> columns.get(index).getName())
-                        .toArray(String[]::new);
     }
 
     /**
      * Append row into Fluss non-pk table.
      *
      * @param row the row to append.
-     * @return A future completed when the append request succeeds.
+     * @return A {@link CompletableFuture} that always returns null when complete normally.
      */
     public CompletableFuture<AppendResult> append(InternalRow row) {
         checkFieldCount(row);
-
-        for (int index = 0; index < nonNullableColumnIndexes.length; index++) {
-            if (row.isNullAt(nonNullableColumnIndexes[index])) {
-                throw new IllegalArgumentException(
-                        "Column must not be null: " + nonNullableColumnNames[index]);
-            }
-        }
 
         PhysicalTablePath physicalPath = getPhysicalPath(row);
         byte[] bucketKey = bucketCalculator != null ? bucketCalculator.encodeKey(row) : null;

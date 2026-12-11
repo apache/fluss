@@ -34,6 +34,7 @@ import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.RowPartitionGetter;
+import org.apache.fluss.row.compacted.NullableCompactedKeyEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvNamespace;
@@ -387,9 +388,6 @@ public class KvRecoverHelper {
         if (logFormat == LogFormat.ARROW) {
             return LogRecordReadContext.createArrowReadContext(
                     walRowType, currentSchemaId, walSchemas);
-        } else if (logFormat == LogFormat.INDEXED) {
-            return LogRecordReadContext.createIndexedReadContext(
-                    walRowType, currentSchemaId, walSchemas);
         } else if (logFormat == LogFormat.COMPACTED) {
             return LogRecordReadContext.createCompactedRowReadContext(
                     walRowType, currentSchemaId, walSchemas);
@@ -433,16 +431,15 @@ public class KvRecoverHelper {
         }
         currentSchemaId = schemaId;
 
-        List<String> stateKeys =
-                isDeduplicating
-                        ? tableInfo.getPhysicalDeduplicationKeys()
-                        : tableInfo.getPhysicalPrimaryKeys();
         keyEncoder =
-                KeyEncoder.ofPrimaryKeyEncoder(
-                        currentRowType,
-                        stateKeys,
-                        tableInfo.getTableConfig(),
-                        tableInfo.isDefaultBucketKey());
+                isDeduplicating
+                        ? new NullableCompactedKeyEncoder(
+                                currentRowType, tableInfo.getPhysicalDeduplicationKeys())
+                        : KeyEncoder.ofPrimaryKeyEncoder(
+                                currentRowType,
+                                tableInfo.getPhysicalPrimaryKeys(),
+                                tableInfo.getTableConfig(),
+                                tableInfo.isDefaultBucketKey());
         if (historicalPartition) {
             List<String> partitionKeys = tableInfo.getPartitionKeys();
             checkArgument(

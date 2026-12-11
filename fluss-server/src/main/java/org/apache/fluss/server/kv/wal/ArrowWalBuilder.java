@@ -22,6 +22,7 @@ import org.apache.fluss.memory.MemorySegmentPool;
 import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.record.MemoryLogRecordsArrowBuilder;
+import org.apache.fluss.record.bytesview.MultiBytesView;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.arrow.ArrowWriter;
 
@@ -53,11 +54,14 @@ public class ArrowWalBuilder implements WalBuilder {
         recordsBuilder.append(changeType, row);
     }
 
-    /** Builds a contiguous WAL batch; a single-page batch may share the builder's page. */
     @Override
     public MemoryLogRecords build() throws Exception {
         recordsBuilder.close();
-        return MemoryLogRecords.pointToByteBuffer(recordsBuilder.build().getByteBuf().nioBuffer());
+        MultiBytesView bytesView = recordsBuilder.build();
+        // netty nioBuffer() will deep copy bytes only when the underlying ByteBuf is composite
+        // TODO: this is a heavy operation, avoid copy bytes,
+        //  MemoryLogRecords supports cross segments
+        return MemoryLogRecords.pointToByteBuffer(bytesView.getByteBuf().nioBuffer());
     }
 
     @Override

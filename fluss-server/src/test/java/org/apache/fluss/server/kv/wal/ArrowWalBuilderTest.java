@@ -87,23 +87,25 @@ class ArrowWalBuilderTest {
             expectedResult.add(Tuple2.of(changeType, objects));
         }
 
+        // consume log records before walBuilder deallocate memory. it's safe.
+        MemoryLogRecords logRecords = walBuilder.build();
         long totalPages = memorySegmentPool.totalSize() / memorySegmentPool.pageSize();
-        MemoryLogRecords logRecords;
-        try {
-            assertLogRecordsEqualsWithRowKind(DATA1_ROW_TYPE, walBuilder.build(), expectedResult);
-            assertThat(totalPages - memorySegmentPool.freePages()).isGreaterThan(1);
-            walBuilder.setWriterState(1000L, 6);
-            logRecords = walBuilder.build();
-        } finally {
-            walBuilder.deallocate();
-        }
+        assertThat(logRecords.batches().iterator().next().isValid()).isTrue();
+        // allocate multiple pages
+        assertThat(totalPages - memorySegmentPool.freePages()).isGreaterThan(1);
+        assertLogRecordsEqualsWithRowKind(DATA1_ROW_TYPE, logRecords, expectedResult);
+
+        // consume log records after walBuilder deallocate memory. Even the content in memory
+        // segment pool is changed, the log records is still valid. Because the memory of logRecords
+        // is deeply copied.
+        walBuilder.deallocate();
         assertThat(memorySegmentPool.freePages()).isEqualTo(totalPages);
-        for (MemorySegment segment : memorySegmentPool.getAllCachePages()) {
-            segment.put(50, (byte) 4);
+        assertThat(logRecords.batches().iterator().next().isValid()).isTrue();
+        // change some bytes of memory segment pool.
+        for (MemorySegment memorySegment : memorySegmentPool.getAllCachePages()) {
+            memorySegment.put(50, (byte) 4);
         }
-        assertThat(logRecords.batchIterator().next().isValid()).isTrue();
-        assertThat(logRecords.batchIterator().next().writerId()).isEqualTo(1000L);
-        assertThat(logRecords.batchIterator().next().batchSequence()).isEqualTo(6);
+        assertThat(logRecords.batches().iterator().next().isValid()).isTrue();
         assertLogRecordsEqualsWithRowKind(DATA1_ROW_TYPE, logRecords, expectedResult);
     }
 

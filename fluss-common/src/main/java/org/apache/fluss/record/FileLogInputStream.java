@@ -183,21 +183,6 @@ public class FileLogInputStream
         }
 
         @Override
-        public int validRecordCount(LogFormat logFormat) {
-            if (fullBatch != null) {
-                return fullBatch.validRecordCount(logFormat);
-            }
-            DefaultLogRecordBatch header = loadBatchHeader();
-            int recordCount = header.getRecordCount();
-            if (recordCount == 0 || logFormat != LogFormat.ARROW || header.isAppendOnly()) {
-                return recordCount;
-            }
-            checkArgument(recordCount >= 0, "Invalid record count: %s.", recordCount);
-            ByteBuffer buffer = loadChangeTypes(recordsOffset(header), recordCount);
-            return ChangeTypeVector.countValidRecords(buffer, 0, recordCount);
-        }
-
-        @Override
         public CloseableIterator<LogRecord> records(ReadContext context) {
             // CRC validation is the caller's responsibility and loads fullBatch before iteration.
             // Reuse that data when available; otherwise avoid reading unselected Arrow buffers.
@@ -218,12 +203,22 @@ public class FileLogInputStream
 
         private CloseableIterator<LogRecord> projectedRecords(
                 DefaultLogRecordBatch header, ArrowReadPlan plan) {
-            int recordsOffset = recordsOffset(header);
+            int statisticsLength = header.getStatisticsLength();
+            checkArgument(
+                    statisticsLength >= 0 && statisticsLength <= sizeInBytes() - headerSize(),
+                    "Invalid statistics length: %s.",
+                    statisticsLength);
+            int recordsOffset = headerSize() + statisticsLength;
             int recordCount = header.getRecordCount();
             checkArgument(recordCount >= 0, "Invalid record count: %s.", recordCount);
             ChangeTypeVector changeTypes = null;
             if (!header.isAppendOnly()) {
-                ByteBuffer buffer = loadChangeTypes(recordsOffset, recordCount);
+                checkArgument(
+                        recordCount <= sizeInBytes() - recordsOffset,
+                        "Change type vector exceeds batch size.");
+                ByteBuffer buffer =
+                        loadByteBufferWithSize(
+                                recordCount, position + recordsOffset, "change type vector");
                 changeTypes =
                         new ChangeTypeVector(MemorySegment.wrap(buffer.array()), 0, recordCount);
                 recordsOffset += recordCount;
@@ -234,23 +229,6 @@ public class FileLogInputStream
                             (long) position + recordsOffset,
                             sizeInBytes() - recordsOffset);
             return header.columnRecordIterator(plan, reader, changeTypes);
-        }
-
-        private int recordsOffset(DefaultLogRecordBatch header) {
-            int statisticsLength = header.getStatisticsLength();
-            checkArgument(
-                    statisticsLength >= 0 && statisticsLength <= sizeInBytes() - headerSize(),
-                    "Invalid statistics length: %s.",
-                    statisticsLength);
-            return headerSize() + statisticsLength;
-        }
-
-        private ByteBuffer loadChangeTypes(int recordsOffset, int recordCount) {
-            checkArgument(
-                    recordCount <= sizeInBytes() - recordsOffset,
-                    "Change type vector exceeds batch size.");
-            return loadByteBufferWithSize(
-                    recordCount, position + recordsOffset, "change type vector");
         }
 
         @Override

@@ -20,14 +20,13 @@ package org.apache.fluss.client.table;
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.Admin;
-import org.apache.fluss.client.table.scanner.batch.BatchScanUtils;
 import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.scanner.log.ScanRecords;
 import org.apache.fluss.client.table.writer.AppendWriter;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
-import org.apache.fluss.exception.LogOffsetOutOfRangeException;
+import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.PhysicalTablePath;
@@ -92,7 +91,7 @@ class DeduplicationRemoteRetentionITCase {
     }
 
     @Test
-    void testLimitFindsRemoteRowBehindEmptyLocalBatch() throws Exception {
+    void testLogScannerFindsRemoteRowBehindEmptyLocalBatch() throws Exception {
         TablePath path = tableNames.tablePath("dedup_remote_limit", "events");
         try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
                 Admin admin = connection.getAdmin()) {
@@ -149,15 +148,10 @@ class DeduplicationRemoteRetentionITCase {
                                     () ->
                                             rpc.sendRequest(leader, ApiKeys.LIMIT_SCAN, request)
                                                     .get(30, TimeUnit.SECONDS))
-                            .hasCauseInstanceOf(LogOffsetOutOfRangeException.class);
+                            .hasCauseInstanceOf(InvalidTableException.class);
                 }
-                assertThatThrownBy(
-                                () ->
-                                        BatchScanUtils.collectRows(
-                                                table.newScan()
-                                                        .limit(1)
-                                                        .createBatchScanner(bucket)))
-                        .hasRootCauseInstanceOf(LogOffsetOutOfRangeException.class);
+                assertThatThrownBy(() -> table.newScan().limit(1).createBatchScanner(bucket))
+                        .isInstanceOf(UnsupportedOperationException.class);
                 List<Integer> ids = new ArrayList<>();
                 try (LogScanner scanner = table.newScan().createLogScanner()) {
                     scanner.subscribe(0, 0L);

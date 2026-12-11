@@ -26,6 +26,7 @@ import org.apache.fluss.flink.sink.serializer.FlussSerializationSchema;
 import org.apache.fluss.flink.sink.serializer.SerializerInitContextImpl;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.row.compacted.NullableCompactedKeyEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.types.RowType;
 
@@ -48,6 +49,7 @@ public class FlinkRowDataChannelComputer<InputT> implements ChannelComputer<Inpu
     private final List<String> bucketKeys;
     private final List<String> partitionKeys;
     private final FlussSerializationSchema<InputT> serializationSchema;
+    private final boolean nullableBucketKey;
 
     private transient int numChannels;
     private transient BucketingFunction bucketingFunction;
@@ -62,19 +64,41 @@ public class FlinkRowDataChannelComputer<InputT> implements ChannelComputer<Inpu
             @Nullable DataLakeFormat lakeFormat,
             int numBucket,
             FlussSerializationSchema<InputT> serializationSchema) {
+        this(
+                flussRowType,
+                bucketKeys,
+                partitionKeys,
+                lakeFormat,
+                numBucket,
+                serializationSchema,
+                false);
+    }
+
+    public FlinkRowDataChannelComputer(
+            RowType flussRowType,
+            List<String> bucketKeys,
+            List<String> partitionKeys,
+            @Nullable DataLakeFormat lakeFormat,
+            int numBucket,
+            FlussSerializationSchema<InputT> serializationSchema,
+            boolean nullableBucketKey) {
         this.flussRowType = flussRowType;
         this.bucketKeys = bucketKeys;
         this.partitionKeys = partitionKeys;
         this.lakeFormat = lakeFormat;
         this.numBucket = numBucket;
         this.serializationSchema = serializationSchema;
+        this.nullableBucketKey = nullableBucketKey;
     }
 
     @Override
     public void setup(int numChannels) {
         this.numChannels = numChannels;
         this.bucketingFunction = BucketingFunction.of(lakeFormat);
-        this.bucketKeyEncoder = KeyEncoder.ofBucketKeyEncoder(flussRowType, bucketKeys, lakeFormat);
+        this.bucketKeyEncoder =
+                nullableBucketKey
+                        ? new NullableCompactedKeyEncoder(flussRowType, bucketKeys)
+                        : KeyEncoder.ofBucketKeyEncoder(flussRowType, bucketKeys, lakeFormat);
         if (partitionKeys.isEmpty()) {
             this.partitionGetter = null;
         } else {

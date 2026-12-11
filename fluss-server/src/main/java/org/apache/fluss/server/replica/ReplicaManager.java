@@ -201,8 +201,6 @@ public class ReplicaManager implements ServerReconfigurable {
     /** First client read versions that can skip suppressed Arrow WAL slots. */
     private static final short FETCH_LOG_DEDUPLICATION_MIN_VERSION = 2;
 
-    private static final short LIMIT_SCAN_DEDUPLICATION_MIN_VERSION = 1;
-
     private final Configuration conf;
     private final Scheduler scheduler;
     private final LogManager logManager;
@@ -1841,20 +1839,16 @@ public class ReplicaManager implements ServerReconfigurable {
     public void limitScan(
             TableBucket tableBucket,
             int limit,
-            short apiVersion,
             Consumer<LimitScanResultForBucket> responseCallback) {
         LimitScanResultForBucket limitScanResultForBucket;
         TableMetricGroup tableMetrics = null;
         try {
             Replica replica = getReplicaOrException(tableBucket);
-            if (replica.getTableInfo().hasDeduplicationKey()
-                    && apiVersion < LIMIT_SCAN_DEDUPLICATION_MIN_VERSION) {
-                throw new UnsupportedVersionException(
-                        String.format(
-                                "Limit scan on deduplicating log table %s requires LIMIT_SCAN version %d or higher, but got version %d.",
-                                replica.getTablePath(),
-                                LIMIT_SCAN_DEDUPLICATION_MIN_VERSION,
-                                apiVersion));
+            if (replica.getTableInfo().hasDeduplicationKey()) {
+                throw new InvalidTableException(
+                        "Limit scan is not supported for deduplicating log table "
+                                + replica.getTablePath()
+                                + ".");
             }
             tableMetrics = replica.tableMetrics();
             tableMetrics.totalLimitScanRequests().inc();

@@ -62,7 +62,6 @@ import org.apache.fluss.rpc.entity.PrefixLookupResultForBucket;
 import org.apache.fluss.rpc.entity.ProduceLogResultForBucket;
 import org.apache.fluss.rpc.entity.PutKvResultForBucket;
 import org.apache.fluss.rpc.protocol.ApiError;
-import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.server.entity.FetchReqInfo;
@@ -1465,8 +1464,7 @@ class ReplicaManagerTest extends ReplicaTestBase {
 
         // first limit scan from an empty table.
         CompletableFuture<LimitScanResultForBucket> future = new CompletableFuture<>();
-        replicaManager.limitScan(
-                tb, 1, ApiKeys.LIMIT_SCAN.highestSupportedVersion, future::complete);
+        replicaManager.limitScan(tb, 1, future::complete);
         assertThat(future.get().getValues()).isEqualTo(builder.build());
 
         // first, send one batch kv.
@@ -1485,14 +1483,12 @@ class ReplicaManagerTest extends ReplicaTestBase {
         // second, limit scan from table with limit
         builder.append(DEFAULT_SCHEMA_ID, compactedRow(DATA1_ROW_TYPE, new Object[] {1, "a1"}));
         future = new CompletableFuture<>();
-        replicaManager.limitScan(
-                tb, 1, ApiKeys.LIMIT_SCAN.highestSupportedVersion, future::complete);
+        replicaManager.limitScan(tb, 1, future::complete);
         assertThat(future.get().getValues()).isEqualTo(builder.build());
 
         // third, limit scan from table with more limit
         future = new CompletableFuture<>();
-        replicaManager.limitScan(
-                tb, 3, ApiKeys.LIMIT_SCAN.highestSupportedVersion, future::complete);
+        replicaManager.limitScan(tb, 3, future::complete);
         // there is only 2 records in the table bucket after merged
         builder.append(DEFAULT_SCHEMA_ID, compactedRow(DATA1_ROW_TYPE, new Object[] {2, "b1"}));
         assertThat(future.get().getValues()).isEqualTo(builder.build());
@@ -1578,8 +1574,7 @@ class ReplicaManagerTest extends ReplicaTestBase {
 
         // get limit 10 records from local.
         CompletableFuture<LimitScanResultForBucket> limitFuture = new CompletableFuture<>();
-        replicaManager.limitScan(
-                tb, 10, ApiKeys.LIMIT_SCAN.highestSupportedVersion, limitFuture::complete);
+        replicaManager.limitScan(tb, 10, limitFuture::complete);
         SchemaGetter schemaGetter =
                 serverMetadataCache.subscribeWithInitialSchema(
                         DATA1_TABLE_PATH, DATA1_TABLE_ID, 1, DATA1_SCHEMA);

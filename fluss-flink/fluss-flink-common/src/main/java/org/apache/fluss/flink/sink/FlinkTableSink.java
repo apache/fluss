@@ -231,9 +231,10 @@ public class FlinkTableSink
                                 numBucket,
                                 bucketKeys,
                                 partitionKeys,
-                                lakeFormat,
+                                declaredDeduplicationKeys != null ? null : lakeFormat,
                                 distributionMode,
-                                new RowDataSerializationSchema(true, sinkIgnoreDelete));
+                                new RowDataSerializationSchema(true, sinkIgnoreDelete),
+                                declaredDeduplicationKeys != null);
 
         return new FlinkSink<>(
                 flinkSinkWriterBuilder, tablePath, sinkIgnoreDelete, declaredDeduplicationKeys);

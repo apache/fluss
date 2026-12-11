@@ -148,6 +148,7 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
         private final @Nullable DataLakeFormat lakeFormat;
         private final DistributionMode distributionMode;
         private final FlussSerializationSchema<InputT> flussSerializationSchema;
+        private final boolean nullableBucketKey;
 
         public AppendSinkWriterBuilder(
                 TablePath tablePath,
@@ -159,6 +160,30 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
                 @Nullable DataLakeFormat lakeFormat,
                 DistributionMode distributionMode,
                 FlussSerializationSchema<InputT> flussSerializationSchema) {
+            this(
+                    tablePath,
+                    flussConfig,
+                    tableRowType,
+                    numBucket,
+                    bucketKeys,
+                    partitionKeys,
+                    lakeFormat,
+                    distributionMode,
+                    flussSerializationSchema,
+                    false);
+        }
+
+        public AppendSinkWriterBuilder(
+                TablePath tablePath,
+                Configuration flussConfig,
+                RowType tableRowType,
+                int numBucket,
+                List<String> bucketKeys,
+                List<String> partitionKeys,
+                @Nullable DataLakeFormat lakeFormat,
+                DistributionMode distributionMode,
+                FlussSerializationSchema<InputT> flussSerializationSchema,
+                boolean nullableBucketKey) {
             this.tablePath = tablePath;
             this.flussConfig = flussConfig;
             this.tableRowType = tableRowType;
@@ -168,6 +193,7 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
             this.lakeFormat = lakeFormat;
             this.distributionMode = distributionMode;
             this.flussSerializationSchema = flussSerializationSchema;
+            this.nullableBucketKey = nullableBucketKey;
         }
 
         @Override
@@ -234,7 +260,8 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
                                             partitionKeys,
                                             numBucket,
                                             lakeFormat,
-                                            flussSerializationSchema),
+                                            flussSerializationSchema,
+                                            nullableBucketKey),
                                     input.getParallelism())
                             .flatMap(
                                     (FlatMapFunction<StatisticsOrRecord<InputT>, InputT>)
@@ -264,7 +291,8 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
                             partitionKeys,
                             lakeFormat,
                             numBucket,
-                            flussSerializationSchema),
+                            flussSerializationSchema,
+                            nullableBucketKey),
                     input.getParallelism());
         }
 
@@ -276,7 +304,8 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
                             bucketKeys,
                             lakeFormat,
                             numBucket,
-                            flussSerializationSchema),
+                            flussSerializationSchema,
+                            nullableBucketKey),
                     input.getParallelism());
         }
     }

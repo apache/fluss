@@ -138,20 +138,33 @@ public class FlinkConversionsTest {
     }
 
     @Test
-    void testDeduplicationRequiresExplicitNotNullInSql() {
-        ResolvedSchema resolvedSchema = ResolvedSchema.of(Column.physical("id", BIGINT()));
+    void testDeduplicationPreservesNullablePhysicalColumn() {
+        ResolvedSchema schema = ResolvedSchema.of(Column.physical("id", BIGINT()));
+        TableDescriptor descriptor = FlinkConversions.toFlussTable(deduplicatingTable(schema));
+        assertThat(descriptor.getSchema().getDeduplicationKeyColumnNames()).containsExactly("id");
+        assertThat(descriptor.getSchema().getColumn("id").getDataType().isNullable()).isTrue();
+    }
+
+    @Test
+    void testDeduplicationRejectsComputedColumn() {
+        ResolvedSchema schema =
+                ResolvedSchema.of(
+                        Column.physical("source_id", BIGINT()),
+                        Column.computed(
+                                "id", new ResolvedExpressionMock(BIGINT(), () -> "source_id")));
+        assertThatThrownBy(() -> FlinkConversions.toFlussTable(deduplicatingTable(schema)))
+                .isInstanceOf(CatalogException.class)
+                .hasMessage("Deduplication key column must be a physical column: id");
+    }
+
+    private static ResolvedCatalogTable deduplicatingTable(ResolvedSchema schema) {
         CatalogTable catalogTable =
                 CatalogTable.of(
-                        Schema.newBuilder().fromResolvedSchema(resolvedSchema).build(),
+                        Schema.newBuilder().fromResolvedSchema(schema).build(),
                         null,
                         Collections.emptyList(),
                         Collections.singletonMap("deduplication.key", "id"));
-        assertThatThrownBy(
-                        () ->
-                                FlinkConversions.toFlussTable(
-                                        new ResolvedCatalogTable(catalogTable, resolvedSchema)))
-                .isInstanceOf(CatalogException.class)
-                .hasMessageContaining("NOT NULL");
+        return new ResolvedCatalogTable(catalogTable, schema);
     }
 
     @Test

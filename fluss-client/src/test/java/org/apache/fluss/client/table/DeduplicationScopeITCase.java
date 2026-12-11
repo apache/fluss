@@ -44,7 +44,7 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
-import static org.apache.fluss.client.table.scanner.batch.BatchScanUtils.collectRows;
+import static org.apache.fluss.client.table.DeduplicatingLogTableITCase.scanRows;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -79,14 +79,14 @@ class DeduplicationScopeITCase extends ClientToServerITCaseBase {
             append(writer, row("a", 1));
             for (PartitionInfo partition : admin.listPartitionInfos(path).get()) {
                 assertThat(
-                                collectRows(
-                                        table.newScan()
-                                                .limit(100)
-                                                .createBatchScanner(
-                                                        new TableBucket(
-                                                                table.getTableInfo().getTableId(),
-                                                                partition.getPartitionId(),
-                                                                0))))
+                                scanRows(
+                                        admin,
+                                        table,
+                                        new TableBucket(
+                                                table.getTableInfo().getTableId(),
+                                                partition.getPartitionId(),
+                                                0),
+                                        partition.getPartitionName()))
                         .hasSize(1);
             }
             assertThatThrownBy(() -> table.newUpsert()).isInstanceOf(IllegalStateException.class);
@@ -117,14 +117,12 @@ class DeduplicationScopeITCase extends ClientToServerITCaseBase {
                             .get()
                             .getPartitionId();
             assertThat(
-                            collectRows(
-                                    table.newScan()
-                                            .limit(100)
-                                            .createBatchScanner(
-                                                    new TableBucket(
-                                                            table.getTableInfo().getTableId(),
-                                                            partitionId,
-                                                            0))))
+                            scanRows(
+                                    admin,
+                                    table,
+                                    new TableBucket(
+                                            table.getTableInfo().getTableId(), partitionId, 0),
+                                    "a"))
                     .hasSize(1);
         }
     }
@@ -164,14 +162,11 @@ class DeduplicationScopeITCase extends ClientToServerITCaseBase {
             List<InternalRow> rows = new ArrayList<>();
             for (int bucket = 0; bucket < 4; bucket++) {
                 rows.addAll(
-                        collectRows(
-                                table.newScan()
-                                        .limit(100)
-                                        .createBatchScanner(
-                                                new TableBucket(
-                                                        table.getTableInfo().getTableId(),
-                                                        null,
-                                                        bucket))));
+                        scanRows(
+                                admin,
+                                table,
+                                new TableBucket(table.getTableInfo().getTableId(), null, bucket),
+                                null));
             }
             rows.sort(
                     (left, right) -> {
@@ -216,12 +211,11 @@ class DeduplicationScopeITCase extends ClientToServerITCaseBase {
             ar.get(30, TimeUnit.SECONDS);
             br.get(30, TimeUnit.SECONDS);
             List<InternalRow> rows =
-                    collectRows(
-                            first.newScan()
-                                    .limit(100)
-                                    .createBatchScanner(
-                                            new TableBucket(
-                                                    first.getTableInfo().getTableId(), null, 0)));
+                    scanRows(
+                            admin,
+                            first,
+                            new TableBucket(first.getTableInfo().getTableId(), null, 0),
+                            null);
             assertThat(rows).hasSize(1);
             assertThat(rows.get(0).getInt(0)).isEqualTo(1);
             assertThat(rows.get(0).getString(1).toString()).isIn("a", "b");

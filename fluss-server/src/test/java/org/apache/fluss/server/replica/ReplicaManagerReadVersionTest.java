@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.replica;
 
+import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
@@ -78,8 +79,11 @@ class ReplicaManagerReadVersionTest extends ReplicaTestBase {
         assertThat(fetchError(bucket, -1, (short) 2)).isEqualTo(Errors.NONE);
         assertThat(fetchError(bucket, followerId, (short) 1)).isEqualTo(Errors.NONE);
 
-        assertThat(limitScanError(bucket, (short) 0)).isEqualTo(Errors.UNSUPPORTED_VERSION);
-        assertThat(limitScanError(bucket, (short) 1)).isEqualTo(Errors.NONE);
+        CompletableFuture<LimitScanResultForBucket> result = new CompletableFuture<>();
+        replicaManager.limitScan(bucket, 1, result::complete);
+        assertThat(result.get(10, TimeUnit.SECONDS).getError().exception())
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("Limit scan is not supported for deduplicating log table");
     }
 
     private Errors fetchError(TableBucket bucket, int replicaId, short version) throws Exception {
@@ -93,11 +97,5 @@ class ReplicaManagerReadVersionTest extends ReplicaTestBase {
                 null,
                 result::complete);
         return result.get(10, TimeUnit.SECONDS).get(bucket).getError().error();
-    }
-
-    private Errors limitScanError(TableBucket bucket, short version) throws Exception {
-        CompletableFuture<LimitScanResultForBucket> result = new CompletableFuture<>();
-        replicaManager.limitScan(bucket, 1, version, result::complete);
-        return result.get(10, TimeUnit.SECONDS).getError().error();
     }
 }

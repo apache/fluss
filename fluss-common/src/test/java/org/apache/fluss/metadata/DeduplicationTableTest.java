@@ -40,7 +40,8 @@ class DeduplicationTableTest {
         assertThat(restored).isEqualTo(schema);
         assertThat(restored.getPrimaryKey()).isEmpty();
         assertThat(restored.getDeduplicationKeyColumnNames()).containsExactly("dt", "tenant", "id");
-        assertThat(restored.getColumn("id").getDataType().isNullable()).isFalse();
+        assertThat(restored.getColumn("id").getDataType().isNullable()).isTrue();
+        assertThat(restored.getColumn("tenant").getDataType().isNullable()).isFalse();
         assertThat(restored.getColumn("payload").getDataType().isNullable()).isTrue();
         assertThat(restored.getRowType().equalsWithFieldId(schema.getRowType())).isTrue();
         assertThat(Schema.newBuilder().fromSchema(schema).build()).isEqualTo(schema);
@@ -152,7 +153,7 @@ class DeduplicationTableTest {
     private static Schema.Builder schemaBuilder() {
         return Schema.newBuilder()
                 .column("dt", DataTypes.STRING())
-                .column("tenant", DataTypes.STRING())
+                .column("tenant", DataTypes.STRING().copy(false))
                 .column("id", DataTypes.BIGINT())
                 .column("payload", DataTypes.STRING());
     }

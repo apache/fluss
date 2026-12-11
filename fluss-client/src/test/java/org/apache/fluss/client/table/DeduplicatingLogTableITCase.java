@@ -19,9 +19,12 @@ package org.apache.fluss.client.table;
 
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
+import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.admin.ClientToServerITCaseBase;
+import org.apache.fluss.client.admin.OffsetSpec;
 import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.metrics.TestingWriterMetricGroup;
+import org.apache.fluss.client.table.scanner.Scan;
 import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.scanner.log.LogScannerImpl;
 import org.apache.fluss.client.table.scanner.log.ScanRecords;
@@ -34,8 +37,10 @@ import org.apache.fluss.client.write.WriterClient;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.InvalidConfigException;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.NetworkException;
+import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
@@ -46,6 +51,7 @@ import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.GenericRow;
+import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.rpc.RpcClient;
 import org.apache.fluss.rpc.messages.ApiMessage;
 import org.apache.fluss.rpc.messages.ProduceLogResponse;
@@ -75,8 +81,8 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 
-import static org.apache.fluss.client.table.scanner.batch.BatchScanUtils.collectRows;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -196,9 +202,9 @@ class DeduplicatingLogTableITCase extends ClientToServerITCaseBase {
             duplicate.get(60, TimeUnit.SECONDS);
             second.get(60, TimeUnit.SECONDS);
             try (Connection fresh = ConnectionFactory.createConnection(clientConf);
+                    Admin freshAdmin = fresh.getAdmin();
                     Table result = fresh.getTable(path)) {
-                InternalRowListAssert.assertThatRows(
-                                collectRows(result.newScan().limit(100).createBatchScanner(bucket)))
+                InternalRowListAssert.assertThatRows(scanRows(freshAdmin, result, bucket, null))
                         .withSchema(schema.getRowType())
                         .isEqualTo(Arrays.asList(row(1, "first"), row(2, "second")));
             }
@@ -208,63 +214,6 @@ class DeduplicatingLogTableITCase extends ClientToServerITCaseBase {
             transport.close();
             if (stopped.get() >= 0) {
                 FLUSS_CLUSTER_EXTENSION.startTabletServer(stopped.get());
-            }
-        }
-    }
-
-    @ParameterizedTest
-    @EnumSource(ConfigOptions.BatchDeduplicationMode.class)
-    void testClientBatchDeduplication(ConfigOptions.BatchDeduplicationMode mode) throws Exception {
-        Configuration config = new Configuration(clientConf);
-        config.set(ConfigOptions.CLIENT_WRITER_BATCH_DEDUPLICATION_MODE, mode);
-        config.set(ConfigOptions.CLIENT_WRITER_BATCH_TIMEOUT, Duration.ofSeconds(30));
-        TablePath path =
-                tableNames.tablePath("dedup_client_modes", mode.name().toLowerCase(Locale.ROOT));
-        Schema schema =
-                Schema.newBuilder()
-                        .column("id", DataTypes.INT())
-                        .column("payload", DataTypes.STRING())
-                        .deduplicationKey("id")
-                        .build();
-        long id =
-                createTable(
-                        path,
-                        TableDescriptor.builder()
-                                .schema(schema)
-                                .distributedBy(1)
-                                .logFormat(LogFormat.ARROW)
-                                .build(),
-                        false);
-        TestingWriterMetricGroup metrics = TestingWriterMetricGroup.newInstance();
-        try (RpcClient rpc = RpcClient.create(config, TestingClientMetricGroup.newInstance());
-                Table table = conn.getTable(path)) {
-            WriterClient writerClient =
-                    new WriterClient(config, new MetadataUpdater(config, rpc), metrics, admin);
-            try {
-                AppendWriter writer =
-                        new TableAppend(path, table.getTableInfo(), writerClient).createWriter();
-                flushRows(
-                        writer,
-                        row(1, "first"),
-                        row(1, "adjacent"),
-                        row(2, "second"),
-                        row(1, "separated"));
-                assertThat(metrics.recordsSendTotal().getCount())
-                        .isEqualTo(
-                                mode == ConfigOptions.BatchDeduplicationMode.NONE
-                                        ? 4
-                                        : mode == ConfigOptions.BatchDeduplicationMode.ADJACENT
-                                                ? 3
-                                                : 2);
-                InternalRowListAssert.assertThatRows(
-                                collectRows(
-                                        table.newScan()
-                                                .limit(2)
-                                                .createBatchScanner(new TableBucket(id, 0))))
-                        .withSchema(schema.getRowType())
-                        .isEqualTo(Arrays.asList(row(1, "first"), row(2, "second")));
-            } finally {
-                writerClient.close(Duration.ZERO);
             }
         }
     }
@@ -433,6 +382,43 @@ class DeduplicatingLogTableITCase extends ClientToServerITCaseBase {
         }
     }
 
+    static List<InternalRow> scanRows(
+            Admin admin, Table table, TableBucket bucket, String partition) throws Exception {
+        return scanRows(admin, table, bucket, partition, null);
+    }
+
+    private static List<InternalRow> scanRows(
+            Admin admin, Table table, TableBucket bucket, String partition, int[] projection)
+            throws Exception {
+        int bucketId = bucket.getBucket();
+        TablePath path = table.getTableInfo().getTablePath();
+        List<Integer> buckets = Collections.singletonList(bucketId);
+        long end =
+                (partition == null
+                                ? admin.listOffsets(path, buckets, new OffsetSpec.LatestSpec())
+                                : admin.listOffsets(
+                                        path, partition, buckets, new OffsetSpec.LatestSpec()))
+                        .bucketResult(bucketId)
+                        .get(30, TimeUnit.SECONDS);
+        if (end == 0L) {
+            return Collections.emptyList();
+        }
+        Scan scan = table.newScan();
+        if (projection != null) {
+            scan = scan.project(projection);
+        }
+        try (LogScanner scanner = scan.createLogScanner()) {
+            if (partition == null) {
+                scanner.subscribe(bucketId, 0L);
+            } else {
+                scanner.subscribe(bucket.getPartitionId(), bucketId, 0L);
+            }
+            return pollThrough(scanner, bucket, end).stream()
+                    .map(LogRecord::getRow)
+                    .collect(Collectors.toList());
+        }
+    }
+
     private static List<LogRecord> pollThrough(LogScanner scanner, TableBucket bucket, long end) {
         List<LogRecord> records = new ArrayList<>();
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
@@ -460,76 +446,83 @@ class DeduplicatingLogTableITCase extends ClientToServerITCaseBase {
     }
 
     @ParameterizedTest
-    @EnumSource(LogFormat.class)
-    void testSchemaEvolutionAndFilteredBatches(LogFormat format) throws Exception {
+    @EnumSource(
+            value = LogFormat.class,
+            names = {"COMPACTED", "INDEXED"})
+    void testCreateRejectsNonArrowFormat(LogFormat format) throws Exception {
         TablePath path =
-                tableNames.tablePath("dedup_evolution", format.name().toLowerCase(Locale.ROOT));
+                tableNames.tablePath("dedup_format", format.name().toLowerCase(Locale.ROOT));
+        admin.createDatabase(path.getDatabaseName(), DatabaseDescriptor.EMPTY, true)
+                .get(30, TimeUnit.SECONDS);
         Schema schema =
                 Schema.newBuilder().column("id", DataTypes.INT()).deduplicationKey("id").build();
+        TableDescriptor descriptor =
+                TableDescriptor.builder().schema(schema).distributedBy(1).logFormat(format).build();
+        assertThatThrownBy(
+                        () -> admin.createTable(path, descriptor, false).get(30, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(InvalidConfigException.class)
+                .hasRootCauseMessage(
+                        "Deduplicating log tables currently only support ARROW log format.");
+    }
+
+    @Test
+    void testNullableDeduplicationKeys() throws Exception {
+        TablePath path = tableNames.tablePath("dedup_nullable", "events");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("k2", DataTypes.STRING())
+                        .column("payload", DataTypes.STRING())
+                        .deduplicationKey("id", "k2")
+                        .build();
         long id =
                 createTable(
                         path,
-                        TableDescriptor.builder()
-                                .schema(schema)
-                                .distributedBy(1)
-                                .logFormat(format)
-                                .build(),
+                        TableDescriptor.builder().schema(schema).distributedBy(1).build(),
                         false);
         TableBucket bucket = new TableBucket(id, null, 0);
-        try (Table original = conn.getTable(path)) {
-            AppendWriter oldWriter = original.newAppend().createWriter();
-            oldWriter.append(row(1)).get(30, TimeUnit.SECONDS);
-            // A completely filtered batch must still advance the writer sequence.
-            oldWriter.append(row(1)).get(30, TimeUnit.SECONDS);
-            admin.alterTable(
-                            path,
-                            Collections.singletonList(
-                                    TableChange.addColumn(
-                                            "payload",
-                                            DataTypes.STRING(),
-                                            null,
-                                            TableChange.ColumnPosition.last())),
-                            false)
-                    .get();
-            oldWriter.append(row(2)).get(30, TimeUnit.SECONDS);
-            try (Connection fresh = ConnectionFactory.createConnection(clientConf);
-                    Table evolved = fresh.getTable(path)) {
-                AppendWriter writer = evolved.newAppend().createWriter();
-                writer.append(row(1, "replacement")).get(30, TimeUnit.SECONDS);
-                writer.append(row(3, "new")).get(30, TimeUnit.SECONDS);
-                writer.append(row(3, "ignored")).get(30, TimeUnit.SECONDS);
+        GenericRow first = nullableKeyRow(null, "a", "p1");
+        GenericRow duplicate = nullableKeyRow(null, "a", "p2");
+        GenericRow otherString = nullableKeyRow(null, "b", "p3");
+        GenericRow zero = nullableKeyRow(0, "a", "p4");
+        Configuration batchConf = new Configuration(clientConf);
+        batchConf.set(ConfigOptions.CLIENT_WRITER_BATCH_TIMEOUT, Duration.ofSeconds(30));
+        try (Connection batchConn = ConnectionFactory.createConnection(batchConf);
+                Table table = batchConn.getTable(path)) {
+            AppendWriter writer = table.newAppend().createWriter();
+            flushRows(writer, first, duplicate, otherString, zero);
+            flushRows(writer, duplicate, nullableKeyRow(null, "b", "ignored"));
+            try (LogScanner scanner = table.newScan().createLogScanner()) {
+                scanner.subscribe(0, 0L);
+                List<LogRecord> records = pollThrough(scanner, bucket, 5L);
+                assertThat(records).extracting(LogRecord::logOffset).containsExactly(0L, 2L, 3L);
                 InternalRowListAssert.assertThatRows(
-                                collectRows(evolved.newScan().limit(1).createBatchScanner(bucket)))
-                        .withSchema(evolved.getTableInfo().getRowType())
-                        .isEqualTo(Collections.singletonList(row(3, "new")));
-                InternalRowListAssert.assertThatRows(
-                                collectRows(
-                                        evolved.newScan().limit(100).createBatchScanner(bucket)))
-                        .withSchema(evolved.getTableInfo().getRowType())
-                        .isEqualTo(Arrays.asList(row(1, null), row(2, null), row(3, "new")));
+                                records.stream()
+                                        .map(LogRecord::getRow)
+                                        .collect(Collectors.toList()))
+                        .withSchema(schema.getRowType())
+                        .isEqualTo(Arrays.asList(first, otherString, zero));
             }
         }
     }
 
-    @ParameterizedTest
-    @EnumSource(LogFormat.class)
-    void testFirstWriteAndSnapshotRecovery(LogFormat format) throws Exception {
-        TablePath path =
-                tableNames.tablePath("dedup_" + format.name().toLowerCase(Locale.ROOT), "events");
+    private static GenericRow nullableKeyRow(Integer id, String key, String payload) {
+        return GenericRow.of(id, BinaryString.fromString(key), BinaryString.fromString(payload));
+    }
+
+    @Test
+    void testFirstWriteAndSnapshotRecovery() throws Exception {
+        TablePath path = tableNames.tablePath("dedup_snapshot", "events");
         Schema schema =
                 Schema.newBuilder()
-                        .column("id", DataTypes.INT())
+                        .column("id", DataTypes.INT().copy(false))
                         .column("payload", DataTypes.STRING().copy(false))
                         .deduplicationKey("id")
                         .build();
         long tableId =
                 createTable(
                         path,
-                        TableDescriptor.builder()
-                                .schema(schema)
-                                .distributedBy(1)
-                                .logFormat(format)
-                                .build(),
+                        TableDescriptor.builder().schema(schema).distributedBy(1).build(),
                         false);
         TableBucket bucket = new TableBucket(tableId, null, 0);
         try (Table table = conn.getTable(path)) {
@@ -537,6 +530,9 @@ class DeduplicatingLogTableITCase extends ClientToServerITCaseBase {
             assertThatThrownBy(() -> table.newScan().createBatchScanner(bucket))
                     .isInstanceOf(UnsupportedOperationException.class)
                     .hasMessageContaining("requires limit");
+            assertThatThrownBy(() -> table.newScan().limit(1).createBatchScanner(bucket))
+                    .isInstanceOf(UnsupportedOperationException.class)
+                    .hasMessageContaining("use LogScanner instead");
             assertThatThrownBy(() -> table.newScan().createBatchScanner(bucket, 1L))
                     .isInstanceOf(UnsupportedOperationException.class)
                     .hasMessageContaining("KV snapshot row scans");
@@ -549,8 +545,7 @@ class DeduplicatingLogTableITCase extends ClientToServerITCaseBase {
             for (int i = 0; i < results.size(); i++) {
                 results.get(i).get(30, TimeUnit.SECONDS);
             }
-            InternalRowListAssert.assertThatRows(
-                            collectRows(table.newScan().limit(10).createBatchScanner(bucket)))
+            InternalRowListAssert.assertThatRows(scanRows(admin, table, bucket, null))
                     .withSchema(schema.getRowType())
                     .isEqualTo(
                             Arrays.asList(row(0, "value-0"), row(1, "value-1"), row(2, "value-2")));
@@ -560,16 +555,8 @@ class DeduplicatingLogTableITCase extends ClientToServerITCaseBase {
                                             GenericRow.of(
                                                     null, BinaryString.fromString("invalid"))))
                     .isInstanceOf(IllegalArgumentException.class);
-            assertThatThrownBy(() -> writer.append(GenericRow.of(42, null)))
-                    .isInstanceOf(IllegalArgumentException.class);
             writer.append(row(42, "valid")).get(30, TimeUnit.SECONDS);
-            assertThat(
-                            collectRows(
-                                    table.newScan()
-                                            .limit(100)
-                                            .project(new int[] {0})
-                                            .createBatchScanner(bucket)))
-                    .hasSize(4);
+            assertThat(scanRows(admin, table, bucket, null, new int[] {0})).hasSize(4);
             FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(path);
             Replica leader = FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(bucket);
             RocksDBKv state = leader.getKvTablet().getRocksDBKv();
@@ -593,15 +580,12 @@ class DeduplicatingLogTableITCase extends ClientToServerITCaseBase {
                             .leader();
             FLUSS_CLUSTER_EXTENSION.stopTabletServer(server);
             try (Connection second = ConnectionFactory.createConnection(clientConf);
+                    Admin secondAdmin = second.getAdmin();
                     Table recovered = second.getTable(path)) {
                 AppendWriter next = recovered.newAppend().createWriter();
                 next.append(row(0, "replacement")).get(30, TimeUnit.SECONDS);
-                assertThat(collectRows(recovered.newScan().limit(1).createBatchScanner(bucket)))
-                        .hasSize(1);
                 next.append(row(10, "new")).get(30, TimeUnit.SECONDS);
-                InternalRowListAssert.assertThatRows(
-                                collectRows(
-                                        recovered.newScan().limit(100).createBatchScanner(bucket)))
+                InternalRowListAssert.assertThatRows(scanRows(secondAdmin, recovered, bucket, null))
                         .withSchema(schema.getRowType())
                         .isEqualTo(
                                 Arrays.asList(

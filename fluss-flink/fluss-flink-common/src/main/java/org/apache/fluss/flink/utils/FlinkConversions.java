@@ -242,10 +242,9 @@ public class FlinkConversions {
                                                 new CatalogException(
                                                         "Deduplication key column does not exist: "
                                                                 + keyColumn));
-                if (!column.isPhysical() || column.getDataType().getLogicalType().isNullable()) {
+                if (!column.isPhysical()) {
                     throw new CatalogException(
-                            "Deduplication key column must be a NOT NULL physical column: "
-                                    + keyColumn);
+                            "Deduplication key column must be a physical column: " + keyColumn);
                 }
             }
             schemBuilder.deduplicationKey(keyColumns);

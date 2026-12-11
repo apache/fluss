@@ -42,7 +42,9 @@ CREATE TABLE events (
 );
 ```
 
-Deduplication keys must contain non-null physical columns. A table cannot define both
+Deduplication keys must contain physical columns, which may be nullable. Nulls
+in the same key position compare equal for deduplication and are distinct from
+non-null values. A table cannot define both
 a primary key and a deduplication key. The default bucket key consists of the
 deduplication columns excluding partition columns; an explicit bucket key must be
 a nonempty subset of those columns.
@@ -80,17 +82,14 @@ through log scans. Updates, deletes, keyed lookups, full-row KV
 snapshots, multi-table writes, lake tiering, historical writes, and Arrow record-batch
 polling (`pollRecordBatch`) are unsupported.
 Exact row-count metadata is unavailable; count queries scan retained log records.
-The key definition cannot be changed after creation. Upgrade the Coordinator and
-TabletServers before creating a deduplicating table. Existing append clients can
-still send native log batches. Reading requires an upgraded client that supports
-`FETCH_LOG` v2 for log scans and `LIMIT_SCAN` v1 for limit scans.
+Deduplicating log tables require the `ARROW` log format and do not support Java
+`limit` batch scans; use `LogScanner` instead. Flink `LIMIT` queries use regular
+log scans and apply the limit in Flink.
 
-For Arrow writes to a deduplicating table without a key TTL, set
-`client.writer.batch-deduplication.mode` on the writer to skip exact duplicates
-before encoding. `none` (the default) sends every row, `adjacent` keeps the first
-row of each consecutive run of equal keys within the batch, and `batch` keeps
-the first row for each key within the batch. TabletServer deduplication applies
-in all three modes.
+The key definition cannot be changed after creation. The required server API
+versions are `CREATE_TABLE` v1, `PRODUCE_LOG` v2, and `FETCH_LOG` v2. Readers must
+support `FETCH_LOG` v2. Existing append clients can still write native Arrow log
+batches.
 
 ## Bucket Assigning
 Bucketing is the fundamental unit of parallelism and scalability in Fluss.  A single table in Fluss is divided into multiple buckets. A bucket is the smallest storage unit for reads and writes. See more details about [Bucketing](table-design/data-distribution/bucketing.md).

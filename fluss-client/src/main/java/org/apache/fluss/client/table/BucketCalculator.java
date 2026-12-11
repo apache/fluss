@@ -23,6 +23,7 @@ import org.apache.fluss.bucketing.BucketingFunction;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.row.compacted.NullableCompactedKeyEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.types.RowType;
 
@@ -116,6 +117,9 @@ public final class BucketCalculator {
     /** Returns the bucketing function of the table, shared by writers and readers. */
     public static BucketingFunction bucketingFunctionFor(TableInfo tableInfo) {
         checkNotNull(tableInfo, "tableInfo is null");
+        if (tableInfo.hasDeduplicationKey()) {
+            return BucketingFunction.of(null);
+        }
         return BucketingFunction.of(tableInfo.getTableConfig().getDataLakeFormat().orElse(null));
     }
 
@@ -125,7 +129,9 @@ public final class BucketCalculator {
                 tableInfo.hasBucketKey(), "Table %s has no bucket key", tableInfo.getTablePath());
         DataLakeFormat lakeFormat = tableInfo.getTableConfig().getDataLakeFormat().orElse(null);
         KeyEncoder bucketKeyEncoder;
-        if (tableInfo.hasPrimaryKey() && tableInfo.isDefaultBucketKey()) {
+        if (tableInfo.hasDeduplicationKey()) {
+            bucketKeyEncoder = new NullableCompactedKeyEncoder(rowType, tableInfo.getBucketKeys());
+        } else if (tableInfo.hasPrimaryKey() && tableInfo.isDefaultBucketKey()) {
             bucketKeyEncoder =
                     KeyEncoder.ofBucketKeyEncoder(
                             rowType,

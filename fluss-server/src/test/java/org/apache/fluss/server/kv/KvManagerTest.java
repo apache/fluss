@@ -44,6 +44,7 @@ import org.apache.fluss.record.TestData;
 import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.GenericRow;
+import org.apache.fluss.row.compacted.NullableCompactedKeyEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.ValueEncoder;
 import org.apache.fluss.server.kv.historical.HistoricalKvKeyEncoder;
@@ -61,6 +62,7 @@ import org.apache.fluss.server.zk.data.TableRegistration;
 import org.apache.fluss.testutils.common.AllCallbackWrapper;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.types.variant.Variant;
 import org.apache.fluss.utils.ByteArraySlice;
 import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.clock.SystemClock;
@@ -260,10 +262,11 @@ final class KvManagerTest {
         PhysicalTablePath physicalPath = PhysicalTablePath.of(path, partitionName);
         LogTablet log =
                 logManager.getOrCreateLog(tempDir, physicalPath, bucket, LogFormat.ARROW, 1, true);
+        Variant payload = Variant.fromJson("{\"name\":\"event\"}");
         Object[] row =
                 partitionedAndEvolved
                         ? new Object[] {partitionName, "payload", 42}
-                        : new Object[] {null, 42};
+                        : new Object[] {payload, null};
         MemoryLogRecords batch =
                 createRecordsWithoutBaseLogOffset(
                         sourceSchema.getRowType(),
@@ -294,11 +297,8 @@ final class KvManagerTest {
         }
 
         KeyEncoder keyEncoder =
-                KeyEncoder.ofPrimaryKeyEncoder(
-                        targetSchema.getRowType(),
-                        Collections.singletonList("key_id"),
-                        table.getTableConfig(),
-                        true);
+                new NullableCompactedKeyEncoder(
+                        targetSchema.getRowType(), table.getPhysicalDeduplicationKeys());
         GenericRow targetRow =
                 partitionedAndEvolved
                         ? GenericRow.of(
@@ -306,7 +306,7 @@ final class KvManagerTest {
                                 BinaryString.fromString("payload"),
                                 42,
                                 null)
-                        : GenericRow.of(null, 42);
+                        : GenericRow.of(payload, null);
         assertThat(tablet.getRocksDBKv().get(keyEncoder.encodeKey(targetRow))).isNotNull();
     }
 

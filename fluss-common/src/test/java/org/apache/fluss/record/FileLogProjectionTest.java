@@ -220,9 +220,6 @@ class FileLogProjectionTest {
 
     private static void assertDeduplicatedCounts(LogRecordBatch batch) {
         assertThat(batch.getRecordCount()).isEqualTo(5);
-        assertThat(batch.validRecordCount(LogFormat.COMPACTED)).isEqualTo(5);
-        assertThat(batch.validRecordCount(LogFormat.INDEXED)).isEqualTo(5);
-        assertThat(batch.validRecordCount(LogFormat.ARROW)).isEqualTo(2);
         assertThat(batch.nextLogOffset()).isEqualTo(105L);
     }
 

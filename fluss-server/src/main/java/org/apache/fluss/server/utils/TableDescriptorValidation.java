@@ -159,7 +159,7 @@ public class TableDescriptorValidation {
         checkReplicationFactor(tableConf);
         checkMinInSyncReplicas(tableConf);
         checkVariantStorageFormat(tableConf, schema);
-        checkLogFormat(tableConf, hasPrimaryKey);
+        checkLogFormat(tableConf, hasPrimaryKey, schema.getDeduplicationKey().isPresent());
         checkArrowCompression(tableConf);
         checkMergeEngine(tableConf, hasPrimaryKey, schema);
         checkUpsertSkipUnchanged(tableConf, hasPrimaryKey);
@@ -668,9 +668,15 @@ public class TableDescriptorValidation {
         return false;
     }
 
-    private static void checkLogFormat(Configuration tableConf, boolean hasPrimaryKey) {
+    private static void checkLogFormat(
+            Configuration tableConf, boolean hasPrimaryKey, boolean hasDeduplicationKey) {
         KvFormat kvFormat = tableConf.get(ConfigOptions.TABLE_KV_FORMAT);
         LogFormat logFormat = tableConf.get(ConfigOptions.TABLE_LOG_FORMAT);
+
+        if (hasDeduplicationKey && logFormat != LogFormat.ARROW) {
+            throw new InvalidConfigException(
+                    "Deduplicating log tables currently only support ARROW log format.");
+        }
 
         // Allow COMPACTED and ARROW log formats when KV format is COMPACTED for primary key tables
         if (hasPrimaryKey

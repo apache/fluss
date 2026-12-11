@@ -78,8 +78,8 @@ public class FlinkConnectorOptions {
                     .noDefaultValue()
                     .withDescription(
                             "Comma-separated physical columns identifying records for "
-                                    + "first-write deduplication in a log table. Columns must be NOT NULL "
-                                    + "and include all partition columns. Mutually exclusive with a primary key.");
+                                    + "first-write deduplication in a log table. Nullable columns are supported, "
+                                    + "and all partition columns must be included. Mutually exclusive with a primary key.");
 
     public static final ConfigOption<String> BOOTSTRAP_SERVERS =
             ConfigOptions.key("bootstrap.servers")

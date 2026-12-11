@@ -365,13 +365,12 @@ public class CoordinatorChannelManager {
                 .thenAccept(
                         response -> {
                             if (!supportsVersion(response, ApiKeys.PRODUCE_LOG, 2)
-                                    || !supportsVersion(response, ApiKeys.FETCH_LOG, 2)
-                                    || !supportsVersion(response, ApiKeys.LIMIT_SCAN, 1)) {
+                                    || !supportsVersion(response, ApiKeys.FETCH_LOG, 2)) {
                                 throw new UnsupportedVersionException(
                                         "Tablet server "
                                                 + serverId
                                                 + " does not support deduplicating log tables "
-                                                + "(requires PRODUCE_LOG v2, FETCH_LOG v2, and LIMIT_SCAN v1).");
+                                                + "(requires PRODUCE_LOG v2 and FETCH_LOG v2).");
                             }
                         });
     }
