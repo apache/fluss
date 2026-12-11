@@ -22,7 +22,12 @@ import org.apache.flink.table.expressions.ResolvedExpression;
 
 import java.util.List;
 
-/** Version-specific bridge for expression pushdown; community planners do not use it yet. */
+/**
+ * Version-specific bridge for expression pushdown; not yet used by the Flink planner.
+ *
+ * <p>Flink planner integration is tracked in <a
+ * href="https://github.com/apache/fluss/issues/5568">#5568</a>.
+ */
 public interface SupportsExpressionPushDownAdapter {
 
     /** Rewrites supported expressions against the source's projected output. */
