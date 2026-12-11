@@ -151,11 +151,28 @@ class DeduplicationRemoteRetentionITCase {
                                                     .get(30, TimeUnit.SECONDS))
                             .hasCauseInstanceOf(LogOffsetOutOfRangeException.class);
                 }
-                assertThat(
-                                BatchScanUtils.collectRows(
-                                        table.newScan().limit(1).createBatchScanner(bucket)))
-                        .singleElement()
-                        .satisfies(row -> assertThat(row.getInt(0)).isEqualTo(42));
+                assertThatThrownBy(
+                                () ->
+                                        BatchScanUtils.collectRows(
+                                                table.newScan()
+                                                        .limit(1)
+                                                        .createBatchScanner(bucket)))
+                        .hasRootCauseInstanceOf(LogOffsetOutOfRangeException.class);
+                List<Integer> ids = new ArrayList<>();
+                try (LogScanner scanner = table.newScan().createLogScanner()) {
+                    scanner.subscribe(0, 0L);
+                    waitUntil(
+                            () -> {
+                                ScanRecords records = scanner.poll(Duration.ofMillis(100));
+                                records.records(bucket)
+                                        .forEach(record -> ids.add(record.getRow().getInt(0)));
+                                Long progress = records.consumedUpToOffset(bucket);
+                                return progress != null && progress >= 2L;
+                            },
+                            Duration.ofSeconds(30),
+                            "Read remote retained row and local skipped duplicate");
+                }
+                assertThat(ids).containsExactly(42);
             }
         }
     }

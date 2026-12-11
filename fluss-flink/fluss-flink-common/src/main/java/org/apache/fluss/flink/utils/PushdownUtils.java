@@ -324,9 +324,7 @@ public class PushdownUtils {
                 Table table = connection.getTable(tablePath);
                 BatchScanner batchScanner =
                         table.newScan()
-                                .project(
-                                        FlinkConnectorOptionsUtils.normalizeLogScanProjection(
-                                                projectedFields))
+                                .project(projectedFields)
                                 .limit(limit)
                                 .createBatchScanner()) {
             List<InternalRow> scannedRows = collectRows(batchScanner);

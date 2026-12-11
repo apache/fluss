@@ -181,6 +181,23 @@ abstract class FlinkTableFactoryTest {
     }
 
     @Test
+    void testLimitPushdownDisabledForDeduplicatingLogTable() {
+        Configuration batch = new Configuration();
+        batch.set(ExecutionOptions.RUNTIME_MODE, RuntimeExecutionMode.BATCH);
+        ResolvedSchema schema =
+                ResolvedSchema.of(Column.physical("id", DataTypes.BIGINT().notNull()));
+        Map<String, String> options = getBasicOptions();
+        options.put(FlinkConnectorOptions.DEDUPLICATION_KEY.key(), "id");
+        FlinkTableSource deduplicating =
+                (FlinkTableSource)
+                        createTableSource(
+                                OBJECT_IDENTIFIER, schema, options, Collections.emptyMap(), batch);
+        deduplicating.applyLimit(1);
+        // Limit pushdown is skipped, so Flink uses the regular FlinkSource + Limit operator.
+        assertThat(deduplicating.getScanRuntimeProvider(null)).isInstanceOf(SourceProvider.class);
+    }
+
+    @Test
     void testEmptyProjectionReadsOnePhysicalLakeColumn() throws Exception {
         ObjectIdentifier identifier = ObjectIdentifier.of("catalog", "test_db", "empty_projection");
         TablePath path = TablePath.of(identifier.getDatabaseName(), identifier.getObjectName());

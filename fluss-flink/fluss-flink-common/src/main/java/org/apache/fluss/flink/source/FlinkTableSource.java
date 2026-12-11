@@ -900,8 +900,16 @@ public class FlinkTableSource
         return null;
     }
 
+    private boolean hasDeduplicationKey() {
+        return tableOptions.containsKey(FlinkConnectorOptions.DEDUPLICATION_KEY.key())
+                || tableConfig.getDeduplicationTTL().isPresent();
+    }
+
     @Override
     public void applyLimit(long limit) {
+        if (hasDeduplicationKey()) {
+            return;
+        }
         this.limit = limit;
     }
 
@@ -950,8 +958,7 @@ public class FlinkTableSource
             }
         }
 
-        if (tableOptions.containsKey(FlinkConnectorOptions.DEDUPLICATION_KEY.key())
-                || tableConfig.getDeduplicationTTL().isPresent()) {
+        if (hasDeduplicationKey()) {
             return false;
         }
         selectRowCount = true;
