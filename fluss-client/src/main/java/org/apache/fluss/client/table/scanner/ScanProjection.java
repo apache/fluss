@@ -22,6 +22,7 @@ import org.apache.fluss.types.DataType;
 
 import javax.annotation.Nullable;
 
+import java.io.Serializable;
 import java.util.Objects;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -36,7 +37,9 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
  * @since 1.1
  */
 @PublicEvolving
-public final class ScanProjection {
+public final class ScanProjection implements Serializable {
+    private static final long serialVersionUID = 1L;
+
     private final String columnName;
     @Nullable private final String fieldName;
     @Nullable private final DataType targetType;

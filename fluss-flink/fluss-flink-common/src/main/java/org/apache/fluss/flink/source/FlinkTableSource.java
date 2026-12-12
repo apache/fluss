@@ -19,10 +19,12 @@ package org.apache.fluss.flink.source;
 
 import org.apache.fluss.client.initializer.OffsetsInitializer;
 import org.apache.fluss.client.table.getter.PartitionGetter;
+import org.apache.fluss.client.table.scanner.ScanProjection;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.flink.FlinkConnectorOptions;
+import org.apache.fluss.flink.adapter.SupportsExpressionPushDownAdapter;
 import org.apache.fluss.flink.adapter.SupportsLookupCustomShuffleAdapter;
 import org.apache.fluss.flink.adapter.SupportsLookupCustomShuffleAdapter.InputDataPartitionerAdapter;
 import org.apache.fluss.flink.row.FlinkAsFlussRow;
@@ -123,7 +125,8 @@ public class FlinkTableSource
                 SupportsLimitPushDown,
                 SupportsAggregatePushDown,
                 SupportsWatermarkPushDown,
-                SupportsLookupCustomShuffleAdapter {
+                SupportsLookupCustomShuffleAdapter,
+                SupportsExpressionPushDownAdapter {
 
     public static final Logger LOG = LoggerFactory.getLogger(FlinkTableSource.class);
 
@@ -165,6 +168,7 @@ public class FlinkTableSource
 
     // projection push down
     @Nullable private int[] projectedFields;
+    @Nullable private ScanProjection[] variantProjections;
 
     @Nullable private GenericRowData singleRowFilter;
 
@@ -272,6 +276,8 @@ public class FlinkTableSource
         this.producedDataType = source.producedDataType;
         this.projectedFields =
                 source.projectedFields == null ? null : source.projectedFields.clone();
+        this.variantProjections =
+                source.variantProjections == null ? null : source.variantProjections.clone();
         this.singleRowFilter = copyGenericRowData(source.singleRowFilter);
         this.selectRowCount = source.selectRowCount;
         this.limit = source.limit;
@@ -392,7 +398,11 @@ public class FlinkTableSource
         }
 
         // handle normal scan
-        RowType flussRowType = FlinkConversions.toFlussRowType(tableOutputType);
+        RowType flussRowType =
+                FlinkConversions.toFlussRowType(
+                        variantProjections == null
+                                ? tableOutputType
+                                : (org.apache.flink.table.types.logical.RowType) producedDataType);
         if (projectedFields != null) {
             flussRowType = flussRowType.project(projectedFields);
         }
@@ -441,6 +451,7 @@ public class FlinkTableSource
                         isPartitioned(),
                         flussRowType,
                         projectedFields,
+                        variantProjections,
                         logRecordBatchFilter,
                         offsetsInitializer,
                         stoppingOffsetsInitializer,
@@ -560,6 +571,10 @@ public class FlinkTableSource
 
     @Override
     public LookupRuntimeProvider getLookupRuntimeProvider(LookupContext context) {
+        if (variantProjections != null) {
+            throw new UnsupportedOperationException(
+                    "Variant expression pushdown only supports log scans, not lookups.");
+        }
         if (lookupCacheType == LookupOptions.LookupCacheType.FULL) {
             this.lookupInputPartitioner = null;
             validateFullCacheLookup(context);
@@ -694,8 +709,39 @@ public class FlinkTableSource
     }
 
     @Override
+    public List<ResolvedExpression> applyExpressions(List<ResolvedExpression> expressions) {
+        // Snapshot and lake readers cannot produce these synthetic fields.
+        // An installed watermark strategy may still reference the original field positions.
+        if (hasPrimaryKey()
+                || lakeUnionReadEnabled
+                || selectRowCount
+                || watermarkStrategy != null
+                || projectedFields != null
+                || variantProjections != null) {
+            return expressions;
+        }
+        VariantProjectionPushDown.Result result =
+                VariantProjectionPushDown.apply(
+                        expressions, tableOutputType, this::isVariantFieldAccess);
+        if (result == null) {
+            return expressions;
+        }
+        variantProjections = result.projections;
+        producedDataType = result.outputType;
+        return result.expressions;
+    }
+
+    @Override
     public void applyProjection(int[][] projectedFields, DataType producedDataType) {
-        this.projectedFields = Arrays.stream(projectedFields).mapToInt(value -> value[0]).toArray();
+        if (variantProjections == null) {
+            this.projectedFields =
+                    Arrays.stream(projectedFields).mapToInt(value -> value[0]).toArray();
+        } else {
+            variantProjections =
+                    Arrays.stream(projectedFields)
+                            .map(path -> variantProjections[path[0]])
+                            .toArray(ScanProjection[]::new);
+        }
         this.producedDataType = producedDataType.getLogicalType();
         if (lakeSource != null) {
             lakeSource.withProject(projectedFields);
@@ -709,6 +755,9 @@ public class FlinkTableSource
 
     @Override
     public Result applyFilters(List<ResolvedExpression> filters) {
+        if (variantProjections != null) {
+            return Result.of(Collections.emptyList(), filters);
+        }
 
         List<ResolvedExpression> acceptedFilters = new ArrayList<>();
         List<ResolvedExpression> remainingFilters = new ArrayList<>();
@@ -899,6 +948,7 @@ public class FlinkTableSource
             DataType dataType) {
         // Only supports global count when an exact row count is available.
         if (streaming
+                || variantProjections != null
                 || aggregateExpressions.size() != 1
                 || groupingSets.size() > 1
                 || (groupingSets.size() == 1 && groupingSets.get(0).length > 0)

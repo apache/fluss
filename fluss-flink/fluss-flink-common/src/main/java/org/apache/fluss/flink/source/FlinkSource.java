@@ -19,6 +19,7 @@ package org.apache.fluss.flink.source;
 
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.client.initializer.OffsetsInitializer;
+import org.apache.fluss.client.table.scanner.ScanProjection;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.source.deserializer.DeserializerInitContextImpl;
 import org.apache.fluss.flink.source.deserializer.FlussDeserializationSchema;
@@ -74,6 +75,7 @@ public class FlinkSource<OUT>
     @Nullable private final RowType producedRowType;
     @Nullable private final FlinkRecordEmitter.OutputProjection<OUT> outputProjection;
     @Nullable private final int[] projectedFields;
+    @Nullable private final ScanProjection[] variantProjections;
     protected final OffsetsInitializer offsetsInitializer;
     protected final OffsetsInitializer stoppingOffsetsInitializer;
     protected final long scanPartitionDiscoveryIntervalMs;
@@ -96,6 +98,7 @@ public class FlinkSource<OUT>
             boolean isPartitioned,
             RowType scanRowType,
             @Nullable int[] projectedFields,
+            @Nullable ScanProjection[] variantProjections,
             @Nullable Predicate logRecordBatchFilter,
             OffsetsInitializer offsetsInitializer,
             OffsetsInitializer stoppingOffsetsInitializer,
@@ -115,6 +118,7 @@ public class FlinkSource<OUT>
         this.isPartitioned = isPartitioned;
         this.scanRowType = scanRowType;
         this.projectedFields = projectedFields;
+        this.variantProjections = variantProjections == null ? null : variantProjections.clone();
         this.logRecordBatchFilter = logRecordBatchFilter;
         this.offsetsInitializer = offsetsInitializer;
         this.stoppingOffsetsInitializer = stoppingOffsetsInitializer;
@@ -248,6 +252,7 @@ public class FlinkSource<OUT>
                 scanRowType,
                 context,
                 projectedFields,
+                variantProjections,
                 logRecordBatchFilter,
                 flinkSourceReaderMetrics,
                 recordEmitter,

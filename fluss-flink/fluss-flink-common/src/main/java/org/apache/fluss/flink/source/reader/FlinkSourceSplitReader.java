@@ -22,6 +22,8 @@ import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.OffsetMetadata;
 import org.apache.fluss.client.table.Table;
+import org.apache.fluss.client.table.scanner.Scan;
+import org.apache.fluss.client.table.scanner.ScanProjection;
 import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.client.table.scanner.batch.BatchScanner;
 import org.apache.fluss.client.table.scanner.batch.KvSnapshotAndLogBatchScanner;
@@ -47,7 +49,10 @@ import org.apache.fluss.metrics.MetricNames;
 import org.apache.fluss.predicate.Predicate;
 import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.types.DataType;
+import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.types.VariantType;
 import org.apache.fluss.utils.CloseableIterator;
 import org.apache.fluss.utils.ExceptionUtils;
 
@@ -134,6 +139,7 @@ public class FlinkSourceSplitReader implements SplitReader<RecordAndPos, SourceS
             TablePath tablePath,
             RowType sourceOutputType,
             @Nullable int[] projectedFields,
+            @Nullable ScanProjection[] variantProjections,
             @Nullable Predicate logRecordBatchFilter,
             @Nullable LakeSource<LakeSplit> lakeSource,
             FlinkSourceReaderMetrics flinkSourceReaderMetrics) {
@@ -158,12 +164,21 @@ public class FlinkSourceSplitReader implements SplitReader<RecordAndPos, SourceS
                         : null;
 
         this.flinkSourceReaderMetrics = flinkSourceReaderMetrics;
-        sanityCheck(table.getTableInfo().getRowType(), projectedFields);
-        this.logScanner =
-                table.newScan()
-                        .project(projectedFields)
-                        .filter(logRecordBatchFilter)
-                        .createLogScanner();
+        Scan scan = table.newScan();
+        if (variantProjections == null) {
+            sanityCheck(table.getTableInfo().getRowType(), projectedFields);
+            scan = scan.project(projectedFields);
+        } else {
+            checkArgument(
+                    projectedFields == null
+                            && lakeSource == null
+                            && !table.getTableInfo().hasPrimaryKey(),
+                    "Variant field projection only supports log scans without lake union reads.");
+            validateVariantProjection(
+                    table.getTableInfo().getRowType(), sourceOutputType, variantProjections);
+            scan = scan.projectFields(variantProjections);
+        }
+        this.logScanner = scan.filter(logRecordBatchFilter).createLogScanner();
         this.stoppingOffsets = new HashMap<>();
         this.emptyLogSplits = new HashSet<>();
         this.lakeSource = lakeSource;
@@ -693,6 +708,37 @@ public class FlinkSourceSplitReader implements SplitReader<RecordAndPos, SourceS
         table.close();
         connection.close();
         flinkMetricRegistry.close();
+    }
+
+    @VisibleForTesting
+    static void validateVariantProjection(
+            RowType tableType, RowType outputType, ScanProjection[] selections) {
+        checkArgument(
+                selections.length == outputType.getFieldCount(),
+                "Projection arity must match the output type.");
+        for (int i = 0; i < selections.length; i++) {
+            ScanProjection selection = selections[i];
+            int column = tableType.getFieldNames().indexOf(selection.getColumnName());
+            if (column < 0) {
+                throw new ValidationException(
+                        "Missing projected column: " + selection.getColumnName());
+            }
+            DataType actualType = tableType.getTypeAt(column);
+            if (selection.getFieldName() != null) {
+                if (!(actualType instanceof VariantType)) {
+                    throw new ValidationException(
+                            "Projected column is no longer VARIANT: " + selection.getColumnName());
+                }
+                actualType =
+                        selection.getTargetType() == null
+                                ? DataTypes.VARIANT()
+                                : selection.getTargetType();
+            }
+            if (!actualType.equals(outputType.getTypeAt(i))) {
+                throw new ValidationException(
+                        "Projected type changed for column: " + selection.getColumnName());
+            }
+        }
     }
 
     private void sanityCheck(RowType flussTableRowType, @Nullable int[] projectedFields) {
