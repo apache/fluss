@@ -2950,14 +2950,11 @@ public class ConfigOptions {
     public static final ConfigOption<Boolean> KV_USE_DYNAMIC_LEVEL_SIZE =
             key("kv.rocksdb.compaction.level.use-dynamic-size")
                     .booleanType()
-                    .defaultValue(false)
+                    .defaultValue(true)
                     .withDescription(
-                            "If true, RocksDB will pick target size of each level dynamically. From an empty DB, "
-                                    + "RocksDB would make last level the base level, which means merging L0 data into the last level, "
-                                    + "until it exceeds max_bytes_for_level_base. And then repeat this process for second last level and so on. "
-                                    + "The default value is `false`. "
-                                    + "For more information, please refer to %s https://github.com/facebook/rocksdb/wiki/Leveled-Compaction#level_compaction_dynamic_level_bytes-is-true"
-                                    + "RocksDB's doc.");
+                            "Computes LEVEL compaction targets dynamically, following the RocksDB default. "
+                                    + "Takes effect when opening a RocksDB instance. "
+                                    + "Set to false to keep fixed level targets.");
 
     public static final ConfigOption<List<KvCompressionType>> KV_COMPRESSION_PER_LEVEL =
             key("kv.rocksdb.compression.per.level")
@@ -2975,14 +2972,14 @@ public class ConfigOptions {
                             "A comma-separated list of Compression Type. Different levels can have different "
                                     + "compression policies. In many cases, lower levels use fast compression algorithms,"
                                     + " while higher levels with more data use slower but more effective compression algorithms. "
-                                    + "The N th element in the List corresponds to the compression type of the level N-1"
-                                    + "When `kv.rocksdb.compaction.level.use-dynamic-size` is true, compression_per_level[0] still determines L0, but other "
-                                    + "elements are based on the base level and may not match the level seen in the info log. "
+                                    + "The first entry applies to L0. With dynamic level sizing, the second entry applies "
+                                    + "to the base level (the destination for L0 compaction), and subsequent entries apply to "
+                                    + "successively deeper levels. With fixed level sizing, the second entry applies to L1. "
                                     + "Note: If the List size is smaller than the level number, the undefined lower level uses the last Compression Type in the List. "
                                     + "The optional values include NO, SNAPPY, LZ4, ZSTD. "
                                     + "For more information about compression type, please refer to doc https://github.com/facebook/rocksdb/wiki/Compression. "
-                                    + "The default value is ‘LZ4,LZ4,LZ4,LZ4,LZ4,ZSTD,ZSTD’, indicates there is lz4 compaction of level0 and level4，"
-                                    + "ZSTD compaction algorithm is used from level5 to level6. "
+                                    + "With the default list, L6 uses LZ4 when it is the base level. "
+                                    + "With fixed level sizing, the default list uses LZ4 for L0 through L4 and ZSTD for L5 and L6. "
                                     + "LZ4 is a lightweight compression algorithm so it usually strikes a good balance between space and CPU usage.  "
                                     + "ZSTD is more space save than LZ4, but it is more CPU-intensive. "
                                     + "Different machines deploy compaction modes according to CPU and I/O resources. The default value is for the scenario that "

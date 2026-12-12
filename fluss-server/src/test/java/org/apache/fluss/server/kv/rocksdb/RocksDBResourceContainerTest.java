@@ -401,7 +401,7 @@ class RocksDBResourceContainerTest {
         configuration.setString(ConfigOptions.KV_LOG_FILE_NUM.key(), "10");
         configuration.setString(ConfigOptions.KV_LOG_MAX_FILE_SIZE.key(), "2MB");
         configuration.setString(ConfigOptions.KV_COMPACTION_STYLE.key(), "level");
-        configuration.setString(ConfigOptions.KV_USE_DYNAMIC_LEVEL_SIZE.key(), "TRUE");
+        configuration.setString(ConfigOptions.KV_USE_DYNAMIC_LEVEL_SIZE.key(), "FALSE");
         configuration.setString(ConfigOptions.KV_TARGET_FILE_SIZE_BASE.key(), "8 mb");
         configuration.setString(ConfigOptions.KV_MAX_SIZE_LEVEL_BASE.key(), "128MB");
         configuration.setString(ConfigOptions.KV_MAX_BACKGROUND_THREADS.key(), "4");
@@ -437,7 +437,7 @@ class RocksDBResourceContainerTest {
 
             ColumnFamilyOptions columnOptions = optionsContainer.getColumnOptions();
             assertThat(columnOptions.compactionStyle()).isEqualTo(CompactionStyle.LEVEL);
-            assertThat(columnOptions.levelCompactionDynamicLevelBytes()).isTrue();
+            assertThat(columnOptions.levelCompactionDynamicLevelBytes()).isFalse();
             assertThat(columnOptions.targetFileSizeBase()).isEqualTo(8 * SizeUnit.MB);
             assertThat(columnOptions.maxBytesForLevelBase()).isEqualTo(128 * SizeUnit.MB);
             assertThat(columnOptions.maxWriteBufferNumber()).isEqualTo(4);
