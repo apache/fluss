@@ -2335,7 +2335,7 @@ public class ConfigOptions {
                     .noDefaultValue()
                     .withDescription(
                             "Comma-separated names of physical columns that identify records for first-write deduplication in a log table. "
-                                    + "Nullable columns are supported. The keys must include all partition columns "
+                                    + "Columns must be declared NOT NULL. The keys must include all partition columns "
                                     + "and cannot be combined with a primary key or altered after table creation.");
 
     public static final ConfigOption<Duration> TABLE_DEDUP_TTL =
