@@ -30,7 +30,6 @@ import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.CloseableIterator;
 import org.apache.fluss.utils.IOUtils;
-import org.apache.fluss.utils.MurmurHashUtils;
 import org.apache.fluss.utils.crc.Crc32C;
 
 import org.slf4j.Logger;
@@ -93,6 +92,9 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
     private MemorySegment segment;
     private int position;
     private byte magic;
+    @Nullable private MemorySegment payloadSegment;
+    private int payloadPosition;
+    private int payloadLength;
 
     // Cache for statistics to avoid repeated parsing
     private Optional<LogRecordBatchStatistics> cachedStatistics = null;
@@ -101,8 +103,23 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
         this.segment = segment;
         this.position = position;
         this.magic = segment.get(position + MAGIC_OFFSET);
+        this.payloadSegment = null;
+        this.payloadPosition = 0;
+        this.payloadLength = 0;
         // Reset cache when pointing to new memory segment
         this.cachedStatistics = null;
+    }
+
+    void pointToSplit(
+            MemorySegment prefixSegment,
+            int prefixPosition,
+            MemorySegment payloadSegment,
+            int payloadPosition,
+            int payloadLength) {
+        pointTo(prefixSegment, prefixPosition);
+        this.payloadSegment = payloadSegment;
+        this.payloadPosition = payloadPosition;
+        this.payloadLength = payloadLength;
     }
 
     public void setBaseLogOffset(long baseLogOffset) {
@@ -182,9 +199,22 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
     }
 
     private long computeChecksum() {
-        ByteBuffer buffer = segment.wrap(position, sizeInBytes());
-        int schemaIdOffset = schemaIdOffset(magic);
-        return Crc32C.compute(buffer, schemaIdOffset, sizeInBytes() - schemaIdOffset);
+        int schemaOffset = schemaIdOffset(magic);
+        if (payloadSegment != null) {
+            return computeSplitChecksum(
+                    segment.wrap(
+                            position + schemaOffset, sizeInBytes() - payloadLength - schemaOffset),
+                    payloadSegment.wrap(payloadPosition, payloadLength));
+        }
+        return Crc32C.compute(
+                segment.wrap(position, sizeInBytes()), schemaOffset, sizeInBytes() - schemaOffset);
+    }
+
+    private static long computeSplitChecksum(ByteBuffer prefix, ByteBuffer payload) {
+        return Crc32C.compute(
+                new ByteBuffer[] {prefix, payload},
+                new int[] {0, 0},
+                new int[] {prefix.remaining(), payload.remaining()});
     }
 
     private byte attributes() {
@@ -323,21 +353,25 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
                 oldRecordsOffset >= headerSize && oldRecordsOffset <= sizeInBytes(),
                 "Invalid records data offset");
         int arrowPayloadLength = sizeInBytes() - oldRecordsOffset;
-        byte[] bytes = new byte[headerSize + changeTypes.length + arrowPayloadLength];
-        segment.get(position, bytes, 0, headerSize);
-        MemorySegment header = MemorySegment.wrap(bytes);
+        byte[] prefix = new byte[headerSize + changeTypes.length];
+        segment.get(position, prefix, 0, headerSize);
+        MemorySegment header = MemorySegment.wrap(prefix);
         header.put(attributeOffset(magic), (byte) (attributes() & ~APPEND_ONLY_FLAG_MASK));
         if (magic >= LOG_MAGIC_VALUE_V1) {
             header.putInt(statisticsLengthOffset(magic), 0);
         }
-        System.arraycopy(changeTypes, 0, bytes, headerSize, changeTypes.length);
-        segment.get(
-                position + oldRecordsOffset,
-                bytes,
-                headerSize + changeTypes.length,
-                arrowPayloadLength);
-        finalizeHeader(bytes, magic);
-        return MemoryLogRecords.pointToBytes(bytes);
+        System.arraycopy(changeTypes, 0, prefix, headerSize, changeTypes.length);
+        header.putInt(LENGTH_OFFSET, prefix.length + arrowPayloadLength - LOG_OVERHEAD);
+        int schemaOffset = schemaIdOffset(magic);
+        int arrowPayloadPosition = position + oldRecordsOffset;
+        header.putInt(
+                crcOffset(magic),
+                (int)
+                        computeSplitChecksum(
+                                header.wrap(schemaOffset, prefix.length - schemaOffset),
+                                segment.wrap(arrowPayloadPosition, arrowPayloadLength)));
+        return MemoryLogRecords.pointToSplitBatch(
+                header, 0, prefix.length, segment, arrowPayloadPosition, arrowPayloadLength);
     }
 
     /** Creates a header-only batch that preserves writer state and occupies one log offset. */
@@ -364,6 +398,15 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
     /** Returns a view of this batch as a single set of records. */
     @Internal
     public MemoryLogRecords toMemoryLogRecords() {
+        if (payloadSegment != null) {
+            return MemoryLogRecords.pointToSplitBatch(
+                    segment,
+                    position,
+                    sizeInBytes() - payloadLength,
+                    payloadSegment,
+                    payloadPosition,
+                    payloadLength);
+        }
         return MemoryLogRecords.pointToMemory(segment, position, sizeInBytes());
     }
 
@@ -388,13 +431,35 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
 
         DefaultLogRecordBatch that = (DefaultLogRecordBatch) o;
         int sizeInBytes = sizeInBytes();
-        return sizeInBytes == that.sizeInBytes()
-                && segment.equalTo(that.segment, position, that.position, sizeInBytes);
+        if (sizeInBytes != that.sizeInBytes()) {
+            return false;
+        }
+        if (payloadSegment == null) {
+            return that.payloadSegment == null
+                    ? segment.equalTo(that.segment, position, that.position, sizeInBytes)
+                    : that.equals(this);
+        }
+        int prefixLength = sizeInBytes - payloadLength;
+        if (that.payloadSegment != null && payloadLength != that.payloadLength) {
+            return false;
+        }
+        return segment.equalTo(that.segment, position, that.position, prefixLength)
+                && (that.payloadSegment == null
+                        ? payloadSegment.equalTo(
+                                that.segment,
+                                payloadPosition,
+                                that.position + prefixLength,
+                                payloadLength)
+                        : payloadSegment.equalTo(
+                                that.payloadSegment,
+                                payloadPosition,
+                                that.payloadPosition,
+                                payloadLength));
     }
 
     @Override
     public int hashCode() {
-        return MurmurHashUtils.hashBytes(segment, position, sizeInBytes());
+        return 31 * Long.hashCode(baseLogOffset()) + (int) checksum();
     }
 
     private CloseableIterator<LogRecord> rowRecordIterator(
@@ -484,9 +549,15 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
             int changeTypeOffset = position + recordsDataOffset;
             ChangeTypeVector changeTypeVector =
                     new ChangeTypeVector(segment, changeTypeOffset, getRecordCount());
-            int arrowOffset = changeTypeOffset + changeTypeVector.sizeInBytes();
-            int arrowLength = sizeInBytes() - recordsDataOffset - changeTypeVector.sizeInBytes();
-            ArrowReader reader = plan.load(segment, arrowOffset, arrowLength);
+            ArrowReader reader =
+                    payloadSegment != null
+                            ? plan.load(payloadSegment, payloadPosition, payloadLength)
+                            : plan.load(
+                                    segment,
+                                    changeTypeOffset + changeTypeVector.sizeInBytes(),
+                                    sizeInBytes()
+                                            - recordsDataOffset
+                                            - changeTypeVector.sizeInBytes());
             return columnRecordIterator(plan, reader, changeTypeVector);
         }
     }

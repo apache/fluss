@@ -30,9 +30,14 @@ import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.CloseableIterator;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
@@ -81,7 +86,7 @@ public class DefaultLogRecordBatchTest extends LogTestBase {
 
     @ParameterizedTest
     @ValueSource(bytes = {LOG_MAGIC_VALUE_V0, LOG_MAGIC_VALUE_V1, LOG_MAGIC_VALUE_V2})
-    void testWithChangeTypeVector(byte magic) throws Exception {
+    void testWithChangeTypeVector(byte magic, @TempDir Path tempDir) throws Exception {
         MemoryLogRecords source =
                 magic == LOG_MAGIC_VALUE_V1
                         ? LogRecordBatchStatisticsTestUtils.createLogRecordsWithStatistics(
@@ -97,9 +102,10 @@ public class DefaultLogRecordBatchTest extends LogTestBase {
             ChangeType.APPEND_ONLY.toByteValue(),
             ChangeTypeVector.SKIPPED_BYTE
         };
-        DefaultLogRecordBatch batch =
-                (DefaultLogRecordBatch)
-                        original.withChangeTypeVector(changeTypes).batchIterator().next();
+        MemoryLogRecords split = original.withChangeTypeVector(changeTypes);
+        assertThat(split.getMemorySegment().size())
+                .isEqualTo(recordBatchHeaderSize(magic) + changeTypes.length);
+        DefaultLogRecordBatch batch = (DefaultLogRecordBatch) split.batchIterator().next();
         batch.ensureValid();
         assertThat(original.isAppendOnly()).isTrue();
         if (magic == LOG_MAGIC_VALUE_V1) {
@@ -119,6 +125,29 @@ public class DefaultLogRecordBatchTest extends LogTestBase {
             assertThat(record.logOffset()).isEqualTo(batch.baseLogOffset() + 1);
             assertThat(records.hasNext()).isFalse();
             assertThatThrownBy(records::next).isInstanceOf(NoSuchElementException.class);
+        }
+
+        Path file = tempDir.resolve("batch.log");
+        int expectedSize =
+                source.sizeInBytes() - original.getStatisticsLength() + changeTypes.length;
+        try (FileChannel channel =
+                FileChannel.open(file, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+            assertThat(split.writeFullyTo(channel)).isEqualTo(expectedSize);
+            assertThat(channel.size()).isEqualTo(expectedSize);
+        }
+        try (FileLogRecords fileRecords = FileLogRecords.open(file.toFile(), false)) {
+            Iterator<LogRecordBatch> batches = fileRecords.batches().iterator();
+            LogRecordBatch persisted = batches.next();
+            persisted.ensureValid();
+            assertThat(persisted.sizeInBytes()).isEqualTo(expectedSize);
+            assertThat(batches.hasNext()).isFalse();
+
+            ByteBuffer bytes = ByteBuffer.allocate(expectedSize);
+            fileRecords.readInto(bytes, 0);
+            LogRecordBatch contiguous =
+                    MemoryLogRecords.pointToByteBuffer(bytes).batchIterator().next();
+            assertThat(batch).isEqualTo(contiguous).hasSameHashCodeAs(contiguous);
+            assertThat(contiguous).isEqualTo(batch);
         }
     }
 

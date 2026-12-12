@@ -84,9 +84,11 @@ import java.net.InetAddress;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -498,13 +500,46 @@ class TabletServiceTest extends ReplicaTestBase {
     @Test
     void testProduceLogBackpressureTranslation() throws Exception {
         conf.set(ConfigOptions.KV_WRITE_BUFFER_SIZE, MemorySize.parse("1kb"));
+        conf.set(ConfigOptions.KV_MAX_WRITE_BUFFER_NUMBER, 16);
         long tableId = 150009L;
-        Schema schema = Schema.newBuilder().column("id", DataTypes.INT()).build();
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("payload", DataTypes.STRING())
+                        .build();
         makeDedupLeader(
                 TablePath.of("test_db", "dedup_produce_backpressure"),
                 schema,
                 tableId,
                 Collections.singletonList(TABLET_SERVER_ID));
+        TabletService service = createService();
+        byte[] payload = new byte[7680];
+        new Random(42).nextBytes(payload);
+        MemoryLogRecords wideBatch =
+                createRecordsWithoutBaseLogOffset(
+                        schema.getRowType(),
+                        DEFAULT_SCHEMA_ID,
+                        0L,
+                        0L,
+                        CURRENT_LOG_MAGIC_VALUE,
+                        Collections.singletonList(
+                                new Object[] {-1, Base64.getEncoder().encodeToString(payload)}),
+                        LogFormat.ARROW,
+                        true);
+        byte[] wideRecords = new byte[wideBatch.sizeInBytes()];
+        assertThat(wideRecords.length).isGreaterThan(4 * 1024);
+        wideBatch.getMemorySegment().get(wideBatch.getPosition(), wideRecords);
+        ProduceLogRequest wideRequest =
+                new ProduceLogRequest().setTableId(tableId).setAcks(1).setTimeoutMs(1000);
+        wideRequest.addBucketsReq().setBucketId(0).setRecords(wideRecords);
+        PbProduceLogRespForBucket wideResult =
+                service.produceLog(wideRequest).get(10, TimeUnit.SECONDS).getBucketsRespAt(0);
+        assertThat(
+                        wideResult.hasErrorCode()
+                                ? Errors.forCode(wideResult.getErrorCode())
+                                : Errors.NONE)
+                .isEqualTo(Errors.NONE);
+
         MemoryLogRecords batch =
                 createRecordsWithoutBaseLogOffset(
                         schema.getRowType(),
@@ -513,14 +548,13 @@ class TabletServiceTest extends ReplicaTestBase {
                         0L,
                         CURRENT_LOG_MAGIC_VALUE,
                         IntStream.range(0, 64 * 1024)
-                                .mapToObj(id -> new Object[] {id})
+                                .mapToObj(id -> new Object[] {id, ""})
                                 .collect(Collectors.toList()),
                         LogFormat.ARROW,
                         true);
         assertThat(batch.sizeInBytes()).isGreaterThan(1024);
         byte[] records = new byte[batch.sizeInBytes()];
         batch.getMemorySegment().get(batch.getPosition(), records);
-        TabletService service = createService();
         for (short version : new short[] {1, 2}) {
             service.setCurrentSession(
                     new Session(
@@ -564,7 +598,7 @@ class TabletServiceTest extends ReplicaTestBase {
                                         Collections.emptyList(),
                                         INITIAL_COORDINATOR_EPOCH,
                                         INITIAL_BUCKET_EPOCH),
-                                TEST_ROUTING_BUCKET_COUNT,
+                                1,
                                 0L)));
     }
 

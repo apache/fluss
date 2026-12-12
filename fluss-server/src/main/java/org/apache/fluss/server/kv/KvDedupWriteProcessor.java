@@ -46,8 +46,12 @@ import org.apache.fluss.utils.clock.Clock;
 
 import javax.annotation.Nullable;
 
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.Objects;
+import java.util.Set;
+import java.util.function.LongConsumer;
 
 /** Stages deduplication keys at their original Arrow WAL offsets under the tablet write lock. */
 final class KvDedupWriteProcessor implements AutoCloseable {
@@ -82,13 +86,7 @@ final class KvDedupWriteProcessor implements AutoCloseable {
         this.arrowBufferAllocator = arrowBufferAllocator;
     }
 
-    LogAppendInfo append(
-            MemoryLogRecords records,
-            TableInfo tableInfo,
-            int bucketCount,
-            @Nullable String partitionName,
-            KvStateAccessor stateAccessor)
-            throws Exception {
+    DefaultLogRecordBatch validateInputBatch(MemoryLogRecords records) {
         Iterator<LogRecordBatch> batches = records.batches().iterator();
         if (!batches.hasNext()) {
             throw new InvalidTableException("ProduceLog requires one complete log batch.");
@@ -114,8 +112,18 @@ final class KvDedupWriteProcessor implements AutoCloseable {
                             + ", latest schema id: "
                             + latestSchemaId);
         }
+        return (DefaultLogRecordBatch) input;
+    }
 
-        DefaultLogRecordBatch batch = (DefaultLogRecordBatch) input;
+    LogAppendInfo append(
+            MemoryLogRecords records,
+            DefaultLogRecordBatch batch,
+            TableInfo tableInfo,
+            int bucketCount,
+            @Nullable String partitionName,
+            KvStateAccessor stateAccessor,
+            LongConsumer flushBudgetCheck)
+            throws Exception {
         if (readContext == null || schemaId != tableInfo.getSchemaId()) {
             close();
             RowType rowType = tableInfo.getRowType();
@@ -146,37 +154,55 @@ final class KvDedupWriteProcessor implements AutoCloseable {
                         ? Math.max(logTablet.localMaxTimestamp(), clock.milliseconds())
                         : 0L;
         byte[] marker = encodePresenceMarker(kvValueLayout, commitTimestamp);
-        byte[] changeTypes = new byte[batch.getRecordCount()];
+        int recordCount = batch.getRecordCount();
+        KvPreWriteBuffer.Key[] uniqueKeys = new KvPreWriteBuffer.Key[recordCount];
+        Set<KvPreWriteBuffer.Key> seenInBatch = new HashSet<>();
+        byte[] changeTypes = null;
+        long estimatedStateBytes = 0L;
+        try (CloseableIterator<LogRecord> rows = batch.records(readContext)) {
+            for (int index = 0; rows.hasNext(); index++) {
+                InternalRow row = rows.next().getRow();
+                if (partitionGetter != null
+                        && !Objects.equals(partitionName, partitionGetter.getPartition(row))) {
+                    throw new InvalidTableException("ProduceLog row does not match its partition.");
+                }
+                byte[] bucketKey = encodeKey(bucketKeyEncoder, row);
+                if (BUCKETING_FUNCTION.bucketing(bucketKey, bucketCount)
+                        != tableBucket.getBucket()) {
+                    throw new InvalidTableException("ProduceLog row does not match its bucket.");
+                }
+                byte[] keyBytes =
+                        bucketKeyEncoder == keyEncoder ? bucketKey : encodeKey(keyEncoder, row);
+                KvPreWriteBuffer.Key key = stateAccessor.encodeKey(keyBytes, null);
+                if (seenInBatch.add(key)) {
+                    uniqueKeys[index] = key;
+                    estimatedStateBytes += key.get().length + (long) marker.length;
+                } else {
+                    changeTypes = markSkipped(changeTypes, recordCount, index);
+                }
+            }
+        }
+        flushBudgetCheck.accept(estimatedStateBytes);
+
         int retained = 0;
         try {
-            try (CloseableIterator<LogRecord> rows = batch.records(readContext)) {
-                for (int index = 0; rows.hasNext(); index++) {
-                    InternalRow row = rows.next().getRow();
-                    if (partitionGetter != null
-                            && !Objects.equals(partitionName, partitionGetter.getPartition(row))) {
-                        throw new InvalidTableException(
-                                "ProduceLog row does not match its partition.");
-                    }
-                    byte[] bucketKey = encodeKey(bucketKeyEncoder, row);
-                    if (BUCKETING_FUNCTION.bucketing(bucketKey, bucketCount)
-                            != tableBucket.getBucket()) {
-                        throw new InvalidTableException(
-                                "ProduceLog row does not match its bucket.");
-                    }
-                    byte[] keyBytes =
-                            bucketKeyEncoder == keyEncoder ? bucketKey : encodeKey(keyEncoder, row);
-                    KvPreWriteBuffer.Key key = stateAccessor.encodeKey(keyBytes, null);
-                    if (stateAccessor.lookupLocal(key).isPresent()) {
-                        changeTypes[index] = ChangeTypeVector.SKIPPED_BYTE;
-                    } else {
-                        stateAccessor.insert(key, marker, startOffset + index);
+            for (int index = 0; index < recordCount; index++) {
+                KvPreWriteBuffer.Key key = uniqueKeys[index];
+                if (key == null) {
+                    continue;
+                }
+                if (stateAccessor.lookupLocal(key).isPresent()) {
+                    changeTypes = markSkipped(changeTypes, recordCount, index);
+                } else {
+                    stateAccessor.insert(key, marker, startOffset + index);
+                    if (changeTypes != null) {
                         changeTypes[index] = ChangeType.APPEND_ONLY.toByteValue();
-                        retained++;
                     }
+                    retained++;
                 }
             }
             MemoryLogRecords outRecords =
-                    retained == changeTypes.length
+                    changeTypes == null
                             ? records
                             : retained == 0
                                     ? batch.toEmptyRecordBatch().toMemoryLogRecords()
@@ -190,6 +216,15 @@ final class KvDedupWriteProcessor implements AutoCloseable {
             stateAccessor.truncateTo(startOffset, TruncateReason.ERROR);
             throw t;
         }
+    }
+
+    private static byte[] markSkipped(@Nullable byte[] changeTypes, int recordCount, int index) {
+        if (changeTypes == null) {
+            changeTypes = new byte[recordCount];
+            Arrays.fill(changeTypes, 0, index, ChangeType.APPEND_ONLY.toByteValue());
+        }
+        changeTypes[index] = ChangeTypeVector.SKIPPED_BYTE;
+        return changeTypes;
     }
 
     @Override

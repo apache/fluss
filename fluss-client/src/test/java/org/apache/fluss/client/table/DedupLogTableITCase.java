@@ -45,6 +45,8 @@ import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.ChangeType;
+import org.apache.fluss.record.DefaultLogRecordBatch;
+import org.apache.fluss.record.FileLogRecords;
 import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.row.BinaryString;
@@ -56,6 +58,7 @@ import org.apache.fluss.rpc.messages.ProduceLogResponse;
 import org.apache.fluss.rpc.metrics.TestingClientMetricGroup;
 import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.server.kv.rocksdb.RocksDBKv;
+import org.apache.fluss.server.log.FetchIsolation;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.testutils.InternalRowListAssert;
 import org.apache.fluss.testutils.TestTableNames;
@@ -66,6 +69,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -85,6 +89,43 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** End-to-end first-write filtering through the public append interface. */
 class DedupLogTableITCase extends ClientToServerITCaseBase {
     private final TestTableNames tableNames = new TestTableNames();
+
+    @Test
+    void testAppendSkipsStatisticsOnDedupTable() throws Exception {
+        TablePath path = tableNames.tablePath("dedup_offsets", "no_batch_statistics");
+        long tableId =
+                createTable(
+                        path,
+                        TableDescriptor.builder()
+                                .schema(Schema.newBuilder().column("id", DataTypes.INT()).build())
+                                .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
+                                .property(ConfigOptions.TABLE_STATISTICS_COLUMNS, "*")
+                                .distributedBy(1)
+                                .build(),
+                        false);
+        try (Table table = conn.getTable(path)) {
+            assertThat(table.getTableInfo().isStatisticsEnabled()).isTrue();
+            flushRows(table.newAppend().createWriter(), row(1));
+        }
+
+        FileLogRecords wal =
+                (FileLogRecords)
+                        FLUSS_CLUSTER_EXTENSION
+                                .waitAndGetLeaderReplica(new TableBucket(tableId, 0))
+                                .getLogTablet()
+                                .read(0L, 4096, FetchIsolation.LOG_END, true)
+                                .getRecords();
+        ByteBuffer data = ByteBuffer.allocate(wal.sizeInBytes());
+        wal.readInto(data, 0);
+        assertThat(MemoryLogRecords.pointToByteBuffer(data).batches())
+                .singleElement()
+                .satisfies(
+                        recordBatch -> {
+                            DefaultLogRecordBatch batch = (DefaultLogRecordBatch) recordBatch;
+                            assertThat(batch.isAppendOnly()).isTrue();
+                            assertThat(batch.getStatisticsLength()).isZero();
+                        });
+    }
 
     @Test
     void testRetryPreservesAcceptedRows() throws Exception {

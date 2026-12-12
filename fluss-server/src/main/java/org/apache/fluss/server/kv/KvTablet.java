@@ -36,6 +36,7 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.metrics.Counter;
 import org.apache.fluss.record.ChangeType;
+import org.apache.fluss.record.DefaultLogRecordBatch;
 import org.apache.fluss.record.KvRecordBatch;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.row.arrow.ArrowWriterPool;
@@ -938,7 +939,8 @@ public final class KvTablet {
                     for (SystemKvCodec.EncodedSystemRecord record : encodedSystemRecords) {
                         inputBytes += record.stateBytes();
                     }
-                    checkWriteAdmission(inputBytes);
+                    checkTabletOpen();
+                    checkFlushBudget(inputBytes);
                     LogAppendInfo appendInfo =
                             kvWriteProcessor.putAsLeader(
                                     kvRecords,
@@ -961,17 +963,20 @@ public final class KvTablet {
         if (dedupWriteProcessor == null) {
             throw new InvalidTableException("Expected a deduplicating log tablet.");
         }
+        DefaultLogRecordBatch batch = dedupWriteProcessor.validateInputBatch(records);
         return inWriteLock(
                 kvLock,
                 () -> {
-                    checkWriteAdmission(records.sizeInBytes());
+                    checkTabletOpen();
                     LogAppendInfo appendInfo =
                             dedupWriteProcessor.append(
                                     records,
+                                    batch,
                                     tableInfo,
                                     bucketCount,
                                     physicalPath.getPartitionName(),
-                                    kvStateAccessor);
+                                    kvStateAccessor,
+                                    this::checkFlushBudget);
                     if (!appendInfo.duplicated()) {
                         kvPreWriteBuffer.markWalBatchEnd(appendInfo.lastOffset() + 1);
                     }
@@ -979,11 +984,14 @@ public final class KvTablet {
                 });
     }
 
-    private void checkWriteAdmission(long inputBytes) {
+    private void checkTabletOpen() {
         if (isClosed) {
             throw new KvStorageException("KV tablet " + tableBucket + " is already closed.");
         }
         rocksDBKv.checkIfRocksDBClosed();
+    }
+
+    private void checkFlushBudget(long inputBytes) {
         if (rocksDBKv.wouldExceedFlushBudget(kvPreWriteBuffer.pendingFlushBytes() + inputBytes)) {
             requestFlushInternal(Math.max(requestedFlushOffset, logTablet.getHighWatermark()));
             throw new StorageBackpressureException(

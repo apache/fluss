@@ -17,11 +17,14 @@
 
 package org.apache.fluss.record;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.record.bytesview.BytesView;
 import org.apache.fluss.utils.AbstractIterator;
+
+import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -45,12 +48,28 @@ public class MemoryLogRecords implements LogRecords {
 
     private final MemorySegment memorySegment;
     private final int position;
+    @Nullable private final MemorySegment tailSegment;
+    private final int tailPosition;
+    private final int tailLength;
     private int sizeInBytes;
 
     private MemoryLogRecords(MemorySegment remaining, int position, int sizeInBytes) {
+        this(remaining, position, sizeInBytes, null, 0, 0);
+    }
+
+    private MemoryLogRecords(
+            MemorySegment remaining,
+            int position,
+            int sizeInBytes,
+            @Nullable MemorySegment tailSegment,
+            int tailPosition,
+            int tailLength) {
         this.memorySegment = remaining;
         this.position = position;
         this.sizeInBytes = sizeInBytes;
+        this.tailSegment = tailSegment;
+        this.tailPosition = tailPosition;
+        this.tailLength = tailLength;
     }
 
     /**
@@ -61,9 +80,19 @@ public class MemoryLogRecords implements LogRecords {
      * @throws IOException For any IO errors writing to the channel
      */
     public int writeFullyTo(GatheringByteChannel channel) throws IOException {
+        int written = 0;
+        if (tailSegment != null && sizeInBytes != 0) {
+            ByteBuffer[] buffers = {
+                memorySegment.wrap(position, sizeInBytes - tailLength),
+                tailSegment.wrap(tailPosition, tailLength)
+            };
+            while (written < sizeInBytes) {
+                written += (int) channel.write(buffers);
+            }
+            return written;
+        }
         ByteBuffer buffer = memorySegment.wrap(position, sizeInBytes);
         buffer.mark();
-        int written = 0;
         while (written < sizeInBytes) {
             written += channel.write(buffer);
         }
@@ -97,10 +126,28 @@ public class MemoryLogRecords implements LogRecords {
     }
 
     public AbstractIterator<LogRecordBatch> batchIterator() {
+        if (tailSegment != null) {
+            return new AbstractIterator<LogRecordBatch>() {
+                private boolean returned;
+
+                @Override
+                protected LogRecordBatch makeNext() {
+                    if (returned || sizeInBytes == 0) {
+                        return allDone();
+                    }
+                    returned = true;
+                    DefaultLogRecordBatch batch = new DefaultLogRecordBatch();
+                    batch.pointToSplit(
+                            memorySegment, position, tailSegment, tailPosition, tailLength);
+                    return batch;
+                }
+            };
+        }
         return new LogRecordBatchIterator<>(
                 new MemorySegmentLogInputStream(memorySegment, position, sizeInBytes));
     }
 
+    /** Returns the backing segment, or only the header and change types for a split batch. */
     public MemorySegment getMemorySegment() {
         return memorySegment;
     }
@@ -126,6 +173,24 @@ public class MemoryLogRecords implements LogRecords {
     /** Make a {@link MemoryLogRecords} instance from the given segment without copying bytes. */
     public static MemoryLogRecords pointToMemory(MemorySegment segment, int position, int length) {
         return new MemoryLogRecords(segment, position, length);
+    }
+
+    /** Views one Arrow batch whose header and change types precede a borrowed Arrow payload. */
+    @Internal
+    public static MemoryLogRecords pointToSplitBatch(
+            MemorySegment prefixSegment,
+            int prefixPosition,
+            int prefixLength,
+            MemorySegment tailSegment,
+            int tailPosition,
+            int tailLength) {
+        return new MemoryLogRecords(
+                prefixSegment,
+                prefixPosition,
+                prefixLength + tailLength,
+                tailSegment,
+                tailPosition,
+                tailLength);
     }
 
     /**
