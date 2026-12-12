@@ -40,7 +40,7 @@ class RemoteDirDynamicLoaderTest {
             assertThat(selector).isInstanceOf(RoundRobinRemoteDirSelector.class);
 
             // 1. Reconfigure with WEIGHTED_ROUND_ROBIN strategy
-            Configuration newConfig = new Configuration();
+            Configuration newConfig = new Configuration(conf);
             newConfig.set(
                     ConfigOptions.REMOTE_DATA_DIRS_STRATEGY,
                     ConfigOptions.RemoteDataDirStrategy.WEIGHTED_ROUND_ROBIN);
@@ -54,11 +54,8 @@ class RemoteDirDynamicLoaderTest {
 
             selector = loader.getRemoteDirSelector();
 
-            // 2. Reconfigure back to ROUND_ROBIN strategy
-            newConfig.set(
-                    ConfigOptions.REMOTE_DATA_DIRS_STRATEGY,
-                    ConfigOptions.RemoteDataDirStrategy.ROUND_ROBIN);
-            loader.reconfigure(newConfig);
+            // 2. Reset the dynamic strategy and weights to their defaults
+            loader.reconfigure(conf);
 
             // Selector should be replaced
             assertThat(loader.getRemoteDirSelector()).isNotSameAs(selector);
@@ -81,7 +78,7 @@ class RemoteDirDynamicLoaderTest {
             assertThat(originalSelector).isInstanceOf(WeightedRoundRobinRemoteDirSelector.class);
 
             // Reconfigure with weights change
-            Configuration newConfig = new Configuration();
+            Configuration newConfig = new Configuration(conf);
             newConfig.set(ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS, Arrays.asList(3, 4));
             loader.reconfigure(newConfig);
 
@@ -98,7 +95,7 @@ class RemoteDirDynamicLoaderTest {
         Configuration conf1 = new Configuration();
         conf1.set(ConfigOptions.REMOTE_DATA_DIRS, Arrays.asList("hdfs://dir1", "hdfs://dir2"));
         try (RemoteDirDynamicLoader loader = new RemoteDirDynamicLoader(conf1)) {
-            Configuration newConfig = new Configuration();
+            Configuration newConfig = new Configuration(conf1);
             newConfig.set(
                     ConfigOptions.REMOTE_DATA_DIRS, Arrays.asList("hdfs://dir2", "hdfs://dir3"));
 
@@ -111,7 +108,7 @@ class RemoteDirDynamicLoaderTest {
         Configuration conf2 = new Configuration();
         conf2.setString(ConfigOptions.REMOTE_DATA_DIR, "hdfs://original-dir");
         try (RemoteDirDynamicLoader loader = new RemoteDirDynamicLoader(conf2)) {
-            Configuration newConfig = new Configuration();
+            Configuration newConfig = new Configuration(conf2);
             newConfig.set(
                     ConfigOptions.REMOTE_DATA_DIRS, Arrays.asList("hdfs://dir1", "hdfs://dir2"));
 
@@ -121,11 +118,70 @@ class RemoteDirDynamicLoaderTest {
                     .hasMessageContaining("hdfs://original-dir");
 
             // 3. Including old remote.data.dir should pass
-            Configuration validConfig = new Configuration();
+            Configuration validConfig = new Configuration(conf2);
             validConfig.set(
                     ConfigOptions.REMOTE_DATA_DIRS,
                     Arrays.asList("hdfs://original-dir", "hdfs://dir2"));
             loader.validate(validConfig);
+        }
+    }
+
+    @Test
+    void testValidateDeletingRemoteDataDirsFallsBackToStaticConfiguration() throws Exception {
+        Configuration singularConfig = new Configuration();
+        singularConfig.setString(ConfigOptions.REMOTE_DATA_DIR, "hdfs://dir1");
+        assertDeletingRemoteDataDirsIsRejected(singularConfig);
+
+        Configuration pluralConfig = new Configuration();
+        pluralConfig.set(ConfigOptions.REMOTE_DATA_DIRS, Arrays.asList("hdfs://dir1"));
+        assertDeletingRemoteDataDirsIsRejected(pluralConfig);
+    }
+
+    @Test
+    void testReconfigureAfterDeletingStrategyAndWeights() throws Exception {
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.REMOTE_DATA_DIRS, Arrays.asList("hdfs://dir1", "hdfs://dir2"));
+
+        Configuration weightedConfig = new Configuration(conf);
+        weightedConfig.set(
+                ConfigOptions.REMOTE_DATA_DIRS_STRATEGY,
+                ConfigOptions.RemoteDataDirStrategy.WEIGHTED_ROUND_ROBIN);
+        weightedConfig.set(ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS, Arrays.asList(0, 1));
+
+        try (RemoteDirDynamicLoader loader = new RemoteDirDynamicLoader(conf)) {
+            loader.validate(weightedConfig);
+            loader.reconfigure(weightedConfig);
+            assertThat(loader.getRemoteDirSelector().nextDataDir()).isEqualTo("hdfs://dir2");
+
+            RemoteDirSelector weightedSelector = loader.getRemoteDirSelector();
+            loader.validate(conf);
+            loader.reconfigure(conf);
+
+            assertThat(loader.getRemoteDirSelector())
+                    .isNotSameAs(weightedSelector)
+                    .isInstanceOf(RoundRobinRemoteDirSelector.class);
+            assertThat(loader.getRemoteDirSelector().nextDataDir()).isEqualTo("hdfs://dir1");
+            assertThat(loader.getRemoteDirSelector().nextDataDir()).isEqualTo("hdfs://dir2");
+        }
+    }
+
+    private void assertDeletingRemoteDataDirsIsRejected(Configuration staticConfig)
+            throws Exception {
+        Configuration dynamicConfig = new Configuration(staticConfig);
+        dynamicConfig.set(
+                ConfigOptions.REMOTE_DATA_DIRS, Arrays.asList("hdfs://dir1", "hdfs://dir2"));
+
+        try (RemoteDirDynamicLoader loader = new RemoteDirDynamicLoader(staticConfig)) {
+            loader.validate(dynamicConfig);
+            loader.reconfigure(dynamicConfig);
+            RemoteDirSelector selector = loader.getRemoteDirSelector();
+
+            assertThatThrownBy(() -> loader.validate(staticConfig))
+                    .isInstanceOf(ConfigException.class)
+                    .hasMessageContaining("must contain all existing remote data directories");
+            assertThat(loader.getRemoteDirSelector()).isSameAs(selector);
+            assertThat(selector.nextDataDir()).isEqualTo("hdfs://dir1");
+            assertThat(selector.nextDataDir()).isEqualTo("hdfs://dir2");
         }
     }
 }

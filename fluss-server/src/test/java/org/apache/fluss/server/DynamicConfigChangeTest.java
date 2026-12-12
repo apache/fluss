@@ -27,6 +27,7 @@ import org.apache.fluss.config.cluster.ServerReconfigurable;
 import org.apache.fluss.exception.ConfigException;
 import org.apache.fluss.server.coordinator.LakeCatalogDynamicLoader;
 import org.apache.fluss.server.coordinator.remote.RemoteDirDynamicLoader;
+import org.apache.fluss.server.coordinator.remote.RemoteDirSelector;
 import org.apache.fluss.server.coordinator.remote.RoundRobinRemoteDirSelector;
 import org.apache.fluss.server.coordinator.remote.WeightedRoundRobinRemoteDirSelector;
 import org.apache.fluss.server.storage.DiskWriteLimitConfigValidator;
@@ -817,6 +818,76 @@ public class DynamicConfigChangeTest {
                     () ->
                             assertThat(remoteDirDynamicLoader.getRemoteDirSelector())
                                     .isInstanceOf(WeightedRoundRobinRemoteDirSelector.class));
+        }
+    }
+
+    @Test
+    void testDeleteDynamicRemoteDataDirsAndResetStrategy() throws Exception {
+        Configuration configuration = new Configuration();
+        configuration.set(ConfigOptions.REMOTE_DATA_DIR, "hdfs://dir1");
+
+        try (RemoteDirDynamicLoader remoteDirDynamicLoader =
+                new RemoteDirDynamicLoader(configuration)) {
+            DynamicConfigManager dynamicConfigManager = createManager(configuration);
+            dynamicConfigManager.register(remoteDirDynamicLoader);
+            dynamicConfigManager.startup();
+
+            dynamicConfigManager.alterConfigs(
+                    Collections.singletonList(
+                            new AlterConfig(
+                                    ConfigOptions.REMOTE_DATA_DIRS.key(),
+                                    "hdfs://dir1,hdfs://dir2",
+                                    AlterConfigOpType.SET)));
+            RemoteDirSelector selector = remoteDirDynamicLoader.getRemoteDirSelector();
+
+            assertThatThrownBy(
+                            () ->
+                                    dynamicConfigManager.alterConfigs(
+                                            Collections.singletonList(
+                                                    new AlterConfig(
+                                                            ConfigOptions.REMOTE_DATA_DIRS.key(),
+                                                            null,
+                                                            AlterConfigOpType.DELETE))))
+                    .isInstanceOf(ConfigException.class)
+                    .hasMessageContaining("must contain all existing remote data directories");
+            assertThat(
+                            zookeeperClient
+                                    .fetchEntityConfig()
+                                    .get(ConfigOptions.REMOTE_DATA_DIRS.key()))
+                    .isEqualTo("hdfs://dir1,hdfs://dir2");
+            assertThat(remoteDirDynamicLoader.getRemoteDirSelector()).isSameAs(selector);
+
+            dynamicConfigManager.alterConfigs(
+                    Arrays.asList(
+                            new AlterConfig(
+                                    ConfigOptions.REMOTE_DATA_DIRS_STRATEGY.key(),
+                                    ConfigOptions.RemoteDataDirStrategy.WEIGHTED_ROUND_ROBIN.name(),
+                                    AlterConfigOpType.SET),
+                            new AlterConfig(
+                                    ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS.key(),
+                                    "0,1",
+                                    AlterConfigOpType.SET)));
+            assertThat(remoteDirDynamicLoader.getRemoteDirSelector())
+                    .isInstanceOf(WeightedRoundRobinRemoteDirSelector.class);
+            assertThat(remoteDirDynamicLoader.getRemoteDirSelector().nextDataDir())
+                    .isEqualTo("hdfs://dir2");
+
+            dynamicConfigManager.alterConfigs(
+                    Arrays.asList(
+                            new AlterConfig(
+                                    ConfigOptions.REMOTE_DATA_DIRS_STRATEGY.key(),
+                                    null,
+                                    AlterConfigOpType.DELETE),
+                            new AlterConfig(
+                                    ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS.key(),
+                                    null,
+                                    AlterConfigOpType.DELETE)));
+            assertThat(remoteDirDynamicLoader.getRemoteDirSelector())
+                    .isInstanceOf(RoundRobinRemoteDirSelector.class);
+            assertThat(remoteDirDynamicLoader.getRemoteDirSelector().nextDataDir())
+                    .isEqualTo("hdfs://dir1");
+            assertThat(remoteDirDynamicLoader.getRemoteDirSelector().nextDataDir())
+                    .isEqualTo("hdfs://dir2");
         }
     }
 
