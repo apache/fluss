@@ -654,7 +654,7 @@ public class ArrowUtils {
             StructVector variant = (StructVector) vector;
             return variant.getChild("typed_value") == null
                     ? new ArrowVariantColumnVector(variant)
-                    : new ShreddedVariantColumnVector(variant);
+                    : ShreddedVariantColumnVector.create(variant);
         } else {
             throw new UnsupportedOperationException(
                     String.format("Unsupported type %s.", dataType));

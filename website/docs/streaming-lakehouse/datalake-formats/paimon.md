@@ -295,9 +295,17 @@ The following table shows the mapping between [Fluss data types](../../table-des
 | TIMESTAMP WITH LOCAL TIMEZONE                                   | TIMESTAMP WITH LOCAL TIMEZONE                                   |
 | BINARY                                                          | BINARY                                                          |
 | BYTES                                                           | BYTES                                                           |
+| VARIANT                                                         | VARIANT                                                         |
 | ARRAY\<t\>                                                      | ARRAY\<t\>                                                      |
 | MAP\<kt, vt\>                                                   | MAP\<kt, vt\>                                                   |
 | ROW\<n0 t0, n1 t1, ...\><br/>ROW\<n0 t0 'd0', n1 t1 'd1', ...\> | ROW\<n0 t0, n1 t1, ...\><br/>ROW\<n0 t0 'd0', n1 t1 'd1', ...\> |
+
+VARIANT fields, including nested fields, require Paimon 2.1.0 with matching `paimon-bundle` and
+`paimon-arrow` versions, and Parquet storage (`paimon.file.format = parquet`); ORC is not supported.
+Flink SQL reads, including union reads, require the Fluss and Paimon Flink 2.2 connectors; the
+tiering job itself can run on Flink 1.20. Complete binary values are preserved, including the
+distinction between SQL NULL and JSON null. Variant field projection and predicate pushdown
+into Paimon are not supported yet.
 
 ## Snapshot Metadata
 

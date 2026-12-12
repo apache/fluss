@@ -28,6 +28,7 @@ import org.apache.paimon.data.InternalMap;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.InternalVector;
 import org.apache.paimon.data.Timestamp;
+import org.apache.paimon.data.variant.GenericVariant;
 import org.apache.paimon.data.variant.Variant;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataType;
@@ -147,8 +148,8 @@ public class FlussArrayAsPaimonArray implements InternalArray {
 
     @Override
     public Variant getVariant(int pos) {
-        throw new UnsupportedOperationException(
-                "getVariant is not supported for Fluss array currently.");
+        org.apache.fluss.types.variant.Variant variant = flussArray.getVariant(pos);
+        return variant == null ? null : new GenericVariant(variant.value(), variant.metadata());
     }
 
     @Override
