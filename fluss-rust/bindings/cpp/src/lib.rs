@@ -271,6 +271,12 @@ mod ffi {
         comment: String,
     }
 
+    #[derive(Default)]
+    struct FfiOptionalString {
+        present: bool,
+        value: String,
+    }
+
     struct FfiTableInfo {
         table_id: i64,
         schema_id: i32,
@@ -287,6 +293,7 @@ mod ffi {
         custom_properties: Vec<HashMapValue>,
         comment: String,
         schema: FfiSchema,
+        remote_data_dir: FfiOptionalString,
     }
 
     struct FfiTableInfoResult {
@@ -409,6 +416,7 @@ mod ffi {
         partition_id: i64,
         partition_name: String,
         bucket_count: i32,
+        remote_data_dir: FfiOptionalString,
     }
 
     struct FfiListPartitionInfosResult {
@@ -1824,6 +1832,7 @@ impl Admin {
                         partition_id: info.get_partition_id(),
                         partition_name: info.get_partition_name(),
                         bucket_count: info.get_bucket_count(),
+                        remote_data_dir: info.get_remote_data_dir().into(),
                     })
                     .collect();
                 ffi::FfiListPartitionInfosResult {
