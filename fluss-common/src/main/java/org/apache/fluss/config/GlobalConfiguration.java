@@ -136,8 +136,11 @@ public class GlobalConfiguration {
     /**
      * Loads a YAML-file of key-value pairs.
      *
-     * <p>Colon and whitespace ": " separate key and value (one per line). The hash tag "#" starts a
-     * single-line comment.
+     * <p>Colon and whitespace ": " separate key and value (one per line). Following YAML, a "#"
+     * starts a comment only at the start of a line or after whitespace, so a value such as {@code
+     * ab#cd} is read in full while {@code value # note} reads as {@code value}. Single- and
+     * double-quoted values are unquoted. A line that is not a readable key-value pair fails with an
+     * error naming the file and line instead of being skipped.
      *
      * <p>Example:
      *
@@ -164,46 +167,161 @@ public class GlobalConfiguration {
             int lineNo = 0;
             while ((line = reader.readLine()) != null) {
                 lineNo++;
-                // 1. check for comments
-                String[] comments = line.split("#", 2);
-                String conf = comments[0].trim();
-
-                // 2. get key and value
-                if (conf.length() > 0) {
-                    String[] kv = conf.split(": ", 2);
-
-                    // skip line with no valid key-value pair
-                    if (kv.length == 1) {
-                        LOG.warn(
-                                "Error while trying to split key and value in configuration file "
-                                        + file
-                                        + ":"
-                                        + lineNo
-                                        + ": Line is not a key-value pair (missing space after ':'?)");
-                        continue;
-                    }
-
-                    String key = kv[0].trim();
-                    String value = kv[1].trim();
-
-                    // sanity check
-                    if (key.length() == 0 || value.length() == 0) {
-                        LOG.warn(
-                                "Error after splitting key and value in configuration file "
-                                        + file
-                                        + ":"
-                                        + lineNo
-                                        + ": Key or value was empty");
-                        continue;
-                    }
-
-                    config.setString(key, value);
+                String conf = line.trim();
+                if (conf.isEmpty() || conf.startsWith("#")) {
+                    continue;
                 }
+
+                int separator = conf.indexOf(": ");
+                if (separator < 0) {
+                    throw parseError(
+                            file,
+                            lineNo,
+                            null,
+                            "Line is not a key-value pair (missing space after ':'?)");
+                }
+
+                String key = conf.substring(0, separator).trim();
+                if (key.isEmpty() || containsWhitespace(key) || key.contains(":")) {
+                    throw parseError(
+                            file, lineNo, null, "Key was empty or contained whitespace or ':'");
+                }
+
+                String rawValue = conf.substring(separator + 2).trim();
+                config.setString(key, parseValue(file, lineNo, key, rawValue));
             }
         } catch (IOException e) {
             throw new RuntimeException("Error parsing YAML configuration.", e);
         }
 
         return config;
+    }
+
+    private static String parseValue(File file, int lineNo, String key, String rawValue) {
+        if (rawValue.isEmpty() || rawValue.startsWith("#")) {
+            throw parseError(file, lineNo, key, "Value was empty");
+        }
+        char first = rawValue.charAt(0);
+        if (first == '"' || first == '\'') {
+            return parseQuotedValue(file, lineNo, key, rawValue, first);
+        }
+        // A plain YAML scalar ends at a comment, which must follow whitespace;
+        // a '#' inside the value itself is content and is kept.
+        String value = rawValue;
+        for (int i = 1; i < rawValue.length(); i++) {
+            if (rawValue.charAt(i) == '#'
+                    && (rawValue.charAt(i - 1) == ' ' || rawValue.charAt(i - 1) == '\t')) {
+                value = rawValue.substring(0, i).trim();
+                break;
+            }
+        }
+        if (value.contains(": ")) {
+            throw parseError(
+                    file,
+                    lineNo,
+                    key,
+                    "Plain value contained ': ', quote the value to use it literally");
+        }
+        return value;
+    }
+
+    private static String parseQuotedValue(
+            File file, int lineNo, String key, String rawValue, char quote) {
+        StringBuilder value = new StringBuilder();
+        int i = 1;
+        boolean closed = false;
+        while (i < rawValue.length()) {
+            char c = rawValue.charAt(i);
+            if (quote == '"' && c == '\\') {
+                i = appendEscape(file, lineNo, key, rawValue, i, value);
+            } else if (c == quote) {
+                if (quote == '\'' && i + 1 < rawValue.length() && rawValue.charAt(i + 1) == '\'') {
+                    value.append('\'');
+                    i += 2;
+                } else {
+                    closed = true;
+                    i++;
+                    break;
+                }
+            } else {
+                value.append(c);
+                i++;
+            }
+        }
+        if (!closed) {
+            throw parseError(file, lineNo, key, "Quoted value was not terminated");
+        }
+        String rest = rawValue.substring(i).trim();
+        if (!rest.isEmpty() && !rest.startsWith("#")) {
+            throw parseError(file, lineNo, key, "Unexpected content after quoted value");
+        }
+        return value.toString();
+    }
+
+    private static int appendEscape(
+            File file, int lineNo, String key, String rawValue, int slash, StringBuilder value) {
+        if (slash + 1 >= rawValue.length()) {
+            throw parseError(file, lineNo, key, "Quoted value was not terminated");
+        }
+        char escaped = rawValue.charAt(slash + 1);
+        switch (escaped) {
+            case 'n':
+                value.append('\n');
+                return slash + 2;
+            case 't':
+                value.append('\t');
+                return slash + 2;
+            case 'r':
+                value.append('\r');
+                return slash + 2;
+            case 'b':
+                value.append('\b');
+                return slash + 2;
+            case 'f':
+                value.append('\f');
+                return slash + 2;
+            case '"':
+            case '\\':
+            case '/':
+                value.append(escaped);
+                return slash + 2;
+            case 'u':
+                if (slash + 5 >= rawValue.length()) {
+                    throw parseError(file, lineNo, key, "Invalid unicode escape in quoted value");
+                }
+                String hex = rawValue.substring(slash + 2, slash + 6);
+                for (int j = 0; j < hex.length(); j++) {
+                    if (Character.digit(hex.charAt(j), 16) < 0) {
+                        throw parseError(
+                                file, lineNo, key, "Invalid unicode escape in quoted value");
+                    }
+                }
+                value.append((char) Integer.parseInt(hex, 16));
+                return slash + 6;
+            default:
+                throw parseError(file, lineNo, key, "Invalid escape in quoted value");
+        }
+    }
+
+    private static boolean containsWhitespace(String key) {
+        for (int i = 0; i < key.length(); i++) {
+            if (Character.isWhitespace(key.charAt(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Never echo the line itself: it may hold a secret value.
+    private static IllegalConfigurationException parseError(
+            File file, int lineNo, @Nullable String key, String reason) {
+        return new IllegalConfigurationException(
+                "Error parsing configuration file "
+                        + file
+                        + ":"
+                        + lineNo
+                        + (key == null ? "" : " (key '" + key + "')")
+                        + ": "
+                        + reason);
     }
 }
