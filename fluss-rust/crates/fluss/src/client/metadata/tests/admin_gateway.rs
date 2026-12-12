@@ -48,6 +48,17 @@ async fn exchange<T>(server: impl Future<Output = ()>, client: impl Future<Outpu
     .expect("Admin RPC exchange timed out")
 }
 
+async fn read_any_request(stream: &mut TcpStream) -> Option<(ApiKey, Vec<u8>)> {
+    let len = stream.read_u32().await.ok()? as usize;
+    assert!((8..=1024 * 1024).contains(&len));
+    let mut request = vec![0; len];
+    stream.read_exact(&mut request).await.unwrap();
+    let api_key = ApiKey::from(i16::from_be_bytes([request[0], request[1]]));
+    let mut reply = vec![0];
+    reply.extend_from_slice(&request[4..8]);
+    Some((api_key, reply))
+}
+
 async fn reply_error(stream: &mut TcpStream, mut reply: Vec<u8>, error: FlussError) {
     reply[0] = 1;
     ErrorResponse {
@@ -291,4 +302,137 @@ async fn coordinator_mutations_refresh_but_only_replay_a_rejected_request() {
         admin.drop_database("rejected", false, false).await.unwrap();
     })
     .await;
+}
+
+// Expected from issue 5452 and Java PR 4763: when a read-only Admin request fails to connect
+// to a TabletServer and refreshed metadata still lists that dead address alongside a healthy
+// TabletServer, the single retry must prefer a different TabletServer address.
+#[tokio::test]
+async fn read_only_admin_retry_prefers_another_tablet_server_address() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const CALLS: usize = 64;
+    let healthy = listen().await;
+    let mut nodes = server_metadata(&[1, 2], 0);
+    nodes.tablet_servers[1].port = i32::from(healthy.local_addr().unwrap().port());
+    let admin = admin(nodes.clone(), "");
+    let table = TablePath::new("db", "parts");
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let refreshes_seen = Arc::clone(&refreshes);
+
+    let server = async {
+        let mut ts =
+            accept_handshake(&healthy, TabletServer, &[MetaData, ListPartitionInfos]).await;
+        while let Some((api_key, mut reply)) = read_any_request(&mut ts).await {
+            match api_key {
+                MetaData => {
+                    refreshes_seen.fetch_add(1, Ordering::Release);
+                    nodes.encode(&mut reply).unwrap();
+                }
+                ListPartitionInfos => {
+                    ListPartitionInfosResponse::default()
+                        .encode(&mut reply)
+                        .unwrap();
+                }
+                other => panic!("unexpected Admin API key: {other:?}"),
+            }
+            write_reply(&mut ts, &reply).await;
+        }
+    };
+
+    let client = async {
+        for _ in 0..CALLS {
+            let partitions = admin.list_partition_infos(&table).await.unwrap();
+            assert!(partitions.is_empty());
+        }
+    };
+
+    tokio::select! {
+        _ = server => unreachable!("server loop should stay alive for the test"),
+        result = tokio::time::timeout(Duration::from_secs(5), client) => result.unwrap(),
+    }
+    assert!(
+        refreshes.load(Ordering::Acquire) > 0,
+        "expected at least one call to hit the dead server and trigger refresh + retry"
+    );
+}
+
+// Expected from issue 5452 and Java PR 4763: retry avoidance matches by failed (host, port)
+// address rather than server_id, so a server ID that moved to a new healthy address stays
+// eligible while a different server ID at the old failed address is avoided.
+#[tokio::test]
+async fn read_only_admin_retry_excludes_failed_address_not_server_id() {
+    const ROUNDS: usize = 20;
+    let bootstrap = listen().await;
+    let healthy = listen().await;
+    let only_dead = server_metadata(&[1], 0);
+    let mut refreshed = server_metadata(&[1, 2], 0);
+    refreshed.tablet_servers[0].port = i32::from(healthy.local_addr().unwrap().port());
+
+    let cluster = Cluster::from_metadata_response(only_dead.clone(), None).unwrap();
+    let metadata = Arc::new(
+        Metadata::new_for_test(Arc::new(cluster))
+            .with_bootstrap(&bootstrap.local_addr().unwrap().to_string()),
+    );
+    let admin = FlussAdmin::new(metadata.connections.clone(), metadata.clone());
+    let table = TablePath::new("db", "parts");
+
+    let server = async {
+        let serve_bootstrap = async {
+            let mut bs = accept_handshake(&bootstrap, CoordinatorServer, &[MetaData]).await;
+            for _ in 0..ROUNDS {
+                serve_success(&mut bs, MetaData, &refreshed).await;
+            }
+        };
+        let serve_healthy = async {
+            for _ in 0..ROUNDS {
+                let mut ts = accept_handshake(&healthy, TabletServer, &[ListPartitionInfos]).await;
+                serve_success(
+                    &mut ts,
+                    ListPartitionInfos,
+                    &ListPartitionInfosResponse::default(),
+                )
+                .await;
+            }
+        };
+        tokio::join!(serve_bootstrap, serve_healthy);
+    };
+
+    exchange(server, async {
+        for _ in 0..ROUNDS {
+            metadata.update(only_dead.clone()).await.unwrap();
+            let partitions = admin.list_partition_infos(&table).await.unwrap();
+            assert!(partitions.is_empty());
+        }
+    })
+    .await;
+}
+
+// Expected from issue 5452: if the original TabletServer address is the only candidate after
+// metadata refresh, keep the existing behavior and retry it once.
+#[tokio::test]
+async fn read_only_admin_retry_falls_back_to_original_address_when_only_candidate() {
+    let listener = listen().await;
+    let nodes = server_metadata(&[1], listener.local_addr().unwrap().port());
+    let admin = admin(nodes.clone(), "");
+    let table = TablePath::new("db", "parts");
+
+    let server = async {
+        let mut ts =
+            accept_handshake(&listener, TabletServer, &[ListPartitionInfos, MetaData]).await;
+        let first = read_request(&mut ts, ListPartitionInfos).await;
+        reply_error(&mut ts, first, FlussError::NetworkException).await;
+        serve_success(&mut ts, MetaData, &nodes).await;
+        serve_success(
+            &mut ts,
+            ListPartitionInfos,
+            &ListPartitionInfosResponse::default(),
+        )
+        .await;
+    };
+
+    let partitions = exchange(server, admin.list_partition_infos(&table))
+        .await
+        .unwrap();
+    assert!(partitions.is_empty());
 }
