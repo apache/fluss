@@ -99,6 +99,7 @@ import org.apache.fluss.utils.types.Tuple2;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.charset.StandardCharsets;
@@ -1521,7 +1522,8 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
         int leader = replicas.get(0);
         TableBucketReplica tableBucketReplica = new TableBucketReplica(tableBucket, leader);
 
-        putFailedNotifyResponse(tableBucket, leader, Collections.emptyMap());
+        putFailedNotifyResponse(
+                tableBucket, leader, Errors.DISK_WRITE_LOCKED, Collections.emptyMap());
 
         fromCtx(
                 ctx -> {
@@ -1537,6 +1539,7 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
         putFailedNotifyResponse(
                 tableBucket,
                 follower,
+                Errors.DISK_WRITE_LOCKED,
                 Collections.singletonMap(
                         tableBucket,
                         new NotifyLeaderAndIsrRequestContext(
@@ -1559,9 +1562,68 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
                                 }));
     }
 
+    @ParameterizedTest
+    @EnumSource(
+            value = Errors.class,
+            names = {"INVALID_UPDATE_VERSION_EXCEPTION", "FENCED_LEADER_EPOCH_EXCEPTION"})
+    void testStaleNotifyLeaderResponseKeepsSoleIsrLeader(Errors error) throws Exception {
+        Map.Entry<TableBucket, LeaderAndIsr> entry =
+                createTableAndGetLeaderAndIsr("stale_notify_" + error.name().toLowerCase());
+        TableBucket tableBucket = entry.getKey();
+        LeaderAndIsr sent = entry.getValue();
+        int leader = sent.leader();
+
+        // The leader shrinks the ISR to itself before the earlier request reaches it.
+        assertThat(
+                        submitAdjustIsr(
+                                        tableBucket,
+                                        new LeaderAndIsr(
+                                                leader,
+                                                sent.leaderEpoch(),
+                                                Collections.singletonList(leader),
+                                                sent.standbyReplicas(),
+                                                sent.coordinatorEpoch(),
+                                                sent.bucketEpoch()))
+                                .succeeded())
+                .isTrue();
+        LeaderAndIsr shrunk = fromCtx(ctx -> ctx.getBucketLeaderAndIsr(tableBucket)).get();
+
+        putFailedNotifyResponse(
+                tableBucket,
+                leader,
+                error,
+                Collections.singletonMap(
+                        tableBucket,
+                        new NotifyLeaderAndIsrRequestContext(
+                                eventProcessor.getCoordinatorEpoch(),
+                                leader,
+                                sent.leaderEpoch(),
+                                sent.bucketEpoch())));
+
+        // The leader and ISR stay, and the rejected epoch is raised past the tablet server's.
+        LeaderAndIsr expected =
+                new LeaderAndIsr(
+                        leader,
+                        error == Errors.FENCED_LEADER_EPOCH_EXCEPTION
+                                ? shrunk.leaderEpoch() + 1
+                                : shrunk.leaderEpoch(),
+                        Collections.singletonList(leader),
+                        shrunk.standbyReplicas(),
+                        shrunk.coordinatorEpoch(),
+                        shrunk.bucketEpoch() + 1);
+        retryVerifyContext(
+                ctx -> {
+                    assertThat(ctx.getBucketLeaderAndIsr(tableBucket)).contains(expected);
+                    assertThat(ctx.getReplicaState(new TableBucketReplica(tableBucket, leader)))
+                            .isEqualTo(OnlineReplica);
+                });
+        assertThat(zookeeperClient.getLeaderAndIsr(tableBucket)).contains(expected);
+    }
+
     private void putFailedNotifyResponse(
             TableBucket tableBucket,
             int serverId,
+            Errors error,
             Map<TableBucket, NotifyLeaderAndIsrRequestContext> requestContexts) {
         eventProcessor
                 .getCoordinatorEventManager()
@@ -1569,10 +1631,7 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
                         new NotifyLeaderAndIsrResponseReceivedEvent(
                                 Collections.singletonList(
                                         new NotifyLeaderAndIsrResultForBucket(
-                                                tableBucket,
-                                                new ApiError(
-                                                        Errors.DISK_WRITE_LOCKED,
-                                                        "disk write locked"))),
+                                                tableBucket, new ApiError(error, error.name()))),
                                 serverId,
                                 requestContexts));
     }
