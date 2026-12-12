@@ -181,7 +181,8 @@ fn build_remote_fs_props(
 ///
 /// # Example
 /// ```ignore
-/// let manager = SecurityTokenManager::new(rpc_client, metadata);
+/// let manager = SecurityTokenManager::new(rpc_client, metadata)
+///     .with_renewal_retry_backoff(renewal_retry_backoff);
 /// let credentials_rx = manager.subscribe();
 /// manager.start();
 ///
@@ -220,17 +221,17 @@ impl SecurityTokenManager {
         }
     }
 
+    /// Sets the retry backoff for failed token fetches, replacing the 30-second default.
+    pub fn with_renewal_retry_backoff(mut self, backoff: Duration) -> Self {
+        self.renewal_retry_backoff = backoff;
+        self
+    }
+
     /// Subscribe to credential updates.
     /// Returns a receiver that always contains the latest credentials.
     /// Consumers can call `receiver.borrow()` to get the current value.
     pub fn subscribe(&self) -> CredentialsReceiver {
         self.credentials_rx.clone()
-    }
-
-    #[cfg(test)]
-    pub(super) fn with_retry_backoff_for_test(mut self, backoff: Duration) -> Self {
-        self.renewal_retry_backoff = backoff;
-        self
     }
 
     pub(crate) fn subscribe_for_download(&self) -> RemoteStorageCredentials {

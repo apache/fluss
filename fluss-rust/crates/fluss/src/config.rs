@@ -58,6 +58,7 @@ const DEFAULT_LOOKUP_RETRY_BACKOFF_MS: u64 = 100;
 const DEFAULT_LOOKUP_RETRY_MAX_BACKOFF_MS: u64 = 1000;
 const DEFAULT_SECURITY_PROTOCOL: &str = "PLAINTEXT";
 const DEFAULT_SASL_MECHANISM: &str = "PLAIN";
+const DEFAULT_FILESYSTEM_SECURITY_TOKEN_RENEWAL_BACKOFF_MS: u64 = 30_000;
 
 /// Bucket assigner strategy for tables without bucket keys.
 /// Matches Java `client.writer.bucket.no-key-assigner`.
@@ -231,6 +232,16 @@ pub struct Config {
     #[arg(long, default_value_t = DEFAULT_CONNECTION_MAX_IDLE_TIME_MS)]
     pub connection_max_idle_time_ms: u64,
 
+    /// Time in milliseconds to wait before retrying to obtain a new security
+    /// token for the filesystem after a failure. Must be greater than zero.
+    /// Default: 30000 (30 seconds), same option as Java
+    /// `client.filesystem.security.token.renewal.backoff` (1 hour there).
+    #[arg(
+        long,
+        default_value_t = DEFAULT_FILESYSTEM_SECURITY_TOKEN_RENEWAL_BACKOFF_MS
+    )]
+    pub filesystem_security_token_renewal_backoff_ms: u64,
+
     #[arg(long, default_value_t = String::from(DEFAULT_SECURITY_PROTOCOL))]
     pub security_protocol: String,
 
@@ -376,6 +387,10 @@ impl std::fmt::Debug for Config {
                 "connection_max_idle_time_ms",
                 &self.connection_max_idle_time_ms,
             )
+            .field(
+                "filesystem_security_token_renewal_backoff_ms",
+                &self.filesystem_security_token_renewal_backoff_ms,
+            )
             .field("security_protocol", &self.security_protocol)
             .field("security_sasl_mechanism", &self.security_sasl_mechanism)
             .field("security_sasl_username", &"[REDACTED]")
@@ -432,6 +447,8 @@ impl Default for Config {
             writer_kv_backpressure_max_throttle_ms: DEFAULT_WRITER_KV_BACKPRESSURE_MAX_THROTTLE_MS,
             connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS,
             connection_max_idle_time_ms: DEFAULT_CONNECTION_MAX_IDLE_TIME_MS,
+            filesystem_security_token_renewal_backoff_ms:
+                DEFAULT_FILESYSTEM_SECURITY_TOKEN_RENEWAL_BACKOFF_MS,
             security_protocol: String::from(DEFAULT_SECURITY_PROTOCOL),
             security_sasl_mechanism: String::from(DEFAULT_SASL_MECHANISM),
             security_sasl_username: String::new(),
@@ -509,6 +526,9 @@ impl Config {
         }
         if self.remote_file_download_thread_num == 0 {
             return Err("remote_file_download_thread_num must be > 0".to_string());
+        }
+        if self.filesystem_security_token_renewal_backoff_ms == 0 {
+            return Err("filesystem_security_token_renewal_backoff_ms must be > 0".to_string());
         }
         #[cfg(feature = "kv-snapshot")]
         if self.remote_file_download_thread_num > tokio::sync::Semaphore::MAX_PERMITS {
@@ -739,6 +759,28 @@ mod tests {
     fn test_scanner_defaults_valid() {
         let config = Config::default();
         assert!(config.validate_scanner().is_ok());
+    }
+
+    #[test]
+    fn test_filesystem_security_token_renewal_backoff_default_and_cli() {
+        assert_eq!(
+            Config::default().filesystem_security_token_renewal_backoff_ms,
+            30_000
+        );
+        let parse = |args: &[&str]| {
+            Config::try_parse_from(std::iter::once("fluss").chain(args.iter().copied()))
+                .expect("parse")
+        };
+        assert_eq!(
+            parse(&["--filesystem-security-token-renewal-backoff-ms", "60000"])
+                .filesystem_security_token_renewal_backoff_ms,
+            60_000
+        );
+        let config = parse(&["--filesystem-security-token-renewal-backoff-ms=0"]);
+        assert_eq!(
+            config.validate_scanner(),
+            Err("filesystem_security_token_renewal_backoff_ms must be > 0".to_string())
+        );
     }
 
     #[test]
