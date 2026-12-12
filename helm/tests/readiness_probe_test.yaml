@@ -53,6 +53,14 @@ tests:
       - matchRegex:
           path: spec.template.spec.containers[0].readinessProbe.exec.command[2]
           pattern: 'READINESS_ADVERTISED_ADDRESS="\$\{POD_NAME\}\.coordinator-server-hs\.\$\{POD_NAMESPACE\}\.svc\.cluster\.local:9124"'
+  - it: coordinator and tablet readiness probe the host the pod advertises on CLIENT
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].readinessProbe.exec.command[2]
+          pattern: 'READINESS_TCP_HOST="\$\{FLUSS_ADVERTISED_LISTENER_CLIENT%:\*\}"'
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].readinessProbe.exec.command[2]
+          pattern: 'POD_IP'
   - it: coordinator liveness stays a TCP probe
     template: templates/sts-coordinator.yaml
     asserts:

@@ -273,12 +273,48 @@ security:
         #     name: fluss-client-sasl-bob
         #     usernameKey: username
         #     passwordKey: password
+    # Mutual TLS (mTLS): clients present a certificate, which the servers check
+    # against the CA file of security.tls.existingSecret. Needs CLIENT in
+    # security.tls.listeners. The readiness probe presents the server certificate.
+    mtls:
+      enabled: false
+
+  # TLS for the listeners, with PEM files from an existing Secret.
+  tls:
+    # Listeners that use TLS, by Fluss listener name: INTERNAL, CLIENT, or a name from
+    # listeners.additional. Empty: no TLS. Maps to security.ssl.enabled.listeners.
+    listeners: []
+    existingSecret:
+      # Secret with the certificate files, for example one created by cert-manager. Mounted
+      # without subPath, so renewed certificates reach the pods and the servers reload them.
+      name: ""
+      # PEM files of the server certificate and its key.
+      certificateKey: tls.crt
+      keyKey: tls.key         # unencrypted PKCS#8 (BEGIN PRIVATE KEY)
+      # PEM file of the trusted CA certificates. Empty, without truststoreKey: use the JVM
+      # default trust store (no mTLS possible).
+      caKey: ca.crt
+      # Keystore with the server certificate and key, instead of certificateKey and keyKey.
+      keystoreKey: ""         # for example keystore.p12
+      # Truststore with the trusted CA certificates, instead of caKey.
+      truststoreKey: ""       # for example truststore.p12
+      # Type of the keystore and the truststore: JKS or PKCS12.
+      storeType: PKCS12
+      # Keystore password, required with keystoreKey; also the password of the key.
+      # The servers read it from an env var, never from the ConfigMap.
+      keystorePassword: {}
+      #   name: fluss-tls-password  # default: existingSecret.name
+      #   key: password
+      # Truststore password; defaults to keystorePassword, else none.
+      truststorePassword: {}
+      #   name: fluss-tls-password
+      #   key: truststore-password
 
   # Security of listeners.additional entries, keyed by listener name. Set
-  # either sasl (same shape as security.client.sasl) for chart-managed SASL, or
-  # protocol to pass a protocol through to security.protocol.map as-is, for
-  # example one supplied by an authentication plugin. A listener without an
-  # entry uses PLAINTEXT.
+  # either sasl (same shape as security.client.sasl) for chart-managed SASL,
+  # mtls (same shape as security.client.mtls) for mTLS, or protocol to pass a
+  # protocol through to security.protocol.map as-is, for example one supplied
+  # by an authentication plugin. A listener without an entry uses PLAINTEXT.
   additional: {}
   # EXTERNAL:
   #   sasl:
@@ -293,8 +329,17 @@ security:
   #             passwordKey: password
   # EXTRA:
   #   protocol: MY_PLUGIN_PROTOCOL
+  # SECURE:
+  #   mtls:
+  #     enabled: true
 
   internal:
+    # Mutual TLS (mTLS) between the servers: each server presents the certificate
+    # of security.tls.existingSecret to the others. Needs INTERNAL in
+    # security.tls.listeners and super.users in configurationOverrides with the
+    # principal of that certificate, for example User:CN=fluss-server.
+    mtls:
+      enabled: false
     sasl:
       # "" | plain
       mechanism: ""
