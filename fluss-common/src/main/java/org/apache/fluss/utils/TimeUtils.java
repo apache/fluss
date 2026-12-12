@@ -139,28 +139,43 @@ public class TimeUtils {
      * Duration.ofHours(1).plusSeconds(1) will be printed as 3601 s
      * }</pre>
      *
-     * <b>NOTE:</b> It supports only durations that fit into long.
+     * <p>Durations that do not fit in a long number of nanoseconds, such as {@code
+     * Duration.ofMillis(Long.MAX_VALUE)}, are formatted from milliseconds instead.
      */
     public static String formatWithHighestUnit(Duration duration) {
-        long nanos = duration.toNanos();
+        try {
+            return formatWithHighestUnit(duration.toNanos(), true);
+        } catch (ArithmeticException overflow) {
+            try {
+                return formatWithHighestUnit(duration.toMillis(), false);
+            } catch (ArithmeticException millisOverflow) {
+                return duration.toDays() + " " + TimeUnit.DAYS.getLabels().get(0);
+            }
+        }
+    }
 
+    private static String formatWithHighestUnit(long amount, boolean nanos) {
         List<TimeUnit> orderedUnits =
-                Arrays.asList(
-                        TimeUnit.NANOSECONDS,
-                        TimeUnit.MICROSECONDS,
-                        TimeUnit.MILLISECONDS,
-                        TimeUnit.SECONDS,
-                        TimeUnit.MINUTES,
-                        TimeUnit.HOURS,
-                        TimeUnit.DAYS);
+                nanos
+                        ? Arrays.asList(
+                                TimeUnit.NANOSECONDS,
+                                TimeUnit.MICROSECONDS,
+                                TimeUnit.MILLISECONDS,
+                                TimeUnit.SECONDS,
+                                TimeUnit.MINUTES,
+                                TimeUnit.HOURS,
+                                TimeUnit.DAYS)
+                        : Arrays.asList(
+                                TimeUnit.MILLISECONDS,
+                                TimeUnit.SECONDS,
+                                TimeUnit.MINUTES,
+                                TimeUnit.HOURS,
+                                TimeUnit.DAYS);
 
         TimeUnit highestIntegerUnit =
                 IntStream.range(0, orderedUnits.size())
                         .sequential()
-                        .filter(
-                                idx ->
-                                        nanos % orderedUnits.get(idx).unit.getDuration().toNanos()
-                                                != 0)
+                        .filter(idx -> amount % unitLength(orderedUnits.get(idx), nanos) != 0)
                         .boxed()
                         .findFirst()
                         .map(
@@ -175,8 +190,13 @@ public class TimeUtils {
 
         return String.format(
                 "%d %s",
-                nanos / highestIntegerUnit.unit.getDuration().toNanos(),
+                amount / unitLength(highestIntegerUnit, nanos),
                 highestIntegerUnit.getLabels().get(0));
+    }
+
+    private static long unitLength(TimeUnit timeUnit, boolean nanos) {
+        Duration unitDuration = timeUnit.unit.getDuration();
+        return nanos ? unitDuration.toNanos() : unitDuration.toMillis();
     }
 
     /** Enum which defines time unit, mostly used to parse value from configuration file. */
