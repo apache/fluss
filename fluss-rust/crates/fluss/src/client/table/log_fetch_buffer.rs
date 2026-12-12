@@ -744,7 +744,11 @@ impl DefaultCompletedFetch {
     }
 
     fn next_log_batch(&mut self) -> Option<std::result::Result<LogRecordBatch, BatchReadFailure>> {
-        let batch = self.batches.next()?;
+        let batch = self
+            .batches
+            .next_for_scan(self.resolver.checks_crc(self.is_remote), |schema_id| {
+                self.resolver.may_prune_remote_file(schema_id)
+            })?;
         Some(
             batch
                 .map_err(BatchReadFailure::before_batch)
@@ -776,6 +780,9 @@ impl DefaultCompletedFetch {
     }
 
     fn batch_decode_failure(&mut self, batch: &LogRecordBatch, error: Error) -> BatchReadFailure {
+        if matches!(error, Error::IoUnexpectedError { .. }) {
+            return BatchReadFailure::before_batch(error);
+        }
         let crc_valid = self.resolver.checks_crc(self.is_remote).then_some(true);
         let next_offset = self.verified_next_offset(batch, crc_valid);
         self.batch_failure(batch, error, next_offset)
@@ -1317,6 +1324,51 @@ mod tests {
             "{error:?}"
         );
         assert_eq!(fetch.next_fetch_offset(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn file_body_io_failure_does_not_verify_a_resume_offset() -> Result<()> {
+        let (row_type, data) = build_append_only_batch(&[(1, &"x".repeat(64 * 1024))]);
+        let context = Arc::new(ReadContext::with_projection_pushdown(
+            to_arrow_schema(&row_type)?,
+            Arc::new(row_type.project(&[0])?),
+            vec![0],
+            true,
+        )?);
+        let resolver = ReadContextResolver::new(1, context.clone(), context, Some(vec![0]))
+            .with_check_crc(false);
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("remote.log");
+        std::fs::write(&path, &data)?;
+        let records = LogRecordsBatches::from_file(std::fs::File::open(&path)?, 0, path)?;
+        let bytes_read = records.file_bytes_read();
+        let mut fetch = DefaultCompletedFetch::new(
+            TableBucket::new(1, 0),
+            records,
+            data.len(),
+            Arc::new(resolver),
+            true,
+            0,
+            1,
+        );
+        let Some(Ok(batch)) = fetch.next_log_batch() else {
+            panic!("expected a valid projected file batch");
+        };
+        let before = bytes_read.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(before < data.len());
+
+        let io_error = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+        let failure = fetch.batch_decode_failure(&batch, io_error.into());
+        assert!(matches!(
+            failure.cause.as_ref(),
+            Error::IoUnexpectedError { .. }
+        ));
+        assert_eq!(failure.next_offset, None);
+        assert_eq!(
+            bytes_read.load(std::sync::atomic::Ordering::Relaxed),
+            before
+        );
         Ok(())
     }
 
@@ -1912,6 +1964,50 @@ mod tests {
         let result = buffer.await_not_empty(Duration::from_secs(5)).await;
         assert!(matches!(result, Ok(true)));
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn large_full_column_file_batches_use_two_reads() -> Result<()> {
+        let (row_type, data) = build_append_only_batch(&[(7, &"x".repeat(64 * 1024))]);
+        let schema = Schema::builder()
+            .column("id", DataTypes::int())
+            .column("name", DataTypes::string())
+            .build()?;
+        let row_type = Arc::new(row_type);
+        let context = Arc::new(ReadContext::new(
+            to_arrow_schema(&row_type)?,
+            row_type,
+            true,
+        ));
+        let resolver = Arc::new(
+            ReadContextResolver::new(1, context.clone(), context, None)
+                .with_fixed_schema(&schema)
+                .with_check_crc(false),
+        );
+        let cdc = with_magic(
+            splice_change_type_vector(&data, &[ChangeType::Insert]),
+            LOG_MAGIC_VALUE_V2,
+        );
+        let dir = tempfile::tempdir()?;
+        for bytes in [&data, &cdc] {
+            for batches in [false, true] {
+                let path = dir.path().join("remote.log");
+                std::fs::write(&path, bytes)?;
+                let records = LogRecordsBatches::from_file(std::fs::File::open(&path)?, 0, path)?;
+                let mut fetch = DefaultCompletedFetch::new(
+                    TableBucket::new(1, 0),
+                    records,
+                    bytes.len(),
+                    resolver.clone(),
+                    true,
+                    0,
+                    1,
+                );
+                assert_eq!(fetch_one(&mut fetch, batches)?, 1);
+                assert_eq!(fetch.batches.file_read_calls(), 2);
+            }
+        }
+        Ok(())
     }
 
     #[test]
