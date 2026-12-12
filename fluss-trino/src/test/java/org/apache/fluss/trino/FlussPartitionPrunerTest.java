@@ -18,12 +18,12 @@
 
 package org.apache.fluss.trino;
 
-import org.apache.fluss.metadata.PartitionInfo;
-import org.apache.fluss.metadata.PartitionSpec;
-import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.predicate.Predicate;
+import org.apache.fluss.row.BinaryString;
+import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
 
@@ -40,7 +40,6 @@ import java.time.LocalDate;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Stream;
@@ -60,6 +59,7 @@ import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static org.apache.fluss.trino.TestingFlussMetadata.tableInfo;
+import static org.apache.fluss.utils.PartitionUtils.parseValueOfType;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -69,7 +69,15 @@ final class FlussPartitionPrunerTest {
     @MethodSource("supportedValues")
     void testSupportedSingleValues(DataType type, Domain domain, String expected) {
         assertThat(extractValue(type, domain))
-                .contains(new PartitionSpec(Collections.singletonMap("p", expected)));
+                .hasValueSatisfying(
+                        predicate ->
+                                assertThat(
+                                                predicate.test(
+                                                        GenericRow.of(
+                                                                parseValueOfType(
+                                                                        expected,
+                                                                        type.getTypeRoot()))))
+                                        .isTrue());
     }
 
     @ParameterizedTest
@@ -79,37 +87,53 @@ final class FlussPartitionPrunerTest {
     }
 
     @Test
-    void testDateRangeRetainsPartitionsWithUnrecognizedValues() {
-        List<PartitionInfo> partitions =
-                Arrays.asList(
-                        datePartition(1, "2026-09-30"),
-                        datePartition(2, "2026-10-01"),
-                        datePartition(3, "2026-11-01"),
-                        datePartition(4, "2026-02-30"),
-                        datePartition(5, "999999999-10-01"));
-        Domain range =
-                Domain.create(
-                        ValueSet.ofRanges(
-                                Range.range(
-                                        DATE,
-                                        LocalDate.of(2026, 10, 1).toEpochDay(),
-                                        true,
-                                        LocalDate.of(2026, 11, 1).toEpochDay(),
-                                        false)),
-                        false);
-        assertThat(
-                        FlussPartitionPruner.prunePartitions(
-                                partitionedTable(DataTypes.DATE()),
-                                TupleDomain.withColumnDomains(
-                                        Collections.singletonMap(
-                                                new FlussColumnHandle("p", 1), range)),
-                                partitions))
-                .extracting(PartitionInfo::getPartitionId)
-                .containsExactly(2L, 4L, 5L);
+    void testDateRange() {
+        Predicate predicate =
+                extractValue(
+                                DataTypes.DATE(),
+                                Domain.create(
+                                        ValueSet.ofRanges(
+                                                Range.range(
+                                                        DATE,
+                                                        LocalDate.of(2026, 10, 1).toEpochDay(),
+                                                        true,
+                                                        LocalDate.of(2026, 11, 1).toEpochDay(),
+                                                        false)),
+                                        false))
+                        .get();
+        assertThat(predicate.test(GenericRow.of((int) LocalDate.of(2026, 9, 30).toEpochDay())))
+                .isFalse();
+        assertThat(predicate.test(GenericRow.of((int) LocalDate.of(2026, 10, 1).toEpochDay())))
+                .isTrue();
+        assertThat(predicate.test(GenericRow.of((int) LocalDate.of(2026, 11, 1).toEpochDay())))
+                .isFalse();
     }
 
-    private static PartitionInfo datePartition(long id, String value) {
-        return new PartitionInfo(id, ResolvedPartitionSpec.fromPartitionValue("p", value), null, 1);
+    @Test
+    void testInAndDisjointRanges() {
+        Predicate in =
+                extractValue(
+                                DataTypes.INT(),
+                                Domain.multipleValues(INTEGER, Arrays.asList(1L, 3L, 5L)))
+                        .get();
+        assertThat(in.test(GenericRow.of(1))).isTrue();
+        assertThat(in.test(GenericRow.of(2))).isFalse();
+        assertThat(in.test(GenericRow.of(5))).isTrue();
+        Predicate ranges =
+                extractValue(
+                                DataTypes.INT(),
+                                Domain.create(
+                                        ValueSet.ofRanges(
+                                                Range.lessThan(INTEGER, 2L),
+                                                Range.range(INTEGER, 3L, false, 5L, true)),
+                                        false))
+                        .get();
+        assertThat(ranges.test(GenericRow.of(1))).isTrue();
+        assertThat(ranges.test(GenericRow.of(2))).isFalse();
+        assertThat(ranges.test(GenericRow.of(3))).isFalse();
+        assertThat(ranges.test(GenericRow.of(4))).isTrue();
+        assertThat(ranges.test(GenericRow.of(5))).isTrue();
+        assertThat(ranges.test(GenericRow.of(6))).isFalse();
     }
 
     @Test
@@ -123,24 +147,19 @@ final class FlussPartitionPrunerTest {
     }
 
     @Test
-    void testNonSingletonAndNullableDomainsDoNotPrune() {
+    void testUnconstrainedAndNullableDomainsDoNotPrune() {
         for (Domain domain :
                 Arrays.asList(
                         Domain.all(VARCHAR),
                         Domain.notNull(VARCHAR),
                         Domain.onlyNull(VARCHAR),
-                        Domain.singleValue(VARCHAR, utf8Slice("east"), true),
-                        Domain.multipleValues(
-                                VARCHAR, Arrays.asList(utf8Slice("east"), utf8Slice("west"))),
-                        Domain.create(
-                                ValueSet.ofRanges(Range.greaterThan(VARCHAR, utf8Slice("east"))),
-                                false))) {
+                        Domain.singleValue(VARCHAR, utf8Slice("east"), true))) {
             assertThat(extractValue(DataTypes.STRING(), domain)).isEmpty();
         }
     }
 
     @Test
-    void testPartialSpecRetainsOnlySupportedPartitionConstraints() {
+    void testPredicateUsesPartitionKeyOrderAndOnlySupportedConstraints() {
         TableInfo table =
                 tableInfo(
                         TableDescriptor.builder()
@@ -163,20 +182,25 @@ final class FlussPartitionPrunerTest {
                 new FlussColumnHandle("code", 3),
                 Domain.singleValue(createCharType(4), utf8Slice("a")));
         TupleDomain<FlussColumnHandle> constraint = TupleDomain.withColumnDomains(domains);
-        Map<String, String> expected = new LinkedHashMap<>();
-        expected.put("Region", "east");
-        expected.put("category", "7");
-        assertThat(FlussPartitionPruner.extractPartitionSpec(table, constraint))
-                .contains(new PartitionSpec(expected));
+        Predicate predicate =
+                FlussPartitionPruner.extractPartitionPredicate(table, constraint).get();
+        assertThat(predicate.test(GenericRow.of(7, BinaryString.fromString("east"), null)))
+                .isTrue();
+        assertThat(predicate.test(GenericRow.of(8, BinaryString.fromString("east"), null)))
+                .isFalse();
+        assertThat(predicate.test(GenericRow.of(7, BinaryString.fromString("west"), null)))
+                .isFalse();
         assertThat(constraint.getDomains().get()).hasSize(4);
 
         domains.put(
                 new FlussColumnHandle("category", 2),
                 Domain.multipleValues(INTEGER, Arrays.asList(7L, 8L)));
-        assertThat(
-                        FlussPartitionPruner.extractPartitionSpec(
-                                table, TupleDomain.withColumnDomains(domains)))
-                .contains(new PartitionSpec(Collections.singletonMap("Region", "east")));
+        Predicate in =
+                FlussPartitionPruner.extractPartitionPredicate(
+                                table, TupleDomain.withColumnDomains(domains))
+                        .get();
+        assertThat(in.test(GenericRow.of(8, BinaryString.fromString("east"), null))).isTrue();
+        assertThat(in.test(GenericRow.of(9, BinaryString.fromString("east"), null))).isFalse();
     }
 
     @Test
@@ -188,7 +212,7 @@ final class FlussPartitionPrunerTest {
                         new FlussColumnHandle("P", 1),
                         new FlussColumnHandle("p", 0))) {
             assertThat(
-                            FlussPartitionPruner.extractPartitionSpec(
+                            FlussPartitionPruner.extractPartitionPredicate(
                                     table,
                                     TupleDomain.withColumnDomains(
                                             Collections.singletonMap(
@@ -202,7 +226,7 @@ final class FlussPartitionPrunerTest {
     @Test
     void testUnconstrainedAndNonPartitionedTables() {
         assertThat(
-                        FlussPartitionPruner.extractPartitionSpec(
+                        FlussPartitionPruner.extractPartitionPredicate(
                                 partitionedTable(DataTypes.STRING()), TupleDomain.all()))
                 .isEmpty();
         TableInfo table =
@@ -212,7 +236,7 @@ final class FlussPartitionPrunerTest {
                                 .distributedBy(1, "id")
                                 .build());
         assertThat(
-                        FlussPartitionPruner.extractPartitionSpec(
+                        FlussPartitionPruner.extractPartitionPredicate(
                                 table,
                                 TupleDomain.withColumnDomains(
                                         Collections.singletonMap(
@@ -225,14 +249,14 @@ final class FlussPartitionPrunerTest {
     void testNoneMustBeHandledBeforePartitionDiscovery() {
         assertThatThrownBy(
                         () ->
-                                FlussPartitionPruner.extractPartitionSpec(
+                                FlussPartitionPruner.extractPartitionPredicate(
                                         partitionedTable(DataTypes.STRING()), TupleDomain.none()))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("none");
     }
 
-    private static Optional<PartitionSpec> extractValue(DataType type, Domain domain) {
-        return FlussPartitionPruner.extractPartitionSpec(
+    private static Optional<Predicate> extractValue(DataType type, Domain domain) {
+        return FlussPartitionPruner.extractPartitionPredicate(
                 partitionedTable(type),
                 TupleDomain.withColumnDomains(
                         Collections.singletonMap(new FlussColumnHandle("p", 1), domain)));
