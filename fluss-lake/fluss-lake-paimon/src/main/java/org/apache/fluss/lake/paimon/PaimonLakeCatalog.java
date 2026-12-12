@@ -403,6 +403,18 @@ public class PaimonLakeCatalog implements LakeCatalog {
         }
         // Paimon requires a table identifier without an explicit branch when creating a table.
         paimonPath = toPaimon(tablePath);
+        if (context.getCurrentLakeSnapshotId().isPresent()) {
+            try {
+                validateExistingTable(tablePath, paimonPath, schema, context);
+            } catch (Catalog.TableNotExistException e) {
+                throw new InvalidAlterTableException(
+                        "Cannot recreate missing Paimon table "
+                                + paimonPath.getEscapedFullName()
+                                + " because Fluss already has a registered lake snapshot.",
+                        e);
+            }
+            return;
+        }
         try {
             // not ignore if table exists
             paimonCatalog.createTable(paimonPath, schema, false);
