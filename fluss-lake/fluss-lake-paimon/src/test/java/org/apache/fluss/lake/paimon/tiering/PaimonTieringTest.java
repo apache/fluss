@@ -362,6 +362,54 @@ class PaimonTieringTest {
     }
 
     @Test
+    void testConfiguredCommitCallbacksArePreserved() throws Exception {
+        TablePath tablePath = TablePath.of("paimon", "test_configured_commit_callbacks");
+        Map<String, String> paimonOptions = new HashMap<>();
+        paimonOptions.put(
+                CoreOptions.COMMIT_CALLBACKS.key(), TestingCommitCallback.class.getName());
+        paimonOptions.put(
+                CoreOptions.COMMIT_CALLBACK_PARAM
+                        .key()
+                        .replace("#", TestingCommitCallback.class.getName()),
+                TestingCommitCallback.PARAM);
+        createTable(tablePath, false, false, null, paimonOptions);
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(
+                                org.apache.fluss.metadata.Schema.newBuilder()
+                                        .column("c1", org.apache.fluss.types.DataTypes.INT())
+                                        .column("c2", org.apache.fluss.types.DataTypes.STRING())
+                                        .column("c3", org.apache.fluss.types.DataTypes.STRING())
+                                        .build())
+                        .distributedBy(1)
+                        .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
+                        .build();
+        TableInfo tableInfo =
+                TableInfo.of(tablePath, 0, 1, descriptor, DEFAULT_REMOTE_DATA_DIR, 1L, 1L);
+
+        TestingCommitCallback.reset();
+        long snapshotId;
+        try (LakeCommitter<PaimonWriteResult, PaimonCommittable> lakeCommitter =
+                createLakeCommitter(tablePath, tableInfo, new Configuration())) {
+            snapshotId =
+                    lakeCommitter
+                            .commit(
+                                    lakeCommitter.toCommittable(Collections.emptyList()),
+                                    new CommitContext(
+                                            Collections.singletonMap(
+                                                    FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY,
+                                                    "offsets-path"),
+                                            Collections.emptyMap()))
+                            .getCommittedSnapshotId();
+        }
+
+        // the callback configured on the Paimon table observes the tiered commit, and it is
+        // instantiated with the parameter configured for it
+        assertThat(TestingCommitCallback.committedSnapshotIds()).containsExactly(snapshotId);
+        assertThat(TestingCommitCallback.instanceParams()).contains(TestingCommitCallback.PARAM);
+    }
+
+    @Test
     void testUniqueCommitUsersAndBackwardCompatibleRecovery() throws Exception {
         TablePath tablePath = TablePath.of("paimon", "test_unique_commit_users");
         TableInfo tableInfo = createNonPartitionedLogTable(tablePath);
