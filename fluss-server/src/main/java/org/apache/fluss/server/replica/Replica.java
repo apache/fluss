@@ -1295,7 +1295,7 @@ public final class Replica {
                                                 + tableBucket);
                             }
                             appendInfo =
-                                    kv.appendDeduplicatingLog(
+                                    kv.appendDedupLog(
                                             memoryLogRecords,
                                             tableInfo,
                                             bucketCount == null

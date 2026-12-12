@@ -24,6 +24,7 @@ import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.record.ChangeType;
+import org.apache.fluss.record.ChangeTypeVector;
 import org.apache.fluss.record.DefaultLogRecordBatch;
 import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.record.LogRecordBatch;
@@ -49,8 +50,9 @@ import java.util.Iterator;
 import java.util.Objects;
 
 /** Stages deduplication keys at their original Arrow WAL offsets under the tablet write lock. */
-final class ArrowDedupProcessor implements AutoCloseable {
+final class KvDedupWriteProcessor implements AutoCloseable {
     private static final BucketingFunction BUCKETING_FUNCTION = BucketingFunction.of(null);
+    private static final byte[] PLAIN_PRESENCE_MARKER = new byte[] {1};
 
     private final TableBucket tableBucket;
     private final LogTablet logTablet;
@@ -65,7 +67,7 @@ final class ArrowDedupProcessor implements AutoCloseable {
     private KeyEncoder bucketKeyEncoder;
     @Nullable private RowPartitionGetter partitionGetter;
 
-    ArrowDedupProcessor(
+    KvDedupWriteProcessor(
             TableBucket tableBucket,
             LogTablet logTablet,
             SchemaGetter schemaGetter,
@@ -143,7 +145,7 @@ final class ArrowDedupProcessor implements AutoCloseable {
                 kvValueLayout.hasValueTag()
                         ? Math.max(logTablet.localMaxTimestamp(), clock.milliseconds())
                         : 0L;
-        byte[] marker = KvTablet.encodePresenceMarker(kvValueLayout, commitTimestamp);
+        byte[] marker = encodePresenceMarker(kvValueLayout, commitTimestamp);
         byte[] changeTypes = new byte[batch.getRecordCount()];
         int retained = 0;
         try {
@@ -165,7 +167,7 @@ final class ArrowDedupProcessor implements AutoCloseable {
                             bucketKeyEncoder == keyEncoder ? bucketKey : encodeKey(keyEncoder, row);
                     KvPreWriteBuffer.Key key = stateAccessor.encodeKey(keyBytes, null);
                     if (stateAccessor.lookupLocal(key).isPresent()) {
-                        changeTypes[index] = ChangeType.DELETE.toByteValue();
+                        changeTypes[index] = ChangeTypeVector.SKIPPED_BYTE;
                     } else {
                         stateAccessor.insert(key, marker, startOffset + index);
                         changeTypes[index] = ChangeType.APPEND_ONLY.toByteValue();
@@ -196,6 +198,17 @@ final class ArrowDedupProcessor implements AutoCloseable {
             readContext.close();
             readContext = null;
         }
+    }
+
+    static byte[] encodePresenceMarker(KvValueLayout layout, long timestamp) {
+        if (!layout.hasValueTag()) {
+            return PLAIN_PRESENCE_MARKER;
+        }
+        int bodyOffset = layout.valueBodyOffset();
+        byte[] marker = new byte[bodyOffset + PLAIN_PRESENCE_MARKER.length];
+        marker[bodyOffset] = PLAIN_PRESENCE_MARKER[0];
+        layout.writeValueTag(marker, timestamp);
+        return marker;
     }
 
     private static byte[] encodeKey(KeyEncoder encoder, InternalRow row) {

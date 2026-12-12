@@ -83,7 +83,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** End-to-end first-write filtering through the public append interface. */
-class DeduplicatingLogTableITCase extends ClientToServerITCaseBase {
+class DedupLogTableITCase extends ClientToServerITCaseBase {
     private final TestTableNames tableNames = new TestTableNames();
 
     @Test
@@ -97,6 +97,7 @@ class DeduplicatingLogTableITCase extends ClientToServerITCaseBase {
                         .column("payload", DataTypes.STRING())
                         .build();
         TableBucket bucket = new TableBucket(createDedupTable(path, schema, "id", 1), 0);
+        FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(bucket);
         AtomicBoolean lost = new AtomicBoolean();
         AtomicInteger stopped = new AtomicInteger(-1);
         RpcClient transport =
@@ -263,7 +264,7 @@ class DeduplicatingLogTableITCase extends ClientToServerITCaseBase {
     }
 
     @Test
-    void testNullableDeduplicationKeys() throws Exception {
+    void testNullableDedupKeys() throws Exception {
         TablePath path = tableNames.tablePath("dedup_nullable", "events");
         Schema schema =
                 Schema.newBuilder()
@@ -553,7 +554,7 @@ class DeduplicatingLogTableITCase extends ClientToServerITCaseBase {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void testBucketKeyCanEqualOrBeSubsetOfDeduplicationKey(boolean subset) throws Exception {
+    void testBucketKeyCanEqualOrBeSubsetOfDedupKey(boolean subset) throws Exception {
         TablePath path = tableNames.tablePath("dedup_scope", "bucket_keys_" + subset);
         Schema schema =
                 Schema.newBuilder()

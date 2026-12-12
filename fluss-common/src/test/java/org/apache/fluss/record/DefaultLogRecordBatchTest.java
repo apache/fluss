@@ -17,6 +17,7 @@
 
 package org.apache.fluss.record;
 
+import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.memory.UnmanagedPagedOutputView;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.Schema;
@@ -36,6 +37,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
+import java.util.NoSuchElementException;
 
 import static org.apache.fluss.compression.ArrowCompressionInfo.DEFAULT_COMPRESSION;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V0;
@@ -55,7 +57,7 @@ public class DefaultLogRecordBatchTest extends LogTestBase {
     @Test
     void testChangeTypeVectorRejectsInvalidBatchLayout() throws Exception {
         byte magic = LOG_MAGIC_VALUE_V2;
-        byte[] vector = {ChangeType.APPEND_ONLY.toByteValue(), ChangeType.DELETE.toByteValue()};
+        byte[] vector = {ChangeType.APPEND_ONLY.toByteValue(), ChangeTypeVector.SKIPPED_BYTE};
         MemoryLogRecords records = arrowBatch(magic, 2);
         records.getMemorySegment().putInt(records.getPosition() + lastOffsetDeltaOffset(magic), 0);
         assertThatThrownBy(
@@ -83,15 +85,17 @@ public class DefaultLogRecordBatchTest extends LogTestBase {
         MemoryLogRecords source =
                 magic == LOG_MAGIC_VALUE_V1
                         ? LogRecordBatchStatisticsTestUtils.createLogRecordsWithStatistics(
-                                TestData.DATA1.subList(0, 2),
+                                TestData.DATA1.subList(0, 3),
                                 TestData.DATA1_ROW_TYPE,
                                 0L,
                                 TestData.DEFAULT_SCHEMA_ID,
                                 true)
-                        : arrowBatch(magic, 2);
+                        : arrowBatch(magic, 3);
         DefaultLogRecordBatch original = (DefaultLogRecordBatch) source.batchIterator().next();
         byte[] changeTypes = {
-            ChangeType.APPEND_ONLY.toByteValue(), ChangeType.DELETE.toByteValue()
+            ChangeTypeVector.SKIPPED_BYTE,
+            ChangeType.APPEND_ONLY.toByteValue(),
+            ChangeTypeVector.SKIPPED_BYTE
         };
         DefaultLogRecordBatch batch =
                 (DefaultLogRecordBatch)
@@ -110,10 +114,21 @@ public class DefaultLogRecordBatchTest extends LogTestBase {
                                 TestData.DEFAULT_SCHEMA_ID,
                                 TestData.TEST_SCHEMA_GETTER);
                 CloseableIterator<LogRecord> records = batch.records(context)) {
-            assertThat(records.next().getChangeType()).isEqualTo(ChangeType.APPEND_ONLY);
-            assertThat(records.next().getChangeType()).isEqualTo(ChangeType.DELETE);
+            LogRecord record = records.next();
+            assertThat(record.getChangeType()).isEqualTo(ChangeType.APPEND_ONLY);
+            assertThat(record.logOffset()).isEqualTo(batch.baseLogOffset() + 1);
             assertThat(records.hasNext()).isFalse();
+            assertThatThrownBy(records::next).isInstanceOf(NoSuchElementException.class);
         }
+    }
+
+    @Test
+    void testSkippedSlotIsNotAChangeType() {
+        byte[] bytes = {ChangeTypeVector.SKIPPED_BYTE};
+        ChangeTypeVector vector = new ChangeTypeVector(MemorySegment.wrap(bytes), 0, 1);
+        assertThat(vector.toString()).isEqualTo("[SKIPPED]");
+        assertThatThrownBy(() -> ChangeType.fromByteValue(ChangeTypeVector.SKIPPED_BYTE))
+                .isInstanceOf(UnsupportedOperationException.class);
     }
 
     private static MemoryLogRecords arrowBatch(byte magic, int count) throws Exception {

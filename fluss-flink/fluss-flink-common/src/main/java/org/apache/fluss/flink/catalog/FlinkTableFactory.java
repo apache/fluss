@@ -224,8 +224,8 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
 
         RowType rowType = (RowType) context.getPhysicalRowDataType().getLogicalType();
 
-        boolean deduplicating = toFlussTableConfig(tableOptions).hasDedupKeys();
-        if (deduplicating && tableOptions.get(FlinkConnectorOptions.SINK_IGNORE_DELETE)) {
+        boolean dedup = toFlussTableConfig(tableOptions).hasDedupKeys();
+        if (dedup && tableOptions.get(FlinkConnectorOptions.SINK_IGNORE_DELETE)) {
             throw new ValidationException(
                     "Deduplicating log tables require insert-only input; sink.ignore-delete is unsupported.");
         }
@@ -252,7 +252,7 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
                 tableOptions.get(toFlinkOption(ConfigOptions.TABLE_MERGE_ENGINE)),
                 tableOptions.get(toFlinkOption(TABLE_DATALAKE_FORMAT)),
                 tableOptions.get(FlinkConnectorOptions.SINK_IGNORE_DELETE),
-                deduplicating,
+                dedup,
                 tableOptions.get(toFlinkOption(TABLE_DELETE_BEHAVIOR)),
                 tableOptions.get(FlinkConnectorOptions.BUCKET_NUMBER),
                 getBucketKeys(tableOptions),

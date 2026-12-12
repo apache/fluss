@@ -434,7 +434,7 @@ class TableDescriptorTest {
 
     @Test
     void testDescriptorRoundTripPreservesNullableDedupKeysWithoutPrimaryKey() throws Exception {
-        TableDescriptor descriptor = deduplicatingTable("tenant, id").build();
+        TableDescriptor descriptor = dedupTable("tenant, id").build();
         TableDescriptor restored = TableDescriptor.fromJsonBytes(descriptor.toJsonBytes());
 
         assertThat(restored).isEqualTo(descriptor);
@@ -452,8 +452,8 @@ class TableDescriptorTest {
     }
 
     @Test
-    void testRejectsInvalidDeduplicationKeys() {
-        assertThatThrownBy(() -> deduplicatingTable("missing").build())
+    void testRejectsInvalidDedupKeys() {
+        assertThatThrownBy(() -> dedupTable("missing").build())
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("missing");
         assertThatThrownBy(
@@ -467,9 +467,9 @@ class TableDescriptorTest {
     }
 
     @Test
-    void testDefaultRoutingUsesNonPartitionDeduplicationColumns() {
+    void testDefaultRoutingUsesNonPartitionDedupColumns() {
         TableDescriptor descriptor =
-                deduplicatingTable("dt, tenant, id").partitionedBy("dt").distributedBy(8).build();
+                dedupTable("dt, tenant, id").partitionedBy("dt").distributedBy(8).build();
 
         assertThat(descriptor.hasPrimaryKey()).isFalse();
         assertThat(descriptor.isDefaultBucketKey()).isTrue();
@@ -486,7 +486,7 @@ class TableDescriptorTest {
     @Test
     void testAllowsBucketKeySubsetButRejectsUnrelatedRouting() {
         assertThat(
-                        deduplicatingTable("dt, tenant, id")
+                        dedupTable("dt, tenant, id")
                                 .partitionedBy("dt")
                                 .distributedBy(8, "tenant")
                                 .build()
@@ -494,7 +494,7 @@ class TableDescriptorTest {
                 .containsExactly("tenant");
         assertThatThrownBy(
                         () ->
-                                deduplicatingTable("dt, tenant, id")
+                                dedupTable("dt, tenant, id")
                                         .partitionedBy("dt")
                                         .distributedBy(8, "payload")
                                         .build())
@@ -503,16 +503,16 @@ class TableDescriptorTest {
     }
 
     @Test
-    void testPartitionColumnsMustBelongToDeduplicationKey() {
-        assertThatThrownBy(() -> deduplicatingTable("id").partitionedBy("dt").build())
+    void testPartitionColumnsMustBelongToDedupKey() {
+        assertThatThrownBy(() -> dedupTable("id").partitionedBy("dt").build())
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Partition");
-        assertThatThrownBy(() -> deduplicatingTable("dt").partitionedBy("dt").build())
+        assertThatThrownBy(() -> dedupTable("dt").partitionedBy("dt").build())
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("non-partition");
     }
 
-    private static TableDescriptor.Builder deduplicatingTable(String keys) {
+    private static TableDescriptor.Builder dedupTable(String keys) {
         return TableDescriptor.builder()
                 .schema(schemaBuilder().build())
                 .property(ConfigOptions.TABLE_DEDUP_KEYS, keys);

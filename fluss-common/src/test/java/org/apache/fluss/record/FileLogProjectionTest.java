@@ -81,7 +81,7 @@ class FileLogProjectionTest {
     }
 
     @Test
-    void testDeduplicatedArrowBatchPreservesSlotsThroughProjection() throws Exception {
+    void testDedupArrowBatchPreservesSlotsThroughProjection() throws Exception {
         int schemaId = 2;
         int[] columns = {0, 2};
         RowType rowType = TestData.DATA2_ROW_TYPE;
@@ -98,17 +98,13 @@ class FileLogProjectionTest {
                                         true)
                                 .batchIterator()
                                 .next();
-        ChangeType[] types = {
-            ChangeType.DELETE,
-            ChangeType.APPEND_ONLY,
-            ChangeType.DELETE,
-            ChangeType.APPEND_ONLY,
-            ChangeType.DELETE
+        byte[] vector = {
+            ChangeTypeVector.SKIPPED_BYTE,
+            ChangeType.APPEND_ONLY.toByteValue(),
+            ChangeTypeVector.SKIPPED_BYTE,
+            ChangeType.APPEND_ONLY.toByteValue(),
+            ChangeTypeVector.SKIPPED_BYTE
         };
-        byte[] vector = new byte[types.length];
-        for (int i = 0; i < types.length; i++) {
-            vector[i] = types[i].toByteValue();
-        }
         try (FileLogRecords file = FileLogRecords.open(new File(tempDir, "deduplicated.log"));
                 LogRecordReadContext fileContext =
                         LogRecordReadContext.createReadContext(
@@ -144,9 +140,10 @@ class FileLogProjectionTest {
                 assertThat(batch.nextLogOffset()).isEqualTo(105L);
                 try (CloseableIterator<LogRecord> records =
                         batch.records(batch == stored ? fileContext : readContext)) {
-                    for (int i = 0; i < types.length; i++) {
+                    for (int i : new int[] {1, 3}) {
+                        assertThat(records.hasNext()).isTrue();
                         LogRecord record = records.next();
-                        assertThat(record.getChangeType()).isEqualTo(types[i]);
+                        assertThat(record.getChangeType()).isEqualTo(ChangeType.APPEND_ONLY);
                         assertThat(record.logOffset()).isEqualTo(100L + i);
                         assertThat(record.getRow().getInt(0)).isEqualTo(i + 1);
                     }

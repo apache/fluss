@@ -79,7 +79,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Deduplication keys survive remote log expiration and snapshot-based failover. */
-class DeduplicationRetentionAndTtlITCase {
+class DedupRetentionAndTtlITCase {
     private final TestTableNames tableNames = new TestTableNames();
     private static final ManualClock CLOCK = new ManualClock(System.currentTimeMillis());
 
@@ -403,7 +403,7 @@ class DeduplicationRetentionAndTtlITCase {
             Table table, TableBucket bucket, long start, long end) throws Exception {
         try (LogScanner scanner = table.newScan().createLogScanner()) {
             scanner.subscribe(0, start);
-            return DeduplicatingLogTableITCase.pollThrough(scanner, bucket, end).stream()
+            return DedupLogTableITCase.pollThrough(scanner, bucket, end).stream()
                     .map(LogRecord::getRow)
                     .collect(Collectors.toList());
         }

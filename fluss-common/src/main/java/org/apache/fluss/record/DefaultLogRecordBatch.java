@@ -498,14 +498,8 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
             plan.clear();
             throw new IllegalArgumentException(ARROW_ROW_COUNT_MISMATCH);
         }
-        return new ArrowLogRecordIterator(plan, reader, commitTimestamp(), plan.createOutputRow()) {
-            @Override
-            protected ChangeType getChangeType(int rowId) {
-                return changeTypes == null
-                        ? ChangeType.APPEND_ONLY
-                        : changeTypes.getChangeType(rowId);
-            }
-        };
+        return new ArrowLogRecordIterator(
+                plan, reader, commitTimestamp(), plan.createOutputRow(), changeTypes);
     }
 
     /** Returns whether the batch uses append-only encoding. */
@@ -515,39 +509,55 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
     }
 
     /** The basic implementation for Arrow log record iterator. */
-    private abstract class ArrowLogRecordIterator extends LogRecordIterator {
+    private final class ArrowLogRecordIterator extends LogRecordIterator {
         private final ArrowReadPlan plan;
         private final ArrowReader reader;
         private final long timestamp;
         private int rowId = 0;
         @Nullable private final ProjectedRow outputProjection;
+        @Nullable private final ChangeTypeVector changeTypes;
 
         private ArrowLogRecordIterator(
                 ArrowReadPlan plan,
                 ArrowReader reader,
                 long timestamp,
-                @Nullable ProjectedRow outputProjection) {
+                @Nullable ProjectedRow outputProjection,
+                @Nullable ChangeTypeVector changeTypes) {
             this.plan = plan;
             this.reader = reader;
             this.timestamp = timestamp;
             this.outputProjection = outputProjection;
+            this.changeTypes = changeTypes;
         }
 
-        protected abstract ChangeType getChangeType(int rowId);
+        private void advanceToNextValidRow() {
+            while (rowId < reader.getRowCount()
+                    && changeTypes != null
+                    && changeTypes.isSkipped(rowId)) {
+                rowId++;
+            }
+        }
 
         @Override
         public boolean hasNext() {
+            advanceToNextValidRow();
             return rowId < reader.getRowCount();
         }
 
         @Override
         protected LogRecord readNext(long baseOffset) {
+            advanceToNextValidRow();
+            if (rowId >= reader.getRowCount()) {
+                throw new NoSuchElementException();
+            }
             ColumnarRow originalRow = reader.read(rowId);
             LogRecord record =
                     new GenericRecord(
                             baseOffset + rowId,
                             timestamp,
-                            getChangeType(rowId),
+                            changeTypes == null
+                                    ? ChangeType.APPEND_ONLY
+                                    : changeTypes.getChangeType(rowId),
                             outputProjection == null
                                     ? originalRow
                                     : outputProjection.replaceRow(originalRow));

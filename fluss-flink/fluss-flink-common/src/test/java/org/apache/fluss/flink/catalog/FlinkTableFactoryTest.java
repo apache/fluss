@@ -106,7 +106,7 @@ abstract class FlinkTableFactoryTest {
             ObjectIdentifier.of("default", "default", "t1$stream");
 
     @Test
-    void testDeduplicatingLogSinkIsInsertOnly() {
+    void testDedupLogSinkIsInsertOnly() {
         ResolvedSchema schema =
                 ResolvedSchema.of(Column.physical("id", DataTypes.BIGINT().notNull()));
         Map<String, String> options = getBasicOptions();
@@ -123,7 +123,7 @@ abstract class FlinkTableFactoryTest {
     }
 
     @Test
-    void testDeduplicatingLogDisablesCountAndLimitPushdown() throws Exception {
+    void testDedupLogDisablesCountAndLimitPushdown() throws Exception {
         ClassLoader plannerLoader =
                 TableEnvironmentImpl.create(EnvironmentSettings.inBatchMode())
                         .getPlanner()
@@ -153,19 +153,19 @@ abstract class FlinkTableFactoryTest {
         Map<String, String> options = getBasicOptions();
         options.put(BOOTSTRAP_SERVERS.key(), "");
         options.put(ConfigOptions.TABLE_DEDUP_KEYS.key(), "id");
-        FlinkTableSource deduplicating =
+        FlinkTableSource dedup =
                 (FlinkTableSource)
                         createTableSource(
                                 OBJECT_IDENTIFIER, schema, options, Collections.emptyMap(), batch);
         assertThat(
-                        deduplicating.applyAggregates(
+                        dedup.applyAggregates(
                                 Collections.emptyList(),
                                 Collections.singletonList(aggregate),
                                 DataTypes.ROW(DataTypes.BIGINT())))
                 .isFalse();
-        deduplicating.applyLimit(1);
+        dedup.applyLimit(1);
         // Limit pushdown is skipped, so Flink uses the regular FlinkSource + Limit operator.
-        assertThat(deduplicating.getScanRuntimeProvider(null)).isInstanceOf(SourceProvider.class);
+        assertThat(dedup.getScanRuntimeProvider(null)).isInstanceOf(SourceProvider.class);
     }
 
     @Test

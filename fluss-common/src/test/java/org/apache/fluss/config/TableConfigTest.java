@@ -118,7 +118,7 @@ class TableConfigTest {
     }
 
     @Test
-    void testDeduplicationTtlUsesKvStateRetention() {
+    void testDedupTtlUsesKvStateRetention() {
         Configuration conf = new Configuration();
         TableConfig tableConfig = new TableConfig(conf);
         assertThat(tableConfig.getDedupTTL()).isEmpty();

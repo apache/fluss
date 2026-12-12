@@ -34,11 +34,11 @@ import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.rpc.entity.LookupResultForBucket;
-import org.apache.fluss.rpc.entity.ProduceLogResultForBucket;
 import org.apache.fluss.rpc.messages.CommitConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.CommitConsumerOffsetsResponse;
 import org.apache.fluss.rpc.messages.DeleteConsumerOffsetsRequest;
@@ -51,8 +51,9 @@ import org.apache.fluss.rpc.messages.NotifyLakeTableOffsetRequest;
 import org.apache.fluss.rpc.messages.NotifyLakeTableOffsetResponse;
 import org.apache.fluss.rpc.messages.PbCommitConsumerOffsetsResponseBucket;
 import org.apache.fluss.rpc.messages.PbFetchLogRespForBucket;
+import org.apache.fluss.rpc.messages.PbProduceLogRespForBucket;
+import org.apache.fluss.rpc.messages.ProduceLogRequest;
 import org.apache.fluss.rpc.netty.server.Session;
-import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.security.acl.FlussPrincipal;
@@ -88,12 +89,17 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
+import static org.apache.fluss.record.LogRecordBatch.CURRENT_LOG_MAGIC_VALUE;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_ID;
+import static org.apache.fluss.record.TestData.DEFAULT_SCHEMA_ID;
 import static org.apache.fluss.server.coordinator.CoordinatorContext.INITIAL_COORDINATOR_EPOCH;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getNotifyLakeTableOffset;
 import static org.apache.fluss.server.zk.data.LeaderAndIsr.INITIAL_BUCKET_EPOCH;
 import static org.apache.fluss.server.zk.data.LeaderAndIsr.INITIAL_LEADER_EPOCH;
+import static org.apache.fluss.testutils.DataTestUtils.createRecordsWithoutBaseLogOffset;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -434,34 +440,12 @@ class TabletServiceTest extends ReplicaTestBase {
     }
 
     @Test
-    void testDeduplicatingLogTableReadVersionGates() throws Exception {
+    void testDedupLogTableReadVersionGates() throws Exception {
         TablePath path = TablePath.of("test_db", "dedup_read_versions");
         Schema schema = Schema.newBuilder().column("id", DataTypes.INT()).build();
-        long tableId =
-                registerTableInZkClient(
-                        path,
-                        schema,
-                        150008L,
-                        Collections.emptyList(),
-                        Collections.singletonMap(ConfigOptions.TABLE_DEDUP_KEYS.key(), "id"));
-        TableBucket bucket = new TableBucket(tableId, 0);
+        long tableId = 150008L;
         int followerId = TABLET_SERVER_ID + 1;
-        List<Integer> replicas = Arrays.asList(TABLET_SERVER_ID, followerId);
-        makeLeaderAndFollower(
-                Collections.singletonList(
-                        new NotifyLeaderAndIsrData(
-                                PhysicalTablePath.of(path),
-                                bucket,
-                                replicas,
-                                new LeaderAndIsr(
-                                        TABLET_SERVER_ID,
-                                        INITIAL_LEADER_EPOCH,
-                                        replicas,
-                                        Collections.emptyList(),
-                                        INITIAL_COORDINATOR_EPOCH,
-                                        INITIAL_BUCKET_EPOCH),
-                                TEST_ROUTING_BUCKET_COUNT,
-                                0L)));
+        makeDedupLeader(path, schema, tableId, Arrays.asList(TABLET_SERVER_ID, followerId));
 
         TabletService service = createService();
         assertThat(fetchError(service, tableId, -1, (short) 1))
@@ -512,20 +496,76 @@ class TabletServiceTest extends ReplicaTestBase {
     }
 
     @Test
-    void testProduceLogBackpressureTranslation() {
-        ProduceLogResultForBucket backpressure =
-                new ProduceLogResultForBucket(
-                        SOURCE_BUCKET, new ApiError(Errors.STORAGE_BACKPRESSURE_EXCEPTION, "busy"));
-        assertThat(
-                        TabletService.translateProduceLogResults(
-                                Collections.singletonList(backpressure), (short) 1))
-                .containsExactly(
-                        new ProduceLogResultForBucket(
-                                SOURCE_BUCKET, new ApiError(Errors.KV_STORAGE_EXCEPTION, "busy")));
-        assertThat(
-                        TabletService.translateProduceLogResults(
-                                Collections.singletonList(backpressure), (short) 2))
-                .containsExactly(backpressure);
+    void testProduceLogBackpressureTranslation() throws Exception {
+        conf.set(ConfigOptions.KV_WRITE_BUFFER_SIZE, MemorySize.parse("1kb"));
+        long tableId = 150009L;
+        Schema schema = Schema.newBuilder().column("id", DataTypes.INT()).build();
+        makeDedupLeader(
+                TablePath.of("test_db", "dedup_produce_backpressure"),
+                schema,
+                tableId,
+                Collections.singletonList(TABLET_SERVER_ID));
+        MemoryLogRecords batch =
+                createRecordsWithoutBaseLogOffset(
+                        schema.getRowType(),
+                        DEFAULT_SCHEMA_ID,
+                        0L,
+                        0L,
+                        CURRENT_LOG_MAGIC_VALUE,
+                        IntStream.range(0, 64 * 1024)
+                                .mapToObj(id -> new Object[] {id})
+                                .collect(Collectors.toList()),
+                        LogFormat.ARROW,
+                        true);
+        assertThat(batch.sizeInBytes()).isGreaterThan(1024);
+        byte[] records = new byte[batch.sizeInBytes()];
+        batch.getMemorySegment().get(batch.getPosition(), records);
+        TabletService service = createService();
+        for (short version : new short[] {1, 2}) {
+            service.setCurrentSession(
+                    new Session(
+                            version,
+                            "CLIENT",
+                            false,
+                            InetAddress.getLoopbackAddress(),
+                            FlussPrincipal.ANONYMOUS));
+            ProduceLogRequest request =
+                    new ProduceLogRequest().setTableId(tableId).setAcks(1).setTimeoutMs(1000);
+            request.addBucketsReq().setBucketId(0).setRecords(records);
+            PbProduceLogRespForBucket result =
+                    service.produceLog(request).get(10, TimeUnit.SECONDS).getBucketsRespAt(0);
+            assertThat(Errors.forCode(result.getErrorCode()))
+                    .isEqualTo(
+                            version == 1
+                                    ? Errors.KV_STORAGE_EXCEPTION
+                                    : Errors.STORAGE_BACKPRESSURE_EXCEPTION);
+            assertThat(result.getErrorMessage()).contains("Retry after backoff");
+        }
+    }
+
+    private void makeDedupLeader(
+            TablePath path, Schema schema, long tableId, List<Integer> replicas) throws Exception {
+        registerTableInZkClient(
+                path,
+                schema,
+                tableId,
+                Collections.emptyList(),
+                Collections.singletonMap(ConfigOptions.TABLE_DEDUP_KEYS.key(), "id"));
+        makeLeaderAndFollower(
+                Collections.singletonList(
+                        new NotifyLeaderAndIsrData(
+                                PhysicalTablePath.of(path),
+                                new TableBucket(tableId, 0),
+                                replicas,
+                                new LeaderAndIsr(
+                                        TABLET_SERVER_ID,
+                                        INITIAL_LEADER_EPOCH,
+                                        replicas,
+                                        Collections.emptyList(),
+                                        INITIAL_COORDINATOR_EPOCH,
+                                        INITIAL_BUCKET_EPOCH),
+                                TEST_ROUTING_BUCKET_COUNT,
+                                0L)));
     }
 
     private TabletService createService() throws Exception {

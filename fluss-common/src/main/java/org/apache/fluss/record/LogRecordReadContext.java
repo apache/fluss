@@ -86,7 +86,6 @@ public class LogRecordReadContext
     // importing unshaded Arrow classes in this module (they are provided-scope)
     @Nullable private volatile AutoCloseable unshadedBufferAllocator;
     private final boolean projectionPushDowned;
-    private final boolean deduplicating;
     private final SchemaGetter schemaGetter;
     private final ConcurrentHashMap<Integer, ArrowReadPlan> arrowReadPlans =
             new ConcurrentHashMap<>();
@@ -161,8 +160,7 @@ public class LogRecordReadContext
                     target,
                     projectionPushDowned,
                     schemaGetter,
-                    allocationManagerFactory,
-                    tableInfo.hasDedupKeys());
+                    allocationManagerFactory);
         } else if (logFormat == LogFormat.INDEXED) {
             return createIndexedReadContext(tableInfo.getTableId(), target, schemaGetter);
         } else if (logFormat == LogFormat.COMPACTED) {
@@ -194,8 +192,7 @@ public class LogRecordReadContext
                 new ReadTarget(tableInfo.getSchemaId(), rowType, fields, LogFormat.ARROW),
                 bufferAllocator,
                 false,
-                schemaGetter,
-                tableInfo.hasDedupKeys());
+                schemaGetter);
     }
 
     private static LogRecordReadContext createArrowReadContext(
@@ -203,33 +200,26 @@ public class LogRecordReadContext
             @Nullable ReadTarget target,
             boolean projectionPushDowned,
             SchemaGetter schemaGetter,
-            @Nullable AllocationManager.Factory allocationManagerFactory,
-            boolean deduplicating) {
+            @Nullable AllocationManager.Factory allocationManagerFactory) {
         // TODO: use a more reasonable memory limit
         // When allocationManagerFactory is null, the RootAllocator falls back to Arrow's default
         // Netty-based allocator, so the context owns nothing beyond the allocator it closes.
         BufferAllocator allocator =
                 BufferAllocatorUtil.createBufferAllocator(allocationManagerFactory);
         return new LogRecordReadContext(
-                tableId,
-                LogFormat.ARROW,
-                target,
-                allocator,
-                projectionPushDowned,
-                schemaGetter,
-                deduplicating);
+                tableId, LogFormat.ARROW, target, allocator, projectionPushDowned, schemaGetter);
     }
 
     private static LogRecordReadContext createIndexedReadContext(
             long tableId, @Nullable ReadTarget target, SchemaGetter schemaGetter) {
         return new LogRecordReadContext(
-                tableId, LogFormat.INDEXED, target, null, false, schemaGetter, false);
+                tableId, LogFormat.INDEXED, target, null, false, schemaGetter);
     }
 
     private static LogRecordReadContext createCompactedRowReadContext(
             long tableId, @Nullable ReadTarget target, @Nullable SchemaGetter schemaGetter) {
         return new LogRecordReadContext(
-                tableId, LogFormat.COMPACTED, target, null, false, schemaGetter, false);
+                tableId, LogFormat.COMPACTED, target, null, false, schemaGetter);
     }
 
     // -------------------------------------------------------------------------
@@ -250,7 +240,7 @@ public class LogRecordReadContext
             RowType rowType, int schemaId, SchemaGetter schemaGetter) {
         int[] selectedFields = IntStream.range(0, rowType.getFieldCount()).toArray();
         ReadTarget target = new ReadTarget(schemaId, rowType, selectedFields, LogFormat.ARROW);
-        return createArrowReadContext(-1L, target, false, schemaGetter, null, false);
+        return createArrowReadContext(-1L, target, false, schemaGetter, null);
     }
 
     @VisibleForTesting
@@ -270,7 +260,7 @@ public class LogRecordReadContext
                         : null;
         ReadTarget target =
                 new ReadTarget(schemaId, rowType, selectedFields, LogFormat.ARROW, sourceFields);
-        return createArrowReadContext(-1L, target, projectionPushDowned, schemaGetter, null, false);
+        return createArrowReadContext(-1L, target, projectionPushDowned, schemaGetter, null);
     }
 
     /**
@@ -306,15 +296,13 @@ public class LogRecordReadContext
             @Nullable ReadTarget target,
             @Nullable BufferAllocator bufferAllocator,
             boolean projectionPushDowned,
-            SchemaGetter schemaGetter,
-            boolean deduplicating) {
+            SchemaGetter schemaGetter) {
         this.tableId = tableId;
         this.logFormat = logFormat;
         this.target = target;
         this.bufferAllocator = bufferAllocator;
         this.projectionPushDowned = projectionPushDowned;
         this.schemaGetter = schemaGetter;
-        this.deduplicating = deduplicating;
     }
 
     // -------------------------------------------------------------------------
@@ -364,12 +352,6 @@ public class LogRecordReadContext
     /** Whether the projection is push downed to the server side and the returned data is pruned. */
     public boolean isProjectionPushDowned() {
         return projectionPushDowned;
-    }
-
-    /** Returns whether this context reads a deduplicating log table. */
-    @Internal
-    public boolean isDeduplicating() {
-        return deduplicating;
     }
 
     /** Get the schema getter. */

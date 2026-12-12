@@ -25,6 +25,9 @@ import static org.apache.fluss.utils.Preconditions.checkArgument;
 /** An on-memory change type vector. */
 public class ChangeTypeVector implements ByteColumnVector {
 
+    /** Sentinel for a physical row slot that does not emit a log record. */
+    public static final byte SKIPPED_BYTE = (byte) -1;
+
     private final MemorySegment segment;
     private final int position;
     private final int recordCount;
@@ -48,6 +51,11 @@ public class ChangeTypeVector implements ByteColumnVector {
         return ChangeType.fromByteValue(getByte(i));
     }
 
+    /** Returns whether the i-th physical row slot is skipped. */
+    public boolean isSkipped(int i) {
+        return getByte(i) == SKIPPED_BYTE;
+    }
+
     public int sizeInBytes() {
         return recordCount;
     }
@@ -66,7 +74,7 @@ public class ChangeTypeVector implements ByteColumnVector {
             if (i > 0) {
                 builder.append(", ");
             }
-            builder.append(getChangeType(i));
+            builder.append(isSkipped(i) ? "SKIPPED" : getChangeType(i));
         }
         builder.append("]");
         return builder.toString();

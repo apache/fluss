@@ -399,11 +399,6 @@ public abstract class CompletedFetch {
                     if (records.hasNext()) {
                         LogRecord record = records.next();
                         if (record.logOffset() >= nextFetchOffset) {
-                            if (readContext.isDeduplicating()
-                                    && record.getChangeType() == ChangeType.DELETE) {
-                                nextFetchOffset = record.logOffset() + 1;
-                                continue;
-                            }
                             return record;
                         }
                         continue;

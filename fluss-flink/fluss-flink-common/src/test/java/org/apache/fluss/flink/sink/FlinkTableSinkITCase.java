@@ -149,7 +149,7 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
 
     @Test
     @MultiVersionTest
-    void testDeduplicatingLogTable() throws Exception {
+    void testDedupLogTable() throws Exception {
         String table = tableNames.tableName("dedup_events");
         tEnv.executeSql(
                 "create table "

@@ -77,7 +77,6 @@ import org.apache.fluss.utils.FileUtils;
 import org.apache.fluss.utils.IOUtils;
 import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.clock.SystemClock;
-import org.apache.fluss.utils.function.SupplierWithException;
 
 import io.github.fluss_contrib.rocksdb.AbstractCompactionFilter;
 import io.github.fluss_contrib.rocksdb.AbstractCompactionFilterFactory;
@@ -144,7 +143,6 @@ public final class KvTablet {
     private static final int MIN_KEYS_FOR_SNAPSHOT_LOOKUP = 16;
 
     private static final long ROW_COUNT_DISABLED = -1;
-    private static final byte[] PLAIN_PRESENCE_MARKER = new byte[] {1};
 
     // Retain recent historical KV state within this WAL offset distance of lake progress.
     // TODO: Consider time-based retention after lake coverage is confirmed.
@@ -170,7 +168,7 @@ public final class KvTablet {
     private final KvPreWriteBuffer kvPreWriteBuffer;
     private final KvStateAccessor kvStateAccessor;
     @Nullable private final KvWriteProcessor kvWriteProcessor;
-    @Nullable private final ArrowDedupProcessor arrowDedupProcessor;
+    @Nullable private final KvDedupWriteProcessor dedupWriteProcessor;
     private final TabletServerMetricGroup serverMetricGroup;
     private final KvFlushScheduler kvFlushScheduler;
     private final boolean closeFlushScheduler;
@@ -246,7 +244,7 @@ public final class KvTablet {
             Clock clock,
             boolean rowTtlEnabled,
             boolean skipUnchangedUpsert,
-            boolean deduplicating) {
+            boolean dedup) {
         this.keyLayout = keyLayout;
         this.physicalPath = physicalPath;
         this.tableBucket = tableBucket;
@@ -271,7 +269,7 @@ public final class KvTablet {
         this.rowTtlTimestampProvider = rowTtlTimestampProvider;
         this.rowTtlEnabled = rowTtlEnabled;
         this.kvWriteProcessor =
-                deduplicating
+                dedup
                         ? null
                         : new KvWriteProcessor(
                                 tableBucket,
@@ -290,9 +288,9 @@ public final class KvTablet {
                                 clock,
                                 skipUnchangedUpsert,
                                 keyLayout);
-        this.arrowDedupProcessor =
-                deduplicating
-                        ? new ArrowDedupProcessor(
+        this.dedupWriteProcessor =
+                dedup
+                        ? new KvDedupWriteProcessor(
                                 tableBucket,
                                 logTablet,
                                 schemaGetter,
@@ -307,7 +305,7 @@ public final class KvTablet {
         // Historical state only contains the WAL tail that has not been tiered to lake, so it
         // cannot maintain a table-level row count.
         this.rowCount =
-                deduplicating
+                dedup
                                 || historicalPartition
                                 || changelogImage == ChangelogImage.WAL
                                 || rowTtlEnabled
@@ -930,86 +928,70 @@ public final class KvTablet {
         if (kvWriteProcessor == null) {
             throw new InvalidTableException("Deduplicating log tables require ProduceLog.");
         }
-        List<SystemKvCodec.EncodedSystemRecord> encodedSystemRecords =
-                kvWriteProcessor.encodeSystemRecords(systemRecords);
-        long inputBytes = kvRecords.sizeInBytes();
-        for (SystemKvCodec.EncodedSystemRecord record : encodedSystemRecords) {
-            inputBytes += record.stateBytes();
-        }
-        return appendUnderKvLock(
-                inputBytes,
-                () ->
-                        kvWriteProcessor.putAsLeader(
-                                kvRecords,
-                                targetColumns,
-                                mergeMode,
-                                kvStateAccessor,
-                                originalPartitionName,
-                                historicalValueLookup,
-                                encodedSystemRecords));
-    }
-
-    /** Appends a log batch through the same KV admission and commit path as PutKv. */
-    public LogAppendInfo appendDeduplicatingLog(
-            MemoryLogRecords records, TableInfo tableInfo, int bucketCount) throws Exception {
-        if (arrowDedupProcessor == null) {
-            throw new InvalidTableException("Expected a deduplicating log tablet.");
-        }
-        return appendUnderKvLock(
-                records.sizeInBytes(),
-                () ->
-                        arrowDedupProcessor.append(
-                                records,
-                                tableInfo,
-                                bucketCount,
-                                physicalPath.getPartitionName(),
-                                kvStateAccessor));
-    }
-
-    static byte[] encodePresenceMarker(KvValueLayout layout, long timestamp) {
-        if (!layout.hasValueTag()) {
-            return PLAIN_PRESENCE_MARKER;
-        }
-        int bodyOffset = layout.valueBodyOffset();
-        byte[] marker = new byte[bodyOffset + PLAIN_PRESENCE_MARKER.length];
-        marker[bodyOffset] = PLAIN_PRESENCE_MARKER[0];
-        layout.writeValueTag(marker, timestamp);
-        return marker;
-    }
-
-    private LogAppendInfo appendUnderKvLock(
-            long inputBytes, SupplierWithException<LogAppendInfo, Exception> append)
-            throws Exception {
         return inWriteLock(
                 kvLock,
                 () -> {
-                    if (isClosed) {
-                        throw new KvStorageException(
-                                "KV tablet " + tableBucket + " is already closed.");
-                    }
                     rocksDBKv.checkIfRocksDBClosed();
-
-                    long pendingFlushBytesAfterWrite =
-                            kvPreWriteBuffer.pendingFlushBytes() + inputBytes;
-
-                    // Write-path admission gate: reject the request if accepting this batch would
-                    // push the buffered KV view beyond RocksDB's safe write budget.
-                    if (rocksDBKv.wouldExceedFlushBudget(pendingFlushBytesAfterWrite)) {
-                        requestFlushInternal(
-                                Math.max(requestedFlushOffset, logTablet.getHighWatermark()));
-                        throw new StorageBackpressureException(
-                                String.format(
-                                        "Write rejected for %s: flush budget exceeded "
-                                                + "(storage pressure or buffer size limit reached). "
-                                                + "Retry after backoff.",
-                                        tableBucket));
+                    List<SystemKvCodec.EncodedSystemRecord> encodedSystemRecords =
+                            kvWriteProcessor.encodeSystemRecords(systemRecords);
+                    long inputBytes = kvRecords.sizeInBytes();
+                    for (SystemKvCodec.EncodedSystemRecord record : encodedSystemRecords) {
+                        inputBytes += record.stateBytes();
                     }
-                    LogAppendInfo appendInfo = append.get();
+                    checkWriteAdmission(inputBytes);
+                    LogAppendInfo appendInfo =
+                            kvWriteProcessor.putAsLeader(
+                                    kvRecords,
+                                    targetColumns,
+                                    mergeMode,
+                                    kvStateAccessor,
+                                    originalPartitionName,
+                                    historicalValueLookup,
+                                    encodedSystemRecords);
                     if (!appendInfo.duplicated()) {
                         kvPreWriteBuffer.markWalBatchEnd(appendInfo.lastOffset() + 1);
                     }
                     return appendInfo;
                 });
+    }
+
+    /** Appends a log batch through the same KV admission and commit path as PutKv. */
+    public LogAppendInfo appendDedupLog(
+            MemoryLogRecords records, TableInfo tableInfo, int bucketCount) throws Exception {
+        if (dedupWriteProcessor == null) {
+            throw new InvalidTableException("Expected a deduplicating log tablet.");
+        }
+        return inWriteLock(
+                kvLock,
+                () -> {
+                    checkWriteAdmission(records.sizeInBytes());
+                    LogAppendInfo appendInfo =
+                            dedupWriteProcessor.append(
+                                    records,
+                                    tableInfo,
+                                    bucketCount,
+                                    physicalPath.getPartitionName(),
+                                    kvStateAccessor);
+                    if (!appendInfo.duplicated()) {
+                        kvPreWriteBuffer.markWalBatchEnd(appendInfo.lastOffset() + 1);
+                    }
+                    return appendInfo;
+                });
+    }
+
+    private void checkWriteAdmission(long inputBytes) {
+        if (isClosed) {
+            throw new KvStorageException("KV tablet " + tableBucket + " is already closed.");
+        }
+        rocksDBKv.checkIfRocksDBClosed();
+        if (rocksDBKv.wouldExceedFlushBudget(kvPreWriteBuffer.pendingFlushBytes() + inputBytes)) {
+            requestFlushInternal(Math.max(requestedFlushOffset, logTablet.getHighWatermark()));
+            throw new StorageBackpressureException(
+                    String.format(
+                            "Write rejected for %s: flush budget exceeded "
+                                    + "(storage pressure or buffer size limit reached). Retry after backoff.",
+                            tableBucket));
+        }
     }
 
     /** Reads a physical key from the own-write view, preserving pending deletes. */
@@ -1617,7 +1599,7 @@ public final class KvTablet {
             try {
                 // Close outside kvLock so active reads and async flushes can release leases.
                 IOUtils.closeAll(
-                        arrowDedupProcessor,
+                        dedupWriteProcessor,
                         closeFlushScheduler ? kvFlushScheduler : null,
                         rocksDBKv != null ? () -> rocksDBKv.close(closeMode) : null);
                 closeCompletion.complete(null);

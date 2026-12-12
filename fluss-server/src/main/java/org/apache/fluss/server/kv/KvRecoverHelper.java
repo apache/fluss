@@ -82,7 +82,7 @@ public class KvRecoverHelper {
     private Integer currentSchemaId;
     private RowType currentRowType;
     private TableInfo tableInfo;
-    private boolean isDeduplicating;
+    private boolean isDedup;
 
     private KeyEncoder keyEncoder;
     private final KvKeyLayout keyLayout;
@@ -291,8 +291,8 @@ public class KvRecoverHelper {
         }
         int dataFieldCount = currentRowType.getFieldCount();
         byte[] dedupMarker =
-                isDeduplicating
-                        ? KvTablet.encodePresenceMarker(
+                isDedup
+                        ? KvDedupWriteProcessor.encodePresenceMarker(
                                 kvTablet.getKvValueLayout(), logRecordBatch.commitTimestamp())
                         : null;
         try (CloseableIterator<LogRecord> logRecordIter = logRecordBatch.records(readContext)) {
@@ -315,10 +315,7 @@ public class KvRecoverHelper {
                         continue;
                     }
                 }
-                if (isDeduplicating) {
-                    if (changeType == ChangeType.DELETE) {
-                        continue;
-                    }
+                if (isDedup) {
                     if (changeType != ChangeType.APPEND_ONLY) {
                         throw new IllegalStateException(
                                 "Invalid change in deduplicating append log: " + changeType);
@@ -342,7 +339,7 @@ public class KvRecoverHelper {
                         key = keyLayout.encode(KvNamespace.DATA, key);
                     }
                     byte[] value = null;
-                    if (isDeduplicating) {
+                    if (isDedup) {
                         value = dedupMarker;
                     } else if (changeType != ChangeType.DELETE) {
                         // the log row format may not compatible with kv row format,
@@ -370,7 +367,7 @@ public class KvRecoverHelper {
     }
 
     private LogRecordReadContext createLogRecordReadContext() {
-        if (isDeduplicating) {
+        if (isDedup) {
             int[] dedupColumnIndexes =
                     tableInfo.getPhysicalDedupKeys().stream()
                             .mapToInt(tableInfo.getRowType()::getFieldIndex)
@@ -422,19 +419,17 @@ public class KvRecoverHelper {
         // todo, may need a cache,
         // but now, we get the schema from zk
         tableInfo = getTableInfo(recoverContext.zkClient, recoverContext.tablePath);
-        isDeduplicating = tableInfo.hasDedupKeys();
+        isDedup = tableInfo.hasDedupKeys();
         // todo: we need to check the schema's table id is equal to the
         // kv tablet's table id or not. If not equal, it means other table with same
         // table path has been created, so the kv tablet's table is consider to be
         // deleted. We can ignore the restore operation
         currentRowType =
-                isDeduplicating
-                        ? tableInfo.getRowType()
-                        : schemaGetter.getSchema(schemaId).getRowType();
+                isDedup ? tableInfo.getRowType() : schemaGetter.getSchema(schemaId).getRowType();
         currentSchemaId = schemaId;
 
         keyEncoder =
-                isDeduplicating
+                isDedup
                         ? KeyEncoder.ofDedupKeyEncoder(
                                 tableInfo.getRowType(), tableInfo.getPhysicalDedupKeys())
                         : KeyEncoder.ofPrimaryKeyEncoder(
@@ -451,7 +446,7 @@ public class KvRecoverHelper {
         } else {
             historicalPartitionGetter = null;
         }
-        if (!isDeduplicating) {
+        if (!isDedup) {
             DataType[] dataTypes = currentRowType.getChildren().toArray(new DataType[0]);
             rowEncoder = RowEncoder.create(kvFormat, dataTypes);
             currentFieldGetters = new InternalRow.FieldGetter[currentRowType.getFieldCount()];

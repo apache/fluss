@@ -39,6 +39,9 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.metrics.Gauge;
 import org.apache.fluss.metrics.MetricNames;
 import org.apache.fluss.metrics.registry.NOPMetricRegistry;
+import org.apache.fluss.record.ChangeType;
+import org.apache.fluss.record.ChangeTypeVector;
+import org.apache.fluss.record.DefaultLogRecordBatch;
 import org.apache.fluss.record.KvRecord;
 import org.apache.fluss.record.KvRecordBatch;
 import org.apache.fluss.record.KvRecordTestUtils;
@@ -209,7 +212,7 @@ final class KvManagerTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void testRecoverDeduplicatingArrowWal(boolean partitionedAndEvolved) throws Exception {
+    void testRecoverDedupArrowWal(boolean partitionedAndEvolved) throws Exception {
         Schema.Builder schemaBuilder = Schema.newBuilder();
         if (partitionedAndEvolved) {
             schemaBuilder.column("pt", DataTypes.STRING());
@@ -273,6 +276,8 @@ final class KvManagerTest {
                 partitionedAndEvolved
                         ? new Object[] {partitionName, "payload", 42}
                         : new Object[] {payload, null};
+        Object[] skippedRow = row.clone();
+        skippedRow[skippedRow.length - 1] = 43;
         MemoryLogRecords batch =
                 createRecordsWithoutBaseLogOffset(
                         sourceSchema.getRowType(),
@@ -280,11 +285,17 @@ final class KvManagerTest {
                         0L,
                         0L,
                         CURRENT_LOG_MAGIC_VALUE,
-                        Collections.singletonList(row),
+                        Arrays.asList(skippedRow, row),
                         LogFormat.ARROW,
                         true);
-        log.appendAsLeader(batch);
-        log.updateHighWatermark(1L);
+        log.appendAsLeader(
+                ((DefaultLogRecordBatch) batch.batchIterator().next())
+                        .withChangeTypeVector(
+                                new byte[] {
+                                    ChangeTypeVector.SKIPPED_BYTE,
+                                    ChangeType.APPEND_ONLY.toByteValue()
+                                }));
+        log.updateHighWatermark(2L);
         KvTablet tablet = kvManager.getOrCreateKv(physicalPath, bucket, log, table, getter, null);
         try (RemoteLogFetcher remoteFetcher =
                 new RemoteLogFetcher(null, bucket, log.getLogDir(), 1, 1)) {
@@ -314,10 +325,12 @@ final class KvManagerTest {
                                 null)
                         : GenericRow.of(payload, null);
         assertThat(tablet.getRocksDBKv().get(keyEncoder.encodeKey(targetRow))).isNotNull();
+        targetRow.setField(partitionedAndEvolved ? 2 : 1, 43);
+        assertThat(tablet.getRocksDBKv().get(keyEncoder.encodeKey(targetRow))).isNull();
     }
 
     @Test
-    void testDeduplicatingAppendGuards() throws Exception {
+    void testDedupAppendGuards() throws Exception {
         TablePath path = TablePath.of("db1", "dedup_append_guards");
         PhysicalTablePath physical = PhysicalTablePath.of(path);
         Schema schema = Schema.newBuilder().column("id", DataTypes.INT()).build();
@@ -366,16 +379,16 @@ final class KvManagerTest {
         MemoryLogRecords malformed = MemoryLogRecords.pointToBytes(bytes);
         malformed.batchIterator().next().ensureValid();
 
-        assertThatThrownBy(() -> tablet.appendDeduplicatingLog(malformed, table, 1))
+        assertThatThrownBy(() -> tablet.appendDedupLog(malformed, table, 1))
                 .isInstanceOf(InvalidTableException.class)
                 .hasMessage("ProduceLog batch lastOffsetDelta must match record count.");
         assertThat(log.localLogEndOffset()).isZero();
 
-        tablet.appendDeduplicatingLog(records, table, 1);
+        tablet.appendDedupLog(records, table, 1);
         long logEndOffset = log.localLogEndOffset();
         tablet.close();
 
-        assertThatThrownBy(() -> tablet.appendDeduplicatingLog(records, table, 1))
+        assertThatThrownBy(() -> tablet.appendDedupLog(records, table, 1))
                 .isInstanceOf(KvStorageException.class)
                 .hasMessage("KV tablet " + log.getTableBucket() + " is already closed.");
         assertThat(log.localLogEndOffset()).isEqualTo(logEndOffset);

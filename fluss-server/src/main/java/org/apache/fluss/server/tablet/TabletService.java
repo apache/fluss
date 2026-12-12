@@ -130,8 +130,6 @@ import org.apache.fluss.server.metadata.TabletServerMetadataCache;
 import org.apache.fluss.server.metadata.TabletServerMetadataProvider;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.replica.ReplicaManager;
-import org.apache.fluss.server.replica.ReplicaManager.HostedReplica;
-import org.apache.fluss.server.replica.ReplicaManager.OnlineReplica;
 import org.apache.fluss.server.tablet.consumer.group.ConsumerGroupManager;
 import org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetAndMetadata;
 import org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetTableConfig;
@@ -303,21 +301,18 @@ public final class TabletService extends RpcServiceBase
         }
 
         CompletableFuture<ProduceLogResponse> response = new CompletableFuture<>();
-        short apiVersion = currentSession().getApiVersion();
         UserContext userContext = new UserContext(currentSession().getPrincipal());
         Consumer<List<ProduceLogResultForBucket>> responseCallback =
                 results ->
                         response.complete(
-                                makeProduceLogResponse(
-                                        withRoutingErrors(
-                                                translateProduceLogResults(results, apiVersion),
-                                                routingErrors)));
+                                makeProduceLogResponse(withRoutingErrors(results, routingErrors)));
         if (hasHistoricalProduce(request)) {
             replicaManager.appendHistoricalRecordsToLog(
                     request.getTimeoutMs(),
                     request.getAcks(),
                     produceLogData,
                     userContext,
+                    currentSession().getApiVersion(),
                     responseCallback);
         } else {
             Map<TableBucket, MemoryLogRecords> recordsByBucket = new HashMap<>();
@@ -329,29 +324,10 @@ public final class TabletService extends RpcServiceBase
                     request.getAcks(),
                     recordsByBucket,
                     userContext,
+                    currentSession().getApiVersion(),
                     responseCallback);
         }
         return response;
-    }
-
-    static List<ProduceLogResultForBucket> translateProduceLogResults(
-            List<ProduceLogResultForBucket> results, short apiVersion) {
-        if (apiVersion >= 2) {
-            return results;
-        }
-        return results.stream()
-                .map(
-                        result ->
-                                result.failed()
-                                                && result.getError().error()
-                                                        == Errors.STORAGE_BACKPRESSURE_EXCEPTION
-                                        ? new ProduceLogResultForBucket(
-                                                result.getTableBucket(),
-                                                new ApiError(
-                                                        Errors.KV_STORAGE_EXCEPTION,
-                                                        result.getError().message()))
-                                        : result)
-                .collect(Collectors.toList());
     }
 
     /**
@@ -378,7 +354,6 @@ public final class TabletService extends RpcServiceBase
     public CompletableFuture<FetchLogResponse> fetchLog(FetchLogRequest request) {
         Map<TableBucket, FetchReqInfo> fetchLogData = getFetchLogData(request);
         Map<TableBucket, FetchLogResultForBucket> errorResponseMap = new HashMap<>();
-        Map<TableBucket, FetchReqInfo> interesting = fetchLogData;
         if (isFromClient(request.getFollowerServerId())) {
             for (PbFetchLogReqForTable pbTable : request.getTablesReqsList()) {
                 long tableId = pbTable.getTableId();
@@ -399,36 +374,17 @@ public final class TabletService extends RpcServiceBase
                         errorResponseMap);
             }
             fetchLogData.keySet().removeAll(errorResponseMap.keySet());
-            if (authorizer != null) {
-                interesting =
-                        authorizeRequestData(
+        }
+        Map<TableBucket, FetchReqInfo> interesting =
+                // TODO: we should also authorize for follower, otherwise, users can mock follower
+                //  to skip the authorization.
+                authorizer != null && request.getFollowerServerId() < 0
+                        ? authorizeRequestData(
                                 READ,
                                 fetchLogData,
                                 errorResponseMap,
-                                FetchLogResultForBucket::error);
-            }
-            short apiVersion = currentSession().getApiVersion();
-            if (apiVersion < 2) {
-                for (TableBucket bucket : interesting.keySet()) {
-                    HostedReplica hosted = replicaManager.getReplica(bucket);
-                    if (hosted instanceof OnlineReplica) {
-                        Replica replica = ((OnlineReplica) hosted).getReplica();
-                        if (replica.getTableInfo().hasDedupKeys()) {
-                            errorResponseMap.put(
-                                    bucket,
-                                    FetchLogResultForBucket.error(
-                                            bucket,
-                                            new ApiError(
-                                                    Errors.UNSUPPORTED_VERSION,
-                                                    String.format(
-                                                            "Reading deduplicating log table %s requires FETCH_LOG version 2 or higher, but got version %d.",
-                                                            replica.getTablePath(), apiVersion))));
-                        }
-                    }
-                }
-                interesting.keySet().removeAll(errorResponseMap.keySet());
-            }
-        }
+                                FetchLogResultForBucket::error)
+                        : fetchLogData;
         if (interesting.isEmpty()) {
             return CompletableFuture.completedFuture(makeFetchLogResponse(errorResponseMap));
         }
@@ -439,6 +395,7 @@ public final class TabletService extends RpcServiceBase
                 fetchParams,
                 interesting,
                 new UserContext(currentSession().getPrincipal()),
+                currentSession().getApiVersion(),
                 fetchResponseMap ->
                         response.complete(
                                 makeFetchLogResponse(fetchResponseMap, errorResponseMap)));

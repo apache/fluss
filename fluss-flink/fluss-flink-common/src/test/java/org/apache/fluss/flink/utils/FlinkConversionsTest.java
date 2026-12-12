@@ -76,7 +76,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 public class FlinkConversionsTest {
 
     @Test
-    void testDeduplicationKeyConversion() {
+    void testDedupKeyConversion() {
         Map<String, String> options = new HashMap<>();
         options.put(ConfigOptions.TABLE_DEDUP_KEYS.key(), "id");
         options.put(ConfigOptions.TABLE_DEDUP_TTL.key(), "24 h");

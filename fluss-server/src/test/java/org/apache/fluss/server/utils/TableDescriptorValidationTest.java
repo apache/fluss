@@ -323,7 +323,7 @@ class TableDescriptorValidationTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"COMPACTED", "INDEXED"})
-    void testDeduplicationRejectsNonArrowFormat(String format) {
+    void testDedupRejectsNonArrowFormat(String format) {
         TableDescriptor descriptor = dedupDescriptor().logFormat(LogFormat.valueOf(format)).build();
         assertThatThrownBy(() -> validate(descriptor, null))
                 .isInstanceOf(InvalidConfigException.class)
@@ -331,7 +331,7 @@ class TableDescriptorValidationTest {
     }
 
     @Test
-    void testDeduplicationTtl() {
+    void testDedupTtl() {
         TableDescriptor descriptor =
                 dedupDescriptor()
                         .property(ConfigOptions.TABLE_DEDUP_TTL.key(), "1 h")
@@ -342,7 +342,7 @@ class TableDescriptorValidationTest {
     }
 
     @Test
-    void testDeduplicationRejectsPrimaryKeyTtlOption() {
+    void testDedupRejectsPrimaryKeyTtlOption() {
         assertThatThrownBy(
                         () ->
                                 validate(
@@ -355,7 +355,7 @@ class TableDescriptorValidationTest {
     }
 
     @Test
-    void testDeduplicationTtlRequiresDeduplicationKey() {
+    void testDedupTtlRequiresDedupKey() {
         assertThatThrownBy(
                         () ->
                                 validate(
@@ -376,7 +376,7 @@ class TableDescriptorValidationTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"0 ms", "-1 ms", "1 ns", "106751991168 d"})
-    void testDeduplicationTtlRejectsInvalidDuration(String ttl) {
+    void testDedupTtlRejectsInvalidDuration(String ttl) {
         TableDescriptor descriptor =
                 dedupDescriptor().property(ConfigOptions.TABLE_DEDUP_TTL.key(), ttl).build();
 
@@ -387,7 +387,7 @@ class TableDescriptorValidationTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"table.dedup.keys", "table.dedup.ttl"})
-    void testDeduplicationOptionsCannotBeAltered(String option) {
+    void testDedupOptionsCannotBeAltered(String option) {
         assertThatThrownBy(
                         () ->
                                 TableDescriptorValidation.validateAlterTableProperties(

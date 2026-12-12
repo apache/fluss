@@ -198,6 +198,9 @@ public class ReplicaManager implements ServerReconfigurable {
      */
     private static final short PUT_KV_VERSION_WITH_STORAGE_BACKPRESSURE = 2;
 
+    private static final short PRODUCE_LOG_VERSION_WITH_STORAGE_BACKPRESSURE = 2;
+    private static final short FETCH_LOG_DEDUP_MIN_VERSION = 2;
+
     private final Configuration conf;
     private final Scheduler scheduler;
     private final LogManager logManager;
@@ -721,6 +724,23 @@ public class ReplicaManager implements ServerReconfigurable {
             Map<TableBucket, MemoryLogRecords> entriesPerBucket,
             @Nullable UserContext userContext,
             Consumer<List<ProduceLogResultForBucket>> responseCallback) {
+        appendRecordsToLog(
+                timeoutMs,
+                requiredAcks,
+                entriesPerBucket,
+                userContext,
+                ApiKeys.PRODUCE_LOG.highestSupportedVersion,
+                responseCallback);
+    }
+
+    /** Appends log records using the requesting client's protocol version. */
+    public void appendRecordsToLog(
+            int timeoutMs,
+            int requiredAcks,
+            Map<TableBucket, MemoryLogRecords> entriesPerBucket,
+            @Nullable UserContext userContext,
+            short apiVersion,
+            Consumer<List<ProduceLogResultForBucket>> responseCallback) {
         if (isRequiredAcksInvalid(requiredAcks)) {
             throw new InvalidRequiredAcksException("Invalid required acks: " + requiredAcks);
         }
@@ -728,7 +748,7 @@ public class ReplicaManager implements ServerReconfigurable {
 
         long startTime = System.currentTimeMillis();
         Map<TableBucket, ProduceLogResultForBucket> appendResult =
-                appendToLocalLog(entriesPerBucket, requiredAcks, userContext);
+                appendToLocalLog(entriesPerBucket, requiredAcks, userContext, apiVersion);
         LOG.debug("Append records to local log in {} ms", System.currentTimeMillis() - startTime);
 
         // Register any delayed write before waking followers. The append has already released
@@ -745,6 +765,23 @@ public class ReplicaManager implements ServerReconfigurable {
             Collection<ProduceLogDataForBucket> entriesPerBucket,
             @Nullable UserContext userContext,
             Consumer<List<ProduceLogResultForBucket>> responseCallback) {
+        appendHistoricalRecordsToLog(
+                timeoutMs,
+                requiredAcks,
+                entriesPerBucket,
+                userContext,
+                ApiKeys.PRODUCE_LOG.highestSupportedVersion,
+                responseCallback);
+    }
+
+    /** Appends historical log records using the requesting client's protocol version. */
+    public void appendHistoricalRecordsToLog(
+            int timeoutMs,
+            int requiredAcks,
+            Collection<ProduceLogDataForBucket> entriesPerBucket,
+            @Nullable UserContext userContext,
+            short apiVersion,
+            Consumer<List<ProduceLogResultForBucket>> responseCallback) {
         List<CompletableFuture<ProduceLogResultForBucket>> resultFutures =
                 new ArrayList<>(entriesPerBucket.size());
         for (ProduceLogDataForBucket bucketData : entriesPerBucket) {
@@ -759,6 +796,7 @@ public class ReplicaManager implements ServerReconfigurable {
                     requiredAcks,
                     Collections.singletonMap(bucketData.tableBucket(), bucketData.records()),
                     userContext,
+                    apiVersion,
                     bucketResults -> {
                         ProduceLogResultForBucket result = bucketResults.get(0);
                         ProduceLogResultForBucket historicalResult =
@@ -790,9 +828,24 @@ public class ReplicaManager implements ServerReconfigurable {
             Map<TableBucket, FetchReqInfo> bucketFetchInfo,
             @Nullable UserContext userContext,
             Consumer<Map<TableBucket, FetchLogResultForBucket>> responseCallback) {
+        fetchLogRecords(
+                params,
+                bucketFetchInfo,
+                userContext,
+                ApiKeys.FETCH_LOG.highestSupportedVersion,
+                responseCallback);
+    }
+
+    /** Fetches log records using the requesting client's protocol version. */
+    public void fetchLogRecords(
+            FetchParams params,
+            Map<TableBucket, FetchReqInfo> bucketFetchInfo,
+            @Nullable UserContext userContext,
+            short apiVersion,
+            Consumer<Map<TableBucket, FetchLogResultForBucket>> responseCallback) {
         long startTime = System.currentTimeMillis();
         Map<TableBucket, LogReadResult> logReadResults =
-                readFromLog(params, bucketFetchInfo, userContext);
+                readFromLog(params, bucketFetchInfo, userContext, apiVersion);
         if (LOG.isTraceEnabled()) {
             LOG.trace(
                     "Fetch log records from local log in {} ms",
@@ -1686,7 +1739,8 @@ public class ReplicaManager implements ServerReconfigurable {
     private Map<TableBucket, ProduceLogResultForBucket> appendToLocalLog(
             Map<TableBucket, MemoryLogRecords> entriesPerBucket,
             int requiredAcks,
-            @Nullable UserContext userContext) {
+            @Nullable UserContext userContext,
+            short apiVersion) {
         Map<TableBucket, ProduceLogResultForBucket> resultForBucketMap = new HashMap<>();
         for (Map.Entry<TableBucket, MemoryLogRecords> entry : entriesPerBucket.entrySet()) {
             TableBucket tb = entry.getKey();
@@ -1714,6 +1768,17 @@ public class ReplicaManager implements ServerReconfigurable {
                         new ProduceLogResultForBucket(tb, baseOffset, appendInfo.lastOffset() + 1));
                 tableMetrics.incLogBytesIn(appendInfo.validBytes());
                 tableMetrics.incLogMessageIn(appendInfo.numMessages());
+            } catch (StorageBackpressureException e) {
+                resultForBucketMap.put(
+                        tb,
+                        new ProduceLogResultForBucket(
+                                tb,
+                                handleBackpressureError(
+                                        tb,
+                                        tableMetrics,
+                                        e,
+                                        apiVersion,
+                                        PRODUCE_LOG_VERSION_WITH_STORAGE_BACKPRESSURE)));
             } catch (Exception e) {
                 if (isUnexpectedException(e)) {
                     LOG.error("Error append records to local log on replica {}", tb, e);
@@ -1773,30 +1838,19 @@ public class ReplicaManager implements ServerReconfigurable {
                 // metric for cdc log of kv
                 tableMetrics.incLogBytesIn(appendInfo.validBytes());
                 tableMetrics.incLogMessageIn(appendInfo.numMessages());
-            } catch (Exception e) {
-                if (e instanceof StorageBackpressureException) {
-                    // Fluss application-layer write rejection (L0 headroom or flush budget
-                    // exceeded). This is a designed backpressure signal, not a server failure.
-                    // Increment the backpressure rejection counter; do NOT increment
-                    // failedPutKvRequests or log at ERROR level.
-                    if (tableMetrics != null) {
-                        tableMetrics.incKvBackpressureRejectedRequests();
-                    }
-                    LOG.debug("Write rejected by KV backpressure for table bucket {}", tb);
-                    if (apiVersion < PUT_KV_VERSION_WITH_STORAGE_BACKPRESSURE) {
-                        // Rolling-upgrade compatibility: pre-upgrade clients map the unknown
-                        // error code 72 to the non-retriable UNKNOWN_SERVER_ERROR and would fail
-                        // the write. Downgrade to the retriable KV_STORAGE_EXCEPTION (known since
-                        // 0.1) so their standard retry path backs off, keeping the original
-                        // message for diagnosability.
-                        putResultForBucketMap.put(
+            } catch (StorageBackpressureException e) {
+                putResultForBucketMap.put(
+                        tb,
+                        new PutKvResultForBucket(
                                 tb,
-                                new PutKvResultForBucket(
+                                handleBackpressureError(
                                         tb,
-                                        new ApiError(Errors.KV_STORAGE_EXCEPTION, e.getMessage())));
-                        continue;
-                    }
-                } else if (isUnexpectedException(e)) {
+                                        tableMetrics,
+                                        e,
+                                        apiVersion,
+                                        PUT_KV_VERSION_WITH_STORAGE_BACKPRESSURE)));
+            } catch (Exception e) {
+                if (isUnexpectedException(e)) {
                     LOG.error("Error put records to local kv on replica {}", tb, e);
                     // NOTE: Failed put requests metric is not incremented for known exceptions
                     // since it is supposed to indicate un-expected failure of a server in
@@ -1811,6 +1865,22 @@ public class ReplicaManager implements ServerReconfigurable {
         }
 
         return putResultForBucketMap;
+    }
+
+    private static ApiError handleBackpressureError(
+            TableBucket tableBucket,
+            @Nullable TableMetricGroup tableMetrics,
+            StorageBackpressureException exception,
+            short apiVersion,
+            short minVersion) {
+        if (tableMetrics != null) {
+            tableMetrics.incKvBackpressureRejectedRequests();
+        }
+        LOG.debug("Write rejected by KV backpressure for table bucket {}", tableBucket);
+        // Keep the rejection retriable for clients that do not recognize the new error code.
+        return apiVersion < minVersion
+                ? new ApiError(Errors.KV_STORAGE_EXCEPTION, exception.getMessage())
+                : ApiError.fromThrowable(exception);
     }
 
     public void getTableStats(
@@ -1873,6 +1943,18 @@ public class ReplicaManager implements ServerReconfigurable {
             FetchParams fetchParams,
             Map<TableBucket, FetchReqInfo> bucketFetchInfo,
             @Nullable UserContext userContext) {
+        return readFromLog(
+                fetchParams,
+                bucketFetchInfo,
+                userContext,
+                ApiKeys.FETCH_LOG.highestSupportedVersion);
+    }
+
+    private Map<TableBucket, LogReadResult> readFromLog(
+            FetchParams fetchParams,
+            Map<TableBucket, FetchReqInfo> bucketFetchInfo,
+            @Nullable UserContext userContext,
+            short apiVersion) {
         // Delayed fetches must retry in the same order as the original request.
         Map<TableBucket, LogReadResult> logReadResult = new LinkedHashMap<>();
         boolean isFromFollower = fetchParams.isFromFollower();
@@ -1891,6 +1973,16 @@ public class ReplicaManager implements ServerReconfigurable {
                                 == KvKeyLayout.NAMESPACED) {
                     throw new InvalidRequestException(
                             "Client log fetch is not supported for namespaced KV tables.");
+                }
+                if (!isFromFollower
+                        && replica.getTableInfo().hasDedupKeys()
+                        && apiVersion < FETCH_LOG_DEDUP_MIN_VERSION) {
+                    throw new UnsupportedVersionException(
+                            String.format(
+                                    "Reading deduplicating log table %s requires FETCH_LOG version %d or higher, but got version %d.",
+                                    replica.getTablePath(),
+                                    FETCH_LOG_DEDUP_MIN_VERSION,
+                                    apiVersion));
                 }
                 tableMetrics = replica.tableMetrics();
                 tableMetrics.totalFetchLogRequests().inc();
