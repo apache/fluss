@@ -796,7 +796,7 @@ public class ReplicaTestBase {
                     manuallyTriggeredScheduledExecutorService);
         }
 
-        private TestSnapshotContext(
+        public TestSnapshotContext(
                 String remoteKvTabletDir,
                 TestingCompletedKvSnapshotCommitter testKvSnapshotStore,
                 ManuallyTriggeredScheduledExecutorService manuallyTriggeredScheduledExecutorService)

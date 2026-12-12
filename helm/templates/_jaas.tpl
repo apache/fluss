@@ -17,7 +17,8 @@ limitations under the License.
 */}}
 
 {{/*
-Env entries for a SASL PLAIN users list (client or external).
+Env entries for a SASL PLAIN users list of a listener (client or an
+additional listener).
 Usage:
   include "fluss.security.sasl.plain.userList.env" (dict "kind" "client" "users" $users)
 */}}
@@ -25,7 +26,7 @@ Usage:
 {{- $kind := .kind -}}
 {{- range $idx, $user := .users }}
 {{- $ref := $user.existingSecret | default (dict) }}
-- name: {{ include (printf "fluss.security.sasl.plain.%s.envVarName" $kind) (dict "field" "username" "idx" $idx) }}
+- name: {{ include "fluss.security.sasl.plain.listener.envVarName" (dict "listener" $kind "field" "username" "idx" $idx) }}
 {{- if $ref.name }}
   valueFrom:
     secretKeyRef:
@@ -34,7 +35,7 @@ Usage:
 {{- else }}
   value: {{ $user.username | quote }}
 {{- end }}
-- name: {{ include (printf "fluss.security.sasl.plain.%s.envVarName" $kind) (dict "field" "password" "idx" $idx) }}
+- name: {{ include "fluss.security.sasl.plain.listener.envVarName" (dict "listener" $kind "field" "password" "idx" $idx) }}
 {{- if $ref.name }}
   valueFrom:
     secretKeyRef:
@@ -53,20 +54,21 @@ Usage:
   include "fluss.security.jaas.initContainer.env" .
 */}}
 {{- define "fluss.security.jaas.initContainer.env" -}}
-{{- $internalMechanism := include "fluss.security.listener.mechanism" (dict "context" .Values "listener" "internal") -}}
-{{- $clientMechanism := include "fluss.security.listener.mechanism" (dict "context" .Values "listener" "client") -}}
+{{- $model := include "fluss.listeners.model" . | fromYaml -}}
 {{- $zkEnabled := include "fluss.security.zookeeper.sasl.enabled" . -}}
-{{- /* internal */ -}}
-{{- if and (include "fluss.security.sasl.plain.enabled" .) (eq $internalMechanism "plain") }}
+{{- /* INTERNAL: its single user, which servers also use as clients (unindexed variables). */ -}}
+{{- $internal := first $model.listeners -}}
+{{- if eq (dig "security" "mechanism" "" $internal) "plain" }}
+{{- $user := first $internal.security.users }}
+{{- $ref := $user.existingSecret | default (dict) }}
 - name: {{ include "fluss.security.sasl.plain.internal.envVarName" "username" }}
-{{- $ref := .Values.security.internal.sasl.plain.existingSecret | default (dict) }}
 {{- if $ref.name }}
   valueFrom:
     secretKeyRef:
       name: {{ $ref.name }}
       key: {{ $ref.usernameKey | default "username" }}
 {{- else }}
-  value: {{ include "fluss.security.sasl.plain.internal.username" . | quote }}
+  value: {{ $user.username | quote }}
 {{- end }}
 - name: {{ include "fluss.security.sasl.plain.internal.envVarName" "password" }}
 {{- if $ref.name }}
@@ -75,19 +77,14 @@ Usage:
       name: {{ $ref.name }}
       key: {{ $ref.passwordKey | default "password" }}
 {{- else }}
-  value: {{ include "fluss.security.sasl.plain.internal.password" . | quote }}
+  value: {{ $user.password | quote }}
 {{- end }}
 {{- end }}
-{{- /* client */ -}}
-{{- if and (include "fluss.security.sasl.plain.enabled" .) (eq $clientMechanism "plain") }}
-{{- include "fluss.security.sasl.plain.userList.env" (dict "kind" "client" "users" (.Values.security.client.sasl.plain.users | default list)) }}
+{{- /* CLIENT and additional listeners: a users list each. */ -}}
+{{- range $model.listeners }}
+{{- if and (ne .name "INTERNAL") (eq (dig "security" "mechanism" "" .) "plain") }}
+{{- include "fluss.security.sasl.plain.userList.env" (dict "kind" .name "users" .security.users) }}
 {{- end }}
-{{- /* external */ -}}
-{{- if eq (include "fluss.security.external.mechanism" . | trim) "plain" }}
-{{- $ext := .Values.security.external | default dict -}}
-{{- $sasl := $ext.sasl | default dict -}}
-{{- $plain := $sasl.plain | default dict -}}
-{{- include "fluss.security.sasl.plain.userList.env" (dict "kind" "external" "users" ($plain.users | default list)) }}
 {{- end }}
 {{- /* zookeeper */ -}}
 {{- if $zkEnabled }}

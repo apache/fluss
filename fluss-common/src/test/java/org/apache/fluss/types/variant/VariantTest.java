@@ -17,6 +17,8 @@
 
 package org.apache.fluss.types.variant;
 
+import org.apache.fluss.utils.ByteArraySlice;
+
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -27,6 +29,7 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
+import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -174,7 +177,15 @@ class VariantTest {
             values.add(VariantUtil.encodeInt(i));
         }
         byte[] metadata = VariantUtil.buildMetadata(names);
-        Variant value = new Variant(metadata, VariantUtil.encodeObject(metadata, ids, values));
+        Variant value =
+                new Variant(
+                        metadata,
+                        VariantUtil.encodeObject(
+                                metadata,
+                                ids,
+                                values.stream()
+                                        .map(ByteArraySlice::wrap)
+                                        .collect(Collectors.toList())));
         assertThat(VariantUtil.isMetadataSorted(metadata)).isFalse();
         for (int i = 0; i < names.size(); i++) {
             assertThat(value.getFieldByName(names.get(i)).getInt()).isEqualTo(i);

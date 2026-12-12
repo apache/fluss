@@ -29,18 +29,19 @@ import org.apache.fluss.exception.InvalidBucketRoutingException;
 import org.apache.fluss.exception.InvalidColumnProjectionException;
 import org.apache.fluss.exception.InvalidCoordinatorException;
 import org.apache.fluss.exception.InvalidPartitionException;
+import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.exception.InvalidRequiredAcksException;
 import org.apache.fluss.exception.KvStorageException;
 import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.LogOffsetOutOfRangeException;
 import org.apache.fluss.exception.LogStorageException;
+import org.apache.fluss.exception.LookupLimitExceededException;
 import org.apache.fluss.exception.NonPrimaryKeyTableException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.exception.StorageBackpressureException;
 import org.apache.fluss.exception.StorageException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
 import org.apache.fluss.exception.UnsupportedVersionException;
-import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.memory.LazyMemorySegmentPool;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
@@ -59,6 +60,7 @@ import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.record.ProjectionPushdownCache;
 import org.apache.fluss.remote.RemoteLogFetchInfo;
 import org.apache.fluss.remote.RemoteLogSegment;
+import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.rpc.RpcClient;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
 import org.apache.fluss.rpc.entity.LimitScanResultForBucket;
@@ -985,7 +987,15 @@ public class ReplicaManager implements ServerReconfigurable {
             if (!missingKeys.isEmpty()) {
                 TableInfo tableInfo = getReplicaOrException(tb).getTableInfo();
                 missingKeysContextMap.put(tb, new MissingKeysContext(missingIndexes, missingKeys));
-                kvRecordBatchMap.put(tb, KeyRecordBatch.create(missingKeys, tableInfo));
+                List<byte[]> logicalKeys = missingKeys;
+                KvKeyLayout layout = tableInfo.getTableConfig().getKvKeyLayout();
+                if (layout == KvKeyLayout.NAMESPACED) {
+                    logicalKeys = new ArrayList<>(missingKeys.size());
+                    for (byte[] key : missingKeys) {
+                        logicalKeys.add(layout.decodeDataKey(key));
+                    }
+                }
+                kvRecordBatchMap.put(tb, KeyRecordBatch.create(logicalKeys, tableInfo));
                 schema = tableInfo.getSchema();
             }
         }
@@ -1221,8 +1231,18 @@ public class ReplicaManager implements ServerReconfigurable {
      *
      * @param apiVersion the client API version for backward compatibility validation
      */
+    @VisibleForTesting
     public void prefixLookups(
             Map<TableBucket, List<byte[]>> entriesPerBucket,
+            short apiVersion,
+            Consumer<Map<TableBucket, PrefixLookupResultForBucket>> responseCallback) {
+        prefixLookups(entriesPerBucket, 0, apiVersion, responseCallback);
+    }
+
+    /** Looks up prefixes with a per-prefix candidate limit and bucket-scoped errors. */
+    public void prefixLookups(
+            Map<TableBucket, List<byte[]>> entriesPerBucket,
+            int maxCandidates,
             short apiVersion,
             Consumer<Map<TableBucket, PrefixLookupResultForBucket>> responseCallback) {
         TableMetricGroup tableMetrics = null;
@@ -1236,7 +1256,8 @@ public class ReplicaManager implements ServerReconfigurable {
                 tableMetrics = replica.tableMetrics();
                 tableMetrics.totalPrefixLookupRequests().inc();
                 for (byte[] prefixKey : entry.getValue()) {
-                    List<ByteArraySlice> resultForPerKey = replica.prefixLookup(prefixKey);
+                    List<ByteArraySlice> resultForPerKey =
+                            replica.prefixLookup(prefixKey, maxCandidates);
                     resultForBucket.add(resultForPerKey);
                 }
                 result.put(tb, new PrefixLookupResultForBucket(tb, resultForBucket));
@@ -1854,6 +1875,12 @@ public class ReplicaManager implements ServerReconfigurable {
             int adjustedMaxBytes = Math.min(limitBytes, fetchReqInfo.getMaxBytes());
             try {
                 replica = getReplicaOrException(tb);
+                if (!isFromFollower
+                        && replica.getTableInfo().getTableConfig().getKvKeyLayout()
+                                == KvKeyLayout.NAMESPACED) {
+                    throw new InvalidRequestException(
+                            "Client log fetch is not supported for namespaced KV tables.");
+                }
                 tableMetrics = replica.tableMetrics();
                 tableMetrics.totalFetchLogRequests().inc();
                 LOG.trace(
@@ -1876,7 +1903,8 @@ public class ReplicaManager implements ServerReconfigurable {
                         replica.getSchemaGetter(),
                         replica.getArrowCompressionInfo(),
                         fetchReqInfo.getProjectFields(),
-                        projectionsCache);
+                        projectionsCache,
+                        fetchReqInfo.getVariantFields());
 
                 // If the client prefers remote reads and the offset is covered, return remote fetch
                 // info.
@@ -2046,12 +2074,8 @@ public class ReplicaManager implements ServerReconfigurable {
                     remoteLogManager.lookupPositionForOffset(
                             remoteLogSegmentList.get(0), fetchOffset);
             PhysicalTablePath physicalTablePath = replica.getPhysicalTablePath();
-            FsPath remoteLogDir = FlussPaths.remoteLogDir(replica.getRemoteDataDir());
-            FsPath remoteLogTabletDir =
-                    FlussPaths.remoteLogTabletDir(
-                            remoteLogDir, physicalTablePath, replica.getTableBucket());
             return new RemoteLogFetchInfo(
-                    remoteLogTabletDir.toString(),
+                    replica.getRemoteLogTabletDir().toString(),
                     physicalTablePath.getPartitionName(),
                     remoteLogSegmentList,
                     firstStartPos);
@@ -2070,6 +2094,7 @@ public class ReplicaManager implements ServerReconfigurable {
         return !(e instanceof UnknownTableOrBucketException
                 || e instanceof NotLeaderOrFollowerException
                 || e instanceof LogOffsetOutOfRangeException
+                || e instanceof LookupLimitExceededException
                 || e instanceof StorageBackpressureException);
     }
 

@@ -18,8 +18,11 @@
 package org.apache.fluss.shaded.arrow.org.apache.arrow.memory;
 
 import org.apache.fluss.annotation.VisibleForTesting;
+import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.util.MemoryUtil;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBuf;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.UnpooledByteBufAllocator;
+
+import javax.annotation.Nullable;
 
 import java.util.ArrayDeque;
 import java.util.Deque;
@@ -81,8 +84,8 @@ import java.util.concurrent.atomic.AtomicLong;
  * <h3>How it works</h3>
  *
  * <ul>
- *   <li>Allocates large chunks (default 4MB) from Netty direct buffers ({@code
- *       UnpooledByteBufAllocator}).
+ *   <li>Allocates large chunks (default 4MB) through {@code Unsafe} or Netty direct buffers,
+ *       according to the factory's allocation mode.
  *   <li>For each small allocation request, bumps a pointer within the current active chunk.
  *   <li>Only switches to a new chunk when the current one has no room.
  *   <li>Reference-counts each chunk: when all sub-allocations are released, the chunk is recycled
@@ -108,8 +111,8 @@ import java.util.concurrent.atomic.AtomicLong;
  *                 .build());
  * }</pre>
  *
- * <p>For allocations >= chunkSize, a dedicated memory region is allocated directly (no bump
- * pointer), using a dedicated Netty {@code ByteBuf}.
+ * <p>For allocations > chunkSize, a dedicated memory region is allocated (no bump pointer), using
+ * the same allocation mode as the chunks.
  */
 public class ChunkedAllocationManager extends AllocationManager {
 
@@ -129,7 +132,8 @@ public class ChunkedAllocationManager extends AllocationManager {
     private final long offsetInChunk;
 
     // --- Fields for direct allocation (large request, owns its own memory) ---
-    private final ByteBuf directByteBuf;
+    @Nullable private final ByteBuf directByteBuf;
+    private final long directAddress;
     private final ChunkedFactory chunkedFactory;
 
     /** Sub-allocation carved from a shared {@link Chunk}. */
@@ -140,13 +144,15 @@ public class ChunkedAllocationManager extends AllocationManager {
         this.offsetInChunk = offset;
         this.allocatedSize = size;
         this.directByteBuf = null;
+        this.directAddress = 0;
         this.chunkedFactory = null;
     }
 
-    /** Direct allocation for oversized requests (>= chunkSize). Owns its own memory region. */
+    /** Dedicated allocation for oversized requests (> chunkSize). Owns its own memory region. */
     private ChunkedAllocationManager(
             BufferAllocator accountingAllocator,
-            ByteBuf directByteBuf,
+            @Nullable ByteBuf directByteBuf,
+            long directAddress,
             long size,
             ChunkedFactory chunkedFactory) {
         super(accountingAllocator);
@@ -154,6 +160,7 @@ public class ChunkedAllocationManager extends AllocationManager {
         this.offsetInChunk = 0;
         this.allocatedSize = size;
         this.directByteBuf = directByteBuf;
+        this.directAddress = directAddress;
         this.chunkedFactory = chunkedFactory;
     }
 
@@ -165,9 +172,9 @@ public class ChunkedAllocationManager extends AllocationManager {
     @Override
     protected long memoryAddress() {
         if (chunk != null) {
-            return chunk.directByteBuf.memoryAddress() + offsetInChunk;
+            return chunk.address + offsetInChunk;
         }
-        return directByteBuf.memoryAddress();
+        return directAddress;
     }
 
     @Override
@@ -175,8 +182,16 @@ public class ChunkedAllocationManager extends AllocationManager {
         if (chunk != null) {
             chunk.releaseSubAllocation();
         } else {
-            directByteBuf.release();
+            freeMemory(directAddress, directByteBuf);
             chunkedFactory.decrementDirectMemoryBytes(allocatedSize);
+        }
+    }
+
+    private static void freeMemory(long address, @Nullable ByteBuf byteBuf) {
+        if (byteBuf == null) {
+            MemoryUtil.UNSAFE.freeMemory(address);
+        } else {
+            byteBuf.release();
         }
     }
 
@@ -185,12 +200,13 @@ public class ChunkedAllocationManager extends AllocationManager {
     // -------------------------------------------------------------------------
 
     /**
-     * A contiguous direct memory region that holds multiple small allocations via bump-pointer.
+     * A contiguous off-heap memory region that holds multiple small allocations via bump-pointer.
      * Reference-counted: when all sub-allocations are released (count reaches 0), the chunk is
      * recycled back to the factory's free-list.
      */
     static class Chunk {
-        final ByteBuf directByteBuf;
+        @Nullable final ByteBuf directByteBuf;
+        final long address;
         final long capacity;
         /** Bump pointer — only accessed under the factory's synchronized lock. */
         long used;
@@ -210,7 +226,14 @@ public class ChunkedAllocationManager extends AllocationManager {
         final ChunkedFactory factory;
 
         Chunk(int capacity, ChunkedFactory factory) {
-            this.directByteBuf = UnpooledByteBufAllocator.DEFAULT.directBuffer(capacity);
+            this.directByteBuf =
+                    factory.useDirectMemory
+                            ? UnpooledByteBufAllocator.DEFAULT.directBuffer(capacity)
+                            : null;
+            this.address =
+                    directByteBuf == null
+                            ? MemoryUtil.UNSAFE.allocateMemory(capacity)
+                            : directByteBuf.memoryAddress();
             this.capacity = capacity;
             this.used = 0;
             this.factory = factory;
@@ -277,9 +300,9 @@ public class ChunkedAllocationManager extends AllocationManager {
             // subAllocCount is already 0 at this point.
         }
 
-        /** Deterministically releases the underlying direct memory. */
+        /** Deterministically releases the underlying off-heap memory. */
         void destroy() {
-            directByteBuf.release();
+            freeMemory(address, directByteBuf);
         }
     }
 
@@ -290,9 +313,9 @@ public class ChunkedAllocationManager extends AllocationManager {
     /**
      * Factory that creates {@link ChunkedAllocationManager} instances.
      *
-     * <p>Small allocations (< chunkSize) are packed into the current active chunk via bump-pointer.
-     * When the active chunk is full, a recycled or freshly-allocated chunk is used. Large
-     * allocations (>= chunkSize) get their own dedicated memory region.
+     * <p>Small allocations (<= chunkSize) are packed into the current active chunk via
+     * bump-pointer. When the active chunk is full, a recycled or freshly-allocated chunk is used.
+     * Large allocations (> chunkSize) get their own dedicated memory region.
      *
      * <p>This factory is thread-safe: {@link #create} and {@link #onChunkDrained} are {@code
      * synchronized}.
@@ -301,6 +324,7 @@ public class ChunkedAllocationManager extends AllocationManager {
 
         private final int chunkSize;
         private final int maxFreeChunks;
+        private final boolean useDirectMemory;
 
         /** The chunk currently receiving bump allocations. May be null initially. */
         private Chunk activeChunk;
@@ -308,26 +332,37 @@ public class ChunkedAllocationManager extends AllocationManager {
         /** Pool of empty chunks available for reuse. */
         private final Deque<Chunk> freeChunks = new ArrayDeque<>();
 
-        /** Total direct memory, in bytes, currently allocated by this factory. */
+        /** Total off-heap memory, in bytes, currently allocated by this factory. */
         private final AtomicLong directMemoryAllocatedBytes = new AtomicLong();
 
         /** Set to true when {@link #close()} is called. */
         private boolean closed;
 
-        /** Creates a factory with default chunk size (4MB) and max 3 free chunks. */
+        /** Creates a Netty direct-buffer factory with 4MB chunks and max 3 free chunks. */
         public ChunkedFactory() {
-            this(DEFAULT_CHUNK_SIZE, DEFAULT_MAX_FREE_CHUNKS);
+            this(true);
+        }
+
+        /**
+         * Creates a factory with 4MB chunks and max 3 free chunks.
+         *
+         * @param useDirectMemory whether to use Netty direct buffers instead of Unsafe allocations
+         */
+        public ChunkedFactory(boolean useDirectMemory) {
+            this(DEFAULT_CHUNK_SIZE, DEFAULT_MAX_FREE_CHUNKS, useDirectMemory);
         }
 
         /**
          * Creates a factory with the given chunk size and free-chunk pool limit.
          *
-         * @param chunkSize maximum size of each chunk (bytes). Allocations >= this go direct.
+         * @param chunkSize maximum size of each chunk (bytes). Larger allocations are not pooled.
          * @param maxFreeChunks maximum number of empty chunks to keep cached for reuse.
+         * @param useDirectMemory whether to use Netty direct buffers instead of Unsafe allocations
          */
-        public ChunkedFactory(int chunkSize, int maxFreeChunks) {
+        public ChunkedFactory(int chunkSize, int maxFreeChunks, boolean useDirectMemory) {
             this.chunkSize = chunkSize;
             this.maxFreeChunks = maxFreeChunks;
+            this.useDirectMemory = useDirectMemory;
         }
 
         @Override
@@ -337,14 +372,21 @@ public class ChunkedAllocationManager extends AllocationManager {
                 throw new IllegalStateException("ChunkedFactory has been closed.");
             }
             if (size > chunkSize) {
-                // Large allocation: use Netty direct buffer for deterministic release.
-                if (size > Integer.MAX_VALUE) {
+                if (useDirectMemory && size > Integer.MAX_VALUE) {
                     throw new IllegalArgumentException(
                             "Allocation size " + size + " exceeds maximum " + Integer.MAX_VALUE);
                 }
-                ByteBuf directByteBuf = UnpooledByteBufAllocator.DEFAULT.directBuffer((int) size);
+                ByteBuf directByteBuf =
+                        useDirectMemory
+                                ? UnpooledByteBufAllocator.DEFAULT.directBuffer((int) size)
+                                : null;
+                long address =
+                        directByteBuf == null
+                                ? MemoryUtil.UNSAFE.allocateMemory(size)
+                                : directByteBuf.memoryAddress();
                 directMemoryAllocatedBytes.addAndGet(size);
-                return new ChunkedAllocationManager(accountingAllocator, directByteBuf, size, this);
+                return new ChunkedAllocationManager(
+                        accountingAllocator, directByteBuf, address, size, this);
             }
 
             // Align to 8 bytes for safe direct-memory access.
@@ -439,7 +481,10 @@ public class ChunkedAllocationManager extends AllocationManager {
             }
         }
 
-        /** Returns the direct memory, in bytes, currently allocated by this factory. */
+        /**
+         * Returns allocated off-heap bytes, including cached chunks, for either allocation mode.
+         * The method name is retained for the existing client memory metric.
+         */
         public long getDirectMemoryAllocatedBytes() {
             return directMemoryAllocatedBytes.get();
         }

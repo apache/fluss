@@ -37,6 +37,7 @@ import io.github.fluss_contrib.rocksdb.IndexType;
 import io.github.fluss_contrib.rocksdb.InfoLogLevel;
 import io.github.fluss_contrib.rocksdb.LRUCache;
 import io.github.fluss_contrib.rocksdb.Options;
+import io.github.fluss_contrib.rocksdb.PrefixLayout;
 import io.github.fluss_contrib.rocksdb.RateLimiter;
 import io.github.fluss_contrib.rocksdb.ReadOptions;
 import io.github.fluss_contrib.rocksdb.RocksDB;
@@ -163,18 +164,28 @@ class RocksDBResourceContainerTest {
                 .hasMessageContaining("must be positive");
     }
 
-    @Test
-    void testPartitionedIndexWithoutBloomFilter() throws Exception {
+    @ParameterizedTest
+    @CsvSource({"false, false", "true, false", "false, true", "true, true"})
+    void testPartitionedIndexBloomFilters(boolean wholeKey, boolean prefix) throws Exception {
+        boolean filterEnabled = wholeKey || prefix;
         Configuration conf = new Configuration();
         conf.set(ConfigOptions.KV_PARTITIONED_INDEX_FILTERS, true);
-        conf.set(ConfigOptions.KV_USE_BLOOM_FILTER, false);
-        conf.set(ConfigOptions.KV_BLOOM_FILTER_BLOCK_BASED_MODE, true);
-        try (RocksDBResourceContainer container = new RocksDBResourceContainer(conf, null)) {
+        conf.set(ConfigOptions.KV_USE_BLOOM_FILTER, wholeKey);
+        conf.set(ConfigOptions.KV_BLOOM_FILTER_BLOCK_BASED_MODE, !filterEnabled);
+        PrefixLayout layout = prefix ? PrefixLayout.of(PrefixLayout.fixed(1)) : null;
+        try (RocksDBResourceContainer container =
+                new RocksDBResourceContainer(
+                        conf, null, false, KvManager.getDefaultRateLimiter(), null, null, layout)) {
             BlockBasedTableConfig table =
                     (BlockBasedTableConfig) container.getColumnOptions().tableFormatConfig();
             assertThat(table.indexType()).isEqualTo(IndexType.kTwoLevelIndexSearch);
-            assertThat(table.partitionFilters()).isFalse();
-            assertThat(table.filterPolicy()).isNull();
+            assertThat(table.partitionFilters()).isEqualTo(filterEnabled);
+            if (filterEnabled) {
+                assertThat(table.filterPolicy()).isInstanceOf(BloomFilter.class);
+                assertThat(table.wholeKeyFiltering()).isEqualTo(wholeKey);
+            } else {
+                assertThat(table.filterPolicy()).isNull();
+            }
         }
     }
 

@@ -17,6 +17,7 @@
 
 package org.apache.fluss.config;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.compression.ArrowCompressionInfo;
 import org.apache.fluss.metadata.ChangelogImage;
@@ -26,6 +27,8 @@ import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.LakeLookupMode;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.MergeEngineType;
+import org.apache.fluss.row.encode.KvKeyLayout;
+import org.apache.fluss.row.encode.KvValueEncoding;
 import org.apache.fluss.utils.AutoPartitionStrategy;
 
 import java.time.Duration;
@@ -67,6 +70,18 @@ public class TableConfig {
     /** Gets the log format of the table. */
     public LogFormat getLogFormat() {
         return config.get(ConfigOptions.TABLE_LOG_FORMAT);
+    }
+
+    /** Gets the fixed persisted internal key layout of the table. */
+    @Internal
+    public KvKeyLayout getKvKeyLayout() {
+        return config.get(ConfigOptions.TABLE_KV_KEY_LAYOUT);
+    }
+
+    /** Gets the fixed internal selection of fields persisted in KV values. */
+    @Internal
+    public KvValueEncoding getKvValueEncoding() {
+        return config.get(ConfigOptions.TABLE_KV_VALUE_ENCODING);
     }
 
     /** Gets the kv format of the table. */
@@ -133,6 +148,11 @@ public class TableConfig {
     /** Whether the data lake is enabled. */
     public boolean isDataLakeEnabled() {
         return config.get(ConfigOptions.TABLE_DATALAKE_ENABLED);
+    }
+
+    /** Gets the target branch, or empty to retain the lake's default behavior. */
+    public Optional<String> getDataLakeBranch() {
+        return config.getOptional(ConfigOptions.TABLE_DATALAKE_BRANCH);
     }
 
     /** Whether historical partition access is enabled. */

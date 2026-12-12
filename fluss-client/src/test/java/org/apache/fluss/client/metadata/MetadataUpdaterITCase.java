@@ -167,6 +167,7 @@ class MetadataUpdaterITCase {
                                         tableInfo.getTablePath(),
                                         tableInfo.getSchemaInfo(),
                                         connection.getAdmin()),
+                                null,
                                 null)) {
             int bucketCount =
                     cluster.getBucketCountOrElseThrow(

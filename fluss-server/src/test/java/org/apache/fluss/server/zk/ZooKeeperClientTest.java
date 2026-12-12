@@ -49,8 +49,10 @@ import org.apache.fluss.server.coordinator.LakeCatalogDynamicLoader;
 import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.entity.RegisterTableBucketLeadAndIsrInfo;
 import org.apache.fluss.server.metadata.BucketMetadata;
+import org.apache.fluss.server.metadata.PartitionTombstone;
 import org.apache.fluss.server.metadata.TabletServerResource;
 import org.apache.fluss.server.zk.ZkAsyncResponse.ZkGetDataResponse;
+import org.apache.fluss.server.zk.ZooKeeperClient.VersionedData;
 import org.apache.fluss.server.zk.data.BucketAssignment;
 import org.apache.fluss.server.zk.data.BucketSnapshot;
 import org.apache.fluss.server.zk.data.CoordinatorAddress;
@@ -78,6 +80,7 @@ import org.apache.fluss.shaded.zookeeper3.org.apache.zookeeper.ZooKeeper;
 import org.apache.fluss.shaded.zookeeper3.org.apache.zookeeper.client.ZKClientConfig;
 import org.apache.fluss.testutils.common.AllCallbackWrapper;
 import org.apache.fluss.types.DataTypes;
+import org.apache.fluss.utils.function.RunnableWithException;
 import org.apache.fluss.utils.types.Tuple2;
 
 import org.junit.jupiter.api.AfterAll;
@@ -151,6 +154,104 @@ class ZooKeeperClientTest {
     @AfterAll
     static void afterAll() {
         zookeeperClient.close();
+    }
+
+    @Test
+    void testPartitionTombstoneCasConflictAndMissingZnode() throws Exception {
+        TablePath path = TablePath.of("db", "cas");
+        registerTombstoneTable(path, 42);
+        registerTombstonePartition(path, "p1", 11);
+        registerTombstonePartition(path, "p2", 12);
+        ZooKeeperClient delayed =
+                interleavingClient(
+                        true,
+                        () -> zookeeperClient.deletePartitionWithTombstone(path, 42, "p2", 12));
+        assertThat(delayed.deletePartitionWithTombstone(path, 42, "p1", 11)).isTrue();
+        assertThat(zookeeperClient.getPartitions(path)).isEmpty();
+        assertThat(tombstone(path, 42))
+                .isEqualTo(
+                        PartitionTombstone.EMPTY.withDeletedPartition(11).withDeletedPartition(12));
+
+        registerTombstonePartition(path, "p3", 13);
+        String zkPath = ZkData.PartitionTombstoneZNode.path(path, 42);
+        ZooKeeperClient missing =
+                interleavingClient(
+                        true, () -> zookeeperClient.getCuratorClient().delete().forPath(zkPath));
+        assertThatThrownBy(() -> missing.deletePartitionWithTombstone(path, 42, "p3", 13))
+                .isInstanceOf(KeeperException.NoNodeException.class);
+        assertThat(zookeeperClient.getPartition(path, "p3")).isPresent();
+    }
+
+    @Test
+    void testCompletedPartitionDeletionPreservesSameNameReplacement() throws Exception {
+        TablePath path = TablePath.of("db", "replacement");
+        registerTombstoneTable(path, 42);
+        registerTombstonePartition(path, "p1", 11);
+        ZooKeeperClient delayed =
+                interleavingClient(
+                        false,
+                        () -> {
+                            zookeeperClient.deletePartitionWithTombstone(path, 42, "p1", 11);
+                            registerTombstonePartition(path, "p1", 12);
+                        });
+        assertThat(delayed.deletePartitionWithTombstone(path, 42, "p1", 11)).isTrue();
+        assertThatThrownBy(() -> zookeeperClient.deletePartitionWithTombstone(path, 42, "p1", 11))
+                .isInstanceOf(IllegalStateException.class);
+        VersionedData<PartitionRegistration> replacement =
+                zookeeperClient.getPartitionWithVersion(path, "p1").get();
+        assertThat(replacement.zkVersion()).isZero();
+        assertThat(replacement.data().getPartitionId()).isEqualTo(12);
+        assertThat(tombstone(path, 42))
+                .isEqualTo(PartitionTombstone.EMPTY.withDeletedPartition(11));
+    }
+
+    private PartitionTombstone tombstone(TablePath path, long id) throws Exception {
+        return zookeeperClient.getPartitionTombstones(Collections.singletonMap(id, path)).get(id);
+    }
+
+    private void registerTombstoneTable(TablePath path, long tableId) throws Exception {
+        TableDescriptor descriptor = TestData.DATA1_PARTITIONED_TABLE_DESCRIPTOR;
+        zookeeperClient.registerFirstSchema(path, descriptor.getSchema());
+        zookeeperClient.registerTableWithPartitionTombstone(
+                path, TableRegistration.newTable(tableId, remoteDataDir, descriptor));
+    }
+
+    private void registerTombstonePartition(TablePath path, String name, long id) throws Exception {
+        PartitionAssignment assignment =
+                new PartitionAssignment(42, Collections.singletonMap(0, BucketAssignment.of(0)));
+        zookeeperClient.registerPartitionAssignmentAndMetadata(
+                id, name, assignment, remoteDataDir, path, 42, 1);
+    }
+
+    private ZooKeeperClient interleavingClient(
+            boolean afterTombstone, RunnableWithException action) {
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.REMOTE_DATA_DIR, remoteDataDir);
+        return new ZooKeeperClient(zookeeperClient.getCuratorFrameworkWrapper(), conf) {
+            private boolean advanced;
+
+            @Override
+            VersionedData<PartitionTombstone> readTombstone(String path) throws Exception {
+                VersionedData<PartitionTombstone> captured = super.readTombstone(path);
+                return afterTombstone ? advance(captured) : captured;
+            }
+
+            @Override
+            public Optional<VersionedData<PartitionRegistration>> getPartitionWithVersion(
+                    TablePath path, String name) throws Exception {
+                Optional<VersionedData<PartitionRegistration>> captured =
+                        super.getPartitionWithVersion(path, name);
+                return afterTombstone ? captured : advance(captured);
+            }
+
+            private <T> T advance(T captured) throws Exception {
+                if (!advanced) {
+                    advanced = true;
+                    action.run();
+                }
+                return captured;
+            }
+        };
     }
 
     @Test

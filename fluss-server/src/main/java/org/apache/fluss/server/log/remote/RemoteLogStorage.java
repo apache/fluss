@@ -20,8 +20,6 @@ package org.apache.fluss.server.log.remote;
 import org.apache.fluss.exception.RemoteResourceNotFoundException;
 import org.apache.fluss.exception.RemoteStorageException;
 import org.apache.fluss.fs.FsPath;
-import org.apache.fluss.metadata.PhysicalTablePath;
-import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.remote.RemoteLogManifest;
 import org.apache.fluss.remote.RemoteLogSegment;
 
@@ -80,13 +78,15 @@ public interface RemoteLogStorage extends Closeable {
      * existing content already written, it should be overwritten, and do not throw {@link
      * RemoteStorageException}
      *
-     * @param remoteLogDir the assigned remote log directory.
+     * @param remoteLogTabletDir the assigned remote log tablet directory.
      * @param remoteLogSegment the remote log segment.
      * @param logSegmentFiles files to be copied to remote storage.
      * @throws RemoteStorageException if there are any errors in storing the data of the segment.
      */
     void copyLogSegmentFiles(
-            FsPath remoteLogDir, RemoteLogSegment remoteLogSegment, LogSegmentFiles logSegmentFiles)
+            FsPath remoteLogTabletDir,
+            RemoteLogSegment remoteLogSegment,
+            LogSegmentFiles logSegmentFiles)
             throws RemoteStorageException;
 
     /**
@@ -98,36 +98,36 @@ public interface RemoteLogStorage extends Closeable {
      * expected to throw {@link RemoteResourceNotFoundException} as it may be already removed from a
      * previous attempt.
      *
-     * @param remoteLogDir the assigned remote log directory.
+     * @param remoteLogTabletDir the assigned remote log tablet directory.
      * @param remoteLogSegment the remote log segment.
      * @throws RemoteStorageException if there are any storage related errors occurred.
      */
-    void deleteLogSegmentFiles(FsPath remoteLogDir, RemoteLogSegment remoteLogSegment)
+    void deleteLogSegmentFiles(FsPath remoteLogTabletDir, RemoteLogSegment remoteLogSegment)
             throws RemoteStorageException;
 
     /**
      * Returns the index for the respective log segment of {@link RemoteLogSegment}.
      *
-     * @param remoteLogDir the assigned remote log directory.
+     * @param remoteLogTabletDir the assigned remote log tablet directory.
      * @param remoteLogSegment the remote log segment.
      * @param indexType type of the index to be fetched for the segment.
      * @return input stream of the requested index.
      * @throws RemoteStorageException if there are any errors while fetching the index.
      */
     InputStream fetchIndex(
-            FsPath remoteLogDir, RemoteLogSegment remoteLogSegment, IndexType indexType)
+            FsPath remoteLogTabletDir, RemoteLogSegment remoteLogSegment, IndexType indexType)
             throws RemoteStorageException;
 
     /**
      * Returns an input stream of the log data for the respective log segment of {@link
      * RemoteLogSegment}.
      *
-     * @param remoteLogDir the assigned remote log directory.
+     * @param remoteLogTabletDir the assigned remote log tablet directory.
      * @param remoteLogSegment the remote log segment.
      * @return input stream of the requested log data.
      * @throws RemoteStorageException if there are any errors while fetching the log data.
      */
-    InputStream fetchLogData(FsPath remoteLogDir, RemoteLogSegment remoteLogSegment)
+    InputStream fetchLogData(FsPath remoteLogTabletDir, RemoteLogSegment remoteLogSegment)
             throws RemoteStorageException;
 
     /**
@@ -155,26 +155,22 @@ public interface RemoteLogStorage extends Closeable {
     /**
      * Writes the remote log manifest to remote manifest file path.
      *
-     * @param remoteLogDir the assigned remote log directory.
+     * @param remoteLogTabletDir the assigned remote log tablet directory.
      * @param manifest the remote log manifest to be written.
      * @return the path of the written remote log manifest file.
      * @throws RemoteStorageException if there are any errors while upload remote log manifest
      *     snapshot.
      */
-    FsPath writeRemoteLogManifestSnapshot(FsPath remoteLogDir, RemoteLogManifest manifest)
+    FsPath writeRemoteLogManifestSnapshot(FsPath remoteLogTabletDir, RemoteLogManifest manifest)
             throws RemoteStorageException;
 
     /**
      * Deletes the remote log data and metadata from remote storage for the input table bucket as
      * this table have been deleted.
      *
-     * @param remoteLogDir the remote log directory for the table bucket.
-     * @param physicalTablePath the physical table path.
-     * @param tableBucket the table bucket.
+     * @param remoteLogTabletDir the remote log directory for the table bucket.
      * @throws RemoteStorageException if there are any errors while delete remote log data and
      *     metadata.
      */
-    void deleteTableBucket(
-            FsPath remoteLogDir, PhysicalTablePath physicalTablePath, TableBucket tableBucket)
-            throws RemoteStorageException;
+    void deleteTableBucket(FsPath remoteLogTabletDir) throws RemoteStorageException;
 }

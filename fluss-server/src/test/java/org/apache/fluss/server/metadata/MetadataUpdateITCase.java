@@ -20,6 +20,7 @@ package org.apache.fluss.server.metadata;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
@@ -39,6 +40,8 @@ import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.TableAssignment;
+import org.apache.fluss.server.zk.data.TableRegistration;
+import org.apache.fluss.server.zk.data.ZkData;
 import org.apache.fluss.testutils.TestTableNames;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -60,6 +63,7 @@ import java.util.stream.Collectors;
 import static org.apache.fluss.record.TestData.DATA1_PARTITIONED_TABLE_DESCRIPTOR;
 import static org.apache.fluss.record.TestData.DATA1_SCHEMA;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_DESCRIPTOR;
+import static org.apache.fluss.server.coordinator.CoordinatorTestUtils.indexedPartitionedTable;
 import static org.apache.fluss.server.testutils.PartitionMetadataAssert.assertPartitionMetadata;
 import static org.apache.fluss.server.testutils.RpcMessageTestUtils.createPartition;
 import static org.apache.fluss.server.testutils.RpcMessageTestUtils.createTable;
@@ -96,6 +100,89 @@ class MetadataUpdateITCase {
                         FLUSS_CLUSTER_EXTENSION.getZooKeeperClient(),
                         new Configuration(),
                         new LakeCatalogDynamicLoader(new Configuration(), null, true));
+    }
+
+    @Test
+    void testInternalPartitionTombstoneFoundationPropagation() throws Exception {
+        TablePath path = tableNames.tablePath("test_db_1", "partition_tombstone_foundation");
+        long tableId = createIndexedTable(path);
+        verifyTombstoneOnAllServers(tableId, PartitionTombstone.EMPTY);
+        PartitionSpec spec = new PartitionSpec(Collections.singletonMap("p", "one"));
+        long partitionId = createPartition(FLUSS_CLUSTER_EXTENSION, path, spec, false);
+        coordinatorGateway.dropPartition(newDropPartitionRequest(path, spec, false)).get();
+        PartitionTombstone baseline = PartitionTombstone.EMPTY.withDeletedPartition(partitionId);
+        assertThat(zkClient.getPartitionTombstones(Collections.singletonMap(tableId, path)))
+                .containsEntry(tableId, baseline);
+        verifyTombstoneOnAllServers(tableId, baseline);
+
+        int serverId = FLUSS_CLUSTER_EXTENSION.getTabletServers().iterator().next().getServerId();
+        FLUSS_CLUSTER_EXTENSION.restartTabletServer(serverId, new Configuration());
+        verifyTombstoneOnAllServers(tableId, baseline);
+
+        FLUSS_CLUSTER_EXTENSION.stopCoordinatorServer();
+        try {
+            FLUSS_CLUSTER_EXTENSION
+                    .getTabletServers()
+                    .forEach(server -> server.getMetadataCache().clearTableMetadata());
+        } finally {
+            FLUSS_CLUSTER_EXTENSION.startCoordinatorServer();
+        }
+        verifyTombstoneOnAllServers(tableId, baseline);
+
+        coordinatorGateway
+                .dropTable(newDropTableRequest(path.getDatabaseName(), path.getTableName(), false))
+                .get();
+        assertThat(
+                        zkClient.getCuratorClient()
+                                .checkExists()
+                                .forPath(ZkData.PartitionTombstoneZNode.path(path, tableId)))
+                .isNull();
+        long replacementId = createIndexedTable(path);
+        assertThat(replacementId).isGreaterThan(tableId);
+        verifyTombstoneOnAllServers(replacementId, PartitionTombstone.EMPTY);
+        verifyTombstoneOnAllServers(tableId, null);
+    }
+
+    @Test
+    void testAutoPartitionExpiryPublishesTombstone() throws Exception {
+        TablePath path = tableNames.tablePath("test_db_1", "partition_tombstone_expiry");
+        long tableId = createIndexedTable(path);
+        String expired = "20000101";
+        PartitionSpec spec = new PartitionSpec(Collections.singletonMap("p", expired));
+        long partitionId = createPartition(FLUSS_CLUSTER_EXTENSION, path, spec, false);
+        TableRegistration table = metadataManager.getTableRegistration(path);
+        Map<String, String> properties = new HashMap<>(table.properties);
+        properties.put(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED.key(), "true");
+        properties.put(ConfigOptions.TABLE_AUTO_PARTITION_NUM_RETENTION.key(), "1");
+        zkClient.updateTable(path, table.newProperties(properties, table.customProperties));
+
+        PartitionTombstone baseline = PartitionTombstone.EMPTY.withDeletedPartition(partitionId);
+        verifyTombstoneOnAllServers(tableId, baseline);
+        assertThat(zkClient.getPartition(path, expired)).isEmpty();
+    }
+
+    private long createIndexedTable(TablePath path) {
+        metadataManager.createDatabase(path.getDatabaseName(), DatabaseDescriptor.EMPTY, true);
+        return metadataManager.createTable(
+                path,
+                zkClient.getDefaultRemoteDataDir(),
+                indexedPartitionedTable("p"),
+                null,
+                false);
+    }
+
+    private void verifyTombstoneOnAllServers(long tableId, @Nullable PartitionTombstone expected) {
+        retry(
+                Duration.ofMinutes(1),
+                () ->
+                        assertThat(FLUSS_CLUSTER_EXTENSION.getTabletServers())
+                                .extracting(
+                                        server ->
+                                                server.getMetadataCache()
+                                                        .getSnapshot()
+                                                        .getPartitionTombstones()
+                                                        .get(tableId))
+                                .containsOnly(expected));
     }
 
     @Test

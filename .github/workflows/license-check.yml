@@ -48,8 +48,9 @@ jobs:
       - uses: actions/checkout@v6
 
       # Registered as a Maven toolchain for fluss-lake-iceberg-1.12. The next step sets the JDK
-      # that runs Maven and every other module.
+      # that runs the main build.
       - name: Set JDK 17 toolchain
+        id: jdk17
         uses: actions/setup-java@v5
         with:
           java-version: 17
@@ -65,9 +66,19 @@ jobs:
         run: |
           set -o pipefail
 
-          ./mvnw clean deploy ${{ env.MVN_COMMON_OPTIONS }} -DskipTests \
+          ./mvnw clean deploy ${{ env.MVN_COMMON_OPTIONS }} -Pspark3.4,spark3.5 -DskipTests \
             -DaltDeploymentRepository=validation_repository::default::file:${{ env.MVN_VALIDATION_DIR }} \
             | tee ${{ env.MVN_BUILD_OUTPUT_FILE }}
+
+      - name: Build Spark 4 with JDK 17
+        env:
+          JAVA_HOME: ${{ steps.jdk17.outputs.path }}
+        run: |
+          set -o pipefail
+          export PATH="$JAVA_HOME/bin:$PATH"
+          ./mvnw clean deploy ${{ env.MVN_COMMON_OPTIONS }} -Pspark4 -pl fluss-spark/fluss-spark-4.2 -DskipTests \
+            -DaltDeploymentRepository=validation_repository::default::file:${MVN_VALIDATION_DIR}/spark4 \
+            | tee -a "$MVN_BUILD_OUTPUT_FILE"
 
       - name: Check License
         run: |

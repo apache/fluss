@@ -399,6 +399,35 @@ conf.setBoolean("client.consumer.auto-commit.enabled", false);
 Connection connection = ConnectionFactory.createConnection(conf);
 ```
 
+#### Undecodable Log Batches
+
+`poll` can return already decoded records before throwing a `LogDecodeException`. The scanner
+caches the error for the bucket's current subscription. To skip the remaining records of the
+failed batch, subscribe at `getNextOffset()` when available.
+Subscribing at `getOffset() + 1` can land inside the same batch.
+
+`getOffset()` reports the failed batch's base offset when available. Otherwise it gives the
+scan position, which may be inside a batch. `getNextOffset()` is present only when the client
+can confirm the batch boundary ahead of the scan position. A plain `FetchException` reports
+operational failures such as schema lookup timeouts, I/O errors on downloaded log files and
+Arrow allocation failures.
+
+```java
+try {
+    ScanRecords scanRecords = logScanner.poll(Duration.ofSeconds(1));
+    // Process the records
+} catch (LogDecodeException e) {
+    long nextOffset = e.getNextOffset().orElseThrow(() -> e);
+    TableBucket bucket = e.getTableBucket();
+    System.out.println("Skipping undecodable batch at offset " + e.getOffset() + " of " + bucket);
+    if (bucket.getPartitionId() != null) {
+        logScanner.subscribe(bucket.getPartitionId(), bucket.getBucket(), nextOffset);
+    } else {
+        logScanner.subscribe(bucket.getBucket(), nextOffset);
+    }
+}
+```
+
 #### Filter Pushdown
 
 Filter pushdown can reduce the data read by a `LogScanner`. Fluss evaluates the predicate against

@@ -40,13 +40,18 @@ import org.apache.fluss.rpc.messages.ApiMessage;
 import org.apache.fluss.rpc.messages.ApiVersionsRequest;
 import org.apache.fluss.rpc.messages.ApiVersionsResponse;
 import org.apache.fluss.rpc.messages.CommitKvSnapshotRequest;
+import org.apache.fluss.rpc.messages.FetchLogRequest;
+import org.apache.fluss.rpc.messages.FetchLogResponse;
 import org.apache.fluss.rpc.messages.GetTableSchemaRequest;
 import org.apache.fluss.rpc.messages.ListDatabasesRequest;
 import org.apache.fluss.rpc.messages.LookupRequest;
 import org.apache.fluss.rpc.messages.PbApiVersion;
+import org.apache.fluss.rpc.messages.PbFetchLogReqForTable;
 import org.apache.fluss.rpc.messages.PbLookupReqForBucket;
 import org.apache.fluss.rpc.messages.PbTableMetadata;
 import org.apache.fluss.rpc.messages.PbTablePath;
+import org.apache.fluss.rpc.messages.PrefixLookupRequest;
+import org.apache.fluss.rpc.messages.PrefixLookupResponse;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
 import org.apache.fluss.rpc.messages.ProduceLogResponse;
 import org.apache.fluss.rpc.messages.PutKvRequest;
@@ -90,6 +95,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.fluss.metrics.MetricNames.CLIENT_BYTES_IN_RATE_AVG;
 import static org.apache.fluss.metrics.MetricNames.CLIENT_BYTES_IN_RATE_TOTAL;
@@ -479,10 +485,12 @@ public class ServerConnectionTest {
         }
     }
 
-    @Test
-    void testRejectHistoricalWritesForOldServer() throws Exception {
+    @ParameterizedTest
+    @ValueSource(shorts = {0, 1})
+    void testRejectUnsupportedRequestsForOldServer(short prefixLookupVersion) throws Exception {
         nettyServer.close();
-        buildNettyServer(new OldWriteGatewayService());
+        OldVersionGatewayService oldServer = new OldVersionGatewayService(prefixLookupVersion);
+        buildNettyServer(oldServer);
 
         ServerConnection connection =
                 new ServerConnection(
@@ -522,6 +530,17 @@ public class ServerConnectionTest {
                     .isInstanceOf(UnsupportedVersionException.class)
                     .hasMessageContaining("require PRODUCE_LOG version 1 or newer")
                     .hasMessageContaining("negotiated version 0");
+
+            PrefixLookupRequest lookup = new PrefixLookupRequest().setTableId(1);
+            assertThat(connection.send(ApiKeys.PREFIX_LOOKUP, lookup).get())
+                    .isInstanceOf(PrefixLookupResponse.class);
+            assertThatThrownBy(
+                            () ->
+                                    connection
+                                            .send(ApiKeys.PREFIX_LOOKUP, lookup.setMaxCandidates(2))
+                                            .get())
+                    .hasCauseInstanceOf(UnsupportedVersionException.class);
+            assertThat(oldServer.prefixLookups).hasValue(1);
         } finally {
             connection.close().get();
         }
@@ -588,6 +607,68 @@ public class ServerConnectionTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(shorts = {0, 1})
+    void testVariantProjectionUsesNegotiatedFetchVersion(short supportedVersion) throws Exception {
+        CompletableFuture<FetchLogRequest> received = new CompletableFuture<>();
+        nettyServer.close();
+        buildNettyServer(
+                new TestingTabletGatewayService() {
+                    @Override
+                    public CompletableFuture<ApiVersionsResponse> apiVersions(
+                            ApiVersionsRequest request) {
+                        return super.apiVersions(request)
+                                .thenApply(
+                                        response -> {
+                                            for (PbApiVersion api : response.getApiVersionsList()) {
+                                                if (api.getApiKey() == ApiKeys.FETCH_LOG.id) {
+                                                    api.setMaxVersion(supportedVersion);
+                                                }
+                                            }
+                                            return response;
+                                        });
+                    }
+
+                    @Override
+                    public CompletableFuture<FetchLogResponse> fetchLog(FetchLogRequest request) {
+                        received.complete(new FetchLogRequest().copyFrom(request));
+                        return CompletableFuture.completedFuture(new FetchLogResponse());
+                    }
+                });
+        ServerConnection connection =
+                new ServerConnection(
+                        bootstrap,
+                        serverNode,
+                        TestingClientMetricGroup.newInstance(),
+                        clientAuthenticator,
+                        null,
+                        null,
+                        null,
+                        (con, ignored) -> {});
+        try {
+            FetchLogRequest request =
+                    new FetchLogRequest().setFollowerServerId(-1).setMaxBytes(4096);
+            PbFetchLogReqForTable table =
+                    request.addTablesReq()
+                            .setTableId(5)
+                            .setProjectionPushdownEnabled(true)
+                            .setProjectedFields(new int[] {0, 2});
+            table.addVariantFieldProjection().setColumnIndex(2).addFieldName("name");
+            table.addBucketsReq().setBucketId(0).setFetchOffset(12).setMaxFetchBytes(4096);
+            connection.send(ApiKeys.FETCH_LOG, request).get();
+            PbFetchLogReqForTable actual = received.get().getTablesReqAt(0);
+            assertThat(actual.getVariantFieldProjectionsCount()).isEqualTo(supportedVersion);
+            assertThat(actual.isProjectionPushdownEnabled()).isTrue();
+            assertThat(actual.getProjectedFields()).containsExactly(0, 2);
+            assertThat(actual.getBucketsReqAt(0).getFetchOffset()).isEqualTo(12);
+            assertThat(table.getVariantFieldProjectionsCount()).isEqualTo(1);
+            assertThat(table.getVariantFieldProjectionAt(0).getFieldNamesList())
+                    .containsExactly("name");
+        } finally {
+            connection.close().get();
+        }
+    }
+
     private static PutKvRequest putKvRequest(String originalPartitionName) {
         PutKvRequest request = new PutKvRequest().setTableId(1L).setAcks(1).setTimeoutMs(10_000);
         request.addBucketsReq().setBucketId(0).setRecords(new byte[0]);
@@ -635,7 +716,14 @@ public class ServerConnectionTest {
         }
     }
 
-    private static class OldWriteGatewayService extends TestingTabletGatewayService {
+    private static class OldVersionGatewayService extends TestingTabletGatewayService {
+        private final short prefixLookupVersion;
+        private final AtomicInteger prefixLookups = new AtomicInteger();
+
+        private OldVersionGatewayService(short prefixLookupVersion) {
+            this.prefixLookupVersion = prefixLookupVersion;
+        }
+
         @Override
         public CompletableFuture<ApiVersionsResponse> apiVersions(ApiVersionsRequest request) {
             return super.apiVersions(request)
@@ -646,6 +734,8 @@ public class ServerConnectionTest {
                                         apiVersion.setMaxVersion(2);
                                     } else if (apiVersion.getApiKey() == ApiKeys.PRODUCE_LOG.id) {
                                         apiVersion.setMaxVersion(0);
+                                    } else if (apiVersion.getApiKey() == ApiKeys.PREFIX_LOOKUP.id) {
+                                        apiVersion.setMaxVersion(prefixLookupVersion);
                                     }
                                 }
                                 return response;
@@ -660,6 +750,12 @@ public class ServerConnectionTest {
         @Override
         public CompletableFuture<ProduceLogResponse> produceLog(ProduceLogRequest request) {
             return CompletableFuture.completedFuture(new ProduceLogResponse());
+        }
+
+        @Override
+        public CompletableFuture<PrefixLookupResponse> prefixLookup(PrefixLookupRequest request) {
+            prefixLookups.incrementAndGet();
+            return CompletableFuture.completedFuture(new PrefixLookupResponse());
         }
     }
 

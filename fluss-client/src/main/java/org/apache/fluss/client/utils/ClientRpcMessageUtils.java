@@ -325,8 +325,11 @@ public class ClientRpcMessageUtils {
     }
 
     public static PrefixLookupRequest makePrefixLookupRequest(
-            long tableId, Collection<PrefixLookupBatch> lookupBatches) {
+            long tableId, Collection<PrefixLookupBatch> lookupBatches, int maxCandidates) {
         PrefixLookupRequest request = new PrefixLookupRequest().setTableId(tableId);
+        if (maxCandidates > 0) {
+            request.setMaxCandidates(maxCandidates);
+        }
         lookupBatches.forEach(
                 (batch) -> {
                     TableBucket tb = batch.tableBucket();
@@ -725,7 +728,9 @@ public class ClientRpcMessageUtils {
                         response.getRebalanceId(),
                         totalRebalanceStatus,
                         progress,
-                        rebalanceProgress));
+                        rebalanceProgress,
+                        response.hasStartedAtMs() ? response.getStartedAtMs() : -1,
+                        response.hasCompletedAtMs() ? response.getCompletedAtMs() : -1));
     }
 
     private static RebalancePlanForBucket toRebalancePlanForBucket(

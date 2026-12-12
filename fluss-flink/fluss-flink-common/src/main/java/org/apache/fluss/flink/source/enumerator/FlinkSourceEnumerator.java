@@ -53,9 +53,7 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.predicate.Predicate;
 import org.apache.fluss.shaded.guava32.com.google.common.collect.Lists;
-import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.ExceptionUtils;
-import org.apache.fluss.utils.PartitionUtils;
 
 import org.apache.flink.annotation.Internal;
 import org.apache.flink.annotation.VisibleForTesting;
@@ -856,56 +854,23 @@ public class FlinkSourceEnumerator
                                             tableInfo
                                                     .getTableConfig()
                                                     .isHistoricalPartitionEnabled());
-            List<PartitionInfo> partitionInfos =
-                    flussAdmin.listPartitionInfos(tablePath, includeHistoricalPartition).get();
-            return new LinkedHashSet<>(applyPartitionFilter(partitionInfos));
+
+            List<PartitionInfo> partitionInfos;
+            if (partitionFilters == null) {
+                partitionInfos =
+                        flussAdmin.listPartitionInfos(tablePath, includeHistoricalPartition).get();
+            } else {
+                partitionInfos =
+                        flussAdmin
+                                .listPartitionInfosByPredicate(
+                                        tableInfo, partitionFilters, includeHistoricalPartition)
+                                .get();
+            }
+            return new LinkedHashSet<>(partitionInfos);
         } catch (Exception e) {
             throw new FlinkRuntimeException(
                     String.format("Failed to list partitions for %s", tablePath),
                     ExceptionUtils.stripCompletionException(e));
-        }
-    }
-
-    /** Apply partition filter to ordinary partitions, retaining the shared historical partition. */
-    private List<PartitionInfo> applyPartitionFilter(List<PartitionInfo> partitionInfos) {
-        if (partitionFilters == null) {
-            return partitionInfos;
-        } else {
-            int originalSize = partitionInfos.size();
-            RowType partitionRowType = PartitionUtils.partitionRowType(tableInfo);
-            // Historical logs contain multiple business partitions. Keep their subscription and
-            // let Flink filter each record using its original business partition values.
-            List<PartitionInfo> filteredPartitionInfos =
-                    partitionInfos.stream()
-                            .filter(
-                                    partition ->
-                                            HISTORICAL_PARTITION_VALUE.equals(
-                                                            partition.getPartitionName())
-                                                    || partitionFilters.test(
-                                                            PartitionUtils.toPartitionRow(
-                                                                    partition
-                                                                            .getResolvedPartitionSpec()
-                                                                            .getPartitionValues(),
-                                                                    partitionRowType)))
-                            .collect(Collectors.toList());
-
-            int filteredSize = filteredPartitionInfos.size();
-            if (originalSize != filteredSize) {
-                LOG.debug(
-                        "Applied partition filter for table {}: {} partitions filtered down to {} "
-                                + "retained partitions with predicate: {}. Partitions after filtering: {}",
-                        tablePath,
-                        originalSize,
-                        filteredSize,
-                        partitionFilters,
-                        filteredPartitionInfos);
-            } else {
-                LOG.debug(
-                        "Partition filter applied for table {}, but all {} partitions were retained",
-                        tablePath,
-                        originalSize);
-            }
-            return filteredPartitionInfos;
         }
     }
 
@@ -1833,6 +1798,7 @@ public class FlinkSourceEnumerator
     }
 
     // --------------- private class ---------------
+
     /** A container class to hold the newly added partitions and removed partitions. */
     private static class PartitionChange {
         private final Collection<Partition> initialPartitions;

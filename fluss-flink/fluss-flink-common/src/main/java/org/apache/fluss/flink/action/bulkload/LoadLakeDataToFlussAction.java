@@ -155,7 +155,8 @@ public class LoadLakeDataToFlussAction implements Action {
                     admin,
                     target.newBulkLoad(),
                     tableInfo,
-                    lakeStorage.createLakeSource(tableInfo.getLakeTablePath()),
+                    lakeStorage.createLakeSource(
+                            tableInfo.getLakeTablePath(), tableInfo.getTableConfig()),
                     snapshotId,
                     fixedBulkLoadId);
         }

@@ -44,6 +44,8 @@ public interface TypedLogScanner<T> extends AutoCloseable {
      *
      * @param timeout the timeout to poll.
      * @return the result of poll.
+     * @throws org.apache.fluss.exception.LogDecodeException if a log batch cannot be decoded. The
+     *     exception provides a verified resume offset when available.
      */
     TypedScanRecords<T> poll(Duration timeout);
 

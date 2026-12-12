@@ -55,6 +55,7 @@ match result {
 | `IllegalArgument`              | Invalid arguments passed to an API method                    |
 | `UnsupportedOperation`         | Operation not supported on the table type                    |
 | `FlussAPIError`                | Server-side API errors returned by the Fluss cluster         |
+| `LogDecodeError`               | A log scan cannot decode a batch                             |
 
 Server side errors are represented as `FlussAPIError` with a specific error code. Use the `api_error()` helper to match them ergonomically:
 
@@ -209,6 +210,41 @@ match result {
         eprintln!("Row does not match table schema");
     }
     _ => {}
+}
+```
+
+### Undecodable Log Batch
+
+Polling can return already decoded records before reporting `Error::LogDecodeError`. The scanner
+caches the error for the bucket's current subscription. To skip the remaining records of the
+failed batch, subscribe at `next_offset` when available.
+Subscribing at `offset + 1` can land inside the same batch.
+
+`offset` reports the failed batch's base offset when available. Otherwise it gives the scan
+position, which may be inside a batch. `next_offset` is present only when the client can
+confirm the batch boundary ahead of the scan position. Schema lookup failures and I/O errors
+on downloaded log files follow the fetch error path.
+
+See [Upgrade Notes](upgrade-notes.md) for changes to existing `Error` matches.
+
+```rust
+use fluss::error::Error;
+
+match scanner.poll(timeout).await {
+    Err(Error::LogDecodeError { table_bucket, offset, next_offset: Some(next_offset), .. }) => {
+        eprintln!("Skipping undecodable batch at offset {offset} of {table_bucket}");
+        let bucket = table_bucket.bucket_id();
+        match table_bucket.partition_id() {
+            Some(partition_id) => {
+                scanner.subscribe_partition(partition_id, bucket, next_offset).await?
+            }
+            None => scanner.subscribe(bucket, next_offset).await?,
+        }
+    }
+    Err(e) => return Err(e),
+    Ok(records) => {
+        // handle records
+    }
 }
 ```
 

@@ -40,6 +40,7 @@ import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.row.encode.KvValueEncoding;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypeRoot;
@@ -146,11 +147,13 @@ public class TableDescriptorValidation {
         checkKvTTL(tableConf, schema, hasPrimaryKey);
         checkKvFormatVersion(tableConf);
         checkKvValueLayout(tableConf, hasPrimaryKey);
+        checkKvValueEncoding(tableConf, hasPrimaryKey);
         checkPartition(tableConf, tableDescriptor.getPartitionKeys(), schema.getRowType());
         checkSystemColumns(schema.getRowType());
         validateStatisticsConfig(tableDescriptor);
         checkTableLakeFormatMatchesCluster(tableConf, clusterDataLakeFormat);
         checkCustomLakePathSupported(tableConf, clusterDataLakeFormat);
+        checkLakeBranchSupported(tableConf, clusterDataLakeFormat);
     }
 
     /** Validates the schema after altering table columns. */
@@ -266,6 +269,25 @@ public class TableDescriptorValidation {
         if (dataLakeFormat != DataLakeFormat.PAIMON && dataLakeFormat != DataLakeFormat.ICEBERG) {
             throw new InvalidConfigException(
                     "Custom lake table path is only supported for Paimon and Iceberg.");
+        }
+    }
+
+    private static void checkLakeBranchSupported(
+            Configuration tableConf, @Nullable DataLakeFormat clusterDataLakeFormat) {
+        if (!tableConf.contains(ConfigOptions.TABLE_DATALAKE_BRANCH)) {
+            return;
+        }
+        DataLakeFormat format =
+                tableConf
+                        .getOptional(ConfigOptions.TABLE_DATALAKE_FORMAT)
+                        .orElse(clusterDataLakeFormat);
+        if (format != DataLakeFormat.PAIMON) {
+            throw new InvalidConfigException(
+                    "'table.datalake.branch' is only supported for Paimon.");
+        }
+        String branch = tableConf.get(ConfigOptions.TABLE_DATALAKE_BRANCH);
+        if (branch.trim().isEmpty()) {
+            throw new InvalidConfigException("'table.datalake.branch' must not be empty.");
         }
     }
 
@@ -459,6 +481,19 @@ public class TableDescriptorValidation {
                             ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION.key(),
                             layout.version(),
                             ConfigOptions.TABLE_KV_TTL.key()));
+        }
+    }
+
+    private static void checkKvValueEncoding(Configuration tableConf, boolean hasPrimaryKey) {
+        if (tableConf.get(ConfigOptions.TABLE_KV_VALUE_ENCODING) != KvValueEncoding.KEY_EXCLUDED) {
+            return;
+        }
+        if (!hasPrimaryKey
+                || tableConf.get(ConfigOptions.TABLE_KV_FORMAT) != KvFormat.COMPACTED
+                || tableConf.getOptional(ConfigOptions.TABLE_DATALAKE_FORMAT).isPresent()
+                || tableConf.get(ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED)) {
+            throw new InvalidConfigException(
+                    "KEY_EXCLUDED requires a non-lake COMPACTED primary key table.");
         }
     }
 

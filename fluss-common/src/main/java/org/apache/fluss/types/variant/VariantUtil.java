@@ -18,6 +18,7 @@
 package org.apache.fluss.types.variant;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.utils.ByteArraySlice;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -402,20 +403,28 @@ public final class VariantUtil {
         int offsetStart = idStart + numFields * idSize;
         int dataStart = containerDataStart(value, offset, true);
 
-        // Objects are ordered by UTF-8 field names, independently of dictionary ID order.
-        int lo = 0, hi = numFields - 1;
-        while (lo <= hi) {
-            int mid = (lo + hi) >>> 1;
-            int midId = readUnsignedLE(value, idStart + mid * idSize, idSize);
-            int comparison = compareFieldIds(metadata, midId, fieldId);
-            if (comparison < 0) {
-                lo = mid + 1;
-            } else if (comparison > 0) {
-                hi = mid - 1;
-            } else {
-                int fieldOffset = readUnsignedLE(value, offsetStart + mid * offsetSize, offsetSize);
-                int dataSize = readUnsignedLE(value, dataStart - offsetSize, offsetSize);
-                return childOffset(value, dataStart, dataSize, fieldOffset);
+        // Keep the Parquet UTF-8 lookup first; Flink 2.2/2.3 object indexes use UTF-16.
+        for (int attempt = 0; attempt < 2; attempt++) {
+            boolean utf16 = attempt == 1;
+            String fieldName = utf16 ? metadataFieldName(metadata, fieldId) : null;
+            int lo = 0, hi = numFields - 1;
+            while (lo <= hi) {
+                int mid = (lo + hi) >>> 1;
+                int midId = readUnsignedLE(value, idStart + mid * idSize, idSize);
+                int comparison =
+                        utf16
+                                ? metadataFieldName(metadata, midId).compareTo(fieldName)
+                                : compareFieldIds(metadata, midId, fieldId);
+                if (comparison < 0) {
+                    lo = mid + 1;
+                } else if (comparison > 0) {
+                    hi = mid - 1;
+                } else {
+                    int fieldOffset =
+                            readUnsignedLE(value, offsetStart + mid * offsetSize, offsetSize);
+                    int dataSize = readUnsignedLE(value, dataStart - offsetSize, offsetSize);
+                    return childOffset(value, dataStart, dataSize, fieldOffset);
+                }
             }
         }
         return -1;
@@ -620,7 +629,7 @@ public final class VariantUtil {
     // --------------------------------------------------------------------------------------------
 
     /**
-     * Encodes an object value from field IDs and corresponding field value byte arrays. Fields are
+     * Encodes an object value from field IDs and corresponding encoded value slices. Fields are
      * sorted by UTF-8 field name in the output, retaining their original dictionary IDs.
      *
      * <p>Uses the smallest widths that can hold the largest field ID and the final data offset. The
@@ -632,7 +641,7 @@ public final class VariantUtil {
      * @return the encoded object value bytes
      */
     public static byte[] encodeObject(
-            byte[] metadata, List<Integer> fieldIds, List<byte[]> fieldValues) {
+            byte[] metadata, List<Integer> fieldIds, List<ByteArraySlice> fieldValues) {
         int n = fieldIds.size();
         checkArgument(n == fieldValues.size(), "Field IDs and values must have the same size.");
         checkComponentSize(3L + 2L * n);
@@ -642,7 +651,7 @@ public final class VariantUtil {
             int id = fieldIds.get(i);
             checkArgument(id >= 0 && id < metadataDictSize(metadata), "Invalid field ID: %s", id);
             maxId = Math.max(maxId, id);
-            dataSize = checkComponentSize((long) dataSize + fieldValues.get(i).length);
+            dataSize = checkComponentSize((long) dataSize + fieldValues.get(i).length());
         }
         int idWidth = unsignedWidth(maxId);
         int offsetWidth = unsignedWidth(dataSize);
@@ -672,12 +681,45 @@ public final class VariantUtil {
             int index = indices[i];
             writeUnsignedLE(result, idsStart + i * idWidth, fieldIds.get(index), idWidth);
             writeUnsignedLE(result, offsetsStart + i * offsetWidth, dataOffset, offsetWidth);
-            byte[] field = fieldValues.get(index);
-            System.arraycopy(field, 0, result, dataStart + dataOffset, field.length);
-            dataOffset += field.length;
+            ByteArraySlice field = fieldValues.get(index);
+            System.arraycopy(
+                    field.array(), field.offset(), result, dataStart + dataOffset, field.length());
+            dataOffset += field.length();
         }
         writeUnsignedLE(result, offsetsStart + n * offsetWidth, dataOffset, offsetWidth);
         return result;
+    }
+
+    /**
+     * Returns whether reconstructing an object with {@link #encodeObject} preserves its layout.
+     * Child encodings are left unchanged. Objects with wider headers, reordered payloads or gaps
+     * must retain their original binary encoding when byte equality is required.
+     */
+    public static boolean hasCanonicalObjectLayout(byte[] metadata, byte[] value) {
+        int count = objectSize(value, 0);
+        int dataStart = containerDataStart(value, 0, true);
+        int dataSize = 0;
+        int maxId = 0;
+        int previousId = -1;
+        for (int i = 0; i < count; i++) {
+            int id = objectFieldId(value, 0, i);
+            if (previousId >= 0 && compareFieldIds(metadata, previousId, id) >= 0) {
+                return false;
+            }
+            int offset = objectFieldValueOffset(value, 0, i);
+            if (offset != dataStart + dataSize) {
+                return false;
+            }
+            dataSize += valueSize(value, offset);
+            maxId = Math.max(maxId, id);
+            previousId = id;
+        }
+        int header =
+                BASIC_TYPE_OBJECT
+                        | ((unsignedWidth(dataSize) - 1) << 2)
+                        | ((unsignedWidth(maxId) - 1) << 4)
+                        | (count > 255 ? 1 << 6 : 0);
+        return (value[0] & 0xFF) == header && dataStart + dataSize == value.length;
     }
 
     // --------------------------------------------------------------------------------------------

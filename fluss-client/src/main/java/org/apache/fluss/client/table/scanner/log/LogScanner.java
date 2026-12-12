@@ -67,6 +67,8 @@ public interface LogScanner extends AutoCloseable {
      * @return the result of poll.
      * @throws java.lang.IllegalStateException if the scanner is not subscribed to any buckets to
      *     read from.
+     * @throws org.apache.fluss.exception.LogDecodeException if a log batch cannot be decoded. The
+     *     exception provides a verified resume offset when available.
      */
     ScanRecords poll(Duration timeout);
 

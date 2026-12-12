@@ -22,21 +22,43 @@ import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.ClientToServerITCaseBase;
 import org.apache.fluss.client.table.scanner.batch.BatchScanUtils;
 import org.apache.fluss.client.table.scanner.batch.BatchScanner;
+import org.apache.fluss.client.table.writer.DeleteResult;
+import org.apache.fluss.client.table.writer.UpsertResult;
 import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.InvalidTableException;
+import org.apache.fluss.metadata.DatabaseDescriptor;
+import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.row.encode.CompactedKeyEncoder;
+import org.apache.fluss.row.encode.KvKeyLayout;
+import org.apache.fluss.row.encode.KvNamespace;
+import org.apache.fluss.row.encode.KvValueEncoding;
+import org.apache.fluss.row.encode.ValueEncoder;
+import org.apache.fluss.server.kv.KvTablet;
+import org.apache.fluss.server.kv.snapshot.CompletedSnapshot;
+import org.apache.fluss.server.kv.snapshot.PeriodicSnapshotManager;
+import org.apache.fluss.server.kv.snapshot.ZooKeeperCompletedSnapshotHandleStore;
+import org.apache.fluss.server.replica.Replica;
+import org.apache.fluss.server.zk.data.BucketAssignment;
+import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.utils.ByteArraySlice;
 import org.apache.fluss.utils.CloseableIterator;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -44,9 +66,14 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.stream.Collectors;
 
+import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
+import static org.apache.fluss.server.testutils.KvTestUtils.registerInternalTable;
 import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
+import static org.apache.fluss.testutils.DataTestUtils.row;
+import static org.apache.fluss.testutils.InternalRowAssert.assertThatRow;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -70,6 +97,279 @@ class TableKvScanITCase extends ClientToServerITCaseBase {
             TableDescriptor.builder().schema(PK_SCHEMA).distributedBy(BUCKETS, "id").build();
 
     private final TestTableNames tableNames = new TestTableNames();
+
+    @ParameterizedTest
+    @CsvSource({"false,PLAIN", "true,PLAIN", "false,NAMESPACED", "true,NAMESPACED"})
+    void keyExcludedReadPathsSurviveRecovery(boolean snapshotRecovery, KvKeyLayout keyLayout)
+            throws Exception {
+        TablePath path =
+                tableNames.tablePath(
+                        DB, "key-excluded-recovery-" + snapshotRecovery + "-" + keyLayout);
+        TableDescriptor descriptor = keyExcludedDescriptor(keyLayout);
+        TableBucket bucket = createKeyExcludedBucket(path, descriptor);
+        Replica replica = FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(bucket);
+        assertThat(replica.getLogFormat()).isEqualTo(LogFormat.ARROW);
+        replica.getKvSnapshotManager().close();
+        Configuration smallFetch = new Configuration(clientConf);
+        smallFetch.setString(ConfigOptions.CLIENT_SCANNER_KV_FETCH_MAX_BYTES.key(), "1b");
+        String updatedId = "a-variable-length-key";
+        GenericRow initial = row(12, updatedId, "initial");
+        GenericRow untouched = row(12, "z-variable-length-key", "snapshot-only");
+        byte[] key =
+                keyLayout.encode(
+                        KvNamespace.DATA,
+                        CompactedKeyEncoder.createKeyEncoder(
+                                        descriptor.getSchema().getRowType(),
+                                        Collections.singletonList("id"))
+                                .encodeKey(initial));
+        CompletedSnapshot snapshot = null;
+        try (Connection connection = ConnectionFactory.createConnection(smallFetch);
+                Table table = connection.getTable(path)) {
+            assertThat(table.getTableInfo().getPhysicalPrimaryKeys()).containsExactly("id");
+            UpsertWriter writer = table.newUpsert().createWriter();
+            writer.upsert(initial);
+            writer.upsert(untouched);
+            writer.flush();
+            flushAndWait(replica.getKvTablet(), Long.MAX_VALUE);
+            if (snapshotRecovery) {
+                PeriodicSnapshotManager manager = replica.getKvSnapshotManager();
+                long snapshotId = manager.currentSnapshotId();
+                replica.getKvTablet()
+                        .getGuardedExecutor()
+                        .execute(
+                                () -> {
+                                    manager.start();
+                                    try {
+                                        manager.triggerSnapshot();
+                                    } finally {
+                                        manager.close();
+                                    }
+                                });
+                snapshot = FLUSS_CLUSTER_EXTENSION.waitUntilSnapshotFinished(bucket, snapshotId);
+                assertThat(snapshot.getLogOffset()).isEqualTo(replica.getLocalLogEndOffset());
+            }
+        }
+        admin.alterTable(
+                        path,
+                        Collections.singletonList(
+                                TableChange.addColumn(
+                                        "generation",
+                                        DataTypes.INT(),
+                                        null,
+                                        TableChange.ColumnPosition.last())),
+                        false)
+                .get();
+        GenericRow updated = row(12, updatedId, null, 99);
+        GenericRow retained = row(12, "z-variable-length-key", "snapshot-only", null);
+        long tailEnd;
+        byte[] persisted;
+        try (Connection connection = ConnectionFactory.createConnection(smallFetch);
+                Table table = connection.getTable(path)) {
+            if (snapshot != null) {
+                try (BatchScanner scanner =
+                                table.newScan()
+                                        .createBatchScanner(bucket, snapshot.getSnapshotID());
+                        BatchScanner live = table.newScan().createBatchScanner(bucket)) {
+                    List<InternalRow> snapshotRows = BatchScanUtils.collectRows(scanner);
+                    assertThat(snapshotRows)
+                            .satisfiesExactly(
+                                    actual ->
+                                            assertThatRow(actual)
+                                                    .withSchema(table.getTableInfo().getRowType())
+                                                    .isEqualTo(row(12, updatedId, "initial", null)),
+                                    actual ->
+                                            assertThatRow(actual)
+                                                    .withSchema(table.getTableInfo().getRowType())
+                                                    .isEqualTo(retained));
+                    assertThat(BatchScanUtils.collectRows(live))
+                            .zipSatisfy(
+                                    snapshotRows,
+                                    (actual, expected) ->
+                                            assertThatRow(actual)
+                                                    .withSchema(table.getTableInfo().getRowType())
+                                                    .isEqualTo(expected));
+                }
+            }
+            UpsertWriter writer = table.newUpsert().createWriter();
+            writer.upsert(updated);
+            CompletableFuture<UpsertResult> inserted =
+                    writer.upsert(row(12, "deleted", "discard", 99));
+            CompletableFuture<DeleteResult> deleted =
+                    writer.delete(row(12, "deleted", "discard", 99));
+            writer.flush();
+            inserted.get();
+            deleted.get();
+            tailEnd = replica.getLocalLogEndOffset();
+            flushAndWait(replica.getKvTablet(), tailEnd);
+            persisted = replica.getKvTablet().getRocksDBKv().get(key);
+            assertThat(persisted).hasSize(5);
+            if (snapshot != null) {
+                assertThat(snapshot.getLogOffset()).isLessThan(tailEnd);
+                assertThat(
+                                new ZooKeeperCompletedSnapshotHandleStore(
+                                                FLUSS_CLUSTER_EXTENSION.getZooKeeperClient())
+                                        .getLatestCompletedSnapshotHandle(bucket)
+                                        .get()
+                                        .retrieveCompleteSnapshot())
+                        .isEqualTo(snapshot);
+            } else {
+                assertThat(
+                                new ZooKeeperCompletedSnapshotHandleStore(
+                                                FLUSS_CLUSTER_EXTENSION.getZooKeeperClient())
+                                        .getLatestCompletedSnapshotHandle(bucket))
+                        .isEmpty();
+            }
+        }
+        int server = FLUSS_CLUSTER_EXTENSION.waitAndGetLeader(bucket);
+        FLUSS_CLUSTER_EXTENSION.stopTabletServer(server);
+        FLUSS_CLUSTER_EXTENSION.startTabletServer(server);
+        FLUSS_CLUSTER_EXTENSION.waitUntilTableReady(path);
+        replica = FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(bucket);
+        try (Connection connection = ConnectionFactory.createConnection(smallFetch);
+                Table table = connection.getTable(path)) {
+            try (BatchScanner scanner = table.newScan().limit(2).createBatchScanner()) {
+                assertThat(BatchScanUtils.collectRows(scanner)).containsExactly(updated, retained);
+            }
+            assertThat(replica.getKvTablet().getFlushedLogOffset()).isGreaterThanOrEqualTo(tailEnd);
+            assertThat(replica.getKvTablet().getRocksDBKv().get(key)).isEqualTo(persisted);
+            assertThatRow(
+                            table.newLookup()
+                                    .createLookuper()
+                                    .lookup(lookupKey(descriptor, 12, updatedId))
+                                    .get()
+                                    .getSingletonRow())
+                    .withSchema(table.getTableInfo().getRowType())
+                    .isEqualTo(updated);
+            byte[] expectedUpdated =
+                    ValueEncoder.encodeValue(
+                            (short) 2,
+                            compactedRow(
+                                    table.getTableInfo().getRowType(),
+                                    new Object[] {12, updatedId, null, 99}));
+            byte[] expectedRetained =
+                    snapshotRecovery
+                            ? ValueEncoder.encodeValue(
+                                    (short) 1,
+                                    compactedRow(
+                                            descriptor.getSchema().getRowType(),
+                                            new Object[] {
+                                                12, "z-variable-length-key", "snapshot-only"
+                                            }))
+                            : ValueEncoder.encodeValue(
+                                    (short) 2,
+                                    compactedRow(
+                                            table.getTableInfo().getRowType(),
+                                            new Object[] {
+                                                12, "z-variable-length-key", "snapshot-only", null
+                                            }));
+            KvTablet recoveredTablet = replica.getKvTablet();
+            assertThat(recoveredTablet.prefixLookup(key).get(0).toByteArray())
+                    .isEqualTo(expectedUpdated);
+            assertThat(recoveredTablet.limitScan(2))
+                    .extracting(ByteArraySlice::toByteArray)
+                    .containsExactly(expectedUpdated, expectedRetained);
+            try (BatchScanner scanner = table.newScan().createBatchScanner(bucket)) {
+                List<InternalRow> firstPage = drainOnePoll(scanner);
+                // Reading the next page must not overwrite rows from the previous decode buffer.
+                assertThat(drainOnePoll(scanner))
+                        .singleElement()
+                        .satisfies(
+                                actual ->
+                                        assertThatRow(actual)
+                                                .withSchema(table.getTableInfo().getRowType())
+                                                .isEqualTo(retained));
+                assertThat(firstPage)
+                        .singleElement()
+                        .satisfies(
+                                actual ->
+                                        assertThatRow(actual)
+                                                .withSchema(table.getTableInfo().getRowType())
+                                                .isEqualTo(updated));
+                assertThat(scanner.pollBatch(Duration.ofSeconds(10))).isNull();
+            }
+        }
+    }
+
+    @Test
+    void keyExcludedCreationAndAlterRules() throws Exception {
+        TablePath path = tableNames.tablePath(DB, "key-excluded-config");
+        TableDescriptor descriptor = keyExcludedDescriptor(KvKeyLayout.PLAIN);
+        admin.createDatabase(DB, DatabaseDescriptor.EMPTY, true).get();
+        assertThatThrownBy(
+                        () ->
+                                admin.createTable(
+                                                path,
+                                                keyExcludedDescriptor(KvKeyLayout.NAMESPACED),
+                                                false)
+                                        .get())
+                .hasRootCauseInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("Namespaced KV layout is reserved for internal tables.");
+        assertThatThrownBy(() -> admin.createTable(path, descriptor, false).get())
+                .hasRootCauseInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("reserved for internal tables");
+        createKeyExcludedBucket(path, descriptor);
+        admin.alterTable(
+                        path,
+                        Collections.singletonList(
+                                TableChange.set(ConfigOptions.TABLE_LOG_TTL.key(), "1 h")),
+                        false)
+                .get();
+        assertThat(admin.getTableInfo(path).get().getTableConfig().getKvValueEncoding())
+                .isEqualTo(KvValueEncoding.KEY_EXCLUDED);
+    }
+
+    private static TableDescriptor keyExcludedDescriptor(KvKeyLayout keyLayout) {
+        Schema.Builder schema =
+                Schema.newBuilder()
+                        .column("dt", DataTypes.INT().copy(false))
+                        .column("id", DataTypes.STRING())
+                        .column("payload", DataTypes.STRING());
+        TableDescriptor.Builder builder =
+                TableDescriptor.builder()
+                        .schema(
+                                (keyLayout == KvKeyLayout.NAMESPACED
+                                                ? schema.primaryKey("id")
+                                                : schema.primaryKey("dt", "id"))
+                                        .build())
+                        .distributedBy(1, "id")
+                        .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 1)
+                        .property(
+                                ConfigOptions.TABLE_KV_VALUE_ENCODING,
+                                KvValueEncoding.KEY_EXCLUDED);
+        return (keyLayout == KvKeyLayout.NAMESPACED
+                        ? builder.property(ConfigOptions.TABLE_KV_KEY_LAYOUT, keyLayout)
+                        : builder.partitionedBy("dt"))
+                .build();
+    }
+
+    private TableBucket createKeyExcludedBucket(TablePath path, TableDescriptor descriptor)
+            throws Exception {
+        admin.createDatabase(DB, DatabaseDescriptor.EMPTY, true).get();
+        TableAssignment.Builder assignment = TableAssignment.builder();
+        if (!descriptor.isPartitioned()) {
+            assignment.add(
+                    0,
+                    BucketAssignment.of(
+                            FLUSS_CLUSTER_EXTENSION.getTabletServerNodes().get(0).id()));
+        }
+        long tableId =
+                registerInternalTable(
+                        FLUSS_CLUSTER_EXTENSION, path, descriptor, assignment.build());
+        TableBucket bucket;
+        if (descriptor.isPartitioned()) {
+            admin.createPartition(path, newPartitionSpec("dt", "12"), false).get();
+            long partitionId = admin.listPartitionInfos(path).get().get(0).getPartitionId();
+            bucket = new TableBucket(tableId, partitionId, 0);
+        } else {
+            bucket = new TableBucket(tableId, 0);
+        }
+        FLUSS_CLUSTER_EXTENSION.waitUntilTableReady(path);
+        return bucket;
+    }
+
+    private static InternalRow lookupKey(TableDescriptor descriptor, int partition, String id) {
+        return descriptor.isPartitioned() ? row(partition, id) : row(id);
+    }
 
     @Test
     void wholeTableScanReturnsAllRows() throws Exception {

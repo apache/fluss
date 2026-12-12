@@ -131,7 +131,9 @@ public class LogFetcherITCase extends ClientToServerITCaseBase {
                         DEFAULT_REMOTE_DATA_DIR,
                         System.currentTimeMillis(),
                         System.currentTimeMillis());
-        logFetcher.registerTable(new TableScanSpec(tableInfo, null, null), clientSchemaGetter);
+        logFetcher.registerTable(
+                new TableScanSpec(tableInfo, null, null, Collections.emptyMap()),
+                clientSchemaGetter);
     }
 
     @Test
@@ -212,7 +214,8 @@ public class LogFetcherITCase extends ClientToServerITCaseBase {
                                 DATA1_TABLE_INFO.getCreatedTime(),
                                 DATA1_TABLE_INFO.getModifiedTime()),
                         null,
-                        null),
+                        null,
+                        Collections.emptyMap()),
                 clientSchemaGetter);
         newSchemaLogFetcher.sendFetches();
         // The fetcher is async to fetch data, so we need to wait the result write to the
@@ -317,10 +320,12 @@ public class LogFetcherITCase extends ClientToServerITCaseBase {
                         TestingScannerMetricGroup.newInstance(),
                         new RemoteFileDownloader(1),
                         LogRecordReadContext.SchemaResolution.TARGET);
-        fairFetcher.registerTable(new TableScanSpec(tableInfo, null, null), clientSchemaGetter);
+        fairFetcher.registerTable(
+                new TableScanSpec(tableInfo, null, null, Collections.emptyMap()),
+                clientSchemaGetter);
         TableInfo otherTableInfo = admin.getTableInfo(otherTablePath).get();
         fairFetcher.registerTable(
-                new TableScanSpec(otherTableInfo, null, null),
+                new TableScanSpec(otherTableInfo, null, null, Collections.emptyMap()),
                 new ClientSchemaGetter(otherTablePath, otherTableInfo.getSchemaInfo(), admin));
 
         try {
@@ -395,7 +400,9 @@ public class LogFetcherITCase extends ClientToServerITCaseBase {
                         new RemoteFileDownloader(1),
                         LogRecordReadContext.SchemaResolution.TARGET);
 
-        logFetcher.registerTable(new TableScanSpec(tableInfo, null, null), clientSchemaGetter);
+        logFetcher.registerTable(
+                new TableScanSpec(tableInfo, null, null, Collections.emptyMap()),
+                clientSchemaGetter);
         // send fetches to fetch data, should have no available fetch.
         logFetcher.sendFetches();
         assertThat(logFetcher.hasAvailableFetches()).isFalse();
@@ -434,7 +441,9 @@ public class LogFetcherITCase extends ClientToServerITCaseBase {
                         TestingScannerMetricGroup.newInstance(),
                         new RemoteFileDownloader(1),
                         LogRecordReadContext.SchemaResolution.TARGET);
-        logFetcher.registerTable(new TableScanSpec(tableInfo, null, null), clientSchemaGetter);
+        logFetcher.registerTable(
+                new TableScanSpec(tableInfo, null, null, Collections.emptyMap()),
+                clientSchemaGetter);
 
         ExecutorService executor = Executors.newSingleThreadExecutor();
         Future<?> future =

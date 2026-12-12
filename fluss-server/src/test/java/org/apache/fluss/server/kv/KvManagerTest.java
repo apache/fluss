@@ -22,13 +22,15 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.exception.FlussRuntimeException;
-import org.apache.fluss.metadata.KvFormat;
+import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.metrics.Gauge;
 import org.apache.fluss.metrics.MetricNames;
@@ -38,7 +40,12 @@ import org.apache.fluss.record.KvRecordBatch;
 import org.apache.fluss.record.KvRecordTestUtils;
 import org.apache.fluss.record.TestData;
 import org.apache.fluss.record.TestingSchemaGetter;
+import org.apache.fluss.row.BinaryString;
+import org.apache.fluss.row.GenericRow;
+import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.ValueEncoder;
+import org.apache.fluss.server.kv.historical.HistoricalKvKeyEncoder;
+import org.apache.fluss.server.kv.rocksdb.RocksDBKv;
 import org.apache.fluss.server.log.LogManager;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.metrics.group.TabletServerMetricGroup;
@@ -50,12 +57,14 @@ import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.ZooKeeperExtension;
 import org.apache.fluss.server.zk.data.TableRegistration;
 import org.apache.fluss.testutils.common.AllCallbackWrapper;
+import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.ByteArraySlice;
 import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.clock.SystemClock;
 import org.apache.fluss.utils.concurrent.FlussScheduler;
 
+import io.github.fluss_contrib.rocksdb.FlushOptions;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -78,7 +87,9 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -86,12 +97,13 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
 
-import static org.apache.fluss.compression.ArrowCompressionInfo.DEFAULT_COMPRESSION;
 import static org.apache.fluss.record.TestData.DATA1_SCHEMA_PK;
 import static org.apache.fluss.record.TestData.DATA2_SCHEMA;
 import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
+import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assumptions.assumeThat;
@@ -156,14 +168,17 @@ final class KvManagerTest {
                         SystemClock.getInstance(),
                         TestingMetricGroups.TABLET_SERVER_METRICS,
                         localDiskManager);
-        kvManager =
-                KvManager.create(
-                        conf,
-                        zkClient,
-                        logManager,
-                        TestingMetricGroups.TABLET_SERVER_METRICS,
-                        localDiskManager);
+        kvManager = createKvManager();
         kvManager.startup();
+    }
+
+    private KvManager createKvManager() throws IOException {
+        return KvManager.create(
+                conf,
+                zkClient,
+                logManager,
+                TestingMetricGroups.TABLET_SERVER_METRICS,
+                localDiskManager);
     }
 
     @AfterEach
@@ -176,6 +191,182 @@ final class KvManagerTest {
         }
         if (localDiskManager != null) {
             localDiskManager.close();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "COMPACTED, false, true, false",
+        "COMPACTED, true, false, false",
+        "HISTORICAL, false, true, false",
+        "HISTORICAL, true, false, false",
+        "PAIMON, false, true, false",
+        "PAIMON, true, false, false",
+        "DEFAULT_BUCKET_KEY, false, true, false",
+        "DEFAULT_BUCKET_KEY, true, false, false",
+        "COMPACTED, true, true, true"
+    })
+    void testClusterPrefixBloomOnCreateAndRecovery(
+            PrefixBloomTable table, boolean enabled, boolean enabledOnRecovery, boolean partitioned)
+            throws Exception {
+        kvManager.shutdown();
+        conf.set(ConfigOptions.KV_USE_BLOOM_FILTER, false);
+        conf.set(ConfigOptions.KV_USE_PREFIX_BLOOM_FILTER, enabled);
+        conf.set(ConfigOptions.KV_PARTITIONED_INDEX_FILTERS, partitioned);
+        conf.set(ConfigOptions.KV_BLOOM_FILTER_BLOCK_BASED_MODE, partitioned);
+        kvManager = createKvManager();
+        kvManager.startup();
+
+        boolean historical = table == PrefixBloomTable.HISTORICAL;
+        boolean paimon = table == PrefixBloomTable.PAIMON;
+        boolean defaultBucketKey = table == PrefixBloomTable.DEFAULT_BUCKET_KEY;
+        boolean supportsPrefixBloom = table == PrefixBloomTable.COMPACTED;
+        String partitionName = historical ? HISTORICAL_PARTITION_VALUE : "2026-10-28";
+        initTableBuckets(partitionName);
+        Schema schema =
+                Schema.newBuilder()
+                        .column("dt", DataTypes.STRING())
+                        .column("a", DataTypes.INT())
+                        .column("id", DataTypes.INT())
+                        .column("b", DataTypes.STRING())
+                        .primaryKey("dt", "a", "id")
+                        .build();
+        Configuration tableConf = new Configuration();
+        tableConf.set(ConfigOptions.TABLE_KV_FORMAT_VERSION, paimon ? 1 : 2);
+        if (paimon) {
+            tableConf.set(ConfigOptions.TABLE_DATALAKE_FORMAT, DataLakeFormat.PAIMON);
+        }
+        TablePath path =
+                TablePath.of(
+                        "db1",
+                        String.format(
+                                "prefix_bloom_%s_%s_%s_%s",
+                                table.name().toLowerCase(Locale.ROOT),
+                                enabled,
+                                enabledOnRecovery,
+                                partitioned));
+        zkClient.registerSchema(path, schema, schemaId);
+        long now = System.currentTimeMillis();
+        List<String> physicalPrimaryKeys = Arrays.asList("a", "id");
+        zkClient.registerTable(
+                path,
+                new TableRegistration(
+                        tableBucket1.getTableId(),
+                        null,
+                        Collections.singletonList("dt"),
+                        new TableDescriptor.TableDistribution(
+                                1,
+                                defaultBucketKey
+                                        ? physicalPrimaryKeys
+                                        : Collections.singletonList("a")),
+                        tableConf.toMap(),
+                        Collections.emptyMap(),
+                        null,
+                        now,
+                        now),
+                false);
+        PhysicalTablePath physicalPath = PhysicalTablePath.of(path, partitionName);
+        LogTablet log =
+                logManager.getOrCreateLog(
+                        tempDir, physicalPath, tableBucket1, LogFormat.ARROW, 1, true);
+        SchemaGetter getter = new TestingSchemaGetter(new SchemaInfo(schema, schemaId));
+        KvTablet tablet =
+                kvManager.getOrCreateKv(
+                        physicalPath,
+                        tableBucket1,
+                        log,
+                        KvManager.getTableInfo(zkClient, path),
+                        getter,
+                        null);
+        KeyEncoder keyEncoder =
+                KeyEncoder.ofPrimaryKeyEncoder(
+                        schema.getRowType(),
+                        physicalPrimaryKeys,
+                        new TableConfig(tableConf),
+                        defaultBucketKey);
+        BinaryString day = BinaryString.fromString("2026-10-28");
+        RocksDBKv kv = tablet.getRocksDBKv();
+        List<byte[]> keys = new ArrayList<>();
+        for (int id : new int[] {7, 8}) {
+            byte[] key = keyEncoder.encodeKey(GenericRow.of(day, 42, id, null));
+            if (historical) {
+                key = HistoricalKvKeyEncoder.encode("2026-10-28", key);
+            }
+            kv.put(key, key);
+            keys.add(key);
+        }
+        byte[] prefix =
+                supportsPrefixBloom
+                        ? KeyEncoder.ofPrimaryKeyEncoder(
+                                        schema.getRowType(),
+                                        Collections.singletonList("a"),
+                                        new TableConfig(tableConf),
+                                        false)
+                                .encodeKey(GenericRow.of(day, 42, 7, null))
+                        : keys.get(0);
+        List<byte[]> prefixMatches = supportsPrefixBloom ? keys : Collections.singletonList(prefix);
+        try (FlushOptions flush = new FlushOptions().setWaitForFlush(true)) {
+            kv.getDb().flush(flush);
+        }
+        if (partitioned) {
+            assertThat(kv.getDb().getPropertiesOfAllTables().values())
+                    .singleElement()
+                    .satisfies(
+                            sst -> {
+                                assertThat(sst.getIndexPartitions()).isPositive();
+                                assertThat(sst.getFilterSize()).isPositive();
+                                assertThat(sst.getUserCollectedProperties())
+                                        .containsEntry(
+                                                "rocksdb.block.based.table.whole.key.filtering",
+                                                "0")
+                                        .containsEntry(
+                                                "rocksdb.block.based.table.prefix.filtering", "1");
+                            });
+        }
+        File tabletDir = tablet.getKvTabletDir();
+        assertPrefixBloomOptions(tabletDir, enabled && supportsPrefixBloom);
+        assertStoredKeysReadable(kv, keys, prefix, prefixMatches);
+        kvManager.shutdown();
+        conf.set(ConfigOptions.KV_USE_PREFIX_BLOOM_FILTER, enabledOnRecovery);
+        kvManager = createKvManager();
+        KvTablet recovered = kvManager.loadKv(tabletDir, getter, null);
+        assertPrefixBloomOptions(tabletDir, enabledOnRecovery && supportsPrefixBloom);
+        assertStoredKeysReadable(recovered.getRocksDBKv(), keys, prefix, prefixMatches);
+    }
+
+    private enum PrefixBloomTable {
+        COMPACTED,
+        HISTORICAL,
+        PAIMON,
+        DEFAULT_BUCKET_KEY
+    }
+
+    private static void assertStoredKeysReadable(
+            RocksDBKv kv, List<byte[]> keys, byte[] prefix, List<byte[]> prefixMatches)
+            throws IOException {
+        for (byte[] key : keys) {
+            assertThat(kv.get(key)).isEqualTo(key);
+        }
+        try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(prefix)) {
+            assertThat(lookup.readAll()).containsExactlyElementsOf(prefixMatches);
+        }
+    }
+
+    private static void assertPrefixBloomOptions(File tabletDir, boolean expected)
+            throws IOException {
+        try (Stream<Path> files = Files.walk(tabletDir.toPath())) {
+            Path latest =
+                    files.filter(p -> p.getFileName().toString().startsWith("OPTIONS-"))
+                            .max(Comparator.comparing(p -> p.getFileName().toString()))
+                            .get();
+            String options = new String(Files.readAllBytes(latest), StandardCharsets.UTF_8);
+            if (expected) {
+                assertThat(options).contains("prefix_extractor=rocksdb.LayoutPrefix.v1:v32");
+                assertThat(options).contains("filter_policy=bloomfilter");
+            } else {
+                assertThat(options).doesNotContain("prefix_extractor=rocksdb.LayoutPrefix");
+                assertThat(options).doesNotContain("filter_policy=bloomfilter");
+            }
         }
     }
 
@@ -1084,10 +1275,15 @@ final class KvManagerTest {
                 physicalTablePath,
                 tableBucket,
                 logTablet,
-                KvFormat.COMPACTED,
+                TableInfo.of(
+                        tablePath,
+                        tableBucket.getTableId(),
+                        schemaId,
+                        TableDescriptor.builder().schema(DATA1_SCHEMA_PK).distributedBy(3).build(),
+                        tempDir.toURI().toString(),
+                        0L,
+                        0L),
                 schemaGetter,
-                new TableConfig(new Configuration()),
-                DEFAULT_COMPRESSION,
                 null);
     }
 

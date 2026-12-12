@@ -73,6 +73,8 @@ public interface MultiTableLogScanner extends AutoCloseable {
      * @return the result of poll, organized by {@link TablePath} and {@link
      *     org.apache.fluss.metadata.TableBucket}.
      * @throws IllegalStateException if the scanner is not subscribed to any buckets.
+     * @throws org.apache.fluss.exception.LogDecodeException if a log batch cannot be decoded. The
+     *     exception provides a verified resume offset when available.
      */
     MultiTableRecords poll(Duration timeout);
 

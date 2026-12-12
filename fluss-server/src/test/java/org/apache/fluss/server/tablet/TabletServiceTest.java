@@ -168,7 +168,14 @@ class TabletServiceTest extends ReplicaTestBase {
         // The test clock does not advance, so the follower remains in the ISR.
         FetchParams followerFetch = new FetchParams(TABLET_SERVER_ID + 1, Integer.MAX_VALUE);
         followerFetch.setCurrentFetch(
-                OFFSETS_TABLE_ID, initialLogEnd, Integer.MAX_VALUE, null, null, null, null);
+                OFFSETS_TABLE_ID,
+                initialLogEnd,
+                Integer.MAX_VALUE,
+                null,
+                null,
+                null,
+                null,
+                Collections.emptyMap());
         replica.fetchRecords(followerFetch);
 
         CompletableFuture<CommitConsumerOffsetsResponse> first =
@@ -193,7 +200,8 @@ class TabletServiceTest extends ReplicaTestBase {
                 null,
                 null,
                 null,
-                null);
+                null,
+                Collections.emptyMap());
         replica.fetchRecords(followerFetch);
         assertCommitResult(first, Errors.NONE);
         assertCommitResult(second, Errors.NONE);

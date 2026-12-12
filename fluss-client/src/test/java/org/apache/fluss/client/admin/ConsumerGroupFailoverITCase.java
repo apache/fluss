@@ -431,6 +431,7 @@ public class ConsumerGroupFailoverITCase extends ClientToServerITCaseBase {
                                             tablePath,
                                             table.getTableInfo().getSchemaInfo(),
                                             connection.getAdmin()),
+                                    null,
                                     null)) {
                         scanner.subscribeFromBeginning(0);
                         scanner.commitSync(initialOffset);

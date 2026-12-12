@@ -45,8 +45,8 @@ import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
- * Provides the {@link SslContext} for new connections and replaces it when the keystore or
- * truststore file changes.
+ * Provides the {@link SslContext} for new connections and replaces it when a key or trust file
+ * changes.
  *
  * <p>A context, once handed out, is never changed. A reload builds a new context and publishes it
  * with one volatile write, so open connections keep their session and new connections use the new
@@ -229,11 +229,9 @@ public final class SslContextProvider implements Supplier<SslContext>, AutoClose
                 LOG.debug("Failed again to reload the TLS key material.", e);
             } else {
                 LOG.warn(
-                        "Failed to reload the TLS key material from the keystore '{}' and the "
-                                + "truststore '{}'. New connections keep using the key material "
-                                + "loaded before.",
-                        config.keystorePath(),
-                        config.truststorePath(),
+                        "Failed to reload the TLS key material from {}. New connections keep "
+                                + "using the key material loaded before.",
+                        config.describeFiles(),
                         e);
             }
             lastFailureMessage = e.getMessage();
@@ -245,10 +243,9 @@ public final class SslContextProvider implements Supplier<SslContext>, AutoClose
         }
         current = reloaded.get();
         LOG.info(
-                "Reloaded the TLS key material from the keystore '{}' and the truststore '{}' for "
-                        + "new connections. Certificate before: {}. Certificate now: {}.",
-                config.keystorePath(),
-                config.truststorePath(),
+                "Reloaded the TLS key material from {} for new connections. Certificate before: "
+                        + "{}. Certificate now: {}.",
+                config.describeFiles(),
                 describe(previous.certificate()),
                 describe(current.certificate()));
         // A new certificate that is already near expiry is reported at once.
@@ -282,15 +279,15 @@ public final class SslContextProvider implements Supplier<SslContext>, AutoClose
         X509Certificate certificate = loaded.certificate();
         if (certificate.getNotAfter().getTime() <= now) {
             LOG.warn(
-                    "The TLS certificate in the keystore '{}' has expired: {}. Replace the file; "
-                            + "it is loaded for new connections without a restart.",
-                    config.keystorePath(),
+                    "The TLS certificate in {} has expired: {}. Replace the file; it is loaded "
+                            + "for new connections without a restart.",
+                    config.describeCertificateFile(),
                     describe(certificate));
         } else {
             LOG.warn(
-                    "The TLS certificate in the keystore '{}' expires in {} day(s): {}. Replace "
-                            + "the file; it is loaded for new connections without a restart.",
-                    config.keystorePath(),
+                    "The TLS certificate in {} expires in {} day(s): {}. Replace the file; it is "
+                            + "loaded for new connections without a restart.",
+                    config.describeCertificateFile(),
                     certificateDaysToExpiry(),
                     describe(certificate));
         }

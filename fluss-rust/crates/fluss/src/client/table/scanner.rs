@@ -67,6 +67,7 @@ use crate::client::consumer_offsets::ConsumerGroup;
 use crate::client::{ConsumerGroupOptions, OffsetAndMetadata};
 
 mod consumer_group;
+mod offset_fetcher;
 
 pub(super) const DEFAULT_POLL_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -102,7 +103,7 @@ impl<'a> TableScan<'a> {
 
     /// Enables persisted offsets for a manually assigned consumer group.
     /// Existing subscriptions still use their explicit starting offsets; use
-    /// `subscribe_from_committed` to restore them. No background commits are made.
+    /// `subscribe_from_committed` to restore them. By default, poll triggers an asynchronous commit when the five-second interval is due.
     pub fn with_consumer_group(mut self, options: ConsumerGroupOptions) -> Result<Self> {
         options.validate()?;
         self.consumer_group = Some(options);
@@ -441,9 +442,12 @@ impl<'a> TableScan<'a> {
             self.filter,
             admin,
         )?;
+        inner.auto_commit = self
+            .consumer_group
+            .as_ref()
+            .and_then(consumer_group::AutoCommit::from_options);
         inner.consumer_group = self.consumer_group.map(|options| {
             Arc::new(ConsumerGroup::new(
-                self.table_info.table_id,
                 options,
                 self.conn.get_connections(),
                 self.metadata.clone(),
@@ -499,9 +503,12 @@ impl<'a> TableScan<'a> {
             self.filter,
             admin,
         )?;
+        inner.auto_commit = self
+            .consumer_group
+            .as_ref()
+            .and_then(consumer_group::AutoCommit::from_options);
         inner.consumer_group = self.consumer_group.map(|options| {
             Arc::new(ConsumerGroup::new(
-                self.table_info.table_id,
                 options,
                 self.conn.get_connections(),
                 self.metadata.clone(),
@@ -548,7 +555,9 @@ impl PolledBatches {
 /// Private shared implementation for both scanner types
 struct LogScannerInner {
     consumer_group: Option<Arc<ConsumerGroup>>,
+    auto_commit: Option<consumer_group::AutoCommit>,
     pending_offset_restore: Mutex<consumer_group::PendingOffsetRestore>,
+    offset_fetcher: Mutex<offset_fetcher::OffsetFetcher>,
     table_path: TablePath,
     table_id: TableId,
     table_info: TableInfo,
@@ -748,7 +757,9 @@ impl LogScannerInner {
         );
         Ok(Self {
             consumer_group: None,
+            auto_commit: None,
             pending_offset_restore: Default::default(),
+            offset_fetcher: Default::default(),
             table_path: table_info.table_path.clone(),
             table_id: table_info.table_id,
             table_info: table_info.clone(),
@@ -803,9 +814,11 @@ impl LogScannerInner {
         if !self.restore_committed_offsets(deadline).await? {
             return Ok(ScanRecords::empty());
         }
+        self.maybe_auto_commit();
 
         loop {
             // Try to collect fetches
+            self.reset_positions_if_needed()?;
             let fetch_result = self.poll_for_fetches().await?;
 
             if !fetch_result.is_empty() {
@@ -826,11 +839,7 @@ impl LogScannerInner {
 
             // Wait for buffer to become non-empty with remaining time
             let remaining = deadline - now;
-            let has_data = self
-                .log_fetcher
-                .log_fetch_buffer
-                .await_not_empty(remaining)
-                .await?;
+            let has_data = self.wait_for_data_or_reset(remaining).await?;
 
             if !has_data {
                 // Timeout while waiting
@@ -1120,6 +1129,15 @@ impl LogScannerInner {
         self.log_fetcher
             .log_fetch_buffer
             .discard_buckets(|b| bucket_offsets.contains_key(b));
+        {
+            let mut resets = self.offset_fetcher.lock();
+            for (bucket, offset) in &bucket_offsets {
+                resets.forget(bucket);
+                if *offset == crate::client::LATEST_OFFSET {
+                    resets.queue(bucket.clone());
+                }
+            }
+        }
         if let Some(group) = &self.consumer_group {
             let mut delivered = group.delivered.lock();
             let mut pending = self.pending_offset_restore.lock();
@@ -1141,6 +1159,7 @@ impl LogScannerInner {
         self.log_fetcher
             .log_fetch_buffer
             .discard_buckets(|b| b == bucket);
+        self.offset_fetcher.lock().forget(bucket);
         self.log_scanner_status
             .unassign_scan_buckets(from_ref(bucket));
         if let Some(group) = &self.consumer_group {
@@ -1211,8 +1230,10 @@ impl LogScannerInner {
         if !self.restore_committed_offsets(deadline).await? {
             return Ok(PolledBatches::default());
         }
+        self.maybe_auto_commit();
 
         loop {
+            self.reset_positions_if_needed()?;
             let batches = self.poll_for_batches().await?;
 
             if !batches.is_empty() {
@@ -1229,11 +1250,7 @@ impl LogScannerInner {
             }
 
             let remaining = deadline - now;
-            let has_data = self
-                .log_fetcher
-                .log_fetch_buffer
-                .await_not_empty(remaining)
-                .await?;
+            let has_data = self.wait_for_data_or_reset(remaining).await?;
 
             if !has_data {
                 return Ok(PolledBatches::default());
@@ -1259,7 +1276,9 @@ impl LogScannerInner {
 // Implementation for LogScanner (records mode)
 impl LogScanner {
     /// Poll for records, returning collected records before a later fetch error.
-    /// Deferred errors are discarded if the bucket is unsubscribed or its offset changes.
+    /// Changing the bucket's subscription discards its pending error.
+    ///
+    /// [`Error::LogDecodeError`] provides a verified resume offset when available.
     pub async fn poll(&self, timeout: Duration) -> Result<ScanRecords> {
         self.inner.poll_records(timeout).await
     }
@@ -1307,10 +1326,10 @@ impl LogScanner {
 
 // Implementation for RecordBatchLogScanner (batches mode)
 impl RecordBatchLogScanner {
-    /// Poll for batches with metadata (bucket and offset information).
-    /// If a later fetch fails to initialize or decode, already decoded batches are returned first.
-    /// The error is reported by the next poll, unless the bucket is unsubscribed
-    /// or its offset is changed before that poll.
+    /// Poll for batches with bucket and offset metadata, returning decoded batches before a later
+    /// fetch error. Changing the bucket's subscription discards its pending error.
+    ///
+    /// [`Error::LogDecodeError`] provides a verified resume offset when available.
     pub async fn poll(&self, timeout: Duration) -> Result<Vec<ScanBatch>> {
         Ok(self.poll_with_progress(timeout).await?.batches)
     }
@@ -1651,14 +1670,14 @@ impl LogFetcher {
             Arc::new(SecurityTokenManager::new(conns.clone(), metadata.clone()));
 
         // Subscribe to credentials updates and pass to remote log downloader
-        let credentials_rx = security_token_manager.subscribe();
+        let credentials = security_token_manager.subscribe_for_download();
 
         let remote_log_downloader = Arc::new(RemoteLogDownloader::new(
             tmp_dir,
             config.scanner_remote_log_prefetch_num,
             config.remote_file_download_thread_num,
             config.scanner_remote_log_read_concurrency,
-            credentials_rx,
+            credentials,
             Arc::clone(&metrics),
         )?);
 
@@ -2248,7 +2267,7 @@ impl LogFetcher {
                                 }
                                 Err(error) if !result.is_empty() => {
                                     completed_fetch.defer_error(error);
-                                    completed_fetch.set_initialized();
+                                    completed_fetch.set_initialized(None);
                                     self.log_fetch_buffer
                                         .set_next_in_line_fetch(Some(completed_fetch));
                                     return Ok(result);
@@ -2408,14 +2427,14 @@ impl LogFetcher {
         }
 
         // Check if bucket is still subscribed
-        let Some(current_offset) = self.log_scanner_status.get_bucket_offset(&table_bucket) else {
+        let Some(subscription) = self.log_scanner_status.get_status(&table_bucket) else {
             warn!(
                 "Discarding stale fetch response for bucket {table_bucket:?} since the bucket has been unsubscribed"
             );
             return Ok(false);
         };
 
-        // Check if offset matches
+        let current_offset = subscription.offset();
         if fetch_offset != current_offset {
             warn!(
                 "Discarding stale fetch response for bucket {table_bucket:?} since its offset {fetch_offset} does not match the expected offset {current_offset}"
@@ -2426,11 +2445,10 @@ impl LogFetcher {
         // Update high watermark
         let high_watermark = completed_fetch.high_watermark();
         if high_watermark >= 0 {
-            self.log_scanner_status
-                .update_high_watermark(&table_bucket, high_watermark);
+            subscription.set_high_watermark(high_watermark);
         }
 
-        completed_fetch.set_initialized();
+        completed_fetch.set_initialized(Some(subscription));
         Ok(true)
     }
 
@@ -2441,17 +2459,19 @@ impl LogFetcher {
         max_records: usize,
     ) -> Result<FetchResult<Vec<ScanRecord>>> {
         let table_bucket = next_in_line_fetch.table_bucket().clone();
-        let current_offset = self.log_scanner_status.get_bucket_offset(&table_bucket);
-
-        if current_offset.is_none() {
+        let Some(subscription) = self
+            .log_scanner_status
+            .get_status(&table_bucket)
+            .filter(|subscription| !next_in_line_fetch.has_stale_batch_failure(subscription))
+        else {
             warn!(
-                "Ignoring fetched records for {table_bucket:?} since the bucket has been unsubscribed"
+                "Ignoring fetched records for {table_bucket:?} since the bucket assignment changed"
             );
             next_in_line_fetch.drain();
             return Ok(FetchResult::Data(Vec::new()));
-        }
+        };
 
-        let current_offset = current_offset.unwrap();
+        let current_offset = subscription.offset();
         let fetch_offset = next_in_line_fetch.next_fetch_offset();
 
         // Check if this fetch is next in line
@@ -2461,8 +2481,7 @@ impl LogFetcher {
                 let next_fetch_offset = next_in_line_fetch.next_fetch_offset();
 
                 if next_fetch_offset > current_offset {
-                    self.log_scanner_status
-                        .update_offset(&table_bucket, next_fetch_offset);
+                    subscription.set_offset(next_fetch_offset);
                 }
 
                 if next_in_line_fetch.is_consumed() && next_in_line_fetch.records_read() > 0 {
@@ -2578,7 +2597,7 @@ impl LogFetcher {
                                     }
                                     Err(error) if !result.is_empty() => {
                                         completed_fetch.defer_error(error);
-                                        completed_fetch.set_initialized();
+                                        completed_fetch.set_initialized(None);
                                         self.log_fetch_buffer
                                             .set_next_in_line_fetch(Some(completed_fetch));
                                         return Ok(result);
@@ -2616,17 +2635,19 @@ impl LogFetcher {
         max_batches: usize,
     ) -> Result<FetchResult<Vec<ScanBatch>>> {
         let table_bucket = next_in_line_fetch.table_bucket().clone();
-        let current_offset = self.log_scanner_status.get_bucket_offset(&table_bucket);
-
-        if current_offset.is_none() {
+        let Some(subscription) = self
+            .log_scanner_status
+            .get_status(&table_bucket)
+            .filter(|subscription| !next_in_line_fetch.has_stale_batch_failure(subscription))
+        else {
             warn!(
-                "Ignoring fetched batches for {table_bucket:?} since the bucket has been unsubscribed"
+                "Ignoring fetched batches for {table_bucket:?} since the bucket assignment changed"
             );
             next_in_line_fetch.drain();
             return Ok(FetchResult::Data(Vec::new()));
-        }
+        };
 
-        let current_offset = current_offset.unwrap();
+        let current_offset = subscription.offset();
         let fetch_offset = next_in_line_fetch.next_fetch_offset();
 
         if fetch_offset == current_offset {
@@ -2635,8 +2656,7 @@ impl LogFetcher {
                     let next_fetch_offset = next_in_line_fetch.next_fetch_offset();
 
                     if next_fetch_offset > current_offset {
-                        self.log_scanner_status
-                            .update_offset(&table_bucket, next_fetch_offset);
+                        subscription.set_offset(next_fetch_offset);
                     }
 
                     // Convert to ScanBatch with bucket and log-batch metadata.
@@ -2751,6 +2771,7 @@ impl LogFetcher {
                         // The proto requires both filter fields to be set together.
                         filter_predicate: self.filter.as_ref().map(|(p, _)| p.clone()),
                         filter_schema_id: self.filter.as_ref().map(|&(_, id)| id),
+                        variant_field_projections: Vec::new(),
                     };
 
                     let fetch_log_request = FetchLogRequest {
@@ -2858,8 +2879,8 @@ impl LogScannerStatus {
     {
         let map = self.bucket_status_map.read();
         let mut result = Vec::new();
-        map.for_each(|bucket, _| {
-            if is_available(bucket) {
+        map.for_each(|bucket, status| {
+            if status.offset() != crate::client::LATEST_OFFSET && is_available(bucket) {
                 result.push(bucket.clone());
             }
         });
@@ -3041,17 +3062,28 @@ mod tests {
     }
 
     fn build_records(table_info: &TableInfo, table_path: Arc<TablePath>) -> Result<Vec<u8>> {
+        build_records_with_rows(table_info, table_path, 1)
+    }
+
+    fn build_records_with_rows(
+        table_info: &TableInfo,
+        table_path: Arc<TablePath>,
+        rows: i32,
+    ) -> Result<Vec<u8>> {
         let mut builder = MemoryLogRecordsArrowBuilder::new(
             uncompressed_arrow_batch_config(1, table_info.get_row_type(), usize::MAX),
             false,
         )?;
         let physical_table_path = Arc::new(PhysicalTablePath::of(table_path));
-        let row = GenericRow {
-            values: vec![Datum::Int32(1)],
-        };
-        let record =
-            WriteRecord::for_append(Arc::new(table_info.clone()), physical_table_path, 1, &row);
-        builder.append(&record)?;
+        let table_info = Arc::new(table_info.clone());
+        for value in 1..=rows {
+            let row = GenericRow {
+                values: vec![Datum::Int32(value)],
+            };
+            let record =
+                WriteRecord::for_append(table_info.clone(), physical_table_path.clone(), 1, &row);
+            builder.append(&record)?;
+        }
         builder.build()
     }
 
@@ -3459,26 +3491,45 @@ mod tests {
         ))
     }
 
+    #[derive(Clone, Copy)]
+    enum SubscriptionReset {
+        NextOffset,
+        SubscribeSameOffset,
+        Unsubscribe,
+        SubscribeBucketsSameOffset,
+    }
+
     async fn change_subscription(
         inner: &Arc<LogScannerInner>,
         batch_mode: bool,
         offset: Option<i64>,
+        use_subscribe_buckets: bool,
     ) -> Result<()> {
         if batch_mode {
             let scanner = RecordBatchLogScanner {
                 inner: inner.clone(),
             };
-            match offset {
-                Some(offset) => scanner.subscribe(0, offset).await,
-                None => scanner.unsubscribe(0).await,
+            match (offset, use_subscribe_buckets) {
+                (Some(offset), true) => {
+                    scanner
+                        .subscribe_buckets(&HashMap::from([(0, offset)]))
+                        .await
+                }
+                (Some(offset), false) => scanner.subscribe(0, offset).await,
+                (None, _) => scanner.unsubscribe(0).await,
             }
         } else {
             let scanner = LogScanner {
                 inner: inner.clone(),
             };
-            match offset {
-                Some(offset) => scanner.subscribe(0, offset).await,
-                None => scanner.unsubscribe(0).await,
+            match (offset, use_subscribe_buckets) {
+                (Some(offset), true) => {
+                    scanner
+                        .subscribe_buckets(&HashMap::from([(0, offset)]))
+                        .await
+                }
+                (Some(offset), false) => scanner.subscribe(0, offset).await,
+                (None, _) => scanner.unsubscribe(0).await,
             }
         }
     }
@@ -3516,7 +3567,7 @@ mod tests {
     async fn seek_discards_buffered_offset_error() -> Result<()> {
         let (inner, _, _) = scanner_fixture(true)?;
         let bucket = TableBucket::new(1, 0);
-        change_subscription(&inner, false, Some(8)).await?;
+        change_subscription(&inner, false, Some(8), false).await?;
         let error = FlussError::LogOffsetOutOfRangeException;
         inner.log_fetcher.log_fetch_buffer.add_api_error(
             bucket.clone(),
@@ -3524,7 +3575,7 @@ mod tests {
             LogFetcher::describe_fetch_error(error, &bucket, 8, "expired"),
             8,
         );
-        change_subscription(&inner, false, Some(20)).await?;
+        change_subscription(&inner, false, Some(20), false).await?;
         assert!(inner.log_fetcher.collect_fetches().await?.is_empty());
         assert_eq!(
             inner.log_scanner_status.get_bucket_offset(&bucket),
@@ -3536,136 +3587,120 @@ mod tests {
     #[tokio::test]
     async fn public_polls_retain_decode_errors_until_the_subscription_changes() -> Result<()> {
         for batch_mode in [false, true] {
-            for preceding_data in [false, true] {
-                for same_fetch in [false, true]
-                    .into_iter()
-                    .filter(|same| preceding_data || !same)
-                {
-                    for (unsubscribe, file_backed, count_mismatch) in [
-                        (false, false, false),
-                        (true, false, false),
-                        (false, true, false),
-                        (true, true, false),
-                        (false, false, true),
-                        (false, true, true),
-                    ] {
-                        let (inner, table_info, data) = scanner_fixture(true)?;
-                        let fetcher = &inner.log_fetcher;
-                        let status = &inner.log_scanner_status;
-                        let bucket = TableBucket::new(1, 0);
-                        status.assign_scan_bucket(bucket.clone(), 0);
+            for reset in [
+                SubscriptionReset::NextOffset,
+                SubscriptionReset::SubscribeSameOffset,
+                SubscriptionReset::Unsubscribe,
+                SubscriptionReset::SubscribeBucketsSameOffset,
+            ] {
+                let (inner, table_info, first) = scanner_fixture(true)?;
+                let fetcher = &inner.log_fetcher;
+                let status = &inner.log_scanner_status;
+                let bucket = TableBucket::new(1, 0);
+                status.assign_scan_bucket(bucket.clone(), 0);
 
-                        let bad_offset = i64::from(preceding_data);
-                        let mut bad = data.clone();
-                        bad[..8].copy_from_slice(&bad_offset.to_le_bytes());
-                        let expected_error = if count_mismatch {
-                            use crate::record::RECORDS_COUNT_OFFSET;
-                            bad[RECORDS_COUNT_OFFSET..RECORDS_COUNT_OFFSET + 4]
-                                .copy_from_slice(&2_i32.to_le_bytes());
-                            "Arrow row count"
-                        } else {
-                            bad[RECORDS_OFFSET..].fill(0);
-                            "Invalid continuation marker"
-                        };
-                        update_crc(&mut bad);
-                        let directory = tempfile::tempdir()?;
-                        let add = |bytes: Vec<u8>, offset| {
-                            let size = bytes.len();
-                            let records = if file_backed {
-                                let path = directory.path().join(format!("{offset}.log"));
-                                std::fs::write(&path, &bytes).unwrap();
-                                LogRecordsBatches::from_file(
-                                    std::fs::File::open(&path).unwrap(),
-                                    0,
-                                    path,
-                                )
-                                .unwrap()
-                            } else {
-                                LogRecordsBatches::new(bytes)
-                            };
-                            fetcher
-                                .log_fetch_buffer
-                                .add(Box::new(DefaultCompletedFetch::new(
-                                    bucket.clone(),
-                                    records,
-                                    size,
-                                    test_resolver(&table_info),
-                                    file_backed,
-                                    offset,
-                                    0,
-                                )));
-                        };
-                        if preceding_data && same_fetch {
-                            add([data.clone(), bad].concat(), 0);
-                        } else {
-                            if preceding_data {
-                                add(data.clone(), 0);
-                            }
-                            add(bad, bad_offset);
-                        }
-                        if preceding_data {
-                            assert_eq!(poll_test_offsets(&inner, batch_mode).await?, vec![0]);
-                        }
-                        let failed_file = directory.path().join(format!(
-                            "{}.log",
-                            if same_fetch && preceding_data {
-                                0
-                            } else {
-                                bad_offset
-                            }
-                        ));
-                        let mut previous_error = None;
-                        for _ in 0..3 {
-                            let error = poll_test_offsets(&inner, batch_mode)
-                                .now_or_never()
-                                .expect("cached error must not await I/O")
-                                .unwrap_err();
-                            assert!(std::error::Error::source(&error).is_some());
-                            let message = error.to_string();
-                            assert!(message.contains(expected_error), "{message}");
-                            assert!(
-                                message.contains(&format!("offset {bad_offset}")),
-                                "{message}"
-                            );
-                            if let Some(previous) = &previous_error {
-                                assert_eq!(&message, previous);
-                            }
-                            previous_error = Some(message);
-                            if file_backed {
-                                assert!(failed_file.exists());
-                            }
-                            assert_eq!(status.get_bucket_offset(&bucket), Some(bad_offset));
-                            assert!(fetcher.fetchable_buckets().is_empty());
-                            assert!(fetcher.nodes_with_pending_fetch_requests.lock().is_empty());
-                        }
-                        if unsubscribe {
-                            change_subscription(&inner, batch_mode, None).await?;
-                            assert!(poll_test_offsets(&inner, batch_mode).await?.is_empty());
-                        }
-                        // The public subscribe API is also how callers seek to another offset.
-                        let recovery_offset = bad_offset + 1;
-                        change_subscription(&inner, batch_mode, Some(recovery_offset)).await?;
-                        let mut recovery = data;
-                        recovery[..8].copy_from_slice(&recovery_offset.to_le_bytes());
-                        add(recovery, recovery_offset);
-                        assert_eq!(
-                            poll_test_offsets(&inner, batch_mode).await?,
-                            vec![recovery_offset]
-                        );
-                        assert_eq!(status.get_bucket_offset(&bucket), Some(recovery_offset + 1));
-                        if file_backed {
-                            assert!(
-                                !failed_file.exists(),
-                                "discarded fetch must release its file"
-                            );
-                        }
-                        assert!(
-                            fetcher
-                                .nodes_with_pending_fetch_requests
-                                .lock()
-                                .contains(&1)
-                        );
+                const FAILED_OFFSET: i64 = 1;
+                const FAILED_ROWS: i32 = 3;
+                const RECOVERY_OFFSET: i64 = FAILED_OFFSET + FAILED_ROWS as i64;
+                let mut bad = build_records_with_rows(
+                    &table_info,
+                    Arc::new(table_info.get_table_path().clone()),
+                    FAILED_ROWS,
+                )?;
+                bad[..8].copy_from_slice(&FAILED_OFFSET.to_le_bytes());
+                bad[RECORDS_OFFSET..].fill(0);
+                update_crc(&mut bad);
+                let mut recovery = first.clone();
+                recovery[..8].copy_from_slice(&RECOVERY_OFFSET.to_le_bytes());
+                let data = [first, bad, recovery.clone()].concat();
+                let size = data.len();
+
+                let directory = tempfile::tempdir()?;
+                let failed_file = directory.path().join("failed.log");
+                let records = if batch_mode {
+                    std::fs::write(&failed_file, &data)?;
+                    LogRecordsBatches::from_file(
+                        std::fs::File::open(&failed_file)?,
+                        0,
+                        failed_file.clone(),
+                    )?
+                } else {
+                    LogRecordsBatches::new(data)
+                };
+                fetcher
+                    .log_fetch_buffer
+                    .add(Box::new(DefaultCompletedFetch::new(
+                        bucket.clone(),
+                        records,
+                        size,
+                        test_resolver(&table_info),
+                        batch_mode,
+                        0,
+                        0,
+                    )));
+                assert_eq!(poll_test_offsets(&inner, batch_mode).await?, vec![0]);
+
+                let mut recovery_offset = None;
+                for _ in 0..2 {
+                    let error = poll_test_offsets(&inner, batch_mode)
+                        .now_or_never()
+                        .expect("cached error must not await I/O")
+                        .unwrap_err();
+                    let Error::LogDecodeError {
+                        table_bucket,
+                        offset,
+                        next_offset,
+                        ..
+                    } = error
+                    else {
+                        panic!("expected LogDecodeError, got {error:?}");
+                    };
+                    assert_eq!(table_bucket, bucket);
+                    assert_eq!(offset, FAILED_OFFSET);
+                    assert_eq!(next_offset, Some(RECOVERY_OFFSET));
+                    assert_eq!(status.get_bucket_offset(&bucket), Some(FAILED_OFFSET));
+                    assert!(fetcher.fetchable_buckets().is_empty());
+                    recovery_offset = next_offset;
+                }
+                let (resume_offset, use_subscribe_buckets) = match reset {
+                    SubscriptionReset::NextOffset => {
+                        (recovery_offset.expect("next offset of failed batch"), false)
                     }
+                    SubscriptionReset::SubscribeSameOffset => (FAILED_OFFSET, false),
+                    SubscriptionReset::Unsubscribe => {
+                        change_subscription(&inner, batch_mode, None, false).await?;
+                        (FAILED_OFFSET, false)
+                    }
+                    SubscriptionReset::SubscribeBucketsSameOffset => (FAILED_OFFSET, true),
+                };
+
+                change_subscription(
+                    &inner,
+                    batch_mode,
+                    Some(resume_offset),
+                    use_subscribe_buckets,
+                )
+                .await?;
+                recovery[..8].copy_from_slice(&resume_offset.to_le_bytes());
+                let size = recovery.len();
+                fetcher
+                    .log_fetch_buffer
+                    .add(Box::new(DefaultCompletedFetch::new(
+                        bucket.clone(),
+                        LogRecordsBatches::new(recovery),
+                        size,
+                        test_resolver(&table_info),
+                        false,
+                        resume_offset,
+                        0,
+                    )));
+                assert_eq!(
+                    poll_test_offsets(&inner, batch_mode).await?,
+                    vec![resume_offset]
+                );
+                assert_eq!(status.get_bucket_offset(&bucket), Some(resume_offset + 1));
+                if batch_mode {
+                    assert!(!failed_file.exists());
                 }
             }
         }
@@ -4166,7 +4201,7 @@ mod tests {
                 .contains("No bootstrap servers configured")
         );
         assert_eq!(inner.log_scanner_status.get_bucket_offset(&bucket), Some(1));
-        change_subscription(&inner, batch_mode, None).await?;
+        change_subscription(&inner, batch_mode, None, false).await?;
         assert!(poll_test_offsets(&inner, batch_mode).await?.is_empty());
         Ok(())
     }
@@ -4565,7 +4600,7 @@ mod tests {
                     offset,
                     0,
                 );
-                fetch.set_initialized();
+                fetch.set_initialized(None);
                 Box::new(fetch) as Box<dyn CompletedFetch>
             };
             let mut combined = Vec::new();
@@ -4825,7 +4860,6 @@ mod tests {
             // Without bootstrap servers an unnecessary metadata fetch fails deterministically.
             let (mut inner, _, _) = scanner_fixture(false)?;
             let group = Arc::new(ConsumerGroup::new(
-                1,
                 ConsumerGroupOptions::new("filtered"),
                 inner.log_fetcher.conns.clone(),
                 inner.metadata.clone(),
@@ -4855,6 +4889,95 @@ mod tests {
             assert_eq!(group.delivered.lock()[&bucket].offset, 11);
             inner.unsubscribe(0).await?;
             assert!(!group.delivered.lock().contains_key(&bucket));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn periodic_poll_enqueues_only_when_due_without_waiting_for_ack() -> Result<()> {
+        use crate::client::consumer_offsets::tests::{CommitPeer, Reply};
+        let (ack, wait) = tokio::sync::oneshot::channel();
+        let (received, arrived) = tokio::sync::oneshot::channel();
+        let peer = CommitPeer::start([Reply::AckAfter {
+            received,
+            release: wait,
+        }])
+        .await;
+        let (mut inner, _, data) = scanner_fixture(true)?;
+        let scanner = Arc::get_mut(&mut inner).unwrap();
+        let bucket = TableBucket::new(1, 0);
+        let group = peer.group.clone();
+        scanner.consumer_group = Some(group.clone());
+        tokio::time::pause();
+        scanner.auto_commit = consumer_group::AutoCommit::from_options(&ConsumerGroupOptions {
+            auto_commit_interval: Duration::from_millis(50),
+            ..ConsumerGroupOptions::new("test")
+        });
+        scanner.assign_buckets_at_offsets(HashMap::from([(bucket.clone(), 0)]));
+        tokio::time::advance(Duration::from_millis(49)).await;
+        inner.poll_records(Duration::ZERO).await?;
+        assert!(group.await_pending_commits().now_or_never().is_some());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(
+            group.await_pending_commits().now_or_never().is_some(),
+            "elapsed time alone committed"
+        );
+        inner
+            .log_fetcher
+            .log_fetch_buffer
+            .add(memory_fetch(&inner.log_fetcher, bucket, data, 0));
+        let rows = inner
+            .poll_records(Duration::ZERO)
+            .now_or_never()
+            .expect("poll waited for ACK")?;
+        assert!(rows.count() > 0);
+        assert!(
+            group.await_pending_commits().now_or_never().is_none(),
+            "no admitted commit"
+        );
+        // Resume real time for the TCP round trip; the clock boundary above is deterministic.
+        tokio::time::resume();
+        arrived.await.unwrap();
+        ack.send(()).unwrap();
+        group.await_pending_commits().await?;
+        assert_eq!(*peer.received.lock(), [0]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn close_commits_only_when_enabled_and_due() -> Result<()> {
+        use crate::client::consumer_offsets::tests::CommitPeer;
+        for (enabled, elapsed, expected) in
+            [(false, 50, false), (true, 49, false), (true, 50, true)]
+        {
+            let peer = CommitPeer::start([]).await;
+            let (mut inner, _, _) = scanner_fixture(true)?;
+            let scanner = Arc::get_mut(&mut inner).unwrap();
+            scanner.consumer_group = Some(peer.group.clone());
+            tokio::time::pause();
+            scanner.auto_commit = consumer_group::AutoCommit::from_options(&ConsumerGroupOptions {
+                auto_commit_enabled: enabled,
+                auto_commit_interval: Duration::from_millis(50),
+                ..ConsumerGroupOptions::new("test")
+            });
+            scanner.assign_buckets_at_offsets(HashMap::from([(TableBucket::new(1, 0), 7)]));
+            tokio::time::advance(Duration::from_millis(elapsed)).await;
+            if !enabled {
+                inner.poll_records(Duration::ZERO).await?;
+            }
+            let mut closing = Box::pin(LogScanner { inner }.close());
+            let immediate = closing.as_mut().now_or_never();
+            assert_eq!(immediate.is_none(), expected);
+            tokio::time::resume();
+            if let Some(result) = immediate {
+                result?;
+            } else {
+                closing.await?;
+            }
+            assert_eq!(
+                *peer.received.lock(),
+                if expected { vec![7] } else { vec![] }
+            );
         }
         Ok(())
     }

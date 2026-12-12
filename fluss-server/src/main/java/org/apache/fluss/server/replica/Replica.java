@@ -53,6 +53,7 @@ import org.apache.fluss.record.KvRecordBatch;
 import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.record.LogRecords;
 import org.apache.fluss.record.MemoryLogRecords;
+import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.rpc.util.PredicateMessageUtils;
@@ -489,6 +490,12 @@ public final class Replica {
         return remoteDataDir;
     }
 
+    /** Returns the remote directory assigned to this replica's log tablet. */
+    public FsPath getRemoteLogTabletDir() {
+        return FlussPaths.remoteLogTabletDir(
+                FlussPaths.remoteLogDir(getRemoteDataDir()), physicalPath, tableBucket);
+    }
+
     boolean requiresLeaderActivation(int requestLeaderEpoch) {
         return requestLeaderEpoch > leaderEpoch
                 || (requestLeaderEpoch == leaderEpoch
@@ -895,7 +902,8 @@ public final class Replica {
      */
     private Optional<CompletedSnapshot> initKvTablet(KvRecovery recovery) {
         checkNotNull(kvManager);
-        TableConfig tableConfig = getTableConfig();
+        TableInfo recoveryTableInfo = tableInfo;
+        TableConfig tableConfig = recoveryTableInfo.getTableConfig();
         long startTime = clock.milliseconds();
         LOG.info("Start to init kv tablet for {} of table {}.", tableBucket, physicalPath);
 
@@ -963,10 +971,8 @@ public final class Replica {
                                 physicalPath,
                                 tableBucket,
                                 logTablet,
-                                tableConfig.getKvFormat(),
+                                recoveryTableInfo,
                                 schemaGetter,
-                                tableConfig,
-                                arrowCompressionInfo,
                                 this::onKvFlushComplete);
 
                 rowCount =
@@ -1141,8 +1147,7 @@ public final class Replica {
                                 rowCount,
                                 autoIncIDRange,
                                 recoverContext,
-                                tableConfig.getKvFormat(),
-                                tableConfig.getLogFormat(),
+                                tableConfig,
                                 schemaGetter,
                                 remoteLogFetcher,
                                 isHistoricalPartition());
@@ -1715,6 +1720,14 @@ public final class Replica {
         return followerReplica;
     }
 
+    private void validateDataQueryKeys(List<byte[]> keys) {
+        if (kvTablet.getKvKeyLayout() == KvKeyLayout.NAMESPACED) {
+            for (byte[] key : keys) {
+                kvTablet.getKvKeyLayout().validateDataKey(key);
+            }
+        }
+    }
+
     public List<ByteArraySlice> lookups(List<byte[]> keys) {
         if (!isKvTable()) {
             throw new NonPrimaryKeyTableException(
@@ -1732,6 +1745,7 @@ public final class Replica {
                         }
                         checkNotNull(
                                 kvTablet, "KvTablet for the replica to get key shouldn't be null.");
+                        validateDataQueryKeys(keys);
                         return kvTablet.multiGet(keys);
                     } catch (IOException e) {
                         String errorMsg =
@@ -1748,7 +1762,8 @@ public final class Replica {
      * Lookups that also see entries still pending in the kv pre-write buffer. Only for internal
      * reads that must observe their own just-written data (e.g. the re-lookup of
      * lookup-with-insert-if-not-exists after an {@code acks = 1} insert, where the asynchronous
-     * flush may not have materialized the insert into RocksDB yet).
+     * flush may not have materialized the insert into RocksDB yet). Keys must already satisfy the
+     * DATA physical-key contract validated by the external lookup entry point.
      */
     public List<ByteArraySlice> lookupsFromBufferOrKv(List<byte[]> keys) {
         if (!isKvTable()) {
@@ -1780,6 +1795,11 @@ public final class Replica {
     }
 
     public List<ByteArraySlice> prefixLookup(byte[] prefixKey) {
+        return prefixLookup(prefixKey, 0);
+    }
+
+    /** Returns the local prefix matches subject to the candidate limit. */
+    public List<ByteArraySlice> prefixLookup(byte[] prefixKey, int maxCandidates) {
         if (!isKvTable()) {
             throw new NonPrimaryKeyTableException(
                     "Try to do prefix lookup on a non primary key table: " + getTablePath());
@@ -1797,7 +1817,8 @@ public final class Replica {
                         }
                         checkNotNull(
                                 kvTablet, "KvTablet for the replica to get key shouldn't be null.");
-                        return kvTablet.prefixLookup(prefixKey);
+                        kvTablet.getKvKeyLayout().validateDataKey(prefixKey);
+                        return kvTablet.prefixLookup(prefixKey, maxCandidates);
                     } catch (IOException e) {
                         String errorMsg =
                                 String.format(

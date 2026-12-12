@@ -23,6 +23,7 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.security.acl.Resource;
 import org.apache.fluss.security.acl.ResourceType;
+import org.apache.fluss.server.metadata.PartitionTombstone;
 import org.apache.fluss.server.zk.data.bulkload.BulkLoadBucket;
 import org.apache.fluss.server.zk.data.bulkload.BulkLoadBucketJsonSerde;
 import org.apache.fluss.server.zk.data.bulkload.BulkLoadTarget;
@@ -41,7 +42,10 @@ import org.apache.fluss.utils.types.Tuple2;
 import javax.annotation.Nullable;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 import java.util.Map;
+
+import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /** The data and path stored in ZooKeeper nodes (znodes). */
 public final class ZkData {
@@ -89,6 +93,34 @@ public final class ZkData {
     public static final class TablesZNode {
         public static String path(String databaseName) {
             return DatabaseZNode.path(databaseName) + "/tables";
+        }
+    }
+
+    /** Deleted-partition bitmap for one table generation; removed with the table directory. */
+    public static final class PartitionTombstoneZNode {
+        public static String path(TablePath tablePath, long tableId) {
+            return TableZNode.path(tablePath) + "/partition_tombstone-" + tableId;
+        }
+
+        public static byte[] encode(PartitionTombstone tombstone) {
+            return JsonSerdeUtils.writeValueAsBytes(
+                    tombstone,
+                    (value, out) -> {
+                        out.writeStartObject();
+                        out.writeBinaryField("deletedPartitionIdsBitmap", value.toBitmapBytes());
+                        out.writeEndObject();
+                    });
+        }
+
+        public static PartitionTombstone decode(byte[] json) {
+            return JsonSerdeUtils.readValue(
+                    json,
+                    node -> {
+                        String bitmap = node.path("deletedPartitionIdsBitmap").textValue();
+                        checkArgument(bitmap != null, "Invalid deletedPartitionIdsBitmap.");
+                        return PartitionTombstone.fromBitmapBytes(
+                                Base64.getDecoder().decode(bitmap));
+                    });
         }
     }
 

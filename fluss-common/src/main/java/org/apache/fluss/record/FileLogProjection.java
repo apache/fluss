@@ -25,10 +25,12 @@ import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.record.FileLogInputStream.FileChannelLogRecordBatch;
 import org.apache.fluss.record.bytesview.BytesView;
 import org.apache.fluss.record.bytesview.MultiBytesView;
+import org.apache.fluss.row.arrow.ArrowVariantShredding;
 import org.apache.fluss.shaded.arrow.com.google.flatbuffers.FlatBufferBuilder;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.flatbuf.Buffer;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.flatbuf.FieldNode;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.flatbuf.Message;
+import org.apache.fluss.shaded.arrow.org.apache.arrow.flatbuf.MessageHeader;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.flatbuf.RecordBatch;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.TypeLayout;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.compression.CompressionUtil;
@@ -41,8 +43,11 @@ import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.ipc.message.Message
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.types.pojo.Field;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.types.VariantType;
 import org.apache.fluss.utils.ArrowUtils;
 import org.apache.fluss.utils.types.Tuple2;
+
+import javax.annotation.Nullable;
 
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
@@ -54,7 +59,9 @@ import java.nio.channels.FileChannel;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 import static org.apache.fluss.record.DefaultLogRecordBatch.APPEND_ONLY_FLAG_MASK;
 import static org.apache.fluss.record.LogRecordBatchFormat.LENGTH_OFFSET;
@@ -73,6 +80,7 @@ import static org.apache.fluss.record.LogRecordBatchFormat.schemaIdOffset;
 import static org.apache.fluss.record.LogRecordBatchFormat.statisticsLengthOffset;
 import static org.apache.fluss.utils.FileUtils.readFully;
 import static org.apache.fluss.utils.FileUtils.readFullyOrFail;
+import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /** Column projection util on Arrow format {@link FileLogRecords}. */
@@ -105,6 +113,7 @@ public class FileLogProjection {
     private long tableId;
     private ArrowCompressionInfo compressionInfo;
     private int[] selectedFieldPositions;
+    private Map<Integer, List<String>> variantFields;
 
     public FileLogProjection(ProjectionPushdownCache projectionsCache) {
         this.projectionsCache = projectionsCache;
@@ -120,7 +129,8 @@ public class FileLogProjection {
             long tableId,
             SchemaGetter schemaGetter,
             ArrowCompressionInfo compressionInfo,
-            int[] selectedFieldPositions) {
+            int[] selectedFieldPositions,
+            Map<Integer, List<String>> variantFields) {
         // Reject empty user projections, but allow a nonempty projection to select no stored
         // columns from a historical batch. Such a batch still carries its row count and offsets.
         if (selectedFieldPositions != null && selectedFieldPositions.length == 0) {
@@ -135,6 +145,23 @@ public class FileLogProjection {
         this.schemaGetter = schemaGetter;
         this.compressionInfo = compressionInfo;
         this.selectedFieldPositions = selectedFieldPositions;
+        this.variantFields = variantFields;
+        if (!variantFields.isEmpty()) {
+            RowType latestType = schemaGetter.getLatestSchemaInfo().getSchema().getRowType();
+            for (int column : variantFields.keySet()) {
+                if (column >= latestType.getFieldCount()) {
+                    latestType = schemaGetter.refreshLatestSchemaInfo().getSchema().getRowType();
+                }
+                if (column < 0
+                        || column >= latestType.getFieldCount()
+                        || !(latestType.getTypeAt(column) instanceof VariantType)
+                        || Arrays.stream(selectedFieldPositions)
+                                .noneMatch(index -> index == column)) {
+                    throw new InvalidColumnProjectionException(
+                            "Variant field hints require a projected VARIANT column: " + column);
+                }
+            }
+        }
     }
 
     /**
@@ -275,7 +302,7 @@ public class FileLogProjection {
         int recordsStartOffset = recordBatchHeaderSize + statisticsLength;
 
         final int changeTypeBytes;
-        final long arrowHeaderOffset;
+        long arrowHeaderOffset;
         if (isAppendOnly) {
             changeTypeBytes = 0;
             arrowHeaderOffset = position + recordsStartOffset;
@@ -284,22 +311,68 @@ public class FileLogProjection {
             arrowHeaderOffset = position + recordsStartOffset + changeTypeBytes;
         }
 
-        // read arrow header
-        arrowHeaderBuffer.rewind();
-        readFullyOrFail(channel, arrowHeaderBuffer, arrowHeaderOffset, "arrow header");
-        arrowHeaderBuffer.position(ARROW_IPC_METADATA_SIZE_OFFSET);
-        int arrowMetadataSize = arrowHeaderBuffer.getInt();
+        int batchSize = LOG_OVERHEAD + logHeaderBuffer.getInt(LENGTH_OFFSET);
+        int arrowLength = (int) ((long) position + batchSize - arrowHeaderOffset);
+        byte[] schemaMessage = new byte[0];
+        ArrowIpcMessage batchMetadata = null;
+        if (currentProjection.hasVariant) {
+            ArrowIpcMessage batchSchema =
+                    ArrowIpcMessage.read(channel, arrowHeaderOffset, arrowLength);
+            batchMetadata = batchSchema;
+            if (batchSchema.schema != null) {
+                RowType rowType = currentProjection.rowType;
+                ArrowVariantShredding.validateSchema(rowType, batchSchema.schema);
+                int[] existingFields = currentProjection.existingFieldPositions;
+                // The shared cache is keyed by logical schema ID, but physical layouts can
+                // change within that ID. Compute this batch's selection without caching it.
+                currentProjection =
+                        createProjectionInfo(
+                                rowType, batchSchema.schema, existingFields, variantFields);
+                Schema projectedSchema = currentProjection.projectedSchema;
+                if (!projectedSchema.equals(
+                        ArrowUtils.toArrowSchema(rowType.project(existingFields)))) {
+                    outputStream.reset();
+                    MessageSerializer.serialize(writeChannel, projectedSchema);
+                    schemaMessage = outputStream.toByteArray();
+                }
+                arrowHeaderOffset += batchSchema.length;
+                arrowLength -= batchSchema.length;
+                batchMetadata = ArrowIpcMessage.read(channel, arrowHeaderOffset, arrowLength);
+            }
+        }
 
-        resizeArrowMetadataBuffer(arrowMetadataSize);
-        arrowMetadataBuffer.rewind();
-        readFullyOrFail(
-                channel,
-                arrowMetadataBuffer,
-                arrowHeaderOffset + ARROW_HEADER_SIZE,
-                "arrow metadata");
+        Message metadata;
+        final long bufferOffset;
+        if (batchMetadata != null) {
+            metadata = batchMetadata.message;
+            bufferOffset = arrowHeaderOffset + batchMetadata.length;
+        } else {
+            // read arrow header
+            if (arrowLength < ARROW_HEADER_SIZE) {
+                throw new EOFException(
+                        "Failed to read `arrow header` from file channel: truncated record batch.");
+            }
+            arrowHeaderBuffer.rewind();
+            readFullyOrFail(channel, arrowHeaderBuffer, arrowHeaderOffset, "arrow header");
+            arrowHeaderBuffer.position(ARROW_IPC_METADATA_SIZE_OFFSET);
+            int arrowMetadataSize = arrowHeaderBuffer.getInt();
+            checkArgument(
+                    arrowMetadataSize > 0 && arrowMetadataSize <= arrowLength - ARROW_HEADER_SIZE,
+                    "Invalid Arrow record batch metadata length: %s",
+                    arrowMetadataSize);
 
-        arrowMetadataBuffer.rewind();
-        Message metadata = Message.getRootAsMessage(arrowMetadataBuffer);
+            resizeArrowMetadataBuffer(arrowMetadataSize);
+            arrowMetadataBuffer.rewind();
+            readFullyOrFail(
+                    channel,
+                    arrowMetadataBuffer,
+                    arrowHeaderOffset + ARROW_HEADER_SIZE,
+                    "arrow metadata");
+
+            arrowMetadataBuffer.rewind();
+            metadata = Message.getRootAsMessage(arrowMetadataBuffer);
+            bufferOffset = arrowHeaderOffset + ARROW_HEADER_SIZE + arrowMetadataSize;
+        }
         ProjectedArrowBatch projectedArrowBatch =
                 projectArrowBatch(
                         metadata,
@@ -316,6 +389,7 @@ public class FileLogProjection {
         int newBatchSizeInBytes =
                 recordBatchHeaderSize
                         + changeTypeBytes
+                        + schemaMessage.length
                         + headerMetadata.length
                         + (int) arrowBodyLength;
         if (newBatchSizeInBytes > maxBytes) {
@@ -338,8 +412,10 @@ public class FileLogProjection {
         if (!isAppendOnly) {
             builder.addBytes(channel, position + recordsStartOffset, changeTypeBytes);
         }
+        if (schemaMessage.length > 0) {
+            builder.addBytes(schemaMessage);
+        }
         builder.addBytes(headerMetadata);
-        final long bufferOffset = arrowHeaderOffset + ARROW_HEADER_SIZE + arrowMetadataSize;
         projectedArrowBatch.buffers.forEach(
                 b -> builder.addBytes(channel, bufferOffset + b.getOffset(), (int) b.getSize()));
 
@@ -351,6 +427,9 @@ public class FileLogProjection {
         List<ArrowFieldNode> newNodes = new ArrayList<>();
         List<ArrowBuffer> newBufferLayouts = new ArrayList<>();
         List<ArrowBuffer> selectedBuffers = new ArrayList<>();
+        checkArgument(
+                metadata.headerType() == MessageHeader.RecordBatch,
+                "Expected Arrow RecordBatch metadata.");
         RecordBatch recordBatch = (RecordBatch) metadata.header(new RecordBatch());
         long numRecords = recordBatch.length();
         for (int i = nodesProjection.nextSetBit(0); i >= 0; i = nodesProjection.nextSetBit(i + 1)) {
@@ -404,18 +483,32 @@ public class FileLogProjection {
         }
     }
 
-    /** Flatten fields by a pre-order depth-first traversal of the fields in the schema. */
-    private void flattenFields(
-            List<Field> arrowFields,
-            BitSet selectedFields,
+    /** Collects nodes in original IPC order while constructing the matching projected schema. */
+    private static Field projectField(
+            Field field,
+            boolean selected,
+            @Nullable List<String> variantFields,
+            int depth,
             List<Tuple2<Field, Boolean>> flattenedFields) {
-        for (int i = 0; i < arrowFields.size(); i++) {
-            Field field = arrowFields.get(i);
-            boolean selected = selectedFields.get(i);
-            flattenedFields.add(Tuple2.of(field, selected));
-            List<Field> children = field.getChildren();
-            flattenFields(children, fillBitSet(children.size(), selected), flattenedFields);
+        flattenedFields.add(Tuple2.of(field, selected));
+        List<Field> children = new ArrayList<>();
+        for (Field child : field.getChildren()) {
+            // Keep metadata, the complete residual and each requested field's binary fallback.
+            // Only siblings under the top-level Variant's typed_value struct may be omitted.
+            boolean keep =
+                    selected
+                            && (variantFields == null
+                                    || depth != 1
+                                    || !field.getName().equals("typed_value")
+                                    || variantFields.contains(child.getName()));
+            Field projected = projectField(child, keep, variantFields, depth + 1, flattenedFields);
+            if (keep) {
+                children.add(projected);
+            }
         }
+        return !selected || children.equals(field.getChildren())
+                ? field
+                : new Field(field.getName(), field.getFieldType(), children);
     }
 
     private static BitSet toBitSet(int length, int[] selectedIndexes) {
@@ -440,16 +533,6 @@ public class FileLogProjection {
             }
             bitset.set(i);
             prev = i;
-        }
-        return bitset;
-    }
-
-    private static BitSet fillBitSet(int length, boolean value) {
-        BitSet bitset = new BitSet(length);
-        if (value) {
-            bitset.set(0, length);
-        } else {
-            bitset.clear();
         }
         return bitset;
     }
@@ -529,10 +612,30 @@ public class FileLogProjection {
         toBitSet(validationFieldCount, selectedFieldPositions);
         int[] existingFields =
                 Arrays.stream(selectedFieldPositions).filter(p -> p < fieldCount).toArray();
-        Schema arrowSchema = ArrowUtils.toArrowSchema(rowType);
+        return createProjectionInfo(
+                rowType, ArrowUtils.toArrowSchema(rowType), existingFields, Collections.emptyMap());
+    }
+
+    private ProjectionInfo createProjectionInfo(
+            RowType rowType,
+            Schema arrowSchema,
+            int[] existingFields,
+            Map<Integer, List<String>> variantFields) {
         BitSet selection = toBitSet(arrowSchema.getFields().size(), existingFields);
         List<Tuple2<Field, Boolean>> flattenedFields = new ArrayList<>();
-        flattenFields(arrowSchema.getFields(), selection, flattenedFields);
+        List<Field> projectedFields = new ArrayList<>();
+        for (int i = 0; i < arrowSchema.getFields().size(); i++) {
+            Field projected =
+                    projectField(
+                            arrowSchema.getFields().get(i),
+                            selection.get(i),
+                            variantFields.get(i),
+                            0,
+                            flattenedFields);
+            if (selection.get(i)) {
+                projectedFields.add(projected);
+            }
+        }
         int totalFieldNodes = flattenedFields.size();
         int[] bufferLayoutCount = new int[totalFieldNodes];
         BitSet nodesProjection = new BitSet(totalFieldNodes);
@@ -560,7 +663,9 @@ public class FileLogProjection {
                 buffersProjection,
                 bufferIndex,
                 bodyCompression,
-                selectedFieldPositions);
+                existingFields,
+                rowType,
+                new Schema(projectedFields));
     }
 
     /** Projection pushdown information for a specific schema and selected fields. */
@@ -569,19 +674,29 @@ public class FileLogProjection {
         final BitSet buffersProjection;
         final int bufferCount;
         final ArrowBodyCompression bodyCompression;
-        final int[] selectedFieldPositions;
+        final int[] existingFieldPositions;
+        final RowType rowType;
+        final boolean hasVariant;
+        final Schema projectedSchema;
 
         private ProjectionInfo(
                 BitSet nodesProjection,
                 BitSet buffersProjection,
                 int bufferCount,
                 ArrowBodyCompression bodyCompression,
-                int[] selectedFieldPositions) {
+                int[] existingFieldPositions,
+                RowType rowType,
+                Schema projectedSchema) {
             this.nodesProjection = nodesProjection;
             this.buffersProjection = buffersProjection;
             this.bufferCount = bufferCount;
             this.bodyCompression = bodyCompression;
-            this.selectedFieldPositions = selectedFieldPositions;
+            this.existingFieldPositions = existingFieldPositions;
+            this.rowType = rowType;
+            this.projectedSchema = projectedSchema;
+            this.hasVariant =
+                    rowType.getFields().stream()
+                            .anyMatch(field -> field.getType() instanceof VariantType);
         }
     }
 

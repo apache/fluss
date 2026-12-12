@@ -420,6 +420,12 @@ pub struct PrefixLookupRequest {
     pub table_id: i64,
     #[prost(message, repeated, tag = "2")]
     pub buckets_req: ::prost::alloc::vec::Vec<PbPrefixLookupReqForBucket>,
+    /// Per-prefix positive candidate limit (v2). An absent limit means unbounded.
+    /// If any prefix in a bucket batch exceeds the limit, the entire bucket batch
+    /// returns LOOKUP_LIMIT_EXCEEDED with no partial results. Other buckets are
+    /// handled independently.
+    #[prost(int32, optional, tag = "3")]
+    pub max_candidates: ::core::option::Option<i32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PrefixLookupResponse {
@@ -844,6 +850,10 @@ pub struct ListPartitionInfosRequest {
     pub partial_partition_spec: ::core::option::Option<PbPartitionSpec>,
     #[prost(bool, optional, tag = "3")]
     pub include_system_partitions: ::core::option::Option<bool>,
+    /// Filters regular partitions by schema field ID. Cannot be combined with partial_partition_spec.
+    /// System partitions are included independently of the predicate when requested.
+    #[prost(message, optional, tag = "4")]
+    pub partition_predicate: ::core::option::Option<PbPredicate>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListPartitionInfosResponse {
@@ -1206,6 +1216,10 @@ pub struct ListRebalanceProgressResponse {
     pub rebalance_status: ::core::option::Option<i32>,
     #[prost(message, repeated, tag = "3")]
     pub table_progress: ::prost::alloc::vec::Vec<PbRebalanceProgressForTable>,
+    #[prost(int64, optional, tag = "4")]
+    pub started_at_ms: ::core::option::Option<i64>,
+    #[prost(int64, optional, tag = "5")]
+    pub completed_at_ms: ::core::option::Option<i64>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CancelRebalanceRequest {
@@ -1507,6 +1521,11 @@ pub struct PbTableMetadata {
     /// Version 0 uses a sentinel table_id or table_path instead.
     #[prost(bool, optional, tag = "11")]
     pub deleted: ::core::option::Option<bool>,
+    /// Internal deleted-partition baseline; serialized empty bitmap differs from absent.
+    #[prost(bytes = "vec", optional, tag = "12")]
+    pub deleted_partition_ids_bitmap: ::core::option::Option<
+        ::prost::alloc::vec::Vec<u8>,
+    >,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PbPartitionMetadata {
@@ -1610,6 +1629,17 @@ pub struct PbFetchLogReqForTable {
     pub filter_predicate: ::core::option::Option<PbPredicate>,
     #[prost(int32, optional, tag = "6")]
     pub filter_schema_id: ::core::option::Option<i32>,
+    /// FetchLog v1+: optional hints for top-level fields of projected VARIANT columns.
+    /// The column index refers to the table schema, not the projected row.
+    #[prost(message, repeated, tag = "7")]
+    pub variant_field_projections: ::prost::alloc::vec::Vec<PbVariantFieldProjection>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PbVariantFieldProjection {
+    #[prost(int32, optional, tag = "1")]
+    pub column_index: ::core::option::Option<i32>,
+    #[prost(string, repeated, tag = "2")]
+    pub field_names: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PbFetchLogReqForBucket {

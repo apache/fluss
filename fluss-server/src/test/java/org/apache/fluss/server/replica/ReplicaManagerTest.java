@@ -1152,6 +1152,8 @@ class ReplicaManagerTest extends ReplicaTestBase {
         assertThat(row1.getLong(2)).isEqualTo(1L);
         assertThat(row2.getLong(2)).isEqualTo(2L);
 
+        waitUntilHighWatermark(tb, 2);
+
         // Lookup existing keys - should return same values without modification
         List<byte[]> existing =
                 lookupValuesAsByteArrays(lookupWithInsert(tb, Arrays.asList(key1, key2)));

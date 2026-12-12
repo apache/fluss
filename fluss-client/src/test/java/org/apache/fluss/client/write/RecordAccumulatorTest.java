@@ -55,6 +55,7 @@ import org.apache.fluss.rpc.GatewayClientProxy;
 import org.apache.fluss.rpc.RpcClient;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.metrics.TestingClientMetricGroup;
+import org.apache.fluss.shaded.netty4.io.netty.buffer.UnpooledByteBufAllocator;
 import org.apache.fluss.utils.CloseableIterator;
 import org.apache.fluss.utils.ExponentialBackoff;
 import org.apache.fluss.utils.clock.ManualClock;
@@ -62,6 +63,9 @@ import org.apache.fluss.utils.clock.ManualClock;
 import org.apache.commons.lang3.RandomStringUtils;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -99,6 +103,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link RecordAccumulator}. */
+@Isolated("Observes Netty's process-wide direct-memory metric.")
 class RecordAccumulatorTest {
     private static final long ZSTD_TABLE_ID = 16001L;
     private static final PhysicalTablePath ZSTD_PHYSICAL_TABLE_PATH =
@@ -163,14 +168,19 @@ class RecordAccumulatorTest {
     // TODO Add more tests to test lingMs, retryBackoffMs, deliveryTimeoutMs and
     //  nextBatchExpiryTimeMs if we introduced.
 
-    @Test
-    void testAccumulatorMemoryMetrics() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testAccumulatorMemoryMetrics(boolean useDirectMemory) throws Exception {
+        if (useDirectMemory) {
+            conf.set(ConfigOptions.CLIENT_ARROW_USE_DIRECT_MEMORY, true);
+        }
         int batchSize = 1024;
         TestingWriterMetricGroup metrics = TestingWriterMetricGroup.newInstance();
         RecordAccumulator accum =
                 createTestRecordAccumulator(
                         5000, batchSize, 256, 10L * batchSize, bucketAssigner, metrics);
 
+        long nettyMemoryBefore = UnpooledByteBufAllocator.DEFAULT.metric().usedDirectMemory();
         try {
             assertThat(metrics.getMetrics())
                     .containsKeys(
@@ -210,11 +220,17 @@ class RecordAccumulatorTest {
             assertThat(heapMemory).isPositive();
             assertThat(arrowMemory).isPositive();
             assertThat(directMemory).isGreaterThanOrEqualTo(arrowMemory);
+            assertThat(
+                            UnpooledByteBufAllocator.DEFAULT.metric().usedDirectMemory()
+                                    - nettyMemoryBefore)
+                    .isEqualTo(useDirectMemory ? directMemory : 0L);
         } finally {
             accum.close();
             accum.abortAllBatches(new RuntimeException("test cleanup"));
             accum.destroyResources();
         }
+        assertThat(UnpooledByteBufAllocator.DEFAULT.metric().usedDirectMemory())
+                .isEqualTo(nettyMemoryBefore);
     }
 
     @Test

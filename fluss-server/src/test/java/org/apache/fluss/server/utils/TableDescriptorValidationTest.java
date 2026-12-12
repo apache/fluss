@@ -35,6 +35,7 @@ import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.TestData;
+import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
@@ -54,11 +55,31 @@ import java.util.Map;
 import java.util.stream.Stream;
 
 import static org.apache.fluss.config.ConfigOptions.KV_FORMAT_VERSION_2;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link TableDescriptorValidation}. */
 class TableDescriptorValidationTest {
+
+    @Test
+    void testKvKeyLayoutIsInternalAndFixed() {
+        String key = ConfigOptions.TABLE_KV_KEY_LAYOUT.key();
+        assertThat(plainTableInfo().getTableConfig().getKvKeyLayout()).isEqualTo(KvKeyLayout.PLAIN);
+        assertThatCode(() -> validate(pkTableWithProperty(key, "PLAIN"), null))
+                .doesNotThrowAnyException();
+        assertThatCode(() -> validate(pkTableWithProperty(key, "NAMESPACED"), null))
+                .doesNotThrowAnyException();
+        assertThatThrownBy(() -> validate(pkTableWithProperty(key, "invalid"), null))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining(key);
+        assertThatThrownBy(
+                        () ->
+                                TableDescriptorValidation.validateAlterTableProperties(
+                                        plainTableInfo(), Collections.singleton(key)))
+                .isInstanceOf(InvalidAlterTableException.class)
+                .hasMessageContaining(key);
+    }
 
     @Test
     void testRejectIndexDeclarations() {
@@ -510,6 +531,29 @@ class TableDescriptorValidationTest {
     }
 
     @Test
+    void testLakeBranchValidation() {
+        TableDescriptor descriptor =
+                tableDescriptorWithLakeName(ConfigOptions.TABLE_DATALAKE_BRANCH, "rt");
+        validate(descriptor, DataLakeFormat.PAIMON);
+        for (DataLakeFormat format :
+                new DataLakeFormat[] {
+                    DataLakeFormat.ICEBERG, DataLakeFormat.LANCE, DataLakeFormat.HUDI
+                }) {
+            assertThatThrownBy(() -> validate(descriptor, format))
+                    .isInstanceOf(InvalidConfigException.class)
+                    .hasMessageContaining("only supported for Paimon");
+        }
+        assertThatThrownBy(
+                        () ->
+                                validate(
+                                        tableDescriptorWithLakeName(
+                                                ConfigOptions.TABLE_DATALAKE_BRANCH, " "),
+                                        DataLakeFormat.PAIMON))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining("must not be empty");
+    }
+
+    @Test
     void testCustomLakePathRejectedForUnsupportedFormat() {
         assertThatThrownBy(
                         () ->
@@ -596,6 +640,44 @@ class TableDescriptorValidationTest {
                                                 ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION.key())))
                 .isInstanceOf(InvalidAlterTableException.class)
                 .hasMessageContaining(ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION.key());
+    }
+
+    @Test
+    void testKvValueEncodingIsInternalAndFixed() {
+        TableDescriptor descriptor =
+                pkTableWithProperty(ConfigOptions.TABLE_KV_VALUE_ENCODING.key(), "KEY_EXCLUDED");
+        assertThatCode(() -> validate(descriptor, null)).doesNotThrowAnyException();
+        assertThatThrownBy(
+                        () ->
+                                TableDescriptorValidation.validateAlterTableProperties(
+                                        plainTableInfo(),
+                                        Collections.singleton(
+                                                ConfigOptions.TABLE_KV_VALUE_ENCODING.key())))
+                .isInstanceOf(InvalidAlterTableException.class)
+                .hasMessageContaining(ConfigOptions.TABLE_KV_VALUE_ENCODING.key());
+    }
+
+    @Test
+    void testKeyExcludedRequiresNonLakeCompactedPrimaryKeyTable() {
+        TableDescriptor noPrimaryKey =
+                logTableWithProperty(ConfigOptions.TABLE_KV_VALUE_ENCODING.key(), "KEY_EXCLUDED");
+        TableDescriptor indexed =
+                pkTableWithProperties(
+                        ConfigOptions.TABLE_KV_VALUE_ENCODING.key(),
+                        "KEY_EXCLUDED",
+                        ConfigOptions.TABLE_KV_FORMAT.key(),
+                        "INDEXED");
+        TableDescriptor lake =
+                pkTableWithProperties(
+                        ConfigOptions.TABLE_KV_VALUE_ENCODING.key(),
+                        "KEY_EXCLUDED",
+                        ConfigOptions.TABLE_DATALAKE_FORMAT.key(),
+                        "PAIMON");
+        for (TableDescriptor descriptor : Arrays.asList(noPrimaryKey, indexed, lake)) {
+            assertThatThrownBy(() -> validate(descriptor, null))
+                    .isInstanceOf(InvalidConfigException.class)
+                    .hasMessageContaining("KEY_EXCLUDED requires");
+        }
     }
 
     @Test

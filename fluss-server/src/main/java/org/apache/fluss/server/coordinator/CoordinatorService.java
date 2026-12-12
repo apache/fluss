@@ -66,6 +66,8 @@ import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePartition;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.row.encode.KvKeyLayout;
+import org.apache.fluss.row.encode.KvValueEncoding;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.rpc.gateway.CoordinatorGateway;
 import org.apache.fluss.rpc.messages.AbortBulkLoadRequest;
@@ -254,7 +256,9 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -304,7 +308,8 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
                             Arrays.asList(
                                     ConfigOptions.TABLE_DATALAKE_ENABLED.key(),
                                     ConfigOptions.TABLE_DATALAKE_DATABASE_NAME.key(),
-                                    ConfigOptions.TABLE_DATALAKE_TABLE_NAME.key())));
+                                    ConfigOptions.TABLE_DATALAKE_TABLE_NAME.key(),
+                                    ConfigOptions.TABLE_DATALAKE_BRANCH.key())));
     private final int defaultBucketNumber;
     private final Supplier<CoordinatorEventProcessor> coordinatorEventProcessorSupplier;
     private final int defaultReplicationFactor;
@@ -829,6 +834,14 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
 
         // Check table creation permissions based on table type
         validateTableCreationPermission(tableDescriptor, tablePath);
+        Configuration tableConf = Configuration.fromMap(tableDescriptor.getProperties());
+        if (tableConf.get(ConfigOptions.TABLE_KV_KEY_LAYOUT) != KvKeyLayout.PLAIN) {
+            throw new InvalidTableException(
+                    "Namespaced KV layout is reserved for internal tables.");
+        }
+        if (tableConf.get(ConfigOptions.TABLE_KV_VALUE_ENCODING) != KvValueEncoding.FULL_ROW) {
+            throw new InvalidTableException("KV value encoding is reserved for internal tables.");
+        }
 
         // apply system defaults if the config is not set
         tableDescriptor = applySystemDefaults(tablePath, tableDescriptor, lakeCatalogContainer);
@@ -955,18 +968,23 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
     }
 
     private static void validateExistingTableFromLake(
-            TablePath paimonTablePath,
+            TablePath lakeTablePath,
             TableInfo existingFlussTableInfo,
-            TableDescriptor paimonDerivedFlussDescriptor) {
+            TableDescriptor lakeDerivedFlussDescriptor) {
         if (existingFlussTableInfo.getTableConfig().getDataLakeFormat().orElse(null)
                         != DataLakeFormat.PAIMON
-                || !existingFlussTableInfo.getLakeTablePath().equals(paimonTablePath)) {
+                || !existingFlussTableInfo.getLakeTablePath().equals(lakeTablePath)) {
             throw incompatibleExistingTableFromLake(
-                    paimonTablePath, "it is not mapped to this Paimon table");
+                    lakeTablePath, "it is not mapped to this Paimon table");
         }
         TableDescriptor existingFlussDescriptor = existingFlussTableInfo.toTableDescriptor();
+        if (existingFlussTableInfo.getTableConfig().getDataLakeBranch().isPresent()) {
+            throw incompatibleExistingTableFromLake(
+                    lakeTablePath,
+                    "option '" + ConfigOptions.TABLE_DATALAKE_BRANCH.key() + "' is configured");
+        }
         int expectedBucketCount =
-                paimonDerivedFlussDescriptor
+                lakeDerivedFlussDescriptor
                         .getTableDistribution()
                         .flatMap(TableDescriptor.TableDistribution::getBucketCount)
                         .orElse(existingFlussTableInfo.getNumBuckets());
@@ -974,15 +992,15 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         // Keep existing options omitted by the request, including the datalake enabled state.
         TableDescriptor expectedFlussDescriptor =
                 TableDescriptor.builder(existingFlussDescriptor)
-                        .schema(paimonDerivedFlussDescriptor.getSchema())
-                        .partitionedBy(paimonDerivedFlussDescriptor.getPartitionKeys())
+                        .schema(lakeDerivedFlussDescriptor.getSchema())
+                        .partitionedBy(lakeDerivedFlussDescriptor.getPartitionKeys())
                         .distributedBy(
-                                expectedBucketCount, paimonDerivedFlussDescriptor.getBucketKeys())
-                        .properties(paimonDerivedFlussDescriptor.getProperties())
+                                expectedBucketCount, lakeDerivedFlussDescriptor.getBucketKeys())
+                        .properties(lakeDerivedFlussDescriptor.getProperties())
                         .build();
         if (!existingFlussDescriptor.equals(expectedFlussDescriptor)) {
             throw incompatibleExistingTableFromLake(
-                    paimonTablePath,
+                    lakeTablePath,
                     String.format(
                             "its definition does not match the Paimon table and requested options"
                                     + " (existing Fluss definition: %s; expected Fluss definition: %s)",
@@ -1114,7 +1132,8 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
 
         TablePath tablePath = currentTable.getTablePath();
         try {
-            metadataManager.dropPartition(tablePath, historicalPartitionSpec(updatedTable), true);
+            metadataManager.dropPartition(
+                    currentTable, historicalPartitionSpec(updatedTable), true);
         } catch (Exception e) {
             throw historicalPartitionDisableException(tablePath, e);
         }
@@ -1433,8 +1452,35 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
                             + "dropped manually.");
         }
 
-        metadataManager.dropPartition(tablePath, partitionToDrop, request.isIgnoreIfNotExists());
+        metadataManager.dropPartition(
+                resolveTableInfoForDropPartition(tablePath, table),
+                partitionToDrop,
+                request.isIgnoreIfNotExists());
         return CompletableFuture.completedFuture(response);
+    }
+
+    private TableInfo resolveTableInfoForDropPartition(TablePath path, TableRegistration table) {
+        AccessContextEvent<TableInfo> lookup =
+                new AccessContextEvent<>(ctx -> ctx.getTableInfoById(table.tableId));
+        eventManagerSupplier.get().put(lookup);
+        try {
+            long timeoutMs = ConfigOptions.CLIENT_REQUEST_TIMEOUT.defaultValue().toMillis();
+            TableInfo cached = lookup.getResultFuture().get(timeoutMs, TimeUnit.MILLISECONDS);
+            return cached != null
+                    ? cached
+                    : table.toTableInfo(path, metadataManager.getLatestSchema(path));
+        } catch (java.util.concurrent.TimeoutException e) {
+            throw new TimeoutException("Timed out resolving table " + path, e);
+        } catch (InterruptedException | ExecutionException e) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            Throwable cause = ExceptionUtils.stripExecutionException(e);
+            if (cause instanceof ApiException) {
+                throw (ApiException) cause;
+            }
+            throw new UnknownServerException("Failed to resolve table " + path, cause);
+        }
     }
 
     @Override

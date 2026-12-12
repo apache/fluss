@@ -168,6 +168,40 @@ class SslContextProviderTest {
     }
 
     @Test
+    void testReplacedPemFilesAreLoaded() throws Exception {
+        SelfSignedCertificate first = certificate(30, 10);
+        Path[] pem = TestSslUtils.writePemFiles(tempDir, "tls", first);
+        provider = pemServerProvider(pem);
+        SslContext context = provider.get();
+
+        TestSslUtils.writePemFiles(tempDir, "tls", certificate(1, 60));
+        executor.triggerPeriodicScheduledTasks();
+
+        assertThat(provider.get()).isNotSameAs(context);
+        assertThat(provider.certificateDaysToExpiry()).isEqualTo(60);
+    }
+
+    @Test
+    void testHalfReplacedPemPairKeepsTheContextUntilTheKeyArrives() throws Exception {
+        Path[] pem = TestSslUtils.writePemFiles(tempDir, "tls", certificate(30, 10));
+        provider = pemServerProvider(pem);
+        SslContext context = provider.get();
+
+        // A check that runs between the replacement of the two files reads a new certificate
+        // with the old key.
+        SelfSignedCertificate renewed = certificate(1, 60);
+        TestSslUtils.writeCertificatesPem(tempDir, "tls.crt", renewed.cert());
+        executor.triggerPeriodicScheduledTasks();
+        assertThat(provider.get()).isSameAs(context);
+        assertThat(provider.certificateDaysToExpiry()).isEqualTo(10);
+
+        TestSslUtils.writePkcs8KeyPem(tempDir, "tls.key", renewed.key());
+        executor.triggerPeriodicScheduledTasks();
+        assertThat(provider.get()).isNotSameAs(context);
+        assertThat(provider.certificateDaysToExpiry()).isEqualTo(60);
+    }
+
+    @Test
     void testInvalidStoreFailsTheConstructor() throws Exception {
         Files.write(keyStore, "not a keystore".getBytes(StandardCharsets.UTF_8));
 
@@ -373,6 +407,14 @@ class SslContextProviderTest {
                 clock,
                 executor,
                 context -> {});
+    }
+
+    private SslContextProvider pemServerProvider(Path[] pem) {
+        Configuration conf = new Configuration();
+        TestSslUtils.setServerPemConfig(conf, pem[0], pem[1], pem[2]);
+        conf.set(ConfigOptions.SERVER_SSL_RELOAD_INTERVAL, Duration.ofMinutes(5));
+        return new SslContextProvider(
+                SslConfig.fromServerConfig(conf).get(), true, clock, executor, context -> {});
     }
 
     private Configuration serverConf(Duration reloadInterval) {

@@ -26,6 +26,7 @@ import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.HistoricalPartitionThrottledException;
 import org.apache.fluss.exception.InvalidBucketRoutingException;
 import org.apache.fluss.exception.InvalidTableException;
+import org.apache.fluss.exception.LookupLimitExceededException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.TableNotExistException;
@@ -72,6 +73,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntFunction;
 import java.util.stream.Collectors;
 
 import static org.apache.fluss.record.TestData.DATA1_TABLE_ID_PK;
@@ -80,6 +82,7 @@ import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH_PK;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
 
 /** Tests for {@link LookupSender}. */
 public class LookupSenderTest {
@@ -1329,6 +1332,62 @@ public class LookupSenderTest {
         PrefixLookupRequest request = receivedRequests.get(0);
         assertThat(request.getBucketsReqAt(0).hasRoutingBucketCount()).isTrue();
         assertThat(request.getBucketsReqAt(0).getRoutingBucketCount()).isEqualTo(4);
+    }
+
+    @Test
+    void testPrefixLookupsBatchByCandidateLimit() throws Exception {
+        IntFunction<PrefixLookupQuery> prefix =
+                limit ->
+                        new PrefixLookupQuery(
+                                DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("prefix"), 4, limit);
+        assertThatThrownBy(() -> prefix.apply(-1))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("maxCandidates must be nonnegative.");
+        restartLookupSenderWithoutThread(new ExponentialBackoff(10, 2, 100, 0), new ManualClock());
+        List<PrefixLookupRequest> requests = new ArrayList<>();
+        gateway.setPrefixLookupHandler(
+                request -> {
+                    requests.add(new PrefixLookupRequest().copyFrom(request));
+                    return createSuccessPrefixLookupResponse(request);
+                });
+        List<AbstractLookupQuery<?>> queries =
+                Arrays.asList(
+                        prefix.apply(2),
+                        new PrefixLookupQuery(
+                                DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("other"), 4, 2),
+                        prefix.apply(3),
+                        new PrefixLookupQuery(
+                                DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("prefix"), 4));
+        lookupSender.sendLookups(1, LookupType.PREFIX_LOOKUP, queries);
+        assertThat(requests)
+                .extracting(
+                        r -> r.hasMaxCandidates() ? r.getMaxCandidates() : null,
+                        r -> r.getBucketsReqAt(0).getKeysCount())
+                .containsExactlyInAnyOrder(tuple(2, 2), tuple(3, 1), tuple(null, 1));
+        assertThat(queries).allSatisfy(query -> assertThat(query.future()).isCompleted());
+    }
+
+    @Test
+    void testPrefixLookupOverflowFailsBucketWithoutRetry() throws Exception {
+        restartLookupSenderWithoutThread(new ExponentialBackoff(10, 2, 100, 0), new ManualClock());
+        AtomicInteger requests = new AtomicInteger();
+        gateway.setPrefixLookupHandler(
+                request -> {
+                    requests.incrementAndGet();
+                    return createFailedPrefixLookupResponse(
+                            request, new LookupLimitExceededException("candidate limit"));
+                });
+        PrefixLookupQuery first =
+                new PrefixLookupQuery(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("a"), 4, 2);
+        PrefixLookupQuery sibling =
+                new PrefixLookupQuery(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("b"), 4, 2);
+        lookupSender.sendLookups(1, LookupType.PREFIX_LOOKUP, Arrays.asList(first, sibling));
+        for (PrefixLookupQuery query : Arrays.asList(first, sibling)) {
+            assertThatThrownBy(() -> query.future().get())
+                    .hasCauseInstanceOf(LookupLimitExceededException.class);
+            assertThat(query.retries()).isZero();
+        }
+        assertThat(requests).hasValue(1);
     }
 
     // Helper methods

@@ -145,7 +145,7 @@ class AbstractLogScannerPollTest {
                         LogRecordReadContext.SchemaResolution.TARGET);
         try (TestScanner scanner = new TestScanner(status, fetcher, metrics, conf, updater)) {
             fetcher.registerTable(
-                    new TableScanSpec(DATA1_TABLE_INFO, null, null),
+                    new TableScanSpec(DATA1_TABLE_INFO, null, null, Collections.emptyMap()),
                     new TestingClientSchemaGetter(
                             DATA1_TABLE_PATH, new SchemaInfo(DATA1_SCHEMA, 0), updater, conf));
             assertThat(scanner.poll(Duration.ZERO).isEmpty()).isTrue();

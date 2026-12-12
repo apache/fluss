@@ -561,6 +561,9 @@ public final class TabletService extends RpcServiceBase
 
     @Override
     public CompletableFuture<PrefixLookupResponse> prefixLookup(PrefixLookupRequest request) {
+        if (request.hasMaxCandidates() && request.getMaxCandidates() <= 0) {
+            throw new InvalidRequestException("max_candidates must be positive when specified.");
+        }
         long tableId = request.getTableId();
         Map<TableBucket, List<byte[]>> prefixLookupData = toPrefixLookupData(request);
         Map<TableBucket, PrefixLookupResultForBucket> errorResponseMap = new HashMap<>();
@@ -585,6 +588,7 @@ public final class TabletService extends RpcServiceBase
         CompletableFuture<PrefixLookupResponse> response = new CompletableFuture<>();
         replicaManager.prefixLookups(
                 prefixLookupData,
+                request.hasMaxCandidates() ? request.getMaxCandidates() : 0,
                 currentSession().getApiVersion(),
                 value -> response.complete(makePrefixLookupResponse(value, errorResponseMap)));
         return response;
@@ -1134,11 +1138,7 @@ public final class TabletService extends RpcServiceBase
             boolean appendedAny = false;
             while (context.isValid()
                     && (!appendedAny || builder.sizeInBytes() < effectiveBatchSize)) {
-                byte[] value = context.currentValue();
-                builder.append(
-                        value,
-                        context.getKvValueLayout().valueBodyOffset(),
-                        context.getKvValueLayout().valueBodyLength(value.length));
+                context.appendCurrentValue(builder);
                 context.advance();
                 appendedAny = true;
             }

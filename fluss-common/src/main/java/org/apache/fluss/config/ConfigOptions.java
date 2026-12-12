@@ -28,6 +28,8 @@ import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.LakeLookupMode;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.MergeEngineType;
+import org.apache.fluss.row.encode.KvKeyLayout;
+import org.apache.fluss.row.encode.KvValueEncoding;
 import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
 import org.apache.fluss.utils.ArrayUtils;
 
@@ -730,7 +732,8 @@ public class ConfigOptions {
                     .noDefaultValue()
                     .withDescription(
                             "Listener names with TLS enabled, e.g. `CLIENT,INTERNAL`; others "
-                                    + "accept plaintext. Requires `security.ssl.keystore.path`. A "
+                                    + "accept plaintext. Requires `security.ssl.keystore.path`, or "
+                                    + "`security.ssl.certificate.path` and `security.ssl.key.path`. A "
                                     + "listener whose `security.protocol.map` entry is `mTLS` must "
                                     + "be listed here, since it authenticates by certificate. Names "
                                     + "match exactly: spell and case them as in `bind.listeners` "
@@ -760,7 +763,9 @@ public class ConfigOptions {
                     .noDefaultValue()
                     .withDescription(
                             "Keystore file with the server certificate and key. Required with "
-                                    + "`security.ssl.enabled.listeners`.");
+                                    + "`security.ssl.enabled.listeners`, unless "
+                                    + "`security.ssl.certificate.path` and "
+                                    + "`security.ssl.key.path` are set.");
 
     public static final ConfigOption<Password> SERVER_SSL_KEYSTORE_PASSWORD =
             key("security.ssl.keystore.password")
@@ -788,7 +793,8 @@ public class ConfigOptions {
                     .noDefaultValue()
                     .withDescription(
                             "Truststore file holding the certificates the server trusts. Required "
-                                    + "for `mTLS` listeners, to validate client certificates.");
+                                    + "for `mTLS` listeners, to validate client certificates, "
+                                    + "unless `security.ssl.ca.path` is set.");
 
     public static final ConfigOption<Password> SERVER_SSL_TRUSTSTORE_PASSWORD =
             key("security.ssl.truststore.password")
@@ -801,6 +807,29 @@ public class ConfigOptions {
                     .stringType()
                     .defaultValue("JKS")
                     .withDescription("Format of the server truststore: `JKS` or `PKCS12`.");
+
+    public static final ConfigOption<String> SERVER_SSL_CERTIFICATE_PATH =
+            key("security.ssl.certificate.path")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "PEM file with the server certificate chain. Set together with "
+                                    + "`security.ssl.key.path`.");
+
+    public static final ConfigOption<String> SERVER_SSL_KEY_PATH =
+            key("security.ssl.key.path")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "PEM file with the private key of `security.ssl.certificate.path`, as "
+                                    + "an unencrypted RSA or EC key in PKCS#8 format "
+                                    + "(`BEGIN PRIVATE KEY`).");
+
+    public static final ConfigOption<String> SERVER_SSL_CA_PATH =
+            key("security.ssl.ca.path")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription("PEM file with the CA certificates the server trusts.");
 
     public static final ConfigOption<String> SERVER_SSL_PRINCIPAL_MAPPING_RULES =
             key("security.ssl.principal.mapping.rules")
@@ -816,7 +845,7 @@ public class ConfigOptions {
                     .durationType()
                     .defaultValue(Duration.ofMinutes(5))
                     .withDescription(
-                            "The interval to check the keystore and truststore files of the "
+                            "The interval to check the key and trust files of the "
                                     + "server for changes. A changed file is loaded for new "
                                     + "connections; open connections keep their session. `0 ms` "
                                     + "disables the periodic check.");
@@ -1449,6 +1478,18 @@ public class ConfigOptions {
                                     + "to be able to track the source of requests beyond just ip/port by allowing "
                                     + "a logical application name to be included in server-side request logging.");
 
+    public static final ConfigOption<Boolean> CLIENT_ARROW_USE_DIRECT_MEMORY =
+            key("client.arrow.use-direct-memory")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to allocate client Arrow buffers through Netty direct buffers. "
+                                    + "Applies to Arrow reads and writes. By default, native memory is "
+                                    + "allocated through Unsafe, without JVM or Netty direct-memory "
+                                    + "accounting. Both modes use off-heap memory and reuse chunks. "
+                                    + "When enabled, allocations are subject to the applicable JVM or "
+                                    + "Netty direct-memory limit, including cached chunks.");
+
     public static final ConfigOption<Duration> CLIENT_CONNECT_TIMEOUT =
             key("client.connect-timeout")
                     .durationType()
@@ -1544,6 +1585,50 @@ public class ConfigOptions {
                                     + " worth of rows for a bucket it will be sent immediately regardless of this setting, "
                                     + "however if we have fewer than this many bytes accumulated for this bucket we will delay"
                                     + " for the specified time waiting for more records to show up.");
+
+    public static final ConfigOption<Boolean> CLIENT_WRITER_VARIANT_SHREDDING_ENABLED =
+            key("client.writer.variant.shredding.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Enable writer-local inference of typed top-level fields in VARIANT columns for Arrow log writes. "
+                                    + "Disabled by default; evaluate write and full-value read overhead before enabling. "
+                                    + "Layouts change only for new batches. Requires servers and readers that support shredded Arrow batches.");
+
+    public static final ConfigOption<Double> CLIENT_WRITER_VARIANT_SHREDDING_PRESENCE_THRESHOLD =
+            key("client.writer.variant.shredding.presence-threshold")
+                    .doubleType()
+                    .defaultValue(0.5)
+                    .withDescription(
+                            "Minimum fraction of sampled rows containing a Variant object field, in [0, 1]. "
+                                    + "SQL NULL and non-object rows count in the denominator; JSON null fields count as present.");
+
+    public static final ConfigOption<Double>
+            CLIENT_WRITER_VARIANT_SHREDDING_TYPE_CONSISTENCY_THRESHOLD =
+                    key("client.writer.variant.shredding.type-consistency-threshold")
+                            .doubleType()
+                            .defaultValue(0.9)
+                            .withDescription(
+                                    "Minimum dominant-type fraction among present, non-null values of a Variant object field, in [0, 1]. "
+                                            + "Combined windows are preferred. If their type consistency is below this threshold, "
+                                            + "the latest complete window can supply the type when both its field presence and type consistency meet their thresholds. "
+                                            + "Null-only fields are not selected for shredding.");
+
+    public static final ConfigOption<Integer> CLIENT_WRITER_VARIANT_SHREDDING_MAX_FIELDS =
+            key("client.writer.variant.shredding.max-fields")
+                    .intType()
+                    .defaultValue(100)
+                    .withDescription(
+                            "Maximum number of typed fields selected per Variant column. Must be non-negative; zero disables shredding.");
+
+    public static final ConfigOption<Integer> CLIENT_WRITER_VARIANT_SHREDDING_MIN_SAMPLE_SIZE =
+            key("client.writer.variant.shredding.min-sample-size")
+                    .intType()
+                    .defaultValue(1000)
+                    .withDescription(
+                            "Minimum number of rows from closed batches per table schema to complete a sample window. Must be positive. "
+                                    + "Samples accumulate across closed batches. Layouts for new batches are inferred from the combined counts "
+                                    + "of up to four recent complete windows. An incomplete window retains its samples without changing the layout.");
 
     public static final ConfigOption<NoKeyAssigner> CLIENT_WRITER_BUCKET_NO_KEY_ASSIGNER =
             key("client.writer.bucket.no-key-assigner")
@@ -1730,7 +1815,7 @@ public class ConfigOptions {
                             "The authentication protocol used to authenticate the client. "
                                     + "The built-in protocols are `PLAINTEXT`, `SASL` and `mTLS`. "
                                     + "`mTLS` authenticates the client with the certificate in `client.security.ssl.keystore.path` "
-                                    + "and requires `client.security.ssl.enabled`.");
+                                    + "or `client.security.ssl.certificate.path`, and requires `client.security.ssl.enabled`.");
 
     public static final ConfigOption<Boolean> CLIENT_SECURITY_ENABLE_PLUGIN_DISCOVERY =
             key("client.security.enable-plugin-discovery")
@@ -1779,7 +1864,8 @@ public class ConfigOptions {
                     .noDefaultValue()
                     .withDescription(
                             "Truststore file holding the certificates the client trusts. If "
-                                    + "unset, the JVM default truststore is used.");
+                                    + "neither this nor `client.security.ssl.ca.path` is set, the "
+                                    + "JVM default truststore is used.");
 
     public static final ConfigOption<String> CLIENT_SSL_TRUSTSTORE_PASSWORD =
             key("client.security.ssl.truststore.password")
@@ -1819,6 +1905,29 @@ public class ConfigOptions {
                             "Password of the client private key. Defaults to "
                                     + "`client.security.ssl.keystore.password`.");
 
+    public static final ConfigOption<String> CLIENT_SSL_CERTIFICATE_PATH =
+            key("client.security.ssl.certificate.path")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "PEM file with the client certificate chain. Set together with "
+                                    + "`client.security.ssl.key.path`.");
+
+    public static final ConfigOption<String> CLIENT_SSL_KEY_PATH =
+            key("client.security.ssl.key.path")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "PEM file with the private key of "
+                                    + "`client.security.ssl.certificate.path`, as an unencrypted "
+                                    + "RSA or EC key in PKCS#8 format (`BEGIN PRIVATE KEY`).");
+
+    public static final ConfigOption<String> CLIENT_SSL_CA_PATH =
+            key("client.security.ssl.ca.path")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription("PEM file with the CA certificates the client trusts.");
+
     public static final ConfigOption<String> CLIENT_SSL_ENDPOINT_IDENTIFICATION_ALGORITHM =
             key("client.security.ssl.endpoint.identification.algorithm")
                     .stringType()
@@ -1833,7 +1942,7 @@ public class ConfigOptions {
                     .durationType()
                     .defaultValue(Duration.ofMinutes(5))
                     .withDescription(
-                            "The interval to check the keystore and truststore files of the "
+                            "The interval to check the key and trust files of the "
                                     + "client for changes. A changed file is loaded for new "
                                     + "connections; open connections keep their session. `0 ms` "
                                     + "disables the periodic check.");
@@ -2165,6 +2274,20 @@ public class ConfigOptions {
                             "The compression level of ZSTD for the log records if the log format is set to `ARROW` "
                                     + "and the compression type is set to `ZSTD`. The valid range is 1 to 22.");
 
+    @Internal
+    public static final ConfigOption<KvKeyLayout> TABLE_KV_KEY_LAYOUT =
+            key("table.kv.key-layout")
+                    .enumType(KvKeyLayout.class)
+                    .defaultValue(KvKeyLayout.PLAIN)
+                    .withDescription("Fixed internal layout for KV keys and WAL records.");
+
+    @Internal
+    public static final ConfigOption<KvValueEncoding> TABLE_KV_VALUE_ENCODING =
+            key("table.kv.value-encoding")
+                    .enumType(KvValueEncoding.class)
+                    .defaultValue(KvValueEncoding.FULL_ROW)
+                    .withDescription("Fixed internal selection of fields persisted in KV values.");
+
     public static final ConfigOption<KvFormat> TABLE_KV_FORMAT =
             key("table.kv.format")
                     .enumType(KvFormat.class)
@@ -2423,6 +2546,14 @@ public class ConfigOptions {
                     .withDescription(
                             "Specifies the table name of the datalake table. This option is currently supported only for Paimon and Iceberg. "
                                     + "If not set, the Fluss table name is used. The option may be configured before the lake table is created and cannot be changed after creation.");
+
+    public static final ConfigOption<String> TABLE_DATALAKE_BRANCH =
+            key("table.datalake.branch")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Specifies the target branch of the datalake table. Currently only supported for Paimon. "
+                                    + "If unset, the lake storage's default behavior is used.");
 
     public static final ConfigOption<Duration> TABLE_DATALAKE_FRESHNESS =
             key("table.datalake.freshness")
@@ -2930,8 +3061,20 @@ public class ConfigOptions {
                     .booleanType()
                     .defaultValue(true)
                     .withDescription(
-                            "If true, every newly created SST file will contain a Bloom filter. "
-                                    + "It is enabled by default.");
+                            "Adds whole-key entries to Bloom filters in new SST files. "
+                                    + "This setting is independent of `kv.rocksdb.use-prefix-bloom-filter`.");
+
+    public static final ConfigOption<Boolean> KV_USE_PREFIX_BLOOM_FILTER =
+            key("kv.rocksdb.use-prefix-bloom-filter")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Adds prefix entries to Bloom filters for primary-key KV tables whose bucket keys "
+                                    + "form a supported strict prefix of the physical primary key. "
+                                    + "This setting is independent of `kv.rocksdb.use-bloom-filter`. "
+                                    + "Unsupported key layouts and historical KV state retain their existing behavior, "
+                                    + "with fallback reasons logged at DEBUG. Restart TabletServers to apply to existing KV instances. "
+                                    + "New SST files acquire these filters during flush and compaction. Existing SSTs remain readable.");
 
     public static final ConfigOption<Double> KV_BLOOM_FILTER_BITS_PER_KEY =
             key("kv.rocksdb.bloom-filter.bits-per-key")
@@ -2946,8 +3089,8 @@ public class ConfigOptions {
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "If true, RocksDB will use block-based filter instead of full filter, this only take effect when bloom filter is used. "
-                                    + "The default value is `false`.");
+                            "Legacy option ignored by the bundled RocksDB library. Fluss requires `false` "
+                                    + "when partitioned indexes and whole-key Bloom filtering are both enabled.");
 
     public static final ConfigOption<Boolean> KV_CACHE_INDEX_AND_FILTER_BLOCKS =
             key("kv.rocksdb.block.cache-index-and-filter-blocks")
@@ -2964,8 +3107,8 @@ public class ConfigOptions {
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "Enables partitioned indexes. If `kv.rocksdb.use-bloom-filter` is true, "
-                                    + "Bloom filters are partitioned as well. Requires a positive "
+                            "Enables partitioned indexes and partitions any whole-key or prefix Bloom filters "
+                                    + "enabled for the table. Requires a positive "
                                     + "`kv.rocksdb.block.metadata-blocksize`; when `kv.rocksdb.use-bloom-filter` "
                                     + "is true, `kv.rocksdb.bloom-filter.block-based-mode` must be `false`. "
                                     + "Only newly generated SSTs "

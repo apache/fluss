@@ -184,6 +184,8 @@ public class PaimonTableValidation {
         optionKeys.remove(CoreOptions.BUCKET_KEY.key());
         // Existing tables keep their partition path encoding; Fluss uses logical partition values.
         optionKeys.remove(PARTITION_GENERATE_LEGACY_NAME_OPTION_KEY);
+        // The target branch is resolved through the identifier, not the physical schema.
+        optionKeys.remove(CoreOptions.BRANCH.key());
         for (String option : optionKeys) {
             if (!equalPaimonOption(option, existing, proposed)) {
                 return false;

@@ -1081,6 +1081,7 @@ mod tests {
                 bucket_count_epoch: None,
                 bucket_count: None,
                 deleted: None,
+                deleted_partition_ids_bitmap: None,
             }],
             partition_metadata: vec![PbPartitionMetadata {
                 table_id,
@@ -1154,6 +1155,7 @@ mod tests {
                 bucket_count_epoch: Some(2),
                 bucket_count: None,
                 deleted: None,
+                deleted_partition_ids_bitmap: None,
             }],
             partition_metadata: vec![],
         };

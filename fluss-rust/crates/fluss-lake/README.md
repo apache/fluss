@@ -179,7 +179,7 @@ let events = reader.start(&context).await?;
 # Ok(()) }
 ```
 
-After the initial `SnapshotFinished`, polling the stream checks for matching partitions immediately and then at the chosen interval, even when no buckets are assigned. A listed partition whose tablet leader is not ready is retried on a later poll. A distributed engine that already assigns buckets should leave discovery disabled. The original context, output schema, filter and projection stay fixed.
+After the initial `SnapshotFinished`, polling the stream checks for matching partitions immediately and then at the chosen interval, even when no buckets are assigned. Already assigned buckets keep streaming while discovery retries. A retriable error while capturing a new partition's read boundary defers only that partition. If a shared preparation step such as acquiring the KV snapshot lease fails with a retriable error, the reader retries the round before emitting any events for its new buckets. A distributed engine that already assigns buckets should leave discovery disabled. The original context, output schema, filter and projection stay fixed.
 
 | Newly discovered bucket | First output and log start |
 | --- | --- |

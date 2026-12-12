@@ -344,7 +344,11 @@ class FileLogProjectionTest {
             for (int[] fields : new int[][] {{0, 2, 3}, {2, 3}, {3, 2, 0}, {3}, {1, 3}}) {
                 Projection requested = Projection.of(fields);
                 projection.setCurrentProjection(
-                        1L, testingSchemaGetter, compression, requested.getProjectionInOrder());
+                        1L,
+                        testingSchemaGetter,
+                        compression,
+                        requested.getProjectionInOrder(),
+                        Collections.emptyMap());
                 TableInfo tableInfo =
                         TableInfo.of(
                                 TablePath.of("db", "evolution"),
@@ -770,7 +774,11 @@ class FileLogProjectionTest {
             int fetchMaxBytes)
             throws Exception {
         projection.setCurrentProjection(
-                tableId, testingSchemaGetter, DEFAULT_COMPRESSION, projectedFields);
+                tableId,
+                testingSchemaGetter,
+                DEFAULT_COMPRESSION,
+                projectedFields,
+                Collections.emptyMap());
         LogRecords project =
                 projection.project(
                         fileLogRecords.channel(), 0, fileLogRecords.sizeInBytes(), fetchMaxBytes);
@@ -844,7 +852,8 @@ class FileLogProjectionTest {
                 1L,
                 testingSchemaGetter,
                 DEFAULT_COMPRESSION,
-                new int[] {0, 2}); // Project columns a and c
+                new int[] {0, 2},
+                Collections.emptyMap()); // Project columns a and c
 
         // Get the first batch
         FileLogInputStream.FileChannelLogRecordBatch batch =
@@ -910,7 +919,11 @@ class FileLogProjectionTest {
 
         FileLogProjection projection = new FileLogProjection(new ProjectionPushdownCache());
         projection.setCurrentProjection(
-                1L, testingSchemaGetter, DEFAULT_COMPRESSION, new int[] {0});
+                1L,
+                testingSchemaGetter,
+                DEFAULT_COMPRESSION,
+                new int[] {0},
+                Collections.emptyMap());
 
         // Get the batch (should be empty)
         FileLogInputStream.FileChannelLogRecordBatch batch =
@@ -942,7 +955,8 @@ class FileLogProjectionTest {
                 1L,
                 testingSchemaGetter,
                 DEFAULT_COMPRESSION,
-                new int[] {1}); // Project only column b
+                new int[] {1},
+                Collections.emptyMap()); // Project only column b
 
         FileLogInputStream.FileChannelLogRecordBatch batch =
                 fileLogRecords.batchIterator(0, -1).next();
@@ -995,7 +1009,8 @@ class FileLogProjectionTest {
                 1L,
                 testingSchemaGetter,
                 DEFAULT_COMPRESSION,
-                new int[] {0, 1, 2}); // Project all columns
+                new int[] {0, 1, 2},
+                Collections.emptyMap()); // Project all columns
 
         FileLogInputStream.FileChannelLogRecordBatch batch =
                 fileLogRecords.batchIterator(0, -1).next();
@@ -1067,7 +1082,8 @@ class FileLogProjectionTest {
                 1L,
                 testingSchemaGetter,
                 DEFAULT_COMPRESSION,
-                new int[] {0}); // Project only column a
+                new int[] {0},
+                Collections.emptyMap()); // Project only column a
 
         // Test projection on first batch
         FileLogInputStream.FileChannelLogRecordBatch firstBatch =
@@ -1134,7 +1150,8 @@ class FileLogProjectionTest {
                 1L,
                 testingSchemaGetter,
                 DEFAULT_COMPRESSION,
-                new int[] {0, 1}); // Project columns a and b
+                new int[] {0, 1},
+                Collections.emptyMap()); // Project columns a and b
 
         FileLogInputStream.FileChannelLogRecordBatch batch =
                 fileLogRecords.batchIterator(0, -1).next();
@@ -1186,7 +1203,8 @@ class FileLogProjectionTest {
                 1L,
                 testingSchemaGetter,
                 DEFAULT_COMPRESSION,
-                new int[] {0, 1}); // Project columns a and b
+                new int[] {0, 1},
+                Collections.emptyMap()); // Project columns a and b
 
         FileLogInputStream.FileChannelLogRecordBatch batch =
                 fileLogRecords.batchIterator(0, -1).next();
@@ -1246,7 +1264,8 @@ class FileLogProjectionTest {
                 1L,
                 testingSchemaGetter,
                 DEFAULT_COMPRESSION,
-                new int[] {0, 2}); // Project columns a and c
+                new int[] {0, 2},
+                Collections.emptyMap()); // Project columns a and c
 
         // Use project() method instead of projectRecordBatch()
         BytesViewLogRecords projectedRecords =

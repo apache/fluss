@@ -1346,3 +1346,13 @@ inline const char* ChangeTypeShortString(ChangeType ct) {
 | `Earliest`  | Earliest available offset      |
 | `Latest`    | Latest offset                  |
 | `Timestamp` | Offset at a specific timestamp |
+
+## Consumer offset management
+
+After `table.NewScan().CreateLogScanner(options, scanner)`, choose a starting position. On a non-partitioned single table, `scanner.Subscribe(0, 42)` starts bucket 0 at offset 42. To restore the group’s saved position, use `scanner.SubscribeFromCommitted({orders_0})`, where `orders_0` is a `TableBucket{table_id, bucket_id, partition_id}`. See [Resuming a consumer group](./example/log-tables.md#resuming-a-consumer-group) for explicit commits after processing.
+
+Buckets include table ID and optional partition ID. Explicit commits accept `std::vector<ConsumerOffset>`; offsets identify the **next** record to read. Metadata distinguishes `std::nullopt` from an empty string. `CommitAsync(callback)` returns the enqueue status. Poll, commit and explicit close deliver ready callbacks in submission order on the consumer thread. A successful `CommitSync()` delivers all earlier callbacks on that scanner before returning. Check each callback for its own result. An enqueue error does not invoke the callback. Use `CommitSync()` to wait for the final result.
+
+Check `OffsetCommitResult::Ok()` and inspect request/per-bucket `result` and `outcome_unknown`. After a possibly late write, the scanner accepts a higher offset for that bucket or the same offset and metadata. An unsafe rewind sets `needs_recovery`: this request was not sent. A late write may cause replay even after a higher commit succeeds. Different scanners and processes are not fenced.
+
+Read selected buckets with `Admin::GetConsumerOffsets`. Missing commits start at earliest. For expired offsets see [error handling](./error-handling.md#recovering-a-consumer-group-from-an-expired-log-position).

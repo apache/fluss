@@ -18,6 +18,7 @@
 
 package org.apache.fluss.row.decode;
 
+import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.Decimal;
@@ -42,6 +43,17 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link CompactedKeyDecoder}. */
 class CompactedKeyDecoderTest {
+
+    @Test
+    void testDecodeEmbeddedKey() {
+        RowType type = RowType.of(DataTypes.INT());
+        CompactedKeyDecoder decoder =
+                CompactedKeyDecoder.createKeyDecoder(type, type.getFieldNames());
+        assertThat(
+                        decoder.decodeKey(MemorySegment.wrap(new byte[] {0x7f, 42, 0x7e}), 1, 1)
+                                .getInt(0))
+                .isEqualTo(42);
+    }
 
     @Test
     void testDecodeKey() {

@@ -17,6 +17,7 @@
 
 package org.apache.fluss.spark
 
+import org.apache.fluss.metadata.{TableChange, TablePath}
 import org.apache.fluss.spark.read.{FlussAppendScan, FlussMetrics, FlussScan}
 
 import org.apache.spark.sql.{DataFrame, Row}
@@ -25,6 +26,8 @@ import org.apache.spark.sql.connector.read.InputPartition
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2ScanRelation}
 import org.assertj.core.api.Assertions.assertThat
+
+import java.util.Collections
 
 class SparkLogTableReadTest extends FlussSparkTestBase {
 
@@ -543,6 +546,36 @@ class SparkLogTableReadTest extends FlussSparkTestBase {
     }
   }
 
+  test("Spark Read: partition pushdown skips bucket count checks for pruned partitions") {
+    withTable(testTableName) {
+      sql(s"""
+             |CREATE TABLE $DEFAULT_DATABASE.$testTableName (id INT, pt INT)
+             |PARTITIONED BY (pt)
+             |TBLPROPERTIES ('bucket.num' = '1')""".stripMargin)
+      sql(s"INSERT INTO $DEFAULT_DATABASE.$testTableName VALUES (10, 1)")
+      admin
+        .alterTable(
+          TablePath.of(DEFAULT_DATABASE, testTableName),
+          Collections.singletonList(TableChange.modifyBucketCount(2)),
+          false)
+        .get()
+      sql(s"INSERT INTO $DEFAULT_DATABASE.$testTableName VALUES (20, 2)")
+
+      checkAnswer(
+        sql(s"SELECT id FROM $DEFAULT_DATABASE.$testTableName WHERE pt >= 2"),
+        Row(20) :: Nil)
+      val selected = sql(s"SELECT id FROM $DEFAULT_DATABASE.$testTableName WHERE pt < 2")
+      val scan = selected.queryExecution.optimizedPlan
+        .collect { case relation: DataSourceV2ScanRelation => relation.scan }
+        .collectFirst { case scan: FlussAppendScan => scan }
+        .get
+      val error = intercept[UnsupportedOperationException] {
+        scan.toBatch.planInputPartitions()
+      }
+      assert(error.getMessage.contains("has bucket count 1 but the table-level count is 2"))
+    }
+  }
+
   test("Spark Read: partition pushdown — all supported types") {
     withTable(testTableName) {
       sql(s"""
@@ -637,7 +670,7 @@ class SparkLogTableReadTest extends FlussSparkTestBase {
       df.queryExecution.executedPlan.collect {
         case b: BatchScanExec => b.scan
       } ++ df.queryExecution.optimizedPlan.collect {
-        case DataSourceV2ScanRelation(_, scan, _, _, _) => scan
+        case relation: DataSourceV2ScanRelation => relation.scan
       }
     scans.collect { case f: FlussAppendScan => f }
   }

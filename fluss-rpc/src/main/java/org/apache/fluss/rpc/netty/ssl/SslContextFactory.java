@@ -63,6 +63,10 @@ import java.util.Optional;
  * by a listener whose auth protocol is {@code mTLS}; that per-listener client-certificate
  * requirement is parsed and validated by {@link SslConfig} and applied on the server handler
  * ({@link #createServerSslHandler}).
+ *
+ * <p>The certificate and key come from a keystore file or from PEM files, and the trusted
+ * certificates from a truststore file or a PEM file. {@link PemReader} turns PEM files into an
+ * in-memory {@link KeyStore} first, so everything after that step is the same for both.
  */
 @Internal
 public final class SslContextFactory {
@@ -96,8 +100,7 @@ public final class SslContextFactory {
     }
 
     /**
-     * Read the keystore and truststore files of {@code config} once and build a context from those
-     * bytes.
+     * Read the key and trust files of {@code config} once and build a context from those bytes.
      *
      * <p>The fingerprint, the context, and the certificate of the result all come from the same
      * read, so they always describe the same version of the files, even while another process
@@ -112,14 +115,22 @@ public final class SslContextFactory {
             SslConfig config, boolean server, @Nullable byte[] knownFingerprint) {
         Store keystore = server ? SERVER_KEYSTORE : CLIENT_KEYSTORE;
         Store truststore = server ? SERVER_TRUSTSTORE : CLIENT_TRUSTSTORE;
+        Store certificateFile = server ? SERVER_CERTIFICATE : CLIENT_CERTIFICATE;
+        Store keyFile = server ? SERVER_KEY : CLIENT_KEY;
+        Store caFile = server ? SERVER_CA : CLIENT_CA;
         byte[] keystoreBytes = readStore(keystore, config.keystorePath());
+        byte[] certificateBytes = readStore(certificateFile, config.certificatePath());
+        byte[] keyBytes = readStore(keyFile, config.keyPath());
         byte[] truststoreBytes = readStore(truststore, config.truststorePath());
-        byte[] fingerprint = fingerprint(keystoreBytes, truststoreBytes);
+        byte[] caBytes = readStore(caFile, config.caPath());
+        byte[] fingerprint =
+                fingerprint(keystoreBytes, certificateBytes, keyBytes, truststoreBytes, caBytes);
         if (Arrays.equals(fingerprint, knownFingerprint)) {
             return Optional.empty();
         }
 
-        // SslConfig guarantees a keystore for a server, and the client needs one only for mTLS.
+        // SslConfig guarantees a keystore or PEM files for a server, and that at most one of the
+        // two is set. The client needs one only for mTLS.
         KeyManagerFactory kmf = null;
         X509Certificate certificate = null;
         if (keystoreBytes != null) {
@@ -130,10 +141,22 @@ public final class SslContextFactory {
                             config.keystoreType(),
                             config.keystorePassword(),
                             keystoreBytes);
+            checkHoldsPrivateKey(keystore, keyStore, config.keystorePath());
             kmf =
                     keyManagerFactory(
                             keystore, config.keystorePath(), keyStore, config.keyPassword());
             certificate = earliestExpiringCertificate(keystore, config.keystorePath(), keyStore);
+        } else if (certificateBytes != null) {
+            KeyStore keyStore =
+                    PemReader.keyStore(
+                            certificateBytes,
+                            describe(certificateFile, config.certificatePath()),
+                            keyBytes,
+                            describe(keyFile, config.keyPath()));
+            kmf = keyManagerFactory(certificateFile, config.certificatePath(), keyStore, "");
+            certificate =
+                    earliestExpiringCertificate(
+                            certificateFile, config.certificatePath(), keyStore);
         }
         SslContextBuilder builder =
                 server ? SslContextBuilder.forServer(kmf) : SslContextBuilder.forClient();
@@ -155,8 +178,11 @@ public final class SslContextFactory {
                             config.truststorePath(),
                             trustStore,
                             config.truststorePassword()));
+        } else if (caBytes != null) {
+            KeyStore trustStore = PemReader.trustStore(caBytes, describe(caFile, config.caPath()));
+            builder.trustManager(trustManagerFactory(caFile, config.caPath(), trustStore, null));
         }
-        // Present a client certificate when a keystore is configured (required for mutual TLS).
+        // Present a client certificate when one is configured (required for mutual TLS).
         if (!server && kmf != null) {
             builder.keyManager(kmf);
         }
@@ -174,7 +200,7 @@ public final class SslContextFactory {
      * Create a server-side {@link SslHandler} for a newly accepted channel. When {@code
      * requireClientAuth} is true the engine demands a client certificate during the handshake;
      * callers derive that per listener from {@link SslConfig#requiresClientAuth(String)}, which
-     * only returns true when a truststore is configured to validate those certificates against.
+     * only returns true when a truststore or a CA file is configured to check the certificate.
      */
     public static SslHandler createServerSslHandler(
             SslContext sslContext, ByteBufAllocator alloc, boolean requireClientAuth) {
@@ -210,18 +236,23 @@ public final class SslContextFactory {
 
     private static KeyManagerFactory keyManagerFactory(
             Store store, String path, KeyStore keyStore, @Nullable String keyPassword) {
-        checkHoldsPrivateKey(store, keyStore, path);
         try {
             KeyManagerFactory kmf =
                     KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
             kmf.init(keyStore, keyPassword == null ? null : keyPassword.toCharArray());
             return kmf;
         } catch (UnrecoverableKeyException e) {
+            // A PEM key file has no password option to point at.
+            String hint =
+                    store.keyPasswordKey == null
+                            ? ""
+                            : String.format(
+                                    " Check '%s', which defaults to '%s' when not set.",
+                                    store.keyPasswordKey, store.passwordKey);
             throw new FlussRuntimeException(
                     String.format(
-                            "Cannot recover the private key from the %s at '%s'. Check '%s', which "
-                                    + "defaults to '%s' when not set.",
-                            store.what, path, store.keyPasswordKey, store.passwordKey),
+                            "Cannot recover the private key from the %s at '%s'.%s",
+                            store.what, path, hint),
                     e);
         } catch (GeneralSecurityException e) {
             throw new FlussRuntimeException(
@@ -291,7 +322,7 @@ public final class SslContextFactory {
             }
         }
         String hint =
-                storePassword == null
+                storePassword == null && store.passwordKey != null
                         ? String.format(
                                 " A PKCS12 store loads empty when '%s' is not set.",
                                 store.passwordKey)
@@ -304,9 +335,13 @@ public final class SslContextFactory {
                         store.what, path, store.pathKey, hint));
     }
 
+    private static String describe(Store store, String path) {
+        return String.format("%s at '%s', configured by '%s'", store.what, path, store.pathKey);
+    }
+
     /**
-     * Read the bytes of a keystore or truststore file, or {@code null} when no file is configured.
-     * Reading follows symbolic links, so a replaced link target is read as well.
+     * Read the bytes of a key or trust file, or {@code null} when no file is configured. Reading
+     * follows symbolic links, so a replaced link target is read as well.
      */
     @Nullable
     private static byte[] readStore(Store store, @Nullable String path) {
@@ -327,18 +362,17 @@ public final class SslContextFactory {
     }
 
     /**
-     * Returns the SHA-256 hash of the keystore and truststore contents. A reload compares it with
-     * the hash of the loaded files to detect a change.
+     * Returns the SHA-256 hash of the contents of the key and trust files. A reload compares it
+     * with the hash of the loaded files to detect a change.
      */
-    private static byte[] fingerprint(
-            @Nullable byte[] keystoreBytes, @Nullable byte[] truststoreBytes) {
+    private static byte[] fingerprint(byte[]... files) {
         MessageDigest digest;
         try {
             digest = MessageDigest.getInstance("SHA-256");
         } catch (NoSuchAlgorithmException e) {
             throw new FlussRuntimeException("SHA-256 is not available.", e);
         }
-        for (byte[] bytes : new byte[][] {keystoreBytes, truststoreBytes}) {
+        for (byte[] bytes : files) {
             // The length marks where one file ends and the next begins. -1 stands for no file.
             digest.update(ByteBuffer.allocate(4).putInt(bytes == null ? -1 : bytes.length).array());
             if (bytes != null) {
@@ -423,8 +457,9 @@ public final class SslContextFactory {
     }
 
     /**
-     * A context together with the fingerprint of the files it was built from and the certificate of
-     * its keystore that expires first ({@code null} for a client without a keystore).
+     * A context together with the fingerprint of the files it was built from and the certificate
+     * that expires first in its keystore or certificate file ({@code null} for a client without a
+     * certificate).
      */
     static final class LoadedContext {
         private final SslContext context;
@@ -452,25 +487,32 @@ public final class SslContextFactory {
         }
     }
 
-    /** The options that configure one keystore or truststore, so failures can name them. */
+    /**
+     * The options that configure one key or trust file. Error messages include these option keys,
+     * so the user knows which option to fix.
+     */
     private static final class Store {
         private final String what;
         private final String pathKey;
-        private final String passwordKey;
-        private final String typeKey;
+        @Nullable private final String passwordKey;
+        @Nullable private final String typeKey;
         @Nullable private final String keyPasswordKey;
 
         private Store(
                 String what,
                 String pathKey,
-                String passwordKey,
-                String typeKey,
+                @Nullable String passwordKey,
+                @Nullable String typeKey,
                 @Nullable String keyPasswordKey) {
             this.what = what;
             this.pathKey = pathKey;
             this.passwordKey = passwordKey;
             this.typeKey = typeKey;
             this.keyPasswordKey = keyPasswordKey;
+        }
+
+        private static Store pem(String what, String pathKey) {
+            return new Store(what, pathKey, null, null, null);
         }
     }
 
@@ -505,4 +547,22 @@ public final class SslContextFactory {
                     ConfigOptions.CLIENT_SSL_TRUSTSTORE_PASSWORD.key(),
                     ConfigOptions.CLIENT_SSL_TRUSTSTORE_TYPE.key(),
                     null);
+
+    private static final Store SERVER_CERTIFICATE =
+            Store.pem("server certificate file", ConfigOptions.SERVER_SSL_CERTIFICATE_PATH.key());
+
+    private static final Store SERVER_KEY =
+            Store.pem("server key file", ConfigOptions.SERVER_SSL_KEY_PATH.key());
+
+    private static final Store SERVER_CA =
+            Store.pem("server CA file", ConfigOptions.SERVER_SSL_CA_PATH.key());
+
+    private static final Store CLIENT_CERTIFICATE =
+            Store.pem("client certificate file", ConfigOptions.CLIENT_SSL_CERTIFICATE_PATH.key());
+
+    private static final Store CLIENT_KEY =
+            Store.pem("client key file", ConfigOptions.CLIENT_SSL_KEY_PATH.key());
+
+    private static final Store CLIENT_CA =
+            Store.pem("client CA file", ConfigOptions.CLIENT_SSL_CA_PATH.key());
 }
