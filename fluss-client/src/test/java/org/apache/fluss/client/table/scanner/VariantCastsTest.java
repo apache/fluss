@@ -34,6 +34,7 @@ import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.stream.Stream;
 
@@ -122,8 +123,11 @@ class VariantCastsTest {
                             expectedLtz == null
                                     ? null
                                     : TimestampLtz.fromInstant(
-                                            Instant.parse(expectedLtz + "Z")
-                                                    .truncatedTo(units[i])));
+                                            // Instant#truncatedTo rounds toward zero before 1970
+                                            // on Java 8 (JDK-8134928), so truncate as a local time.
+                                            LocalDateTime.parse(expectedLtz)
+                                                    .truncatedTo(units[i])
+                                                    .toInstant(ZoneOffset.UTC)));
         }
     }
 
