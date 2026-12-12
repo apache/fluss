@@ -42,7 +42,6 @@ import org.apache.fluss.exception.StorageBackpressureException;
 import org.apache.fluss.exception.StorageException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
 import org.apache.fluss.exception.UnsupportedVersionException;
-import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.memory.LazyMemorySegmentPool;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
@@ -2075,12 +2074,8 @@ public class ReplicaManager implements ServerReconfigurable {
                     remoteLogManager.lookupPositionForOffset(
                             remoteLogSegmentList.get(0), fetchOffset);
             PhysicalTablePath physicalTablePath = replica.getPhysicalTablePath();
-            FsPath remoteLogDir = FlussPaths.remoteLogDir(replica.getRemoteDataDir());
-            FsPath remoteLogTabletDir =
-                    FlussPaths.remoteLogTabletDir(
-                            remoteLogDir, physicalTablePath, replica.getTableBucket());
             return new RemoteLogFetchInfo(
-                    remoteLogTabletDir.toString(),
+                    replica.getRemoteLogTabletDir().toString(),
                     physicalTablePath.getPartitionName(),
                     remoteLogSegmentList,
                     firstStartPos);

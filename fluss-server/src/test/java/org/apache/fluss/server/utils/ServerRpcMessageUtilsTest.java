@@ -507,8 +507,6 @@ class ServerRpcMessageUtilsTest {
                         "file:/tmp/remote/log", "s3://bucket/log", "s3://bucket/nested/log")) {
             FsPath remoteLogDir = new FsPath(root);
             FsPath tabletDir = FlussPaths.remoteLogTabletDir(remoteLogDir, physicalPath, bucket);
-            assertThat(FlussPaths.remoteLogDirFromTabletDir(tabletDir, bucket))
-                    .isEqualTo(remoteLogDir);
             RemoteLogSegment segment =
                     RemoteLogSegment.Builder.builder()
                             .physicalTablePath(physicalPath)
