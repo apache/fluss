@@ -23,6 +23,7 @@ import org.apache.fluss.exception.PartitionAlreadyExistsException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.DatabaseDescriptor;
+import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
@@ -32,8 +33,11 @@ import org.apache.fluss.server.zk.NOPErrorHandler;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.ZooKeeperExtension;
 import org.apache.fluss.server.zk.data.BucketAssignment;
+import org.apache.fluss.server.zk.data.IndexRegistration;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
+import org.apache.fluss.server.zk.data.TableAssignment;
+import org.apache.fluss.server.zk.data.ZkData.IndexZNode;
 import org.apache.fluss.server.zk.data.ZkData.PartitionIdsZNode;
 import org.apache.fluss.server.zk.data.ZkData.PartitionTombstoneZNode;
 import org.apache.fluss.testutils.common.AllCallbackWrapper;
@@ -129,6 +133,52 @@ class MetadataManagerTest {
         assertThat(zookeeperClient.getPartition(TABLE_PATH, "p1")).contains(partition);
         assertThatThrownBy(() -> createPartition(metadataManager, tableId, "p1", false))
                 .isInstanceOf(PartitionAlreadyExistsException.class);
+    }
+
+    @Test
+    void testResolvePhysicalIndexChecksMainTableGeneration() throws Exception {
+        TablePath path = TablePath.of(TABLE_PATH.getDatabaseName(), "indexed");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("value", DataTypes.STRING())
+                        .primaryKey("id")
+                        .index("idx_value", "value")
+                        .build();
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .distributedBy(1)
+                        .build()
+                        .withReplicationFactor(1);
+        TableAssignment assignment =
+                TableAssignment.builder().add(0, BucketAssignment.of(0)).build();
+        long mainId =
+                metadataManager.createTableWithIndexes(
+                        path,
+                        remoteDataDir,
+                        descriptor,
+                        assignment,
+                        Collections.singletonMap("idx_value", assignment),
+                        null,
+                        false);
+        IndexRegistration index = zookeeperClient.getIndexRegistrations(path).get("idx_value");
+        long indexId = index.getIndexTableId();
+        assertThat(metadataManager.resolvePhysicalTableInfo(path, mainId).isIndexTable()).isFalse();
+        IndexTableInfo indexInfo =
+                (IndexTableInfo) metadataManager.resolvePhysicalTableInfo(path, indexId);
+        assertThat(indexInfo.getMainTableId()).isEqualTo(mainId);
+        assertThat(indexInfo.getIndexName()).isEqualTo("idx_value");
+
+        IndexRegistration stale =
+                new IndexRegistration(
+                        mainId + 100, indexId, 1, index.getProperties(), remoteDataDir);
+        zookeeperClient
+                .getCuratorClient()
+                .setData()
+                .forPath(IndexZNode.path(path, "idx_value"), IndexZNode.encode(stale));
+        assertThatThrownBy(() -> metadataManager.resolvePhysicalTableInfo(path, indexId))
+                .isInstanceOf(TableNotExistException.class);
     }
 
     @ParameterizedTest

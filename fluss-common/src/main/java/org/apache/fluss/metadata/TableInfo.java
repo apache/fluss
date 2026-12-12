@@ -17,6 +17,7 @@
 
 package org.apache.fluss.metadata;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.StatisticsColumnsConfig;
@@ -46,7 +47,7 @@ import java.util.stream.Collectors;
  * @since 0.1
  */
 @PublicEvolving
-public final class TableInfo {
+public class TableInfo {
 
     public static final long UNKNOWN_TABLE_ID = -1L;
 
@@ -136,6 +137,12 @@ public final class TableInfo {
         this.createdTime = createdTime;
         this.modifiedTime = modifiedTime;
         this.bucketCountEpoch = bucketCountEpoch;
+    }
+
+    /** Returns whether this is a physical secondary-index table. */
+    @Internal
+    public boolean isIndexTable() {
+        return false;
     }
 
     /**

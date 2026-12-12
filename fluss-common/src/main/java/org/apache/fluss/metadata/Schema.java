@@ -17,6 +17,7 @@
 
 package org.apache.fluss.metadata;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.annotation.PublicStable;
 import org.apache.fluss.types.ArrayType;
@@ -43,6 +44,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -79,9 +81,15 @@ public final class Schema implements Serializable {
             @Nullable PrimaryKey primaryKey,
             int highestFieldId,
             List<String> autoIncrementColumnNames,
-            List<Index> indexes) {
+            List<Index> indexes,
+            boolean allowNullablePrimaryKey) {
         this.columns =
-                normalizeColumns(columns, primaryKey, autoIncrementColumnNames, highestFieldId);
+                normalizeColumns(
+                        columns,
+                        primaryKey,
+                        autoIncrementColumnNames,
+                        highestFieldId,
+                        allowNullablePrimaryKey);
         this.primaryKey = primaryKey;
         validateIndexes(indexes, primaryKey, this.columns);
         this.indexes =
@@ -288,6 +296,9 @@ public final class Schema implements Serializable {
     public static final class Builder {
         private final List<Column> columns;
         private @Nullable PrimaryKey primaryKey;
+        /** Allows nullable indexed columns in derived physical index primary keys only. */
+        private boolean allowNullablePrimaryKey;
+
         private final List<String> autoIncrementColumnNames;
         private final List<Index> indexes;
         private AtomicInteger highestFieldId;
@@ -319,6 +330,9 @@ public final class Schema implements Serializable {
             this.autoIncrementColumnNames.addAll(schema.getAutoIncrementColumnNames());
             this.indexes.addAll(schema.getIndexes());
             schema.getPrimaryKey().ifPresent(pk -> this.primaryKey = pk);
+            this.allowNullablePrimaryKey =
+                    schema.getPrimaryKeyColumnNames().stream()
+                            .anyMatch(name -> schema.getColumn(name).getDataType().isNullable());
 
             return this;
         }
@@ -541,6 +555,19 @@ public final class Schema implements Serializable {
         }
 
         /**
+         * Declares the primary key of a derived physical secondary-index table without forcing
+         * nullable indexed columns to NOT NULL. Such keys use NullableCompactedKeyEncoder. Ordinary
+         * user tables always enforce NOT NULL primary keys; user DDL cannot enable this switch.
+         * {@link #fromSchema(Schema)} preserves nullable primary keys.
+         */
+        @Internal
+        public Builder primaryKeyAllowingNullable(List<String> columnNames) {
+            primaryKey(columnNames);
+            allowNullablePrimaryKey = true;
+            return this;
+        }
+
+        /**
          * Declares a primary key constraint for a set of given columns. Primary key uniquely
          * identify a row in a table. Neither of columns in a primary can be nullable. Adding a
          * primary key will force the column(s) to be marked {@code NOT NULL}. A table can have at
@@ -651,7 +678,12 @@ public final class Schema implements Serializable {
         /** Returns an instance of an {@link Schema}. */
         public Schema build() {
             return new Schema(
-                    columns, primaryKey, highestFieldId.get(), autoIncrementColumnNames, indexes);
+                    columns,
+                    primaryKey,
+                    highestFieldId.get(),
+                    autoIncrementColumnNames,
+                    indexes,
+                    allowNullablePrimaryKey);
         }
     }
 
@@ -774,6 +806,8 @@ public final class Schema implements Serializable {
     public static final class Index implements Serializable {
         private static final long serialVersionUID = 1L;
 
+        private static final Pattern INDEX_NAME_PATTERN = Pattern.compile("[A-Za-z0-9_]+");
+
         private final String indexName;
         private final IndexType indexType;
         private final List<String> columnNames;
@@ -796,9 +830,7 @@ public final class Schema implements Serializable {
             this.visibility = checkNotNull(visibility, "Index visibility must not be null.");
             this.bucketCount = bucketCount;
             checkArgument(
-                    indexName.matches("[A-Za-z0-9_]+")
-                            && !indexName.startsWith("_")
-                            && !indexName.contains("__"),
+                    isValidIndexName(indexName),
                     "Invalid index name '%s': use letters, digits and underscores, without a leading underscore or consecutive underscores.",
                     indexName);
             checkArgument(
@@ -811,6 +843,15 @@ public final class Schema implements Serializable {
                     indexName);
             checkArgument(
                     bucketCount == null || bucketCount > 0, "Index bucket count must be positive.");
+        }
+
+        /** Returns whether the name is valid for a secondary index. */
+        @Internal
+        public static boolean isValidIndexName(@Nullable String indexName) {
+            return indexName != null
+                    && INDEX_NAME_PATTERN.matcher(indexName).matches()
+                    && !indexName.startsWith("_")
+                    && !indexName.contains("__");
         }
 
         /** Returns the index name. */
@@ -955,7 +996,8 @@ public final class Schema implements Serializable {
             List<Column> columns,
             @Nullable PrimaryKey primaryKey,
             List<String> autoIncrementColumnNames,
-            int highestFieldId) {
+            int highestFieldId,
+            boolean allowNullablePrimaryKey) {
 
         checkFieldIds(columns, highestFieldId);
         List<String> columnNames =
@@ -1023,7 +1065,9 @@ public final class Schema implements Serializable {
             }
 
             // primary key and auto increment column should not nullable
-            if (pkSet.contains(column.getName()) && column.getDataType().isNullable()) {
+            if (!allowNullablePrimaryKey
+                    && pkSet.contains(column.getName())
+                    && column.getDataType().isNullable()) {
                 newColumns.add(
                         new Column(
                                 column.getName(),

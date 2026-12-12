@@ -39,6 +39,7 @@ import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.DatabaseInfo;
 import org.apache.fluss.metadata.DatabaseSummary;
+import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.KafkaTableSchema;
 import org.apache.fluss.metadata.LakeTableUtil;
 import org.apache.fluss.metadata.MergeEngineType;
@@ -57,6 +58,7 @@ import org.apache.fluss.server.entity.TablePropertyChanges;
 import org.apache.fluss.server.utils.TableDescriptorValidation;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.data.DatabaseRegistration;
+import org.apache.fluss.server.zk.data.IndexRegistration;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
 import org.apache.fluss.server.zk.data.TableAssignment;
@@ -91,6 +93,7 @@ import java.util.function.BiConsumer;
 
 import static org.apache.fluss.server.utils.TableDescriptorValidation.validateAlterTableProperties;
 import static org.apache.fluss.server.utils.TableDescriptorValidation.validateAlterTableSchema;
+import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.concurrent.LockUtils.inLock;
 
 /** A manager for metadata. */
@@ -517,6 +520,105 @@ public class MetadataManager {
                     return tableId;
                 },
                 "Fail to create table " + tablePath);
+    }
+
+    /**
+     * Creates a table and its physical indexes atomically against the observed database version.
+     */
+    public long createTableWithIndexes(
+            TablePath tablePath,
+            String remoteDataDir,
+            TableDescriptor tableToCreate,
+            @Nullable TableAssignment mainTableAssignment,
+            Map<String, TableAssignment> indexAssignmentsByName,
+            @Nullable Integer expectedCoordinatorEpochZkVersion,
+            boolean ignoreIfExists) {
+        Schema schema = tableToCreate.getSchema();
+        checkArgument(
+                tableToCreate.isPartitioned() == (mainTableAssignment == null),
+                "Main table assignment must be absent for partitioned tables and present for non-partitioned tables.");
+        validateIndexAssignments(tablePath, tableToCreate, indexAssignmentsByName);
+
+        try {
+            String database = tablePath.getDatabaseName();
+            int dbVersion =
+                    zookeeperClient
+                            .getDatabaseWithVersion(database)
+                            .orElseThrow(
+                                    () ->
+                                            new DatabaseNotExistException(
+                                                    "Database " + database + " does not exist."))
+                            .zkVersion();
+            long mainTableId = zookeeperClient.getTableIdAndIncrement();
+            TableRegistration mainRegistration =
+                    TableRegistration.newTable(mainTableId, remoteDataDir, tableToCreate);
+            Map<String, IndexRegistration> indexRegistrations = new HashMap<>();
+            Map<Long, TableAssignment> indexAssignments = new HashMap<>();
+            for (Schema.Index index : schema.getIndexes()) {
+                String name = index.getIndexName();
+                long indexTableId = zookeeperClient.getTableIdAndIncrement();
+                indexRegistrations.put(
+                        name,
+                        IndexRegistration.newIndex(
+                                mainTableId, indexTableId, tableToCreate, index, remoteDataDir));
+                indexAssignments.put(indexTableId, indexAssignmentsByName.get(name));
+            }
+            try {
+                zookeeperClient.registerTableWithIndexes(
+                        tablePath,
+                        dbVersion,
+                        expectedCoordinatorEpochZkVersion,
+                        schema,
+                        mainRegistration,
+                        mainTableAssignment,
+                        indexRegistrations,
+                        indexAssignments,
+                        maintainsPartitionTombstone(tableToCreate.isPartitioned(), schema));
+                return mainTableId;
+            } catch (TableAlreadyExistException exists) {
+                if (ignoreIfExists) {
+                    return -1L;
+                }
+                throw exists;
+            }
+        } catch (RuntimeException failure) {
+            throw failure;
+        } catch (Exception failure) {
+            throw new FlussRuntimeException(
+                    "Failed to create table with indexes " + tablePath, failure);
+        }
+    }
+
+    private static void validateIndexAssignments(
+            TablePath tablePath,
+            TableDescriptor tableToCreate,
+            Map<String, TableAssignment> indexAssignmentsByName) {
+        Schema schema = tableToCreate.getSchema();
+        checkArgument(
+                !schema.getIndexes().isEmpty(),
+                "Table %s must declare at least one index.",
+                tablePath);
+        Map<String, Integer> indexBucketCounts = new HashMap<>();
+        for (Schema.Index index : schema.getIndexes()) {
+            indexBucketCounts.put(
+                    index.getIndexName(),
+                    IndexRegistration.resolveBucketCount(tableToCreate, index));
+        }
+        if (!indexBucketCounts.keySet().equals(indexAssignmentsByName.keySet())) {
+            throw new IllegalArgumentException(
+                    "Index assignments must match the declared indexes.");
+        }
+        indexBucketCounts.forEach(
+                (name, bucketCount) -> {
+                    TableAssignment assignment = indexAssignmentsByName.get(name);
+                    if (assignment == null
+                            || assignment.getBuckets().size() != bucketCount
+                            || assignment.getBuckets().stream()
+                                    .anyMatch(bucket -> bucket < 0 || bucket >= bucketCount)) {
+                        throw new IllegalArgumentException(
+                                "Invalid bucket assignment for index " + name + ".");
+                    }
+                });
     }
 
     public void alterTableSchema(
@@ -1185,6 +1287,36 @@ public class MetadataManager {
                 defaultTableLakeOptions != null ? new HashMap<>(defaultTableLakeOptions) : null;
         removeSensitiveTableOptions(tableLakeOptions);
         return tableReg.toTableInfo(tablePath, schemaInfo, tableLakeOptions);
+    }
+
+    /** Resolves the main table or one of its physical indexes by its ID. */
+    public TableInfo resolvePhysicalTableInfo(TablePath tablePath, long physicalTableId) {
+        TableInfo mainTable = getTable(tablePath);
+        return resolvePhysicalTableInfo(zookeeperClient, mainTable, physicalTableId);
+    }
+
+    /** Resolves a physical table using an already loaded main-table registration. */
+    public static TableInfo resolvePhysicalTableInfo(
+            ZooKeeperClient client, TableInfo mainTable, long physicalTableId) {
+        TablePath tablePath = mainTable.getTablePath();
+        if (mainTable.getTableId() == physicalTableId) {
+            return mainTable;
+        }
+        for (Map.Entry<String, IndexRegistration> entry :
+                uncheck(
+                                () -> client.getIndexRegistrations(tablePath),
+                                "Failed to read indexes for " + tablePath)
+                        .entrySet()) {
+            if (entry.getValue().getIndexTableId() == physicalTableId) {
+                Optional<IndexTableInfo> index =
+                        entry.getValue().toIndexTableInfo(mainTable, entry.getKey());
+                if (index.isPresent()) {
+                    return index.get();
+                }
+            }
+        }
+        throw new TableNotExistException(
+                "Physical table " + physicalTableId + " does not exist for " + tablePath + ".");
     }
 
     public Map<TablePath, TableInfo> getTables(Collection<TablePath> tablePaths)

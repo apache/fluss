@@ -388,11 +388,7 @@ public class TableManager {
         // we can't delete the remote dir since we don't know tablePath now
         TableInfo tableInfo = coordinatorContext.getTableInfoById(tableId);
         if (tableInfo != null) {
-            remoteStorageCleaner.asyncDeleteTableRemoteDir(
-                    tableInfo.getRemoteDataDir(),
-                    tableInfo.getTablePath(),
-                    tableInfo.hasPrimaryKey(),
-                    tableId);
+            remoteStorageCleaner.asyncDeleteTableRemoteDir(tableInfo);
         }
     }
 

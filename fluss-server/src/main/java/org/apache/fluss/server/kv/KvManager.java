@@ -538,6 +538,7 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
      * @param logTablet the cdc log tablet of the kv tablet
      * @param tableInfo the table metadata used to configure and encode this tablet
      * @param flushCompleteListener invoked after each kv flush that made progress, nullable
+     * @param valueTagSpec optional specification for tagged KV values
      */
     public KvTablet getOrCreateKv(
             PhysicalTablePath tablePath,
@@ -545,7 +546,8 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
             LogTablet logTablet,
             TableInfo tableInfo,
             SchemaGetter schemaGetter,
-            @Nullable Runnable flushCompleteListener)
+            @Nullable Runnable flushCompleteListener,
+            @Nullable KvValueTagSpec valueTagSpec)
             throws Exception {
         TableConfig tableConfig = tableInfo.getTableConfig();
         return inKvLock(
@@ -589,7 +591,8 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
                                     flushCompleteListener,
                                     autoIncrementManager,
                                     clock,
-                                    tableInfo);
+                                    tableInfo,
+                                    valueTagSpec);
                     currentKvs.put(tableBucket, tablet);
 
                     LOG.info(
@@ -676,8 +679,12 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
         }
     }
 
+    /** Opens a restored KV tablet with an optional value tag specification. */
     public KvTablet loadKv(
-            File tabletDir, SchemaGetter schemaGetter, @Nullable Runnable flushCompleteListener)
+            File tabletDir,
+            SchemaGetter schemaGetter,
+            @Nullable Runnable flushCompleteListener,
+            @Nullable KvValueTagSpec valueTagSpec)
             throws Exception {
         Tuple2<PhysicalTablePath, TableBucket> pathAndBucket = FlussPaths.parseTabletDir(tabletDir);
         PhysicalTablePath physicalTablePath = pathAndBucket.f0;
@@ -690,7 +697,8 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
                                 physicalTablePath,
                                 tableBucket,
                                 schemaGetter,
-                                flushCompleteListener));
+                                flushCompleteListener,
+                                valueTagSpec));
     }
 
     private KvTablet doLoadKv(
@@ -698,7 +706,8 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
             PhysicalTablePath physicalTablePath,
             TableBucket tableBucket,
             SchemaGetter schemaGetter,
-            @Nullable Runnable flushCompleteListener)
+            @Nullable Runnable flushCompleteListener,
+            @Nullable KvValueTagSpec valueTagSpec)
             throws Exception {
         KvTablet currentKv = currentKvs.get(tableBucket);
         if (currentKv != null) {
@@ -730,7 +739,7 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
 
         // TODO: we should support recover schema from disk to decouple put and schema.
         TablePath tablePath = physicalTablePath.getTablePath();
-        TableInfo tableInfo = getTableInfo(zkClient, tablePath);
+        TableInfo tableInfo = getTableInfo(zkClient, tablePath, tableBucket.getTableId());
         TableConfig tableConfig = tableInfo.getTableConfig();
         RowMerger rowMerger =
                 RowMerger.create(tableConfig, tableConfig.getKvFormat(), schemaGetter);
@@ -763,17 +772,21 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
                         flushCompleteListener,
                         autoIncrementManager,
                         clock,
-                        tableInfo);
+                        tableInfo,
+                        valueTagSpec);
         currentKvs.put(tableBucket, kvTablet);
 
         return kvTablet;
     }
 
     public void deleteRemoteKvSnapshot(
-            String remoteDataDir, PhysicalTablePath physicalTablePath, TableBucket tableBucket) {
+            String remoteDataDir,
+            TableInfo tableInfo,
+            PhysicalTablePath physicalTablePath,
+            TableBucket tableBucket) {
         FsPath remoteKvTabletDir =
-                FlussPaths.remoteKvTabletDir(
-                        FlussPaths.remoteKvDir(remoteDataDir), physicalTablePath, tableBucket);
+                remoteTabletDir(
+                        TabletType.KV, remoteDataDir, tableInfo, physicalTablePath, tableBucket);
         try {
             if (remoteKvTabletDir.getFileSystem().exists(remoteKvTabletDir)) {
                 remoteKvTabletDir.getFileSystem().delete(remoteKvTabletDir, true);

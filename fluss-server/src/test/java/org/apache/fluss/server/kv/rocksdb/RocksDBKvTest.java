@@ -88,6 +88,24 @@ class RocksDBKvTest {
     }
 
     @Test
+    void testPrefixLookupCountsOnlyAcceptedValues(@TempDir Path tempDir) throws Exception {
+        try (RocksDBKv kv = buildRocksDBKv(tempDir.toFile())) {
+            kv.put(new byte[] {1, 0}, new byte[] {0});
+            kv.put(new byte[] {1, 1}, new byte[] {1});
+            kv.put(new byte[] {1, 2}, new byte[] {2});
+            kv.put(new byte[] {1, 3}, new byte[] {0});
+            try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(new byte[] {1})) {
+                List<byte[]> values = new ArrayList<>();
+                lookup.forEach(2, (key, value) -> values.add(value), value -> value[0] != 0);
+                assertThat(values).containsExactly(new byte[] {1}, new byte[] {2});
+                assertThatThrownBy(
+                                () -> lookup.forEach(1, (key, value) -> {}, value -> value[0] != 0))
+                        .isInstanceOf(LookupLimitExceededException.class);
+            }
+        }
+    }
+
+    @Test
     void testRocksDbKv(@TempDir Path tempDir) throws Exception {
         File instanceBasePath = tempDir.toFile();
         try (RocksDBKv rocksDBKv = buildRocksDBKv(instanceBasePath)) {

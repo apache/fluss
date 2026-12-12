@@ -20,6 +20,7 @@ package org.apache.fluss.server.coordinator;
 import org.apache.fluss.cluster.Endpoint;
 import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
@@ -37,6 +38,8 @@ import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
 import java.util.Arrays;
@@ -147,6 +150,52 @@ class CoordinatorContextTest {
 
         context.resetContext();
         assertThat(context.getKvBucketCount()).isZero();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testIndexRegistrationPreservesOwnerPath(boolean infoFirst) {
+        CoordinatorContext context = new CoordinatorContext(ZkEpoch.INITIAL_EPOCH);
+        TablePath path = TablePath.of("db", "orders");
+        long mainTableId = 1L;
+        long indexId = 2L;
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("value", DataTypes.INT())
+                        .primaryKey("id")
+                        .index("by_value", "value")
+                        .build();
+        TableInfo main =
+                TableInfo.of(
+                        path,
+                        mainTableId,
+                        1,
+                        TableDescriptor.builder()
+                                .schema(schema)
+                                .distributedBy(1)
+                                .build()
+                                .withReplicationFactor(1),
+                        DEFAULT_REMOTE_DATA_DIR,
+                        0L,
+                        0L);
+        context.putTablePath(mainTableId, path);
+        context.putTableInfo(main);
+        TableInfo index =
+                IndexTableInfo.derive(
+                        main, schema.getIndexes().get(0), indexId, 1, Collections.emptyMap(), null);
+
+        if (infoFirst) {
+            context.putTableInfo(index);
+            assertThat(context.getTablePathById(indexId)).isEqualTo(path);
+            context.putTablePath(indexId, path);
+        } else {
+            context.putTablePath(indexId, path);
+            context.putTableInfo(index);
+        }
+
+        assertThat(context.getTableIdByPath(path)).isEqualTo(mainTableId);
+        assertThat(context.getTablePathById(indexId)).isEqualTo(path);
     }
 
     @Test

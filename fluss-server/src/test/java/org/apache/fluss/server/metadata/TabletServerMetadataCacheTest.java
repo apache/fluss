@@ -1151,6 +1151,90 @@ public class TabletServerMetadataCacheTest {
                 new ClusterMetadata(coordinatorServer, aliveTableServers, tables, partitions));
     }
 
+    @Test
+    void testPhysicalIndexMetadataSurvivesLeaderUpdateButNotDeletion() {
+        long indexId = partitionTableId + 1;
+        TableMetadata.IndexMetadata initial =
+                new TableMetadata.IndexMetadata(indexId, "by_key", 3, initialBucketMetadata, false);
+        assertThat(serverMetadataCache.getSnapshot().getPartitionTombstones())
+                .doesNotContainKey(partitionTableId);
+        publishIndex(initial);
+        publishIndex(
+                new TableMetadata.IndexMetadata(
+                        indexId, null, null, changedBucket1BucketMetadata, false));
+        assertThat(serverMetadataCache.getSnapshot().getIndexes().get(indexId).getMainTableId())
+                .isEqualTo(partitionTableId);
+        assertThat(serverMetadataCache.getSnapshot().getBucketMetadataForTable(indexId))
+                .containsEntry(0, initialBucketMetadata.get(0))
+                .containsEntry(1, changedBucket1BucketMetadata.get(0));
+        assertThat(serverMetadataCache.getSnapshot().getTableId(partitionedTablePath))
+                .hasValue(partitionTableId);
+        assertThat(serverMetadataCache.getSnapshot().getTablePath(indexId))
+                .contains(partitionedTablePath);
+        publishIndex(
+                new TableMetadata.IndexMetadata(
+                        indexId, null, null, Collections.emptyList(), true));
+        publishIndex(initial);
+        assertThat(serverMetadataCache.getTablePath(indexId)).isEmpty();
+        assertThat(serverMetadataCache.getSnapshot().getBucketMetadataForTable(indexId)).isEmpty();
+    }
+
+    @Test
+    void testStaleBucketCountEpochDoesNotOverwriteIndexLeadership() {
+        long indexId = partitionTableId + 1;
+        publishIndex(
+                partitionTableInfo(partitionTableId, 1),
+                new TableMetadata.IndexMetadata(
+                        indexId, "by_key", 3, changedBucket1BucketMetadata, false));
+        publishIndex(
+                new TableMetadata.IndexMetadata(
+                        indexId, "by_key", 3, initialBucketMetadata, false));
+
+        assertThat(serverMetadataCache.getSnapshot().getBucketMetadataForTable(indexId))
+                .containsEntry(1, changedBucket1BucketMetadata.get(0));
+    }
+
+    private void publishIndex(TableMetadata.IndexMetadata update) {
+        publishIndex(partitionTableInfo, update);
+    }
+
+    private void publishIndex(TableInfo tableInfo, TableMetadata.IndexMetadata update) {
+        TableMetadata owner =
+                new TableMetadata(
+                        tableInfo,
+                        Collections.emptyList(),
+                        false,
+                        null,
+                        Collections.singletonList(update));
+        serverMetadataCache.updateClusterMetadata(
+                getUpdateMetadataRequestData(
+                        makeUpdateMetadataRequest(
+                                coordinatorServer,
+                                1,
+                                aliveTableServers,
+                                Collections.singletonList(owner),
+                                Collections.emptyList())));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testOwnerRetiresIndexEvenWhenOldUpdateArrivesLater(boolean drop) {
+        long indexId = partitionTableId + 10;
+        TableMetadata.IndexMetadata initial =
+                new TableMetadata.IndexMetadata(indexId, "by_key", 3, initialBucketMetadata, false);
+        publishIndex(initial);
+        TableMetadata ownerUpdate =
+                drop
+                        ? new TableMetadata(partitionTableInfo, Collections.emptyList(), true)
+                        : new TableMetadata(
+                                partitionTableInfo(partitionTableId + 20, 0),
+                                Collections.emptyList());
+        updateMetadata(Collections.singletonList(ownerUpdate), Collections.emptyList());
+        publishIndex(initial);
+        assertThat(serverMetadataCache.getTablePath(indexId)).isEmpty();
+        assertThat(serverMetadataCache.getSnapshot().getBucketMetadataForTable(indexId)).isEmpty();
+    }
+
     private void assertPartitionsRemoved(long... partitionIds) {
         ServerMetadataSnapshot snapshot = serverMetadataCache.getSnapshot();
         for (long partitionId : partitionIds) {

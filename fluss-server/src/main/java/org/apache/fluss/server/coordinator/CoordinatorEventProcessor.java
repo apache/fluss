@@ -137,6 +137,7 @@ import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.data.BucketAssignment;
 import org.apache.fluss.server.zk.data.BucketSnapshot;
 import org.apache.fluss.server.zk.data.CoordinatorAddress;
+import org.apache.fluss.server.zk.data.IndexRegistration;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
@@ -783,6 +784,8 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
             }
         }
         Map<TablePath, TableInfo> tablePath2TableInfoMap = metadataManager.getTables(tablePathSet);
+        Map<TablePath, Map<String, IndexRegistration>> registrations =
+                zooKeeperClient.getIndexRegistrationsForTables(tablePathSet);
         List<TablePath> partitionedTablePathList =
                 tablePath2TableInfoMap.entrySet().stream()
                         .filter(entry -> entry.getValue().isPartitioned())
@@ -794,6 +797,13 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
             TableInfo tableInfo = tablePath2TableInfoMap.get(tablePath);
             coordinatorContext.putTablePath(tableInfo.getTableId(), tablePath);
             coordinatorContext.putTableInfo(tableInfo);
+            registrations
+                    .getOrDefault(tablePath, Collections.emptyMap())
+                    .forEach(
+                            (name, registration) ->
+                                    registration
+                                            .toIndexTableInfo(tableInfo, name)
+                                            .ifPresent(coordinatorContext::putTableInfo));
             if (tableInfo.getTableConfig().isDataLakeEnabled()) {
                 // always set to current time,
                 // todo: should get from the last lake snapshot
@@ -966,11 +976,11 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         }
 
         // register table/bucket metrics when initialing context.
-        TablePath tablePath = coordinatorContext.getTablePathById(tableId);
-        if (tablePath != null) {
+        TableInfo tableInfo = coordinatorContext.getTableInfoById(tableId);
+        if (tableInfo != null && !tableInfo.isIndexTable()) {
             coordinatorMetricGroup.addTableBucketMetricGroup(
                     PhysicalTablePath.of(
-                            tablePath,
+                            tableInfo.getTablePath(),
                             partitionId == null
                                     ? null
                                     : coordinatorContext.getPartitionName(partitionId)),
@@ -1302,12 +1312,13 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                     null,
                     tableBuckets);
 
-            // register table metrics.
-            coordinatorMetricGroup.addTableBucketMetricGroup(
-                    PhysicalTablePath.of(tablePath),
-                    tableId,
-                    null,
-                    tableAssignment.getBucketAssignments().keySet());
+            if (!tableInfo.isIndexTable()) {
+                coordinatorMetricGroup.addTableBucketMetricGroup(
+                        PhysicalTablePath.of(tableInfo.getTablePath()),
+                        tableId,
+                        null,
+                        tableAssignment.getBucketAssignments().keySet());
+            }
 
         } else {
             updateTabletServerPartitionTombstone(tableId, null);
@@ -1606,7 +1617,9 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         TableInfo dropTableInfo = coordinatorContext.getTableInfoById(tableId);
 
         // Remove table metrics before dropping their backing snapshot stores.
-        coordinatorMetricGroup.removeTableMetricGroup(dropTableInfo.getTablePath(), tableId);
+        if (!dropTableInfo.isIndexTable()) {
+            coordinatorMetricGroup.removeTableMetricGroup(dropTableInfo.getTablePath(), tableId);
+        }
 
         // If this is a primary key table, drop the kv snapshot store.
         if (dropTableInfo.hasPrimaryKey()) {

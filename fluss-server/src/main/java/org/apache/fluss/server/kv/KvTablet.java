@@ -37,6 +37,7 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.metrics.Counter;
 import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.record.KvRecordBatch;
+import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.arrow.ArrowWriterPool;
 import org.apache.fluss.row.encode.KeyExcludedValueCodec;
 import org.apache.fluss.row.encode.KvKeyLayout;
@@ -79,7 +80,6 @@ import org.apache.fluss.utils.IOUtils;
 import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.clock.SystemClock;
 
-import io.github.fluss_contrib.rocksdb.AbstractCompactionFilter;
 import io.github.fluss_contrib.rocksdb.AbstractCompactionFilterFactory;
 import io.github.fluss_contrib.rocksdb.Cache;
 import io.github.fluss_contrib.rocksdb.PrefixLayout;
@@ -113,6 +113,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Supplier;
+import java.util.function.ToLongFunction;
 
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -179,6 +180,7 @@ public final class KvTablet {
     private final KvValueLayout kvValueLayout;
     private final KvStateValueEncoder stateValueEncoder;
     private final Supplier<KvValueReader> valueReaderFactory;
+    @Nullable private final KvVisibilityFilter visibilityFilter;
     private final AtomicLong historicalCleanupOffset;
     @Nullable private final RowTtlTimestampProvider rowTtlTimestampProvider;
     private final boolean rowTtlEnabled;
@@ -241,10 +243,12 @@ public final class KvTablet {
             @Nullable Runnable flushCompleteListener,
             AutoIncrementManager autoIncrementManager,
             @Nullable RowTtlTimestampProvider rowTtlTimestampProvider,
+            @Nullable ToLongFunction<BinaryRow> valueTagProvider,
             Clock clock,
             boolean rowTtlEnabled,
             boolean skipUnchangedUpsert,
-            @Nullable KeyExcludedValueCodec projectedValueCodec) {
+            @Nullable KeyExcludedValueCodec projectedValueCodec,
+            @Nullable KvVisibilityFilter visibilityFilter) {
         this.keyLayout = keyLayout;
         this.physicalPath = physicalPath;
         this.tableBucket = tableBucket;
@@ -258,16 +262,22 @@ public final class KvTablet {
         this.kvFlushScheduler = kvFlushScheduler;
         this.closeFlushScheduler = closeFlushScheduler;
         this.kvPreWriteBuffer = new KvPreWriteBuffer(serverMetricGroup);
+        this.visibilityFilter = visibilityFilter;
         this.kvStateAccessor =
-                new KvStateAccessor(kvPreWriteBuffer, rocksDBKv, historicalPartition, keyLayout);
+                new KvStateAccessor(
+                        kvPreWriteBuffer,
+                        rocksDBKv,
+                        historicalPartition,
+                        keyLayout,
+                        visibilityFilter);
         this.kvValueLayout = kvValueLayout;
         @Nullable ValueDecoder historicalLocalValueDecoder = null;
         KvStateValueDecoder localValueDecoder;
         if (projectedValueCodec == null) {
             ValueEncoder valueEncoder =
-                    rowTtlTimestampProvider == null
+                    valueTagProvider == null
                             ? ValueEncoder.forLayout(kvValueLayout)
-                            : ValueEncoder.forLayout(kvValueLayout, rowTtlTimestampProvider);
+                            : ValueEncoder.forLayout(kvValueLayout, valueTagProvider);
             KvValueReader fullRowReader = KvValueReader.fullRow(kvValueLayout);
             this.valueReaderFactory = () -> fullRowReader;
             ValueDecoder fullRowValueDecoder =
@@ -283,7 +293,7 @@ public final class KvTablet {
                     () -> KvValueReader.keyExcluded(projectedValueCodec.newDecoder());
             localValueDecoder = projectedValueCodec.newDecoder()::decode;
             KeyExcludedValueCodec.Encoder encoder =
-                    projectedValueCodec.newEncoder(rowTtlTimestampProvider);
+                    projectedValueCodec.newEncoder(valueTagProvider);
             this.stateValueEncoder = (value, logOffset) -> encoder.encode(value);
         }
         this.historicalCleanupOffset = historicalCleanupOffset;
@@ -307,7 +317,8 @@ public final class KvTablet {
                         rowTtlTimestampProvider,
                         clock,
                         skipUnchangedUpsert,
-                        keyLayout);
+                        keyLayout,
+                        kvValueLayout);
         this.rocksDBStatistics = rocksDBStatistics;
         this.autoIncrementManager = autoIncrementManager;
         this.flushCompleteListener = flushCompleteListener;
@@ -367,6 +378,7 @@ public final class KvTablet {
                 autoIncrementManager,
                 SystemClock.getInstance(),
                 new TableConfig(new Configuration()),
+                null,
                 null);
     }
 
@@ -392,7 +404,8 @@ public final class KvTablet {
             @Nullable Runnable flushCompleteListener,
             AutoIncrementManager autoIncrementManager,
             Clock clock,
-            TableInfo tableInfo)
+            TableInfo tableInfo,
+            @Nullable KvValueTagSpec valueTagSpec)
             throws IOException {
         TableConfig tableConfig = tableInfo.getTableConfig();
         PrefixLayout prefixLayout = null;
@@ -433,7 +446,8 @@ public final class KvTablet {
                 autoIncrementManager,
                 clock,
                 tableConfig,
-                prefixLayout);
+                prefixLayout,
+                valueTagSpec);
     }
 
     @VisibleForTesting
@@ -484,6 +498,7 @@ public final class KvTablet {
                 autoIncrementManager,
                 clock,
                 tableConfig,
+                null,
                 null);
     }
 
@@ -512,7 +527,8 @@ public final class KvTablet {
             AutoIncrementManager autoIncrementManager,
             Clock clock,
             TableConfig tableConfig,
-            @Nullable PrefixLayout prefixLayout)
+            @Nullable PrefixLayout prefixLayout,
+            @Nullable KvValueTagSpec valueTagSpec)
             throws IOException {
         checkNotNull(tableConfig, "tableConfig must not be null.");
         boolean historicalPartition =
@@ -542,25 +558,34 @@ public final class KvTablet {
                 historicalPartition
                         ? KvValueLayout.TAGGED
                         : KvValueLayout.fromTableConfig(tableConfig);
-        @Nullable
-        RowTtlTimestampProvider rowTtlTimestampProvider =
-                !historicalPartition && kvValueLayout.hasValueTag()
-                        ? RowTtlTimestampProvider.create(
-                                tableConfig, schemaGetter, ZoneId.systemDefault())
-                        : null;
+        checkArgument(
+                valueTagSpec == null || (!historicalPartition && !rowTtl.isPresent()),
+                "A value tag specification cannot be combined with historical offsets or row TTL");
+        checkArgument(
+                kvValueLayout.hasValueTag()
+                        == (historicalPartition || valueTagSpec != null || rowTtl.isPresent()),
+                "Tagged KV storage requires historical offsets, a value tag specification, or row TTL");
+        @Nullable RowTtlTimestampProvider rowTtlTimestampProvider = null;
+        @Nullable ToLongFunction<BinaryRow> valueTagProvider = null;
         AtomicLong historicalCleanupOffset = new AtomicLong(0L);
-        @Nullable
-        AbstractCompactionFilterFactory<? extends AbstractCompactionFilter<?>>
-                compactionFilterFactory =
-                        historicalPartition
-                                ? RowTtlCompactionFilterFactory.create(
-                                        kvValueLayout,
-                                        HISTORICAL_KV_RETENTION_OFFSET_DISTANCE,
-                                        () -> historicalCleanupOffset.get() - 1L)
-                                : rowTtl.isPresent()
-                                        ? RowTtlCompactionFilterFactory.create(
-                                                kvValueLayout, rowTtl.get(), clock)
-                                        : null;
+        @Nullable AbstractCompactionFilterFactory<?> compactionFilterFactory = null;
+        if (historicalPartition) {
+            compactionFilterFactory =
+                    RowTtlCompactionFilterFactory.create(
+                            kvValueLayout,
+                            HISTORICAL_KV_RETENTION_OFFSET_DISTANCE,
+                            () -> historicalCleanupOffset.get() - 1L);
+        } else if (valueTagSpec != null) {
+            valueTagProvider = valueTagSpec.getTagProvider();
+            compactionFilterFactory = valueTagSpec.getCompactionFilterFactory();
+        } else if (rowTtl.isPresent()) {
+            rowTtlTimestampProvider =
+                    RowTtlTimestampProvider.create(
+                            tableConfig, schemaGetter, ZoneId.systemDefault());
+            valueTagProvider = rowTtlTimestampProvider;
+            compactionFilterFactory =
+                    RowTtlCompactionFilterFactory.create(kvValueLayout, rowTtl.get(), clock);
+        }
         RocksDBKv kv =
                 buildRocksDBKv(
                         serverConf,
@@ -609,10 +634,12 @@ public final class KvTablet {
                 flushCompleteListener,
                 autoIncrementManager,
                 rowTtlTimestampProvider,
+                valueTagProvider,
                 clock,
                 rowTtl.isPresent(),
                 tableConfig.isUpsertSkipUnchanged(),
-                projectedValueCodec);
+                projectedValueCodec,
+                valueTagSpec == null ? null : valueTagSpec.getVisibilityFilter());
     }
 
     @VisibleForTesting
@@ -660,6 +687,7 @@ public final class KvTablet {
                 autoIncrementManager,
                 clock,
                 tableConfig,
+                null,
                 null);
     }
 
@@ -671,9 +699,7 @@ public final class KvTablet {
             @Nullable WriteBufferManager sharedWriteBufferManager,
             @Nullable RocksDBStatisticsRegistry statisticsRegistry,
             long tableId,
-            @Nullable
-                    AbstractCompactionFilterFactory<? extends AbstractCompactionFilter<?>>
-                            compactionFilterFactory,
+            @Nullable AbstractCompactionFilterFactory<?> compactionFilterFactory,
             @Nullable PrefixLayout prefixLayout)
             throws IOException {
         @Nullable RocksDBResourceContainer rocksDBResourceContainer = null;
@@ -1375,7 +1401,7 @@ public final class KvTablet {
                 values = lookup.read(keys);
             }
         }
-        return toValueBodySlices(keys, values);
+        return toValueBodySlices(keys, values, visibilityFilter);
     }
 
     /**
@@ -1404,7 +1430,7 @@ public final class KvTablet {
                             }
                             return values;
                         });
-        return toValueBodySlices(keys, rawValues);
+        return toValueBodySlices(keys, rawValues, null);
     }
 
     /** Looks up one key from the flushed local state for an original historical partition. */
@@ -1439,7 +1465,9 @@ public final class KvTablet {
             KvValueReader reader = valueReaderFactory.get();
             List<ByteArraySlice> results = new ArrayList<>();
             lookup.forEach(
-                    maxCandidates, (key, value) -> results.add(reader.readValueBody(key, value)));
+                    maxCandidates,
+                    (key, value) -> results.add(reader.readValueBody(key, value)),
+                    visibilityFilter);
             return results;
         }
     }
@@ -1449,7 +1477,9 @@ public final class KvTablet {
             KvValueReader reader = valueReaderFactory.get();
             List<ByteArraySlice> results = new ArrayList<>();
             lookup.forEachUpTo(
-                    limit, (key, value) -> results.add(reader.readValueBody(key, value)));
+                    limit,
+                    (key, value) -> results.add(reader.readValueBody(key, value)),
+                    visibilityFilter);
             return results;
         }
     }
@@ -1465,11 +1495,18 @@ public final class KvTablet {
                 });
     }
 
-    private List<ByteArraySlice> toValueBodySlices(List<byte[]> keys, List<byte[]> values) {
+    private List<ByteArraySlice> toValueBodySlices(
+            List<byte[]> keys, List<byte[]> values, @Nullable KvVisibilityFilter visibilityFilter) {
         KvValueReader reader = valueReaderFactory.get();
         List<ByteArraySlice> valueBodySlices = new ArrayList<>(values.size());
         for (int i = 0; i < values.size(); i++) {
-            valueBodySlices.add(reader.readValueBody(keys.get(i), values.get(i)));
+            byte[] value = values.get(i);
+            valueBodySlices.add(
+                    value == null
+                                    || (visibilityFilter != null
+                                            && !visibilityFilter.isVisible(value))
+                            ? null
+                            : reader.readValueBody(keys.get(i), value));
         }
         return valueBodySlices;
     }
@@ -1529,7 +1566,12 @@ public final class KvTablet {
                                         capturedLogOffset,
                                         initialAccessTimeMs,
                                         valueReaderFactory.get(),
-                                        upperBound);
+                                        upperBound,
+                                        visibilityFilter);
+                        if (!context.isValid()) {
+                            context.checkIteratorStatus();
+                            return new OpenScanResult(null, capturedLogOffset);
+                        }
                         success = true;
                         return new OpenScanResult(context, capturedLogOffset);
                     } finally {

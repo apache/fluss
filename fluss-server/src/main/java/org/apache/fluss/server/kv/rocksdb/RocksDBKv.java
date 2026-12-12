@@ -25,6 +25,7 @@ import org.apache.fluss.metrics.Histogram;
 import org.apache.fluss.rocksdb.RocksDBOperationUtils;
 import org.apache.fluss.rocksdb.RocksIteratorWrapper;
 import org.apache.fluss.server.kv.KvCloseMode;
+import org.apache.fluss.server.kv.KvVisibilityFilter;
 import org.apache.fluss.server.utils.ResourceGuard;
 import org.apache.fluss.utils.IOUtils;
 
@@ -372,16 +373,36 @@ public class RocksDBKv implements AutoCloseable {
 
         /** Visits every matching entry, failing if a nonzero candidate limit is exceeded. */
         public void forEach(int maxCandidates, EntryConsumer consumer) throws IOException {
+            forEach(maxCandidates, consumer, null);
+        }
+
+        /** Visits matching values accepted by the filter, subject to the candidate limit. */
+        public void forEach(
+                int maxCandidates,
+                EntryConsumer consumer,
+                @Nullable KvVisibilityFilter visibilityFilter)
+                throws IOException {
             checkArgument(maxCandidates >= 0, "maxCandidates must be nonnegative.");
-            iterate(null, maxCandidates, consumer);
+            iterate(null, maxCandidates, consumer, visibilityFilter);
         }
 
         /** Visits at most the requested number of entries without advancing past them. */
         public void forEachUpTo(int limit, EntryConsumer consumer) throws IOException {
-            iterate(limit, 0, consumer);
+            forEachUpTo(limit, consumer, null);
         }
 
-        private void iterate(@Nullable Integer limit, int maxCandidates, EntryConsumer consumer)
+        /** Visits at most the requested number of values accepted by the filter. */
+        public void forEachUpTo(
+                int limit, EntryConsumer consumer, @Nullable KvVisibilityFilter visibilityFilter)
+                throws IOException {
+            iterate(limit, 0, consumer, visibilityFilter);
+        }
+
+        private void iterate(
+                @Nullable Integer limit,
+                int maxCandidates,
+                EntryConsumer consumer,
+                @Nullable KvVisibilityFilter visibilityFilter)
                 throws IOException {
             if (closed) {
                 throw new IOException("Prefix lookup is closed.");
@@ -394,13 +415,21 @@ public class RocksDBKv implements AutoCloseable {
                 int count = 0;
                 Supplier<byte[]> keySupplier = iterator::key;
                 while (iterator.isValid() && (limit == null || count < limit)) {
+                    byte[] value = null;
+                    if (visibilityFilter != null) {
+                        value = iterator.value();
+                        if (!visibilityFilter.isVisible(value)) {
+                            iterator.next();
+                            continue;
+                        }
+                    }
                     if (maxCandidates > 0 && count == maxCandidates) {
                         throw new LookupLimitExceededException(
                                 "The lookup candidate limit of "
                                         + maxCandidates
                                         + " was exceeded.");
                     }
-                    consumer.accept(keySupplier, iterator.value());
+                    consumer.accept(keySupplier, value == null ? iterator.value() : value);
                     count++;
                     if (limit == null || count < limit) {
                         iterator.next();

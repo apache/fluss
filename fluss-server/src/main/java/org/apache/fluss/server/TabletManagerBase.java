@@ -22,11 +22,15 @@ import org.apache.fluss.exception.KvStorageException;
 import org.apache.fluss.exception.LogStorageException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.SchemaNotExistException;
+import org.apache.fluss.exception.TableNotExistException;
+import org.apache.fluss.fs.FsPath;
+import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.kv.KvManager;
 import org.apache.fluss.server.log.LogManager;
 import org.apache.fluss.server.zk.ZooKeeperClient;
@@ -71,6 +75,34 @@ import static org.apache.fluss.utils.FlussPaths.isPartitionDir;
 public abstract class TabletManagerBase {
 
     private static final Logger LOG = LoggerFactory.getLogger(TabletManagerBase.class);
+
+    /** Resolves an ordinary or index tablet directory under the remote log or KV base. */
+    public static FsPath remoteTabletDir(
+            TabletType tabletType,
+            String remoteDataDir,
+            TableInfo tableInfo,
+            PhysicalTablePath physicalPath,
+            TableBucket bucket) {
+        boolean logTablet = tabletType == TabletType.LOG;
+        FsPath baseDir =
+                logTablet
+                        ? FlussPaths.remoteLogDir(remoteDataDir)
+                        : FlussPaths.remoteKvDir(remoteDataDir);
+        if (!(tableInfo instanceof IndexTableInfo)) {
+            return logTablet
+                    ? FlussPaths.remoteLogTabletDir(baseDir, physicalPath, bucket)
+                    : FlussPaths.remoteKvTabletDir(baseDir, physicalPath, bucket);
+        }
+        IndexTableInfo index = (IndexTableInfo) tableInfo;
+        return new FsPath(
+                FlussPaths.remoteIndexDir(
+                        baseDir,
+                        physicalPath.getTablePath(),
+                        index.getMainTableId(),
+                        index.getIndexName(),
+                        bucket.getTableId()),
+                String.valueOf(bucket.getBucket()));
+    }
 
     /** The enum for the tablet type. */
     public enum TabletType {
@@ -286,10 +318,16 @@ public abstract class TabletManagerBase {
         return tableRegistration.toTableInfo(tablePath, schemaInfo);
     }
 
+    public static TableInfo getTableInfo(
+            ZooKeeperClient zkClient, TablePath tablePath, long tableId) throws Exception {
+        return MetadataManager.resolvePhysicalTableInfo(
+                zkClient, getTableInfo(zkClient, tablePath), tableId);
+    }
+
     /**
      * Returns the table registration stored in ZooKeeper, including its remote data directory.
      *
-     * @throws LogStorageException if the table registration does not exist
+     * @throws TableNotExistException if the table registration does not exist
      * @throws Exception if reading ZooKeeper metadata fails
      */
     public static TableRegistration getTableRegistration(
@@ -297,7 +335,7 @@ public abstract class TabletManagerBase {
         return zkClient.getTable(tablePath)
                 .orElseThrow(
                         () ->
-                                new LogStorageException(
+                                new TableNotExistException(
                                         String.format(
                                                 "Failed to load table '%s': table info not found in zookeeper metadata.",
                                                 tablePath)));
