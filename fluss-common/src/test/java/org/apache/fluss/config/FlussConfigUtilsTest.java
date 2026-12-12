@@ -24,6 +24,7 @@ import org.junit.jupiter.api.Test;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 
 import static org.apache.fluss.config.FlussConfigUtils.CLIENT_OPTIONS;
@@ -178,6 +179,34 @@ class FlussConfigUtilsTest {
                 .isInstanceOf(IllegalConfigurationException.class)
                 .hasMessageContaining(ConfigOptions.SERVER_IO_POOL_SIZE.key())
                 .hasMessageContaining("must be greater than or equal 1");
+    }
+
+    @Test
+    void testRemoteDataDirWeightLimit() {
+        Configuration conf = new Configuration();
+        conf.set(
+                ConfigOptions.REMOTE_DATA_DIRS_STRATEGY,
+                ConfigOptions.RemoteDataDirStrategy.WEIGHTED_ROUND_ROBIN);
+        conf.set(ConfigOptions.REMOTE_DATA_DIRS, Arrays.asList("/A", "/B", "/C"));
+
+        int limit = Integer.MAX_VALUE / 3;
+        conf.set(ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS, Arrays.asList(0, 1, 7));
+        validateCoordinatorConfigs(conf);
+        conf.set(ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS, Arrays.asList(0, 1, limit - 1));
+        validateCoordinatorConfigs(conf);
+
+        for (List<Integer> weights :
+                Arrays.asList(
+                        Arrays.asList(0, 200_000_000, 1_400_000_000),
+                        Arrays.asList(0, 1, limit),
+                        Arrays.asList(Integer.MAX_VALUE, Integer.MAX_VALUE, 3))) {
+            conf.set(ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS, weights);
+            assertThatThrownBy(() -> validateCoordinatorConfigs(conf), "weights %s", weights)
+                    .isInstanceOf(IllegalConfigurationException.class)
+                    .hasMessageContaining(ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS.key())
+                    .hasMessageContaining(String.valueOf(limit))
+                    .hasMessageContaining("smaller proportional weights");
+        }
     }
 
     @Test

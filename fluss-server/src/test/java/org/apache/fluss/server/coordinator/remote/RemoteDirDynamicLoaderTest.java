@@ -93,6 +93,29 @@ class RemoteDirDynamicLoaderTest {
     }
 
     @Test
+    void testReconfigureWithExcessiveWeights() throws Exception {
+        Configuration conf = new Configuration();
+        conf.set(
+                ConfigOptions.REMOTE_DATA_DIRS_STRATEGY,
+                ConfigOptions.RemoteDataDirStrategy.WEIGHTED_ROUND_ROBIN);
+        conf.set(ConfigOptions.REMOTE_DATA_DIRS, Arrays.asList("/A", "/B", "/C"));
+        conf.set(ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS, Arrays.asList(0, 1, 7));
+
+        try (RemoteDirDynamicLoader loader = new RemoteDirDynamicLoader(conf)) {
+            Configuration update = new Configuration();
+            update.set(
+                    ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS,
+                    Arrays.asList(0, 200_000_000, 1_400_000_000));
+            assertThatThrownBy(() -> loader.validate(update)).isInstanceOf(ConfigException.class);
+            assertThatThrownBy(() -> loader.reconfigure(update))
+                    .isInstanceOf(ConfigException.class);
+            for (String expected : Arrays.asList("/C", "/C", "/C", "/B", "/C")) {
+                assertThat(loader.getRemoteDirSelector().nextDataDir()).isEqualTo(expected);
+            }
+        }
+    }
+
+    @Test
     void testValidateRemoteDataDirsChange() throws Exception {
         // 1. New dirs must contain all old remote.data.dirs
         Configuration conf1 = new Configuration();
