@@ -27,10 +27,11 @@ use crate::rpc::api_key::ApiKey;
 use crate::rpc::api_version::ApiVersion;
 use crate::rpc::error::RpcError;
 use crate::rpc::error::RpcError::ConnectionError;
-use crate::rpc::frame::{AsyncMessageRead, AsyncMessageWrite};
+use crate::rpc::fluss_api_error::{ApiError, FlussError};
+use crate::rpc::frame::{AsyncMessageRead, AsyncMessageWrite, ReadError, WriteError};
 use crate::rpc::message::{
-    ApiVersionsRequest, REQUEST_HEADER_LENGTH, ReadType, RequestBody, RequestHeader,
-    ResponseHeader, WriteType,
+    ApiVersionsRequest, AuthenticateRequest, REQUEST_HEADER_LENGTH, ReadType, RequestBody,
+    RequestHeader, ResponseHeader, WriteType,
 };
 use crate::rpc::transport::Transport;
 use futures::future::BoxFuture;
@@ -51,6 +52,8 @@ use tokio::sync::Notify;
 use tokio::sync::oneshot::{Receiver, Sender, channel};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::{self, ClientConfig};
 
 pub type MessengerTransport = ServerConnectionInner<BufStream<Transport>>;
 
@@ -92,6 +95,53 @@ impl fmt::Debug for SaslConfig {
             .field("authorization_id", &"[REDACTED]")
             .finish()
     }
+}
+
+/// How a connection authenticates after the API version check.
+#[derive(Clone, Debug)]
+enum Authentication {
+    Sasl(SaslConfig),
+    /// The server takes the identity from the client certificate of the TLS handshake.
+    MutualTls,
+}
+
+/// Returns the TLS protocol error that failed `error`, if any. The handshake reports it as an
+/// `io::Error`. An alert received after the handshake, such as the server rejecting the client
+/// certificate in TLS 1.3, fails the first read and reaches the requests through the poisoned
+/// connection.
+fn tls_error(error: &RpcError) -> Option<&rustls::Error> {
+    let io_error = match error {
+        RpcError::Poisoned(cause) => return tls_error(cause),
+        RpcError::IO(e)
+        | RpcError::ReadMessageError(ReadError::IO(e))
+        | RpcError::WriteMessageError(WriteError::IO(e)) => e,
+        _ => return None,
+    };
+    io_error.get_ref()?.downcast_ref::<rustls::Error>()
+}
+
+/// Reports a TLS protocol error during connection setup as a non-retriable
+/// `AuthenticateException`, like a rejected SASL password. A new connection does not fix a
+/// certificate the server or client rejects.
+fn tls_error_to_authentication_failure(error: Error, url: &str) -> Error {
+    let tls = match &error {
+        Error::RpcError { source, .. } => tls_error(source),
+        _ => None,
+    };
+    let Some(tls) = tls else {
+        return error;
+    };
+    let hint = match tls {
+        rustls::Error::InvalidMessage(_) => {
+            " Check that the listener is listed in security.ssl.enabled.listeners."
+        }
+        _ => "",
+    };
+    ApiError {
+        code: FlussError::AuthenticateException.code(),
+        message: format!("TLS connection to {url} failed: {tls}.{hint}"),
+    }
+    .into()
 }
 
 /// Represents the negotiated API versions between the client and a server node.
@@ -304,7 +354,8 @@ pub struct RpcClient {
     /// Closes idle connections, started once a connection is made.
     idle_eviction_task: OnceLock<JoinHandle<()>>,
     max_message_size: usize,
-    sasl_config: Option<SaslConfig>,
+    tls: Option<Arc<ClientConfig>>,
+    authentication: Option<Authentication>,
 }
 
 impl RpcClient {
@@ -316,11 +367,13 @@ impl RpcClient {
             max_idle_time: None,
             idle_eviction_task: OnceLock::new(),
             max_message_size: usize::MAX,
-            sasl_config: None,
+            tls: None,
+            authentication: None,
         }
     }
 
-    /// Bounds establishing a connection, including TCP connect, API negotiation and SASL.
+    /// Bounds establishing a connection, including TCP connect, TLS handshake, API negotiation
+    /// and authentication.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
@@ -347,11 +400,23 @@ impl RpcClient {
         password: String,
         authorization_id: Option<String>,
     ) -> Self {
-        self.sasl_config = Some(SaslConfig {
+        self.authentication = Some(Authentication::Sasl(SaslConfig {
             username,
             password,
             authorization_id,
-        });
+        }));
+        self
+    }
+
+    /// Connects over TLS with these settings.
+    pub(crate) fn with_tls(mut self, tls: Arc<ClientConfig>) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
+    /// Authenticates with the client certificate of the TLS handshake (`mTLS`).
+    pub(crate) fn with_mutual_tls(mut self) -> Self {
+        self.authentication = Some(Authentication::MutualTls);
         self
     }
 
@@ -461,9 +526,21 @@ impl RpcClient {
     async fn connect(&self, server_node: &ServerNode) -> Result<ServerConnection, Error> {
         let url = server_node.url();
         let connecting = async {
-            let transport = Transport::connect(&url, None)
-                .await
-                .map_err(|error| ConnectionError(error.to_string()))?;
+            // A host name that is not a valid TLS server name fails every attempt, so it is
+            // reported as an illegal argument, which is not retried.
+            let tls = match &self.tls {
+                Some(tls) => {
+                    let host = server_node.host();
+                    let name = ServerName::try_from(host.to_owned()).map_err(|e| {
+                        Error::IllegalArgument {
+                            message: format!("Invalid TLS server name '{host}': {e}"),
+                        }
+                    })?;
+                    Some((tls, name))
+                }
+                None => None,
+            };
+            let transport = Transport::connect(server_node.host(), server_node.port(), tls).await?;
 
             let messenger = ServerConnectionInner::new(
                 BufStream::new(transport),
@@ -475,11 +552,30 @@ impl RpcClient {
             // Negotiate API versions (must happen before authentication).
             Self::check_api_versions(&connection, server_node.server_type()).await?;
 
-            if let Some(ref sasl) = self.sasl_config {
-                Self::authenticate(&connection, sasl).await?;
+            match &self.authentication {
+                Some(Authentication::Sasl(sasl)) => {
+                    Self::authenticate(
+                        &connection,
+                        AuthenticateRequest::new_plain_with_authorization_id(
+                            &sasl.username,
+                            &sasl.password,
+                            sasl.authorization_id.as_deref(),
+                        ),
+                    )
+                    .await?
+                }
+                Some(Authentication::MutualTls) => {
+                    Self::authenticate(&connection, AuthenticateRequest::new_mtls()).await?
+                }
+                None => {}
             }
 
             Ok(connection)
+        };
+        let connecting = async {
+            connecting
+                .await
+                .map_err(|e| tls_error_to_authentication_failure(e, &url))
         };
         match self.timeout {
             Some(timeout) => tokio::time::timeout(timeout, connecting)
@@ -509,22 +605,18 @@ impl RpcClient {
         Ok(())
     }
 
-    /// Perform SASL/PLAIN authentication handshake.
+    /// Sends `initial_request`, and answers a server challenge.
     ///
     /// Retries on `RetriableAuthenticateException` with exponential backoff until the configured
     /// connection establishment deadline. Non-retriable errors
     /// (wrong password, unknown user) propagate immediately as
     /// `Error::FlussAPIError` with the original error code.
-    async fn authenticate(connection: &ServerConnection, sasl: &SaslConfig) -> Result<(), Error> {
-        use crate::rpc::fluss_api_error::FlussError;
-        use crate::rpc::message::AuthenticateRequest;
+    async fn authenticate(
+        connection: &ServerConnection,
+        initial_request: AuthenticateRequest,
+    ) -> Result<(), Error> {
         use rand::Rng;
 
-        let initial_request = AuthenticateRequest::new_plain_with_authorization_id(
-            &sasl.username,
-            &sasl.password,
-            sasl.authorization_id.as_deref(),
-        );
         let mut retry_count: u32 = 0;
 
         loop {
@@ -537,7 +629,10 @@ impl RpcClient {
                     // PLAIN mechanism never sends a challenge, but we handle it
                     // for protocol correctness matching Java's handleAuthenticateResponse.
                     if let Some(challenge) = response.challenge {
-                        let challenge_req = AuthenticateRequest::from_challenge("PLAIN", challenge);
+                        let challenge_req = AuthenticateRequest::from_challenge(
+                            &initial_request.inner_request.protocol,
+                            challenge,
+                        );
                         connection.request(challenge_req).await?;
                     }
                     return Ok(());
@@ -557,7 +652,7 @@ impl RpcClient {
                         1.0 - AUTH_JITTER + rand::rng().random::<f64>() * (2.0 * AUTH_JITTER);
                     let backoff_ms = (term * jitter_factor) as u64;
                     log::warn!(
-                        "SASL authentication retriable failure (attempt {retry_count}), \
+                        "Authentication retriable failure (attempt {retry_count}), \
                          retrying in {backoff_ms}ms: {}",
                         api_error.message
                     );
@@ -2218,28 +2313,56 @@ mod tests {
         server_type: &ServerType,
         before_reply: impl FnOnce(),
     ) -> TcpStream {
-        use prost::Message;
-
         let (mut stream, _) = listener.accept().await.unwrap();
+        answer_api_versions(&mut stream, server_type, before_reply).await;
+        stream
+    }
+
+    /// Reads one request frame and returns its API key, request ID and body.
+    async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> (ApiKey, [u8; 4], Vec<u8>) {
         let len = stream.read_i32().await.unwrap();
         let mut request = vec![0u8; len as usize];
         stream.read_exact(&mut request).await.unwrap();
-        assert_eq!(
-            i16::from_be_bytes([request[0], request[1]]),
-            i16::from(ApiKey::ApiVersion)
-        );
+        let api_key = ApiKey::from(i16::from_be_bytes([request[0], request[1]]));
+        let request_id = request[4..8].try_into().unwrap();
+        (
+            api_key,
+            request_id,
+            request.split_off(REQUEST_HEADER_LENGTH),
+        )
+    }
+
+    async fn write_response(
+        stream: &mut (impl AsyncWrite + Unpin),
+        request_id: [u8; 4],
+        body: impl prost::Message,
+    ) {
         let mut reply = vec![0u8];
-        reply.extend_from_slice(&request[4..8]);
-        crate::proto::ApiVersionsResponse {
-            api_versions: vec![],
-            server_type: Some(server_type.to_type_id()),
-        }
-        .encode(&mut reply)
-        .unwrap();
-        before_reply();
+        reply.extend_from_slice(&request_id);
+        body.encode(&mut reply).unwrap();
         stream.write_i32(reply.len() as i32).await.unwrap();
         stream.write_all(&reply).await.unwrap();
-        stream
+        stream.flush().await.unwrap();
+    }
+
+    /// Answers the API version check, advertising the `Authenticate` API.
+    async fn answer_api_versions(
+        stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+        server_type: &ServerType,
+        before_reply: impl FnOnce(),
+    ) {
+        let (api_key, request_id, _) = read_request(stream).await;
+        assert_eq!(api_key, ApiKey::ApiVersion);
+        before_reply();
+        let response = crate::proto::ApiVersionsResponse {
+            api_versions: vec![PbApiVersion {
+                api_key: i32::from(i16::from(ApiKey::Authenticate)),
+                min_version: 0,
+                max_version: 0,
+            }],
+            server_type: Some(server_type.to_type_id()),
+        };
+        write_response(stream, request_id, response).await;
     }
 
     async fn connect(
@@ -2557,6 +2680,394 @@ mod tests {
         ] {
             client.start_idle_eviction();
             assert!(client.idle_eviction_task.get().is_none());
+        }
+    }
+
+    mod tls {
+        use super::*;
+        use crate::config::Config;
+        use crate::proto::AuthenticateRequest as ProtoAuthenticateRequest;
+        use fluss_test_cluster::certs::TestCertificates;
+        use prost::Message;
+        use std::path::{Path, PathBuf};
+        use tokio_rustls::TlsAcceptor;
+        use tokio_rustls::rustls::crypto::ring;
+        use tokio_rustls::rustls::pki_types::pem::PemObject;
+        use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        use tokio_rustls::rustls::server::WebPkiClientVerifier;
+        use tokio_rustls::rustls::{
+            RootCertStore, ServerConfig, SupportedProtocolVersion, version,
+        };
+
+        const TLS12: &[&SupportedProtocolVersion] = &[&version::TLS12];
+        const TLS13: &[&SupportedProtocolVersion] = &[&version::TLS13];
+        const ALL_VERSIONS: &[&SupportedProtocolVersion] = &[&version::TLS12, &version::TLS13];
+
+        struct Server {
+            certificate: PathBuf,
+            key: PathBuf,
+            /// Requires a client certificate signed by this CA.
+            client_ca: Option<PathBuf>,
+            versions: &'static [&'static SupportedProtocolVersion],
+        }
+
+        impl Server {
+            fn new(certificates: &TestCertificates) -> Self {
+                Self {
+                    certificate: certificates.server_certificate(),
+                    key: certificates.server_key(),
+                    client_ca: None,
+                    versions: ALL_VERSIONS,
+                }
+            }
+
+            fn acceptor(&self) -> TlsAcceptor {
+                let provider = Arc::new(ring::default_provider());
+                let builder = ServerConfig::builder_with_provider(provider.clone())
+                    .with_protocol_versions(self.versions)
+                    .unwrap();
+                let builder = match &self.client_ca {
+                    Some(ca) => {
+                        let mut roots = RootCertStore::empty();
+                        roots.add_parsable_certificates(read_certificates(ca));
+                        builder.with_client_cert_verifier(
+                            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                                .build()
+                                .unwrap(),
+                        )
+                    }
+                    None => builder.with_no_client_auth(),
+                };
+                let key = PrivateKeyDer::from_pem_file(&self.key).unwrap();
+                let config = builder
+                    .with_single_cert(read_certificates(&self.certificate), key)
+                    .unwrap();
+                TlsAcceptor::from(Arc::new(config))
+            }
+        }
+
+        fn read_certificates(file: &Path) -> Vec<CertificateDer<'static>> {
+            CertificateDer::pem_file_iter(file)
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        }
+
+        fn path(file: impl AsRef<Path>) -> Option<String> {
+            Some(file.as_ref().to_string_lossy().into_owned())
+        }
+
+        fn tls_config(certificates: &TestCertificates) -> Config {
+            Config {
+                security_ssl_enabled: true,
+                security_ssl_ca_path: path(certificates.ca()),
+                ..Config::default()
+            }
+        }
+
+        fn mtls_config(certificates: &TestCertificates) -> Config {
+            Config {
+                security_protocol: "mTLS".to_string(),
+                security_ssl_certificate_path: path(certificates.client_certificate()),
+                security_ssl_key_path: path(certificates.client_key()),
+                ..tls_config(certificates)
+            }
+        }
+
+        fn client(config: &Config) -> RpcClient {
+            let client = RpcClient::new()
+                .with_timeout(Duration::from_secs(10))
+                .with_tls(crate::rpc::tls_client_config(config).unwrap());
+            if config.is_mtls_enabled() {
+                client.with_mutual_tls()
+            } else if config.is_sasl_enabled() {
+                client.with_sasl(
+                    config.security_sasl_username.clone(),
+                    config.security_sasl_password.clone(),
+                )
+            } else {
+                client
+            }
+        }
+
+        fn tls_node(host: &str, listener: &TcpListener) -> ServerNode {
+            ServerNode::new(
+                1,
+                host.to_string(),
+                u32::from(port(listener)),
+                ServerType::TabletServer,
+            )
+        }
+
+        /// Accepts one TLS connection and answers the API version check. If the client
+        /// authenticates, also answers the authenticate request and returns it. Returns `None`
+        /// if the handshake or a read fails.
+        async fn serve(
+            listener: &TcpListener,
+            acceptor: TlsAcceptor,
+            authenticates: bool,
+        ) -> Option<(
+            ProtoAuthenticateRequest,
+            Option<Vec<CertificateDer<'static>>>,
+        )> {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = acceptor.accept(stream).await.ok()?;
+            let peer_certificates = stream.get_ref().1.peer_certificates().map(<[_]>::to_vec);
+            answer_api_versions(&mut stream, &ServerType::TabletServer, || {}).await;
+            if !authenticates {
+                return Some((ProtoAuthenticateRequest::default(), peer_certificates));
+            }
+            let (api_key, request_id, body) = read_request(&mut stream).await;
+            assert_eq!(api_key, ApiKey::Authenticate);
+            let request = ProtoAuthenticateRequest::decode(body.as_slice()).unwrap();
+            write_response(
+                &mut stream,
+                request_id,
+                crate::proto::AuthenticateResponse { challenge: None },
+            )
+            .await;
+            Some((request, peer_certificates))
+        }
+
+        /// Connects `config` to a server on a local port, which `server_side` runs, and returns
+        /// what both sides observed.
+        async fn connect_tls<T>(
+            config: &Config,
+            host: &str,
+            server_side: impl AsyncFnOnce(&TcpListener) -> T,
+        ) -> (Result<ServerConnection, Error>, T) {
+            let listener = bind().await;
+            let client = client(config);
+            let node = tls_node(host, &listener);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(client.get_connection(&node), server_side(&listener))
+            })
+            .await
+            .expect("the connection attempt did not finish")
+        }
+
+        fn assert_authentication_failure(result: Result<ServerConnection, Error>, reason: &str) {
+            let error = result.expect_err("the connection must fail");
+            assert_eq!(
+                error.api_error(),
+                Some(FlussError::AuthenticateException),
+                "{error}"
+            );
+            assert!(!error.is_retriable(), "{error}");
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+
+        #[tokio::test]
+        async fn tls_connects_and_checks_the_host_name() {
+            let dir = tempfile::tempdir().unwrap();
+            let certificates = TestCertificates::generate(dir.path());
+            let acceptor = Server::new(&certificates).acceptor();
+            for versions in ["TLSv1.2", "TLSv1.3"] {
+                let config = Config {
+                    security_ssl_enabled_protocols: versions.to_string(),
+                    ..tls_config(&certificates)
+                };
+                let (result, served) = connect_tls(&config, "localhost", async |listener| {
+                    serve(listener, acceptor.clone(), false).await
+                })
+                .await;
+                result.unwrap();
+                assert!(served.is_some());
+            }
+
+            // The server certificate is valid for `localhost` only.
+            let (result, _) = connect_tls(&tls_config(&certificates), "127.0.0.1", async |l| {
+                serve(l, acceptor.clone(), false).await
+            })
+            .await;
+            assert_authentication_failure(result, "not valid for name");
+
+            let without_host_name_check = Config {
+                security_ssl_endpoint_identification_algorithm: String::new(),
+                ..tls_config(&certificates)
+            };
+            let (result, _) = connect_tls(&without_host_name_check, "127.0.0.1", async |l| {
+                serve(l, acceptor.clone(), false).await
+            })
+            .await;
+            result.unwrap();
+        }
+
+        #[tokio::test]
+        async fn rejected_server_certificates_are_not_retriable() {
+            let dir = tempfile::tempdir().unwrap();
+            let certificates = TestCertificates::generate(dir.path());
+            let expired = Server {
+                certificate: certificates.expired_certificate(),
+                key: certificates.expired_key(),
+                ..Server::new(&certificates)
+            };
+            let wrong_ca = Config {
+                security_ssl_ca_path: path(certificates.other_ca()),
+                ..tls_config(&certificates)
+            };
+            let without_host_name_check = Config {
+                security_ssl_endpoint_identification_algorithm: String::new(),
+                ..tls_config(&certificates)
+            };
+            for (server, config, reason) in [
+                (
+                    Server::new(&certificates),
+                    &wrong_ca,
+                    "invalid peer certificate: UnknownIssuer",
+                ),
+                (expired, &tls_config(&certificates), "certificate expired"),
+                (
+                    Server {
+                        certificate: certificates.expired_certificate(),
+                        key: certificates.expired_key(),
+                        ..Server::new(&certificates)
+                    },
+                    &without_host_name_check,
+                    "certificate expired",
+                ),
+            ] {
+                let acceptor = server.acceptor();
+                let (result, served) = connect_tls(config, "localhost", async |l| {
+                    serve(l, acceptor, false).await
+                })
+                .await;
+                assert!(served.is_none());
+                assert_authentication_failure(result, reason);
+            }
+        }
+
+        #[tokio::test]
+        async fn tls_version_mismatch_is_not_retriable() {
+            let dir = tempfile::tempdir().unwrap();
+            let certificates = TestCertificates::generate(dir.path());
+            for (client_versions, server_versions) in [("TLSv1.2", TLS13), ("TLSv1.3", TLS12)] {
+                let config = Config {
+                    security_ssl_enabled_protocols: client_versions.to_string(),
+                    ..tls_config(&certificates)
+                };
+                let acceptor = Server {
+                    versions: server_versions,
+                    ..Server::new(&certificates)
+                }
+                .acceptor();
+                let (result, served) = connect_tls(&config, "localhost", async |l| {
+                    serve(l, acceptor, false).await
+                })
+                .await;
+                assert!(served.is_none());
+                assert_authentication_failure(result, "TLS connection to localhost:");
+            }
+        }
+
+        #[tokio::test]
+        async fn missing_client_certificate_is_not_retriable() {
+            let dir = tempfile::tempdir().unwrap();
+            let certificates = TestCertificates::generate(dir.path());
+            // In TLS 1.3 the client finishes its handshake before the server checks the client
+            // certificate, so the rejection arrives on the first read.
+            for versions in [TLS12, TLS13] {
+                let acceptor = Server {
+                    client_ca: Some(certificates.ca()),
+                    versions,
+                    ..Server::new(&certificates)
+                }
+                .acceptor();
+                let (result, served) =
+                    connect_tls(&tls_config(&certificates), "localhost", async |l| {
+                        serve(l, acceptor, false).await
+                    })
+                    .await;
+                assert!(served.is_none());
+                assert_authentication_failure(result, "received fatal alert: CertificateRequired");
+            }
+        }
+
+        #[tokio::test]
+        async fn authenticates_over_tls() {
+            let dir = tempfile::tempdir().unwrap();
+            let certificates = TestCertificates::generate(dir.path());
+            let acceptor = Server {
+                client_ca: Some(certificates.ca()),
+                ..Server::new(&certificates)
+            }
+            .acceptor();
+            let client_certificate = read_certificates(&certificates.client_certificate());
+
+            for versions in ["TLSv1.2", "TLSv1.3"] {
+                let config = Config {
+                    security_ssl_enabled_protocols: versions.to_string(),
+                    ..mtls_config(&certificates)
+                };
+                let (result, served) = connect_tls(&config, "localhost", async |l| {
+                    serve(l, acceptor.clone(), true).await
+                })
+                .await;
+                result.unwrap();
+                let (request, peer_certificates) = served.unwrap();
+                assert_eq!(request.protocol, "mTLS");
+                assert!(request.token.is_empty());
+                assert_eq!(peer_certificates, Some(client_certificate.clone()));
+            }
+
+            let sasl = Config {
+                security_protocol: "sasl".to_string(),
+                security_sasl_username: "alice".to_string(),
+                security_sasl_password: "alice-secret".to_string(),
+                ..mtls_config(&certificates)
+            };
+            let (result, served) = connect_tls(&sasl, "localhost", async |l| {
+                serve(l, acceptor.clone(), true).await
+            })
+            .await;
+            result.unwrap();
+            let (request, _) = served.unwrap();
+            assert_eq!(request.protocol, "PLAIN");
+            assert_eq!(request.token, b"\0alice\0alice-secret");
+        }
+
+        #[tokio::test]
+        async fn plaintext_server_is_not_retriable() {
+            let dir = tempfile::tempdir().unwrap();
+            let certificates = TestCertificates::generate(dir.path());
+            // A plaintext Fluss server answers with a frame that is not a TLS record.
+            let (result, ()) = connect_tls(&tls_config(&certificates), "localhost", async |l| {
+                let (mut stream, _) = l.accept().await.unwrap();
+                let mut hello = [0u8; 5];
+                stream.read_exact(&mut hello).await.unwrap();
+                stream.write_i32(5).await.unwrap();
+                stream.write_all(&[1, 0, 0, 0, 0]).await.unwrap();
+            })
+            .await;
+            assert_authentication_failure(result, "security.ssl.enabled.listeners");
+        }
+
+        #[tokio::test]
+        async fn invalid_tls_server_name_is_not_retriable() {
+            let dir = tempfile::tempdir().unwrap();
+            let certificates = TestCertificates::generate(dir.path());
+            let listener = bind().await;
+            let error = client(&tls_config(&certificates))
+                .get_connection(&tls_node("not a host name", &listener))
+                .await
+                .expect_err("the connection must fail");
+            assert!(!error.is_retriable(), "{error}");
+            assert!(
+                error.to_string().contains("Invalid TLS server name"),
+                "{error}"
+            );
+        }
+
+        #[tokio::test]
+        async fn connection_closed_during_handshake_is_retriable() {
+            let dir = tempfile::tempdir().unwrap();
+            let certificates = TestCertificates::generate(dir.path());
+            let (result, ()) = connect_tls(&tls_config(&certificates), "localhost", async |l| {
+                drop(l.accept().await.unwrap());
+            })
+            .await;
+            let error = result.expect_err("the connection must fail");
+            assert!(error.is_retriable(), "{error}");
         }
     }
 }

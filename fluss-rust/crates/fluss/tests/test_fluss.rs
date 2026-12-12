@@ -32,6 +32,7 @@ mod integration {
     mod log_table;
     mod record_batch_log_reader;
     mod sasl_auth;
+    mod tls;
 
     mod utils;
 

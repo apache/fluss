@@ -34,3 +34,4 @@ tokio = { workspace = true }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
