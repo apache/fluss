@@ -50,6 +50,7 @@ Complete API reference for the Fluss C++ client.
 | `security_sasl_mechanism`             | `std::string` | `"PLAIN"`            | SASL mechanism (only `"PLAIN"` is supported)                                             |
 | `security_sasl_username`              | `std::string` | (empty)              | SASL username (required when protocol is `"sasl"`)                                       |
 | `security_sasl_password`              | `std::string` | (empty)              | SASL password (required when protocol is `"sasl"`)                                       |
+| `filesystem_security_token_renewal_time_ratio` | `double` | `0.8`        | Fraction of a storage security token's lifetime after which the client renews it; must be greater than 0 and at most 1 |
 
 ## `Connection`
 
