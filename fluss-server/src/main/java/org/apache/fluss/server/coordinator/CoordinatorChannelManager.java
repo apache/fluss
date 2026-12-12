@@ -21,6 +21,7 @@ import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.TabletServerNotAvailableException;
 import org.apache.fluss.metrics.MetricNames;
 import org.apache.fluss.metrics.groups.MetricGroup;
 import org.apache.fluss.rpc.RpcClient;
@@ -215,11 +216,16 @@ public class CoordinatorChannelManager {
             int receiveServerId,
             NotifyLeaderAndIsrRequest notifyLeaderAndIsrRequest,
             BiConsumer<NotifyLeaderAndIsrResponse, ? super Throwable> responseConsumer) {
-        sendRequest(
+        if (!sendRequest(
                 receiveServerId,
                 notifyLeaderAndIsrRequest,
                 TabletServerGateway::notifyLeaderAndIsr,
-                responseConsumer);
+                responseConsumer)) {
+            responseConsumer.accept(
+                    null,
+                    new TabletServerNotAvailableException(
+                            "No gateway for tablet server " + receiveServerId));
+        }
     }
 
     /** Send StopBucketReplicaRequest to the server and handle the response. */
@@ -325,7 +331,7 @@ public class CoordinatorChannelManager {
     }
 
     @VisibleForTesting
-    protected <Request extends ApiMessage, Response extends ApiMessage> void sendRequest(
+    protected <Request extends ApiMessage, Response extends ApiMessage> boolean sendRequest(
             int targetServerId,
             Request request,
             RequestSendFunction<Request, Response> requestFunction,
@@ -337,10 +343,12 @@ public class CoordinatorChannelManager {
                     "Can't not send {} to the tablet server {} as the server is offline.",
                     request.getClass().getSimpleName(),
                     targetServerId);
-        } else {
-            TabletServerGateway tabletServerGateway = optionalTabletServerGateway.get();
-            requestFunction.apply(tabletServerGateway, request).whenComplete(responseConsumer);
+            return false;
         }
+        requestFunction
+                .apply(optionalTabletServerGateway.get(), request)
+                .whenComplete(responseConsumer);
+        return true;
     }
 
     protected Optional<TabletServerGateway> getTabletServerGateway(int targetServerId) {

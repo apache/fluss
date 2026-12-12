@@ -870,6 +870,9 @@ public class ServerRpcMessageUtils {
             reqForBucket.setBucketCountEpoch(notifyLeaderAndIsrData.getBucketCountEpoch());
         }
 
+        if (notifyLeaderAndIsrData.isFrozen()) {
+            reqForBucket.setFrozen(true);
+        }
         return reqForBucket;
     }
 
@@ -909,7 +912,8 @@ public class ServerRpcMessageUtils {
                             reqForBucket.hasBucketCount() ? reqForBucket.getBucketCount() : null,
                             reqForBucket.hasBucketCountEpoch()
                                     ? reqForBucket.getBucketCountEpoch()
-                                    : null));
+                                    : null,
+                            reqForBucket.hasFrozen() && reqForBucket.isFrozen()));
         }
         return notifyLeaderAndIsrDataList;
     }
@@ -932,6 +936,8 @@ public class ServerRpcMessageUtils {
             }
             if (bucketResult.failed()) {
                 respForBucket.setError(bucketResult.getErrorCode(), bucketResult.getErrorMessage());
+            } else if (bucketResult.getFrozenLogEndOffset() != null) {
+                respForBucket.setFrozenLogEndOffset(bucketResult.getFrozenLogEndOffset());
             }
             respForBuckets.add(respForBucket);
         }
@@ -953,7 +959,11 @@ public class ServerRpcMessageUtils {
                             ? new NotifyLeaderAndIsrResultForBucket(
                                     tableBucket,
                                     ApiError.fromErrorMessage(protoNotifyLeaderRespForBucket))
-                            : new NotifyLeaderAndIsrResultForBucket(tableBucket);
+                            : new NotifyLeaderAndIsrResultForBucket(
+                                    tableBucket,
+                                    protoNotifyLeaderRespForBucket.hasFrozenLogEndOffset()
+                                            ? protoNotifyLeaderRespForBucket.getFrozenLogEndOffset()
+                                            : null);
             notifyLeaderAndIsrResultForBuckets.add(notifyLeaderAndIsrResultForBucket);
         }
         return notifyLeaderAndIsrResultForBuckets;

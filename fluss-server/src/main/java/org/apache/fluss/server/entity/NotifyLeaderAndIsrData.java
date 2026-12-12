@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.entity;
 
+import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.rpc.messages.NotifyLeaderAndIsrRequest;
@@ -35,7 +36,10 @@ public final class NotifyLeaderAndIsrData {
     // null when a legacy coordinator omits the fields
     private final @Nullable Integer bucketCount;
     private final @Nullable Long bucketCountEpoch;
+    private final boolean frozen;
 
+    /** Creates a notification with the bucket layout and freeze fields omitted. */
+    @VisibleForTesting
     public NotifyLeaderAndIsrData(
             PhysicalTablePath physicalTablePath,
             TableBucket tableBucket,
@@ -44,6 +48,8 @@ public final class NotifyLeaderAndIsrData {
         this(physicalTablePath, tableBucket, replicas, leaderAndIsr, null, null);
     }
 
+    /** Creates a notification with the freeze field omitted. */
+    @VisibleForTesting
     public NotifyLeaderAndIsrData(
             PhysicalTablePath physicalTablePath,
             TableBucket tableBucket,
@@ -51,12 +57,36 @@ public final class NotifyLeaderAndIsrData {
             LeaderAndIsr leaderAndIsr,
             @Nullable Integer bucketCount,
             @Nullable Long bucketCountEpoch) {
+        this(
+                physicalTablePath,
+                tableBucket,
+                replicas,
+                leaderAndIsr,
+                bucketCount,
+                bucketCountEpoch,
+                false);
+    }
+
+    public NotifyLeaderAndIsrData(
+            PhysicalTablePath physicalTablePath,
+            TableBucket tableBucket,
+            List<Integer> replicas,
+            LeaderAndIsr leaderAndIsr,
+            @Nullable Integer bucketCount,
+            @Nullable Long bucketCountEpoch,
+            boolean frozen) {
+        this.frozen = frozen;
         this.physicalTablePath = physicalTablePath;
         this.tableBucket = tableBucket;
         this.replicas = replicas;
         this.leaderAndIsr = leaderAndIsr;
         this.bucketCount = bucketCount;
         this.bucketCountEpoch = bucketCountEpoch;
+    }
+
+    /** Whether this notification requires a monotonic write fence. */
+    public boolean isFrozen() {
+        return frozen;
     }
 
     public PhysicalTablePath getPhysicalTablePath() {

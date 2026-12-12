@@ -1495,6 +1495,69 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
     }
 
     @Test
+    void testStaleFreezeResponseKeepsLeaderOnline() throws Exception {
+        initCoordinatorChannel();
+        TablePath tablePath = TablePath.of(defaultDatabase, "stale_freeze_response");
+        TableDescriptor table =
+                TableDescriptor.builder()
+                        .schema(Schema.newBuilder().column("dt", DataTypes.STRING()).build())
+                        .distributedBy(1)
+                        .partitionedBy("dt")
+                        .build()
+                        .withReplicationFactor(2);
+        long tableId = metadataManager.createTable(tablePath, remoteDataDir, table, null, false);
+        String partitionName = "20261201";
+        metadataManager.createPartition(
+                tablePath,
+                tableId,
+                remoteDataDir,
+                new PartitionAssignment(
+                        tableId, Collections.singletonMap(0, BucketAssignment.of(0, 1))),
+                ResolvedPartitionSpec.fromPartitionName(table.getPartitionKeys(), partitionName),
+                false,
+                1);
+        long partitionId =
+                zookeeperClient.getPartition(tablePath, partitionName).get().getPartitionId();
+        TableBucket bucket = new TableBucket(tableId, partitionId, 0);
+        LeaderAndIsr sent =
+                waitValue(
+                        () -> fromCtx(ctx -> ctx.getBucketLeaderAndIsr(bucket)),
+                        Duration.ofMinutes(1),
+                        "Partition leader was not elected");
+        NotifyLeaderAndIsrRequestContext freezeRequest =
+                new NotifyLeaderAndIsrRequestContext(
+                        eventProcessor.getCoordinatorEpoch(),
+                        sent.leader(),
+                        sent.leaderEpoch(),
+                        sent.bucketEpoch(),
+                        null,
+                        1L);
+        // Advance the bucket epoch while keeping the same leader and leader epoch.
+        assertThat(submitAdjustIsr(bucket, sent).succeeded()).isTrue();
+
+        eventProcessor
+                .getCoordinatorEventManager()
+                .put(
+                        new NotifyLeaderAndIsrResponseReceivedEvent(
+                                Collections.singletonList(
+                                        new NotifyLeaderAndIsrResultForBucket(
+                                                bucket,
+                                                new ApiError(
+                                                        Errors.INVALID_UPDATE_VERSION_EXCEPTION,
+                                                        null))),
+                                sent.leader(),
+                                Collections.singletonMap(bucket, freezeRequest)));
+
+        fromCtx(
+                ctx -> {
+                    assertThat(ctx.isReplicaOnline(sent.leader(), bucket)).isTrue();
+                    assertThat(ctx.getBucketLeaderAndIsr(bucket))
+                            .contains(sent.newLeaderAndIsr(sent.isr()));
+                    return null;
+                });
+    }
+
+    @Test
     void testDiskWriteLockedNotifyLeaderResponseMarksReplicaOffline() throws Exception {
         initCoordinatorChannel();
         TablePath tablePath =
@@ -1543,7 +1606,9 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
                                 eventProcessor.getCoordinatorEpoch(),
                                 current.leader(),
                                 current.leaderEpoch(),
-                                current.bucketEpoch() - 1)));
+                                current.bucketEpoch() - 1,
+                                null,
+                                null)));
 
         retry(
                 Duration.ofMinutes(1),
@@ -2348,7 +2413,9 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
         }
 
         @Override
-        public void initAutoPartitionTables(List<TableInfo> tableInfos) {
+        public void initAutoPartitionTables(
+                List<TableInfo> tableInfos,
+                LakeEnabledPartitionDropManager lakeEnabledPartitionDropManager) {
             initializedTableIds =
                     tableInfos.stream().map(TableInfo::getTableId).collect(Collectors.toSet());
             observedKvLeaderReplicaCountAtInit =

@@ -48,6 +48,7 @@ import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.metadata.TablePartition;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.predicate.Predicate;
 import org.apache.fluss.row.GenericRow;
@@ -109,8 +110,8 @@ public class MetadataManager {
     private final int maxBucketNum;
     private final LakeCatalogDynamicLoader lakeCatalogDynamicLoader;
 
-    // Auto partitioning and DDL share this manager. Keep table identity validation and
-    // partition registration atomic with table deletion, including cascading database drops.
+    // Auto partitioning and DDL share this manager. Keep identity checks and partition changes
+    // together so a concurrent drop and recreation cannot replace the checked registration.
     private final Lock partitionRegistrationLock = new ReentrantLock();
 
     public static final Set<String> SENSITIVE_TABLE_OPTIONS = new HashSet<>();
@@ -996,6 +997,9 @@ public class MetadataManager {
                                 reg.getPartitionId(),
                                 reg.getRemoteDataDir(),
                                 oldBucketCount);
+                if (reg.isFrozen()) {
+                    updatedReg = updatedReg.withFrozen();
+                }
                 backfills.put(
                         partitionName,
                         new ZooKeeperClient.VersionedData<>(
@@ -1434,13 +1438,25 @@ public class MetadataManager {
     /** Deletes a partition using already resolved table metadata. */
     public void dropPartition(
             TableInfo table, ResolvedPartitionSpec partition, boolean ignoreIfNotExists) {
-        inLock(
-                partitionRegistrationLock,
-                () -> dropPartitionLocked(table, partition, ignoreIfNotExists));
+        dropPartition(table, partition, ignoreIfNotExists, false);
     }
 
-    private void dropPartitionLocked(
-            TableInfo table, ResolvedPartitionSpec partition, boolean ignoreIfNotExists) {
+    /** Drops a partition and can leave frozen partitions for lake tiering to finish. */
+    boolean dropPartition(
+            TableInfo table,
+            ResolvedPartitionSpec partition,
+            boolean ignoreIfNotExists,
+            boolean skipFrozen) {
+        return inLock(
+                partitionRegistrationLock,
+                () -> dropPartitionLocked(table, partition, ignoreIfNotExists, skipFrozen));
+    }
+
+    private boolean dropPartitionLocked(
+            TableInfo table,
+            ResolvedPartitionSpec partition,
+            boolean ignoreIfNotExists,
+            boolean skipFrozen) {
         TablePath tablePath = table.getTablePath();
         long tableId = table.getTableId();
         String partitionName = partition.getPartitionName();
@@ -1450,14 +1466,17 @@ public class MetadataManager {
         KeeperException.NoNodeException missing = null;
         if (registration != null) {
             checkTableGeneration(tablePath, tableId, registration.getTableId());
+            if (skipFrozen && registration.isFrozen()) {
+                return false;
+            }
             try {
                 if (!indexed) {
                     zookeeperClient.deletePartition(tablePath, partitionName);
-                    return;
+                    return true;
                 }
                 if (zookeeperClient.deletePartitionWithTombstone(
                         tablePath, tableId, partitionName, registration.getPartitionId())) {
-                    return;
+                    return true;
                 }
             } catch (KeeperException.NoNodeException e) {
                 missing = e;
@@ -1479,6 +1498,7 @@ public class MetadataManager {
                             "Partition '%s' does not exist for table %s",
                             partition.getPartitionQualifiedName(), tablePath));
         }
+        return true;
     }
 
     /** Whether this table owns persistent deleted-partition metadata. */
@@ -1497,6 +1517,26 @@ public class MetadataManager {
         }
     }
 
+    boolean dropFrozenPartition(TableInfo table, String partitionName, long expectedPartitionId) {
+        TablePath tablePath = table.getTablePath();
+        try {
+            return inLock(
+                    partitionRegistrationLock,
+                    () ->
+                            zookeeperClient.deleteFrozenPartitionIfMatches(
+                                    tablePath,
+                                    partitionName,
+                                    expectedPartitionId,
+                                    maintainsPartitionTombstone(table)));
+        } catch (Exception e) {
+            throw new FlussRuntimeException(
+                    String.format(
+                            "Fail to delete frozen partition '%s' from zookeeper for table %s.",
+                            partitionName, tablePath),
+                    e);
+        }
+    }
+
     Optional<PartitionRegistration> getOptionalPartitionRegistration(
             TablePath tablePath, String partitionName) {
         try {
@@ -1506,6 +1546,23 @@ public class MetadataManager {
                     String.format(
                             "Fail to get partition '%s' of table %s from zookeeper.",
                             tablePath, partitionName),
+                    e);
+        }
+    }
+
+    Optional<PartitionRegistration> markPartitionFrozen(
+            TablePath tablePath, String partitionName, TablePartition expectedPartition) {
+        try {
+            return inLock(
+                    partitionRegistrationLock,
+                    () ->
+                            zookeeperClient.markPartitionFrozen(
+                                    tablePath, partitionName, expectedPartition));
+        } catch (Exception e) {
+            throw new FlussRuntimeException(
+                    String.format(
+                            "Fail to mark partition '%s' of table %s as frozen.",
+                            partitionName, tablePath),
                     e);
         }
     }

@@ -19,8 +19,11 @@ package org.apache.fluss.server.coordinator;
 
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.TabletServerNotAvailableException;
 import org.apache.fluss.rpc.RpcClient;
 import org.apache.fluss.rpc.messages.ApiVersionsResponse;
+import org.apache.fluss.rpc.messages.NotifyLeaderAndIsrRequest;
+import org.apache.fluss.rpc.messages.NotifyLeaderAndIsrResponse;
 import org.apache.fluss.rpc.messages.UpdateMetadataRequest;
 import org.apache.fluss.rpc.metrics.TestingClientMetricGroup;
 import org.apache.fluss.rpc.protocol.ApiKeys;
@@ -40,6 +43,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeUpdateMetadataRequest;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.AssertionsForClassTypes.assertThat;
 
 /** Test for {@link CoordinatorChannelManager} . */
@@ -90,6 +94,36 @@ class CoordinatorChannelManagerTest {
         checkEnqueueRequest(coordinatorChannelManager, server1.id(), true);
 
         coordinatorChannelManager.close();
+    }
+
+    @Test
+    void testNotifyLeaderAndIsrWithoutGatewayCompletesExceptionally() throws Exception {
+        try (RpcClient client =
+                RpcClient.create(new Configuration(), TestingClientMetricGroup.newInstance())) {
+            CoordinatorChannelManager manager =
+                    new CoordinatorChannelManager(
+                            client,
+                            () -> 0,
+                            new Configuration(),
+                            TestingMetricGroups.COORDINATOR_METRICS);
+            NotifyLeaderAndIsrRequest request =
+                    new NotifyLeaderAndIsrRequest().setCoordinatorEpoch(0);
+            CompletableFuture<NotifyLeaderAndIsrResponse> result = new CompletableFuture<>();
+            manager.sendBucketLeaderAndIsrRequest(
+                    999,
+                    request,
+                    (response, failure) -> {
+                        if (failure != null) {
+                            result.completeExceptionally(failure);
+                        } else {
+                            result.complete(response);
+                        }
+                    });
+            assertThat(result.isDone()).isTrue();
+            assertThatThrownBy(result::join)
+                    .hasCauseInstanceOf(TabletServerNotAvailableException.class);
+            manager.close();
+        }
     }
 
     private void checkEnqueueRequest(

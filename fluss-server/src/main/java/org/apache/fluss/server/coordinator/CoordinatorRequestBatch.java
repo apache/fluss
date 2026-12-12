@@ -117,6 +117,8 @@ public class CoordinatorRequestBatch {
     private final Map<Integer, Map<TableBucket, PbNotifyLakeTableOffsetReqForBucket>>
             notifyLakeTableOffsetRequestMap = new HashMap<>();
 
+    private final Map<TableBucket, Long> partitionFreezeRequestIds = new HashMap<>();
+
     private final CoordinatorChannelManager coordinatorChannelManager;
     private final EventManager eventManager;
     private final CoordinatorContext coordinatorContext;
@@ -216,6 +218,25 @@ public class CoordinatorRequestBatch {
         }
     }
 
+    /** Adds a request to freeze the current leader to the control request batch. */
+    public void addPartitionFreezeRequest(
+            PhysicalTablePath path, TableBucket bucket, LeaderAndIsr role, long requestId) {
+        PbNotifyLeaderAndIsrReqForBucket request =
+                makeNotifyBucketLeaderAndIsr(
+                        new NotifyLeaderAndIsrData(
+                                path,
+                                bucket,
+                                coordinatorContext.getAssignment(bucket),
+                                role,
+                                getBucketCount(bucket),
+                                getBucketCountEpoch(bucket.getTableId()),
+                                true));
+        notifyLeaderAndIsrRequestMap
+                .computeIfAbsent(role.leader(), ignored -> new HashMap<>())
+                .put(bucket, request);
+        partitionFreezeRequestIds.put(bucket, requestId);
+    }
+
     public void addNotifyLeaderRequestForTabletServers(
             Set<Integer> tabletServers,
             PhysicalTablePath tablePath,
@@ -224,6 +245,8 @@ public class CoordinatorRequestBatch {
             LeaderAndIsr leaderAndIsr) {
         Integer bucketCount = getBucketCount(tableBucket);
         Long bucketCountEpoch = getBucketCountEpoch(tableBucket.getTableId());
+        Long partitionId = tableBucket.getPartitionId();
+        boolean frozen = partitionId != null && coordinatorContext.isPartitionFrozen(partitionId);
 
         tabletServers.stream()
                 .filter(s -> s >= 0 && !coordinatorContext.shuttingDownTabletServers().contains(s))
@@ -241,7 +264,8 @@ public class CoordinatorRequestBatch {
                                                     bucketReplicas,
                                                     leaderAndIsr,
                                                     bucketCount,
-                                                    bucketCountEpoch));
+                                                    bucketCountEpoch,
+                                                    frozen && id == leaderAndIsr.leader()));
                             notifyBucketLeaderAndIsr.put(tableBucket, notifyLeaderAndIsrForBucket);
                         });
 
@@ -474,7 +498,8 @@ public class CoordinatorRequestBatch {
                                 request.getLeader(),
                                 request.getLeaderEpoch(),
                                 request.getBucketEpoch(),
-                                rebalanceExecutionKeyResolver.apply(entry.getKey())));
+                                rebalanceExecutionKeyResolver.apply(entry.getKey()),
+                                partitionFreezeRequestIds.get(entry.getKey())));
             }
 
             // Track exactly which buckets THIS request marked as pending leader activation. Only
@@ -483,7 +508,8 @@ public class CoordinatorRequestBatch {
             for (Map.Entry<TableBucket, PbNotifyLeaderAndIsrReqForBucket> entry :
                     notifyRequestEntry.getValue().entrySet()) {
                 int leader = entry.getValue().getLeader();
-                if (leader == serverId) {
+                // The partition drop manager tracks freeze acknowledgements.
+                if (leader == serverId && !partitionFreezeRequestIds.containsKey(entry.getKey())) {
                     coordinatorContext.addPendingLeaderActivation(entry.getKey());
                     addedToPendingLeaderActivation.add(entry.getKey());
                 }
@@ -519,6 +545,9 @@ public class CoordinatorRequestBatch {
                                                     return null;
                                                 }));
                             }
+                            eventManager.put(
+                                    new NotifyLeaderAndIsrResponseReceivedEvent(
+                                            Collections.emptyList(), serverId, requestContexts));
                             return;
                         }
                         // put the response receive event into the event manager
@@ -530,6 +559,7 @@ public class CoordinatorRequestBatch {
                     });
         }
         notifyLeaderAndIsrRequestMap.clear();
+        partitionFreezeRequestIds.clear();
     }
 
     private void sendStopRequest(int coordinatorEpoch) {

@@ -38,6 +38,7 @@ public class PartitionRegistrationJsonSerde
     private static final String PARTITION_ID_KEY = "partition_id";
     private static final String REMOTE_DATA_DIR_KEY = "remote_data_dir";
     private static final String BUCKET_COUNT_KEY = "bucket_count";
+    private static final String FROZEN_KEY = "frozen";
     private static final int VERSION = 2;
 
     @Override
@@ -52,6 +53,10 @@ public class PartitionRegistrationJsonSerde
         }
         if (registration.getBucketCount() != null) {
             generator.writeNumberField(BUCKET_COUNT_KEY, registration.getBucketCount());
+        }
+
+        if (registration.isFrozen()) {
+            generator.writeBooleanField(FROZEN_KEY, true);
         }
         generator.writeEndObject();
     }
@@ -72,6 +77,7 @@ public class PartitionRegistrationJsonSerde
         if (node.has(BUCKET_COUNT_KEY)) {
             bucketCount = node.get(BUCKET_COUNT_KEY).asInt();
         }
-        return new PartitionRegistration(tableId, partitionId, remoteDataDir, bucketCount);
+        boolean frozen = node.has(FROZEN_KEY) && node.get(FROZEN_KEY).asBoolean();
+        return new PartitionRegistration(tableId, partitionId, remoteDataDir, bucketCount, frozen);
     }
 }

@@ -22,17 +22,32 @@ import org.apache.fluss.rpc.entity.ResultForBucket;
 import org.apache.fluss.rpc.messages.NotifyLeaderAndIsrRequest;
 import org.apache.fluss.rpc.protocol.ApiError;
 
-/**
- * The result of notify bucket leader and lsr for a bucket in request {@link
- * NotifyLeaderAndIsrRequest} with delete = true.
- */
+import javax.annotation.Nullable;
+
+/** The result of {@link NotifyLeaderAndIsrRequest} for one bucket. */
 public class NotifyLeaderAndIsrResultForBucket extends ResultForBucket {
 
+    private final @Nullable Long frozenLogEndOffset;
+
+    /** Creates a successful result without a freeze acknowledgement. */
     public NotifyLeaderAndIsrResultForBucket(TableBucket tableBucket) {
+        this(tableBucket, ApiError.NONE);
+    }
+
+    /** Creates a result with the optional frozen log end offset. */
+    public NotifyLeaderAndIsrResultForBucket(
+            TableBucket tableBucket, @Nullable Long frozenLogEndOffset) {
         super(tableBucket);
+        this.frozenLogEndOffset = frozenLogEndOffset;
     }
 
     public NotifyLeaderAndIsrResultForBucket(TableBucket tableBucket, ApiError error) {
         super(tableBucket, error);
+        this.frozenLogEndOffset = null;
+    }
+
+    /** Returns the frozen log end offset, or null when no freeze was acknowledged. */
+    public @Nullable Long getFrozenLogEndOffset() {
+        return frozenLogEndOffset;
     }
 }

@@ -219,6 +219,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
     private final String internalListenerName;
     private final CoordinatorMetricGroup coordinatorMetricGroup;
     private final RebalanceManager rebalanceManager;
+    private final LakeEnabledPartitionDropManager lakeEnabledPartitionDropManager;
     private final Scheduler scheduler;
     private final long zkRetryDelayMs;
     private final long offlineLeaderRetryDelayMs;
@@ -268,6 +269,16 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         this.coordinatorContext = coordinatorContext;
         this.replicaCapacityController = replicaCapacityController;
         this.coordinatorEventManager = new CoordinatorEventManager(this, coordinatorMetricGroup);
+        this.lakeEnabledPartitionDropManager =
+                new LakeEnabledPartitionDropManager(
+                        metadataManager,
+                        zooKeeperClient,
+                        coordinatorChannelManager,
+                        coordinatorEventManager,
+                        coordinatorContext,
+                        scheduler,
+                        clock,
+                        ioExecutor);
         this.rebalanceManager =
                 new RebalanceManager(
                         this, zooKeeperClient, coordinatorEventManager, clock, conf, scheduler);
@@ -675,6 +686,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         // start the event manager which will then process the event
         coordinatorEventManager.start();
 
+        lakeEnabledPartitionDropManager.startup();
         // start rebalance manager.
         rebalanceManager.startup();
         bulkLoadManager.startMetadataReclamation(
@@ -682,6 +694,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
     }
 
     public void shutdown() {
+        lakeEnabledPartitionDropManager.close();
         bulkLoadManager.stopMetadataReclamation();
         clearOfflineLeaderRetryTask();
         // Cancel periodic event producers before stopping the event loop.
@@ -817,10 +830,13 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                                                 .getBucketCountOrDefault(
                                                         tableInfo.getNumBuckets(),
                                                         tableInfo.getBucketCountEpoch()));
-                        coordinatorContext.putPartition(
-                                partitionId,
-                                PhysicalTablePath.of(tableInfo.getTablePath(), partition.getKey()),
-                                partitionInfo);
+                        PhysicalTablePath partitionPath =
+                                PhysicalTablePath.of(tablePath, partition.getKey());
+                        coordinatorContext.putPartition(partitionId, partitionPath, partitionInfo);
+                        if (partition.getValue().isFrozen()) {
+                            lakeEnabledPartitionDropManager.registerFrozenPartition(
+                                    partitionPath, partition.getValue());
+                        }
                         // A path may be recreated between the table and partition reads. A legacy
                         // count cannot be inferred from another table identity's default.
                         if (partition.getValue().getBucketCount() == null
@@ -876,7 +892,8 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
 
         // Auto-partition initialization schedules creation checks immediately. Start it only after
         // the observed KV leader replica count and live tablet server resources are restored.
-        autoPartitionManager.initAutoPartitionTables(autoPartitionTables);
+        autoPartitionManager.initAutoPartitionTables(
+                autoPartitionTables, lakeEnabledPartitionDropManager);
 
         long end = System.currentTimeMillis();
         LOG.info("Current total {} tables in the cluster.", coordinatorContext.allTables().size());
@@ -1739,6 +1756,10 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
             TableBucket tableBucket = notifyLeaderAndIsrResultForBucket.getTableBucket();
             NotifyLeaderAndIsrRequestContext sent =
                     notifyLeaderAndIsrResponseReceivedEvent.getRequestContext(tableBucket);
+            // The partition drop manager handles replies to dedicated freeze requests.
+            if (isPartitionFreezeRequest(sent)) {
+                continue;
+            }
             LeaderAndIsr current =
                     coordinatorContext.getBucketLeaderAndIsr(tableBucket).orElse(null);
             if (sent != null && current != null && sent.getLeaderEpoch() < current.leaderEpoch()) {
@@ -1762,6 +1783,12 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
             onReplicaBecomeOffline(offlineReplicas);
         }
 
+        // Failed freeze RPCs still have request contexts even when the result list is empty.
+        if (notifyLeaderAndIsrResponseReceivedEvent.getRequestContexts().values().stream()
+                .anyMatch(CoordinatorEventProcessor::isPartitionFreezeRequest)) {
+            lakeEnabledPartitionDropManager.onResponse(notifyLeaderAndIsrResponseReceivedEvent);
+        }
+
         // Try to complete rebalance tasks for the buckets in the response.
         // This is essential for leader-only migrations to ensure they wait for the tablet
         // server to acknowledge the leader change before proceeding to the next migration.
@@ -1775,6 +1802,11 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                     notifyLeaderAndIsrResponseReceivedEvent.getRequestContext(
                             notifyLeaderAndIsrResultForBucket.getTableBucket()));
         }
+    }
+
+    private static boolean isPartitionFreezeRequest(
+            @Nullable NotifyLeaderAndIsrRequestContext requestContext) {
+        return requestContext != null && requestContext.getPartitionFreezeRequestId() != null;
     }
 
     private void onReplicaBecomeOffline(Set<TableBucketReplica> offlineReplicas) {
@@ -2245,6 +2277,9 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
             NotifyLeaderAndIsrResultForBucket notifyLeaderAndIsrResultForBucket,
             int responseServerId,
             @Nullable NotifyLeaderAndIsrRequestContext requestContext) {
+        if (isPartitionFreezeRequest(requestContext)) {
+            return;
+        }
         TableBucket tableBucket = notifyLeaderAndIsrResultForBucket.getTableBucket();
         if (requestContext != null && !isCurrentRequestContext(tableBucket, requestContext)) {
             LOG.debug(
@@ -2980,6 +3015,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
 
     private void processNotifyLakeTableOffsetEvent(NotifyLakeTableOffsetEvent event) {
         Map<Long, LakeTableSnapshot> lakeTableSnapshots = event.getLakeTableSnapshots();
+        lakeEnabledPartitionDropManager.onLakeSnapshotCommit(lakeTableSnapshots.keySet());
         Map<Long, Map<TableBucket, Long>> tableMaxTieredTimestamps =
                 event.getTableMaxTieredTimestamps();
         coordinatorRequestBatch.newBatch();

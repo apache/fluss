@@ -157,6 +157,20 @@ class ZooKeeperClientTest {
     }
 
     @Test
+    void testFrozenPartitionDeletionRecordsTombstone() throws Exception {
+        TablePath path = TablePath.of("db", "frozen");
+        registerTombstoneTable(path, 42);
+        registerTombstonePartition(path, "p1", 11);
+
+        assertThat(zookeeperClient.deleteFrozenPartitionIfMatches(path, "p1", 11, true)).isFalse();
+        zookeeperClient.markPartitionFrozen(path, "p1", new TablePartition(42, 11));
+        assertThat(zookeeperClient.deleteFrozenPartitionIfMatches(path, "p1", 11, true)).isTrue();
+        assertThat(zookeeperClient.getPartition(path, "p1")).isEmpty();
+        assertThat(tombstone(path, 42))
+                .isEqualTo(PartitionTombstone.EMPTY.withDeletedPartition(11));
+    }
+
+    @Test
     void testPartitionTombstoneCasConflictAndMissingZnode() throws Exception {
         TablePath path = TablePath.of("db", "cas");
         registerTombstoneTable(path, 42);

@@ -33,6 +33,7 @@ import org.apache.fluss.exception.LogStorageException;
 import org.apache.fluss.exception.NonPrimaryKeyTableException;
 import org.apache.fluss.exception.NotEnoughReplicasException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
+import org.apache.fluss.exception.PartitionFrozenException;
 import org.apache.fluss.exception.TooManyScannersException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.ChangelogImage;
@@ -60,6 +61,7 @@ import org.apache.fluss.rpc.util.PredicateMessageUtils;
 import org.apache.fluss.server.SequenceIDCounter;
 import org.apache.fluss.server.coordinator.CoordinatorContext;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
+import org.apache.fluss.server.entity.NotifyLeaderAndIsrResultForBucket;
 import org.apache.fluss.server.kv.KvManager;
 import org.apache.fluss.server.kv.KvRecoverHelper;
 import org.apache.fluss.server.kv.KvStateLookupResult;
@@ -228,6 +230,8 @@ public final class Replica {
     private volatile int bucketEpoch = LeaderAndIsr.INITIAL_BUCKET_EPOCH;
     private volatile int coordinatorEpoch = CoordinatorContext.INITIAL_COORDINATOR_EPOCH;
     private volatile boolean isStandbyReplica = false;
+
+    private volatile boolean frozen = false;
 
     // null if table without pk or haven't become leader
     private volatile @Nullable KvTablet kvTablet;
@@ -537,6 +541,9 @@ public final class Replica {
                                     leaderReplicaIdOpt.set(null);
                                 }
                                 leaderEpoch = requestLeaderEpoch;
+                                // The write fence is monotonic and must never be cleared by a later
+                                // or duplicate leader notification.
+                                this.frozen |= data.isFrozen();
                                 onBecomeNewLeader(recovery);
                                 leaderReplicaIdOpt.set(localTabletServerId);
                                 // onBecomeNewLeader may recover a KV snapshot, so start the ISR lag
@@ -557,6 +564,8 @@ public final class Replica {
                                         localTabletServerId,
                                         tableBucket);
                             } else if (requestLeaderEpoch == leaderEpoch) {
+                                // Also restore the fence when replaying the current leader state.
+                                this.frozen |= data.isFrozen();
                                 LOG.info(
                                         "Skipped the become-leader state change for bucket {} since "
                                                 + "it's already the leader with leader epoch {}",
@@ -1292,6 +1301,7 @@ public final class Replica {
                         throw new InvalidPartitionException(
                                 "Produce-log request must not target a primary-key table.");
                     }
+                    checkNotFrozen();
 
                     validateInSyncReplicaSize(requiredAcks);
 
@@ -1356,6 +1366,7 @@ public final class Replica {
                         throw new InvalidPartitionException(
                                 "Normal write request must not target a historical partition.");
                     }
+                    checkNotFrozen();
 
                     validateInSyncReplicaSize(requiredAcks);
                     KvTablet kv = this.kvTablet;
@@ -1506,6 +1517,23 @@ public final class Replica {
                     }
                     return results;
                 });
+    }
+
+    private void checkNotFrozen() {
+        if (frozen) {
+            throw new PartitionFrozenException(
+                    String.format(
+                            "Partition %s is frozen and no longer accepts writes.", physicalPath));
+        }
+    }
+
+    /** Reports the boundary after freezing has stopped local writes. */
+    NotifyLeaderAndIsrResultForBucket getFreezeResult() {
+        return inReadLock(
+                leaderIsrUpdateLock,
+                () ->
+                        new NotifyLeaderAndIsrResultForBucket(
+                                tableBucket, frozen ? logTablet.localLogEndOffset() : null));
     }
 
     public LogReadInfo fetchRecords(FetchParams fetchParams) throws IOException {
