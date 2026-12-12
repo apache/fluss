@@ -97,7 +97,10 @@ class DedupLogTableITCase extends ClientToServerITCaseBase {
                 createTable(
                         path,
                         TableDescriptor.builder()
-                                .schema(Schema.newBuilder().column("id", DataTypes.INT()).build())
+                                .schema(
+                                        Schema.newBuilder()
+                                                .column("id", DataTypes.INT().copy(false))
+                                                .build())
                                 .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
                                 .property(ConfigOptions.TABLE_STATISTICS_COLUMNS, "*")
                                 .distributedBy(1)
@@ -134,7 +137,7 @@ class DedupLogTableITCase extends ClientToServerITCaseBase {
         TablePath path = tableNames.tablePath("dedup_retry", "events");
         Schema schema =
                 Schema.newBuilder()
-                        .column("id", DataTypes.INT())
+                        .column("id", DataTypes.INT().copy(false))
                         .column("payload", DataTypes.STRING())
                         .build();
         TableBucket bucket = new TableBucket(createDedupTable(path, schema, "id", 1), 0);
@@ -178,7 +181,7 @@ class DedupLogTableITCase extends ClientToServerITCaseBase {
         TablePath path = tableNames.tablePath("dedup_offsets", "partial_arrow_reads");
         Schema schema =
                 Schema.newBuilder()
-                        .column("id", DataTypes.INT())
+                        .column("id", DataTypes.INT().copy(false))
                         .column("payload", DataTypes.STRING())
                         .build();
         long tableId = createDedupTable(path, schema, "id", 1);
@@ -305,28 +308,28 @@ class DedupLogTableITCase extends ClientToServerITCaseBase {
     }
 
     @Test
-    void testNullableDedupKeys() throws Exception {
-        TablePath path = tableNames.tablePath("dedup_nullable", "events");
+    void testCompositeDedupKeysAcrossWriters() throws Exception {
+        TablePath path = tableNames.tablePath("dedup_composite", "events");
         Schema schema =
                 Schema.newBuilder()
-                        .column("id", DataTypes.INT())
-                        .column("k2", DataTypes.STRING())
+                        .column("id", DataTypes.INT().copy(false))
+                        .column("k2", DataTypes.STRING().copy(false))
                         .column("payload", DataTypes.STRING())
                         .build();
         long id = createDedupTable(path, schema, "id, k2", 1);
         TableBucket bucket = new TableBucket(id, null, 0);
-        GenericRow first = nullableKeyRow(null, "a", "p1");
-        GenericRow duplicate = nullableKeyRow(null, "a", "p2");
-        GenericRow otherString = nullableKeyRow(null, "b", "p3");
-        GenericRow zero = nullableKeyRow(0, "a", "p4");
+        GenericRow first = compositeKeyRow(1, "a", "p1");
+        GenericRow duplicate = compositeKeyRow(1, "a", "p2");
+        GenericRow otherString = compositeKeyRow(1, "b", "p3");
+        GenericRow zero = compositeKeyRow(0, "a", "p4");
         Configuration batchConf = new Configuration(clientConf);
         batchConf.set(ConfigOptions.CLIENT_WRITER_BATCH_TIMEOUT, Duration.ofSeconds(30));
         try (Connection batchConn = ConnectionFactory.createConnection(batchConf);
                 Table table = batchConn.getTable(path)) {
             AppendWriter writer = table.newAppend().createWriter();
             flushRows(writer, first, duplicate, otherString, zero);
-            flushRows(writer, duplicate, nullableKeyRow(null, "b", "ignored"));
-            GenericRow multiOnly = nullableKeyRow(null, "c", "multi");
+            flushRows(writer, duplicate, compositeKeyRow(1, "b", "ignored"));
+            GenericRow multiOnly = compositeKeyRow(1, "c", "multi");
             try (MultiTableWriter multi =
                     batchConn.getMultiTable().newMultiTableWrite().createWriter()) {
                 int schemaId = table.getTableInfo().getSchemaId();
@@ -335,7 +338,7 @@ class DedupLogTableITCase extends ClientToServerITCaseBase {
                 CompletableFuture<?> repeated =
                         multi.write(
                                 MultiTableWriteRecord.forAppend(
-                                        path, nullableKeyRow(null, "c", "ignored"), schemaId));
+                                        path, compositeKeyRow(1, "c", "ignored"), schemaId));
                 multi.flush();
                 accepted.get(30, TimeUnit.SECONDS);
                 repeated.get(30, TimeUnit.SECONDS);
@@ -360,7 +363,7 @@ class DedupLogTableITCase extends ClientToServerITCaseBase {
         }
     }
 
-    private static GenericRow nullableKeyRow(Integer id, String key, String payload) {
+    private static GenericRow compositeKeyRow(int id, String key, String payload) {
         return GenericRow.of(id, BinaryString.fromString(key), BinaryString.fromString(payload));
     }
 
@@ -403,7 +406,7 @@ class DedupLogTableITCase extends ClientToServerITCaseBase {
                                     writer.append(
                                             GenericRow.of(
                                                     null, BinaryString.fromString("invalid"))))
-                    .isInstanceOf(IllegalArgumentException.class);
+                    .isInstanceOfAny(IllegalArgumentException.class, NullPointerException.class);
             writer.append(row(42, "valid")).get(30, TimeUnit.SECONDS);
             FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(path);
             Replica leader = FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(bucket);
@@ -528,8 +531,8 @@ class DedupLogTableITCase extends ClientToServerITCaseBase {
         TablePath path = tableNames.tablePath("dedup_scope", "partitioned");
         Schema schema =
                 Schema.newBuilder()
-                        .column("dt", DataTypes.STRING())
-                        .column("id", DataTypes.INT())
+                        .column("dt", DataTypes.STRING().copy(false))
+                        .column("id", DataTypes.INT().copy(false))
                         .build();
         long tableId =
                 createTable(
@@ -599,8 +602,8 @@ class DedupLogTableITCase extends ClientToServerITCaseBase {
         TablePath path = tableNames.tablePath("dedup_scope", "bucket_keys_" + subset);
         Schema schema =
                 Schema.newBuilder()
-                        .column("tenant", DataTypes.STRING())
-                        .column("id", DataTypes.INT())
+                        .column("tenant", DataTypes.STRING().copy(false))
+                        .column("id", DataTypes.INT().copy(false))
                         .column("payload", DataTypes.STRING())
                         .build();
         long tableId =

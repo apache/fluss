@@ -20,6 +20,7 @@ package org.apache.fluss.server.kv;
 import org.apache.fluss.bucketing.BucketingFunction;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.SchemaNotExistException;
+import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
@@ -32,6 +33,7 @@ import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.RowPartitionGetter;
+import org.apache.fluss.row.encode.CompactedKeyEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer;
@@ -55,7 +57,6 @@ import java.util.function.LongConsumer;
 
 /** Stages deduplication keys at their original Arrow WAL offsets under the tablet write lock. */
 final class KvDedupWriteProcessor implements AutoCloseable {
-    private static final BucketingFunction BUCKETING_FUNCTION = BucketingFunction.of(null);
     private static final byte[] PLAIN_PRESENCE_MARKER = new byte[] {1};
 
     private final TableBucket tableBucket;
@@ -69,6 +70,7 @@ final class KvDedupWriteProcessor implements AutoCloseable {
     @Nullable private LogRecordReadContext readContext;
     private KeyEncoder keyEncoder;
     private KeyEncoder bucketKeyEncoder;
+    private BucketingFunction bucketingFunction;
     @Nullable private RowPartitionGetter partitionGetter;
 
     KvDedupWriteProcessor(
@@ -127,11 +129,16 @@ final class KvDedupWriteProcessor implements AutoCloseable {
         if (readContext == null || schemaId != tableInfo.getSchemaId()) {
             close();
             RowType rowType = tableInfo.getRowType();
-            keyEncoder = KeyEncoder.ofDedupKeyEncoder(rowType, tableInfo.getPhysicalDedupKeys());
+            DataLakeFormat lakeFormat = tableInfo.getTableConfig().getDataLakeFormat().orElse(null);
+            bucketingFunction = BucketingFunction.of(lakeFormat);
+            keyEncoder =
+                    CompactedKeyEncoder.createKeyEncoder(rowType, tableInfo.getPhysicalDedupKeys());
             bucketKeyEncoder =
-                    tableInfo.isDefaultBucketKey()
+                    (lakeFormat == null || lakeFormat == DataLakeFormat.LANCE)
+                                    && tableInfo.isDefaultBucketKey()
                             ? keyEncoder
-                            : KeyEncoder.ofDedupKeyEncoder(rowType, tableInfo.getBucketKeys());
+                            : KeyEncoder.ofBucketKeyEncoder(
+                                    rowType, tableInfo.getBucketKeys(), lakeFormat);
             partitionGetter =
                     tableInfo.isPartitioned()
                             ? new RowPartitionGetter(rowType, tableInfo.getPartitionKeys())
@@ -167,7 +174,7 @@ final class KvDedupWriteProcessor implements AutoCloseable {
                     throw new InvalidTableException("ProduceLog row does not match its partition.");
                 }
                 byte[] bucketKey = encodeKey(bucketKeyEncoder, row);
-                if (BUCKETING_FUNCTION.bucketing(bucketKey, bucketCount)
+                if (bucketingFunction.bucketing(bucketKey, bucketCount)
                         != tableBucket.getBucket()) {
                     throw new InvalidTableException("ProduceLog row does not match its bucket.");
                 }

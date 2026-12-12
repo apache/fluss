@@ -154,22 +154,15 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
         tEnv.executeSql(
                 "create table "
                         + table
-                        + " (id int, payload string) with "
+                        + " (id int not null, payload string) with "
                         + "('bucket.num' = '1', 'table.dedup.keys' = 'id')");
-        tEnv.executeSql(
-                        "insert into "
-                                + table
-                                + " values (cast(null as int), 'first'), (2, 'second')")
+        tEnv.executeSql("insert into " + table + " values (1, 'first'), (2, 'second')").await();
+        tEnv.executeSql("insert into " + table + " values (1, 'replacement'), (3, 'third')")
                 .await();
-        tEnv.executeSql(
-                        "insert into "
-                                + table
-                                + " values (cast(null as int), 'replacement'), (3, 'third')")
-                .await();
-        tEnv.executeSql("insert into " + table + " values (cast(null as int), 'ignored')").await();
+        tEnv.executeSql("insert into " + table + " values (1, 'ignored')").await();
         assertResultsIgnoreOrder(
                 tEnv.executeSql("select * from " + table).collect(),
-                Arrays.asList("+I[null, first]", "+I[2, second]", "+I[3, third]"),
+                Arrays.asList("+I[1, first]", "+I[2, second]", "+I[3, third]"),
                 true);
         assertResultsIgnoreOrder(
                 tBatchEnv.executeSql("select count(*) from " + table).collect(),

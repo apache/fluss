@@ -43,6 +43,7 @@ import org.apache.fluss.types.DataTypes;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -396,9 +397,91 @@ class TableDescriptorValidationTest {
                 .hasMessageContaining(option);
     }
 
+    @ParameterizedTest
+    @EnumSource(
+            value = DataLakeFormat.class,
+            names = {"PAIMON", "ICEBERG", "LANCE"})
+    void testDedupSupportsLakeStorage(DataLakeFormat format) {
+        TableDescriptor descriptor =
+                dedupDescriptor()
+                        .property(ConfigOptions.TABLE_DATALAKE_FORMAT, format)
+                        .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
+                        .build();
+        assertThatCode(() -> validate(descriptor, format)).doesNotThrowAnyException();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testDedupRejectsHudi(boolean enabled) {
+        TableDescriptor descriptor =
+                dedupDescriptor()
+                        .property(ConfigOptions.TABLE_DATALAKE_FORMAT, DataLakeFormat.HUDI)
+                        .property(ConfigOptions.TABLE_DATALAKE_ENABLED, enabled)
+                        .build();
+        assertThatThrownBy(() -> validate(descriptor, DataLakeFormat.HUDI))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessage("Deduplicating log tables do not support Hudi lake storage.");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"id, flag", "flag"})
+    void testDedupRejectsUnsupportedIcebergBucketKeys(String dedupKeys) {
+        TableDescriptor descriptor =
+                dedupDescriptor()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.BIGINT().copy(false))
+                                        .column("flag", DataTypes.BOOLEAN().copy(false))
+                                        .build())
+                        .property(ConfigOptions.TABLE_DEDUP_KEYS, dedupKeys)
+                        .property(ConfigOptions.TABLE_DATALAKE_FORMAT, DataLakeFormat.ICEBERG)
+                        .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
+                        .build();
+        assertThatThrownBy(() -> validate(descriptor, DataLakeFormat.ICEBERG))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining(
+                        "require a single bucket key column supported by the Iceberg bucket transform");
+    }
+
+    @Test
+    void testDedupRejectsHistoricalPartitions() {
+        TableDescriptor descriptor =
+                dedupDescriptor()
+                        .property(ConfigOptions.TABLE_DATALAKE_FORMAT, DataLakeFormat.PAIMON)
+                        .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
+                        .property(ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED, true)
+                        .build();
+        assertThatThrownBy(() -> validate(descriptor, DataLakeFormat.PAIMON))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("do not support historical partitions");
+    }
+
+    @Test
+    void testDedupCanEnablePaimonLakeStorage() {
+        TableDescriptor descriptor =
+                dedupDescriptor()
+                        .property(ConfigOptions.TABLE_DATALAKE_FORMAT, DataLakeFormat.PAIMON)
+                        .build();
+        TableInfo table =
+                TableInfo.of(TablePath.of("db", "events"), 1L, 1, descriptor, null, 0L, 0L);
+        assertThatCode(
+                        () -> {
+                            TableDescriptorValidation.validateAlterTableProperties(
+                                    table,
+                                    Collections.singleton(
+                                            ConfigOptions.TABLE_DATALAKE_ENABLED.key()));
+                            validate(
+                                    TableDescriptor.builder(table.toTableDescriptor())
+                                            .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
+                                            .build(),
+                                    DataLakeFormat.PAIMON);
+                        })
+                .doesNotThrowAnyException();
+    }
+
     private static TableDescriptor.Builder dedupDescriptor() {
         return TableDescriptor.builder()
-                .schema(Schema.newBuilder().column("id", DataTypes.BIGINT()).build())
+                .schema(Schema.newBuilder().column("id", DataTypes.BIGINT().copy(false)).build())
                 .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
                 .distributedBy(4)
                 .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 3);

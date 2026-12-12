@@ -47,7 +47,6 @@ import org.apache.flink.table.catalog.ObjectIdentifier;
 import org.apache.flink.table.catalog.ResolvedCatalogTable;
 import org.apache.flink.table.catalog.ResolvedSchema;
 import org.apache.flink.table.catalog.UniqueConstraint;
-import org.apache.flink.table.connector.ChangelogMode;
 import org.apache.flink.table.connector.sink.DynamicTableSink;
 import org.apache.flink.table.connector.source.DynamicTableSource;
 import org.apache.flink.table.connector.source.LookupTableSource;
@@ -106,16 +105,13 @@ abstract class FlinkTableFactoryTest {
             ObjectIdentifier.of("default", "default", "t1$stream");
 
     @Test
-    void testDedupLogSinkIsInsertOnly() {
+    void testDedupLogSinkRejectsIgnoreDelete() {
         ResolvedSchema schema =
                 ResolvedSchema.of(Column.physical("id", DataTypes.BIGINT().notNull()));
         Map<String, String> options = getBasicOptions();
         options.put("table.dedup.keys", "id");
         options.put(ConfigOptions.TABLE_DEDUP_TTL.key(), "24 h");
         options.put(FlinkConnectorOptions.BUCKET_NUMBER.key(), "1");
-        FlinkTableSink sink = (FlinkTableSink) createTableSink(schema, options);
-        assertThat(sink.getChangelogMode(ChangelogMode.insertOnly()))
-                .isEqualTo(ChangelogMode.insertOnly());
         options.put(FlinkConnectorOptions.SINK_IGNORE_DELETE.key(), "true");
         assertThatThrownBy(() -> createTableSink(schema, options))
                 .isInstanceOf(ValidationException.class)

@@ -216,6 +216,7 @@ import org.apache.fluss.server.metadata.CoordinatorMetadataProvider;
 import org.apache.fluss.server.metadata.ServerInfo;
 import org.apache.fluss.server.metadata.SystemTables;
 import org.apache.fluss.server.utils.ServerRpcMessageUtils;
+import org.apache.fluss.server.utils.TableDescriptorValidation;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.ZooKeeperClient.TableBucketAndManifest;
 import org.apache.fluss.server.zk.data.BucketAssignment;
@@ -1283,15 +1284,18 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         // consumer-offset table must retain standard Fluss KV bucketing so that
         // ConsumerGroupManager
         // owner routing remains consistent with the bucket assignment of offset records.
+        boolean dataLakeEnabled = isDataLakeEnabled(newDescriptor);
         if (dataLakeFormat != null
                 && !SystemTables.isSystemTable(tablePath)
-                && !newDescriptor.hasDedupKeys()
+                && (!newDescriptor.hasDedupKeys()
+                        || dataLakeEnabled
+                        || TableDescriptorValidation.isDedupLakeFormatCompatible(
+                                newDescriptor, dataLakeFormat))
                 && !properties.containsKey(ConfigOptions.TABLE_DATALAKE_FORMAT.key())) {
             newDescriptor = newDescriptor.withDataLakeFormat(dataLakeFormat);
         }
 
         // lake table can only be enabled when the cluster configures datalake format
-        boolean dataLakeEnabled = isDataLakeEnabled(tableDescriptor);
         if (dataLakeEnabled && !clusterDataLakeTableEnabled) {
             throw new InvalidTableException(
                     String.format(

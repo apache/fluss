@@ -56,8 +56,7 @@ class BucketBalanceChannelComputerTest {
                         Collections.singletonList("a"),
                         null,
                         numBucket,
-                        serializationSchema,
-                        false);
+                        serializationSchema);
 
         // Same bucket key always routes to the same channel
         for (int numChannel = 1; numChannel <= 10; numChannel++) {
@@ -92,8 +91,7 @@ class BucketBalanceChannelComputerTest {
                         Collections.singletonList("a"),
                         null,
                         numBucket,
-                        serializationSchema,
-                        false);
+                        serializationSchema);
         channelComputer.setup(numChannels);
 
         Set<Integer> usedChannels = new HashSet<>();
@@ -119,8 +117,7 @@ class BucketBalanceChannelComputerTest {
                         Collections.singletonList("a"),
                         null,
                         numBucket,
-                        serializationSchema,
-                        false);
+                        serializationSchema);
         channelComputer.setup(numChannels);
 
         Map<Integer, Integer> channelCounts = new HashMap<>();
@@ -152,8 +149,7 @@ class BucketBalanceChannelComputerTest {
                         Collections.singletonList("a"),
                         null,
                         numBucket,
-                        serializationSchema,
-                        false);
+                        serializationSchema);
         channelComputer.setup(numChannels);
 
         // When numBucket % numChannels == 0, should behave like BUCKET mode
@@ -175,8 +171,7 @@ class BucketBalanceChannelComputerTest {
                         Collections.singletonList("a"),
                         null,
                         numBucket,
-                        serializationSchema,
-                        false);
+                        serializationSchema);
         channelComputer.setup(numChannels);
 
         Set<Integer> usedChannels = new HashSet<>();

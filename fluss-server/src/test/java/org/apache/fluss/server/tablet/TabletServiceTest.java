@@ -444,7 +444,7 @@ class TabletServiceTest extends ReplicaTestBase {
     @Test
     void testDedupLogTableReadVersionGates() throws Exception {
         TablePath path = TablePath.of("test_db", "dedup_read_versions");
-        Schema schema = Schema.newBuilder().column("id", DataTypes.INT()).build();
+        Schema schema = Schema.newBuilder().column("id", DataTypes.INT().copy(false)).build();
         long tableId = 150008L;
         int followerId = TABLET_SERVER_ID + 1;
         makeDedupLeader(path, schema, tableId, Arrays.asList(TABLET_SERVER_ID, followerId));
@@ -504,7 +504,7 @@ class TabletServiceTest extends ReplicaTestBase {
         long tableId = 150009L;
         Schema schema =
                 Schema.newBuilder()
-                        .column("id", DataTypes.INT())
+                        .column("id", DataTypes.INT().copy(false))
                         .column("payload", DataTypes.STRING())
                         .build();
         makeDedupLeader(

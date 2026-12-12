@@ -121,7 +121,10 @@ class DedupRetentionAndTtlITCase {
                 createDedupTable(
                         path,
                         TableDescriptor.builder()
-                                .schema(Schema.newBuilder().column("id", DataTypes.INT()).build())
+                                .schema(
+                                        Schema.newBuilder()
+                                                .column("id", DataTypes.INT().copy(false))
+                                                .build())
                                 .property(ConfigOptions.TABLE_LOG_TTL, Duration.ofHours(1))
                                 .property(ConfigOptions.TABLE_LOG_LOCAL_TTL, Duration.ofMillis(1)));
         CLUSTER.waitUntilAllReplicaReady(bucket);
@@ -178,7 +181,7 @@ class DedupRetentionAndTtlITCase {
                         TableDescriptor.builder()
                                 .schema(
                                         Schema.newBuilder()
-                                                .column("id", DataTypes.INT())
+                                                .column("id", DataTypes.INT().copy(false))
                                                 .column("payload", DataTypes.STRING())
                                                 .build())
                                 .property(ConfigOptions.TABLE_LOG_TTL, Duration.ofSeconds(1))
@@ -305,7 +308,7 @@ class DedupRetentionAndTtlITCase {
                         TableDescriptor.builder()
                                 .schema(
                                         Schema.newBuilder()
-                                                .column("id", DataTypes.STRING())
+                                                .column("id", DataTypes.STRING().copy(false))
                                                 .column("payload", DataTypes.STRING())
                                                 .build())
                                 .property(ConfigOptions.TABLE_DEDUP_TTL, Duration.ofHours(1)));

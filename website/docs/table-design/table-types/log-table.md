@@ -42,9 +42,7 @@ CREATE TABLE events (
 );
 ```
 
-Deduplication keys must contain physical columns, which may be nullable. Nulls
-in the same key position compare equal for deduplication and are distinct from
-non-null values. A table cannot define both
+Deduplication key columns must be physical columns declared `NOT NULL`. A table cannot define both
 a primary key and a deduplication key. The default bucket key consists of the
 deduplication columns excluding partition columns; an explicit bucket key must be
 a nonempty subset of those columns.
@@ -84,7 +82,8 @@ TableDescriptor descriptor = TableDescriptor.builder()
 - Deduplication requires `ARROW` log format and a cluster that supports deduplicating tables. Readers require `FETCH_LOG` v2.
 - Flink writes are insert-only. A successful append may filter every row and still advance the log offset and writer sequence.
 - The deduplication key cannot change after creation. Local log cleanup retains the WAL needed to recover from the latest completed KV snapshot.
-- Updates, deletes, keyed lookups, full-row KV snapshots, lake tiering, historical writes, and `pollRecordBatch` are unsupported.
+- Remote log tiering is supported. Lake tiering, `$lake` reads, and union reads are supported for Paimon, Iceberg, and Lance. Iceberg requires a single bucket key column whose type is supported by the Iceberg bucket transform. Hudi and historical partitions are not supported for deduplicating log tables.
+- Updates, deletes, keyed lookups, full-row KV snapshots, and `pollRecordBatch` are unsupported.
 - Use `LogScanner` instead of Java limit batch scans. Flink applies `LIMIT` and counts retained rows using regular log scans; exact row-count metadata is unavailable.
 
 ## Bucket Assigning

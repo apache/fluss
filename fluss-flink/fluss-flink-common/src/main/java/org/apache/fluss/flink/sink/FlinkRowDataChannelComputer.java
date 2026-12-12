@@ -48,7 +48,6 @@ public class FlinkRowDataChannelComputer<InputT> implements ChannelComputer<Inpu
     private final List<String> bucketKeys;
     private final List<String> partitionKeys;
     private final FlussSerializationSchema<InputT> serializationSchema;
-    private final boolean nullableBucketKey;
 
     private transient int numChannels;
     private transient BucketingFunction bucketingFunction;
@@ -62,23 +61,20 @@ public class FlinkRowDataChannelComputer<InputT> implements ChannelComputer<Inpu
             List<String> partitionKeys,
             @Nullable DataLakeFormat lakeFormat,
             int numBucket,
-            FlussSerializationSchema<InputT> serializationSchema,
-            boolean nullableBucketKey) {
+            FlussSerializationSchema<InputT> serializationSchema) {
         this.flussRowType = flussRowType;
         this.bucketKeys = bucketKeys;
         this.partitionKeys = partitionKeys;
         this.lakeFormat = lakeFormat;
         this.numBucket = numBucket;
         this.serializationSchema = serializationSchema;
-        this.nullableBucketKey = nullableBucketKey;
     }
 
     @Override
     public void setup(int numChannels) {
         this.numChannels = numChannels;
         this.bucketingFunction = BucketingFunction.of(lakeFormat);
-        this.bucketKeyEncoder =
-                createBucketKeyEncoder(flussRowType, bucketKeys, lakeFormat, nullableBucketKey);
+        this.bucketKeyEncoder = KeyEncoder.ofBucketKeyEncoder(flussRowType, bucketKeys, lakeFormat);
         if (partitionKeys.isEmpty()) {
             this.partitionGetter = null;
         } else {
@@ -97,17 +93,6 @@ public class FlinkRowDataChannelComputer<InputT> implements ChannelComputer<Inpu
         } catch (Exception e) {
             throw new FlussRuntimeException(e);
         }
-    }
-
-    /** Creates the bucket key encoder for the table's key semantics. */
-    public static KeyEncoder createBucketKeyEncoder(
-            RowType rowType,
-            List<String> bucketKeys,
-            @Nullable DataLakeFormat lakeFormat,
-            boolean nullableBucketKey) {
-        return nullableBucketKey
-                ? KeyEncoder.ofDedupKeyEncoder(rowType, bucketKeys)
-                : KeyEncoder.ofBucketKeyEncoder(rowType, bucketKeys, lakeFormat);
     }
 
     @Override

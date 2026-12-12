@@ -17,16 +17,20 @@
 
 package org.apache.fluss.lake.lance.tiering;
 
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.lance.LanceConfig;
 import org.apache.fluss.lake.lance.testutils.FlinkLanceTieringTestBase;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.GenericArray;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.server.zk.data.lake.LakeTable;
+import org.apache.fluss.types.DataTypes;
 
 import com.lancedb.lance.Dataset;
 import com.lancedb.lance.ReadOptions;
@@ -39,6 +43,7 @@ import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Map;
@@ -61,6 +66,46 @@ class LanceTieringITCase extends FlinkLanceTieringTestBase {
         execEnv.setParallelism(2);
         execEnv.enableCheckpointing(1000);
         lanceConf = Configuration.fromMap(getLanceCatalogConf());
+    }
+
+    @Test
+    void testTieringDedupLogTable() throws Exception {
+        TablePath path = TablePath.of(DEFAULT_DB, "dedup_tiering");
+        long tableId =
+                createTable(
+                        path,
+                        TableDescriptor.builder()
+                                .schema(
+                                        Schema.newBuilder()
+                                                .column("id", DataTypes.INT().copy(false))
+                                                .column("category", DataTypes.STRING().copy(false))
+                                                .build())
+                                .distributedBy(1)
+                                .property(ConfigOptions.TABLE_DEDUP_KEYS, "id, category")
+                                .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
+                                .property(
+                                        ConfigOptions.TABLE_DATALAKE_FRESHNESS,
+                                        Duration.ofMillis(500))
+                                .build());
+        TableBucket bucket = new TableBucket(tableId, 0);
+        writeRows(path, Collections.singletonList(row(1, "a")), true);
+        writeRows(path, Arrays.asList(row(1, "a"), row(1, "b")), true);
+        writeRows(path, Arrays.asList(row(1, "a"), row(1, "b")), true);
+        long endOffset = getLeaderReplica(bucket).getLogTablet().localLogEndOffset();
+        assertThat(endOffset).isGreaterThanOrEqualTo(4L);
+        JobClient job = buildTieringJob(execEnv);
+        try {
+            assertReplicaStatus(bucket, endOffset);
+            LanceConfig config =
+                    LanceConfig.from(
+                            lanceConf.toMap(),
+                            Collections.emptyMap(),
+                            path.getDatabaseName(),
+                            path.getTableName());
+            checkDataInLance(config, "id\tcategory\n1\ta\n1\tb\n");
+        } finally {
+            job.cancel().get();
+        }
     }
 
     @Test

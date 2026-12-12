@@ -34,6 +34,7 @@ import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.RowPartitionGetter;
+import org.apache.fluss.row.encode.CompactedKeyEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvNamespace;
@@ -430,7 +431,7 @@ public class KvRecoverHelper {
 
         keyEncoder =
                 isDedup
-                        ? KeyEncoder.ofDedupKeyEncoder(
+                        ? CompactedKeyEncoder.createKeyEncoder(
                                 tableInfo.getRowType(), tableInfo.getPhysicalDedupKeys())
                         : KeyEncoder.ofPrimaryKeyEncoder(
                                 currentRowType,

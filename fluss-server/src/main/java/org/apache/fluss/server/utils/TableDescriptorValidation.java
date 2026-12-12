@@ -134,11 +134,10 @@ public class TableDescriptorValidation {
         }
 
         if (tableDescriptor.hasDedupKeys()) {
-            if (tableConf.get(ConfigOptions.TABLE_DATALAKE_ENABLED)
-                    || Boolean.TRUE.equals(
-                            tableConf.get(ConfigOptions.TABLE_KV_STANDBY_REPLICA_ENABLED))) {
+            if (Boolean.TRUE.equals(
+                    tableConf.get(ConfigOptions.TABLE_KV_STANDBY_REPLICA_ENABLED))) {
                 throw new InvalidTableException(
-                        "Deduplicating log tables do not support lake storage or standby KV replicas.");
+                        "Deduplicating log tables do not support standby KV replicas.");
             }
             checkKeyColumnTypes(
                     schema.getRowType(), tableDescriptor.getDedupKeys(), "Deduplication key");
@@ -147,6 +146,7 @@ public class TableDescriptorValidation {
 
         // check distribution
         checkDistribution(tableDescriptor, maxBucketNum);
+        checkDedupLakeFormat(tableDescriptor, tableConf, clusterDataLakeFormat);
         checkPrimaryKey(tableDescriptor);
         // check individual options
         checkReplicationFactor(tableConf);
@@ -210,10 +210,75 @@ public class TableDescriptorValidation {
         }
     }
 
+    /** Returns whether the dedup table's bucket keys can use the given lake format. */
+    public static boolean isDedupLakeFormatCompatible(
+            TableDescriptor tableDescriptor, DataLakeFormat lakeFormat) {
+        switch (lakeFormat) {
+            case PAIMON:
+            case LANCE:
+                return true;
+            case ICEBERG:
+                List<String> bucketKeys = tableDescriptor.getBucketKeys();
+                if (bucketKeys.size() != 1) {
+                    return false;
+                }
+                switch (tableDescriptor
+                        .getSchema()
+                        .getColumn(bucketKeys.get(0))
+                        .getDataType()
+                        .getTypeRoot()) {
+                    case INTEGER:
+                    case BIGINT:
+                    case DATE:
+                    case TIME_WITHOUT_TIME_ZONE:
+                    case TIMESTAMP_WITHOUT_TIME_ZONE:
+                    case DECIMAL:
+                    case STRING:
+                    case CHAR:
+                    case BINARY:
+                    case BYTES:
+                        return true;
+                    default:
+                        return false;
+                }
+            default:
+                return false;
+        }
+    }
+
+    private static void checkDedupLakeFormat(
+            TableDescriptor tableDescriptor,
+            Configuration tableConf,
+            @Nullable DataLakeFormat clusterDataLakeFormat) {
+        if (!tableDescriptor.hasDedupKeys()) {
+            return;
+        }
+        DataLakeFormat lakeFormat =
+                tableConf
+                        .getOptional(ConfigOptions.TABLE_DATALAKE_FORMAT)
+                        .orElse(
+                                tableConf.get(ConfigOptions.TABLE_DATALAKE_ENABLED)
+                                        ? clusterDataLakeFormat
+                                        : null);
+        if (lakeFormat == null || isDedupLakeFormatCompatible(tableDescriptor, lakeFormat)) {
+            return;
+        }
+        if (lakeFormat == DataLakeFormat.HUDI) {
+            throw new InvalidTableException(
+                    "Deduplicating log tables do not support Hudi lake storage.");
+        }
+        throw new InvalidTableException(
+                "Deduplicating log tables using Iceberg require a single bucket key column supported by the Iceberg bucket transform.");
+    }
+
     private static void checkHistoricalPartition(
             TableDescriptor tableDescriptor, Configuration tableConf) {
         if (!tableConf.get(ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED)) {
             return;
+        }
+        if (tableDescriptor.hasDedupKeys()) {
+            throw new InvalidTableException(
+                    "Deduplicating log tables do not support historical partitions.");
         }
 
         List<String> unmetRequirements = new ArrayList<>();
@@ -309,11 +374,6 @@ public class TableDescriptorValidation {
 
     public static void validateAlterTableProperties(
             TableInfo currentTable, Set<String> tableKeysToChange) {
-        if (currentTable.hasDedupKeys()
-                && tableKeysToChange.stream().anyMatch(key -> key.startsWith("table.datalake."))) {
-            throw new InvalidAlterTableException(
-                    "Lake storage is not supported for deduplicating log tables.");
-        }
         TableConfig currentConfig = currentTable.getTableConfig();
 
         List<String> unsupportedKeys =

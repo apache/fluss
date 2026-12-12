@@ -50,7 +50,7 @@ import org.apache.fluss.record.TestData;
 import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.GenericRow;
-import org.apache.fluss.row.compacted.NullableCompactedKeyEncoder;
+import org.apache.fluss.row.encode.CompactedKeyEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.ValueEncoder;
 import org.apache.fluss.server.kv.historical.HistoricalKvKeyEncoder;
@@ -215,14 +215,14 @@ final class KvManagerTest {
     void testRecoverDedupArrowWal(boolean partitionedAndEvolved) throws Exception {
         Schema.Builder schemaBuilder = Schema.newBuilder();
         if (partitionedAndEvolved) {
-            schemaBuilder.column("pt", DataTypes.STRING());
+            schemaBuilder.column("pt", DataTypes.STRING().copy(false));
         }
         Schema sourceSchema =
                 schemaBuilder
                         .column(
                                 "payload",
                                 partitionedAndEvolved ? DataTypes.STRING() : DataTypes.VARIANT())
-                        .column("key_id", DataTypes.INT())
+                        .column("key_id", DataTypes.INT().copy(false))
                         .build();
         Schema targetSchema =
                 partitionedAndEvolved
@@ -275,7 +275,7 @@ final class KvManagerTest {
         Object[] row =
                 partitionedAndEvolved
                         ? new Object[] {partitionName, "payload", 42}
-                        : new Object[] {payload, null};
+                        : new Object[] {payload, 42};
         Object[] skippedRow = row.clone();
         skippedRow[skippedRow.length - 1] = 43;
         MemoryLogRecords batch =
@@ -314,7 +314,7 @@ final class KvManagerTest {
         }
 
         KeyEncoder keyEncoder =
-                new NullableCompactedKeyEncoder(
+                CompactedKeyEncoder.createKeyEncoder(
                         targetSchema.getRowType(), table.getPhysicalDedupKeys());
         GenericRow targetRow =
                 partitionedAndEvolved
@@ -323,7 +323,7 @@ final class KvManagerTest {
                                 BinaryString.fromString("payload"),
                                 42,
                                 null)
-                        : GenericRow.of(payload, null);
+                        : GenericRow.of(payload, 42);
         assertThat(tablet.getRocksDBKv().get(keyEncoder.encodeKey(targetRow))).isNotNull();
         targetRow.setField(partitionedAndEvolved ? 2 : 1, 43);
         assertThat(tablet.getRocksDBKv().get(keyEncoder.encodeKey(targetRow))).isNull();
@@ -333,7 +333,7 @@ final class KvManagerTest {
     void testDedupAppendGuards() throws Exception {
         TablePath path = TablePath.of("db1", "dedup_append_guards");
         PhysicalTablePath physical = PhysicalTablePath.of(path);
-        Schema schema = Schema.newBuilder().column("id", DataTypes.INT()).build();
+        Schema schema = Schema.newBuilder().column("id", DataTypes.INT().copy(false)).build();
         TableBucket bucket = new TableBucket(15004L, 0);
         TableInfo table =
                 TableInfo.of(

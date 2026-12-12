@@ -53,8 +53,7 @@ class FlinkRowDataChannelComputerTest {
                         Collections.emptyList(),
                         null,
                         10,
-                        serializationSchema,
-                        false);
+                        serializationSchema);
 
         for (int numChannel = 1; numChannel <= 10; numChannel++) {
             channelComputer.setup(numChannel);
@@ -84,8 +83,7 @@ class FlinkRowDataChannelComputerTest {
                         Collections.singletonList("b"),
                         null,
                         10,
-                        serializationSchema,
-                        false);
+                        serializationSchema);
 
         for (int numChannel = 1; numChannel <= 10; numChannel++) {
             channelComputer.setup(numChannel);

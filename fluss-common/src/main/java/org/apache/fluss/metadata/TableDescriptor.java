@@ -39,6 +39,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static java.util.Collections.unmodifiableMap;
@@ -103,14 +104,19 @@ public final class TableDescriptor implements Serializable {
                 !(schema.getPrimaryKey().isPresent() && !dedupKeys.isEmpty()),
                 "Primary key and deduplication keys cannot be combined on the same table.");
 
-        Set<String> columnNames =
+        Map<String, Schema.Column> columnsByName =
                 schema.getColumns().stream()
-                        .map(Schema.Column::getName)
-                        .collect(Collectors.toSet());
+                        .collect(Collectors.toMap(Schema.Column::getName, Function.identity()));
+        Set<String> columnNames = columnsByName.keySet();
         for (String column : dedupKeys) {
+            Schema.Column schemaColumn = columnsByName.get(column);
             checkArgument(
-                    columnNames.contains(column),
+                    schemaColumn != null,
                     "Deduplication key column '%s' does not exist in the schema.",
+                    column);
+            checkArgument(
+                    !schemaColumn.getDataType().isNullable(),
+                    "Deduplication key column '%s' must be NOT NULL.",
                     column);
         }
         this.tableDistribution =

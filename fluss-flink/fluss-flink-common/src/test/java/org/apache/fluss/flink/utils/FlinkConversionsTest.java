@@ -81,7 +81,7 @@ public class FlinkConversionsTest {
         options.put(ConfigOptions.TABLE_DEDUP_KEYS.key(), "id");
         options.put(ConfigOptions.TABLE_DEDUP_TTL.key(), "24 h");
         org.apache.flink.table.types.DataType idType =
-                org.apache.flink.table.api.DataTypes.BIGINT();
+                org.apache.flink.table.api.DataTypes.BIGINT().notNull();
         ResolvedSchema schema = ResolvedSchema.of(Column.physical("id", idType));
         CatalogTable catalog =
                 CatalogTable.of(
@@ -98,7 +98,7 @@ public class FlinkConversionsTest {
         assertThat(descriptor.getCustomProperties())
                 .doesNotContainKeys(
                         ConfigOptions.TABLE_DEDUP_KEYS.key(), ConfigOptions.TABLE_DEDUP_TTL.key());
-        assertThat(descriptor.getSchema().getColumn("id").getDataType().isNullable()).isTrue();
+        assertThat(descriptor.getSchema().getColumn("id").getDataType().isNullable()).isFalse();
         CatalogTable restored =
                 (CatalogTable)
                         FlinkConversions.toFlinkTable(
@@ -113,6 +113,13 @@ public class FlinkConversionsTest {
         assertThat(restored.getOptions()).containsAllEntriesOf(options);
         assertThat(new TestSchemaResolver().resolve(restored.getUnresolvedSchema()).getPrimaryKey())
                 .isEmpty();
+        ResolvedSchema nullable = ResolvedSchema.of(Column.physical("id", idType.nullable()));
+        assertThatThrownBy(
+                        () ->
+                                FlinkConversions.toFlussTable(
+                                        new ResolvedCatalogTable(catalog, nullable)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Deduplication key column 'id' must be NOT NULL.");
         ResolvedSchema computed =
                 ResolvedSchema.of(
                         Column.physical("source_id", idType),

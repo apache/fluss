@@ -433,7 +433,7 @@ class TableDescriptorTest {
     }
 
     @Test
-    void testDescriptorRoundTripPreservesNullableDedupKeysWithoutPrimaryKey() throws Exception {
+    void testDescriptorRoundTripPreservesDedupKeysWithoutPrimaryKey() throws Exception {
         TableDescriptor descriptor = dedupTable("tenant, id").build();
         TableDescriptor restored = TableDescriptor.fromJsonBytes(descriptor.toJsonBytes());
 
@@ -447,12 +447,15 @@ class TableDescriptorTest {
         assertThat(restored.hasPrimaryKey()).isFalse();
         assertThat(restored.hasDedupKeys()).isTrue();
         assertThat(restored.getDedupKeys()).containsExactly("tenant", "id");
-        assertThat(restored.getSchema().getColumn("id").getDataType().isNullable()).isTrue();
+        assertThat(restored.getSchema().getColumn("id").getDataType().isNullable()).isFalse();
         assertThat(restored.getSchema().getColumn("tenant").getDataType().isNullable()).isFalse();
     }
 
     @Test
     void testRejectsInvalidDedupKeys() {
+        assertThatThrownBy(() -> dedupTable("payload").build())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Deduplication key column 'payload' must be NOT NULL.");
         assertThatThrownBy(() -> dedupTable("missing").build())
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("missing");
@@ -520,9 +523,9 @@ class TableDescriptorTest {
 
     private static Schema.Builder schemaBuilder() {
         return Schema.newBuilder()
-                .column("dt", DataTypes.STRING())
+                .column("dt", DataTypes.STRING().copy(false))
                 .column("tenant", DataTypes.STRING().copy(false))
-                .column("id", DataTypes.BIGINT())
+                .column("id", DataTypes.BIGINT().copy(false))
                 .column("payload", DataTypes.STRING());
     }
 }
