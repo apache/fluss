@@ -18,6 +18,7 @@
 package org.apache.fluss.server.coordinator;
 
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.FencedTieringEpochException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.lake.committer.TieringStats;
@@ -25,7 +26,12 @@ import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.metrics.Metric;
+import org.apache.fluss.metrics.groups.AbstractMetricGroup;
+import org.apache.fluss.metrics.registry.NOPMetricRegistry;
 import org.apache.fluss.server.entity.LakeTieringTableInfo;
+import org.apache.fluss.server.metrics.group.CoordinatorMetricGroup;
+import org.apache.fluss.server.metrics.group.LakeTieringMetricGroup;
 import org.apache.fluss.server.metrics.group.TestingMetricGroups;
 import org.apache.fluss.server.utils.timer.DefaultTimer;
 import org.apache.fluss.testutils.common.ManuallyTriggeredScheduledExecutorService;
@@ -40,6 +46,8 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import static org.apache.fluss.server.coordinator.LakeTableTieringManager.TIERING_SERVICE_TIMEOUT_MS;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitValue;
@@ -107,6 +115,61 @@ class LakeTableTieringManagerTest {
         // advance time to trigger the table tiering
         manualClock.advanceTime(Duration.ofSeconds(10));
         assertRequestTable(tableId1, tablePath1, 1);
+    }
+
+    @Test
+    void testDisableAndReenableClusterLakehouse() throws Exception {
+        TestingMetricRegistry metricRegistry = new TestingMetricRegistry();
+        CoordinatorMetricGroup coordinatorMetricGroup =
+                new CoordinatorMetricGroup(metricRegistry, "cluster1", "host", "0");
+        LakeTieringMetricGroup lakeTieringMetricGroup =
+                new LakeTieringMetricGroup(metricRegistry, coordinatorMetricGroup);
+        tableTieringManager =
+                new LakeTableTieringManager(
+                        new DefaultTimer("delay lake tiering", 1_000, 20, manualClock),
+                        lakeTieringServiceTimeoutChecker,
+                        manualClock,
+                        lakeTieringMetricGroup);
+
+        long tableId = 1L;
+        TablePath tablePath = TablePath.of("db", "table");
+        TableInfo tableInfo = createTableInfo(tableId, tablePath, Duration.ofSeconds(10));
+        tableTieringManager.initWithLakeTables(
+                Arrays.asList(
+                        Tuple2.of(
+                                tableInfo,
+                                manualClock.milliseconds() - Duration.ofSeconds(10).toMillis())));
+
+        assertThat(metricRegistry.tableMetrics).isNotEmpty();
+        assertRequestTable(tableId, tablePath, 1);
+
+        Configuration disabledConfig = new Configuration();
+        disabledConfig.set(ConfigOptions.DATALAKE_ENABLED, false);
+        tableTieringManager.reconfigure(disabledConfig);
+        assertThat(metricRegistry.tableMetrics).isEmpty();
+        assertThat(tableTieringManager.requestTable()).isNull();
+        assertThat(tableTieringManager.getRunningTablesCount()).isEqualTo(1);
+
+        long fileSize = 1024L;
+        long recordCount = 50L;
+        tableTieringManager.finishTableTiering(
+                tableId, 1, false, new TieringStats(fileSize, recordCount));
+        long lastSuccessTime = tableTieringManager.getTableLastSuccessTime(tableId);
+        assertThat(tableTieringManager.getLastTieringResultField(tableId, r -> r.fileSize))
+                .isEqualTo(fileSize);
+        assertThat(tableTieringManager.getLastTieringResultField(tableId, r -> r.recordCount))
+                .isEqualTo(recordCount);
+
+        Configuration enabledConfig = new Configuration();
+        enabledConfig.set(ConfigOptions.DATALAKE_ENABLED, true);
+        tableTieringManager.reconfigure(enabledConfig);
+        assertThat(metricRegistry.tableMetrics).isNotEmpty();
+        assertThat(tableTieringManager.getTableLastSuccessTime(tableId)).isEqualTo(lastSuccessTime);
+        assertThat(tableTieringManager.requestTable()).isNull();
+
+        manualClock.advanceTime(Duration.ofSeconds(10));
+        assertRequestTable(tableId, tablePath, 2);
+        tableTieringManager.close();
     }
 
     @Test
@@ -479,5 +542,23 @@ class LakeTableTieringManagerTest {
                         Duration.ofSeconds(10),
                         "Request tiering table timout");
         assertThat(table).isEqualTo(new LakeTieringTableInfo(tableId, tablePath, tieredEpoch));
+    }
+
+    private static class TestingMetricRegistry extends NOPMetricRegistry {
+        private final Set<String> tableMetrics = ConcurrentHashMap.newKeySet();
+
+        @Override
+        public void register(Metric metric, String metricName, AbstractMetricGroup group) {
+            if (group instanceof LakeTieringMetricGroup.TableMetricGroup) {
+                tableMetrics.add(metricName);
+            }
+        }
+
+        @Override
+        public void unregister(Metric metric, String metricName, AbstractMetricGroup group) {
+            if (group instanceof LakeTieringMetricGroup.TableMetricGroup) {
+                tableMetrics.remove(metricName);
+            }
+        }
     }
 }

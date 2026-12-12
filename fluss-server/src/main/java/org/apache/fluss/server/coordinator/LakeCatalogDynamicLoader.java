@@ -205,7 +205,8 @@ public class LakeCatalogDynamicLoader implements ServerReconfigurable, AutoClose
             }
         }
 
-        static boolean isClusterDataLakeTableEnabled(Configuration configuration) {
+        /** Returns whether the cluster configuration enables lakehouse storage. */
+        public static boolean isClusterDataLakeTableEnabled(Configuration configuration) {
             Optional<Boolean> explicitDataLakeEnabled = configuration.getOptional(DATALAKE_ENABLED);
             // if datalake.enabled not set, use datalake.format for legacy cluster behavior
             return explicitDataLakeEnabled.orElseGet(
