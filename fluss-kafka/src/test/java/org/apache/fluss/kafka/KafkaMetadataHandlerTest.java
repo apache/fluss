@@ -149,6 +149,31 @@ public class KafkaMetadataHandlerTest {
     }
 
     @Test
+    public void testPartitionedTablePublishesBucketCountWithoutPhysicalPartitions() {
+        TestingMetadataGatewayService service = new TestingMetadataGatewayService();
+        service.putTable("kafka.ingest", 125L, partitionedDescriptor(2));
+        MetadataRequest request = topicsRequest((short) 11, "kafka.ingest");
+        MetadataResponseTopic first =
+                handle(service, request, (short) 11).data().topics().find("kafka.ingest");
+        assertThat(first.errorCode()).isEqualTo(Errors.NONE.code());
+        assertThat(first.partitions())
+                .extracting(MetadataResponsePartition::partitionIndex)
+                .containsExactly(0, 1);
+        assertThat(first.partitions())
+                .allSatisfy(partition -> assertThat(partition.leaderId()).isIn(1, 2));
+
+        service.hasBrokers = false;
+        MetadataResponseTopic unavailable =
+                handle(service, request, (short) 11).data().topics().find("kafka.ingest");
+        assertThat(unavailable.partitions())
+                .hasSize(2)
+                .allSatisfy(
+                        partition ->
+                                assertThat(partition.errorCode())
+                                        .isEqualTo(Errors.LEADER_NOT_AVAILABLE.code()));
+    }
+
+    @Test
     public void testBackendTopicIdLookupUsesTheCacheReverseIndex() {
         TestingMetadataGatewayService service = new TestingMetadataGatewayService();
         GatewayKafkaMetadataBackend backend =
@@ -778,6 +803,15 @@ public class KafkaMetadataHandlerTest {
                 version);
     }
 
+    private static TableDescriptor partitionedDescriptor(int bucketCount) {
+        return TableDescriptor.builder()
+                .schema(Schema.newBuilder().column("dt", DataTypes.STRING()).build())
+                .partitionedBy("dt")
+                .distributedBy(bucketCount)
+                .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
+                .build();
+    }
+
     private static TableDescriptor defaultDescriptor() {
         return TableDescriptor.builder()
                 .schema(Schema.newBuilder().column("_kafka_value", DataTypes.BYTES()).build())
@@ -860,6 +894,7 @@ public class KafkaMetadataHandlerTest {
         private int[] topicIsr = new int[] {1, 2};
         private Integer topicBucketEpoch = 7;
         private boolean failMetadata;
+        private boolean hasBrokers = true;
 
         private TestingMetadataGatewayService() {
             putTable("kafka.topic", 123L);
@@ -895,12 +930,16 @@ public class KafkaMetadataHandlerTest {
             tables.forEach(
                     (name, id) -> {
                         List<BucketMetadata> buckets =
-                                bucketMetadata(
-                                        !"kafka.topic".equals(name) || topicLeaderAvailable,
-                                        "kafka.topic".equals(name) ? topicIsr : new int[] {1, 2},
-                                        "kafka.topic".equals(name)
-                                                ? topicBucketEpoch
-                                                : Integer.valueOf(7));
+                                descriptors.get(name).isPartitioned()
+                                        ? Collections.emptyList()
+                                        : bucketMetadata(
+                                                !"kafka.topic".equals(name) || topicLeaderAvailable,
+                                                "kafka.topic".equals(name)
+                                                        ? topicIsr
+                                                        : new int[] {1, 2},
+                                                "kafka.topic".equals(name)
+                                                        ? topicBucketEpoch
+                                                        : Integer.valueOf(7));
                         TablePath path =
                                 TablePath.of(
                                         name.substring(0, name.indexOf('.')),
@@ -929,7 +968,11 @@ public class KafkaMetadataHandlerTest {
             // A real cache with no MetadataManager proves this path needs no schema lookup.
             TabletServerMetadataCache cache = new TabletServerMetadataCache(null);
             cache.updateClusterMetadata(
-                    new ClusterMetadata(null, servers, metadata, Collections.emptyList()));
+                    new ClusterMetadata(
+                            null,
+                            hasBrokers ? servers : Collections.emptySet(),
+                            metadata,
+                            Collections.emptyList()));
             return cache.getMetadataView(
                     session.getListenerName(),
                     path -> {

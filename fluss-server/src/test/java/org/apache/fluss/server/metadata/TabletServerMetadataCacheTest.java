@@ -1354,6 +1354,7 @@ public class TabletServerMetadataCacheTest {
         MetadataView.Table original =
                 cache.getMetadataView("CLIENT", path -> true).getTable(DATA1_TABLE_ID).get();
         assertThat(original.isKafkaEnabled()).isTrue();
+        assertThat(cache.getKafkaPartitionedTableInfo(DATA1_TABLE_PATH)).isEmpty();
 
         // Removing the property replaces the flag with its default, but keeps the known table.
         properties.removeKey(ConfigOptions.TABLE_KAFKA_ENABLED.key());
@@ -1371,6 +1372,19 @@ public class TabletServerMetadataCacheTest {
         cache.updateTableMetadata(table);
         assertThat(cache.getMetadataView("CLIENT", path -> true).getTable(DATA1_TABLE_ID))
                 .hasValueSatisfying(current -> assertThat(current.isKafkaEnabled()).isFalse());
+    }
+
+    @Test
+    void testPartitionedWriteMetadataFollowsKafkaEnablement() {
+        partitionTableInfo.getProperties().set(ConfigOptions.TABLE_KAFKA_ENABLED, true);
+        updateMetadata(tableMetadataList, Collections.emptyList());
+        assertThat(serverMetadataCache.getKafkaPartitionedTableInfo(partitionedTablePath))
+                .contains(partitionTableInfo);
+
+        partitionTableInfo.getProperties().set(ConfigOptions.TABLE_KAFKA_ENABLED, false);
+        updateMetadata(tableMetadataList, Collections.emptyList());
+        assertThat(serverMetadataCache.getKafkaPartitionedTableInfo(partitionedTablePath))
+                .isEmpty();
     }
 
     @Test

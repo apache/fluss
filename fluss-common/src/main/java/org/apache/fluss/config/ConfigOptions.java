@@ -2666,9 +2666,13 @@ public class ConfigOptions {
             key("table.kafka.enabled")
                     .booleanType()
                     .defaultValue(false)
-                    .withDescription(
-                            "Whether to expose this table as a Kafka topic. Requires a non-partitioned "
-                                    + "log table using the Arrow log format.");
+                    .withDescription("Whether to expose this Arrow log table as a Kafka topic.");
+
+    /** Partition mappings use {@code table.kafka.partition.<column>.value}. */
+    public static final String TABLE_KAFKA_PARTITION_PREFIX = "table.kafka.partition.";
+
+    /** Suffix of the per-column Kafka partition mapping property. */
+    public static final String TABLE_KAFKA_PARTITION_VALUE_SUFFIX = ".value";
 
     public static final ConfigOption<KafkaValueConversionType> TABLE_KAFKA_CONVERT_VALUE_TYPE =
             key("table.kafka.convert.value.type")

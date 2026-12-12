@@ -74,7 +74,8 @@ public class FlussConfigUtils {
     }
 
     public static boolean isAlterableTableOption(String key) {
-        return ALTERABLE_TABLE_OPTIONS.contains(key);
+        return key.startsWith(ConfigOptions.TABLE_KAFKA_PARTITION_PREFIX)
+                || ALTERABLE_TABLE_OPTIONS.contains(key);
     }
 
     /**

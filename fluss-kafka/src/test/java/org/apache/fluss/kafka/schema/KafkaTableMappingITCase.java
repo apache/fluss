@@ -34,6 +34,7 @@ import org.apache.fluss.rpc.messages.AlterTableRequest;
 import org.apache.fluss.rpc.messages.GetTableInfoResponse;
 import org.apache.fluss.rpc.messages.PbAddColumn;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.utils.json.DataTypeJsonSerde;
@@ -81,6 +82,7 @@ class KafkaTableMappingITCase {
     public static final FlussClusterExtension CLUSTER =
             FlussClusterExtension.builder().setNumOfTabletServers(1).setClusterConf(CONFIG).build();
 
+    private final TestTableNames tableNames = new TestTableNames();
     private CoordinatorGateway gateway;
 
     @BeforeAll
@@ -414,6 +416,37 @@ class KafkaTableMappingITCase {
         assertThatThrownBy(() -> set(path, Collections.singletonMap("table.kafka.enabled", "true")))
                 .hasCauseInstanceOf(InvalidTableException.class);
         assertThat(stored(path)).isEqualTo(staged);
+    }
+
+    @Test
+    void testPerColumnMappingsCanBeAlteredIndependently() throws Exception {
+        TablePath path = tableNames.tablePath("ddl", "alter_partition_mappings");
+        String day = "table.kafka.partition.day.value";
+        String region = "table.kafka.partition.region.value";
+        createTable(
+                CLUSTER,
+                path,
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("event_region", DataTypes.STRING())
+                                        .column("day", DataTypes.BIGINT())
+                                        .column("region", DataTypes.STRING())
+                                        .build())
+                        .partitionedBy("day", "region")
+                        .distributedBy(1)
+                        .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
+                        .property(day, "metadata.timestamp")
+                        .build());
+
+        set(path, Collections.singletonMap(region, "event_region"));
+        assertThat(stored(path).getProperties())
+                .containsEntry(day, "metadata.timestamp")
+                .containsEntry(region, "event_region");
+        reset(path, day);
+        assertThat(stored(path).getProperties())
+                .doesNotContainKey(day)
+                .containsEntry(region, "event_region");
     }
 
     @ParameterizedTest

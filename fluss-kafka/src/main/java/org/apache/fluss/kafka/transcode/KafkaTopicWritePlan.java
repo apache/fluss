@@ -24,6 +24,9 @@ import org.apache.fluss.metadata.KafkaTableSchema;
 
 import javax.annotation.concurrent.ThreadSafe;
 
+import java.util.ArrayList;
+import java.util.List;
+
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /**
@@ -32,16 +35,21 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
 @Internal
 @ThreadSafe
 final class KafkaTopicWritePlan {
-    private final KafkaFieldDecoder valueDecoder;
     private final KafkaRowAssembler rowAssembler;
 
     KafkaTopicWritePlan(KafkaTableSchema topicSchema, KafkaFormatFactoryRegistry formats) {
-        this.valueDecoder = formats.createDecoder(checkNotNull(topicSchema));
-        this.rowAssembler = new KafkaRowAssembler(topicSchema);
-    }
-
-    KafkaFieldDecoder valueDecoder() {
-        return valueDecoder;
+        KafkaFieldDecoder valueDecoder = formats.createDecoder(checkNotNull(topicSchema));
+        List<KafkaPartitionExtractor> extractors = new ArrayList<>();
+        topicSchema
+                .partitionMappings()
+                .forEach(
+                        (column, source) -> {
+                            int position = topicSchema.rowType().getFieldIndex(column);
+                            extractors.add(
+                                    new KafkaPartitionExtractor(
+                                            column, position, source, topicSchema.rowType()));
+                        });
+        this.rowAssembler = new KafkaRowAssembler(topicSchema, valueDecoder, extractors);
     }
 
     KafkaRowAssembler rowAssembler() {

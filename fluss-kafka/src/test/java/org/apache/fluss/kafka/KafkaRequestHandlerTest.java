@@ -65,7 +65,7 @@ public class KafkaRequestHandlerTest extends KafkaServerTestBase {
 
     @BeforeEach
     void createRequestHandler() {
-        handler = new KafkaRequestHandler(new KafkaTopicMapper(conf), createTabletService());
+        handler = new KafkaRequestHandler(new KafkaTopicMapper(conf), createTabletService(), conf);
     }
 
     @AfterEach

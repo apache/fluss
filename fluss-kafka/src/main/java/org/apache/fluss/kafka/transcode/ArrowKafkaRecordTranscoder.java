@@ -21,16 +21,17 @@ import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.Record;
-import org.apache.fluss.kafka.format.KafkaFieldDecoder;
 import org.apache.fluss.kafka.format.KafkaFormatFactoryRegistry;
 import org.apache.fluss.memory.LazyMemorySegmentPool;
 import org.apache.fluss.metadata.KafkaTableSchema;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.record.ChangeType;
+import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.arrow.ArrowWriter;
 import org.apache.fluss.row.arrow.ArrowWriterPool;
 import org.apache.fluss.server.kv.wal.ArrowWalBuilder;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocator;
+import org.apache.fluss.utils.function.ThrowingConsumer;
 
 import javax.annotation.concurrent.ThreadSafe;
 
@@ -90,8 +91,33 @@ public final class ArrowKafkaRecordTranscoder implements KafkaRecordTranscoder {
                                 new KafkaTopicWritePlan(
                                         KafkaTableSchema.resolve(tableInfo.toTableDescriptor()),
                                         formats));
-        KafkaFieldDecoder valueDecoder = plan.valueDecoder();
         KafkaRowAssembler assembler = plan.rowAssembler();
+        long ingestionTime = System.currentTimeMillis();
+        return encode(
+                tableInfo,
+                builder -> {
+                    for (Record record : records) {
+                        builder.append(
+                                ChangeType.APPEND_ONLY,
+                                assembler.assemble(record, partitionId, ingestionTime));
+                    }
+                });
+    }
+
+    EncodedRecords encodeRows(List<? extends InternalRow> rows, TableInfo tableInfo)
+            throws Exception {
+        return encode(
+                tableInfo,
+                builder -> {
+                    for (InternalRow row : rows) {
+                        builder.append(ChangeType.APPEND_ONLY, row);
+                    }
+                });
+    }
+
+    private EncodedRecords encode(
+            TableInfo tableInfo, ThrowingConsumer<ArrowWalBuilder, Exception> append)
+            throws Exception {
         ArrowWriter writer = null;
         long epoch = 0;
         ArrowWalBuilder builder = null;
@@ -107,12 +133,7 @@ public final class ArrowKafkaRecordTranscoder implements KafkaRecordTranscoder {
                             tableInfo.getTableConfig().getArrowCompressionInfo());
             epoch = writer.getEpoch();
             builder = new ArrowWalBuilder(tableInfo.getSchemaId(), writer, memorySegmentPool, true);
-            for (Record record : records) {
-                builder.append(
-                        ChangeType.APPEND_ONLY,
-                        assembler.assemble(
-                                valueDecoder.decode(record.value()), record, partitionId));
-            }
+            append.accept(builder);
             EncodedRecords result = new EncodedRecords(builder.build(), builder);
             ownershipTransferred = true;
             return result;

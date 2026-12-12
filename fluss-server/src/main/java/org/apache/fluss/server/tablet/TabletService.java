@@ -30,12 +30,14 @@ import org.apache.fluss.exception.UnknownScannerIdException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.metadata.GroupId;
+import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.DefaultValueRecordBatch;
 import org.apache.fluss.record.KvRecordBatch;
 import org.apache.fluss.record.MemoryLogRecords;
+import org.apache.fluss.rpc.RpcClient;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
 import org.apache.fluss.rpc.entity.LookupResultForBucket;
 import org.apache.fluss.rpc.entity.PrefixLookupResultForBucket;
@@ -126,6 +128,7 @@ import org.apache.fluss.server.log.ListOffsetsParam;
 import org.apache.fluss.server.metadata.ClusterMetadata;
 import org.apache.fluss.server.metadata.MetadataView;
 import org.apache.fluss.server.metadata.MetadataViewProvider;
+import org.apache.fluss.server.metadata.PartitionMetadata;
 import org.apache.fluss.server.metadata.TabletServerMetadataCache;
 import org.apache.fluss.server.metadata.TabletServerMetadataProvider;
 import org.apache.fluss.server.replica.Replica;
@@ -210,7 +213,9 @@ public final class TabletService extends RpcServiceBase
     private final String interListenerName;
     private final ExecutorService replicaStateChangeExecutor;
     private final ConsumerGroupManager groupManager;
+    private final RpcClient rpcClient;
 
+    /** Creates a tablet service using the server's shared RPC client for internal requests. */
     public TabletService(
             int serverId,
             FileSystem remoteFileSystem,
@@ -225,7 +230,8 @@ public final class TabletService extends RpcServiceBase
             ScannerManager scannerManager,
             CoordinatorGateway coordinatorGateway,
             String interListenerName,
-            ConsumerOffsetTableConfig offsetsConfig) {
+            ConsumerOffsetTableConfig offsetsConfig,
+            RpcClient rpcClient) {
         super(
                 remoteFileSystem,
                 ServerType.TABLET_SERVER,
@@ -242,6 +248,7 @@ public final class TabletService extends RpcServiceBase
         this.scannerManager = scannerManager;
         this.coordinatorGateway = coordinatorGateway;
         this.interListenerName = interListenerName;
+        this.rpcClient = rpcClient;
         this.replicaStateChangeExecutor = replicaStateChangeExecutor;
         this.groupManager =
                 new ConsumerGroupManager(
@@ -264,6 +271,47 @@ public final class TabletService extends RpcServiceBase
     /** Returns the shared TabletServer metadata cache. */
     public TabletServerMetadataCache getMetadataCache() {
         return metadataCache;
+    }
+
+    /** Returns the shared RPC client owned by this TabletServer. */
+    public RpcClient getRpcClient() {
+        return rpcClient;
+    }
+
+    /** Returns the native internal listener used for tablet-to-tablet communication. */
+    public String getInternalListenerName() {
+        return interListenerName;
+    }
+
+    /**
+     * Resolves a table for an already authorized write without relying on a thread-local session.
+     */
+    public TableInfo getTableInfoForWrite(TablePath path) throws Exception {
+        Optional<TableInfo> cached = metadataCache.getKafkaPartitionedTableInfo(path);
+        return cached.isPresent() ? cached.get() : metadataManager.getTable(path);
+    }
+
+    /**
+     * Resolves partitions for an already authorized write, falling back to authoritative metadata
+     * for every cache miss. This method may perform blocking metadata I/O.
+     */
+    public List<PartitionMetadata> getPartitionsForWrite(Collection<PhysicalTablePath> paths) {
+        Map<PhysicalTablePath, PartitionMetadata> cached =
+                metadataFunctionProvider.getPartitionsMetadataFromCache(paths);
+        List<PartitionMetadata> result = new ArrayList<>();
+        List<PhysicalTablePath> missing = new ArrayList<>();
+        for (PhysicalTablePath path : paths) {
+            PartitionMetadata partition = cached.get(path);
+            if (partition == null) {
+                missing.add(path);
+            } else {
+                result.add(partition);
+            }
+        }
+        if (!missing.isEmpty()) {
+            result.addAll(metadataFunctionProvider.getPartitionsMetadataFromZK(missing));
+        }
+        return result;
     }
 
     @Override

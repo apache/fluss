@@ -108,6 +108,10 @@ public class TableDescriptorValidation {
         // check properties should only contain table.* options,
         // and this cluster know it, and value is valid
         for (String key : tableConf.keySet()) {
+            if (key.startsWith(ConfigOptions.TABLE_KAFKA_PARTITION_PREFIX)) {
+                // KafkaTableSchema validates the column name and expression against the schema.
+                continue;
+            }
             ConfigOption<?> option = TABLE_OPTIONS.get(key);
             if (option != null) {
                 validateOptionValue(tableConf, option);
