@@ -275,9 +275,16 @@ impl Sender {
     fn maybe_abort_batches(&self, error: &crate::error::Error) {
         if self.accumulator.has_incomplete() {
             warn!("Aborting write batches due to fatal error: {error}");
-            self.accumulator.abort_batches(broadcast::Error::Client {
-                message: format!("Writer ID allocation failed: {error}"),
-            });
+            let message = format!("Writer ID allocation failed: {error}");
+            if let Some(code) = error.api_error() {
+                self.accumulator
+                    .fail_unsequenced_batches(broadcast::Error::WriteFailed {
+                        code: code.code(),
+                        message: message.clone(),
+                    });
+            }
+            self.accumulator
+                .abort_batches(broadcast::Error::Client { message });
         }
     }
 
@@ -635,7 +642,7 @@ impl Sender {
             Err(e) => {
                 self.handle_batches_with_error(
                     batches,
-                    FlussError::NetworkException,
+                    e.api_error().unwrap_or(FlussError::NetworkException),
                     format!("Failed to connect destination node {destination}: {e}"),
                 )
                 .await?;
@@ -811,7 +818,7 @@ impl Sender {
                             Err(e) => {
                                 self.handle_batches_with_error(
                                     records_by_bucket.into_values().collect(),
-                                    FlussError::NetworkException,
+                                    e.api_error().unwrap_or(FlussError::NetworkException),
                                     format!("Failed to receive write response: {e}"),
                                 )
                                 .await
@@ -823,7 +830,7 @@ impl Sender {
                             .record_send_latency_ms(send_start.elapsed().as_secs_f64() * 1000.0);
                         self.handle_batches_with_error(
                             records_by_bucket.into_values().collect(),
-                            FlussError::NetworkException,
+                            e.api_error().unwrap_or(FlussError::NetworkException),
                             format!("Failed to send write request: {e}"),
                         )
                         .await?;
@@ -3613,6 +3620,114 @@ mod tests {
 
     fn listener_port(listener: &TcpListener) -> u32 {
         listener.local_addr().expect("address").port() as u32
+    }
+
+    #[tokio::test]
+    async fn writer_initialization_preserves_api_errors() {
+        for code in [
+            FlussError::AuthorizationException,
+            FlussError::TableNotExist,
+        ] {
+            let (sender, cluster, table) = ordered_write_stack(9092, 0, 5);
+            let in_flight = append_write(&sender, &cluster, &table, false);
+            let batches = sender.drain_ready_sends(&SendQueues::default()).unwrap().0;
+            let retried = append_write(&sender, &cluster, &table, false);
+            let retried_batch = sender
+                .drain_ready_sends(&SendQueues::default())
+                .unwrap()
+                .0
+                .remove(&1)
+                .unwrap()
+                .pop()
+                .unwrap();
+            sender.re_enqueue_batch(retried_batch);
+            sender.idempotence_manager.reset_writer_id();
+            let handle = append_write(&sender, &cluster, &table, false);
+            sender.maybe_abort_batches(&crate::error::Error::FlussAPIError {
+                api_error: crate::rpc::ApiError {
+                    code: code.code(),
+                    message: "writer initialization rejected".into(),
+                },
+            });
+            let error = crate::client::WriteResultFuture::new(handle)
+                .await
+                .unwrap_err();
+            assert_eq!(error.api_error(), Some(code));
+            let error = crate::client::WriteResultFuture::new(in_flight)
+                .await
+                .unwrap_err();
+            assert_eq!(error.api_error(), None);
+            let error = crate::client::WriteResultFuture::new(retried)
+                .await
+                .unwrap_err();
+            assert_eq!(error.api_error(), None);
+            assert!(!sender.accumulator.has_incomplete());
+            drop(batches);
+        }
+    }
+
+    #[tokio::test]
+    async fn write_rpc_preserves_api_errors() {
+        bounded(async {
+            for (kv, authenticate) in [(false, false), (true, false), (false, true)] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let (mut sender, cluster, table) =
+                    ordered_write_stack(listener_port(&listener), 0, 5);
+                let auth_api = i16::from(crate::rpc::ApiKey::Authenticate);
+                if authenticate {
+                    Arc::get_mut(&mut sender).unwrap().metadata =
+                        Arc::new(Metadata::new_for_test(cluster.clone()).with_connections(
+                            crate::rpc::RpcClient::new().with_sasl("user".into(), "wrong".into()),
+                        ));
+                }
+                let handle = append_write(&sender, &cluster, &table, kv);
+                let (tx, task) = run_sender(&sender);
+                let (mut stream, _) = listener.accept().await.unwrap();
+                if authenticate {
+                    let (_, request_id, _) = read_request_frame(&mut stream).await;
+                    let mut versions = api_versions_response();
+                    versions.api_versions.push(PbApiVersion {
+                        api_key: i32::from(auth_api),
+                        min_version: 0,
+                        max_version: 0,
+                    });
+                    write_controlled_response(&mut stream, request_id, versions).await;
+                } else {
+                    answer_api_versions(&mut stream).await;
+                }
+                let (api_key, request_id, _) = read_request_frame(&mut stream).await;
+                assert_eq!(
+                    api_key,
+                    if authenticate {
+                        auth_api
+                    } else if kv {
+                        1016
+                    } else {
+                        1014
+                    }
+                );
+                let code = if authenticate {
+                    FlussError::AuthenticateException
+                } else {
+                    FlussError::AuthorizationException
+                };
+                let body = crate::proto::ErrorResponse {
+                    error_code: code.code(),
+                    error_message: Some("write denied".into()),
+                }
+                .encode_to_vec();
+                stream.write_i32((5 + body.len()) as i32).await.unwrap();
+                stream.write_u8(1).await.unwrap();
+                stream.write_i32(request_id).await.unwrap();
+                stream.write_all(&body).await.unwrap();
+                let error = crate::client::WriteResultFuture::new(handle)
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.api_error(), Some(code));
+                finish_sender(&sender, tx, task).await;
+            }
+        })
+        .await;
     }
 
     #[tokio::test]

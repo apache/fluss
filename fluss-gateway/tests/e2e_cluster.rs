@@ -26,6 +26,7 @@ use fluss::row::{DataGetters, GenericRow};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::time::Duration;
 use support::{Api, ChildGuard, await_http_ok, binary, free_port};
 
@@ -36,6 +37,7 @@ const KV_TABLE: &str = "profiles";
 const JOURNEY_DATABASE: &str = "gateway_e2e_journey";
 const SERVICE_ACCOUNT: &str = "admin";
 const SERVICE_SECRET: &str = "admin-secret";
+static CLUSTER_START_LOCK: Mutex<()> = Mutex::new(());
 
 /// A detached Docker cluster managed through the same helper used by the other language bindings.
 ///
@@ -49,7 +51,10 @@ struct FlussCluster {
 }
 
 impl FlussCluster {
-    fn start(port: u16) -> Self {
+    fn start(cluster_config: serde_json::Value) -> Self {
+        // Docker must bind the selected ports before another cluster selects its ports.
+        let _starting = CLUSTER_START_LOCK.lock().unwrap();
+        let port = free_cluster_port_pair();
         let helper = std::env::var_os("FLUSS_TEST_CLUSTER_BIN")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("../fluss-rust/target/debug/fluss-test-cluster"));
@@ -71,6 +76,8 @@ impl FlussCluster {
             .args(["start", "--name"])
             .arg(&cluster.name)
             .arg("--sasl")
+            .arg("--cluster-config")
+            .arg(cluster_config.to_string())
             .args(["--port", &port.to_string()])
             .output()
             .expect("start the Fluss test cluster helper");
@@ -95,6 +102,19 @@ impl FlussCluster {
             .expect("SASL cluster JSON contains sasl_bootstrap_servers")
             .to_string();
         cluster
+    }
+
+    async fn service_connection(&self) -> FlussConnection {
+        FlussConnection::new(Config {
+            bootstrap_servers: self.sasl_bootstrap_servers.clone(),
+            security_protocol: "sasl".to_string(),
+            security_sasl_mechanism: "PLAIN".to_string(),
+            security_sasl_username: SERVICE_ACCOUNT.to_string(),
+            security_sasl_password: SERVICE_SECRET.to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("connect the catalog setup client")
     }
 
     fn stop(mut self) {
@@ -162,6 +182,12 @@ fn write_gateway_config(
     let mut file = std::fs::File::create(&path).expect("create gateway config");
     writeln!(file, "gateway.rest.listen: 127.0.0.1:{port}").expect("write REST listener");
     writeln!(file, "gateway.metrics.enabled: false").expect("disable metrics listener");
+    writeln!(file, "gateway.security.authentication: password").unwrap();
+    writeln!(
+        file,
+        "gateway.security.users: alice:alice-secret,bob:bob-secret"
+    )
+    .unwrap();
     writeln!(
         file,
         "gateway.cluster.default.bootstrap.servers: {bootstrap_servers}"
@@ -212,13 +238,20 @@ async fn assert_metadata_apis(
         "Gateway becomes ready"
     );
 
-    let api = Api::new(base);
+    assert_eq!(Api::new(&base).get("/v1/clusters").await.status(), 401);
+    let api = Api::with_basic_auth(&base, "alice", "alice-secret");
     assert_eq!(
         api.get_ok("/v1/clusters").await,
         serde_json::json!({"clusters": ["default"]})
     );
 
     let databases = api.get_ok("/v1/clusters/default/databases").await;
+    let bob = Api::with_basic_auth(&base, "bob", "bob-secret");
+    assert_eq!(
+        bob.get_ok("/v1/clusters/default/databases").await,
+        databases,
+        "both HTTP identities use the configured Fluss service account"
+    );
     assert!(
         databases["databases"]
             .as_array()
@@ -435,7 +468,8 @@ async fn assert_write_apis(
         await_http_ok(&format!("{base}/ready"), Duration::from_secs(15)).await,
         "Gateway becomes ready"
     );
-    let api = Api::new(base);
+    assert_eq!(Api::new(&base).get("/v1/clusters").await.status(), 401);
+    let api = Api::with_basic_auth(&base, "alice", "alice-secret");
 
     let appended = api
         .post_json_text_ok(
@@ -669,21 +703,244 @@ async fn assert_kv_rows_reached_fluss(connection: &FlussConnection) {
 }
 
 #[tokio::test]
+async fn user_mode_enforces_fluss_acls_for_each_http_caller() {
+    use fluss::metadata::{AclFilter, AclInfo, OperationType, PermissionType, ResourceType};
+    use fluss::rpc::message::OffsetSpec;
+
+    let properties = serde_json::json!({
+        "security.protocol.map": "CLIENT:SASL,INTERNAL:PLAINTEXT",
+        "security.sasl.enabled.mechanisms": "PLAIN",
+        "security.sasl.plain.credentials": format!("{SERVICE_ACCOUNT}:{SERVICE_SECRET}"),
+        "security.sasl.listener.name.client.plain.proxy-users": format!("{SERVICE_ACCOUNT}:alice;bob"),
+        "authorizer.enabled": "true",
+        "super.users": format!("User:{SERVICE_ACCOUNT}"),
+    });
+    let cluster = tokio::task::spawn_blocking(move || FlussCluster::start(properties))
+        .await
+        .expect("cluster startup task");
+    let connection = cluster.service_connection().await;
+    let grants = connection
+        .get_admin()
+        .unwrap()
+        .create_acls(vec![AclInfo {
+            resource_name: "fluss-cluster".into(),
+            resource_type: ResourceType::Cluster,
+            principal_name: "alice".into(),
+            principal_type: "User".into(),
+            host: "*".into(),
+            operation_type: OperationType::Create,
+            permission_type: PermissionType::Allow,
+        }])
+        .await
+        .unwrap();
+    assert_eq!(grants.len(), 1);
+    assert!(
+        grants[0].error.as_ref().is_none_or(|error| error.code == 0),
+        "{grants:?}"
+    );
+
+    let directory = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let config = write_gateway_config(&directory, port, &cluster.sasl_bootstrap_servers, "sasl");
+    let mut gateway = ChildGuard(
+        binary()
+            .arg("--config")
+            .arg(config)
+            .env(
+                "FLUSS_GATEWAY__CLUSTER__DEFAULT__CONNECTION__IDENTITY_MODE",
+                "user",
+            )
+            .spawn()
+            .unwrap(),
+    );
+    let base = format!("http://127.0.0.1:{port}");
+    assert!(await_http_ok(&format!("{base}/ready"), Duration::from_secs(15)).await);
+    let databases = "/v1/clusters/default/databases";
+    let alice = Api::with_basic_auth(&base, "alice", "alice-secret");
+    let bob = Api::with_basic_auth(&base, "bob", "bob-secret");
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let (status, _, body) = alice
+                .post(databases, &serde_json::json!({"database":"allowed"}))
+                .await;
+            if status == 201 {
+                break;
+            }
+            assert_eq!(status, 403, "{body}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("Alice's ACL became visible");
+    let (status, _, body) = bob
+        .post(databases, &serde_json::json!({"database":"denied"}))
+        .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"]["code"], "unauthorized");
+    alice
+        .post_created(databases, &serde_json::json!({"database":"still_allowed"}))
+        .await;
+
+    let admin = connection.get_admin().unwrap();
+    admin
+        .create_database("gateway_writes", None, false)
+        .await
+        .unwrap();
+    let bob_connection = FlussConnection::new(Config {
+        security_sasl_authorization_id: Some("bob".into()),
+        ..connection.config().clone()
+    })
+    .await
+    .unwrap();
+    let bob_admin = bob_connection.get_admin().unwrap();
+    for (table_name, primary_key) in [("events", false), ("profiles", true)] {
+        let path = TablePath::new("gateway_writes", table_name);
+        let mut schema = Schema::builder().column("id", DataTypes::int());
+        if primary_key {
+            schema = schema.primary_key(["id"]).unwrap();
+        }
+        let descriptor = TableDescriptor::builder()
+            .schema(schema.build().unwrap())
+            .distributed_by(Some(1), Vec::new())
+            .build()
+            .unwrap();
+        admin.create_table(&path, &descriptor, false).await.unwrap();
+        let alice_acl = AclInfo {
+            resource_name: path.to_string(),
+            resource_type: ResourceType::Table,
+            principal_name: "alice".into(),
+            principal_type: "User".into(),
+            host: "*".into(),
+            operation_type: OperationType::All,
+            permission_type: PermissionType::Allow,
+        };
+        let grants = admin
+            .create_acls(vec![
+                alice_acl.clone(),
+                AclInfo {
+                    principal_name: "bob".into(),
+                    operation_type: OperationType::Describe,
+                    ..alice_acl.clone()
+                },
+            ])
+            .await
+            .unwrap();
+        assert_eq!(grants.len(), 2);
+        assert!(
+            grants
+                .iter()
+                .all(|grant| grant.error.as_ref().is_none_or(|error| error.code == 0)),
+            "{grants:?}"
+        );
+        let mut last_error = None;
+        let ready = tokio::time::timeout(Duration::from_secs(30), async {
+            while let Err(error) = bob_admin
+                .list_offsets(&path, &[0], OffsetSpec::Latest)
+                .await
+            {
+                last_error = Some(error);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        assert!(
+            ready.is_ok(),
+            "{path}: table or ACL readiness failed: {last_error:?}"
+        );
+        let records = format!("{databases}/gateway_writes/tables/{table_name}/records");
+        let operation = if primary_key { "upsert" } else { "append" };
+        let body = serde_json::json!({"entries": [{"id": "row", (operation): {"id": 1}}]});
+        if !primary_key {
+            let (status, _, denied) = bob.post(&records, &body).await;
+            assert_eq!(status, 200, "{denied}");
+            assert_eq!(denied["success_count"], 0);
+            assert_eq!(
+                denied["failures"][0]["error_code"], "unauthorized",
+                "{denied}"
+            );
+            assert!(
+                !denied["failures"][0]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("unknown")
+            );
+        }
+        let (status, _, written) = alice.post(&records, &body).await;
+        assert_eq!(status, 200, "{written}");
+        assert_eq!(written["success_count"], 1, "{written}");
+        let dropped = admin
+            .drop_acls(vec![AclFilter {
+                resource_name: Some(path.to_string()),
+                resource_type: ResourceType::Table,
+                principal_name: Some("alice".into()),
+                principal_type: Some("User".into()),
+                host: Some("*".into()),
+                operation_type: OperationType::All,
+                permission_type: PermissionType::Allow,
+            }])
+            .await
+            .unwrap();
+        assert_eq!(dropped.len(), 1);
+        assert!(
+            dropped[0]
+                .error
+                .as_ref()
+                .is_none_or(|error| error.code == 0),
+            "{dropped:?}"
+        );
+        let grants = admin
+            .create_acls(vec![AclInfo {
+                operation_type: OperationType::Describe,
+                ..alice_acl
+            }])
+            .await
+            .unwrap();
+        assert_eq!(grants.len(), 1);
+        assert!(
+            grants[0].error.as_ref().is_none_or(|error| error.code == 0),
+            "{grants:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let (status, _, denied) = alice.post(&records, &body).await;
+                if status == 200 && denied["failures"][0]["error_code"] == "unauthorized" {
+                    assert_eq!(denied["success_count"], 0);
+                    assert!(
+                        !denied["failures"][0]["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains("unknown")
+                    );
+                    break;
+                }
+                assert!(
+                    status == 403 || (status == 200 && denied["success_count"] == 1),
+                    "{denied}"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("revoked writes produce definite ACL failures");
+    }
+    bob_connection.close(Duration::from_secs(10)).await.unwrap();
+    gateway.send_sigterm();
+    assert!(
+        gateway
+            .wait_for_exit(Duration::from_secs(35))
+            .await
+            .success()
+    );
+    cluster.stop();
+}
+
+#[tokio::test]
 async fn metadata_apis_support_plaintext_and_sasl_fluss_clusters() {
-    let cluster = tokio::task::spawn_blocking(|| FlussCluster::start(free_cluster_port_pair()))
+    let cluster = tokio::task::spawn_blocking(|| FlussCluster::start(serde_json::json!({})))
         .await
         .expect("cluster startup task");
 
-    let connection = FlussConnection::new(Config {
-        bootstrap_servers: cluster.sasl_bootstrap_servers.clone(),
-        security_protocol: "sasl".to_string(),
-        security_sasl_mechanism: "PLAIN".to_string(),
-        security_sasl_username: SERVICE_ACCOUNT.to_string(),
-        security_sasl_password: SERVICE_SECRET.to_string(),
-        ..Default::default()
-    })
-    .await
-    .expect("connect the catalog setup client");
+    let connection = cluster.service_connection().await;
     let admin = connection.get_admin().expect("get Fluss admin client");
     admin
         .create_database(DATABASE, None, false)

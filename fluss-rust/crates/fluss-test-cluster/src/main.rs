@@ -37,6 +37,9 @@ enum Command {
         name: String,
         #[arg(long)]
         sasl: bool,
+        /// Additional Fluss server properties as a JSON object.
+        #[arg(long, default_value = "{}", value_parser = |value: &str| serde_json::from_str::<HashMap<String, String>>(value))]
+        cluster_config: HashMap<String, String>,
         #[arg(long, default_value_t = 9123)]
         port: u16,
     },
@@ -52,18 +55,21 @@ async fn main() {
     let cli = Cli::parse();
 
     match cli.command {
-        Command::Start { name, sasl, port } => {
+        Command::Start {
+            name,
+            sasl,
+            port,
+            mut cluster_config,
+        } => {
             eprintln!("Starting Fluss test cluster '{}'...", name);
 
             // The shared SDK test cluster has only one TabletServer.
-            let mut builder = FlussTestingClusterBuilder::new_with_cluster_conf(
-                &name,
-                &HashMap::from([(
-                    "server.consumer-offsets.table.replication-factor".into(),
-                    "1".into(),
-                )]),
-            )
-            .with_port(port);
+            cluster_config
+                .entry("server.consumer-offsets.table.replication-factor".into())
+                .or_insert_with(|| "1".into());
+            let mut builder =
+                FlussTestingClusterBuilder::new_with_cluster_conf(&name, &cluster_config)
+                    .with_port(port);
 
             if sasl {
                 builder = builder.with_sasl(vec![

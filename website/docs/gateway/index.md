@@ -33,8 +33,7 @@ To run the Gateway as a binary distribution or container, see
 | Partition DDL | Add and drop partitions |
 | Records | Batch append, upsert, partial update, and delete |
 
-The 1.0 preview does not support HTTP caller authentication, end-user identity
-propagation, primary-key or prefix lookup, log scans, or other record reads.
+Primary-key and prefix lookups, log scans, and other record reads remain future work.
 
 ## Before you start
 
@@ -54,18 +53,136 @@ for all settings and defaults.
 
 ### Security
 
-The 1.0 preview implements only `trust` mode: the REST listener does not
-authenticate callers or terminate TLS. `password`, `token`, and
-`trusted-header` are reserved values and do not protect requests.
+Select an authenticator with `gateway.security.authentication`. Built-in names are:
 
-Deploy the Gateway behind an authenticated ingress that terminates TLS. The
-container listens on `0.0.0.0`; restrict access to both the REST and Prometheus
-ports with network controls.
+| Authenticator | Credential | Behavior |
+| --- | --- | --- |
+| `trust` (default) | Optional HTTP Basic username | No password verification; a missing or empty username uses the anonymous principal |
+| `password` | HTTP Basic | Verifies plaintext or bcrypt password records |
 
-The Gateway uses one shared service connection per Fluss cluster. With
-SASL/PLAIN, Fluss authorizes every request as the configured service account;
-the HTTP caller identity is not forwarded. Grant the service account only the
-required permissions and keep its credentials out of images and source control.
+Trust mode preserves anonymous access for the examples below. The name
+`anonymous` is reserved case-insensitively and cannot be supplied as a caller identity in any mode.
+Malformed credentials are rejected instead of becoming anonymous requests.
+
+For password authentication on loopback:
+
+```yaml
+gateway.rest.listen: 127.0.0.1:8080
+gateway.security.authentication: password
+gateway.security.users: "alice:bcrypt:<hash>"
+```
+
+Generate a bcrypt record with a compatible tool such as `htpasswd -nB alice`,
+and configure the hash after `alice:bcrypt:`. Plaintext entries such as
+`alice:example-password` are also supported. Separate entries with commas;
+commas in configured passwords are not supported. Keep credential files private.
+Passwords verified with bcrypt must not exceed 72 bytes. The maximum accepted
+cost is limited to 14, and at most four bcrypt verifications run at once.
+Capacity exhaustion returns 429 with `Retry-After`. Request cancellation stops
+waiting for a result; an already running bcrypt computation retains its capacity
+until it finishes.
+
+```bash
+# curl prompts for the password instead of storing it in the shell command.
+curl --user alice http://127.0.0.1:8080/v1/clusters
+```
+
+Unknown or invalid credentials return 401 with a Basic challenge. The password
+store supports up to 1,024 users, principal names up to 256 UTF-8 bytes, and
+authentication header values up to 8 KiB. Plaintext credentials that cannot fit
+this header limit, including Basic's Base64 expansion, fail startup. Invalid
+bcrypt records, duplicate usernames, and control characters in passwords also
+fail startup.
+
+Native TLS termination is tracked in
+[#4470](https://github.com/apache/fluss/issues/4470). Deploy network-facing
+Gateway access behind a TLS ingress or load balancer. Credential authentication
+on a non-loopback plaintext listener requires
+`gateway.security.allow-insecure-transport: true` for the trusted internal hop;
+this is an explicit deployment choice, not validation of the proxy's TLS.
+Loopback HTTP remains available for local development. The container listens on
+`0.0.0.0`; restrict access to both REST and Prometheus ports with network controls.
+
+All `/v1` business endpoints, cluster discovery, and `/v1/openapi.json` use the
+selected mode. Health and readiness probes do not require credentials; the
+separate metrics listener retains its existing management-network policy. The
+served OpenAPI document describes the selected scheme; default trust declares
+anonymous access or optional Basic credentials.
+
+#### Building a custom authentication provider
+
+Gateway provides the protocol-neutral `Authenticator` contract and compile-time
+registration through `GatewayBuilder::register_authenticator`. The community
+binary uses only built-in providers. Provider implementations, SDK dependencies,
+private configuration, and the executable that registers them belong in a
+separate downstream Cargo project pinned to a Gateway source revision.
+
+This minimal implementation illustrates the contract and rejects every request;
+it is not a usable authentication provider:
+
+```rust
+use async_trait::async_trait;
+use fluss_gateway::auth::{AuthenticationError, Authenticator, Credential, Principal};
+
+pub struct ExampleAuthenticator;
+
+#[async_trait]
+impl Authenticator for ExampleAuthenticator {
+    async fn authenticate(&self, _credential: Credential) -> Result<Principal, AuthenticationError> {
+        Err(AuthenticationError::Unauthenticated)
+    }
+}
+```
+
+A downstream executable registers a named password-verification factory
+and selects that name with `gateway.security.authentication`.
+Gateway extracts HTTP Basic credentials for the verifier. Only the selected
+factory runs, once before listeners bind; its instance is shared across requests.
+Names must be unique; `trust` and `password` are reserved.
+`gateway.security.users` configures only the built-in password authenticator.
+Transport checks and Fluss user-mode ACL enforcement apply to all providers.
+Return the verified user's canonical Fluss name in `Principal`; invalid credentials
+return `Unauthenticated` (401), and verification unavailability returns `Unavailable`
+(503), without falling back to another provider.
+
+#### Fluss connection identity
+
+Choose the connection identity separately for each cluster. The default
+`service` mode shares one connection and uses the service account's permissions.
+In `user` mode, the Gateway authenticates to Fluss with its own credentials and
+sends the HTTP principal's name as the SASL/PLAIN authorization ID. Fluss checks
+that user's ACLs on coordinator and tablet requests. HTTP authentication must use
+`password` or a registered verifier. `trust` is rejected because it accepts
+caller-supplied names without verification.
+
+For example, to propagate users from the password configuration above:
+
+```yaml
+gateway.cluster.default.connection.identity-mode: user
+gateway.cluster.default.connection.security.protocol: sasl
+gateway.cluster.default.connection.service.account: gateway_svc
+gateway.cluster.default.connection.service.secret: change-me
+```
+
+Use a Fluss server with SASL/PLAIN proxy authorization support. On the Fluss
+`CLIENT` listener, the following grant lets `gateway_svc` act as Alice and Bob:
+
+```yaml
+security.sasl.listener.name.client.plain.proxy-users: gateway_svc:alice;bob
+```
+
+Configure the service credentials on the listener, enable the Fluss authorizer,
+and grant each user their required ACLs. A rejected proxy handshake fails the
+connection. Fluss permission denials map to `403 unauthorized`, or an
+`unauthorized` entry in a batch write result, regardless of identity mode.
+
+The service account remains fixed for each cluster. In user mode, connections
+are reused by `(cluster, effective Fluss user)`; passwords and request attributes
+are not part of the cache key.
+`gateway.cluster.<id>.connection.max` limits user connections per cluster and
+Gateway instance (default 512), including pending dials. An additional user
+receives HTTP 429 until a slot is available. The cleaner releases connections
+after `gateway.cluster.<id>.connection.idle-timeout` (default 10 minutes).
 
 ### Health checks
 

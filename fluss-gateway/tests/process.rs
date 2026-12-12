@@ -80,8 +80,8 @@ async fn a_native_client_override_fails_before_binding_without_leaking_credentia
         "gateway.cluster.default.connection.security.protocol: sasl\n\
          gateway.cluster.default.connection.service.account: gateway-user\n\
          gateway.cluster.default.connection.service.secret: canonical-secret\n\
-         gateway.security.authentication: token\n\
-         gateway.security.tokens: token-secret:alice\n\
+         gateway.security.authentication: password\n\
+         gateway.security.users: alice:password-secret\n\
          gateway.cluster.default.client.writer.batch-size: client-secret-value\n",
     )
     .expect("write");
@@ -94,7 +94,7 @@ async fn a_native_client_override_fails_before_binding_without_leaking_credentia
         "{stderr}"
     );
     assert!(stderr.contains("not supported yet"), "{stderr}");
-    for credential in ["canonical-secret", "token-secret", "client-secret-value"] {
+    for credential in ["canonical-secret", "password-secret", "client-secret-value"] {
         assert!(
             !stderr.contains(credential),
             "stderr leaked {credential}: {stderr}"
@@ -115,8 +115,8 @@ async fn canonical_credentials_are_redacted_from_startup_diagnostics() {
              gateway.cluster.default.connection.security.protocol: sasl\n\
              gateway.cluster.default.connection.service.account: canonical-user\n\
              gateway.cluster.default.connection.service.secret: canonical-secret\n\
-             gateway.security.authentication: token\n\
-             gateway.security.tokens: token-secret:alice\n"
+             gateway.security.authentication: password\n\
+             gateway.security.users: alice:password-secret\n"
         ),
     )
     .expect("write");
@@ -152,7 +152,7 @@ async fn canonical_credentials_are_redacted_from_startup_diagnostics() {
     assert!(stderr.contains("effective configuration"), "{stderr}");
     assert!(stderr.contains("method=GET route=/health"), "{stderr}");
     assert!(stderr.contains("canonical-user"), "{stderr}");
-    for credential in ["canonical-secret", "token-secret"] {
+    for credential in ["canonical-secret", "password-secret"] {
         assert!(
             !stderr.contains(credential),
             "stderr leaked {credential}: {stderr}"

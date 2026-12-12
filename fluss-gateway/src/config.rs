@@ -229,9 +229,8 @@ const CLUSTERS_KEY: &str = "gateway.clusters";
 const CLUSTER_KEY_PREFIX: &str = "gateway.cluster.";
 const CLIENT_OPTION_PREFIX: &str = "client.";
 const SECURITY_AUTHENTICATION_KEY: &str = "gateway.security.authentication";
+const SECURITY_INSECURE_KEY: &str = "gateway.security.allow-insecure-transport";
 const SECURITY_USERS_KEY: &str = "gateway.security.users";
-const SECURITY_TOKENS_KEY: &str = "gateway.security.tokens";
-const SECURITY_TRUSTED_HEADER_NAME_KEY: &str = "gateway.security.trusted-header.name";
 const REST_WRITE_MAX_ROWS_KEY: &str = "gateway.rest.write.max-rows";
 const REST_WRITE_MAX_CONCURRENT_REQUESTS_KEY: &str = "gateway.rest.write.max-concurrent-requests";
 const REST_WRITE_RATE_LIMIT_ENABLED_KEY: &str = "gateway.rest.write.rate-limit.enabled";
@@ -273,7 +272,6 @@ const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT: ConfigDuration = ConfigDuration::from_secs
 const DEFAULT_CLUSTER_ID: &str = "default";
 const DEFAULT_BOOTSTRAP_SERVERS: &str = "127.0.0.1:9123";
 const DEFAULT_CONNECTION_IDLE_TIMEOUT: ConfigDuration = ConfigDuration::from_secs(10 * 60);
-const DEFAULT_TRUSTED_HEADER_NAME: &str = "x-forwarded-user";
 
 const CLUSTER_BOOTSTRAP_SERVERS_KEY: &str = "bootstrap.servers";
 const CLUSTER_CONNECT_TIMEOUT_KEY: &str = "connect-timeout";
@@ -281,6 +279,7 @@ const CLUSTER_CONNECTION_IDLE_TIMEOUT_KEY: &str = "connection.idle-timeout";
 const CLUSTER_SECURITY_PROTOCOL_KEY: &str = "connection.security.protocol";
 const CLUSTER_SERVICE_ACCOUNT_KEY: &str = "connection.service.account";
 const CLUSTER_SERVICE_SECRET_KEY: &str = "connection.service.secret";
+const CLUSTER_CONNECTION_MAX_KEY: &str = "connection.max";
 const CLUSTER_IDENTITY_MODE_KEY: &str = "connection.identity-mode";
 
 type ApplyConfigValue<C> = fn(&mut C, &Value) -> Result<(), String>;
@@ -352,18 +351,6 @@ impl FromConfigValue for ConfigDuration {
 impl FromConfigValue for ByteSize {
     fn from_config_value(value: &Value) -> Result<Self, String> {
         Self::parse(&String::from_config_value(value)?)
-    }
-}
-
-impl FromConfigValue for AuthenticationMode {
-    fn from_config_value(value: &Value) -> Result<Self, String> {
-        match String::from_config_value(value)?.as_str() {
-            "trust" => Ok(Self::Trust),
-            "password" => Ok(Self::Password),
-            "token" => Ok(Self::Token),
-            "trusted-header" => Ok(Self::TrustedHeader),
-            _ => Err("expected trust, password, token, or trusted-header".to_string()),
-        }
     }
 }
 
@@ -538,9 +525,12 @@ const CONFIG_ENTRIES: &[GatewayConfigEntry] = &[
         SECURITY_AUTHENTICATION_KEY,
         security.authentication
     ),
+    typed_entry!(
+        GatewayConfigEntry,
+        SECURITY_INSECURE_KEY,
+        security.allow_insecure_transport
+    ),
     typed_entry!(GatewayConfigEntry, SECURITY_USERS_KEY, optional security.users),
-    typed_entry!(GatewayConfigEntry, SECURITY_TOKENS_KEY, optional security.tokens),
-    typed_entry!(GatewayConfigEntry, SECURITY_TRUSTED_HEADER_NAME_KEY, optional security.trusted_header_name),
 ];
 
 // TODO: Expose `request-timeout` after fluss-rust independently bounds a complete bootstrap
@@ -569,6 +559,11 @@ const CLUSTER_ENTRIES: &[ClusterConfigEntry] = &[
     ),
     typed_entry!(ClusterConfigEntry, CLUSTER_SERVICE_ACCOUNT_KEY, optional service_account),
     typed_entry!(ClusterConfigEntry, CLUSTER_SERVICE_SECRET_KEY, optional service_secret),
+    typed_entry!(
+        ClusterConfigEntry,
+        CLUSTER_CONNECTION_MAX_KEY,
+        connection_max
+    ),
     typed_entry!(ClusterConfigEntry, CLUSTER_IDENTITY_MODE_KEY, identity_mode),
 ];
 
@@ -694,6 +689,8 @@ pub struct ClusterConfig {
     pub service_account: Option<String>,
     pub service_secret: Option<Secret>,
     pub identity_mode: IdentityMode,
+    /// Maximum number of user connections (including pending dials) for this cluster.
+    pub connection_max: u32,
 }
 
 impl Default for ClusterConfig {
@@ -706,6 +703,7 @@ impl Default for ClusterConfig {
             service_account: None,
             service_secret: None,
             identity_mode: IdentityMode::Service,
+            connection_max: 512,
         }
     }
 }
@@ -746,45 +744,32 @@ impl ClusterConfig {
     }
 }
 
-/// HTTP caller authentication mode.
+/// Credential mode used by Gateway authentication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum AuthenticationMode {
-    /// Every caller is accepted and reported as an anonymous principal.
     #[default]
     Trust,
     Password,
-    Token,
-    TrustedHeader,
 }
 
-/// Client-to-gateway authentication settings. Every credential-bearing field is a [`Secret`].
-#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+/// Client-to-Gateway settings. Credential-bearing fields are always redacted.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct SecurityConfig {
-    pub authentication: AuthenticationMode,
-    /// Password-mode user table; the entries embed password material.
+    /// Built-in authentication name or a provider registered by the distribution.
+    pub authentication: String,
     pub users: Option<Secret>,
-    /// Token-mode table; the entries are bearer tokens.
-    pub tokens: Option<Secret>,
-    /// Trusted-header-mode header name, defaulting to `x-forwarded-user`.
-    pub trusted_header_name: Option<String>,
+    pub allow_insecure_transport: bool,
 }
 
-impl SecurityConfig {
-    /// Returns the header the trusted-header mode reads the principal from.
-    pub fn trusted_header_name(&self) -> &str {
-        self.trusted_header_name
-            .as_deref()
-            .unwrap_or(DEFAULT_TRUSTED_HEADER_NAME)
-    }
-
-    fn parsed_user_count(&self) -> Result<usize, String> {
-        parse_user_table(self.users.as_ref().map(Secret::expose).unwrap_or(""))
-    }
-
-    fn parsed_token_count(&self) -> Result<usize, String> {
-        parse_token_table(self.tokens.as_ref().map(Secret::expose).unwrap_or(""))
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            authentication: "trust".into(),
+            users: None,
+            allow_insecure_transport: false,
+        }
     }
 }
 
@@ -923,17 +908,33 @@ impl Default for GatewayConfig {
 }
 
 impl GatewayConfig {
-    /// Checks invariants, including values supplied programmatically.
+    /// Checks settings against the providers in the community executable. A custom distribution
+    /// validates its own registrations through [`crate::GatewayBuilder::load_config`] or [`crate::GatewayBuilder::start`].
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.validate_with(&crate::GatewayBuilder::new())
+            .map(|_| ())
+    }
+
+    pub(crate) fn validate_with(
+        &self,
+        builder: &crate::GatewayBuilder,
+    ) -> Result<AuthenticationMode, ConfigError> {
         let mut problems = Vec::new();
         self.server.rest.validate(&mut problems);
         self.shutdown.validate(&mut problems);
         self.validate_identity(&mut problems);
         self.validate_clusters(&mut problems);
-        self.validate_security(&mut problems);
+        let mut authentication_mode = None;
+        match builder.authentication_mode(&self.security) {
+            Ok(mode) => {
+                self.validate_security(mode, &mut problems);
+                authentication_mode = Some(mode);
+            }
+            Err(error) => problems.push(error),
+        }
         self.request_limits.validate(&mut problems);
         if problems.is_empty() {
-            Ok(())
+            Ok(authentication_mode.expect("the selected provider was validated"))
         } else {
             Err(ConfigError::Invalid(problems))
         }
@@ -1031,47 +1032,39 @@ impl GatewayConfig {
         }
 
         if cluster.identity_mode == IdentityMode::User {
-            // Reject user mode until per-caller identities are supported; never fall back to
-            // the shared service account.
-            problems.push(format!(
-                "{} user is not supported yet: fluss-rust cannot send a SASL authorization ID, and \
-                 client authentication is not implemented",
-                cluster_key(id, CLUSTER_IDENTITY_MODE_KEY)
-            ));
+            if cluster.security_protocol != ConnectionSecurityProtocol::Sasl {
+                problems.push(format!(
+                    "{} user requires SASL/PLAIN",
+                    cluster_key(id, CLUSTER_IDENTITY_MODE_KEY)
+                ));
+            }
+            if self.security.authentication == "trust" {
+                problems.push(format!(
+                    "{} user requires verified authentication",
+                    cluster_key(id, CLUSTER_IDENTITY_MODE_KEY)
+                ));
+            }
+            if cluster.connection_max == 0 {
+                problems.push(format!(
+                    "{} must be greater than zero",
+                    cluster_key(id, CLUSTER_CONNECTION_MAX_KEY)
+                ));
+            }
         }
     }
 
-    fn validate_security(&self, problems: &mut Vec<String>) {
-        match self.security.authentication {
-            AuthenticationMode::Password => match self.security.parsed_user_count() {
-                Ok(0) => problems.push(format!(
-                    "{SECURITY_USERS_KEY} must configure at least one user when \
-                     {SECURITY_AUTHENTICATION_KEY} is password"
-                )),
-                Ok(_) => {}
-                Err(problem) => problems.push(format!("{SECURITY_USERS_KEY}: {problem}")),
-            },
-            AuthenticationMode::Token => match self.security.parsed_token_count() {
-                Ok(0) => problems.push(format!(
-                    "{SECURITY_TOKENS_KEY} must configure at least one token when \
-                     {SECURITY_AUTHENTICATION_KEY} is token"
-                )),
-                Ok(_) => {}
-                Err(problem) => problems.push(format!("{SECURITY_TOKENS_KEY}: {problem}")),
-            },
-            AuthenticationMode::TrustedHeader => {
-                let name = self.security.trusted_header_name();
-                if name.is_empty()
-                    || !name
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-                {
-                    problems.push(format!(
-                        "{SECURITY_TRUSTED_HEADER_NAME_KEY} must be a legal HTTP header name"
-                    ));
-                }
-            }
-            _ => {}
+    fn validate_security(&self, mode: AuthenticationMode, problems: &mut Vec<String>) {
+        if let Err(problem) = crate::protocol::rest::auth::validate_config(
+            &self.security,
+            mode,
+            self.server
+                .rest
+                .bind_address
+                .ip()
+                .to_canonical()
+                .is_loopback(),
+        ) {
+            problems.push(problem);
         }
     }
 
@@ -1118,7 +1111,7 @@ impl GatewayConfig {
     pub fn warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
         if !self.server.rest.bind_address.ip().is_loopback() {
-            let risk = if self.security.authentication == AuthenticationMode::Trust {
+            let risk = if self.security.authentication == "trust" {
                 "accepts unauthenticated requests and has no TLS"
             } else {
                 "has no TLS"
@@ -1132,15 +1125,6 @@ impl GatewayConfig {
             warnings.push(format!(
                 "{} {} is not loopback. Metrics are exposed without authentication or TLS",
                 METRICS_LISTEN_KEY, self.server.metrics.bind_address
-            ));
-        }
-        if self.security.authentication == AuthenticationMode::TrustedHeader
-            && !self.server.rest.bind_address.ip().is_loopback()
-        {
-            warnings.push(format!(
-                "{SECURITY_AUTHENTICATION_KEY} trusted-header on non-loopback {REST_LISTEN_KEY} \
-                 trusts the {} header. Expose it only behind a trusted proxy",
-                self.security.trusted_header_name()
             ));
         }
         warnings
@@ -1382,76 +1366,6 @@ fn cluster_key(id: &str, key: &str) -> String {
     format!("{CLUSTER_KEY_PREFIX}{id}.{key}")
 }
 
-fn parse_user_table(raw: &str) -> Result<usize, String> {
-    let mut principals = std::collections::BTreeSet::new();
-    for (position, entry) in raw.split(',').enumerate() {
-        let entry = entry.trim();
-        if entry.is_empty() {
-            continue;
-        }
-        let Some((principal, secret)) = entry.split_once(':') else {
-            return Err(format!(
-                "user entry {position} must be `principal:secret` or `principal:bcrypt:<hash>`"
-            ));
-        };
-        let principal = principal.trim();
-        if principal.is_empty() {
-            return Err(format!("user entry {position} has an empty principal"));
-        }
-        if secret.is_empty() {
-            return Err(format!("user entry {position} has an empty secret"));
-        }
-        if let Some(hash) = secret.strip_prefix("bcrypt:")
-            && (!hash.starts_with("$2") || hash.split('$').count() != 4)
-        {
-            return Err(format!(
-                "user entry {position} (principal {principal:?}) has a malformed bcrypt hash"
-            ));
-        }
-        if !principals.insert(principal) {
-            return Err(format!(
-                "user entry {position} duplicates principal {principal:?}"
-            ));
-        }
-    }
-    Ok(principals.len())
-}
-
-fn parse_token_table(raw: &str) -> Result<usize, String> {
-    let mut tokens = std::collections::BTreeSet::new();
-    for (position, entry) in raw.split(',').enumerate() {
-        let entry = entry.trim();
-        if entry.is_empty() {
-            continue;
-        }
-        let Some((token, principal)) = entry.rsplit_once(':') else {
-            return Err(format!(
-                "token entry {position} must be `<token>:<principal>` or `sha256:<hex>:<principal>`"
-            ));
-        };
-        let principal = principal.trim();
-        if principal.is_empty() {
-            return Err(format!("token entry {position} has an empty principal"));
-        }
-        if token.is_empty() {
-            return Err(format!("token entry {position} has an empty token"));
-        }
-        if let Some(digest) = token.strip_prefix("sha256:")
-            && (digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        {
-            return Err(format!(
-                "token entry {position} (principal {principal:?}) has a malformed sha256 digest"
-            ));
-        }
-        if !tokens.insert(token) {
-            return Err(format!(
-                "token entry {position} (principal {principal:?}) duplicates an earlier token"
-            ));
-        }
-    }
-    Ok(tokens.len())
-}
-
 fn unsupported_client_option(id: &str, option: &str, origin: Option<&str>) -> ConfigError {
     let key = cluster_key(id, &format!("{CLIENT_OPTION_PREFIX}{option}"));
     let message = format!("{key}: native Fluss client option overrides are not supported yet");
@@ -1624,8 +1538,17 @@ fn apply_pending(
     Ok(config)
 }
 
-/// Loads configuration with precedence CLI > env > file > defaults.
+/// Loads configuration for the community executable with precedence CLI > env > file > defaults.
 pub fn load(
+    path: Option<&Path>,
+    env: &BTreeMap<String, String>,
+    cli: &CliOverrides,
+) -> Result<GatewayConfig, ConfigError> {
+    crate::GatewayBuilder::new().load_config(path, env, cli)
+}
+
+/// Reads the settings shared by all distributions. Startup validates them against its registrations.
+pub(crate) fn read(
     path: Option<&Path>,
     env: &BTreeMap<String, String>,
     cli: &CliOverrides,
@@ -1691,9 +1614,7 @@ pub fn load(
         );
     }
 
-    let config = apply_pending(pending, declared_clusters(declared))?;
-    config.validate()?;
-    Ok(config)
+    apply_pending(pending, declared_clusters(declared))
 }
 
 #[cfg(test)]
@@ -1767,7 +1688,7 @@ mod tests {
                 .security_protocol,
             "PLAINTEXT"
         );
-        assert_eq!(config.security.authentication, AuthenticationMode::Trust);
+        assert_eq!(config.security.authentication, "trust");
         assert_eq!(config.request_limits, RequestLimitsConfig::default());
         assert!(config.warnings().is_empty());
     }
@@ -1855,10 +1776,12 @@ mod tests {
             "gateway.rest.lookup.max-keyz: 5\n",
             "gateway.scan.cursor-ttl: 1m\n",
             "gateway.tls.cert: /etc/tls.pem\n",
+            "gateway.security.tokens: removed-secret:alice\n",
+            "gateway.security.trusted-header.name: x-forwarded-user\n",
+            "gateway.security.trusted-header.proxy-addresses: [127.0.0.1]\n",
             "gateway.cluster.default.bootstrap.serverz: fluss:9123\n",
             "gateway.cluster.default.request-timeout: 30s\n",
             "gateway.cluster.default.connection.identity: user\n",
-            "gateway.cluster.default.connection.max: 512\n",
             "gateway.cluster.default.client.: 1\n",
             "gateway.cluster.default: fluss:9123\n",
         ] {
@@ -1976,6 +1899,9 @@ mod tests {
             "FLUSS_GATEWAY__REST__LISTENN",
             "FLUSS_GATEWAY__QUERY__ENABLED",
             "FLUSS_GATEWAY__SERVER_REST__BIND_ADDRESS",
+            "FLUSS_GATEWAY__SECURITY__TOKENS",
+            "FLUSS_GATEWAY__SECURITY__TRUSTED_HEADER__NAME",
+            "FLUSS_GATEWAY__SECURITY__TRUSTED_HEADER__PROXY_ADDRESSES",
             "FLUSS_GATEWAY__CLUSTER__DEFAULT__BOOTSTRAP__SERVERZ",
             "FLUSS_GATEWAY__CLUSTER__DEFAULT",
             "FLUSS_GATEWAY__CLUSTER__1ST__BOOTSTRAP__SERVERS",
@@ -2210,23 +2136,44 @@ mod tests {
         );
     }
 
-    /// `user` identity mode is refused at startup instead of running as the shared service account,
-    /// and the message names the two upstream gaps that have to close first.
     #[test]
-    fn user_identity_mode_is_refused_at_startup() {
-        let mut config = GatewayConfig::default();
-        let cluster = config.clusters.get_mut("default").expect("default cluster");
-        cluster.identity_mode = IdentityMode::User;
-
-        let errors = problems(config.validate().unwrap_err());
-        let refusal = errors
-            .iter()
-            .find(|error| error.contains("connection.identity-mode"))
-            .unwrap_or_else(|| panic!("{errors:?}"));
-        assert!(refusal.contains("authorization ID"), "{refusal}");
-        assert!(refusal.contains("client authentication"), "{refusal}");
-
-        assert!(GatewayConfig::default().validate().is_ok());
+    fn user_identity_mode_requires_sasl_verified_callers_and_capacity() {
+        let yaml = "gateway.cluster.default.connection.identity-mode: user\n\
+                    gateway.cluster.default.connection.security.protocol: sasl\n\
+                    gateway.cluster.default.connection.service.account: gateway\n\
+                    gateway.cluster.default.connection.service.secret: secret\n\
+                    gateway.security.authentication: password\n\
+                    gateway.security.users: alice:secret\n\
+                    gateway.security.allow-insecure-transport: true\n";
+        let config = load_file(yaml).unwrap();
+        assert_eq!(config.clusters["default"].connection_max, 512);
+        for (key, value, expected) in [
+            (
+                "connection.security.protocol: sasl",
+                "connection.security.protocol: plaintext",
+                "user requires SASL",
+            ),
+            (
+                "authentication: password",
+                "authentication: trust",
+                "user requires verified authentication",
+            ),
+        ] {
+            assert!(
+                load_file(&yaml.replace(key, value))
+                    .unwrap_err()
+                    .to_string()
+                    .contains(expected)
+            );
+        }
+        assert!(
+            load_file(&format!(
+                "{yaml}gateway.cluster.default.connection.max: 0\n"
+            ))
+            .unwrap_err()
+            .to_string()
+            .contains("connection.max")
+        );
     }
 
     #[test]
@@ -2405,47 +2352,34 @@ mod tests {
 
     #[test]
     fn authenticated_non_loopback_rest_does_not_warn_about_unauthenticated_requests() {
-        for contents in [
+        let warnings = load_file(
             "gateway.rest.listen: 0.0.0.0:8080\n\
              gateway.security.authentication: password\n\
-             gateway.security.users: alice:secret\n",
-            "gateway.rest.listen: 0.0.0.0:8080\n\
-             gateway.security.authentication: token\n\
-             gateway.security.tokens: token:alice\n",
-        ] {
-            let warnings = load_file(contents).unwrap().warnings();
-            assert!(
-                warnings
-                    .iter()
-                    .any(|warning| warning.contains("has no TLS"))
-            );
-            assert!(
-                warnings
-                    .iter()
-                    .all(|warning| !warning.contains("accepts unauthenticated requests")),
-                "{warnings:?}"
-            );
-        }
+             gateway.security.users: alice:secret\n\
+             gateway.security.allow-insecure-transport: true\n",
+        )
+        .unwrap()
+        .warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("has no TLS"))
+        );
+        assert!(
+            warnings
+                .iter()
+                .all(|warning| !warning.contains("accepts unauthenticated requests")),
+            "{warnings:?}"
+        );
     }
 
     #[test]
-    fn exposed_metrics_and_trusted_headers_warn() {
+    fn exposed_metrics_warn() {
         let config =
             load_file("gateway.metrics.exporter.prometheus.listen: 0.0.0.0:9095\n").unwrap();
         assert!(config.warnings().iter().any(|warning| {
             warning.contains(METRICS_LISTEN_KEY)
                 && warning.contains("without authentication or TLS")
-        }));
-
-        let config = load_file(
-            "gateway.rest.listen: 0.0.0.0:8080\n\
-             gateway.security.authentication: trusted-header\n",
-        )
-        .unwrap();
-        assert!(config.warnings().iter().any(|warning| {
-            warning.contains(SECURITY_AUTHENTICATION_KEY)
-                && warning.contains(DEFAULT_TRUSTED_HEADER_NAME)
-                && warning.contains("trusted proxy")
         }));
     }
 
@@ -2564,7 +2498,7 @@ mod tests {
             cluster(&config, "analytics").connect_timeout.get(),
             Duration::from_secs(5)
         );
-        assert_eq!(config.security.authentication, AuthenticationMode::Password);
+        assert_eq!(config.security.authentication, "password");
         let analytics_native = cluster(&config, "analytics").native_client_config();
         assert_eq!(analytics_native.connect_timeout_ms, 5_000);
         assert_eq!(analytics_native.security_protocol, "PLAINTEXT");
@@ -2758,42 +2692,25 @@ mod tests {
     }
 
     #[test]
-    fn authentication_tables_are_structurally_validated_before_startup() {
-        for contents in [
-            "gateway.security.authentication: password\n\
-             gateway.security.users: alice\n",
-            "gateway.security.authentication: password\n\
-             gateway.security.users: :secret\n",
-            "gateway.security.authentication: password\n\
-             gateway.security.users: alice:first,alice:second\n",
-            "gateway.security.authentication: password\n\
-             gateway.security.users: alice:bcrypt:not-a-hash\n",
-            "gateway.security.authentication: token\n\
-             gateway.security.tokens: token-only\n",
-            "gateway.security.authentication: token\n\
-             gateway.security.tokens: token:\n",
-            "gateway.security.authentication: token\n\
-             gateway.security.tokens: token:alice,token:bob\n",
-            "gateway.security.authentication: token\n\
-             gateway.security.tokens: sha256:not-a-digest:alice\n",
-        ] {
-            assert!(load_file(contents).is_err(), "accepted: {contents}");
-        }
+    fn authentication_configuration_is_validated_before_startup() {
+        let prefix = "gateway.security.authentication: password\n";
+        assert!(load_file(&format!("{prefix}{SECURITY_USERS_KEY}: alice:secret\n")).is_ok());
+        let error = load_file(&format!("{prefix}{SECURITY_USERS_KEY}: invalid\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(SECURITY_USERS_KEY), "{error}");
 
-        assert!(
-            load_file(
-                "gateway.security.authentication: password\n\
-                 gateway.security.users: alice:plain-secret,bob:bcrypt:$2b$12$abcdefghijklmnopqrstuuuuuuuuuuuuuuuuuuuuuuuuuuu\n"
-            )
-            .is_ok()
-        );
-        assert!(
-            load_file(
-                "gateway.security.authentication: token\n\
-                 gateway.security.tokens: token:with:colons:alice,sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:bob\n"
-            )
-            .is_ok()
-        );
+        for authentication in ["token", "trusted-header"] {
+            let error = load_file(&format!(
+                "{SECURITY_AUTHENTICATION_KEY}: {authentication}\n"
+            ))
+            .unwrap_err();
+            assert!(matches!(error, ConfigError::Invalid(_)), "{error:?}");
+            assert!(
+                error.to_string().contains(SECURITY_AUTHENTICATION_KEY),
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -2818,12 +2735,9 @@ mod tests {
             "gateway.rest.write.rate-limit.requests-per-second: 0\n",
             // The mode's credential table is missing.
             "gateway.security.authentication: password\n",
-            "gateway.security.authentication: token\n",
-            "gateway.security.authentication: trusted-header\n\
-             gateway.security.trusted-header.name: \"bad header\"\n",
             "gateway.rest.lookup.max-keys: 0\n",
             "gateway.rest.prefix-lookup.max-prefixes: 0\n",
-            // User identity mode, however it is spelled out, cannot be served yet.
+            // User mode requires a SASL cluster.
             "gateway.security.authentication: password\n\
              gateway.security.users: alice:secret\n\
              gateway.cluster.default.connection.identity-mode: user\n",
@@ -2848,13 +2762,12 @@ mod tests {
              gateway.cluster.default.connection.service.account: canonical-user\n\
              gateway.cluster.default.connection.service.secret: canonical-secret\n\
              gateway.security.authentication: password\n\
-             gateway.security.users: alice:user-secret\n\
-             gateway.security.tokens: token-secret:alice\n",
+             gateway.security.users: alice:user-secret\n",
         )
         .unwrap();
 
         for diagnostic in [config.redacted_debug(), format!("{config:?}")] {
-            for credential in ["canonical-secret", "user-secret", "token-secret"] {
+            for credential in ["canonical-secret", "user-secret"] {
                 assert!(
                     !diagnostic.contains(credential),
                     "leaked {credential}: {diagnostic}"
@@ -2877,8 +2790,8 @@ mod tests {
 
         // Startup errors name an unsupported client option without quoting credentials from the same input.
         let error = load_file(
-            "gateway.security.authentication: token\n\
-             gateway.security.tokens: do-not-leak\n\
+            "gateway.security.authentication: password\n\
+             gateway.security.users: alice:do-not-leak\n\
              gateway.cluster.default.connection.service.secret: also-secret\n\
              gateway.cluster.default.client.writer.unknown-knob: 0\n",
         )
@@ -2914,9 +2827,9 @@ mod tests {
     fn the_environment_overrides_the_file_for_every_option() {
         for entry in CONFIG_ENTRIES {
             if entry.key == METRICS_EXPORTERS_KEY {
-                let file = write_temp_config(&format!("{}: otlp\n", entry.key));
+                let file = write_temp_config(&format!("{}: unknown\n", entry.key));
                 let mut env = no_env();
-                env.insert(environment_variable(entry.key), "prometheus".to_string());
+                env.insert(environment_variable(entry.key), "prometheus".to_owned());
                 let from_env = load(Some(file.path()), &env, &CliOverrides::default())
                     .unwrap_or_else(|error| panic!("{}: {error}", entry.key));
                 let only_env = load(None, &env, &CliOverrides::default())
@@ -2926,7 +2839,9 @@ mod tests {
             }
 
             let (file_value, env_value) = match entry.key {
-                METRICS_ENABLED_KEY | REST_WRITE_RATE_LIMIT_ENABLED_KEY => ("true", "false"),
+                METRICS_ENABLED_KEY | REST_WRITE_RATE_LIMIT_ENABLED_KEY | SECURITY_INSECURE_KEY => {
+                    ("true", "false")
+                }
                 REST_WRITE_MAX_ROWS_KEY
                 | REST_METADATA_MAX_CONCURRENT_REQUESTS_KEY
                 | REST_WRITE_MAX_CONCURRENT_REQUESTS_KEY
@@ -2944,16 +2859,28 @@ mod tests {
                 REST_REQUEST_TIMEOUT_KEY => ("12s", "22s"),
                 REST_HEADER_READ_TIMEOUT_KEY | SHUTDOWN_DRAIN_TIMEOUT_KEY => ("11s", "22s"),
                 // Both modes must be valid on their own: the file value is loaded without the
-                // environment override, and password and token modes need a credential table.
-                SECURITY_AUTHENTICATION_KEY => ("trusted-header", "trust"),
+                // environment override, and password authentication needs a credential table.
+                SECURITY_AUTHENTICATION_KEY => ("password", "trust"),
                 _ => ("file-value", "env-value"),
             };
 
-            let file = write_temp_config(&format!("{}: \"{file_value}\"\n", entry.key));
+            let credentials = if entry.key == SECURITY_AUTHENTICATION_KEY {
+                "gateway.security.users: alice:fixture-secret\n"
+            } else {
+                ""
+            };
+            let file =
+                write_temp_config(&format!("{credentials}{}: \"{file_value}\"\n", entry.key));
             let from_file = load(Some(file.path()), &no_env(), &CliOverrides::default())
                 .unwrap_or_else(|error| panic!("{}: {error}", entry.key));
             let mut env = no_env();
             env.insert(environment_variable(entry.key), env_value.to_string());
+            if entry.key == SECURITY_AUTHENTICATION_KEY {
+                env.insert(
+                    environment_variable(SECURITY_USERS_KEY),
+                    "alice:fixture-secret".to_owned(),
+                );
+            }
             let from_env = load(Some(file.path()), &env, &CliOverrides::default())
                 .unwrap_or_else(|error| panic!("{}: {error}", entry.key));
 

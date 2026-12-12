@@ -1355,6 +1355,15 @@ impl RecordAccumulator {
         incomplete.clear();
     }
 
+    /// Unsequenced idempotent batches have never been drained or sent.
+    pub(crate) fn fail_unsequenced_batches(&self, error: broadcast::Error) {
+        self.fail_queued_batches(
+            self.write_batches.iter_mut(),
+            |batch| !batch.has_batch_sequence(),
+            error,
+        );
+    }
+
     /// Fails the queued batches of `table_path` that were appended under
     /// `table_id`, so a dropped table's pending writes complete instead of
     /// waiting on a leader that never arrives. Batches belonging to another

@@ -48,7 +48,8 @@ use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-type RunError = Box<dyn std::error::Error + Send + Sync>;
+/// A failure to configure, start, or shut down the Gateway.
+pub type RunError = Box<dyn std::error::Error + Send + Sync>;
 
 /// Named terminal result from one process-owned asynchronous subsystem.
 struct TaskExit {
@@ -249,7 +250,10 @@ impl RunningGateway {
 
 /// Runs the gateway until a process shutdown signal or any process-owned task exits unexpectedly.
 pub async fn run(config: GatewayConfig) -> Result<(), RunError> {
-    let mut gateway = start(config).await?;
+    wait_for_shutdown(start(config).await?).await
+}
+
+pub(crate) async fn wait_for_shutdown(mut gateway: RunningGateway) -> Result<(), RunError> {
     let unexpected_exit = tokio::select! {
         biased;
         result = gateway.tasks.join_next() => {
@@ -266,15 +270,22 @@ pub async fn run(config: GatewayConfig) -> Result<(), RunError> {
 /// Validates the complete configuration, then binds listeners and starts serving without requiring Fluss to be
 /// available.
 pub async fn start(config: GatewayConfig) -> Result<RunningGateway, RunError> {
-    config.validate()?;
+    crate::GatewayBuilder::new().start(config).await
+}
+
+pub(crate) async fn start_with_authentication(
+    config: GatewayConfig,
+    authentication: Arc<rest::auth::HttpAuthentication>,
+) -> Result<RunningGateway, RunError> {
     let backend = Arc::new(NativeFlussBackend::from_config(&config));
-    start_internal(config, backend).await
+    start_internal(config, backend, authentication).await
 }
 
 /// Binds the listeners, installs the router, and spawns every process-owned task.
 async fn start_internal(
     config: GatewayConfig,
     backend: Arc<NativeFlussBackend>,
+    authentication: Arc<rest::auth::HttpAuthentication>,
 ) -> Result<RunningGateway, RunError> {
     log::debug!("effective configuration: {}", config.redacted_debug());
     for warning in config.warnings() {
@@ -300,11 +311,11 @@ async fn start_internal(
 
     let readiness = Arc::new(Readiness::new());
     let router = rest::build(
-        &config.server.rest,
-        &config.request_limits,
+        &config,
         backend.clone(),
         &readiness,
         local_addr,
+        authentication,
     );
     let header_read_timeout = config.server.rest.header_read_timeout.get();
     let connection_drain = connection_drain_budget(config.shutdown.drain_timeout.get());
@@ -486,7 +497,7 @@ async fn serve(
 async fn accept_with_retry(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
     loop {
         match listener.accept().await {
-            Ok((socket, _remote)) => return socket,
+            Ok((socket, _)) => return socket,
             Err(error) => handle_accept_error(error).await,
         }
     }
@@ -748,7 +759,11 @@ mod tests {
         config.server.metrics.enabled = false;
         let backend = Arc::new(NativeFlussBackend::from_config(&config));
 
-        let gateway = start_internal(config, backend.clone())
+        let auth = rest::auth::HttpAuthentication::new(
+            crate::config::AuthenticationMode::Trust,
+            crate::auth::build(&config.security).unwrap(),
+        );
+        let gateway = start_internal(config, backend.clone(), auth)
             .await
             .expect("the gateway starts");
         gateway.shutdown().await.expect("clean shutdown");

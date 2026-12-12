@@ -46,20 +46,27 @@ currently supports:
   `POST /v1/clusters/{cluster}/databases/{database}/tables/{table}/records`,
   with per-entry outcomes.
 
-The backend runtime owns one shared service connection per configured cluster. A
-connection is opened lazily on the first request that needs it, shared by every
-request to that cluster, released after the configured
-`connection.idle-timeout`, and drained during shutdown. Concurrent cold requests
-serialize behind one connection attempt. Cancelling that request cancels its
-attempt and lets the next waiter retry; bootstrap timeout and retry behavior
-remain owned by `fluss-rust`.
-Connections use Fluss's default plaintext protocol unless
-`connection.security.protocol: sasl` selects the configured service account. A
-broken transport is left to the native client, which reconnects the affected
-server on its own.
-`connection.identity-mode: user` is refused at startup until Fluss supports
-act-as. Lookup and prefix-lookup APIs, HTTP caller authentication, and user
-identity propagation remain follow-up work.
+By default, the Gateway shares one native connection per configured cluster.
+Setting `connection.identity-mode: user` opens a connection for each verified
+HTTP principal. The Gateway uses the SASL/PLAIN service credentials and sends
+the principal's name as the authorization ID. Configure proxy grants on the
+Fluss listener and ACLs for the end users. User mode requires verified HTTP
+authentication and caps connections per cluster with `connection.max`
+(default 512).
+
+Connections open on demand, share concurrent dials for the same identity, and
+close on idle expiry or shutdown. Plaintext is the default in service mode.
+Lookup and prefix-lookup APIs remain follow-up work.
+
+HTTP caller authentication supports `trust` (anonymous or an optional Basic
+username) and `password` (Basic with plaintext/bcrypt records). See
+`conf/gateway.yaml` and the Gateway security documentation for configuration
+and deployment requirements. Native TLS termination is tracked separately in #4470.
+
+Gateway exposes a protocol-neutral `Authenticator` and compile-time registration
+through `GatewayBuilder`. Provider implementations, SDKs, private configuration,
+and their registration belong in downstream projects, not the community binary.
+See the [authentication extension contract](../website/docs/gateway/index.md#building-a-custom-authentication-provider).
 
 ## Distribution and container
 
@@ -105,9 +112,14 @@ just image-smoke  # run container health and shutdown smoke tests
 The E2E test requires Docker. It builds and invokes the `fluss-test-cluster`
 helper from the `fluss-rust` workspace, creates catalog objects in a real Fluss
 cluster, then verifies the cluster, database, and table REST APIs through both
-its plaintext and SASL endpoints. Set `FLUSS_IMAGE` and `FLUSS_VERSION` to
-select the Fluss image; CI builds and uses `fluss:dev` from the same source
-revision.
+its plaintext and SASL endpoints, including per-user ACL checks. Set
+`FLUSS_IMAGE` and `FLUSS_VERSION` to an image supporting SASL proxy authorization
+(#3857); the helper's default 0.9.1 image does not support it. CI builds and uses
+`fluss:dev` from the same source revision and runs all E2E tests without opt-in.
+
+```sh
+FLUSS_IMAGE=fluss FLUSS_VERSION=dev just test-e2e
+```
 
 Plaintext is the default and must not carry service credentials. To use
 SASL/PLAIN, configure all three options explicitly:
