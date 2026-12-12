@@ -844,9 +844,14 @@ public class TieringSourceEnumerator
                         tableId,
                         e);
             } else {
+                // Keep the buckets tracked so a later finish, failover, or close can retry.
+                // The server-side lease still expires if every retry fails.
+                leasedBucketsByTable
+                        .computeIfAbsent(tableId, id -> ConcurrentHashMap.newKeySet())
+                        .addAll(bucketsToRelease);
                 LOG.error(
-                        "Failed to release kv snapshot lease for tiering table {}. The lease "
-                                + "will expire naturally on the server side.",
+                        "Failed to release kv snapshot lease for tiering table {}. The buckets "
+                                + "stay tracked so a later release can retry.",
                         tableId,
                         e);
             }
