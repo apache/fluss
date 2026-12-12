@@ -629,6 +629,96 @@ class BucketRoutingTest {
     }
 
     @ParameterizedTest
+    @EnumSource(ConfigOptions.NoKeyAssigner.class)
+    void testExplicitBucketSurvivesBatchRolloverAndReenqueue(ConfigOptions.NoKeyAssigner strategy)
+            throws Exception {
+        TableInfo table = tableInfo(2, false, false);
+        RecordAccumulator accumulator = accumulator(strategy);
+        Cluster resolved = cluster(2, true);
+        try {
+            accumulator.append(
+                    record(table, WriteFormat.COMPACTED_LOG, 0, 1).withBucket(1),
+                    (bucket, offset, error) -> {},
+                    resolved);
+            Deque<WriteBatch> selected = accumulator.getDequeOrThrow(PATH, 1);
+            assertThat(selected).hasSize(1);
+            WriteBatch first = selected.getFirst();
+            first.close();
+
+            ReadyWriteBatch drained =
+                    accumulator
+                            .drain(resolved, Collections.singleton(1), Integer.MAX_VALUE)
+                            .get(1)
+                            .get(0);
+            assertThat(drained.writeBatch()).isSameAs(first);
+            assertThat(drained.tableBucket().getBucket()).isEqualTo(1);
+            assertThat(accumulator.reEnqueue(drained)).isTrue();
+
+            accumulator.append(
+                    record(table, WriteFormat.COMPACTED_LOG, 0, 2).withBucket(1),
+                    (bucket, offset, error) -> {},
+                    resolved);
+            assertThat(selected).hasSize(2);
+            assertThat(selected).allSatisfy(batch -> assertThat(batch.bucketId()).isEqualTo(1));
+            assertThat(accumulator.getDequeOrThrow(PATH, 0)).isNull();
+            for (WriteBatch batch : selected) {
+                batch.close();
+                assertThat(readRows(batch, table, WriteFormat.COMPACTED_LOG))
+                        .extracting(row -> row.getInt(1))
+                        .containsExactly(batch == first ? 1 : 2);
+            }
+        } finally {
+            accumulator.close();
+            accumulator.abortAllBatches(new RuntimeException("test cleanup"));
+            accumulator.destroyResources();
+        }
+    }
+
+    @Test
+    void testExplicitBucketRejectsInvalidRouting() throws Exception {
+        TableInfo noKeyTable = tableInfo(2, false, false);
+        TableInfo keyedTable = tableInfo(2, true, false);
+        RecordAccumulator accumulator = accumulator(ConfigOptions.NoKeyAssigner.STICKY);
+        RecordAccumulator keyedAccumulator = accumulator(ConfigOptions.NoKeyAssigner.STICKY);
+        Cluster resolved = cluster(2, true);
+        try {
+            assertThatThrownBy(
+                            () ->
+                                    accumulator.append(
+                                            record(noKeyTable, WriteFormat.COMPACTED_LOG, 0, 1)
+                                                    .withBucket(-1),
+                                            (bucket, offset, error) -> {},
+                                            resolved))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(
+                            () ->
+                                    accumulator.append(
+                                            record(noKeyTable, WriteFormat.COMPACTED_LOG, 0, 1)
+                                                    .withBucket(2),
+                                            (bucket, offset, error) -> {},
+                                            resolved))
+                    .isInstanceOf(IllegalArgumentException.class);
+            int assigned = new HashBucketAssigner().assignBucket(new byte[] {0}, 2);
+            assertThatThrownBy(
+                            () ->
+                                    keyedAccumulator.append(
+                                            record(keyedTable, WriteFormat.COMPACTED_LOG, 0, 1)
+                                                    .withBucket(1 - assigned),
+                                            (bucket, offset, error) -> {},
+                                            resolved))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThat(accumulator.hasUnDrained()).isFalse();
+        } finally {
+            accumulator.close();
+            accumulator.abortAllBatches(new RuntimeException("test cleanup"));
+            accumulator.destroyResources();
+            keyedAccumulator.close();
+            keyedAccumulator.abortAllBatches(new RuntimeException("test cleanup"));
+            keyedAccumulator.destroyResources();
+        }
+    }
+
+    @ParameterizedTest
     @ValueSource(ints = {1, 4})
     void testResolveWhileAppendWaitsForExhaustedBuffer(int newCount) throws Exception {
         TestingWriterMetricGroup metrics = TestingWriterMetricGroup.newInstance();

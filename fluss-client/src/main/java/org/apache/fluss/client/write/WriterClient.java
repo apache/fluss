@@ -22,6 +22,7 @@ import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.metrics.WriterMetricGroup;
 import org.apache.fluss.client.write.RecordAccumulator.RecordAppendResult;
+import org.apache.fluss.cluster.Cluster;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.FlussRuntimeException;
@@ -29,6 +30,7 @@ import org.apache.fluss.exception.IllegalConfigurationException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.metadata.TableOrPartition;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.metrics.ClientMetricGroup;
 import org.apache.fluss.utils.AutoPartitionStrategy;
@@ -38,6 +40,7 @@ import org.apache.fluss.utils.concurrent.ExecutorThreadFactory;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
 
 import java.time.Duration;
@@ -47,7 +50,9 @@ import java.util.Collections;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
+import static org.apache.fluss.utils.ExceptionUtils.findThrowable;
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.apache.fluss.utils.PartitionUtils.generateAutoPartitionTime;
 
@@ -91,6 +96,7 @@ public class WriterClient {
     private final IdempotenceManager idempotenceManager;
     private final WriterMetricGroup writerMetricGroup;
     private final DynamicPartitionCreator dynamicPartitionCreator;
+    private volatile Thread senderThread;
 
     public WriterClient(
             Configuration conf,
@@ -124,7 +130,11 @@ public class WriterClient {
                             conf, idempotenceManager, writerMetricGroup, SystemClock.getInstance());
             this.sender = newSender(acks, retries);
             this.ioThreadPool = createThreadPool();
-            ioThreadPool.submit(sender);
+            ioThreadPool.submit(
+                    () -> {
+                        senderThread = Thread.currentThread();
+                        sender.run();
+                    });
 
             this.dynamicPartitionCreator =
                     new DynamicPartitionCreator(
@@ -188,25 +198,8 @@ public class WriterClient {
         try {
             throwIfWriterClosed();
 
-            TableInfo tableInfo = record.getTableInfo();
-            PhysicalTablePath physicalTablePath = record.getPhysicalTablePath();
-            // Resolve retired partitions before appending so their records target the historical
-            // partition.
-            if (tableInfo.isPartitioned()) {
-                boolean historicalPartitionEnabled =
-                        accumulator.checkAndCacheHistoricalPartitionEnabled(tableInfo);
-                if (historicalPartitionEnabled
-                        && mayBeExpiredHistoricalPartition(
-                                physicalTablePath, tableInfo, Instant.now())) {
-                    resolveHistoricalWriteTarget(physicalTablePath, tableInfo);
-                } else {
-                    dynamicPartitionCreator.checkAndCreatePartitionAsync(
-                            physicalTablePath, tableInfo);
-                }
-            }
-
-            RecordAppendResult result =
-                    accumulator.append(record, callback, metadataUpdater.getCluster());
+            Cluster cluster = resolveLayoutForAppend(record);
+            RecordAppendResult result = accumulator.append(record, callback, cluster);
 
             if (result.batchIsFull || result.newBatchCreated) {
                 LOG.trace(
@@ -215,6 +208,9 @@ public class WriterClient {
                 sender.wakeup();
             }
         } catch (Exception e) {
+            if (record.getBucketId() != null && e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
             // A partition-creation failure may close the accumulator before this record is
             // registered. Preserve that failure instead of reporting only "Writer closed".
             Throwable fatalError = sender.getFatalError();
@@ -225,6 +221,131 @@ public class WriterClient {
                             sender != null && sender.isRunning() ? "running" : "closed"),
                     fatalError == null ? e : fatalError);
         }
+    }
+
+    private Cluster resolveLayoutForAppend(WriteRecord record)
+            throws InterruptedException, TimeoutException {
+        TableInfo tableInfo = record.getTableInfo();
+        if (!tableInfo.isPartitioned()) {
+            return metadataUpdater.getCluster();
+        }
+
+        PhysicalTablePath path = record.getPhysicalTablePath();
+        // Resolve retired partitions before appending so their records target the historical
+        // partition.
+        if (accumulator.checkAndCacheHistoricalPartitionEnabled(tableInfo)
+                && mayBeExpiredHistoricalPartition(path, tableInfo, Instant.now())) {
+            resolveHistoricalWriteTarget(path, tableInfo);
+            return metadataUpdater.getCluster();
+        }
+
+        boolean awaitingPartitionCreation =
+                dynamicPartitionCreator.checkAndCreatePartitionAsync(path, tableInfo);
+        Cluster cluster = metadataUpdater.getCluster();
+        if (record.getBucketId() == null || accumulator.hasResolvedPartitionLayout(path)) {
+            return cluster;
+        }
+
+        long startNanos = System.nanoTime();
+        long timeoutMs = conf.get(ConfigOptions.CLIENT_REQUEST_TIMEOUT).toMillis();
+        if (getPartitionBucketCount(path, cluster) == null) {
+            cluster =
+                    waitForBucketMetadata(
+                            path,
+                            metadataUpdater,
+                            awaitingPartitionCreation,
+                            timeoutMs,
+                            startNanos,
+                            this::throwIfWriterClosed);
+        }
+        if (accumulator.ensureResolvedLayout(tableInfo, path, cluster)) {
+            return cluster;
+        }
+
+        // Resolving queued batches can invoke failure callbacks. Leave that to the sender.
+        if (Thread.currentThread() == senderThread) {
+            throw new IllegalStateException(
+                    "The sender thread cannot wait for the bucket layout of " + path + '.');
+        }
+        while (!accumulator.hasResolvedPartitionLayout(path)) {
+            throwIfWriterClosed();
+            long remainingMs = remainingMetadataWaitMs(path, timeoutMs, startNanos);
+            sender.wakeup();
+            Thread.sleep(Math.min(100, remainingMs));
+        }
+        return cluster;
+    }
+
+    /**
+     * Refreshes a missing partition layout. Concurrent writers can reuse a layout obtained while
+     * waiting for the metadata lock.
+     *
+     * <p>The timeout prevents starting further requests after the budget expires. Waiting for the
+     * shared metadata lock and an in-progress RPC can exceed it; the RPC has its own timeout.
+     */
+    static Cluster waitForBucketMetadata(
+            PhysicalTablePath targetPath,
+            MetadataUpdater metadataUpdater,
+            boolean awaitingPartitionCreation,
+            long timeoutMs,
+            long startNanos,
+            Runnable checkWriterState)
+            throws InterruptedException, TimeoutException {
+        while (true) {
+            checkWriterState.run();
+            try {
+                synchronized (metadataUpdater) {
+                    // A preceding caller may have resolved this layout while we waited for the
+                    // same lock used by MetadataUpdater's blocking refresh.
+                    checkWriterState.run();
+                    Cluster cluster = metadataUpdater.getCluster();
+                    if (getPartitionBucketCount(targetPath, cluster) != null) {
+                        return cluster;
+                    }
+                    remainingMetadataWaitMs(targetPath, timeoutMs, startNanos);
+                    metadataUpdater.updatePhysicalTableMetadata(Collections.singleton(targetPath));
+                    cluster = metadataUpdater.getCluster();
+                    if (getPartitionBucketCount(targetPath, cluster) != null) {
+                        return cluster;
+                    }
+                }
+            } catch (PartitionNotExistException e) {
+                if (!awaitingPartitionCreation) {
+                    throw e;
+                }
+            } catch (FlussRuntimeException e) {
+                if (findThrowable(e, InterruptedException.class).isPresent()) {
+                    Thread.currentThread().interrupt();
+                }
+                throw e;
+            }
+            checkWriterState.run();
+            long remainingMs = remainingMetadataWaitMs(targetPath, timeoutMs, startNanos);
+            Thread.sleep(Math.min(100, remainingMs));
+        }
+    }
+
+    private static long remainingMetadataWaitMs(
+            PhysicalTablePath targetPath, long timeoutMs, long startNanos) throws TimeoutException {
+        long remainingMs =
+                timeoutMs - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+        if (remainingMs <= 0) {
+            throw new TimeoutException(
+                    "Could not resolve bucket metadata for "
+                            + targetPath
+                            + " within "
+                            + timeoutMs
+                            + " ms.");
+        }
+        return remainingMs;
+    }
+
+    @Nullable
+    private static Integer getPartitionBucketCount(PhysicalTablePath targetPath, Cluster cluster) {
+        Long partitionId = cluster.getPartitionId(targetPath).orElse(null);
+        return partitionId == null
+                ? null
+                : cluster.getBucketCount(TableOrPartition.ofPartition(partitionId)).orElse(null);
     }
 
     /**

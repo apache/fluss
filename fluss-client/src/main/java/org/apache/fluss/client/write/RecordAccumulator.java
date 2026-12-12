@@ -351,6 +351,19 @@ public final class RecordAccumulator {
         }
     }
 
+    boolean hasResolvedPartitionLayout(PhysicalTablePath path) {
+        BucketAndWriteBatches context = writeBatches.get(path);
+        return context != null && context.bucketCount != null;
+    }
+
+    /** Initializes a new partition context. The sender resolves existing tentative layouts. */
+    boolean ensureResolvedLayout(TableInfo tableInfo, PhysicalTablePath path, Cluster cluster) {
+        BucketAndWriteBatches context =
+                writeBatches.computeIfAbsent(
+                        path, k -> createBucketAndWriteBatches(tableInfo, path, cluster));
+        return context.bucketCount != null;
+    }
+
     private BucketAndWriteBatches createBucketAndWriteBatches(
             TableInfo tableInfo, PhysicalTablePath path, Cluster cluster) {
         int tempBucketCount =
@@ -1007,8 +1020,7 @@ public final class RecordAccumulator {
             BucketAndWriteBatches context)
             throws Exception {
         int bucketCount = context.routingBucketCount();
-        int bucketId =
-                context.bucketAssigner.assignBucket(record.getBucketKey(), cluster, bucketCount);
+        int bucketId = assignBucket(record, cluster, context, bucketCount);
         Deque<WriteBatch> deque =
                 context.batches.computeIfAbsent(bucketId, k -> new ArrayDeque<>());
         synchronized (deque) {
@@ -1017,13 +1029,40 @@ public final class RecordAccumulator {
                 return result;
             }
         }
-        if (context.bucketAssigner.abortIfBatchFull()) {
+        if (record.getBucketId() == null && context.bucketAssigner.abortIfBatchFull()) {
             context.bucketAssigner.onNewBatch(cluster, bucketCount, bucketId);
             bucketId =
                     context.bucketAssigner.assignBucket(
                             record.getBucketKey(), cluster, bucketCount);
         }
         return new RecordAppendResult(new BucketAssignment(bucketId, bucketCount));
+    }
+
+    private int assignBucket(
+            WriteRecord record, Cluster cluster, BucketAndWriteBatches context, int bucketCount) {
+        Integer bucketId = record.getBucketId();
+        if (bucketId == null) {
+            return context.bucketAssigner.assignBucket(record.getBucketKey(), cluster, bucketCount);
+        }
+
+        if (bucketId < 0 || bucketId >= bucketCount) {
+            throw new IllegalArgumentException(
+                    String.format(
+                            "Bucket id %s is out of range for %s with %s buckets.",
+                            bucketId, context.targetPath, bucketCount));
+        }
+        if (record.getBucketKey() != null) {
+            int assignedBucket =
+                    context.bucketAssigner.assignBucket(
+                            record.getBucketKey(), cluster, bucketCount);
+            if (bucketId != assignedBucket) {
+                throw new IllegalArgumentException(
+                        String.format(
+                                "Bucket id %s does not match bucket %s determined by the bucket key for %s.",
+                                bucketId, assignedBucket, context.targetPath));
+            }
+        }
+        return bucketId;
     }
 
     private RecordAppendResult appendWithAllocatedMemory(
@@ -1060,9 +1099,7 @@ public final class RecordAccumulator {
         int currentBucketCount = context.routingBucketCount();
         if (bucketCount != currentBucketCount) {
             bucketCount = currentBucketCount;
-            bucketId =
-                    context.bucketAssigner.assignBucket(
-                            writeRecord.getBucketKey(), cluster, bucketCount);
+            bucketId = assignBucket(writeRecord, cluster, context, bucketCount);
         }
         Deque<WriteBatch> deque =
                 context.batches.computeIfAbsent(bucketId, k -> new ArrayDeque<>());
