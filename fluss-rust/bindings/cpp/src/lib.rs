@@ -1354,6 +1354,7 @@ fn new_connection(config: &ffi::FfiConfig) -> ffi::FfiPtrResult {
         lookup_max_retries: config.lookup_max_retries,
         lookup_retry_backoff_ms: config.lookup_retry_backoff_ms,
         lookup_retry_max_backoff_ms: config.lookup_retry_max_backoff_ms,
+        ..Default::default()
     };
 
     let conn = RUNTIME.block_on(async { fcore::client::FlussConnection::new(config_core).await });

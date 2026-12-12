@@ -875,7 +875,10 @@ mod tests {
         let cluster = Arc::new(Cluster::from_metadata_response(nodes, None).unwrap());
         let metadata = Arc::new(Metadata::new_for_test(cluster));
         let manager = SecurityTokenManager::new(metadata.connections.clone(), metadata)
-            .with_retry_backoff_for_test(Duration::ZERO);
+            .with_config(&crate::config::Config {
+                filesystem_security_token_renewal_backoff_ms: 1,
+                ..Default::default()
+            });
         let mut credentials = manager.subscribe_for_download();
         let mut last_error = credentials.last_error.clone();
         let (allow_success, observed_failure) = oneshot::channel();
@@ -913,6 +916,58 @@ mod tests {
         .expect("the token manager should retry within the credential wait");
         assert_eq!(properties["access_key_id"], "test-key");
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn token_manager_uses_configured_backoff_after_failed_renewal() {
+        use crate::client::SecurityTokenManager;
+        use crate::config::Config;
+        use crate::proto::GetFileSystemSecurityTokenResponse;
+
+        let token_api = ApiKey::GetFileSystemSecurityToken;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nodes = server_metadata(&[1], listener.local_addr().unwrap().port());
+        let cluster = Arc::new(Cluster::from_metadata_response(nodes, None).unwrap());
+        let metadata = Arc::new(Metadata::new_for_test(cluster));
+        let config = Config {
+            filesystem_security_token_renewal_backoff_ms: 200,
+            ..Default::default()
+        };
+        let manager =
+            SecurityTokenManager::new(metadata.connections.clone(), metadata).with_config(&config);
+        manager.start();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut stream =
+                accept_handshake(&listener, ServerType::TabletServer, &[token_api]).await;
+            serve_success(
+                &mut stream,
+                token_api,
+                &GetFileSystemSecurityTokenResponse {
+                    expiration_time: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let mut reply = read_request(&mut stream, token_api).await;
+            reply[0] = 1;
+            ErrorResponse {
+                error_code: FlussError::NetworkException.code(),
+                error_message: None,
+            }
+            .encode(&mut reply)
+            .unwrap();
+            let failed_at = tokio::time::Instant::now();
+            write_reply(&mut stream, &reply).await;
+
+            read_request(&mut stream, token_api).await;
+            assert!(
+                failed_at.elapsed()
+                    >= Duration::from_millis(config.filesystem_security_token_renewal_backoff_ms)
+            );
+        })
+        .await
+        .expect("renewal should retry at the configured delay");
     }
 
     fn unavailable_ids(metadata: &Metadata) -> HashSet<i32> {

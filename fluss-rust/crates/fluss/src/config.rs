@@ -29,6 +29,7 @@ const DEFAULT_WRITER_DYNAMIC_CREATE_PARTITION_ENABLED: bool = true;
 const DEFAULT_RETRIES: i32 = i32::MAX;
 const DEFAULT_PREFETCH_NUM: usize = 4;
 const DEFAULT_DOWNLOAD_THREADS: usize = 3;
+pub(crate) const DEFAULT_FILESYSTEM_SECURITY_TOKEN_RENEWAL_BACKOFF_MS: u64 = 30_000;
 const DEFAULT_SCANNER_REMOTE_LOG_READ_CONCURRENCY: usize = 4;
 const DEFAULT_MAX_POLL_RECORDS: usize = 500;
 const DEFAULT_SCANNER_LOG_FETCH_MAX_BYTES: i32 = 16 * 1024 * 1024;
@@ -142,6 +143,19 @@ pub struct Config {
     /// With `kv-snapshot`, must not exceed `tokio::sync::Semaphore::MAX_PERMITS`.
     #[arg(long, default_value_t = DEFAULT_DOWNLOAD_THREADS)]
     pub remote_file_download_thread_num: usize,
+
+    /// Delay in milliseconds before retrying a failed filesystem token renewal. Must be positive.
+    /// Retriable failures before the first token arrives cap this delay at 5 seconds.
+    #[arg(
+        long,
+        visible_alias = "client.filesystem.security.token.renewal.backoff",
+        default_value_t = DEFAULT_FILESYSTEM_SECURITY_TOKEN_RENEWAL_BACKOFF_MS
+    )]
+    #[serde(
+        alias = "client.filesystem.security.token.renewal.backoff",
+        default = "default_filesystem_security_token_renewal_backoff_ms"
+    )]
+    pub filesystem_security_token_renewal_backoff_ms: u64,
 
     /// Intra-file read concurrency for remote log and KV snapshot downloads.
     /// Download path always uses streaming reader.
@@ -336,6 +350,10 @@ impl std::fmt::Debug for Config {
                 &self.remote_file_download_thread_num,
             )
             .field(
+                "filesystem_security_token_renewal_backoff_ms",
+                &self.filesystem_security_token_renewal_backoff_ms,
+            )
+            .field(
                 "scanner_log_max_poll_records",
                 &self.scanner_log_max_poll_records,
             )
@@ -415,6 +433,8 @@ impl Default for Config {
                 DEFAULT_WRITER_DYNAMIC_CREATE_PARTITION_ENABLED,
             scanner_remote_log_prefetch_num: DEFAULT_PREFETCH_NUM,
             remote_file_download_thread_num: DEFAULT_DOWNLOAD_THREADS,
+            filesystem_security_token_renewal_backoff_ms:
+                DEFAULT_FILESYSTEM_SECURITY_TOKEN_RENEWAL_BACKOFF_MS,
             scanner_remote_log_read_concurrency: DEFAULT_SCANNER_REMOTE_LOG_READ_CONCURRENCY,
             scanner_io_tmp_dir: None,
             scanner_log_max_poll_records: DEFAULT_MAX_POLL_RECORDS,
@@ -446,6 +466,10 @@ impl Default for Config {
             lookup_retry_max_backoff_ms: DEFAULT_LOOKUP_RETRY_MAX_BACKOFF_MS,
         }
     }
+}
+
+fn default_filesystem_security_token_renewal_backoff_ms() -> u64 {
+    DEFAULT_FILESYSTEM_SECURITY_TOKEN_RENEWAL_BACKOFF_MS
 }
 
 impl Config {
@@ -509,6 +533,9 @@ impl Config {
         }
         if self.remote_file_download_thread_num == 0 {
             return Err("remote_file_download_thread_num must be > 0".to_string());
+        }
+        if self.filesystem_security_token_renewal_backoff_ms == 0 {
+            return Err("filesystem_security_token_renewal_backoff_ms must be > 0".to_string());
         }
         #[cfg(feature = "kv-snapshot")]
         if self.remote_file_download_thread_num > tokio::sync::Semaphore::MAX_PERMITS {
@@ -624,6 +651,38 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_filesystem_security_token_renewal_backoff_config() {
+        let default = Config::parse_from(["fluss"]);
+        assert_eq!(default.filesystem_security_token_renewal_backoff_ms, 30_000);
+        let key = "client.filesystem.security.token.renewal.backoff";
+        let custom = Config::parse_from(["fluss", &format!("--{key}"), "2500"]);
+        assert_eq!(custom.filesystem_security_token_renewal_backoff_ms, 2500);
+        assert!(custom.validate_scanner().is_ok());
+        assert!(
+            Config {
+                filesystem_security_token_renewal_backoff_ms: 0,
+                ..Config::default()
+            }
+            .validate_scanner()
+            .is_err()
+        );
+
+        let mut json = serde_json::to_value(Config::default()).unwrap();
+        json["security_sasl_password"] = "".into();
+        json.as_object_mut()
+            .unwrap()
+            .remove("filesystem_security_token_renewal_backoff_ms");
+        let restored: Config = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(
+            restored.filesystem_security_token_renewal_backoff_ms,
+            30_000
+        );
+        json[key] = 2500.into();
+        let restored: Config = serde_json::from_value(json).unwrap();
+        assert_eq!(restored.filesystem_security_token_renewal_backoff_ms, 2500);
+    }
 
     #[test]
     fn test_default_is_not_sasl() {
