@@ -29,8 +29,8 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
 
+import static org.apache.fluss.config.FlussConfigUtils.getDefaultRemoteDataDir;
 import static org.apache.fluss.config.FlussConfigUtils.validateRemoteDataDirs;
 
 /**
@@ -46,10 +46,15 @@ import static org.apache.fluss.config.FlussConfigUtils.validateRemoteDataDirs;
  */
 public class RemoteDirDynamicLoader implements ServerReconfigurable, AutoCloseable {
 
+    // ZooKeeperClient uses the startup directory for legacy tables and partitions, even when
+    // replaying a dynamic configuration persisted by an older coordinator.
+    private final String defaultRemoteDataDir;
+
     private volatile RemoteDirSelector remoteDirSelector;
     private Configuration currentConfiguration;
 
     public RemoteDirDynamicLoader(Configuration configuration) {
+        this.defaultRemoteDataDir = getDefaultRemoteDataDir(configuration);
         this.currentConfiguration = configuration;
         this.remoteDirSelector = createRemoteDirSelector(configuration);
     }
@@ -60,32 +65,36 @@ public class RemoteDirDynamicLoader implements ServerReconfigurable, AutoCloseab
 
     @Override
     public void validate(Configuration newConfig) throws ConfigException {
-        // Validate new remote data dirs contain all old remote data dirs
         Optional<List<String>> newRemoteDataDirsOp =
                 newConfig.getOptional(ConfigOptions.REMOTE_DATA_DIRS);
         if (newRemoteDataDirsOp.isPresent()) {
+            List<String> newRemoteDataDirs = newRemoteDataDirsOp.get();
             List<String> oldRemoteDataDirs =
                     currentConfiguration.get(ConfigOptions.REMOTE_DATA_DIRS);
-            // When old remote.data.dirs is empty, the cluster was using remote.data.dir
-            // as the sole directory. Ensure it is included in new remote.data.dirs.
             if (oldRemoteDataDirs.isEmpty()) {
-                String oldRemoteDataDir = currentConfiguration.get(ConfigOptions.REMOTE_DATA_DIR);
-                if (oldRemoteDataDir != null) {
-                    oldRemoteDataDirs = Collections.singletonList(oldRemoteDataDir);
-                }
+                oldRemoteDataDirs = Collections.singletonList(defaultRemoteDataDir);
             }
-            Set<String> newRemoteDataDirs = new HashSet<>(newRemoteDataDirsOp.get());
-            if (!newRemoteDataDirs.containsAll(oldRemoteDataDirs)) {
+            if (!new HashSet<>(newRemoteDataDirs).containsAll(oldRemoteDataDirs)) {
                 throw new ConfigException(
                         String.format(
                                 "New %s: %s must contain all existing remote data directories: %s. "
                                         + "If you want the Fluss cluster to stop transferring data to a certain path, "
                                         + "keep it in %s and set its weight to 0 in %s.",
                                 ConfigOptions.REMOTE_DATA_DIRS.key(),
-                                newRemoteDataDirsOp.get(),
+                                newRemoteDataDirs,
                                 oldRemoteDataDirs,
                                 ConfigOptions.REMOTE_DATA_DIRS.key(),
                                 ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS.key()));
+            }
+            // An older coordinator may have persisted a different order. Allow unrelated updates
+            // until the operator restores the startup directory to the first position.
+            if (!newRemoteDataDirs.equals(oldRemoteDataDirs)
+                    && !defaultRemoteDataDir.equals(newRemoteDataDirs.get(0))) {
+                throw new ConfigException(
+                        String.format(
+                                "The first entry in %s must remain %s because legacy tables and "
+                                        + "partitions use it as their default remote data directory.",
+                                ConfigOptions.REMOTE_DATA_DIRS.key(), defaultRemoteDataDir));
             }
         }
 
