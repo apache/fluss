@@ -393,8 +393,11 @@ public class FlinkTableSource
 
         // handle normal scan
         RowType flussRowType = FlinkConversions.toFlussRowType(tableOutputType);
-        if (projectedFields != null) {
-            flussRowType = flussRowType.project(projectedFields);
+        // Log projection requires a physical column. COUNT(*) can still emit zero-field rows
+        // through the source's output projection after scanning one physical column.
+        int[] scanProjectedFields = normalizeProjection(projectedFields);
+        if (scanProjectedFields != null) {
+            flussRowType = flussRowType.project(scanProjectedFields);
         }
         OffsetsInitializer offsetsInitializer;
         boolean enableLakeSource = false;
@@ -440,7 +443,7 @@ public class FlinkTableSource
                         hasPrimaryKey(),
                         isPartitioned(),
                         flussRowType,
-                        projectedFields,
+                        scanProjectedFields,
                         logRecordBatchFilter,
                         offsetsInitializer,
                         stoppingOffsetsInitializer,
@@ -507,7 +510,7 @@ public class FlinkTableSource
                         "LakeSource must not be null if enable datalake");
         if (projectedFields != null) {
             lakeSource.withProject(
-                    Arrays.stream(projectedFields)
+                    Arrays.stream(normalizeProjection(projectedFields))
                             .mapToObj(field -> new int[] {field})
                             .toArray(int[][]::new));
         }
@@ -698,7 +701,8 @@ public class FlinkTableSource
         this.projectedFields = Arrays.stream(projectedFields).mapToInt(value -> value[0]).toArray();
         this.producedDataType = producedDataType.getLogicalType();
         if (lakeSource != null) {
-            lakeSource.withProject(projectedFields);
+            lakeSource.withProject(
+                    projectedFields.length == 0 ? new int[][] {{0}} : projectedFields);
         }
     }
 
@@ -887,8 +891,18 @@ public class FlinkTableSource
         return null;
     }
 
+    @Nullable
+    private static int[] normalizeProjection(@Nullable int[] projectedFields) {
+        return projectedFields != null && projectedFields.length == 0
+                ? new int[] {0}
+                : projectedFields;
+    }
+
     @Override
     public void applyLimit(long limit) {
+        if (tableConfig.hasDedupKeys()) {
+            return;
+        }
         this.limit = limit;
     }
 
@@ -899,6 +913,7 @@ public class FlinkTableSource
             DataType dataType) {
         // Only supports global count when an exact row count is available.
         if (streaming
+                || tableConfig.hasDedupKeys()
                 || aggregateExpressions.size() != 1
                 || groupingSets.size() > 1
                 || (groupingSets.size() == 1 && groupingSets.get(0).length > 0)

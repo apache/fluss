@@ -53,6 +53,7 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedList;
 import java.util.List;
@@ -78,6 +79,60 @@ class FlinkUnionReadLogTableITCase extends FlinkUnionReadTestBase {
     @BeforeAll
     protected static void beforeAll() {
         FlinkUnionReadTestBase.beforeAll();
+    }
+
+    @Test
+    void testUnionReadDedupLogTable() throws Exception {
+        String table = tableNames.tableName("dedup_union");
+        TablePath path = TablePath.of(DEFAULT_DB, table);
+        batchTEnv.executeSql(
+                "CREATE TABLE "
+                        + table
+                        + " (id INT NOT NULL, payload STRING) WITH ("
+                        + "'bucket.num' = '1', 'table.dedup.keys' = 'id', 'table.datalake.enabled' = 'true', 'table.datalake.freshness' = '500ms')");
+        long tableId = admin.getTableInfo(path).get().getTableId();
+        JobClient tiering = buildTieringJob(execEnv);
+        try {
+            batchTEnv
+                    .executeSql("INSERT INTO " + table + " VALUES (1, 'first'), (1, 'duplicate')")
+                    .await();
+            waitUntilBucketSynced(path, tableId, 1, false);
+        } finally {
+            tiering.cancel().get();
+        }
+
+        batchTEnv
+                .executeSql("INSERT INTO " + table + " VALUES (1, 'ignored'), (2, 'tail')")
+                .await();
+        batchTEnv.executeSql("INSERT INTO " + table + " VALUES (2, 'duplicate')").await();
+
+        List<Row> expected = Arrays.asList(Row.of(1, "first"), Row.of(2, "tail"));
+        assertThat(
+                        CollectionUtil.iteratorToList(
+                                batchTEnv.executeSql("SELECT * FROM " + table).collect()))
+                .containsExactlyInAnyOrderElementsOf(expected);
+        assertThat(
+                        CollectionUtil.iteratorToList(
+                                batchTEnv.executeSql("SELECT COUNT(*) FROM " + table).collect()))
+                .containsExactly(Row.of(2L));
+        assertThat(
+                        CollectionUtil.iteratorToList(
+                                batchTEnv
+                                        .executeSql("SELECT 1 FROM " + table + " LIMIT 1")
+                                        .collect()))
+                .containsExactly(Row.of(1));
+        assertThat(
+                        CollectionUtil.iteratorToList(
+                                batchTEnv
+                                        .executeSql("SELECT * FROM " + table + " LIMIT 2")
+                                        .collect()))
+                .containsExactlyInAnyOrderElementsOf(expected);
+        assertThat(
+                        CollectionUtil.iteratorToList(
+                                batchTEnv
+                                        .executeSql("SELECT * FROM `" + table + "$lake`")
+                                        .collect()))
+                .containsExactly(Row.of(1, "first"));
     }
 
     @Test

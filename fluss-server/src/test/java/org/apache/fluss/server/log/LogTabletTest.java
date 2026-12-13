@@ -20,16 +20,25 @@ package org.apache.fluss.server.log;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
+import org.apache.fluss.exception.CorruptRecordException;
 import org.apache.fluss.exception.OutOfOrderSequenceException;
+import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.record.ChangeType;
+import org.apache.fluss.record.ChangeTypeVector;
+import org.apache.fluss.record.DefaultLogRecordBatch;
 import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.record.LogRecordBatch;
+import org.apache.fluss.record.LogRecordBatchFormat;
 import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.record.LogTestBase;
 import org.apache.fluss.record.MemoryLogRecords;
+import org.apache.fluss.record.bytesview.MemorySegmentBytesView;
+import org.apache.fluss.record.bytesview.MultiBytesView;
 import org.apache.fluss.server.metrics.group.TestingMetricGroups;
+import org.apache.fluss.testutils.DataTestUtils;
 import org.apache.fluss.testutils.common.ManuallyTriggeredScheduledExecutorService;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.CloseableIterator;
@@ -63,7 +72,9 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import static org.apache.fluss.compression.ArrowCompressionInfo.DEFAULT_COMPRESSION;
 import static org.apache.fluss.record.TestData.DATA1;
+import static org.apache.fluss.record.TestData.DATA1_ROW_TYPE;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_ID;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH;
 import static org.apache.fluss.record.TestData.DEFAULT_SCHEMA_ID;
@@ -740,6 +751,93 @@ final class LogTabletTest extends LogTestBase {
         } finally {
             log.close();
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(bytes = {0, 1, 2})
+    void testAppendSegmentedBatch(byte magic) throws Exception {
+        MultiBytesView view = segmentedBatch(magic);
+        MemoryLogRecords first = genMemoryLogRecordsWithWriterId(DATA1.subList(0, 1), 1L, 0, 0L);
+        conf.set(
+                ConfigOptions.LOG_SEGMENT_FILE_SIZE,
+                new MemorySize(first.sizeInBytes() + view.getBytesLength() - 1L));
+        LogTablet log = createLogTablet(conf);
+        try {
+            log.appendAsLeader(first);
+            LogAppendInfo info = log.appendAsLeader(view);
+            assertThat(log.logSegments()).hasSize(2);
+            assertThat(log.activeLogSegment().getBaseOffset()).isEqualTo(1L);
+            LogRecordBatch persisted =
+                    readLog(log, 1L, view.getBytesLength(), FetchIsolation.LOG_END, true)
+                            .getRecords()
+                            .batches()
+                            .iterator()
+                            .next();
+            persisted.ensureValid();
+            assertThat(persisted.magic()).isEqualTo(magic);
+            assertThat(persisted.baseLogOffset()).isEqualTo(1L);
+            assertThat(persisted.commitTimestamp()).isPositive().isEqualTo(info.maxTimestamp());
+            LogAppendInfo retry = log.appendAsLeader(view);
+            assertThat(retry.duplicated()).isTrue();
+            assertThat(retry.firstOffset()).isEqualTo(1L);
+            assertThat(retry.lastOffset()).isEqualTo(2L);
+            assertThat(log.localLogEndOffset()).isEqualTo(3L);
+        } finally {
+            log.close();
+        }
+    }
+
+    private static MultiBytesView segmentedBatch(byte magic) throws Exception {
+        MemoryLogRecords records =
+                DataTestUtils.createBasicMemoryLogRecords(
+                        DATA1_ROW_TYPE,
+                        DEFAULT_SCHEMA_ID,
+                        0L,
+                        0L,
+                        magic,
+                        42L,
+                        0,
+                        Collections.nCopies(2, ChangeType.APPEND_ONLY),
+                        DATA1.subList(0, 2),
+                        LogFormat.ARROW,
+                        DEFAULT_COMPRESSION,
+                        true);
+        DefaultLogRecordBatch batch = (DefaultLogRecordBatch) records.batchIterator().next();
+        return batch.withChangeTypeVector(
+                new byte[] {ChangeTypeVector.SKIPPED_BYTE, ChangeType.APPEND_ONLY.toByteValue()});
+    }
+
+    @Test
+    void testRejectCorruptSegmentedBatch() throws Exception {
+        MultiBytesView view = segmentedBatch((byte) 1);
+        MemorySegmentBytesView prefix = (MemorySegmentBytesView) view.getBytesView(0);
+        MemorySegmentBytesView payload = (MemorySegmentBytesView) view.getBytesView(1);
+        MemorySegment header = prefix.getMemorySegment();
+        assertCorrupt(MultiBytesView.builder().build());
+        assertCorrupt(MultiBytesView.builder().addBytes(new byte[1]).build());
+        assertCorrupt(MultiBytesView.builder().addBytes(header, 1, Integer.MAX_VALUE).build());
+        assertCorrupt(
+                MultiBytesView.builder()
+                        .addBytes(header, 0, LogRecordBatchFormat.HEADER_SIZE_UP_TO_MAGIC)
+                        .build());
+        assertCorrupt(MultiBytesView.builder().addBytes(header, 0, header.size()).build());
+        header.put(LogRecordBatchFormat.MAGIC_OFFSET, (byte) -1);
+        assertCorrupt(view);
+        header.put(LogRecordBatchFormat.MAGIC_OFFSET, (byte) 1);
+        int last = header.size() - 1;
+        byte original = header.get(last);
+        header.put(last, (byte) ~original);
+        assertCorrupt(view);
+        header.put(last, original);
+        MemorySegment data = payload.getMemorySegment();
+        data.put(payload.getPosition(), (byte) ~data.get(payload.getPosition()));
+        assertCorrupt(view);
+        assertThat(logTablet.localLogEndOffset()).isZero();
+    }
+
+    private void assertCorrupt(MultiBytesView view) {
+        assertThatThrownBy(() -> logTablet.appendAsLeader(view))
+                .isInstanceOf(CorruptRecordException.class);
     }
 
     @Test

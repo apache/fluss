@@ -105,6 +105,40 @@ class IcebergTieringITCase extends FlinkIcebergTieringTestBase {
     }
 
     @Test
+    void testTieringDedupLogTable() throws Exception {
+        TablePath path = TablePath.of(DEFAULT_DB, "dedup_tiering");
+        long tableId =
+                createTable(
+                        path,
+                        TableDescriptor.builder()
+                                .schema(
+                                        Schema.newBuilder()
+                                                .column("id", DataTypes.INT().copy(false))
+                                                .column("category", DataTypes.STRING().copy(false))
+                                                .build())
+                                .distributedBy(1, "id")
+                                .property(ConfigOptions.TABLE_DEDUP_KEYS, "id, category")
+                                .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
+                                .property(
+                                        ConfigOptions.TABLE_DATALAKE_FRESHNESS,
+                                        Duration.ofMillis(500))
+                                .build());
+        TableBucket bucket = new TableBucket(tableId, 0);
+        writeRows(path, Collections.singletonList(row(1, "a")), true);
+        writeRows(path, Arrays.asList(row(1, "a"), row(1, "b")), true);
+        writeRows(path, Arrays.asList(row(1, "a"), row(1, "b")), true);
+        long endOffset = getLeaderReplica(bucket).getLogTablet().localLogEndOffset();
+        assertThat(endOffset).isGreaterThanOrEqualTo(4L);
+        JobClient job = buildTieringJob(execEnv);
+        try {
+            assertReplicaStatus(bucket, endOffset);
+            checkDataInIcebergAppendOnlyTable(path, Arrays.asList(row(1, "a"), row(1, "b")));
+        } finally {
+            job.cancel().get();
+        }
+    }
+
+    @Test
     void testTiering() throws Exception {
         // create a pk table, write some records and wait until snapshot finished
         TablePath t1 = TablePath.of(DEFAULT_DB, "pkTable");

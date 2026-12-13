@@ -17,6 +17,7 @@
 
 package org.apache.fluss.record;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.LogFormat;
@@ -172,6 +173,27 @@ public class LogRecordReadContext
     // -------------------------------------------------------------------------
     //  Internal factory methods
     // -------------------------------------------------------------------------
+
+    /** Creates a local Arrow reader that owns the supplied allocator. */
+    @Internal
+    public static LogRecordReadContext createArrowReadContext(
+            TableInfo tableInfo,
+            @Nullable Projection projection,
+            SchemaGetter schemaGetter,
+            BufferAllocator bufferAllocator) {
+        RowType rowType = tableInfo.getRowType();
+        int[] fields =
+                projection == null
+                        ? IntStream.range(0, rowType.getFieldCount()).toArray()
+                        : projection.getProjection();
+        return new LogRecordReadContext(
+                tableInfo.getTableId(),
+                LogFormat.ARROW,
+                new ReadTarget(tableInfo.getSchemaId(), rowType, fields, LogFormat.ARROW),
+                bufferAllocator,
+                false,
+                schemaGetter);
+    }
 
     private static LogRecordReadContext createArrowReadContext(
             long tableId,

@@ -28,6 +28,7 @@ import org.apache.fluss.metrics.Counter;
 import org.apache.fluss.metrics.Histogram;
 import org.apache.fluss.record.FileLogProjection;
 import org.apache.fluss.record.MemoryLogRecords;
+import org.apache.fluss.record.bytesview.MultiBytesView;
 import org.apache.fluss.server.metrics.group.TabletServerMetricGroup;
 import org.apache.fluss.utils.FileUtils;
 import org.apache.fluss.utils.FlussPaths;
@@ -506,6 +507,21 @@ public final class LocalLog {
             throws IOException {
         segments.activeSegment()
                 .append(lastOffset, maxTimestamp, startOffsetOfMaxTimestamp, records);
+        updateAfterAppend(lastOffset, maxTimestamp);
+    }
+
+    void append(
+            long lastOffset,
+            long maxTimestamp,
+            long startOffsetOfMaxTimestamp,
+            MultiBytesView bytesView)
+            throws IOException {
+        segments.activeSegment()
+                .append(lastOffset, maxTimestamp, startOffsetOfMaxTimestamp, bytesView);
+        updateAfterAppend(lastOffset, maxTimestamp);
+    }
+
+    private void updateAfterAppend(long lastOffset, long maxTimestamp) {
         if (maxTimestamp > localMaxTimestamp) {
             localMaxTimestamp = maxTimestamp;
         }

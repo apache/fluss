@@ -1156,7 +1156,7 @@ public final class RecordAccumulator {
                                         tableInfo.getTableConfig().getArrowCompressionInfo(),
                                         shreddingState.schemaForNextBatch());
                 LogRecordBatchStatisticsCollector statisticsCollector = null;
-                if (tableInfo.isStatisticsEnabled()) {
+                if (tableInfo.isStatisticsEnabled() && !tableInfo.hasDedupKeys()) {
                     statisticsCollector =
                             new LogRecordBatchStatisticsCollector(
                                     tableInfo.getRowType(), tableInfo.getStatsIndexMapping());

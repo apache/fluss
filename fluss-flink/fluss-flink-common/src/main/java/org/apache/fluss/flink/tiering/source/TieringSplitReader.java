@@ -441,6 +441,7 @@ public class TieringSplitReader<WriteResult>
         currentTableUseRecordBatchPath =
                 unshadedArrowAvailable
                         && !tableInfo.hasPrimaryKey()
+                        && !tableInfo.hasDedupKeys()
                         && tableInfo.getTableConfig().getLogFormat() == LogFormat.ARROW
                         && tableInfo.getTableConfig().getDataLakeFormat().orElse(null)
                                 == DataLakeFormat.PAIMON;

@@ -34,6 +34,7 @@ import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.RowPartitionGetter;
+import org.apache.fluss.row.encode.CompactedKeyEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvNamespace;
@@ -49,6 +50,7 @@ import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypeRoot;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.CloseableIterator;
+import org.apache.fluss.utils.Projection;
 import org.apache.fluss.utils.function.ThrowingConsumer;
 
 import org.slf4j.Logger;
@@ -80,6 +82,8 @@ public class KvRecoverHelper {
     // will be initialized when first encounter a log record during recovering from log
     private Integer currentSchemaId;
     private RowType currentRowType;
+    private TableInfo tableInfo;
+    private boolean isDedup;
 
     private KeyEncoder keyEncoder;
     private final KvKeyLayout keyLayout;
@@ -287,6 +291,11 @@ public class KvRecoverHelper {
             rowTtlTimestampProvider.prepareForBatch(logRecordBatch.commitTimestamp());
         }
         int dataFieldCount = currentRowType.getFieldCount();
+        byte[] dedupMarker =
+                isDedup
+                        ? KvDedupWriteProcessor.encodePresenceMarker(
+                                kvTablet.getKvValueLayout(), logRecordBatch.commitTimestamp())
+                        : null;
         try (CloseableIterator<LogRecord> logRecordIter = logRecordBatch.records(readContext)) {
             while (logRecordIter.hasNext()) {
                 LogRecord logRecord = logRecordIter.next();
@@ -307,6 +316,13 @@ public class KvRecoverHelper {
                         continue;
                     }
                 }
+                if (isDedup) {
+                    if (changeType != ChangeType.APPEND_ONLY) {
+                        throw new IllegalStateException(
+                                "Invalid change in deduplicating append log: " + changeType);
+                    }
+                    changeType = ChangeType.INSERT;
+                }
                 rowCountUpdater.applyChange(changeType);
 
                 if (changeType != ChangeType.UPDATE_BEFORE) {
@@ -324,7 +340,9 @@ public class KvRecoverHelper {
                         key = keyLayout.encode(KvNamespace.DATA, key);
                     }
                     byte[] value = null;
-                    if (changeType != ChangeType.DELETE) {
+                    if (isDedup) {
+                        value = dedupMarker;
+                    } else if (changeType != ChangeType.DELETE) {
                         // the log row format may not compatible with kv row format,
                         // e.g, arrow vs. compacted, thus needs a conversion here.
                         BinaryRow row = toKvRow(logRow);
@@ -350,6 +368,19 @@ public class KvRecoverHelper {
     }
 
     private LogRecordReadContext createLogRecordReadContext() {
+        if (isDedup) {
+            int[] dedupColumnIndexes =
+                    tableInfo.getPhysicalDedupKeys().stream()
+                            .mapToInt(tableInfo.getRowType()::getFieldIndex)
+                            .toArray();
+            return LogRecordReadContext.createReadContext(
+                    tableInfo,
+                    true,
+                    LogRecordReadContext.SchemaResolution.TARGET,
+                    Projection.of(dedupColumnIndexes),
+                    schemaGetter,
+                    null);
+        }
         SchemaGetter walSchemas =
                 systemCodec == null ? schemaGetter : SystemKvCodec.walSchemaGetter(schemaGetter);
         RowType walRowType =
@@ -388,21 +419,25 @@ public class KvRecoverHelper {
     private void initSchema(int schemaId) throws Exception {
         // todo, may need a cache,
         // but now, we get the schema from zk
-        TableInfo tableInfo = getTableInfo(recoverContext.zkClient, recoverContext.tablePath);
+        tableInfo = getTableInfo(recoverContext.zkClient, recoverContext.tablePath);
+        isDedup = tableInfo.hasDedupKeys();
         // todo: we need to check the schema's table id is equal to the
         // kv tablet's table id or not. If not equal, it means other table with same
         // table path has been created, so the kv tablet's table is consider to be
         // deleted. We can ignore the restore operation
-        currentRowType = schemaGetter.getSchema(schemaId).getRowType();
-        DataType[] dataTypes = currentRowType.getChildren().toArray(new DataType[0]);
+        currentRowType =
+                isDedup ? tableInfo.getRowType() : schemaGetter.getSchema(schemaId).getRowType();
         currentSchemaId = schemaId;
 
         keyEncoder =
-                KeyEncoder.ofPrimaryKeyEncoder(
-                        tableInfo.getRowType(),
-                        tableInfo.getPhysicalPrimaryKeys(),
-                        tableInfo.getTableConfig(),
-                        tableInfo.isDefaultBucketKey());
+                isDedup
+                        ? CompactedKeyEncoder.createKeyEncoder(
+                                tableInfo.getRowType(), tableInfo.getPhysicalDedupKeys())
+                        : KeyEncoder.ofPrimaryKeyEncoder(
+                                currentRowType,
+                                tableInfo.getPhysicalPrimaryKeys(),
+                                tableInfo.getTableConfig(),
+                                tableInfo.isDefaultBucketKey());
         if (historicalPartition) {
             List<String> partitionKeys = tableInfo.getPartitionKeys();
             checkArgument(
@@ -412,10 +447,14 @@ public class KvRecoverHelper {
         } else {
             historicalPartitionGetter = null;
         }
-        rowEncoder = RowEncoder.create(kvFormat, dataTypes);
-        currentFieldGetters = new InternalRow.FieldGetter[currentRowType.getFieldCount()];
-        for (int i = 0; i < currentRowType.getFieldCount(); i++) {
-            currentFieldGetters[i] = InternalRow.createFieldGetter(currentRowType.getTypeAt(i), i);
+        if (!isDedup) {
+            DataType[] dataTypes = currentRowType.getChildren().toArray(new DataType[0]);
+            rowEncoder = RowEncoder.create(kvFormat, dataTypes);
+            currentFieldGetters = new InternalRow.FieldGetter[currentRowType.getFieldCount()];
+            for (int i = 0; i < currentRowType.getFieldCount(); i++) {
+                currentFieldGetters[i] =
+                        InternalRow.createFieldGetter(currentRowType.getTypeAt(i), i);
+            }
         }
     }
 

@@ -81,6 +81,79 @@ class FileLogProjectionTest {
     }
 
     @Test
+    void testDedupArrowBatchPreservesSlotsThroughProjection() throws Exception {
+        int schemaId = 2;
+        int[] columns = {0, 2};
+        RowType rowType = TestData.DATA2_ROW_TYPE;
+        DefaultLogRecordBatch source =
+                (DefaultLogRecordBatch)
+                        createRecordsWithoutBaseLogOffset(
+                                        rowType,
+                                        schemaId,
+                                        100L,
+                                        1234L,
+                                        LOG_MAGIC_VALUE_V2,
+                                        TestData.DATA2.subList(0, 5),
+                                        LogFormat.ARROW,
+                                        true)
+                                .batchIterator()
+                                .next();
+        byte[] vector = {
+            ChangeTypeVector.SKIPPED_BYTE,
+            ChangeType.APPEND_ONLY.toByteValue(),
+            ChangeTypeVector.SKIPPED_BYTE,
+            ChangeType.APPEND_ONLY.toByteValue(),
+            ChangeTypeVector.SKIPPED_BYTE
+        };
+        try (FileLogRecords file = FileLogRecords.open(new File(tempDir, "deduplicated.log"));
+                LogRecordReadContext fileContext =
+                        LogRecordReadContext.createReadContext(
+                                TableInfo.of(
+                                        TestData.DATA2_TABLE_PATH,
+                                        TestData.DATA2_TABLE_ID,
+                                        schemaId,
+                                        TestData.DATA2_TABLE_DESCRIPTOR,
+                                        TestData.DEFAULT_REMOTE_DATA_DIR,
+                                        0L,
+                                        0L),
+                                true,
+                                LogRecordReadContext.SchemaResolution.TARGET,
+                                Projection.of(columns),
+                                testingSchemaGetter,
+                                null);
+                LogRecordReadContext readContext =
+                        createArrowReadContext(
+                                rowType.project(columns), schemaId, testingSchemaGetter, true)) {
+            file.append(source.withChangeTypeVector(vector));
+            FileLogProjection projection = new FileLogProjection(new ProjectionPushdownCache());
+            projection.setCurrentProjection(
+                    1L, testingSchemaGetter, DEFAULT_COMPRESSION, columns, Collections.emptyMap());
+            LogRecordBatch projected =
+                    projection
+                            .project(file.channel(), 0, file.sizeInBytes(), Integer.MAX_VALUE)
+                            .batches()
+                            .iterator()
+                            .next();
+            LogRecordBatch stored = new FileLogInputStream(file, 0, file.sizeInBytes()).nextBatch();
+            for (LogRecordBatch batch : Arrays.asList(stored, projected)) {
+                assertThat(batch.getRecordCount()).isEqualTo(5);
+                assertThat(batch.nextLogOffset()).isEqualTo(105L);
+                try (CloseableIterator<LogRecord> records =
+                        batch.records(batch == stored ? fileContext : readContext)) {
+                    for (int i : new int[] {1, 3}) {
+                        assertThat(records.hasNext()).isTrue();
+                        LogRecord record = records.next();
+                        assertThat(record.getChangeType()).isEqualTo(ChangeType.APPEND_ONLY);
+                        assertThat(record.logOffset()).isEqualTo(100L + i);
+                        assertThat(record.getRow().getInt(0)).isEqualTo(i + 1);
+                    }
+                    assertThat(records.hasNext()).isFalse();
+                }
+            }
+        }
+    }
+
+    @Test
     void testSetCurrentProjection() throws Exception {
         short schemaId = (short) 2;
         FileLogRecords recordsOfData2RowType =
