@@ -28,11 +28,14 @@ use rand::random_range;
 use rand::seq::IteratorRandom;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 static EMPTY: Vec<BucketLocation> = Vec::new();
+static NEXT_CLUSTER_SNAPSHOT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Default)]
 pub struct Cluster {
+    snapshot_generation: u64,
     coordinator_server: Option<ServerNode>,
     alive_tablet_servers_by_id: HashMap<i32, ServerNode>,
     alive_tablet_servers: Vec<ServerNode>,
@@ -73,6 +76,7 @@ impl Cluster {
             .filter_map(|(path, id)| path.get_partition_name().map(|name| (*id, name.clone())))
             .collect();
         Cluster {
+            snapshot_generation: NEXT_CLUSTER_SNAPSHOT_GENERATION.fetch_add(1, Ordering::Relaxed),
             coordinator_server,
             alive_tablet_servers_by_id,
             alive_tablet_servers,
@@ -85,6 +89,14 @@ impl Cluster {
             partition_name_by_id,
             bucket_count_by_table_or_partition,
         }
+    }
+
+    pub(crate) fn snapshot_generation(&self) -> u64 {
+        self.snapshot_generation
+    }
+
+    pub(crate) fn next_snapshot_generation() -> u64 {
+        NEXT_CLUSTER_SNAPSHOT_GENERATION.load(Ordering::Relaxed)
     }
 
     pub fn invalidate_server(&self, server_id: &i32, table_ids: Vec<TableId>) -> Self {
@@ -129,6 +141,44 @@ impl Cluster {
             self.table_info_by_path.clone(),
             self.partitions_id_by_path.clone(),
             self.bucket_count_by_table_or_partition.clone(),
+        )
+    }
+
+    /// Drops bucket locations, cached partition IDs, and per-partition bucket counts for
+    /// `physical_tables_to_invalid`.
+    pub fn invalidate_physical_table_bucket_and_partition_meta(
+        &self,
+        physical_tables_to_invalid: &HashSet<PhysicalTablePath>,
+    ) -> Self {
+        let available_locations_by_path =
+            self.filter_bucket_locations_by_physical_path(physical_tables_to_invalid);
+        let mut dropped_partition_ids = HashSet::new();
+        let mut partitions_id_by_path = HashMap::with_capacity(self.partitions_id_by_path.len());
+        for (path, id) in &self.partitions_id_by_path {
+            if physical_tables_to_invalid.contains(path.as_ref()) {
+                dropped_partition_ids.insert(*id);
+            } else {
+                partitions_id_by_path.insert(Arc::clone(path), *id);
+            }
+        }
+        let bucket_count_by_table_or_partition = self
+            .bucket_count_by_table_or_partition
+            .iter()
+            .filter(|(key, _)| match key {
+                TableOrPartition::Partition(id) => !dropped_partition_ids.contains(id),
+                TableOrPartition::Table(_) => true,
+            })
+            .map(|(key, count)| (*key, *count))
+            .collect();
+
+        Cluster::new(
+            self.coordinator_server.clone(),
+            self.alive_tablet_servers_by_id.clone(),
+            available_locations_by_path,
+            self.table_id_by_path.clone(),
+            self.table_info_by_path.clone(),
+            partitions_id_by_path,
+            bucket_count_by_table_or_partition,
         )
     }
 
@@ -238,6 +288,7 @@ impl Cluster {
 
     pub fn update(&mut self, cluster: Cluster) {
         let Cluster {
+            snapshot_generation,
             coordinator_server,
             alive_tablet_servers_by_id,
             alive_tablet_servers,
@@ -250,6 +301,7 @@ impl Cluster {
             partition_name_by_id,
             bucket_count_by_table_or_partition,
         } = cluster;
+        self.snapshot_generation = snapshot_generation;
         self.coordinator_server = coordinator_server;
         self.alive_tablet_servers_by_id = alive_tablet_servers_by_id;
         self.alive_tablet_servers = alive_tablet_servers;
@@ -780,7 +832,10 @@ mod tests {
                 (Arc::clone(&partition_1), 10),
                 (Arc::clone(&partition_2), 20),
             ]),
-            HashMap::from([(TableOrPartition::Partition(10), 4)]),
+            HashMap::from([
+                (TableOrPartition::Partition(10), 4),
+                (TableOrPartition::Partition(20), 6),
+            ]),
         );
 
         let updated_cluster =
@@ -803,6 +858,33 @@ mod tests {
                 .get_available_buckets_for_table_path(partition_2.as_ref())
                 .len(),
             1
+        );
+        assert_eq!(
+            updated_cluster.get_partition_id(partition_1.as_ref()),
+            Some(10)
+        );
+
+        let dropped_partition_cluster = cluster
+            .invalidate_physical_table_bucket_and_partition_meta(&HashSet::from([partition_1
+                .as_ref()
+                .clone()]));
+        assert!(dropped_partition_cluster.leader_for(&bucket_1).is_none());
+        assert!(dropped_partition_cluster.leader_for(&bucket_2).is_some());
+        assert_eq!(
+            dropped_partition_cluster.get_partition_id(partition_1.as_ref()),
+            None
+        );
+        assert_eq!(
+            dropped_partition_cluster.get_partition_id(partition_2.as_ref()),
+            Some(20)
+        );
+        assert_eq!(
+            dropped_partition_cluster.bucket_count(TableOrPartition::Partition(10)),
+            None
+        );
+        assert_eq!(
+            dropped_partition_cluster.bucket_count(TableOrPartition::Partition(20)),
+            Some(6)
         );
     }
 

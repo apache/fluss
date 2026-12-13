@@ -31,14 +31,16 @@ admin.create_table(&table_path, &table_descriptor, true).await?;
 
 ### Writing to Partitioned Log Tables
 
-Include partition column values in each row, the client routes records to the correct partition automatically. A write to a partition that doesn't exist creates it, unless `writer_dynamic_create_partition_enabled` is `false`, in which case the write fails with `PartitionNotExists`. The server still validates a created partition, e.g. its values and, from Fluss 1.0 on, whether it is within an auto-partitioned table's retention. With idempotence enabled, the default, a write already sent to a partition that was dropped meanwhile fails with `PartitionNotExists` instead of re-creating it; writing it again creates the partition.
+Include partition column values in each row, the client routes records to the correct partition automatically. For ordinary missing partitions (outside historical partition routing), a write creates the partition unless `writer_dynamic_create_partition_enabled` is `false`, in which case it fails with `PartitionNotExists`. The server still validates a created partition, e.g. its values and, from Fluss 1.0 on, whether it is within an auto-partitioned table's retention. With idempotence enabled, the default, a write already sent to an ordinary partition that was dropped meanwhile fails with `PartitionNotExists` instead of re-creating it; writing it again creates the partition (if the prior request's server outcome was unknown, re-submitting may duplicate it).
 
 :::warning
 Before Fluss 1.0, the server also creates a partition outside an auto-partitioned table's retention. The write succeeds, but the partition and its rows are deleted at the next auto-partition check (`auto-partition.check.interval`, 10 minutes by default).
 :::
 
 :::note
-Unlike the Java client, this client doesn't support [historical partition access](../../../table-design/data-distribution/partitioning.md#historical-partition-access) yet. With `table.datalake.historical-partition.enabled`, a write to an expired partition isn't routed to the table's `__historical__` partition, but handled as any other missing partition.
+- **Routing:** For auto-partitioned Paimon tables with a single partition key and `table.datalake.historical-partition.enabled` set to `true`, writes to partitions that still exist on the server continue targeting the original partition, while writes to confirmed retired/expired partitions (matching the table's configured time format) route to `__historical__` even when `writer_dynamic_create_partition_enabled` is `false`.
+- **Failure, retry & restoration:** When metadata confirms that an expired partition is missing, the writer fails queued batches that already have a sequence for that partition. If a request to that partition is still in flight, the remaining queued writes also fail with `PartitionNotExists`; otherwise they route to `__historical__`. An outstanding request can still succeed, and retrying a write with an unknown outcome can produce duplicates. Once the client observes the recreated original partition in its metadata and all outstanding historical batches for that partition finish, new writes switch back to the original partition.
+- **Version & lookup scope:** When the negotiated `PRODUCE_LOG` version is below 1 or `PUT_KV` is below 3, the client fails historical writes with `UnsupportedVersion`. [Historical partition lookups](../../../table-design/data-distribution/partitioning.md#historical-partition-access) are not yet supported in the Rust client.
 :::
 
 ```rust
@@ -61,8 +63,38 @@ row.set_field(1, "user_login");   // event_type
 row.set_field(2, "2024-01-15");   // dt (partition column)
 row.set_field(3, "US");           // region (partition column)
 
-append_writer.append(&row)?;
-append_writer.flush().await?;
+append_writer.append(&row)?.await?;
+```
+
+For an eligible auto-partitioned Paimon table with a single DAY partition key (`dt` in `yyyyMMdd` format), finite retention, and `table.datalake.historical-partition.enabled = true` (see [Paimon historical partition access setup](../../../streaming-lakehouse/datalake-formats/paimon.md#historical-partition-access-setup)), open a writer for that table and await each write handle to observe routing errors such as `PartitionNotExists` or `UnsupportedVersion`:
+
+```rust
+let hist_schema = Schema::builder()
+    .column("id", DataTypes::int())
+    .column("dt", DataTypes::string())
+    .build()?;
+let hist_descriptor = TableDescriptor::builder()
+    .schema(hist_schema)
+    .partitioned_by(vec!["dt"])
+    .distributed_by(Some(1), vec![])
+    .property("table.datalake.enabled", "true")
+    .property("table.datalake.format", "paimon")
+    .property("table.datalake.historical-partition.enabled", "true")
+    .property("table.auto-partition.enabled", "true")
+    .property("table.auto-partition.time-unit", "DAY")
+    .property("table.auto-partition.num-retention", "7")
+    .build()?;
+let hist_table_path = TablePath::new("fluss", "historical_events");
+admin.create_table(&hist_table_path, &hist_descriptor, true).await?;
+
+let hist_table = conn.get_table(&hist_table_path).await?;
+let hist_writer = hist_table.new_append()?.create_writer()?;
+
+let mut hist_row = GenericRow::new(2);
+hist_row.set_field(0, 1);          // id
+hist_row.set_field(1, "20200101"); // expired partition value
+
+hist_writer.append(&hist_row)?.await?;
 ```
 
 ### Reading from Partitioned Log Tables
@@ -199,9 +231,8 @@ for (user_id, region, zone, score) in [
     row.set_field(1, region);
     row.set_field(2, zone);
     row.set_field(3, score);
-    upsert_writer.upsert(&row)?;
+    upsert_writer.upsert(&row)?.await?;
 }
-upsert_writer.flush().await?;
 ```
 
 ### Looking Up Records in Partitioned Tables

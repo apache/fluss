@@ -1723,6 +1723,8 @@ struct Configuration {
     // Bucket assigner for tables without bucket keys: "sticky" or "round_robin"
     std::string writer_bucket_no_key_assigner{"sticky"};
     // Create a missing partition on write; if false, such writes fail with PARTITION_NOT_EXISTS
+    // (except expired partitions on tables with table.datalake.historical-partition.enabled = true,
+    // which route to __historical__)
     bool writer_dynamic_create_partition_enabled{true};
     // Number of remote log batches to prefetch during scanning
     size_t scanner_remote_log_prefetch_num{4};

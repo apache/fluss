@@ -142,6 +142,7 @@ if (fluss::ErrorCode::IsRetriable(result.error_code)) {
 | `ErrorCode::NOT_ENOUGH_REPLICAS_AFTER_APPEND_EXCEPTION` | 28   | Wrote to server but with low ISR size     |
 | `ErrorCode::NOT_ENOUGH_REPLICAS_EXCEPTION`              | 29   | Low ISR size at write time                |
 | `ErrorCode::LEADER_NOT_AVAILABLE_EXCEPTION`             | 44   | No leader available for partition         |
+| `ErrorCode::HISTORICAL_PARTITION_THROTTLED`             | 73   | Too many historical partition requests    |
 
 Client-side errors (`ErrorCode::CLIENT_ERROR`, code -2) always return `false` from `IsRetriable()`.
 
@@ -178,7 +179,7 @@ if (!result.Ok()) {
 
 ### Partition Not Found
 
-With `writer_dynamic_create_partition_enabled` set to `false`, a write to a partition that doesn't exist fails:
+With `writer_dynamic_create_partition_enabled` set to `false`, a write to a partition that doesn't exist fails (except expired partitions on tables with `table.datalake.historical-partition.enabled = true`, which route to `__historical__`). `PARTITION_NOT_EXISTS` is also returned when a partition retires while writes to it are already sent or in flight, or when the `__historical__` target itself does not exist:
 
 ```cpp
 auto row = table.NewRow();
@@ -235,4 +236,4 @@ if (!result.Ok()) {
 1. **Always check `Result`**: Never ignore the return value of operations that return `Result`.
 2. **Handle errors gracefully**: Log errors and retry or fail gracefully rather than crashing.
 3. **Verify connection state**: Use `Available()` to check connection validity before operations.
-4. **Create partitions before writing when dynamic creation is off**: With `writer_dynamic_create_partition_enabled` set to `false`, writes to a partition that doesn't exist fail with `PARTITION_NOT_EXISTS`.
+4. **Create partitions before writing when dynamic creation is off**: With `writer_dynamic_create_partition_enabled` set to `false`, writes to a partition that doesn't exist fail with `PARTITION_NOT_EXISTS` (except expired partitions on tables with `table.datalake.historical-partition.enabled = true`, which route to `__historical__`).
