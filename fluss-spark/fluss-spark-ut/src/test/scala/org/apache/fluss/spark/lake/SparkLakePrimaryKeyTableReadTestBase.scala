@@ -571,6 +571,38 @@ abstract class SparkLakePrimaryKeyTableReadTestBase extends SparkLakeTableReadTe
 @SparkLakeTest
 class SparkLakePaimonPrimaryKeyTableReadTest extends SparkLakePrimaryKeyTableReadTestBase {
 
+  test("read nested fields by their original positions before and after tiering") {
+    val tableName = scopedTableName("nested_projection")
+    val table = s"$DEFAULT_DATABASE.$tableName"
+    withTable(tableName) {
+      sql(s"""CREATE TABLE $table (id INT, payload STRUCT<first: INT, second: INT>)
+             |TBLPROPERTIES (
+             |  'table.datalake.enabled' = 'true',
+             |  'table.datalake.freshness' = '1s',
+             |  'primary.key' = 'id',
+             |  'bucket.num' = '1')
+             |""".stripMargin)
+      sql(s"""INSERT INTO $table VALUES
+             |(1, named_struct('first', 100, 'second', 200)),
+             |(2, named_struct('first', 300, 'second', CAST(NULL AS INT)))
+             |""".stripMargin)
+
+      def readSecondField(): List[Row] = {
+        checkAnswer(
+          sql(s"SELECT payload.first, payload.second FROM $table"),
+          List(Row(100, 200), Row(300, null)))
+        sql(s"SELECT payload.second FROM $table ORDER BY id").collect().toList
+      }
+
+      val beforeTiering = readSecondField()
+      tierToLake(tableName)
+      val afterTiering = readSecondField()
+      val expected = List(Row(200), Row(null))
+      assert(beforeTiering == expected)
+      assert(afterTiering == expected)
+    }
+  }
+
   override protected def dataLakeFormat: DataLakeFormat = DataLakeFormat.PAIMON
 
   override protected def flussConf: Configuration = {

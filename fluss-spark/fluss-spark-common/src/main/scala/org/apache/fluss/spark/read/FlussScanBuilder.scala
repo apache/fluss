@@ -20,6 +20,7 @@ package org.apache.fluss.spark.read
 import org.apache.fluss.config.{Configuration => FlussConfiguration}
 import org.apache.fluss.metadata.{LogFormat, TableInfo, TablePath}
 import org.apache.fluss.predicate.{Predicate => FlussPredicate}
+import org.apache.fluss.spark.SparkConversions
 import org.apache.fluss.spark.read.lake.FlussLakeUtils
 import org.apache.fluss.spark.utils.{SparkPartitionPredicate, SparkPredicateConverter}
 
@@ -38,11 +39,16 @@ trait FlussScanBuilder
   with SupportsPushDownRequiredColumns
   with SupportsPushDownLimit {
 
+  def tableInfo: TableInfo
+
   protected var requiredSchema: Option[StructType] = None
   protected var limit: Option[Int] = None
 
   override def pruneColumns(requiredSchema: StructType): Unit = {
-    this.requiredSchema = Some(requiredSchema)
+    // Fluss projects only top-level columns. Spark needs the original nested field positions
+    // to extract children from the complete values returned by the reader.
+    val tableSchema = SparkConversions.toSparkDataType(tableInfo.getRowType)
+    this.requiredSchema = Some(StructType(requiredSchema.fieldNames.map(name => tableSchema(name))))
   }
 
   override def pushLimit(limit: Int): Boolean = {
@@ -55,8 +61,6 @@ trait FlussScanBuilder
 trait FlussSupportsPushDownPartitionFilters
   extends FlussScanBuilder
   with SupportsPushDownV2Filters {
-
-  def tableInfo: TableInfo
 
   protected var partitionPredicate: Option[FlussPredicate] = None
   protected var pushedPredicate: Option[FlussPredicate] = None
