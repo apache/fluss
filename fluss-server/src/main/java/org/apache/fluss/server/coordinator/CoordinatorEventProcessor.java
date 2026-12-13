@@ -41,6 +41,7 @@ import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.exception.TabletServerNotAvailableException;
 import org.apache.fluss.exception.UnknownServerException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
+import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
@@ -810,9 +811,21 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                     throw new IllegalStateException(
                             "Missing index registration for " + tablePath + ": " + name);
                 }
-                registration
-                        .toIndexTableInfo(tableInfo, name)
-                        .ifPresent(coordinatorContext::registerTable);
+                IndexTableInfo indexTableInfo =
+                        registration
+                                .toIndexTableInfo(tableInfo, name)
+                                .orElseThrow(
+                                        () ->
+                                                new IllegalStateException(
+                                                        "Index registration for "
+                                                                + tablePath
+                                                                + ": "
+                                                                + name
+                                                                + " belongs to table "
+                                                                + registration.getMainTableId()
+                                                                + " instead of "
+                                                                + tableInfo.getTableId()));
+                coordinatorContext.registerTable(indexTableInfo);
             }
             if (tableInfo.getTableConfig().isDataLakeEnabled()) {
                 // always set to current time,

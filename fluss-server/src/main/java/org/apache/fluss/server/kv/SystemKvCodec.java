@@ -257,7 +257,7 @@ final class SystemKvCodec {
         long partitionId = row.getLong(0);
         checkArgument(
                 valueLayout.hasValueTag() ? partitionId >= 0 : partitionId == NO_PARTITION_ID,
-                "Invalid INDEX_PROGRESS main partition ID: %s",
+                "Invalid INDEX_PROGRESS source partition ID: %s",
                 partitionId);
         if (!delete) {
             for (int i = 0; i < encoding.types.length; i++) {

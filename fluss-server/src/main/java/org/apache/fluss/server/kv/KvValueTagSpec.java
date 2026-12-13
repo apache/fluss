@@ -34,6 +34,7 @@ import java.util.Optional;
 import java.util.function.Supplier;
 import java.util.function.ToLongFunction;
 
+import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /**
@@ -65,6 +66,10 @@ public final class KvValueTagSpec {
         long mainTableId = indexTableInfo.getMainTableId();
         int partitionIdPos =
                 indexTableInfo.getRowType().getFieldIndex(IndexTableInfo.PARTITION_ID_COLUMN_NAME);
+        checkArgument(
+                partitionIdPos >= 0,
+                "Partitioned index schema must contain %s.",
+                IndexTableInfo.PARTITION_ID_COLUMN_NAME);
         return new KvValueTagSpec(
                 row -> row.getLong(partitionIdPos),
                 rawValue ->

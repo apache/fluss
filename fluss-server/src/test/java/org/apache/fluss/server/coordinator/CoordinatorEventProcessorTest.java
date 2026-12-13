@@ -84,6 +84,7 @@ import org.apache.fluss.server.tablet.TestTabletServerGateway;
 import org.apache.fluss.server.zk.NOPErrorHandler;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.data.BucketAssignment;
+import org.apache.fluss.server.zk.data.IndexRegistration;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.TableAssignment;
@@ -216,8 +217,8 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void testFailoverPreservesAssignmentWithMissingOrUnreadableIndexRegistration(boolean missing)
+    @ValueSource(strings = {"missing", "unreadable", "stale_owner"})
+    void testFailoverPreservesAssignmentWithInvalidIndexRegistration(String corruption)
             throws Exception {
         initCoordinatorChannel();
         TablePath path = TablePath.of(defaultDatabase, "failover_index");
@@ -244,21 +245,31 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
                 Collections.singletonMap("by_value", assignment),
                 ZkVersion.MATCH_ANY_VERSION.getVersion(),
                 false);
-        long indexId =
-                zookeeperClient
-                        .getIndexRegistrations(path, descriptor.getSchema())
-                        .get("by_value")
-                        .getIndexTableId();
+        IndexRegistration registration =
+                zookeeperClient.getIndexRegistrations(path, descriptor.getSchema()).get("by_value");
+        long indexId = registration.getIndexTableId();
         verifyTableCreated(indexId, assignment, 1, 1);
         eventProcessor.shutdown();
         String registrationPath = IndexZNode.path(path, "by_value");
-        if (missing) {
+        if ("missing".equals(corruption)) {
             zookeeperClient.getCuratorClient().delete().forPath(registrationPath);
-        } else {
+        } else if ("unreadable".equals(corruption)) {
             zookeeperClient
                     .getCuratorClient()
                     .setData()
                     .forPath(registrationPath, new byte[] {'{'});
+        } else {
+            IndexRegistration staleOwner =
+                    new IndexRegistration(
+                            registration.getMainTableId() + 1000,
+                            indexId,
+                            registration.getBucketCount(),
+                            registration.getProperties(),
+                            registration.getRemoteDataDir());
+            zookeeperClient
+                    .getCuratorClient()
+                    .setData()
+                    .forPath(registrationPath, IndexZNode.encode(staleOwner));
         }
         eventProcessor = buildCoordinatorEventProcessor();
         initCoordinatorChannel();

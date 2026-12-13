@@ -54,6 +54,7 @@ class IndexTableInfoTest {
                 TableDescriptor.builder()
                         .schema(schema)
                         .distributedBy(2, "id")
+                        .property(ConfigOptions.TABLE_KV_FORMAT_VERSION, 1)
                         .property(ConfigOptions.TABLE_KV_TTL, Duration.ofHours(1));
         if (partitioned) {
             builder.partitionedBy("pt");
@@ -95,8 +96,7 @@ class IndexTableInfoTest {
         TableConfig config = index.getTableConfig();
         assertThat(KeyEncoder.ofIndexKeyEncoder(index.getRowType(), index.getPrimaryKeys()))
                 .isInstanceOf(NullableCompactedKeyEncoder.class);
-        assertThat(config.getKvFormatVersion())
-                .isEqualTo(main.getTableConfig().getKvFormatVersion());
+        assertThat(config.getKvFormatVersion()).contains(1);
         assertThat(KvValueLayout.fromTableConfig(config))
                 .isEqualTo(partitioned ? KvValueLayout.TAGGED : KvValueLayout.PLAIN);
         assertThat(config.getKvKeyLayout()).isEqualTo(KvKeyLayout.NAMESPACED);
