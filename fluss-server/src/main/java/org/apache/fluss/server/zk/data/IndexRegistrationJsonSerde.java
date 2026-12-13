@@ -67,11 +67,7 @@ public final class IndexRegistrationJsonSerde
                             properties.put(property.getKey(), property.getValue().textValue());
                         });
         JsonNode remoteDataDir = node.path("remote_data_dir");
-        checkArgument(
-                remoteDataDir.isMissingNode()
-                        || remoteDataDir.isNull()
-                        || remoteDataDir.isTextual(),
-                "Invalid index registration remote_data_dir.");
+        checkArgument(remoteDataDir.isTextual(), "Invalid index registration remote_data_dir.");
         return new IndexRegistration(
                 readLong(node, "main_table_id"),
                 readLong(node, "index_table_id"),

@@ -24,6 +24,8 @@ import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.IndexTableInfo;
+import org.apache.fluss.metadata.IndexType;
+import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
@@ -40,6 +42,7 @@ import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.server.zk.data.ZkData.IndexZNode;
 import org.apache.fluss.server.zk.data.ZkData.PartitionIdsZNode;
 import org.apache.fluss.server.zk.data.ZkData.PartitionTombstoneZNode;
+import org.apache.fluss.server.zk.data.ZkVersion;
 import org.apache.fluss.testutils.common.AllCallbackWrapper;
 import org.apache.fluss.testutils.common.CheckedThread;
 import org.apache.fluss.testutils.common.OneShotLatch;
@@ -56,7 +59,9 @@ import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadInfo;
 import java.time.Duration;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
@@ -133,6 +138,66 @@ class MetadataManagerTest {
         assertThat(zookeeperClient.getPartition(TABLE_PATH, "p1")).contains(partition);
         assertThatThrownBy(() -> createPartition(metadataManager, tableId, "p1", false))
                 .isInstanceOf(PartitionAlreadyExistsException.class);
+    }
+
+    @Test
+    void testIndexBucketCountsSurviveMainTableAlter() throws Exception {
+        TablePath path = TablePath.of(TABLE_PATH.getDatabaseName(), "indexed_alter");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("dt", DataTypes.STRING())
+                        .column("a", DataTypes.INT())
+                        .column("b", DataTypes.INT())
+                        .primaryKey("id", "dt")
+                        .index(
+                                "by_a",
+                                IndexType.SECONDARY,
+                                Collections.singletonList("a"),
+                                IndexVisibility.SYNC,
+                                2)
+                        .index("by_b", "b")
+                        .build();
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .partitionedBy("dt")
+                        .distributedBy(4, "id")
+                        .build()
+                        .withReplicationFactor(1);
+        Map<String, TableAssignment> assignments = new HashMap<>();
+        assignments.put(
+                "by_a",
+                TableAssignment.builder()
+                        .add(0, BucketAssignment.of(0))
+                        .add(1, BucketAssignment.of(0))
+                        .build());
+        assignments.put(
+                "by_b",
+                TableAssignment.builder()
+                        .add(0, BucketAssignment.of(0))
+                        .add(1, BucketAssignment.of(0))
+                        .add(2, BucketAssignment.of(0))
+                        .add(3, BucketAssignment.of(0))
+                        .build());
+        metadataManager.createTableWithIndexes(
+                path, remoteDataDir, descriptor, null, assignments, null, false);
+        metadataManager.alterBucketCount(
+                path, 8, false, null, ZkVersion.MATCH_ANY_VERSION.getVersion());
+        assertThat(metadataManager.getTable(path).getNumBuckets()).isEqualTo(8);
+        Map<String, IndexRegistration> indexes = zookeeperClient.getIndexRegistrations(path);
+        assertThat(
+                        metadataManager
+                                .resolvePhysicalTableInfo(
+                                        path, indexes.get("by_a").getIndexTableId())
+                                .getNumBuckets())
+                .isEqualTo(2);
+        assertThat(
+                        metadataManager
+                                .resolvePhysicalTableInfo(
+                                        path, indexes.get("by_b").getIndexTableId())
+                                .getNumBuckets())
+                .isEqualTo(4);
     }
 
     @Test

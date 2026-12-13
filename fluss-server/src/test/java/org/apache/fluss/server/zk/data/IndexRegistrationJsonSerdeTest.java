@@ -36,16 +36,17 @@ class IndexRegistrationJsonSerdeTest {
     void testRoundTrip() {
         IndexRegistration registration =
                 new IndexRegistration(
-                        12, 13, 4, Collections.singletonMap("table.replication.factor", "3"), null);
+                        12,
+                        13,
+                        4,
+                        Collections.singletonMap("table.replication.factor", "3"),
+                        "/data");
         byte[] encoded = IndexZNode.encode(registration);
         assertThat(new String(encoded, UTF_8))
                 .isEqualTo(
                         "{\"main_table_id\":12,\"index_table_id\":13,\"bucket_count\":4,"
-                                + "\"properties\":{\"table.replication.factor\":\"3\"},\"remote_data_dir\":null}");
+                                + "\"properties\":{\"table.replication.factor\":\"3\"},\"remote_data_dir\":\"/data\"}");
         assertThat(IndexZNode.decode(encoded)).isEqualTo(registration);
-        IndexRegistration withDir = registration.newRemoteDataDir("/data");
-        assertThat(IndexZNode.decode(IndexZNode.encode(withDir))).isEqualTo(withDir);
-        assertThat(withDir.getRemoteDataDir()).isEqualTo("/data");
     }
 
     @ParameterizedTest
@@ -53,6 +54,8 @@ class IndexRegistrationJsonSerdeTest {
             strings = {
                 "{",
                 "{}",
+                "{\"main_table_id\":12,\"index_table_id\":13,\"bucket_count\":4,\"properties\":{}}",
+                "{\"main_table_id\":12,\"index_table_id\":13,\"bucket_count\":4,\"properties\":{},\"remote_data_dir\":null}",
                 "{\"main_table_id\":\"12\",\"index_table_id\":13,\"bucket_count\":4,\"properties\":{}}",
                 "{\"main_table_id\":12,\"index_table_id\":13,\"bucket_count\":4,\"properties\":{},\"remote_data_dir\":1}"
             })
@@ -69,5 +72,7 @@ class IndexRegistrationJsonSerdeTest {
         assertThat(IndexZNode.parsePath(path)).isNotNull();
         assertThat(IndexZNode.parsePath(path + "/child")).isNull();
         assertThat(IndexZNode.parsePath(path + "/")).isNull();
+        TablePath indexes = TablePath.of("indexes", "indexes");
+        assertThat(IndexZNode.parsePath(IndexZNode.path(indexes, "email")).f0).isEqualTo(indexes);
     }
 }

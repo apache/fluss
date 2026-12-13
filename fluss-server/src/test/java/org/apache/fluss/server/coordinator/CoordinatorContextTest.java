@@ -38,8 +38,6 @@ import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
 import java.util.Arrays;
@@ -104,9 +102,9 @@ class CoordinatorContextTest {
         CoordinatorContext context = new CoordinatorContext(ZkEpoch.INITIAL_EPOCH);
         TablePath table = TablePath.of("db1", "table1");
         PhysicalTablePath partition = PhysicalTablePath.of(table, "2026");
-        context.putTablePath(1L, table);
+        context.registerTable(createTableInfo(1L, table, false));
         context.putPartition(100L, partition, createPartitionInfo(100L, "2026"));
-        context.putTablePath(2L, table);
+        context.registerTable(createTableInfo(2L, table, false));
         context.putPartition(101L, partition, createPartitionInfo(101L, "2026"));
 
         context.removePartition(new TablePartition(1L, 100L));
@@ -152,9 +150,8 @@ class CoordinatorContextTest {
         assertThat(context.getKvBucketCount()).isZero();
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void testIndexRegistrationPreservesOwnerPath(boolean infoFirst) {
+    @Test
+    void testIndexRegistrationPreservesOwnerPath() {
         CoordinatorContext context = new CoordinatorContext(ZkEpoch.INITIAL_EPOCH);
         TablePath path = TablePath.of("db", "orders");
         long mainTableId = 1L;
@@ -179,20 +176,12 @@ class CoordinatorContextTest {
                         DEFAULT_REMOTE_DATA_DIR,
                         0L,
                         0L);
-        context.putTablePath(mainTableId, path);
-        context.putTableInfo(main);
+        context.registerTable(main);
         TableInfo index =
                 IndexTableInfo.derive(
                         main, schema.getIndexes().get(0), indexId, 1, Collections.emptyMap(), null);
 
-        if (infoFirst) {
-            context.putTableInfo(index);
-            assertThat(context.getTablePathById(indexId)).isEqualTo(path);
-            context.putTablePath(indexId, path);
-        } else {
-            context.putTablePath(indexId, path);
-            context.putTableInfo(index);
-        }
+        context.registerTable(index);
 
         assertThat(context.getTableIdByPath(path)).isEqualTo(mainTableId);
         assertThat(context.getTablePathById(indexId)).isEqualTo(path);
@@ -208,24 +197,21 @@ class CoordinatorContextTest {
 
         // Add a non-lake table
         TableInfo nonLakeTable = createTableInfo(1L, TablePath.of("db1", "table1"), false);
-        context.putTablePath(1L, nonLakeTable.getTablePath());
-        context.putTableInfo(nonLakeTable);
+        context.registerTable(nonLakeTable);
 
         assertThat(context.allTables()).hasSize(1);
         assertThat(context.getLakeTableCount()).isEqualTo(0);
 
         // Add a lake table
         TableInfo lakeTable = createTableInfo(2L, TablePath.of("db1", "table2"), true);
-        context.putTablePath(2L, lakeTable.getTablePath());
-        context.putTableInfo(lakeTable);
+        context.registerTable(lakeTable);
 
         assertThat(context.allTables()).hasSize(2);
         assertThat(context.getLakeTableCount()).isEqualTo(1);
 
         // Add another lake table
         TableInfo lakeTable2 = createTableInfo(3L, TablePath.of("db2", "table3"), true);
-        context.putTablePath(3L, lakeTable2.getTablePath());
-        context.putTableInfo(lakeTable2);
+        context.registerTable(lakeTable2);
 
         assertThat(context.allTables()).hasSize(3);
         assertThat(context.getLakeTableCount()).isEqualTo(2);

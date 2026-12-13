@@ -155,7 +155,8 @@ class ZooKeeperClientTest {
                         .distributedBy(1, "id")
                         .build();
         TableRegistration main = TableRegistration.newTable(42, remoteDataDir, descriptor);
-        IndexRegistration index = new IndexRegistration(42, 43, 1, Collections.emptyMap(), null);
+        IndexRegistration index =
+                new IndexRegistration(42, 43, 1, Collections.emptyMap(), remoteDataDir);
         Map<String, IndexRegistration> indexes = Collections.singletonMap("idx_value", index);
         TableAssignment assignment =
                 TableAssignment.builder().add(0, BucketAssignment.of(0)).build();
@@ -190,8 +191,7 @@ class ZooKeeperClientTest {
 
         register.run(dbVersion, epoch);
         assertThat(zookeeperClient.getSchemaById(path, 1)).isPresent();
-        assertThat(zookeeperClient.getIndexRegistrations(path))
-                .containsEntry("idx_value", index.newRemoteDataDir(remoteDataDir));
+        assertThat(zookeeperClient.getIndexRegistrations(path)).containsEntry("idx_value", index);
         assertThat(zookeeperClient.getTableAssignment(43)).contains(assignment);
         assertThat(zookeeperClient.getPartitionTombstones(Collections.singletonMap(42L, path)))
                 .containsEntry(42L, PartitionTombstone.EMPTY);

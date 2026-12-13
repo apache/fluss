@@ -116,6 +116,11 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
     }
 
     @Override
+    public Optional<PartitionTombstone> getPartitionTombstone(long tableId) {
+        return Optional.ofNullable(serverMetadataSnapshot.getPartitionTombstones().get(tableId));
+    }
+
+    @Override
     public Optional<ServerNode> getTabletServer(int serverId, String listenerName) {
         return serverMetadataSnapshot.getAliveTabletServersById(serverId, listenerName);
     }
@@ -353,6 +358,8 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                                         tableMetadata.getPartitionTombstone(),
                                         PartitionTombstone::union);
                             }
+                            applyIndexMetadataUpdates(
+                                    tableMetadata, indexes, bucketMetadataMapForTables);
                             long newEpoch = tableInfo.getBucketCountEpoch();
                             long currentEpoch = bucketCountEpochByTableId.getOrDefault(tableId, 0L);
                             if (newEpoch < currentEpoch) {
@@ -368,8 +375,6 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                                 bucketCountEpochByTableId.remove(previousId);
                                 removedTablePaths.add(tablePath);
                             }
-                            applyIndexMetadataUpdates(
-                                    tableMetadata, indexes, bucketMetadataMapForTables);
                             bucketCountEpochByTableId.put(tableId, newEpoch);
                             serverSchemaCache.updateLatestSchema(
                                     tableId,
@@ -753,14 +758,25 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
             if (retiredTableIds.contains(indexId)) {
                 continue;
             }
+            ServerMetadataSnapshot.IndexMetadataEntry previous = indexes.get(indexId);
+            String name = indexMetadata.getIndexName();
+            Integer count = indexMetadata.getBucketCount();
             indexes.put(
                     indexId,
                     new ServerMetadataSnapshot.IndexMetadataEntry(
-                            tableInfo.getTablePath(), tableInfo.getTableId()));
+                            tableInfo.getTablePath(),
+                            tableInfo.getTableId(),
+                            name == null && previous != null ? previous.getIndexName() : name,
+                            count == null && previous != null ? previous.getBucketCount() : count));
             Map<Integer, BucketMetadata> indexBuckets =
                     new HashMap<>(buckets.getOrDefault(indexId, Collections.emptyMap()));
             for (BucketMetadata bucket : indexMetadata.getBucketMetadataList()) {
-                indexBuckets.put(bucket.getBucketId(), bucket);
+                BucketMetadata current = indexBuckets.get(bucket.getBucketId());
+                Integer epoch = current == null ? null : current.getBucketEpoch();
+                if (epoch == null
+                        || (bucket.getBucketEpoch() != null && bucket.getBucketEpoch() >= epoch)) {
+                    indexBuckets.put(bucket.getBucketId(), bucket);
+                }
             }
             buckets.put(indexId, Collections.unmodifiableMap(indexBuckets));
         }

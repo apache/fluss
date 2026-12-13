@@ -142,7 +142,7 @@ public class TableInfo {
     /** Returns whether this is a physical secondary-index table. */
     @Internal
     public boolean isIndexTable() {
-        return false;
+        return this instanceof IndexTableInfo;
     }
 
     /**

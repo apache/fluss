@@ -965,7 +965,7 @@ class BulkLoadBucketCommitTest {
         TableInfo table = cluster.waitAndGetLeaderReplica(bucket).getTableInfo();
         accessPublicationContext(
                 context -> {
-                    context.putTableInfo(table);
+                    context.registerTable(table);
                     context.setCoordinatorServerInfo(cluster.getCoordinatorServerInfo());
                     context.setLiveTabletServers(cluster.getTabletServerInfos());
                     context.updateBucketReplicaAssignment(bucket, beforeCommit.isr());
@@ -1048,7 +1048,15 @@ class BulkLoadBucketCommitTest {
         CoordinatorEventManager events = publicationProcessor.getCoordinatorEventManager();
         accessPublicationContext(
                 context -> {
-                    context.putTablePath(otherId, TablePath.of("db", "other"));
+                    context.registerTable(
+                            TableInfo.of(
+                                    TablePath.of("db", "other"),
+                                    otherId,
+                                    1,
+                                    DATA1_TABLE_DESCRIPTOR_PK.withBucketCount(1),
+                                    remoteDataDir,
+                                    0,
+                                    0));
                     context.putBucketLeaderAndIsr(other, otherRole);
                     context.updateBucketReplicaAssignment(other, otherRole.isr());
                     return null;
@@ -1295,7 +1303,7 @@ class BulkLoadBucketCommitTest {
     private CoordinatorEventManager startPublicationProcessor(
             ZooKeeperClient publisher, ExecutorService io) throws Exception {
         CoordinatorContext context = new CoordinatorContext(client.getCurrentEpoch());
-        context.putTablePath(bucket.getTableId(), TABLE);
+        context.registerTable(cluster.waitAndGetLeaderReplica(bucket).getTableInfo());
         context.putBucketLeaderAndIsr(bucket, client.getLeaderAndIsr(bucket).get());
         Configuration conf =
                 new Configuration()

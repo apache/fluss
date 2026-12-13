@@ -82,14 +82,14 @@ public final class Schema implements Serializable {
             int highestFieldId,
             List<String> autoIncrementColumnNames,
             List<Index> indexes,
-            boolean allowNullablePrimaryKey) {
+            boolean preservePrimaryKeyNullability) {
         this.columns =
                 normalizeColumns(
                         columns,
                         primaryKey,
                         autoIncrementColumnNames,
                         highestFieldId,
-                        allowNullablePrimaryKey);
+                        preservePrimaryKeyNullability);
         this.primaryKey = primaryKey;
         validateIndexes(indexes, primaryKey, this.columns);
         this.indexes =
@@ -297,7 +297,7 @@ public final class Schema implements Serializable {
         private final List<Column> columns;
         private @Nullable PrimaryKey primaryKey;
         /** Allows nullable indexed columns in derived physical index primary keys only. */
-        private boolean allowNullablePrimaryKey;
+        private boolean preservePrimaryKeyNullability;
 
         private final List<String> autoIncrementColumnNames;
         private final List<Index> indexes;
@@ -330,9 +330,9 @@ public final class Schema implements Serializable {
             this.autoIncrementColumnNames.addAll(schema.getAutoIncrementColumnNames());
             this.indexes.addAll(schema.getIndexes());
             schema.getPrimaryKey().ifPresent(pk -> this.primaryKey = pk);
-            this.allowNullablePrimaryKey =
-                    schema.getPrimaryKeyColumnNames().stream()
-                            .anyMatch(name -> schema.getColumn(name).getDataType().isNullable());
+            // Derived index schemas exist only in memory. SchemaJsonSerde uses primaryKey(),
+            // which would discard the nullability of indexed columns.
+            this.preservePrimaryKeyNullability = this.primaryKey != null;
 
             return this;
         }
@@ -548,6 +548,7 @@ public final class Schema implements Serializable {
          * @param columnNames columns that form a unique primary key
          */
         public Builder primaryKey(List<String> columnNames) {
+            this.preservePrimaryKeyNullability = false;
             checkNotNull(columnNames, "Primary key column names must not be null.");
             final String generatedConstraintName =
                     columnNames.stream().collect(Collectors.joining("_", "PK_", ""));
@@ -560,10 +561,9 @@ public final class Schema implements Serializable {
          * user tables always enforce NOT NULL primary keys; user DDL cannot enable this switch.
          * {@link #fromSchema(Schema)} preserves nullable primary keys.
          */
-        @Internal
-        public Builder primaryKeyAllowingNullable(List<String> columnNames) {
+        Builder primaryKeyAllowingNullable(List<String> columnNames) {
             primaryKey(columnNames);
-            allowNullablePrimaryKey = true;
+            preservePrimaryKeyNullability = true;
             return this;
         }
 
@@ -683,7 +683,7 @@ public final class Schema implements Serializable {
                     highestFieldId.get(),
                     autoIncrementColumnNames,
                     indexes,
-                    allowNullablePrimaryKey);
+                    preservePrimaryKeyNullability);
         }
     }
 
@@ -997,7 +997,7 @@ public final class Schema implements Serializable {
             @Nullable PrimaryKey primaryKey,
             List<String> autoIncrementColumnNames,
             int highestFieldId,
-            boolean allowNullablePrimaryKey) {
+            boolean preservePrimaryKeyNullability) {
 
         checkFieldIds(columns, highestFieldId);
         List<String> columnNames =
@@ -1065,7 +1065,7 @@ public final class Schema implements Serializable {
             }
 
             // primary key and auto increment column should not nullable
-            if (!allowNullablePrimaryKey
+            if (!preservePrimaryKeyNullability
                     && pkSet.contains(column.getName())
                     && column.getDataType().isNullable()) {
                 newColumns.add(

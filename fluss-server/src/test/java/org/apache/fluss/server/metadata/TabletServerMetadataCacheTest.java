@@ -1152,6 +1152,29 @@ public class TabletServerMetadataCacheTest {
     }
 
     @Test
+    void testIndexBucketEpochIndependentOfOwnerBucketCountEpoch() {
+        long indexId = partitionTableId + 1;
+        publishIndex(
+                new TableMetadata.IndexMetadata(
+                        indexId, "by_key", 3, initialBucketMetadata, false));
+        pushTombstone(partitionTableInfo(partitionTableId, 1), null);
+        List<Integer> replicas = Arrays.asList(0, 1, 2);
+        BucketMetadata newer = new BucketMetadata(1, 1, 2, replicas, replicas, 2);
+        BucketMetadata older = new BucketMetadata(1, 0, 1, replicas, replicas, 1);
+        publishIndex(
+                new TableMetadata.IndexMetadata(
+                        indexId, null, null, Collections.singletonList(newer), false));
+        publishIndex(
+                new TableMetadata.IndexMetadata(
+                        indexId, null, null, Collections.singletonList(older), false));
+        ServerMetadataSnapshot snapshot = serverMetadataCache.getSnapshot();
+        assertThat(snapshot.getBucketCountEpoch(partitionTableId)).hasValue(1);
+        assertThat(snapshot.getBucketMetadataForTable(indexId)).containsEntry(1, newer);
+        assertThat(snapshot.getIndexes().get(indexId).getIndexName()).isEqualTo("by_key");
+        assertThat(snapshot.getIndexes().get(indexId).getBucketCount()).isEqualTo(3);
+    }
+
+    @Test
     void testPhysicalIndexMetadataSurvivesLeaderUpdateButNotDeletion() {
         long indexId = partitionTableId + 1;
         TableMetadata.IndexMetadata initial =
@@ -1177,21 +1200,6 @@ public class TabletServerMetadataCacheTest {
         publishIndex(initial);
         assertThat(serverMetadataCache.getTablePath(indexId)).isEmpty();
         assertThat(serverMetadataCache.getSnapshot().getBucketMetadataForTable(indexId)).isEmpty();
-    }
-
-    @Test
-    void testStaleBucketCountEpochDoesNotOverwriteIndexLeadership() {
-        long indexId = partitionTableId + 1;
-        publishIndex(
-                partitionTableInfo(partitionTableId, 1),
-                new TableMetadata.IndexMetadata(
-                        indexId, "by_key", 3, changedBucket1BucketMetadata, false));
-        publishIndex(
-                new TableMetadata.IndexMetadata(
-                        indexId, "by_key", 3, initialBucketMetadata, false));
-
-        assertThat(serverMetadataCache.getSnapshot().getBucketMetadataForTable(indexId))
-                .containsEntry(1, changedBucket1BucketMetadata.get(0));
     }
 
     private void publishIndex(TableMetadata.IndexMetadata update) {

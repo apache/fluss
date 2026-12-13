@@ -84,8 +84,7 @@ class CoordinatorRequestBatchTest {
         TableBucket tb = new TableBucket(tableId, 0);
         TablePath tablePath = TablePath.of("db1", "t1");
 
-        coordinatorContext.putTablePath(tableId, tablePath);
-        putTableInfo(tableId, tablePath);
+        registerTable(tableId, tablePath);
         coordinatorContext.setLiveTabletServers(
                 CoordinatorTestUtils.createServers(Collections.singletonList(0)));
         coordinatorContext.updateBucketReplicaAssignment(tb, Collections.singletonList(0));
@@ -125,8 +124,7 @@ class CoordinatorRequestBatchTest {
         TableBucket otherLeaderTb = new TableBucket(tableId, 1);
         TablePath tablePath = TablePath.of("db1", "t2");
 
-        coordinatorContext.putTablePath(tableId, tablePath);
-        putTableInfo(tableId, tablePath);
+        registerTable(tableId, tablePath);
         coordinatorContext.setLiveTabletServers(
                 CoordinatorTestUtils.createServers(Arrays.asList(0, 1)));
         coordinatorContext.updateBucketReplicaAssignment(followerTb, Arrays.asList(0, 1));
@@ -167,7 +165,6 @@ class CoordinatorRequestBatchTest {
         long tableId = 300L;
         TableBucket tb = new TableBucket(tableId, 0);
         TablePath tablePath = TablePath.of("db1", "t3");
-        coordinatorContext.putTablePath(tableId, tablePath);
         coordinatorContext.setLiveTabletServers(
                 CoordinatorTestUtils.createServers(Collections.singletonList(0)));
         LeaderAndIsr leaderAndIsr =
@@ -221,7 +218,7 @@ class CoordinatorRequestBatchTest {
         long tableId = 100L;
         TablePath path = TablePath.of("db", "orders");
         if (tableInfoPresent) {
-            putTableInfo(tableId, path);
+            registerTable(tableId, path);
         }
         coordinatorContext.queueTableDeletion(Collections.singleton(tableId));
 
@@ -262,7 +259,7 @@ class CoordinatorRequestBatchTest {
         long tableId = 100L;
         long partitionId = 200L;
         TablePath path = TablePath.of("db", "orders");
-        putTableInfo(tableId, path);
+        registerTable(tableId, path);
         if (nameInContext) {
             ResolvedPartitionSpec spec =
                     new ResolvedPartitionSpec(
@@ -321,8 +318,8 @@ class CoordinatorRequestBatchTest {
                         3,
                         Collections.emptyMap(),
                         DEFAULT_REMOTE_DATA_DIR);
-        coordinatorContext.putTableInfo(main);
-        coordinatorContext.putTableInfo(index);
+        coordinatorContext.registerTable(main);
+        coordinatorContext.registerTable(index);
         for (boolean deleted : Arrays.asList(false, true)) {
             if (deleted) {
                 coordinatorContext.queueTableDeletion(Collections.singleton(101L));
@@ -370,8 +367,8 @@ class CoordinatorRequestBatchTest {
     }
 
     /** Registers table metadata so normal notifications carry the bucket layout epoch. */
-    private void putTableInfo(long tableId, TablePath tablePath) {
-        coordinatorContext.putTableInfo(
+    private void registerTable(long tableId, TablePath tablePath) {
+        coordinatorContext.registerTable(
                 TableInfo.of(
                         tablePath,
                         tableId,

@@ -244,18 +244,13 @@ public final class ZkData {
         /** Returns the table and index name for an exact index registration path, or null. */
         @Nullable
         public static Tuple2<TablePath, String> parsePath(String zkPath) {
-            String[] segments = zkPath.split("/", -1);
-            if (segments.length != 8
-                    || !segments[0].isEmpty()
-                    || !"metadata".equals(segments[1])
-                    || !"databases".equals(segments[2])
-                    || !"tables".equals(segments[4])
-                    || !"indexes".equals(segments[6])) {
+            int separator = zkPath.lastIndexOf("/indexes/");
+            if (separator < 0) {
                 return null;
             }
-            TablePath tablePath = TablePath.of(segments[3], segments[5]);
-            String name = segments[7];
-            return tablePath.isValid() && Schema.Index.isValidIndexName(name)
+            TablePath tablePath = TableZNode.parsePath(zkPath.substring(0, separator));
+            String name = zkPath.substring(separator + "/indexes/".length());
+            return tablePath != null && Schema.Index.isValidIndexName(name)
                     ? Tuple2.of(tablePath, name)
                     : null;
         }

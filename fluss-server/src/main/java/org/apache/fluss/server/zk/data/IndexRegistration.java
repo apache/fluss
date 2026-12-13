@@ -24,8 +24,6 @@ import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 
-import javax.annotation.Nullable;
-
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
@@ -33,6 +31,7 @@ import java.util.Objects;
 import java.util.Optional;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
+import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /** Persisted identity and placement of a physical secondary-index table. */
 public final class IndexRegistration {
@@ -40,7 +39,7 @@ public final class IndexRegistration {
     private final long indexTableId;
     private final int bucketCount;
     private final Map<String, String> properties;
-    private final @Nullable String remoteDataDir;
+    private final String remoteDataDir;
 
     /** Creates a registration for a physical index table. */
     public IndexRegistration(
@@ -48,7 +47,7 @@ public final class IndexRegistration {
             long indexTableId,
             int bucketCount,
             Map<String, String> properties,
-            @Nullable String remoteDataDir) {
+            String remoteDataDir) {
         checkArgument(
                 mainTableId >= 0 && indexTableId >= 0 && mainTableId != indexTableId,
                 "Main and index table IDs must be distinct and non-negative.");
@@ -57,7 +56,7 @@ public final class IndexRegistration {
         this.indexTableId = indexTableId;
         this.bucketCount = bucketCount;
         this.properties = Collections.unmodifiableMap(new HashMap<>(properties));
-        this.remoteDataDir = remoteDataDir;
+        this.remoteDataDir = checkNotNull(remoteDataDir);
     }
 
     /** Creates a registration using the index definition and main-table placement settings. */
@@ -112,14 +111,8 @@ public final class IndexRegistration {
         return properties;
     }
 
-    public @Nullable String getRemoteDataDir() {
+    public String getRemoteDataDir() {
         return remoteDataDir;
-    }
-
-    /** Returns a registration with the supplied remote data root. */
-    public IndexRegistration newRemoteDataDir(String remoteDataDir) {
-        return new IndexRegistration(
-                mainTableId, indexTableId, bucketCount, properties, remoteDataDir);
     }
 
     @Override
@@ -178,6 +171,9 @@ public final class IndexRegistration {
                 : mainTableDescriptor
                         .getTableDistribution()
                         .flatMap(TableDescriptor.TableDistribution::getBucketCount)
-                        .orElse(ConfigOptions.DEFAULT_BUCKET_NUMBER.defaultValue());
+                        .orElseThrow(
+                                () ->
+                                        new IllegalArgumentException(
+                                                "Main table bucket count is unresolved."));
     }
 }

@@ -161,8 +161,7 @@ final class ZkIndexOperations {
     }
 
     static Map<TablePath, Map<String, IndexRegistration>> getIndexRegistrationsForTables(
-            ZooKeeperClient client, String defaultRemoteDataDir, Collection<TablePath> tablePaths)
-            throws Exception {
+            ZooKeeperClient client, Collection<TablePath> tablePaths) throws Exception {
         Map<String, TablePath> parents = new HashMap<>();
         Map<TablePath, Map<String, IndexRegistration>> registrations = new HashMap<>();
         for (TablePath tablePath : tablePaths) {
@@ -185,15 +184,7 @@ final class ZkIndexOperations {
                         client.getDataInBackground(indexes.keySet()),
                         response -> indexes.get(response.getPath()),
                         IndexZNode::decode);
-        results.forEach(
-                (index, reg) ->
-                        registrations
-                                .get(index.f0)
-                                .put(
-                                        index.f1,
-                                        reg.getRemoteDataDir() == null
-                                                ? reg.newRemoteDataDir(defaultRemoteDataDir)
-                                                : reg));
+        results.forEach((index, reg) -> registrations.get(index.f0).put(index.f1, reg));
         return registrations;
     }
 }

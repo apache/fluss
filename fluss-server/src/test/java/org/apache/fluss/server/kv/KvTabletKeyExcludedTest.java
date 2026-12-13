@@ -220,7 +220,7 @@ class KvTabletKeyExcludedTest {
                                 KvNamespace.INDEX_PROGRESS,
                                 row(SystemKvCodec.NO_PARTITION_ID, 1, 10L)));
         SystemKvCodec.EncodedSystemRecord indexProgress =
-                new SystemKvCodec().encodeSystemRecords(systemRecords).get(0);
+                new SystemKvCodec(KvValueLayout.PLAIN).encodeSystemRecords(systemRecords).get(0);
         KvRecordFactory records = KvRecordFactory.of(schema.getRowType());
         KvRecordBatchFactory batches = KvRecordBatchFactory.of(DEFAULT_SCHEMA_ID);
         LogTablet log = createLogTablet(PhysicalTablePath.of(path));

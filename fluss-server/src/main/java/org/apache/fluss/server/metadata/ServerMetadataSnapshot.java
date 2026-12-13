@@ -77,9 +77,28 @@ public class ServerMetadataSnapshot {
         private final TablePath ownerTablePath;
         private final long mainTableId;
 
-        IndexMetadataEntry(TablePath ownerTablePath, long mainTableId) {
+        @Nullable private final String indexName;
+        @Nullable private final Integer bucketCount;
+
+        IndexMetadataEntry(
+                TablePath ownerTablePath,
+                long mainTableId,
+                @Nullable String indexName,
+                @Nullable Integer bucketCount) {
             this.ownerTablePath = ownerTablePath;
             this.mainTableId = mainTableId;
+            this.indexName = indexName;
+            this.bucketCount = bucketCount;
+        }
+
+        @Nullable
+        String getIndexName() {
+            return indexName;
+        }
+
+        @Nullable
+        Integer getBucketCount() {
+            return bucketCount;
         }
 
         TablePath getOwnerTablePath() {

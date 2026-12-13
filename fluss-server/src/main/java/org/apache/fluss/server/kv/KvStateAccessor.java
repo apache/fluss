@@ -52,14 +52,6 @@ public final class KvStateAccessor {
             KvPreWriteBuffer preWriteBuffer,
             RocksDBKv rocksDBKv,
             boolean historicalPartition,
-            KvKeyLayout keyLayout) {
-        this(preWriteBuffer, rocksDBKv, historicalPartition, keyLayout, null);
-    }
-
-    KvStateAccessor(
-            KvPreWriteBuffer preWriteBuffer,
-            RocksDBKv rocksDBKv,
-            boolean historicalPartition,
             KvKeyLayout keyLayout,
             @Nullable KvVisibilityFilter visibilityFilter) {
         this.keyLayout = keyLayout;
@@ -133,14 +125,16 @@ public final class KvStateAccessor {
             KvStateValueDecoder valueDecoder,
             @Nullable Supplier<BinaryValue> fallbackLookup)
             throws IOException {
-        KvStateLookupResult localResult = lookupPreWriteBuffer(storageKey);
-        if (localResult.status() == KvStateLookupResult.Status.NOT_FOUND) {
-            if (fallbackLookup != null) {
+        KvStateLookupResult localResult;
+        if (fallbackLookup == null) {
+            localResult = lookupLocal(storageKey);
+        } else {
+            KvStateLookupResult preWriteResult = lookupPreWriteBuffer(storageKey);
+            if (preWriteResult.status() == KvStateLookupResult.Status.NOT_FOUND) {
                 return fallbackLookup.get();
             }
-            localResult = lookupRocksDB(storageKey);
+            localResult = filterInvisible(preWriteResult);
         }
-        localResult = filterInvisible(localResult);
         return localResult.isPresent()
                 ? valueDecoder.decode(storageKey.get(), localResult.value())
                 : null;

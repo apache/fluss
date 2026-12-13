@@ -55,6 +55,11 @@ public class CoordinatorMetadataCache implements ServerMetadataCache {
     }
 
     @Override
+    public Optional<PartitionTombstone> getPartitionTombstone(long tableId) {
+        return Optional.empty();
+    }
+
+    @Override
     public Optional<ServerNode> getTabletServer(int serverId, String listenerName) {
         Map<Integer, ServerInfo> aliveTabletServers = metadataSnapshot.aliveTabletServers;
         return aliveTabletServers.containsKey(serverId)

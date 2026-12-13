@@ -31,7 +31,6 @@ import javax.annotation.Nullable;
 import java.util.List;
 import java.util.Optional;
 
-import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /** An interface for encoding key of row into bytes. */
@@ -80,14 +79,6 @@ public interface KeyEncoder {
             boolean isDefaultBucketKey) {
         Optional<Integer> optKvFormatVersion = tableConfig.getKvFormatVersion();
         DataLakeFormat dataLakeFormat = tableConfig.getDataLakeFormat().orElse(null);
-        for (String keyField : keyFields) {
-            int position = rowType.getFieldIndex(keyField);
-            checkArgument(
-                    position >= 0, "Field %s not found in input row type %s", keyField, rowType);
-            if (rowType.getTypeAt(position).isNullable()) {
-                return new NullableCompactedKeyEncoder(rowType, keyFields);
-            }
-        }
         int kvFormatVersion = optKvFormatVersion.orElse(1);
 
         // Hudi's HudiKeyEncoder is lossy (4-byte hash); it must NOT be used for
@@ -183,5 +174,10 @@ public interface KeyEncoder {
         } else {
             throw new UnsupportedOperationException("Unsupported datalake format: " + lakeFormat);
         }
+    }
+
+    /** Creates an encoder for physical index keys, including nullable indexed columns. */
+    static KeyEncoder ofIndexKeyEncoder(RowType rowType, List<String> keyFields) {
+        return new NullableCompactedKeyEncoder(rowType, keyFields);
     }
 }

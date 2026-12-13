@@ -30,6 +30,7 @@ import org.apache.fluss.metrics.SimpleCounter;
 import org.apache.fluss.metrics.ThreadSafeSimpleCounter;
 import org.apache.fluss.metrics.groups.AbstractMetricGroup;
 import org.apache.fluss.metrics.registry.MetricRegistry;
+import org.apache.fluss.metrics.registry.NOPMetricRegistry;
 import org.apache.fluss.server.kv.rocksdb.RocksDBStatistics;
 
 import java.util.Map;
@@ -45,6 +46,7 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
     private static final int WINDOW_SIZE = 1024;
 
     private final Map<TablePath, TableMetricGroup> metricGroupByTable = new ConcurrentHashMap<>();
+    private final Map<Long, TableMetricGroup> metricGroupByIndexTable = new ConcurrentHashMap<>();
 
     protected final String clusterId;
     protected final String rack;
@@ -330,18 +332,38 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
         return tableMetricGroup.addBucketMetricGroup(physicalTablePath.getPartitionName(), bucket);
     }
 
+    /** Index tables share their owner's path but not its metric registry or bucket groups. */
+    public BucketMetricGroup addIndexBucketMetricGroup(
+            TablePath ownerTablePath, TableBucket bucket, boolean isKvTable) {
+        return metricGroupByIndexTable
+                .computeIfAbsent(
+                        bucket.getTableId(),
+                        id ->
+                                new TableMetricGroup(
+                                        NOPMetricRegistry.INSTANCE,
+                                        ownerTablePath,
+                                        isKvTable,
+                                        this))
+                .addBucketMetricGroup(null, bucket);
+    }
+
+    /** Releases the physical index group after its last bucket stops. */
+    public void removeIndexBucketMetricGroup(TableBucket bucket) {
+        removeBucketMetricGroup(metricGroupByIndexTable, bucket.getTableId(), bucket);
+    }
+
     public void removeTableBucketMetricGroup(TablePath tablePath, TableBucket bucket) {
-        // get the metric group of the table
-        TableMetricGroup tableMetricGroup = metricGroupByTable.get(tablePath);
-        // if get the table metric group
+        removeBucketMetricGroup(metricGroupByTable, tablePath, bucket);
+    }
+
+    private static <K> void removeBucketMetricGroup(
+            Map<K, TableMetricGroup> groups, K key, TableBucket bucket) {
+        TableMetricGroup tableMetricGroup = groups.get(key);
         if (tableMetricGroup != null) {
-            // remove the bucket metric group
             tableMetricGroup.removeBucketMetricGroup(bucket);
-            // if no any bucket groups remain in the physical table metrics group,
-            // close and remove the physical table metric group
             if (tableMetricGroup.bucketGroupsCount() == 0) {
                 tableMetricGroup.close();
-                metricGroupByTable.remove(tablePath);
+                groups.remove(key);
             }
         }
     }

@@ -186,7 +186,7 @@ class TableManagerTest {
                         .build();
 
         long tableId = DATA1_TABLE_ID;
-        coordinatorContext.putTableInfo(
+        coordinatorContext.registerTable(
                 TableInfo.of(
                         DATA1_TABLE_PATH,
                         tableId,
@@ -212,7 +212,7 @@ class TableManagerTest {
         TableAssignment assignment = createAssignment();
         zookeeperClient.registerTableAssignment(tableId, assignment);
 
-        coordinatorContext.putTableInfo(
+        coordinatorContext.registerTable(
                 TableInfo.of(
                         DATA1_TABLE_PATH_PK,
                         tableId,
@@ -256,7 +256,7 @@ class TableManagerTest {
         TableAssignment assignment = createAssignment();
         zookeeperClient.registerTableAssignment(tableId, assignment);
 
-        coordinatorContext.putTableInfo(
+        coordinatorContext.registerTable(
                 TableInfo.of(
                         DATA1_TABLE_PATH,
                         tableId,
@@ -348,7 +348,7 @@ class TableManagerTest {
         TableAssignment assignment = createAssignment();
         zookeeperClient.registerTableAssignment(tableId, assignment);
 
-        coordinatorContext.putTableInfo(
+        coordinatorContext.registerTable(
                 TableInfo.of(
                         DATA1_TABLE_PATH,
                         tableId,
@@ -399,7 +399,7 @@ class TableManagerTest {
         TableAssignment assignment = TableAssignment.builder().build();
         zookeeperClient.registerTableAssignment(tableId, assignment);
 
-        coordinatorContext.putTableInfo(
+        coordinatorContext.registerTable(
                 TableInfo.of(
                         DATA1_TABLE_PATH,
                         tableId,

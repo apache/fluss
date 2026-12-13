@@ -34,6 +34,7 @@ import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.encode.ValueEncoder;
+import org.apache.fluss.server.metadata.FixedSchemaGetter;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
@@ -63,19 +64,15 @@ final class SystemKvCodec {
     // Source bucket's applied exclusive end offset, not a target bucket WAL offset.
     static final Schema INDEX_PROGRESS_SCHEMA =
             Schema.newBuilder()
-                    .column("main_partition_id", DataTypes.BIGINT().copy(false))
+                    .column("source_partition_id", DataTypes.BIGINT().copy(false))
                     .column("source_bucket_id", DataTypes.INT().copy(false))
                     .column("source_offset", DataTypes.BIGINT().copy(false))
-                    .primaryKey("main_partition_id", "source_bucket_id")
+                    .primaryKey("source_partition_id", "source_bucket_id")
                     .build();
 
     private final KvValueLayout valueLayout;
 
     @Nullable private Encoding indexProgressEncoding;
-
-    SystemKvCodec() {
-        this(KvValueLayout.PLAIN);
-    }
 
     SystemKvCodec(KvValueLayout valueLayout) {
         this.valueLayout = valueLayout;
@@ -87,27 +84,20 @@ final class SystemKvCodec {
             checkArgument(record != null, "System record must not be null");
             Encoding encoding = encoding(record.namespace, INDEX_PROGRESS_SCHEMA_ID);
             validate(encoding, record.row, record.delete);
-            byte[] key =
-                    KvKeyLayout.NAMESPACED.encode(
-                            record.namespace, encoding.keys.encodeKey(record.row));
             encoding.rows.startNewRow();
             for (int i = 0; i < encoding.getters.length; i++) {
                 encoding.rows.encodeField(i, encoding.getters[i].getFieldOrNull(record.row));
             }
             CompactedRow fullRow = encoding.rows.finishRow();
             byte[] walPayload = ValueEncoder.encodeValue(INDEX_PROGRESS_SCHEMA_ID, fullRow);
-            byte[] kvValue =
-                    record.delete
-                            ? null
-                            : encoding.kvValueEncoder.encode(
-                                    new BinaryValue(INDEX_PROGRESS_SCHEMA_ID, fullRow));
             result.add(
-                    new EncodedSystemRecord(
+                    buildRecord(
+                            encoding,
                             record.namespace,
                             record.delete ? ChangeType.DELETE : ChangeType.UPDATE_AFTER,
-                            key,
-                            walPayload,
-                            kvValue));
+                            INDEX_PROGRESS_SCHEMA_ID,
+                            fullRow,
+                            walPayload));
         }
         return result;
     }
@@ -236,6 +226,16 @@ final class SystemKvCodec {
         CompactedRow row = new CompactedRow(encoding.types.length, encoding.deserializer);
         row.pointTo(segment, rowOffset, payload.length - rowOffset);
         validate(encoding, row, type == ChangeType.DELETE);
+        return buildRecord(encoding, namespace, type, schemaId, row, payload);
+    }
+
+    private static EncodedSystemRecord buildRecord(
+            Encoding encoding,
+            KvNamespace namespace,
+            ChangeType type,
+            short schemaId,
+            CompactedRow row,
+            byte[] payload) {
         byte[] key = KvKeyLayout.NAMESPACED.encode(namespace, encoding.keys.encodeKey(row));
         return new EncodedSystemRecord(
                 namespace,
@@ -245,34 +245,6 @@ final class SystemKvCodec {
                 type == ChangeType.DELETE
                         ? null
                         : encoding.kvValueEncoder.encode(new BinaryValue(schemaId, row)));
-    }
-
-    static SchemaGetter fixedSchemaGetter(int schemaId, Schema schema) {
-        SchemaInfo info = new SchemaInfo(schema, schemaId);
-        return new SchemaGetter() {
-            @Override
-            public Schema getSchema(int requestedId) {
-                return requestedId == schemaId ? schema : null;
-            }
-
-            @Override
-            public CompletableFuture<SchemaInfo> getSchemaInfoAsync(int requestedId) {
-                return CompletableFuture.completedFuture(requestedId == schemaId ? info : null);
-            }
-
-            @Override
-            public SchemaInfo getLatestSchemaInfo() {
-                return info;
-            }
-
-            @Override
-            public SchemaInfo refreshLatestSchemaInfo() {
-                return info;
-            }
-
-            @Override
-            public void release() {}
-        };
     }
 
     private void validate(Encoding encoding, InternalRow row, boolean delete) {
@@ -358,7 +330,7 @@ final class SystemKvCodec {
             deserializer = new CompactedRowDeserializer(nullable);
             kvValueEncoder =
                     KeyExcludedValueCodec.create(
-                                    fixedSchemaGetter(schemaId, schema),
+                                    new FixedSchemaGetter(schemaId, schema),
                                     valueLayout,
                                     schema.getPrimaryKeyColumnNames(),
                                     KvKeyLayout.NAMESPACED)

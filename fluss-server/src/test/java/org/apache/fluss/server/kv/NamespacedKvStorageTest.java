@@ -21,18 +21,25 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.exception.InvalidRequestException;
+import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.OutOfOrderSequenceException;
 import org.apache.fluss.exception.StorageBackpressureException;
 import org.apache.fluss.memory.LazyMemorySegmentPool;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.memory.TestingMemorySegmentPool;
 import org.apache.fluss.memory.UnmanagedPagedOutputView;
+import org.apache.fluss.metadata.DatabaseDescriptor;
+import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.LogFormat;
+import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.BinaryValue;
 import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.record.DefaultKvRecordBatch;
@@ -57,6 +64,8 @@ import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
 import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.server.TabletManagerBase;
+import org.apache.fluss.server.coordinator.LakeCatalogDynamicLoader;
+import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.kv.rocksdb.RocksDBKv;
@@ -70,9 +79,16 @@ import org.apache.fluss.server.log.LogAppendInfo;
 import org.apache.fluss.server.log.LogOffsetMetadata;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.log.remote.RemoteLogTestBase;
+import org.apache.fluss.server.metadata.ClusterMetadata;
+import org.apache.fluss.server.metadata.FixedSchemaGetter;
+import org.apache.fluss.server.metadata.PartitionTombstone;
+import org.apache.fluss.server.metadata.TableMetadata;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.zk.NOPErrorHandler;
+import org.apache.fluss.server.zk.data.BucketAssignment;
+import org.apache.fluss.server.zk.data.IndexRegistration;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
+import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.testutils.DataTestUtils;
 import org.apache.fluss.testutils.common.ManuallyTriggeredScheduledExecutorService;
 import org.apache.fluss.types.DataTypes;
@@ -197,12 +213,16 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
     }
 
     private static byte[] progressKey(int sourceBucket) {
+        return progressKey(NO_PARTITION_ID, sourceBucket);
+    }
+
+    private static byte[] progressKey(long partitionId, int sourceBucket) {
         return KvKeyLayout.NAMESPACED.encode(
                 KvNamespace.INDEX_PROGRESS,
                 CompactedKeyEncoder.createKeyEncoder(
                                 SystemKvCodec.INDEX_PROGRESS_SCHEMA.getRowType(),
                                 SystemKvCodec.INDEX_PROGRESS_SCHEMA.getPrimaryKeyColumnNames())
-                        .encodeKey(row(NO_PARTITION_ID, sourceBucket, null)));
+                        .encodeKey(row(partitionId, sourceBucket, null)));
     }
 
     @Test
@@ -239,21 +259,22 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
                 new KvValueTagSpec(
                         row -> row.getLong(1),
                         storedValue -> !hideFirst.get() || layout.readValueTag(storedValue) != 10L,
-                        new AbstractCompactionFilterFactory<FloorSetCompactionFilter>() {
-                            @Override
-                            public FloorSetCompactionFilter createCompactionFilter(
-                                    AbstractCompactionFilter.Context context) {
-                                return new FloorSetCompactionFilter(
-                                        layout.valueTagOffset(),
-                                        -1L,
-                                        hideFirst.get() ? new long[] {10L} : new long[0]);
-                            }
+                        () ->
+                                new AbstractCompactionFilterFactory<FloorSetCompactionFilter>() {
+                                    @Override
+                                    public FloorSetCompactionFilter createCompactionFilter(
+                                            AbstractCompactionFilter.Context context) {
+                                        return new FloorSetCompactionFilter(
+                                                layout.valueTagOffset(),
+                                                -1L,
+                                                hideFirst.get() ? new long[] {10L} : new long[0]);
+                                    }
 
-                            @Override
-                            public String name() {
-                                return "TestTaggedVisibility";
-                            }
-                        });
+                                    @Override
+                                    public String name() {
+                                        return "TestTaggedVisibility";
+                                    }
+                                });
         KvTablet tablet =
                 kvManager.getOrCreateKv(
                         DATA1_PHYSICAL_TABLE_PATH_PK,
@@ -295,6 +316,99 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
         rocks.getDb().compactRange();
         assertThat(rocks.get(hiddenKey)).isNull();
         assertThat(rocks.get(visibleKey)).isNotNull();
+    }
+
+    @Test
+    void testPartitionedIndexProgressRecoveryAndCompaction() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("pt", DataTypes.INT())
+                        .column("v", DataTypes.INT().copy(false))
+                        .primaryKey("id", "pt")
+                        .index("by_v", "v")
+                        .build();
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .partitionedBy("pt")
+                        .distributedBy(3, "id")
+                        .build()
+                        .withReplicationFactor(1);
+        String dir = conf.getString(ConfigOptions.REMOTE_DATA_DIR);
+        TablePath path = TablePath.of("test_db_pt_idx", "orders");
+        TableAssignment assignment =
+                TableAssignment.builder()
+                        .add(0, BucketAssignment.of(TABLET_SERVER_ID))
+                        .add(1, BucketAssignment.of(TABLET_SERVER_ID))
+                        .add(2, BucketAssignment.of(TABLET_SERVER_ID))
+                        .build();
+        TableInfo main;
+        IndexTableInfo index;
+        try (LakeCatalogDynamicLoader catalogs = new LakeCatalogDynamicLoader(conf, null, true)) {
+            MetadataManager manager = new MetadataManager(zkClient, conf, catalogs);
+            manager.createDatabase(path.getDatabaseName(), DatabaseDescriptor.EMPTY, true);
+            manager.createTableWithIndexes(
+                    path,
+                    dir,
+                    descriptor,
+                    null,
+                    Collections.singletonMap("by_v", assignment),
+                    null,
+                    false);
+            main = manager.getTable(path);
+            IndexRegistration reg = zkClient.getIndexRegistrations(path).get("by_v");
+            index = reg.toIndexTableInfo(main, "by_v").get();
+        }
+        Replica replica =
+                makeReplica(
+                        PhysicalTablePath.of(path),
+                        new TableBucket(index.getTableId(), 1),
+                        true,
+                        null,
+                        index);
+        replica.makeLeader(role(replica, INITIAL_LEADER_EPOCH));
+        holdableKvFlushScheduler.holdFlushes();
+        put(
+                replica,
+                data(replica, 1),
+                KvSystemRecord.upsert(KvNamespace.INDEX_PROGRESS, row(10L, 1, 100L)),
+                KvSystemRecord.upsert(KvNamespace.INDEX_PROGRESS, row(20L, 1, 200L)));
+        replica.getLogTablet()
+                .maybeIncrementHighWatermark(new LogOffsetMetadata(replica.getLocalLogEndOffset()));
+        replica.makeFollower(role(replica, 1));
+        replica.makeLeader(role(replica, 2));
+        KvTablet tablet = replica.getKvTablet();
+        RocksDBKv rocks = tablet.getRocksDBKv();
+        byte[] first = progressKey(10L, 1);
+        byte[] second = progressKey(20L, 1);
+        assertThatThrownBy(() -> tablet.lookupPhysicalKey(first))
+                .isInstanceOf(LeaderNotAvailableException.class);
+        rocks.getDb().compactRange();
+        assertProgressRow(KvValueLayout.TAGGED, first, rocks.get(first), row(10L, 1, 100L));
+        assertProgressRow(KvValueLayout.TAGGED, second, rocks.get(second), row(20L, 1, 200L));
+        TableMetadata update =
+                new TableMetadata(
+                        main,
+                        Collections.emptyList(),
+                        false,
+                        PartitionTombstone.EMPTY.withDeletedPartition(10L));
+        serverMetadataCache.updateClusterMetadata(
+                new ClusterMetadata(
+                        null,
+                        Collections.emptySet(),
+                        Collections.singletonList(update),
+                        Collections.emptyList()));
+        assertThat(tablet.lookupPhysicalKey(first).isPresent()).isFalse();
+        assertThat(rocks.get(first)).isNotNull();
+        assertProgressRow(
+                KvValueLayout.TAGGED,
+                second,
+                tablet.lookupPhysicalKey(second).value(),
+                row(20L, 1, 200L));
+        rocks.getDb().compactRange();
+        assertThat(rocks.get(first)).isNull();
+        assertProgressRow(KvValueLayout.TAGGED, second, rocks.get(second), row(20L, 1, 200L));
     }
 
     @Test
@@ -388,7 +502,7 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
             KvValueLayout layout, byte[] physicalKey, byte[] value, InternalRow expected) {
         BinaryValue decoded =
                 KeyExcludedValueCodec.create(
-                                SystemKvCodec.fixedSchemaGetter(
+                                new FixedSchemaGetter(
                                         INDEX_PROGRESS_SCHEMA_ID, INDEX_PROGRESS_SCHEMA),
                                 layout,
                                 INDEX_PROGRESS_SCHEMA.getPrimaryKeyColumnNames(),
@@ -640,7 +754,7 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
     void testNamespacedSystemSchemaRecovery(int systemSchemaId, String corruption)
             throws Exception {
         Replica replica = makeNamespacedReplica(DATA1_SCHEMA_PK, null);
-        SystemKvCodec codec = new SystemKvCodec();
+        SystemKvCodec codec = new SystemKvCodec(KvValueLayout.PLAIN);
         List<KvSystemRecord> records =
                 Collections.singletonList(progress(ChangeType.UPDATE_AFTER, 1, 10L));
         byte[] payload = codec.encodeSystemRecords(records).get(0).walPayload;

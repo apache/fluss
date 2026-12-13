@@ -178,7 +178,7 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
         fromCtx(
                 ctx -> {
                     long now = System.currentTimeMillis();
-                    ctx.putTableInfo(
+                    ctx.registerTable(
                             TableInfo.of(
                                     TablePath.of(defaultDatabase, "known_kv"),
                                     kvTableId,
@@ -187,7 +187,7 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
                                     remoteDataDir,
                                     now,
                                     now));
-                    ctx.putTableInfo(
+                    ctx.registerTable(
                             TableInfo.of(
                                     TablePath.of(defaultDatabase, "known_log"),
                                     logTableId,
@@ -215,8 +215,10 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
         assertThat(fromCtx(CoordinatorContext::getKvBucketCount)).isZero();
     }
 
-    @Test
-    void testFailoverDoesNotDeleteAssignmentWithUnreadableIndexRegistration() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testFailoverPreservesAssignmentWithMissingOrUnreadableIndexRegistration(boolean missing)
+            throws Exception {
         initCoordinatorChannel();
         TablePath path = TablePath.of(defaultDatabase, "failover_index");
         Schema schema =
@@ -246,10 +248,15 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
                 zookeeperClient.getIndexRegistrations(path).get("by_value").getIndexTableId();
         verifyTableCreated(indexId, assignment, 1, 1);
         eventProcessor.shutdown();
-        zookeeperClient
-                .getCuratorClient()
-                .setData()
-                .forPath(IndexZNode.path(path, "by_value"), new byte[] {'{'});
+        String registrationPath = IndexZNode.path(path, "by_value");
+        if (missing) {
+            zookeeperClient.getCuratorClient().delete().forPath(registrationPath);
+        } else {
+            zookeeperClient
+                    .getCuratorClient()
+                    .setData()
+                    .forPath(registrationPath, new byte[] {'{'});
+        }
         eventProcessor = buildCoordinatorEventProcessor();
         initCoordinatorChannel();
         assertThatThrownBy(eventProcessor::startup)

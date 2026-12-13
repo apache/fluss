@@ -35,6 +35,30 @@ import static org.mockito.Mockito.when;
 class TabletServerMetricGroupTest {
 
     @Test
+    void testIndexMetricsSharedUntilLastBucketStops() {
+        TabletServerMetricGroup metrics =
+                new TabletServerMetricGroup(
+                        NOPMetricRegistry.INSTANCE, "cluster", "rack", "host", 0);
+        TablePath path = TablePath.of("database", "table");
+        TableBucket first = new TableBucket(2L, 0);
+        TableBucket second = new TableBucket(2L, 1);
+        TableMetricGroup group =
+                metrics.addIndexBucketMetricGroup(path, first, true).getTableMetricGroup();
+        assertThat(metrics.addIndexBucketMetricGroup(path, second, true).getTableMetricGroup())
+                .isSameAs(group);
+        assertThat(
+                        metrics.addIndexBucketMetricGroup(path, new TableBucket(3L, 0), true)
+                                .getTableMetricGroup())
+                .isNotSameAs(group);
+        metrics.removeIndexBucketMetricGroup(first);
+        assertThat(group.bucketGroupsCount()).isEqualTo(1);
+        metrics.removeIndexBucketMetricGroup(second);
+        assertThat(metrics.addIndexBucketMetricGroup(path, first, true).getTableMetricGroup())
+                .isNotSameAs(group);
+        metrics.close();
+    }
+
+    @Test
     void testTotalMemoryCountsSharedCacheOnceAcrossRocksDBInstances() {
         TabletServerMetricGroup metricGroup =
                 new TabletServerMetricGroup(

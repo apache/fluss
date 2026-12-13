@@ -36,7 +36,10 @@ import java.util.Objects;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
-/** Metadata for a physical secondary-index table. */
+/**
+ * Metadata for a physical secondary-index table. Its schema is derived in memory from the main
+ * table, never persisted through SchemaJsonSerde, which forces primary keys to NOT NULL.
+ */
 @Internal
 public final class IndexTableInfo extends TableInfo {
     public static final String PARTITION_ID_COLUMN_NAME = "__partition_id";
@@ -83,6 +86,9 @@ public final class IndexTableInfo extends TableInfo {
             int bucketCount,
             Map<String, String> registrationProperties,
             @Nullable String remoteDataDir) {
+        if (mainTableInfo.isPartitioned()) {
+            validatePartitionedIndex(mainTableInfo.getSchema(), index);
+        }
         List<String> indexColumns = index.getColumnNames();
         List<String> keys = new ArrayList<>(indexColumns);
         Schema.Builder builder = Schema.newBuilder();
@@ -113,8 +119,11 @@ public final class IndexTableInfo extends TableInfo {
                         minIsr -> properties.set(ConfigOptions.TABLE_MIN_IN_SYNC_REPLICAS, minIsr));
         properties.set(ConfigOptions.TABLE_KV_FORMAT, KvFormat.COMPACTED);
         properties.set(ConfigOptions.TABLE_LOG_FORMAT, LogFormat.COMPACTED);
-        properties.set(
-                ConfigOptions.TABLE_KV_FORMAT_VERSION, ConfigOptions.CURRENT_KV_FORMAT_VERSION);
+        mainTableInfo
+                .getTableConfig()
+                .getKvFormatVersion()
+                .ifPresent(
+                        version -> properties.set(ConfigOptions.TABLE_KV_FORMAT_VERSION, version));
         properties.set(ConfigOptions.TABLE_KV_KEY_LAYOUT, KvKeyLayout.NAMESPACED);
         properties.set(ConfigOptions.TABLE_KV_VALUE_ENCODING, KvValueEncoding.KEY_EXCLUDED);
         properties.set(ConfigOptions.TABLE_CHANGELOG_IMAGE, ChangelogImage.WAL);
@@ -135,9 +144,12 @@ public final class IndexTableInfo extends TableInfo {
                 index.getIndexName());
     }
 
-    @Override
-    public boolean isIndexTable() {
-        return true;
+    static void validatePartitionedIndex(Schema schema, Schema.Index index) {
+        checkArgument(
+                !schema.getPrimaryKeyColumnNames().contains(PARTITION_ID_COLUMN_NAME)
+                        && !index.getColumnNames().contains(PARTITION_ID_COLUMN_NAME),
+                "Column %s is reserved for partitioned index keys.",
+                PARTITION_ID_COLUMN_NAME);
     }
 
     /** Returns the owning table ID. */

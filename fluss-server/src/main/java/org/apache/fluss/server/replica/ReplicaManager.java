@@ -51,7 +51,6 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.metrics.MetricNames;
 import org.apache.fluss.metrics.groups.MetricGroup;
-import org.apache.fluss.metrics.registry.NOPMetricRegistry;
 import org.apache.fluss.plugin.PluginManager;
 import org.apache.fluss.record.DefaultKvRecordBatch;
 import org.apache.fluss.record.KeyRecordBatch;
@@ -2435,7 +2434,7 @@ public class ReplicaManager implements ServerReconfigurable {
             if (deleteLocal) {
                 if (allReplicas.remove(tb) != null) {
                     if (replicaToDelete.getTableInfo().isIndexTable()) {
-                        replicaToDelete.bucketMetrics().getTableMetricGroup().close();
+                        serverMetricGroup.removeIndexBucketMetricGroup(tb);
                     } else {
                         serverMetricGroup.removeTableBucketMetricGroup(
                                 replicaToDelete.getPhysicalTablePath().getTablePath(), tb);
@@ -2609,19 +2608,10 @@ public class ReplicaManager implements ServerReconfigurable {
                                         () ->
                                                 localDiskManager.selectDataDirForNewBucket(
                                                         isKvTable));
-                // Physical index tables share TablePath with their main table; keep them out of
-                // serverMetricGroup to avoid metric collision until dedicated index metrics exist.
                 BucketMetricGroup bucketMetricGroup =
                         tableInfo.isIndexTable()
-                                ? new BucketMetricGroup(
-                                        NOPMetricRegistry.INSTANCE,
-                                        null,
-                                        tb.getBucket(),
-                                        new TableMetricGroup(
-                                                NOPMetricRegistry.INSTANCE,
-                                                physicalTablePath.getTablePath(),
-                                                isKvTable,
-                                                serverMetricGroup))
+                                ? serverMetricGroup.addIndexBucketMetricGroup(
+                                        physicalTablePath.getTablePath(), tb, isKvTable)
                                 : serverMetricGroup.addTableBucketMetricGroup(
                                         physicalTablePath, tb, isKvTable);
                 Replica replica =

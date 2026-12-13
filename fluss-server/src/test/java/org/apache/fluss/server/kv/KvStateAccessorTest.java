@@ -54,7 +54,8 @@ class KvStateAccessorTest {
                     new KvPreWriteBuffer(TestingMetricGroups.TABLET_SERVER_METRICS),
                     rocksDBKv,
                     true,
-                    KvKeyLayout.PLAIN);
+                    KvKeyLayout.PLAIN,
+                    null);
     private final ValueDecoder valueDecoder =
             new ValueDecoder(
                     new TestingSchemaGetter(DEFAULT_SCHEMA_ID, DATA1_SCHEMA),
@@ -98,6 +99,25 @@ class KvStateAccessorTest {
     }
 
     @Test
+    void testInvisiblePrewriteMasksSavedAndLocalValues() throws Exception {
+        KvStateAccessor accessor =
+                new KvStateAccessor(
+                        new KvPreWriteBuffer(TestingMetricGroups.TABLET_SERVER_METRICS),
+                        null,
+                        false,
+                        KvKeyLayout.NAMESPACED,
+                        value -> false);
+        accessor.update(
+                key,
+                ValueEncoder.forLayout(KvValueLayout.TAGGED)
+                        .encodeValue(binaryValue("hidden"), 10L),
+                0L);
+        assertThat(accessor.lookupLocal(key).isPresent()).isFalse();
+        assertThat(accessor.lookup(key, localValueDecoder, null)).isNull();
+        assertThat(accessor.lookup(key, localValueDecoder, () -> binaryValue("stale"))).isNull();
+    }
+
+    @Test
     void testLocalLookupPreservesMissingAndDeletedStates() throws Exception {
         BinaryValue value = binaryValue("local");
         byte[] encodedValue = ValueEncoder.forLayout(KvValueLayout.TAGGED).encodeValue(value, 1L);
@@ -114,7 +134,7 @@ class KvStateAccessorTest {
     void testSystemStateWritesDoNotChangeRowCount() throws Exception {
         KvPreWriteBuffer buffer = new KvPreWriteBuffer(TestingMetricGroups.TABLET_SERVER_METRICS);
         KvStateAccessor accessor =
-                new KvStateAccessor(buffer, rocksDBKv, false, KvKeyLayout.NAMESPACED);
+                new KvStateAccessor(buffer, rocksDBKv, false, KvKeyLayout.NAMESPACED, null);
         Key systemKey = Key.of(new byte[] {1, 2});
         accessor.putSystemRecord(systemKey, new byte[] {3}, 0L);
         assertThat(accessor.lookupLocal(systemKey).value()).containsExactly((byte) 3);
@@ -126,9 +146,9 @@ class KvStateAccessorTest {
     @Test
     void testEncodeNormalStateKeyFromByteBuffer() {
         KvPreWriteBuffer buffer = new KvPreWriteBuffer(TestingMetricGroups.TABLET_SERVER_METRICS);
-        KvStateAccessor plain = new KvStateAccessor(buffer, null, false, KvKeyLayout.PLAIN);
+        KvStateAccessor plain = new KvStateAccessor(buffer, null, false, KvKeyLayout.PLAIN, null);
         KvStateAccessor namespaced =
-                new KvStateAccessor(buffer, null, false, KvKeyLayout.NAMESPACED);
+                new KvStateAccessor(buffer, null, false, KvKeyLayout.NAMESPACED, null);
         ByteBuffer primaryKey = ByteBuffer.wrap(new byte[] {8, 9, 7, 6}, 1, 3).slice();
         primaryKey.position(1);
         primaryKey.limit(2);

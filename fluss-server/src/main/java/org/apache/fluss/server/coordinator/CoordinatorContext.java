@@ -49,7 +49,6 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -425,30 +424,19 @@ public class CoordinatorContext {
         return replicasInServer;
     }
 
-    public void putTablePath(long tableId, TablePath tablePath) {
-        this.tablePathById.put(tableId, tablePath);
-        TableInfo info = tableInfoById.get(tableId);
-        if (info == null || !info.isIndexTable()) {
-            this.tableIdByPath.put(tablePath, tableId);
+    /** Registers a physical table. Only the owner is addressable by name. */
+    public void registerTable(TableInfo tableInfo) {
+        long tableId = tableInfo.getTableId();
+        updateTableInfo(tableInfo);
+        tablePathById.put(tableId, tableInfo.getTablePath());
+        if (!(tableInfo instanceof IndexTableInfo)) {
+            tableIdByPath.put(tableInfo.getTablePath(), tableId);
         }
     }
 
-    public void putTableInfo(TableInfo tableInfo) {
-        long tableId = tableInfo.getTableId();
-        tableInfoById.put(tableId, tableInfo);
-        if (tableInfo instanceof IndexTableInfo) {
-            IndexTableInfo index = (IndexTableInfo) tableInfo;
-            TablePath tablePath = tableInfo.getTablePath();
-            tablePathById.put(tableId, tablePath);
-            if (Objects.equals(tableIdByPath.get(tablePath), tableId)) {
-                long mainTableId = index.getMainTableId();
-                if (tableInfoById.containsKey(mainTableId)) {
-                    tableIdByPath.put(tablePath, mainTableId);
-                } else {
-                    tableIdByPath.remove(tablePath, tableId);
-                }
-            }
-        }
+    /** Updates schema or properties without changing path ownership. */
+    public void updateTableInfo(TableInfo tableInfo) {
+        tableInfoById.put(tableInfo.getTableId(), tableInfo);
     }
 
     public void putPartition(

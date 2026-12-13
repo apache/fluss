@@ -30,7 +30,7 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.KvRecordTestUtils.KvRecordBatchFactory;
 import org.apache.fluss.record.KvRecordTestUtils.KvRecordFactory;
-import org.apache.fluss.row.compacted.NullableCompactedKeyEncoder;
+import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.server.coordinator.LakeCatalogDynamicLoader;
@@ -180,7 +180,7 @@ class SecondaryIndexStorageITCase {
         TableInfo info = replica.getTableInfo();
         RowType rowType = info.getRowType();
         byte[] logicalKey =
-                new NullableCompactedKeyEncoder(rowType, info.getPhysicalPrimaryKeys())
+                KeyEncoder.ofIndexKeyEncoder(rowType, info.getPhysicalPrimaryKeys())
                         .encodeKey(row(fields));
         KvTablet tablet = replica.getKvTablet();
         tablet.putAsLeader(

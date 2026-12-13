@@ -568,23 +568,25 @@ public final class KvTablet {
         @Nullable RowTtlTimestampProvider rowTtlTimestampProvider = null;
         @Nullable ToLongFunction<BinaryRow> valueTagProvider = null;
         AtomicLong historicalCleanupOffset = new AtomicLong(0L);
-        @Nullable AbstractCompactionFilterFactory<?> compactionFilterFactory = null;
+        @Nullable
+        Supplier<AbstractCompactionFilterFactory<?>> compactionFilterFactorySupplier = null;
         if (historicalPartition) {
-            compactionFilterFactory =
-                    RowTtlCompactionFilterFactory.create(
-                            kvValueLayout,
-                            HISTORICAL_KV_RETENTION_OFFSET_DISTANCE,
-                            () -> historicalCleanupOffset.get() - 1L);
+            compactionFilterFactorySupplier =
+                    () ->
+                            RowTtlCompactionFilterFactory.create(
+                                    kvValueLayout,
+                                    HISTORICAL_KV_RETENTION_OFFSET_DISTANCE,
+                                    () -> historicalCleanupOffset.get() - 1L);
         } else if (valueTagSpec != null) {
             valueTagProvider = valueTagSpec.getTagProvider();
-            compactionFilterFactory = valueTagSpec.getCompactionFilterFactory();
+            compactionFilterFactorySupplier = valueTagSpec.getCompactionFilterFactorySupplier();
         } else if (rowTtl.isPresent()) {
             rowTtlTimestampProvider =
                     RowTtlTimestampProvider.create(
                             tableConfig, schemaGetter, ZoneId.systemDefault());
             valueTagProvider = rowTtlTimestampProvider;
-            compactionFilterFactory =
-                    RowTtlCompactionFilterFactory.create(kvValueLayout, rowTtl.get(), clock);
+            compactionFilterFactorySupplier =
+                    () -> RowTtlCompactionFilterFactory.create(kvValueLayout, rowTtl.get(), clock);
         }
         RocksDBKv kv =
                 buildRocksDBKv(
@@ -595,7 +597,7 @@ public final class KvTablet {
                         sharedWriteBufferManager,
                         statisticsRegistry,
                         tableBucket.getTableId(),
-                        compactionFilterFactory,
+                        compactionFilterFactorySupplier,
                         prefixLayout);
 
         // Create RocksDB statistics accessor (will be registered to TableMetricGroup by Replica)
@@ -699,7 +701,7 @@ public final class KvTablet {
             @Nullable WriteBufferManager sharedWriteBufferManager,
             @Nullable RocksDBStatisticsRegistry statisticsRegistry,
             long tableId,
-            @Nullable AbstractCompactionFilterFactory<?> compactionFilterFactory,
+            @Nullable Supplier<AbstractCompactionFilterFactory<?>> compactionFilterFactorySupplier,
             @Nullable PrefixLayout prefixLayout)
             throws IOException {
         @Nullable RocksDBResourceContainer rocksDBResourceContainer = null;
@@ -725,15 +727,15 @@ public final class KvTablet {
                             .setFlussL0SlowdownTrigger(
                                     configuration.get(
                                             ConfigOptions.KV_BACKPRESSURE_L0_SLOWDOWN_TRIGGER));
-            if (compactionFilterFactory != null) {
-                rocksDBKvBuilder.setCompactionFilterFactory(compactionFilterFactory);
+            if (compactionFilterFactorySupplier != null) {
+                rocksDBKvBuilder.setCompactionFilterFactorySupplier(
+                        compactionFilterFactorySupplier);
             }
             resourcesOwnedByBuilder = true;
             return rocksDBKvBuilder.build();
         } finally {
             if (!resourcesOwnedByBuilder) {
                 IOUtils.closeQuietly(rocksDBResourceContainer);
-                IOUtils.closeQuietly(compactionFilterFactory);
             }
         }
     }

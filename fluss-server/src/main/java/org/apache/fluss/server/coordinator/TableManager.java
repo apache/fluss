@@ -113,7 +113,6 @@ public class TableManager {
      */
     public void onCreateNewTable(
             TablePath tablePath, long tableId, TableAssignment tableAssignment) {
-        coordinatorContext.putTablePath(tableId, tablePath);
         LOG.info(
                 "New table: {} with id {}, new table bucket assignment {}.",
                 tablePath,

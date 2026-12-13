@@ -900,8 +900,7 @@ public class ZooKeeperClient implements AutoCloseable {
     /** Reads index registrations keyed by the requested table paths. */
     public Map<TablePath, Map<String, IndexRegistration>> getIndexRegistrationsForTables(
             Collection<TablePath> tablePaths) throws Exception {
-        return ZkIndexOperations.getIndexRegistrationsForTables(
-                this, defaultRemoteDataDir, tablePaths);
+        return ZkIndexOperations.getIndexRegistrationsForTables(this, tablePaths);
     }
 
     /** Get the table in ZK. */

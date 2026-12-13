@@ -18,12 +18,20 @@
 package org.apache.fluss.server.kv;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.exception.LeaderNotAvailableException;
+import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.row.BinaryRow;
+import org.apache.fluss.row.encode.KvValueLayout;
+import org.apache.fluss.server.metadata.PartitionTombstone;
 
+import io.github.fluss_contrib.rocksdb.AbstractCompactionFilter;
 import io.github.fluss_contrib.rocksdb.AbstractCompactionFilterFactory;
+import io.github.fluss_contrib.rocksdb.FloorSetCompactionFilter;
 
 import javax.annotation.Nullable;
 
+import java.util.Optional;
+import java.util.function.Supplier;
 import java.util.function.ToLongFunction;
 
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
@@ -36,15 +44,57 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
 public final class KvValueTagSpec {
     private final ToLongFunction<BinaryRow> tagProvider;
     @Nullable private final KvVisibilityFilter visibilityFilter;
-    @Nullable private final AbstractCompactionFilterFactory<?> compactionFilterFactory;
+
+    @Nullable
+    private final Supplier<AbstractCompactionFilterFactory<?>> compactionFilterFactorySupplier;
 
     public KvValueTagSpec(
             ToLongFunction<BinaryRow> tagProvider,
             @Nullable KvVisibilityFilter visibilityFilter,
-            @Nullable AbstractCompactionFilterFactory<?> compactionFilterFactory) {
+            @Nullable
+                    Supplier<AbstractCompactionFilterFactory<?>> compactionFilterFactorySupplier) {
         this.tagProvider = checkNotNull(tagProvider);
         this.visibilityFilter = visibilityFilter;
-        this.compactionFilterFactory = compactionFilterFactory;
+        this.compactionFilterFactorySupplier = compactionFilterFactorySupplier;
+    }
+
+    /** Reads require a baseline; compaction retains everything until one arrives. */
+    public static KvValueTagSpec forPartitionedIndex(
+            IndexTableInfo indexTableInfo,
+            Supplier<Optional<PartitionTombstone>> tombstoneSupplier) {
+        long mainTableId = indexTableInfo.getMainTableId();
+        int partitionIdPos =
+                indexTableInfo.getRowType().getFieldIndex(IndexTableInfo.PARTITION_ID_COLUMN_NAME);
+        return new KvValueTagSpec(
+                row -> row.getLong(partitionIdPos),
+                rawValue ->
+                        !tombstoneSupplier
+                                .get()
+                                .orElseThrow(
+                                        () ->
+                                                new LeaderNotAvailableException(
+                                                        "Partition tombstone baseline is not initialized for table "
+                                                                + mainTableId))
+                                .isTombstoned(KvValueLayout.TAGGED.readValueTag(rawValue)),
+                () ->
+                        new AbstractCompactionFilterFactory<FloorSetCompactionFilter>() {
+                            @Override
+                            public FloorSetCompactionFilter createCompactionFilter(
+                                    AbstractCompactionFilter.Context context) {
+                                return new FloorSetCompactionFilter(
+                                        KvValueLayout.TAGGED.valueTagOffset(),
+                                        -1L,
+                                        tombstoneSupplier
+                                                .get()
+                                                .orElse(PartitionTombstone.EMPTY)
+                                                .toArray());
+                            }
+
+                            @Override
+                            public String name() {
+                                return "IndexPartitionTombstoneCompactionFilterFactory";
+                            }
+                        });
     }
 
     public ToLongFunction<BinaryRow> getTagProvider() {
@@ -57,7 +107,7 @@ public final class KvValueTagSpec {
     }
 
     @Nullable
-    public AbstractCompactionFilterFactory<?> getCompactionFilterFactory() {
-        return compactionFilterFactory;
+    public Supplier<AbstractCompactionFilterFactory<?>> getCompactionFilterFactorySupplier() {
+        return compactionFilterFactorySupplier;
     }
 }

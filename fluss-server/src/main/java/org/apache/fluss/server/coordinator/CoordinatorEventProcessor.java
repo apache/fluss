@@ -44,6 +44,7 @@ import org.apache.fluss.exception.UnknownTableOrBucketException;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableBucketReplica;
@@ -784,8 +785,13 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
             }
         }
         Map<TablePath, TableInfo> tablePath2TableInfoMap = metadataManager.getTables(tablePathSet);
+        List<TablePath> indexedTablePaths =
+                tablePath2TableInfoMap.values().stream()
+                        .filter(info -> !info.getSchema().getIndexes().isEmpty())
+                        .map(TableInfo::getTablePath)
+                        .collect(Collectors.toList());
         Map<TablePath, Map<String, IndexRegistration>> registrations =
-                zooKeeperClient.getIndexRegistrationsForTables(tablePathSet);
+                zooKeeperClient.getIndexRegistrationsForTables(indexedTablePaths);
         List<TablePath> partitionedTablePathList =
                 tablePath2TableInfoMap.entrySet().stream()
                         .filter(entry -> entry.getValue().isPartitioned())
@@ -795,15 +801,20 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                 zooKeeperClient.getPartitionNameAndRegistrationsForTables(partitionedTablePathList);
         for (TablePath tablePath : tablePathSet) {
             TableInfo tableInfo = tablePath2TableInfoMap.get(tablePath);
-            coordinatorContext.putTablePath(tableInfo.getTableId(), tablePath);
-            coordinatorContext.putTableInfo(tableInfo);
-            registrations
-                    .getOrDefault(tablePath, Collections.emptyMap())
-                    .forEach(
-                            (name, registration) ->
-                                    registration
-                                            .toIndexTableInfo(tableInfo, name)
-                                            .ifPresent(coordinatorContext::putTableInfo));
+            coordinatorContext.registerTable(tableInfo);
+            Map<String, IndexRegistration> indexes =
+                    registrations.getOrDefault(tablePath, Collections.emptyMap());
+            for (Schema.Index index : tableInfo.getSchema().getIndexes()) {
+                String name = index.getIndexName();
+                IndexRegistration registration = indexes.get(name);
+                if (registration == null) {
+                    throw new IllegalStateException(
+                            "Missing index registration for " + tablePath + ": " + name);
+                }
+                registration
+                        .toIndexTableInfo(tableInfo, name)
+                        .ifPresent(coordinatorContext::registerTable);
+            }
             if (tableInfo.getTableConfig().isDataLakeEnabled()) {
                 // always set to current time,
                 // todo: should get from the last lake snapshot
@@ -1290,7 +1301,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         }
         TableInfo tableInfo = createTableEvent.getTableInfo();
         TablePath tablePath = tableInfo.getTablePath();
-        coordinatorContext.putTableInfo(tableInfo);
+        coordinatorContext.registerTable(tableInfo);
         TableAssignment tableAssignment = createTableEvent.getTableAssignment();
         tableManager.onCreateNewTable(tablePath, tableInfo.getTableId(), tableAssignment);
         if (createTableEvent.isAutoPartitionTable()) {
@@ -1433,7 +1444,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
             return;
         }
 
-        coordinatorContext.putTableInfo(
+        coordinatorContext.updateTableInfo(
                 new TableInfo(
                         tablePath,
                         tableId,
@@ -1476,7 +1487,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         TableInfo newTableInfo =
                 event.getNewTableRegistration()
                         .toTableInfo(tablePath, oldTableInfo.getSchemaInfo());
-        coordinatorContext.putTableInfo(newTableInfo);
+        coordinatorContext.updateTableInfo(newTableInfo);
         postAlterTableProperties(oldTableInfo, newTableInfo);
 
         // Notify tablet servers about the metadata change
@@ -2947,6 +2958,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         // commit the kv snapshot asynchronously
         TableBucket tb = event.getTableBucket();
         TablePath tablePath = coordinatorContext.getTablePathById(tb.getTableId());
+        TableInfo tableInfo = coordinatorContext.getTableInfoById(tb.getTableId());
         ioExecutor.execute(
                 () -> {
                     try {
@@ -2955,7 +2967,9 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                         // add completed snapshot
                         CompletedSnapshotStore completedSnapshotStore =
                                 completedSnapshotStoreManager.getOrCreateCompletedSnapshotStore(
-                                        tablePath, tb);
+                                        tablePath,
+                                        tb,
+                                        tableInfo != null && tableInfo.isIndexTable());
                         // this involves IO operation (ZK), so we do it in ioExecutor
                         Long previousRecoverySnapshotId =
                                 event.getAddCompletedSnapshotData().getPreviousRecoverySnapshotId();

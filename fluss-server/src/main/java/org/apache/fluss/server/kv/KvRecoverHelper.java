@@ -401,11 +401,14 @@ public class KvRecoverHelper {
         currentSchemaId = schemaId;
 
         keyEncoder =
-                KeyEncoder.ofPrimaryKeyEncoder(
-                        tableInfo.getRowType(),
-                        tableInfo.getPhysicalPrimaryKeys(),
-                        tableInfo.getTableConfig(),
-                        tableInfo.isDefaultBucketKey());
+                tableInfo.isIndexTable()
+                        ? KeyEncoder.ofIndexKeyEncoder(
+                                tableInfo.getRowType(), tableInfo.getPhysicalPrimaryKeys())
+                        : KeyEncoder.ofPrimaryKeyEncoder(
+                                tableInfo.getRowType(),
+                                tableInfo.getPhysicalPrimaryKeys(),
+                                tableInfo.getTableConfig(),
+                                tableInfo.isDefaultBucketKey());
         if (historicalPartition) {
             List<String> partitionKeys = tableInfo.getPartitionKeys();
             checkArgument(

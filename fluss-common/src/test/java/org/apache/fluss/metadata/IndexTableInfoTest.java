@@ -36,6 +36,7 @@ import java.time.Duration;
 import java.util.Collections;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class IndexTableInfoTest {
     @ParameterizedTest
@@ -92,10 +93,10 @@ class IndexTableInfoTest {
                                 : new String[] {"email", "id", "pt"});
         assertThat(index.getSchema().getColumn("email").getDataType().isNullable()).isTrue();
         TableConfig config = index.getTableConfig();
-        assertThat(
-                        KeyEncoder.ofPrimaryKeyEncoder(
-                                index.getRowType(), index.getPrimaryKeys(), config, false))
+        assertThat(KeyEncoder.ofIndexKeyEncoder(index.getRowType(), index.getPrimaryKeys()))
                 .isInstanceOf(NullableCompactedKeyEncoder.class);
+        assertThat(config.getKvFormatVersion())
+                .isEqualTo(main.getTableConfig().getKvFormatVersion());
         assertThat(KvValueLayout.fromTableConfig(config))
                 .isEqualTo(partitioned ? KvValueLayout.TAGGED : KvValueLayout.PLAIN);
         assertThat(config.getKvKeyLayout()).isEqualTo(KvKeyLayout.NAMESPACED);
@@ -108,10 +109,30 @@ class IndexTableInfoTest {
                 .isEqualTo(new FsPath("/index-data/kv/db/users-10/indexes/by_email-11"));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testReservedPartitionId(boolean primary) {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("__partition_id", DataTypes.INT())
+                        .column("id", DataTypes.INT())
+                        .column("pt", DataTypes.INT())
+                        .primaryKey(primary ? "__partition_id" : "id", "pt")
+                        .index("idx", primary ? "id" : "__partition_id")
+                        .build();
+        assertThatThrownBy(
+                        () -> TableDescriptor.builder().schema(schema).partitionedBy("pt").build())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("__partition_id");
+    }
+
     @Test
     void testNullablePrimaryKeyIsInternalAndPreserved() {
         Schema ordinary =
-                Schema.newBuilder().column("key", DataTypes.INT()).primaryKey("key").build();
+                Schema.newBuilder()
+                        .fromSchema(Schema.newBuilder().column("key", DataTypes.INT()).build())
+                        .primaryKey("key")
+                        .build();
         Schema physical =
                 Schema.newBuilder()
                         .column("key", DataTypes.INT())

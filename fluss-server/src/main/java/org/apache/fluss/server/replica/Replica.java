@@ -33,7 +33,6 @@ import org.apache.fluss.exception.LogStorageException;
 import org.apache.fluss.exception.NonPrimaryKeyTableException;
 import org.apache.fluss.exception.NotEnoughReplicasException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
-import org.apache.fluss.exception.SchemaNotExistException;
 import org.apache.fluss.exception.TooManyScannersException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.ChangelogImage;
@@ -101,7 +100,8 @@ import org.apache.fluss.server.log.LogReadInfo;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.log.checkpoint.OffsetCheckpointFile;
 import org.apache.fluss.server.log.remote.RemoteLogManager;
-import org.apache.fluss.server.metadata.PartitionTombstone;
+import org.apache.fluss.server.metadata.FixedSchemaGetter;
+import org.apache.fluss.server.metadata.ServerMetadataCache;
 import org.apache.fluss.server.metadata.TabletServerMetadataCache;
 import org.apache.fluss.server.metrics.group.BucketMetricGroup;
 import org.apache.fluss.server.metrics.group.TableMetricGroup;
@@ -123,9 +123,6 @@ import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.function.FunctionWithException;
 import org.apache.fluss.utils.types.Tuple2;
 
-import io.github.fluss_contrib.rocksdb.AbstractCompactionFilter;
-import io.github.fluss_contrib.rocksdb.AbstractCompactionFilterFactory;
-import io.github.fluss_contrib.rocksdb.FloorSetCompactionFilter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -160,7 +157,6 @@ import static org.apache.fluss.server.TabletManagerBase.remoteTabletDir;
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 import static org.apache.fluss.utils.Preconditions.checkState;
-import static org.apache.fluss.utils.concurrent.FutureUtils.completedExceptionally;
 import static org.apache.fluss.utils.concurrent.LockUtils.inReadLock;
 import static org.apache.fluss.utils.concurrent.LockUtils.inWriteLock;
 
@@ -190,7 +186,7 @@ public final class Replica {
     private final CloseableRegistry closeableRegistry;
 
     private final IntSupplier minInSyncReplicasSupplier;
-    private final TabletServerMetadataCache metadataCache;
+    private final ServerMetadataCache metadataCache;
     private final FatalErrorHandler fatalErrorHandler;
     private final BucketMetricGroup bucketMetricGroup;
 
@@ -295,8 +291,7 @@ public final class Replica {
         this.bucketMetricGroup = bucketMetricGroup;
         this.schemaGetter =
                 tableInfo.isIndexTable()
-                        ? fixedSchemaGetter(
-                                new SchemaInfo(tableInfo.getSchema(), tableInfo.getSchemaId()))
+                        ? new FixedSchemaGetter(tableInfo.getSchemaId(), tableInfo.getSchema())
                         : metadataCache.subscribeWithInitialSchema(
                                 physicalPath.getTablePath(),
                                 tableInfo.getTableId(),
@@ -319,40 +314,6 @@ public final class Replica {
         this.remoteLogManager = remoteLogManager;
         this.scannerManager = checkNotNull(scannerManager, "scannerManager");
         registerMetrics();
-    }
-
-    private static SchemaGetter fixedSchemaGetter(SchemaInfo schema) {
-        return new SchemaGetter() {
-            @Override
-            public Schema getSchema(int schemaId) {
-                if (schemaId != schema.getSchemaId()) {
-                    throw new SchemaNotExistException("Unknown physical index schema " + schemaId);
-                }
-                return schema.getSchema();
-            }
-
-            @Override
-            public CompletableFuture<SchemaInfo> getSchemaInfoAsync(int schemaId) {
-                return schemaId == schema.getSchemaId()
-                        ? CompletableFuture.completedFuture(schema)
-                        : completedExceptionally(
-                                new SchemaNotExistException(
-                                        "Unknown physical index schema " + schemaId));
-            }
-
-            @Override
-            public SchemaInfo getLatestSchemaInfo() {
-                return schema;
-            }
-
-            @Override
-            public SchemaInfo refreshLatestSchemaInfo() {
-                return schema;
-            }
-
-            @Override
-            public void release() {}
-        };
     }
 
     private void registerMetrics() {
@@ -941,39 +902,6 @@ public final class Replica {
         }
     }
 
-    private KvValueTagSpec createPartitionedIndexTagSpec(IndexTableInfo indexTableInfo) {
-        Long mainTableIdKey = indexTableInfo.getMainTableId();
-        Supplier<PartitionTombstone> tombstoneSupplier =
-                () ->
-                        metadataCache
-                                .getSnapshot()
-                                .getPartitionTombstones()
-                                .getOrDefault(mainTableIdKey, PartitionTombstone.EMPTY);
-        int partitionIdPos =
-                indexTableInfo.getRowType().getFieldIndex(IndexTableInfo.PARTITION_ID_COLUMN_NAME);
-        return new KvValueTagSpec(
-                row -> row.getLong(partitionIdPos),
-                rawValue ->
-                        !tombstoneSupplier
-                                .get()
-                                .isTombstoned(KvValueLayout.TAGGED.readValueTag(rawValue)),
-                new AbstractCompactionFilterFactory<FloorSetCompactionFilter>() {
-                    @Override
-                    public FloorSetCompactionFilter createCompactionFilter(
-                            AbstractCompactionFilter.Context context) {
-                        return new FloorSetCompactionFilter(
-                                KvValueLayout.TAGGED.valueTagOffset(),
-                                -1L,
-                                tombstoneSupplier.get().toArray());
-                    }
-
-                    @Override
-                    public String name() {
-                        return "IndexPartitionTombstoneCompactionFilterFactory";
-                    }
-                });
-    }
-
     /**
      * Init kv tablet from snapshot if any or just from log.
      *
@@ -983,11 +911,15 @@ public final class Replica {
         checkNotNull(kvManager);
         TableInfo recoveryTableInfo = tableInfo;
         TableConfig tableConfig = recoveryTableInfo.getTableConfig();
-        KvValueTagSpec valueTagSpec =
-                recoveryTableInfo instanceof IndexTableInfo
-                                && KvValueLayout.fromTableConfig(tableConfig).hasValueTag()
-                        ? createPartitionedIndexTagSpec((IndexTableInfo) recoveryTableInfo)
-                        : null;
+        KvValueTagSpec valueTagSpec = null;
+        if (recoveryTableInfo instanceof IndexTableInfo
+                && KvValueLayout.fromTableConfig(tableConfig).hasValueTag()) {
+            IndexTableInfo index = (IndexTableInfo) recoveryTableInfo;
+            valueTagSpec =
+                    KvValueTagSpec.forPartitionedIndex(
+                            index,
+                            () -> metadataCache.getPartitionTombstone(index.getMainTableId()));
+        }
         long startTime = clock.milliseconds();
         LOG.info("Start to init kv tablet for {} of table {}.", tableBucket, physicalPath);
 

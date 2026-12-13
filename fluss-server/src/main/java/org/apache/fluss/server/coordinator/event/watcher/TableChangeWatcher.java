@@ -254,6 +254,10 @@ public class TableChangeWatcher {
                 return;
             }
             TableInfo tableInfo = table.toTableInfo(tablePath, schemaInfo);
+            if (tableInfo.getSchema().getIndexes().isEmpty()) {
+                eventManager.put(new CreateTableEvent(tableInfo, assignment));
+                return;
+            }
             List<CreateTableEvent> creates = new ArrayList<>();
             creates.add(new CreateTableEvent(tableInfo, assignment));
             try {
