@@ -130,7 +130,7 @@ except fluss.FlussError as e:
 
 ### Partition Not Found
 
-Dropping a partition that doesn't exist, writing to one when `writer.dynamic-create-partition.enabled` is `false`, or a write already sent to a partition that was dropped meanwhile.
+Dropping a partition that doesn't exist, writing to one when `writer.dynamic-create-partition.enabled` is `false` (except expired partitions on tables with `table.datalake.historical-partition.enabled = true`, which route to `__historical__`), a write already sent or queued while requests to a retired partition are in flight, or when the `__historical__` target itself does not exist.
 
 ```python
 try:

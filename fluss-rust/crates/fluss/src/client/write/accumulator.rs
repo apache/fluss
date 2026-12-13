@@ -26,7 +26,8 @@ use crate::compression::ArrowCompressionRatioEstimator;
 use crate::config::Config;
 use crate::error::{Error, FlussError, Result};
 use crate::metadata::{
-    PhysicalTablePath, ResolvedPartitionSpec, TableBucket, TableInfo, TableOrPartition, TablePath,
+    HISTORICAL_PARTITION_VALUE, PhysicalTablePath, ResolvedPartitionSpec, TableBucket, TableInfo,
+    TableOrPartition, TablePath,
 };
 use crate::record::{ArrowBatchConfig, NO_BATCH_SEQUENCE, NO_WRITER_ID};
 use crate::util::current_time_ms;
@@ -195,12 +196,35 @@ impl Drop for MemoryPermit {
 // Type alias to simplify complex nested types
 type BucketBatches = Vec<(BucketId, Arc<Mutex<VecDeque<WriteBatch>>>)>;
 
+#[cfg(test)]
+type BeforeDrainDequeLockHook = Arc<dyn Fn(&PhysicalTablePath) + Send + Sync>;
+
+#[cfg(test)]
+type BeforeRerouteDequeUpdateHook = Arc<dyn Fn(&PhysicalTablePath) + Send + Sync>;
+
+struct ActiveHistoricalBatchGuard {
+    flags: Arc<HistoricalTargetFlags>,
+}
+
+impl Drop for ActiveHistoricalBatchGuard {
+    fn drop(&mut self) {
+        let mut state = self.flags.state.lock();
+        state.active_historical_batches = state.active_historical_batches.saturating_sub(1);
+    }
+}
+
+struct IncompleteBatch {
+    handle: ResultHandle,
+    _permit: MemoryPermit,
+    historical_guard: Option<ActiveHistoricalBatchGuard>,
+}
+
 #[allow(dead_code)]
 pub struct RecordAccumulator {
     config: Config,
     write_batches: DashMap<Arc<PhysicalTablePath>, BucketAndWriteBatches>,
-    // batch_id -> (complete callback, memory permit)
-    incomplete_batches: RwLock<HashMap<i64, (ResultHandle, MemoryPermit)>>,
+    // batch_id -> incomplete batch tracking (handle, memory permit, optional historical guard)
+    incomplete_batches: RwLock<HashMap<i64, IncompleteBatch>>,
     batch_timeout_ms: i64,
     closed: AtomicBool,
     flushes_in_progress: AtomicI32,
@@ -221,6 +245,13 @@ pub struct RecordAccumulator {
     /// from `throttle_expiry_ms` so that a short retry backoff can never shorten a
     /// server-driven backpressure throttle, nor the other way round.
     retry_backoff_expiry_ms: DashMap<TableBucket, i64>,
+    /// Number of partition queues currently routing writes to `__historical__`.
+    /// Lets `ready` and `get_all_buckets_in_current_node` skip historical scans on normal tables.
+    historical_queue_count: AtomicUsize,
+    #[cfg(test)]
+    before_drain_deque_lock: Mutex<Option<BeforeDrainDequeLockHook>>,
+    #[cfg(test)]
+    before_reroute_deque_update: Mutex<Option<BeforeRerouteDequeUpdateHook>>,
 }
 
 impl RecordAccumulator {
@@ -249,7 +280,22 @@ impl RecordAccumulator {
             throttle_expiry_ms: Default::default(),
             max_throttle_ms,
             retry_backoff_expiry_ms: Default::default(),
+            historical_queue_count: AtomicUsize::new(0),
+            #[cfg(test)]
+            before_drain_deque_lock: Mutex::new(None),
+            #[cfg(test)]
+            before_reroute_deque_update: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    fn set_before_drain_deque_lock_hook(&self, hook: Option<BeforeDrainDequeLockHook>) {
+        *self.before_drain_deque_lock.lock() = hook;
+    }
+
+    #[cfg(test)]
+    fn set_before_reroute_deque_update_hook(&self, hook: Option<BeforeRerouteDequeUpdateHook>) {
+        *self.before_reroute_deque_update.lock() = hook;
     }
 
     /// Total writer buffer memory in bytes (constant).
@@ -271,6 +317,7 @@ impl RecordAccumulator {
         &self,
         record: &WriteRecord,
         bucket_count: i32,
+        is_historical_target: bool,
         dq: &mut VecDeque<WriteBatch>,
     ) -> Result<Option<RecordAppendResult>> {
         let dq_size = dq.len();
@@ -280,6 +327,9 @@ impl RecordAccumulator {
                 return Ok(None);
             }
             if last_batch.routing_bucket_count() != Some(bucket_count) {
+                return Ok(None);
+            }
+            if last_batch.targets_historical_partition() != is_historical_target {
                 return Ok(None);
             }
             return if let Some(result_handle) = last_batch.try_append(record)? {
@@ -306,6 +356,7 @@ impl RecordAccumulator {
         alloc_size: usize,
         bucket_count: i32,
         compression_ratio_estimator: Arc<ArrowCompressionRatioEstimator>,
+        historical_flags: &HistoricalTargetFlags,
     ) -> Result<RecordAppendResult> {
         let physical_table_path = &record.physical_table_path;
         let table_path = physical_table_path.get_table_path();
@@ -354,6 +405,23 @@ impl RecordAccumulator {
         };
 
         batch.set_routing_bucket_count(bucket_count);
+        {
+            let mut route = historical_flags.state.lock();
+            if let Some(target_path) = route.historical_target_path.as_ref() {
+                batch.reroute_to_historical_target(Arc::clone(target_path));
+            } else if route.historical_partition_enabled
+                && dq.is_empty()
+                && Self::original_partition_may_be_expired(
+                    physical_table_path,
+                    &record.table_info,
+                    jiff::Timestamp::now(),
+                )
+            {
+                // Confirm with the server whether this partition has already retired before sending
+                // a fresh unsequenced batch to a possibly stale cached route.
+                route.retirement_check_needed = true;
+            }
+        }
         let batch_id = batch.batch_id();
 
         let result_handle = batch
@@ -363,9 +431,14 @@ impl RecordAccumulator {
         let batch_is_closed = batch.is_closed();
         dq.push_back(batch);
 
-        self.incomplete_batches
-            .write()
-            .insert(batch_id, (result_handle.clone(), permit));
+        self.incomplete_batches.write().insert(
+            batch_id,
+            IncompleteBatch {
+                handle: result_handle.clone(),
+                _permit: permit,
+                historical_guard: None,
+            },
+        );
         Ok(RecordAppendResult::new(
             result_handle,
             dq.len() > 1 || batch_is_closed,
@@ -382,12 +455,24 @@ impl RecordAccumulator {
         table_info: &TableInfo,
         cluster: &Cluster,
     ) -> Result<i32> {
-        let cached = self
-            .write_batches
-            .get(physical_table_path)
-            .map(|context| (context.table_id, context.routing.current()));
+        let cached = self.write_batches.get(physical_table_path).map(|context| {
+            (
+                context.table_id,
+                context.routing.current(),
+                context.is_historical_target(),
+            )
+        });
         match cached {
-            Some((table_id, bucket_count)) if table_info.table_id <= table_id => {
+            Some((table_id, bucket_count, is_historical)) if table_info.table_id <= table_id => {
+                if is_historical
+                    && self.restore_original_partition_if_recreated(physical_table_path, cluster)
+                {
+                    return Ok(self
+                        .write_batches
+                        .get(physical_table_path)
+                        .map(|context| context.routing.current())
+                        .unwrap_or(table_info.num_buckets));
+                }
                 return Ok(bucket_count);
             }
             Some(_) => {}
@@ -398,12 +483,113 @@ impl RecordAccumulator {
                     .or_insert(context);
             }
         }
-        self.adopt_recreated_table(physical_table_path, table_info);
+        self.adopt_recreated_table(physical_table_path, table_info)?;
         Ok(self
             .write_batches
             .get(physical_table_path)
             .map(|context| context.routing.current())
             .unwrap_or(table_info.num_buckets))
+    }
+
+    /// If a queue previously rerouted to `__historical__` now has a newer live replacement
+    /// partition under the original path in the same table, restores its RPC target back to the
+    /// original path and clears the historical marker on queued fresh (never-sent) batches.
+    ///
+    /// Restoration is deferred while any historical batch for this queue is still active
+    /// (in flight or queued for retry, including non-idempotent retries without a sequence), so
+    /// active batches finish on the shared `__historical__` bucket without leaving a sequence gap
+    /// or moving already-sent batches to the new partition.
+    fn restore_original_partition_if_recreated(
+        &self,
+        physical_table_path: &Arc<PhysicalTablePath>,
+        cluster: &Cluster,
+    ) -> bool {
+        let Some(replacement_partition_id) = cluster.get_partition_id(physical_table_path) else {
+            return false;
+        };
+        let table_path = physical_table_path.get_table_path();
+        let Some(cluster_table_id) = cluster.get_table_id(table_path) else {
+            return false;
+        };
+        let cluster_generation = cluster.snapshot_generation();
+        let (table_id, previous_target_partition_id, routing, flags, target_generation) = {
+            let Some(mut context) = self.write_batches.get_mut(physical_table_path) else {
+                return false;
+            };
+            if !context
+                .historical_target
+                .is_recreated_partition(replacement_partition_id, cluster_generation)
+                || context.table_id != cluster_table_id
+            {
+                return false;
+            }
+            let Some(target_generation) = context
+                .historical_target
+                .try_restore_original(Arc::clone(physical_table_path), cluster_generation)
+            else {
+                return false;
+            };
+            self.historical_queue_count.fetch_sub(1, Ordering::AcqRel);
+            let previous_target_partition_id = context.partition_id;
+            context.partition_id = Some(replacement_partition_id);
+            context.routing.invalidate();
+            (
+                context.table_id,
+                previous_target_partition_id,
+                Arc::clone(&context.routing),
+                Arc::clone(&context.historical_target.flags),
+                target_generation,
+            )
+        };
+
+        if let Some(bucket_count) =
+            cluster.bucket_count(TableOrPartition::Partition(replacement_partition_id))
+        {
+            self.resolve_routing_for_route(
+                physical_table_path,
+                &routing,
+                bucket_count,
+                table_id,
+                Some((&flags, target_generation)),
+            );
+        }
+
+        let deques: Vec<Arc<Mutex<VecDeque<WriteBatch>>>> = self
+            .write_batches
+            .get(physical_table_path)
+            .map(|context| context.batches.values().cloned().collect())
+            .unwrap_or_default();
+        let mut restored_batches = 0usize;
+        let mut superseded = false;
+        for dq in deques {
+            let mut dq_guard = dq.lock();
+            let route = flags.state.lock();
+            if route.route_generation != target_generation || route.is_historical_target() {
+                superseded = true;
+                break;
+            }
+            for batch in dq_guard.iter_mut() {
+                if batch.table_id() == table_id && batch.targets_historical_partition() {
+                    debug_assert!(
+                        !batch.has_batch_sequence() && batch.attempts() == 0,
+                        "restoration must be deferred while active historical batches exist"
+                    );
+                    batch.clear_historical_partition();
+                    restored_batches += 1;
+                }
+            }
+        }
+        if !superseded {
+            log::debug!(
+                "Restored write route for partition {} (table_id={}, previous_target_partition_id={:?}, replacement_partition_id={}, restored_batches={}).",
+                physical_table_path.as_ref(),
+                table_id,
+                previous_target_partition_id,
+                replacement_partition_id,
+                restored_batches
+            );
+        }
+        true
     }
 
     /// Moves the write context to a table recreated under the same path before any of its
@@ -413,16 +599,27 @@ impl RecordAccumulator {
         &self,
         physical_table_path: &Arc<PhysicalTablePath>,
         table_info: &TableInfo,
-    ) {
+    ) -> Result<()> {
+        let historical_partition_enabled = table_info
+            .get_table_config()
+            .is_historical_partition_enabled()?;
         let routing = {
             let Some(mut context) = self.write_batches.get_mut(physical_table_path) else {
-                return;
+                return Ok(());
             };
             if table_info.table_id <= context.table_id {
-                return;
+                return Ok(());
             }
             context.table_id = table_info.table_id;
             context.has_bucket_key = table_info.has_bucket_key();
+            context.partition_id = None;
+            let was_historical = context.historical_target.reset_for_table(
+                Arc::clone(physical_table_path),
+                historical_partition_enabled,
+            );
+            if was_historical {
+                self.historical_queue_count.fetch_sub(1, Ordering::AcqRel);
+            }
             Arc::clone(&context.routing)
         };
         if table_info.is_partitioned() {
@@ -438,29 +635,44 @@ impl RecordAccumulator {
                 table_info.table_id,
             );
         }
+        Ok(())
     }
 
     fn new_context(
         &self,
-        physical_table_path: &PhysicalTablePath,
+        physical_table_path: &Arc<PhysicalTablePath>,
         cluster: &Cluster,
     ) -> Result<BucketAndWriteBatches> {
         let table_info = cluster.get_table(physical_table_path.get_table_path())?;
         let table_bucket_count = cluster
             .bucket_count(TableOrPartition::Table(table_info.table_id))
             .unwrap_or(table_info.num_buckets);
+        let historical_partition_enabled = table_info
+            .get_table_config()
+            .is_historical_partition_enabled()?;
         if !table_info.is_partitioned() {
             return Ok(BucketAndWriteBatches::new(
                 table_info.table_id,
                 false,
                 None,
+                HistoricalTargetState::for_original(
+                    Arc::clone(physical_table_path),
+                    historical_partition_enabled,
+                    false,
+                ),
                 BucketRouting::resolved(table_bucket_count),
                 table_info.has_bucket_key(),
                 &self.config,
             ));
         }
-        // A value containing the separator would name, and create, another partition.
         if let Some(partition_name) = physical_table_path.get_partition_name() {
+            if partition_name == HISTORICAL_PARTITION_VALUE {
+                return Err(Error::IllegalArgument {
+                    message: format!(
+                        "Partition value '{HISTORICAL_PARTITION_VALUE}' is reserved for internal historical partition routing."
+                    ),
+                });
+            }
             ResolvedPartitionSpec::try_from_partition_name(
                 Arc::clone(table_info.get_partition_keys()),
                 partition_name,
@@ -473,14 +685,40 @@ impl RecordAccumulator {
             Some(count) => BucketRouting::resolved(count),
             None => BucketRouting::provisional(table_bucket_count),
         };
+        let needs_retirement_check = historical_partition_enabled
+            && partition_id.is_some()
+            && Self::original_partition_may_be_expired(
+                physical_table_path,
+                table_info,
+                jiff::Timestamp::now(),
+            );
         Ok(BucketAndWriteBatches::new(
             table_info.table_id,
             true,
             partition_id,
+            HistoricalTargetState::for_original(
+                Arc::clone(physical_table_path),
+                historical_partition_enabled,
+                needs_retirement_check,
+            ),
             routing,
             table_info.has_bucket_key(),
             &self.config,
         ))
+    }
+
+    pub(crate) fn original_partition_may_be_expired(
+        physical_table_path: &PhysicalTablePath,
+        table_info: &TableInfo,
+        now: jiff::Timestamp,
+    ) -> bool {
+        let Some(partition_name) = physical_table_path.get_partition_name() else {
+            return false;
+        };
+        table_info
+            .get_table_config()
+            .get_auto_partition_strategy()
+            .may_be_expired_partition(partition_name, now)
     }
 
     /// Appends `record` to `bucket_id`, routed with the table's current bucket count.
@@ -513,7 +751,7 @@ impl RecordAccumulator {
         abort_if_batch_full: bool,
     ) -> Result<RecordAppendResult> {
         let physical_table_path = &record.physical_table_path;
-        let (dq, routing, compression_ratio_estimator, dynamic_target) = {
+        let (dq, routing, compression_ratio_estimator, dynamic_target, historical_flags) = {
             let Some(mut binding) = self.write_batches.get_mut(physical_table_path) else {
                 return Ok(RecordAppendResult::routing_changed());
             };
@@ -532,6 +770,7 @@ impl RecordAccumulator {
                 Arc::clone(&bucket_and_batches.routing),
                 Arc::clone(&bucket_and_batches.compression_ratio_estimator),
                 dynamic_target,
+                Arc::clone(&bucket_and_batches.historical_target.flags),
             )
         };
 
@@ -540,7 +779,12 @@ impl RecordAccumulator {
         if routing.current() != bucket_count {
             return Ok(RecordAppendResult::routing_changed());
         }
-        if let Some(append_result) = self.try_append(record, bucket_count, &mut dq_guard)? {
+        if let Some(append_result) = self.try_append(
+            record,
+            bucket_count,
+            historical_flags.is_historical_target(),
+            &mut dq_guard,
+        )? {
             return Ok(append_result);
         }
 
@@ -567,7 +811,12 @@ impl RecordAccumulator {
             return Ok(RecordAppendResult::routing_changed());
         }
         // Re-try: another thread may have created a batch while we waited
-        if let Some(append_result) = self.try_append(record, bucket_count, &mut dq_guard)? {
+        if let Some(append_result) = self.try_append(
+            record,
+            bucket_count,
+            historical_flags.is_historical_target(),
+            &mut dq_guard,
+        )? {
             return Ok(append_result); // permit drops here, memory released
         }
 
@@ -579,6 +828,7 @@ impl RecordAccumulator {
             alloc_size,
             bucket_count,
             compression_ratio_estimator,
+            &historical_flags,
         )
     }
 
@@ -587,6 +837,38 @@ impl RecordAccumulator {
         self.throttle_expiry_ms.retain(|_, expiry| *expiry > now);
         self.retry_backoff_expiry_ms
             .retain(|_, expiry| *expiry > now);
+
+        if self.historical_queue_count.load(Ordering::Acquire) > 0 {
+            let cluster_generation = cluster.snapshot_generation();
+            let recreated_historical_paths: Vec<Arc<PhysicalTablePath>> = self
+                .write_batches
+                .iter()
+                .filter_map(|entry| {
+                    let context = entry.value();
+                    if !context.is_historical_target() {
+                        return None;
+                    }
+                    if cluster.get_table_id(entry.key().get_table_path()) == Some(context.table_id)
+                        && cluster.get_partition_id(entry.key()).is_some_and(|pid| {
+                            context
+                                .historical_target
+                                .is_recreated_partition(pid, cluster_generation)
+                        })
+                    {
+                        Some(Arc::clone(entry.key()))
+                    } else {
+                        context
+                            .historical_target
+                            .flags
+                            .clear_stale_pending_restore(cluster_generation);
+                        None
+                    }
+                })
+                .collect();
+            for path in recreated_historical_paths {
+                self.restore_original_partition_if_recreated(&path, cluster);
+            }
+        }
 
         // Snapshot just the Arcs we need, avoiding cloning the entire BucketAndWriteBatches struct
         let entries: Vec<ReadyEntry> = self
@@ -599,8 +881,14 @@ impl RecordAccumulator {
                     .iter()
                     .map(|(bucket_id, batch_arc)| (*bucket_id, batch_arc.clone()))
                     .collect();
+                let (is_historical_target, pending_restore, needs_retirement_check) =
+                    context.historical_target.flags.snapshot_for_ready();
                 ReadyEntry {
                     physical_table_path: Arc::clone(entry.key()),
+                    target_path: Arc::clone(&context.historical_target.target_path),
+                    is_historical_target,
+                    pending_restore,
+                    needs_retirement_check,
                     partition_id: context.partition_id,
                     routing: Arc::clone(&context.routing),
                     bucket_batches,
@@ -642,12 +930,27 @@ impl RecordAccumulator {
     ) -> Result<i64> {
         let mut next_delay = next_ready_check_delay_ms;
         let physical_table_path = &entry.physical_table_path;
-        let is_partitioned_table = physical_table_path.get_partition_name().is_some();
+        let target_path = &entry.target_path;
+        let is_partitioned_table = target_path.get_partition_name().is_some();
         let partition_id = &mut entry.partition_id;
+
+        // Nothing is queued, e.g. after its batches failed, so there is nothing to refresh for.
+        let has_queued_batches = |bucket_batches: &BucketBatches| {
+            bucket_batches
+                .iter()
+                .any(|(_, batch)| !batch.lock().is_empty())
+        };
+
+        if entry.needs_retirement_check && !entry.is_historical_target {
+            if has_queued_batches(&entry.bucket_batches) {
+                unknown_leader_tables.insert(Arc::clone(physical_table_path));
+            }
+            return Ok(next_delay);
+        }
 
         // First check this table has partitionId.
         let current_partition_id = if is_partitioned_table {
-            cluster.get_partition_id(physical_table_path)
+            cluster.get_partition_id(target_path)
         } else {
             None
         };
@@ -658,41 +961,47 @@ impl RecordAccumulator {
             }
             *partition_id = current_partition_id;
             if let Some(mut context) = self.write_batches.get_mut(physical_table_path) {
-                context.partition_id = *partition_id;
+                if context.historical_target.target_path == *target_path {
+                    context.partition_id = *partition_id;
+                }
             }
         }
-        // Nothing is queued, e.g. after its batches failed, so there is nothing to refresh for.
-        let has_queued_batches = |bucket_batches: &BucketBatches| {
-            bucket_batches
-                .iter()
-                .any(|(_, batch)| !batch.lock().is_empty())
-        };
         if is_partitioned_table && partition_id.is_none() {
             if !has_queued_batches(&entry.bucket_batches) {
                 return Ok(next_delay);
             }
             log::debug!(
                 "Partition does not exist for {}, bucket will not be set to ready",
-                physical_table_path.as_ref()
+                target_path.as_ref()
             );
 
-            // The sender's refresh finds the partition, creates it or fails its batches.
-            unknown_leader_tables.insert(Arc::clone(physical_table_path));
+            // The sender's refresh finds the partition, creates it, reroutes it, or fails its batches.
+            unknown_leader_tables.insert(Arc::clone(target_path));
             return Ok(next_delay);
         }
 
         // Resolved even when nothing is queued, so later appends route with the right count.
         if !entry.routing.is_resolved() {
-            let resolved = cluster
-                .get_table_id(physical_table_path.get_table_path())
-                .and_then(|table_id| {
-                    cluster
-                        .bucket_count(TableOrPartition::of(table_id, *partition_id))
-                        .map(|bucket_count| (table_id, bucket_count))
-                });
+            let resolved =
+                cluster
+                    .get_table_id(target_path.get_table_path())
+                    .and_then(|table_id| {
+                        cluster
+                            .bucket_count(TableOrPartition::of(table_id, *partition_id))
+                            .or_else(|| {
+                                if entry.is_historical_target {
+                                    cluster
+                                        .opt_get_table(target_path.get_table_path())
+                                        .map(|table| table.num_buckets)
+                                } else {
+                                    None
+                                }
+                            })
+                            .map(|bucket_count| (table_id, bucket_count))
+                    });
             let Some((table_id, bucket_count)) = resolved else {
                 if has_queued_batches(&entry.bucket_batches) {
-                    unknown_leader_tables.insert(Arc::clone(physical_table_path));
+                    unknown_leader_tables.insert(Arc::clone(target_path));
                 }
                 return Ok(next_delay);
             };
@@ -706,12 +1015,19 @@ impl RecordAccumulator {
             }
 
             let batch = batch_guard.front().unwrap();
+            if Self::should_hold_for_restore(
+                entry.is_historical_target,
+                entry.pending_restore,
+                batch,
+            ) {
+                continue;
+            }
             let waited_time_ms = batch.waited_time_ms(current_time_ms());
             let deque_size = batch_guard.len();
             let full = deque_size > 1 || batch.is_closed();
             // An evicted table must not stall the check every table shares.
-            let Ok(table_bucket) = cluster.get_table_bucket(physical_table_path, bucket_id) else {
-                unknown_leader_tables.insert(Arc::clone(physical_table_path));
+            let Ok(table_bucket) = cluster.get_table_bucket(target_path, bucket_id) else {
+                unknown_leader_tables.insert(Arc::clone(target_path));
                 return Ok(next_delay);
             };
             if let Some(expiry) = self.throttle_expiry_ms.get(&table_bucket).map(|e| *e) {
@@ -736,7 +1052,7 @@ impl RecordAccumulator {
                     next_delay,
                 );
             } else {
-                unknown_leader_tables.insert(Arc::clone(physical_table_path));
+                unknown_leader_tables.insert(Arc::clone(target_path));
             }
         }
         Ok(next_delay)
@@ -750,8 +1066,34 @@ impl RecordAccumulator {
         bucket_count: i32,
         table_id: TableId,
     ) {
-        let Some(provisional) = routing.resolve(bucket_count) else {
-            return;
+        self.resolve_routing_for_route(physical_table_path, routing, bucket_count, table_id, None);
+    }
+
+    fn resolve_routing_for_route(
+        &self,
+        physical_table_path: &Arc<PhysicalTablePath>,
+        routing: &BucketRouting,
+        bucket_count: i32,
+        table_id: TableId,
+        expected_route: Option<(&HistoricalTargetFlags, u64)>,
+    ) {
+        let provisional = match expected_route {
+            Some((flags, expected_generation)) => {
+                let route = flags.state.lock();
+                if route.route_generation != expected_generation {
+                    return;
+                }
+                let Some(provisional) = routing.resolve(bucket_count) else {
+                    return;
+                };
+                provisional
+            }
+            None => {
+                let Some(provisional) = routing.resolve(bucket_count) else {
+                    return;
+                };
+                provisional
+            }
         };
         if provisional == bucket_count {
             return;
@@ -781,6 +1123,11 @@ impl RecordAccumulator {
         let mut failed = Vec::new();
         for (_, dq) in &deques {
             let mut dq = dq.lock();
+            if let Some((flags, expected_generation)) = expected_route {
+                if flags.state.lock().route_generation != expected_generation {
+                    break;
+                }
+            }
             if fail {
                 let mut kept = VecDeque::with_capacity(dq.len());
                 while let Some(batch) = dq.pop_front() {
@@ -817,7 +1164,7 @@ impl RecordAccumulator {
         for batch in failed {
             if batch.complete(Err(error.clone())) {
                 self.release_idempotence_slot(&batch);
-                self.incomplete_batches.write().remove(&batch.batch_id());
+                self.remove_incomplete_batches(batch.batch_id());
             }
         }
     }
@@ -1016,40 +1363,94 @@ impl RecordAccumulator {
         };
 
         let mut current_index = start;
-        let mut last_processed_index;
+        let mut last_processed_index = start;
 
-        loop {
-            let bucket = &buckets[current_index];
+        for _ in 0..buckets.len() {
+            let candidate = &buckets[current_index];
+            let bucket = &candidate.bucket_location;
             let table_path = bucket.physical_table_path();
             let table_bucket = bucket.table_bucket.clone();
             last_processed_index = current_index;
             current_index = (current_index + 1) % buckets.len();
 
-            // An unresolved routing count may still fail its batches in `ready`.
-            let deque = self
+            // An unresolved routing count or pending historical-retirement check must settle
+            // in `ready` before draining a batch and assigning a sequence. Carry the shared flags
+            // and re-validate both the retirement flag and the captured route generation under
+            // the deque lock before dequeuing.
+            let deque_and_flags = self
                 .write_batches
                 .get(table_path)
-                .filter(|bucket_and_write_batches| bucket_and_write_batches.routing.is_resolved())
+                .filter(|bucket_and_write_batches| {
+                    bucket_and_write_batches.routing.is_resolved()
+                        && !bucket_and_write_batches.needs_retirement_check()
+                })
                 .and_then(|bucket_and_write_batches| {
+                    let historical_flags =
+                        Arc::clone(&bucket_and_write_batches.historical_target.flags);
                     bucket_and_write_batches
                         .batches
                         .get(&table_bucket.bucket_id())
                         .cloned()
+                        .map(|deque| (deque, historical_flags))
                 });
 
-            if let Some(deque) = deque {
+            if let Some((deque, historical_flags)) = deque_and_flags {
+                #[cfg(test)]
+                if let Some(hook) = self.before_drain_deque_lock.lock().clone() {
+                    hook(table_path);
+                }
                 let mut maybe_batch = None;
                 let mut stale_batches = Vec::new();
                 let mut dropped_partition_batches = Vec::new();
+                let mut hit_max_size = false;
                 {
                     let mut batch_lock = deque.lock();
+                    let mut route = historical_flags.state.lock();
+                    if route.needs_retirement_check()
+                        || candidate
+                            .expected_route_generation
+                            .is_some_and(|expected| route.route_generation != expected)
+                        || route.is_historical_target() != candidate.expected_is_historical
+                    {
+                        continue;
+                    }
+                    if candidate.expected_is_historical {
+                        while batch_lock.front().is_some_and(|batch| {
+                            batch.table_id() == table_bucket.table_id()
+                                && !batch.targets_historical_partition()
+                                && batch.has_batch_sequence()
+                        }) {
+                            dropped_partition_batches.push(batch_lock.pop_front().unwrap());
+                        }
+                        if batch_lock.front().is_some_and(|batch| {
+                            Self::should_hold_for_restore(true, route.is_pending_restore(), batch)
+                        }) {
+                            continue;
+                        }
+                        if let Some(front) = batch_lock.front_mut()
+                            && front.table_id() == table_bucket.table_id()
+                            && !front.targets_historical_partition()
+                            && let Some(target_path) = route.historical_target_path.as_ref()
+                        {
+                            front.reroute_to_historical_target(Arc::clone(target_path));
+                        }
+                    } else if batch_lock.front().is_some_and(|batch| {
+                        batch.table_id() == table_bucket.table_id()
+                            && batch.targets_historical_partition()
+                    }) {
+                        // A concurrent restoration already updated the route generation and is
+                        // clearing unsequenced historical markers; defer until the next drain.
+                        continue;
+                    }
                     let head = batch_lock.front().map(|batch| {
                         (
                             batch.table_id(),
                             Self::sequence_partition_order(batch, &table_bucket),
                         )
                     });
-                    if let Some((head_table_id, head_partition_order)) = head {
+                    if dropped_partition_batches.is_empty()
+                        && let Some((head_table_id, head_partition_order)) = head
+                    {
                         if head_table_id < table_bucket.table_id() {
                             // Table ids only ever grow, so a lower one means these belong to
                             // a dropped table. Take every consecutive stale head batch in one
@@ -1064,16 +1465,10 @@ impl RecordAccumulator {
                             // This snapshot predates a recreate the appender already saw.
                             // Sending under the old id would write to the dropped table, so
                             // leave the batch for a cycle with fresher metadata.
-                            if current_index == start {
-                                break;
-                            }
                             continue;
                         } else if head_partition_order.is_gt() {
                             // This snapshot predates the partition a retried batch was sequenced
                             // in, so leave the batch for a cycle with fresher metadata.
-                            if current_index == start {
-                                break;
-                            }
                             continue;
                         } else if head_partition_order.is_lt() {
                             // A re-created partition starts its sequences over, so resending these
@@ -1092,22 +1487,25 @@ impl RecordAccumulator {
                                 // there is a rare case that a single batch size is larger than the request size
                                 // due to compression; in this case we will still eventually send this batch in
                                 // a single request.
-                                break;
-                            }
-
-                            // Improvement: `continue` instead of `break` to skip
-                            // only this bucket, not all buckets for the node.
-                            if self.should_stop_drain_batches_for_bucket(first_batch, &table_bucket)
+                                hit_max_size = true;
+                            } else if !self
+                                .should_stop_drain_batches_for_bucket(first_batch, &table_bucket)
                             {
-                                if current_index == start {
-                                    break;
+                                let popped = batch_lock.pop_front().unwrap();
+                                if candidate.expected_is_historical {
+                                    self.mark_active_historical_batch(
+                                        popped.batch_id(),
+                                        &historical_flags,
+                                        &mut route,
+                                    );
                                 }
-                                continue;
+                                maybe_batch = Some(popped);
                             }
-
-                            maybe_batch = Some(batch_lock.pop_front().unwrap());
                         }
                     }
+                }
+                if hit_max_size {
+                    break;
                 }
 
                 // Outside the deque lock, so waking a writer never runs under it.
@@ -1119,25 +1517,31 @@ impl RecordAccumulator {
                 );
 
                 if let Some(ref mut batch) = maybe_batch {
-                    // Assign writer state to fresh batches (matching Java's drain loop)
+                    // Assign writer state to fresh batches (matching Java's drain loop) and
+                    // resync retried batches whose tracked sequence was decremented after a
+                    // prior batch on the same physical bucket failed pre-append.
                     let writer_id = if self.idempotence_manager.is_enabled() {
                         self.idempotence_manager.writer_id()
                     } else {
                         NO_WRITER_ID
                     };
-                    if writer_id != NO_WRITER_ID && !batch.has_batch_sequence() {
-                        self.idempotence_manager
-                            .maybe_update_writer_id(&table_bucket);
-                        let seq = self
-                            .idempotence_manager
-                            .next_sequence_and_increment(&table_bucket);
-                        batch.set_writer_state(writer_id, seq);
-                        batch.set_sequence_partition_id(table_bucket.partition_id());
-                        self.idempotence_manager.add_in_flight_batch(
-                            &table_bucket,
-                            seq,
-                            batch.batch_id(),
-                        );
+                    if writer_id != NO_WRITER_ID {
+                        if !batch.has_batch_sequence() {
+                            self.idempotence_manager
+                                .maybe_update_writer_id(&table_bucket);
+                            let seq = self
+                                .idempotence_manager
+                                .next_sequence_and_increment(&table_bucket);
+                            batch.set_writer_state(writer_id, seq);
+                            batch.set_sequence_partition_id(table_bucket.partition_id());
+                            self.idempotence_manager.add_in_flight_batch(
+                                &table_bucket,
+                                seq,
+                                batch.batch_id(),
+                            );
+                        } else {
+                            self.sync_adjusted_sequence(&table_bucket, batch);
+                        }
                     }
                 }
 
@@ -1157,9 +1561,6 @@ impl RecordAccumulator {
                     });
                 }
             }
-            if current_index == start {
-                break;
-            }
         }
 
         // Store the last processed index to maintain round-robin fairness
@@ -1171,8 +1572,38 @@ impl RecordAccumulator {
         Ok(ready)
     }
 
+    fn mark_active_historical_batch(
+        &self,
+        batch_id: i64,
+        flags: &Arc<HistoricalTargetFlags>,
+        route: &mut HistoricalRouteState,
+    ) {
+        if let Some(entry) = self.incomplete_batches.write().get_mut(&batch_id) {
+            if entry.historical_guard.is_none() {
+                route.active_historical_batches += 1;
+                entry.historical_guard = Some(ActiveHistoricalBatchGuard {
+                    flags: Arc::clone(flags),
+                });
+            }
+        }
+    }
+
     pub fn remove_incomplete_batches(&self, batch_id: i64) {
-        self.incomplete_batches.write().remove(&batch_id);
+        let removed = self.incomplete_batches.write().remove(&batch_id);
+        let historical_flags = removed
+            .as_ref()
+            .and_then(|entry| entry.historical_guard.as_ref())
+            .map(|guard| Arc::clone(&guard.flags));
+        drop(removed);
+        if let Some(flags) = historical_flags {
+            let wake_sender = {
+                let state = flags.state.lock();
+                state.is_pending_restore() && state.active_historical_batches == 0
+            };
+            if wake_sender {
+                self.wakeup_sender();
+            }
+        }
     }
 
     fn record_actual_batch_size(&self, table_path: &Arc<PhysicalTablePath>, actual: usize) {
@@ -1206,30 +1637,49 @@ impl RecordAccumulator {
             .map(|est| est.current())
     }
 
+    /// Holds fresh never-sent batches while a historical queue is pending restoration to a
+    /// recreated original partition, while allowing already-sent historical retries (both
+    /// sequenced idempotent retries and unsequenced non-idempotent retries with `attempts > 0`)
+    /// to finish on `__historical__`.
+    fn should_hold_for_restore(
+        is_historical_target: bool,
+        pending_restore: bool,
+        batch: &WriteBatch,
+    ) -> bool {
+        is_historical_target
+            && pending_restore
+            && !batch.has_batch_sequence()
+            && batch.attempts() == 0
+    }
+
+    /// Resyncs `batch`'s sequence with `IdempotenceManager`'s adjusted sequence if a prior batch
+    /// on the same physical bucket failed pre-append and decremented in-flight sequences.
+    pub(crate) fn sync_adjusted_sequence(
+        &self,
+        table_bucket: &TableBucket,
+        batch: &mut WriteBatch,
+    ) {
+        if self.idempotence_manager.is_enabled()
+            && batch.has_batch_sequence()
+            && let Some(adjusted_seq) = self
+                .idempotence_manager
+                .get_adjusted_sequence(table_bucket, batch.batch_id())
+            && adjusted_seq != batch.batch_sequence()
+        {
+            let writer_id = batch.writer_id();
+            batch.set_writer_state(writer_id, adjusted_seq);
+        }
+    }
+
     pub fn re_enqueue(&self, mut ready_write_batch: ReadyWriteBatch) {
         ready_write_batch.write_batch.re_enqueued();
 
-        // Sync WriteBatch sequence with IdempotenceManager's adjusted sequence.
-        // When handle_failed_batch adjusts InFlightBatch sequences (after a prior
-        // batch fails), the WriteBatch is not updated (unlike Java which calls
-        // resetWriterState on the actual batch). We must sync here so that:
-        // 1. should_stop_drain_batches_for_bucket comparisons work correctly
-        // 2. build() produces bytes with the correct (adjusted) sequence
-        if self.idempotence_manager.is_enabled()
-            && ready_write_batch.write_batch.has_batch_sequence()
-        {
-            if let Some(adjusted_seq) = self.idempotence_manager.get_adjusted_sequence(
-                &ready_write_batch.table_bucket,
-                ready_write_batch.write_batch.batch_id(),
-            ) {
-                if adjusted_seq != ready_write_batch.write_batch.batch_sequence() {
-                    let writer_id = ready_write_batch.write_batch.writer_id();
-                    ready_write_batch
-                        .write_batch
-                        .set_writer_state(writer_id, adjusted_seq);
-                }
-            }
-        }
+        // Resync after any earlier pre-append failure; drain and dispatch resync again if
+        // another batch on the same physical bucket fails while this batch is queued.
+        self.sync_adjusted_sequence(
+            &ready_write_batch.table_bucket,
+            &mut ready_write_batch.write_batch,
+        );
 
         let dq = self.get_or_create_deque(&ready_write_batch);
         let mut dq_guard = dq.lock();
@@ -1276,11 +1726,39 @@ impl RecordAccumulator {
             return;
         }
 
-        // Keep retries ordered ahead of batches that have never been sent.
-        let batch_seq = ready_write_batch.write_batch.batch_sequence();
+        // Compare retries against one consistent snapshot of live effective sequences in
+        // `IdempotenceManager` (also resyncing older queued retries whose cached sequence is
+        // stale after a prior batch on the same physical bucket failed pre-append), while always
+        // placing retries ahead of fresh never-sent batches.
+        let live_sequences = self
+            .idempotence_manager
+            .in_flight_sequences(&ready_write_batch.table_bucket);
+        let mut ready_write_batch = ready_write_batch;
+        let batch_seq = live_sequences
+            .get(&ready_write_batch.write_batch.batch_id())
+            .copied()
+            .unwrap_or_else(|| ready_write_batch.write_batch.batch_sequence());
+        if batch_seq != ready_write_batch.write_batch.batch_sequence() {
+            let writer_id = ready_write_batch.write_batch.writer_id();
+            ready_write_batch
+                .write_batch
+                .set_writer_state(writer_id, batch_seq);
+        }
         let mut insert_pos = dq.len();
-        for (i, existing) in dq.iter().enumerate() {
-            if !existing.has_batch_sequence() || existing.batch_sequence() > batch_seq {
+        for (i, existing) in dq.iter_mut().enumerate() {
+            if !existing.has_batch_sequence() {
+                insert_pos = i;
+                break;
+            }
+            let existing_seq = live_sequences
+                .get(&existing.batch_id())
+                .copied()
+                .unwrap_or_else(|| existing.batch_sequence());
+            if existing_seq != existing.batch_sequence() {
+                let writer_id = existing.writer_id();
+                existing.set_writer_state(writer_id, existing_seq);
+            }
+            if existing_seq > batch_seq {
                 insert_pos = i;
                 break;
             }
@@ -1305,10 +1783,24 @@ impl RecordAccumulator {
             .write_batches
             .entry(Arc::clone(physical_table_path))
             .or_insert_with(|| {
+                let target_state = if ready_write_batch.write_batch.targets_historical_partition() {
+                    self.historical_queue_count.fetch_add(1, Ordering::AcqRel);
+                    HistoricalTargetState::for_historical(
+                        ready_write_batch.write_batch.write_target_path(),
+                        true,
+                    )
+                } else {
+                    HistoricalTargetState::for_original(
+                        ready_write_batch.write_batch.write_target_path(),
+                        false,
+                        false,
+                    )
+                };
                 BucketAndWriteBatches::new(
                     ready_write_batch.write_batch.table_id(),
                     is_partitioned_table,
                     partition_id,
+                    target_state,
                     BucketRouting::resolved(bucket_count),
                     false,
                     &self.config,
@@ -1348,11 +1840,14 @@ impl RecordAccumulator {
         // Fail any remaining handles (including in-flight batches that were
         // drained but not yet completed). This is a no-op for handles already
         // completed above via WriteBatch::complete.
-        let mut incomplete = self.incomplete_batches.write();
-        for (handle, _permit) in incomplete.values() {
-            handle.fail(error.clone());
-        }
-        incomplete.clear();
+        let removed: Vec<IncompleteBatch> = {
+            let mut incomplete = self.incomplete_batches.write();
+            for entry in incomplete.values() {
+                entry.handle.fail(error.clone());
+            }
+            incomplete.drain().map(|(_, entry)| entry).collect()
+        };
+        drop(removed);
     }
 
     /// Fails the queued batches of `table_path` that were appended under
@@ -1443,6 +1938,186 @@ impl RecordAccumulator {
         }
     }
 
+    /// Clears the pending historical-retirement check after refreshed metadata confirmed
+    /// `physical_table_path` still exists on the server.
+    pub fn clear_retirement_check(&self, physical_table_path: &PhysicalTablePath) {
+        if let Some(entry) = self.write_batches.get(physical_table_path) {
+            entry.historical_target.clear_retirement_check();
+        }
+    }
+
+    /// Fails all queued batches whose current RPC target is `target_path` and that belong to a
+    /// table dropped before table `table_id` was created under the same path.
+    pub fn fail_dropped_table_batches_for_target(
+        &self,
+        target_path: &PhysicalTablePath,
+        table_id: TableId,
+    ) {
+        let table_path = target_path.get_table_path();
+        let failed = self.fail_queued_batches(
+            self.write_batches
+                .iter_mut()
+                .filter(|entry| entry.value().historical_target.target_path.as_ref() == target_path),
+            |batch| batch.table_id() < table_id,
+            broadcast::Error::WriteFailed {
+                code: FlussError::TableNotExist.code(),
+                message: format!(
+                    "Table {table_path} now resolves to table_id={table_id}, so this write to a dropped table instance was not sent."
+                ),
+            },
+        );
+        if failed > 0 {
+            log::warn!(
+                "Table {table_path} was dropped and re-created with table_id={table_id}. Failing {failed} pending batches targeting {target_path} for the old table instance."
+            );
+        }
+    }
+
+    /// Fails all queued batches whose current RPC target is `target_path` (matching `table_id`
+    /// when given). Used when a `__historical__` partition target itself no longer exists.
+    pub fn fail_queued_batches_for_target(
+        &self,
+        target_path: &PhysicalTablePath,
+        table_id: Option<TableId>,
+        error: broadcast::Error,
+    ) {
+        self.fail_queued_batches(
+            self.write_batches.iter_mut().filter(|entry| {
+                entry.value().historical_target.target_path.as_ref() == target_path
+            }),
+            |batch| table_id.is_none_or(|table_id| batch.table_id() == table_id),
+            error,
+        );
+    }
+
+    /// Switches `original_path`'s write target to `target.historical_path` (`__historical__`) and
+    /// marks its queued unsequenced batches of `target.table_id` as historical. Any queued batch
+    /// that already received a sequence for the original partition is failed instead of moved.
+    /// Returns `Some(moved_batches)` if this transition remained active through completion, or
+    /// `None` if `original_path` is absent, belongs to a different table instance, or was
+    /// superseded by a newer route transition before batch updates ran.
+    pub fn reroute_queued_writes_to_historical(
+        &self,
+        original_path: &Arc<PhysicalTablePath>,
+        target: HistoricalRerouteTarget,
+    ) -> Option<usize> {
+        let HistoricalRerouteTarget {
+            historical_path,
+            table_id,
+            retired_partition_id,
+            historical_partition_id,
+            historical_bucket_count,
+            checked_cluster_generation,
+        } = target;
+        // Require a strictly newer snapshot than the one already verified to have no live
+        // original partition before switching, so the checked snapshot cannot immediately undo
+        // this transition when `retired_partition_id` is `None`.
+        let min_restore_generation = checked_cluster_generation
+            .map(|generation| generation.saturating_add(1))
+            .unwrap_or_else(Cluster::next_snapshot_generation);
+        let (routing, flags, target_generation) = {
+            let mut context = self.write_batches.get_mut(original_path)?;
+            if context.table_id != table_id {
+                return None;
+            }
+            let retired_partition_id = if context.is_historical_target() {
+                context
+                    .historical_target
+                    .retired_partition_id
+                    .max(retired_partition_id)
+            } else {
+                context.partition_id.max(retired_partition_id)
+            };
+            context.partition_id = Some(historical_partition_id);
+            let (was_historical, target_generation) =
+                context.historical_target.switch_to_historical(
+                    historical_path,
+                    retired_partition_id,
+                    min_restore_generation,
+                );
+            if !was_historical {
+                self.historical_queue_count.fetch_add(1, Ordering::AcqRel);
+            }
+            context.routing.invalidate();
+            (
+                Arc::clone(&context.routing),
+                Arc::clone(&context.historical_target.flags),
+                target_generation,
+            )
+        };
+
+        #[cfg(test)]
+        if let Some(hook) = self.before_reroute_deque_update.lock().clone() {
+            hook(original_path);
+        }
+
+        self.resolve_routing_for_route(
+            original_path,
+            &routing,
+            historical_bucket_count,
+            table_id,
+            Some((&flags, target_generation)),
+        );
+
+        let deques: Vec<Arc<Mutex<VecDeque<WriteBatch>>>> = self
+            .write_batches
+            .get(original_path)
+            .map(|context| context.batches.values().cloned().collect())
+            .unwrap_or_default();
+
+        let mut moved_batches = 0;
+        let mut sequenced_to_fail = Vec::new();
+        let mut superseded = false;
+        for dq in deques {
+            let mut dq_guard = dq.lock();
+            let route = flags.state.lock();
+            if route.route_generation != target_generation || !route.is_historical_target() {
+                superseded = true;
+                break;
+            }
+            let target_path = route
+                .historical_target_path
+                .as_ref()
+                .expect("historical target path must be set");
+            let mut kept = VecDeque::with_capacity(dq_guard.len());
+            while let Some(mut batch) = dq_guard.pop_front() {
+                if batch.table_id() == table_id {
+                    if batch.has_batch_sequence() && !batch.targets_historical_partition() {
+                        sequenced_to_fail.push(batch);
+                        continue;
+                    }
+                    if !batch.targets_historical_partition() {
+                        batch.reroute_to_historical_target(Arc::clone(target_path));
+                        moved_batches += 1;
+                    }
+                }
+                kept.push_back(batch);
+            }
+            *dq_guard = kept;
+        }
+
+        if !sequenced_to_fail.is_empty() {
+            let error = broadcast::Error::WriteFailed {
+                code: FlussError::PartitionNotExists.code(),
+                message: format!(
+                    "Partition {original_path} was dropped, so this retried write was not rerouted to the historical partition."
+                ),
+            };
+            self.fail_dequeued_batches(sequenced_to_fail, error);
+        }
+        if superseded {
+            log::debug!(
+                "Cancelled stale historical reroute batch updates for {} (table_id={}, retired_partition_id={:?}, historical_partition_id={}) after a newer route transition.",
+                original_path.as_ref(),
+                table_id,
+                retired_partition_id,
+                historical_partition_id
+            );
+            return None;
+        }
+        Some(moved_batches)
+    }
+
     /// Whether any batch of `physical_table_path`, or of table `table_id` when given, is queued.
     pub fn has_queued_batches_for_partition(
         &self,
@@ -1494,12 +2169,16 @@ impl RecordAccumulator {
             }
         }
 
-        // Drop the completed batches' handles and memory permits.
+        // Drop the completed batches' handles, memory permits, and historical guards outside the map lock.
         let failed = completed_batch_ids.len();
-        let mut incomplete = self.incomplete_batches.write();
-        for batch_id in completed_batch_ids {
-            incomplete.remove(&batch_id);
-        }
+        let removed: Vec<IncompleteBatch> = {
+            let mut incomplete = self.incomplete_batches.write();
+            completed_batch_ids
+                .into_iter()
+                .filter_map(|batch_id| incomplete.remove(&batch_id))
+                .collect()
+        };
+        drop(removed);
         failed
     }
 
@@ -1584,7 +2263,7 @@ impl RecordAccumulator {
         for batch in batches {
             if batch.complete(Err(error.clone())) {
                 self.release_idempotence_slot(&batch);
-                self.incomplete_batches.write().remove(&batch.batch_id());
+                self.remove_incomplete_batches(batch.batch_id());
             }
         }
     }
@@ -1617,14 +2296,73 @@ impl RecordAccumulator {
         &self,
         current: &ServerNode,
         cluster: &Cluster,
-    ) -> Vec<BucketLocation> {
+    ) -> Vec<DrainCandidate> {
+        let has_historical_queues = self.historical_queue_count.load(Ordering::Acquire) > 0;
         let mut buckets = vec![];
-        for bucket_locations in cluster.get_bucket_locations_by_path().values() {
+        for (path, bucket_locations) in cluster.get_bucket_locations_by_path() {
+            let expected_route_generation = if has_historical_queues {
+                match self.write_batches.get(path) {
+                    Some(context) => {
+                        let (is_historical, route_generation) =
+                            context.historical_target.flags.snapshot_for_drain();
+                        if is_historical {
+                            continue;
+                        }
+                        Some(route_generation)
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
             for bucket_location in bucket_locations {
                 if let Some(leader) = bucket_location.leader() {
                     if current.id() == leader.id() {
-                        buckets.push(bucket_location.clone());
+                        buckets.push(DrainCandidate {
+                            bucket_location: bucket_location.clone(),
+                            expected_route_generation,
+                            expected_is_historical: false,
+                        });
                     }
+                }
+            }
+        }
+
+        if !has_historical_queues {
+            return buckets;
+        }
+
+        // Historical queues stay keyed by their original partition path, while their RPC target
+        // `TableBucket` and leader come from the shared `__historical__` partition. Capture the
+        // queue's route generation so `drain` defers any candidate invalidated by a concurrent
+        // route transition before taking the deque lock.
+        for entry in self.write_batches.iter() {
+            let context = entry.value();
+            let (is_historical, route_generation) =
+                context.historical_target.flags.snapshot_for_drain();
+            if !is_historical {
+                continue;
+            }
+            let original_path = entry.key();
+            for bucket_location in
+                cluster.get_available_buckets_for_table_path(&context.historical_target.target_path)
+            {
+                if let Some(leader) = bucket_location.leader()
+                    && current.id() == leader.id()
+                    && context
+                        .batches
+                        .get(&bucket_location.table_bucket.bucket_id())
+                        .is_some_and(|dq| !dq.lock().is_empty())
+                {
+                    buckets.push(DrainCandidate {
+                        bucket_location: BucketLocation::new(
+                            bucket_location.table_bucket.clone(),
+                            Some(leader.clone()),
+                            Arc::clone(original_path),
+                        ),
+                        expected_route_generation: Some(route_generation),
+                        expected_is_historical: true,
+                    });
                 }
             }
         }
@@ -1642,10 +2380,14 @@ impl RecordAccumulator {
         false
     }
 
-    pub fn get_physical_table_paths_in_batches(&self) -> Vec<Arc<PhysicalTablePath>> {
+    /// Returns the active RPC write target paths across all queues (may contain repeated
+    /// `__historical__` entries when multiple original partitions route to the same historical
+    /// target). Queue ownership stays keyed by the original path while leader discovery and
+    /// sequencing follow the target bucket.
+    pub fn write_target_paths(&self) -> Vec<Arc<PhysicalTablePath>> {
         self.write_batches
             .iter()
-            .map(|entry| Arc::clone(entry.key()))
+            .map(|entry| Arc::clone(&entry.value().historical_target.target_path))
             .collect()
     }
 
@@ -1665,7 +2407,7 @@ impl RecordAccumulator {
             .incomplete_batches
             .read()
             .values()
-            .map(|(h, _)| h.clone())
+            .map(|entry| entry.handle.clone())
             .collect();
 
         // Await on all handles
@@ -1750,12 +2492,270 @@ impl BucketRouting {
     }
 }
 
+/// Parameters describing the verified `__historical__` target for a rerouted partition queue.
+pub struct HistoricalRerouteTarget {
+    pub historical_path: Arc<PhysicalTablePath>,
+    pub table_id: TableId,
+    pub retired_partition_id: Option<PartitionId>,
+    pub historical_partition_id: PartitionId,
+    pub historical_bucket_count: i32,
+    pub checked_cluster_generation: Option<u64>,
+}
+
 /// A snapshot of one write context taken by `ready`.
 struct ReadyEntry {
     physical_table_path: Arc<PhysicalTablePath>,
+    target_path: Arc<PhysicalTablePath>,
+    is_historical_target: bool,
+    pending_restore: bool,
+    needs_retirement_check: bool,
     partition_id: Option<PartitionId>,
     routing: Arc<BucketRouting>,
     bucket_batches: BucketBatches,
+}
+
+struct DrainCandidate {
+    bucket_location: BucketLocation,
+    expected_route_generation: Option<u64>,
+    expected_is_historical: bool,
+}
+
+struct HistoricalRouteState {
+    historical_target_path: Option<Arc<PhysicalTablePath>>,
+    historical_partition_enabled: bool,
+    retirement_check_needed: bool,
+    route_generation: u64,
+    active_historical_batches: usize,
+    pending_restore_generation: Option<u64>,
+}
+
+impl HistoricalRouteState {
+    fn is_historical_target(&self) -> bool {
+        self.historical_target_path.is_some()
+    }
+
+    fn needs_retirement_check(&self) -> bool {
+        self.retirement_check_needed && !self.is_historical_target()
+    }
+
+    fn is_pending_restore(&self) -> bool {
+        self.pending_restore_generation.is_some()
+    }
+}
+
+/// Shared route-transition state synchronized with bucket selection and deque drainage.
+///
+/// The queue map key (`original_path`) remains stable across transitions. Every change to the
+/// physical target (`switch_to_historical`, `try_restore_original`, `reset_for_table`) increments
+/// `route_generation`. `drain_batches_for_one_node` validates `route_generation`, pops the batch,
+/// and registers its active historical guard under the deque and `state` locks; sequence
+/// assignment runs after releasing both locks.
+struct HistoricalTargetFlags {
+    state: Mutex<HistoricalRouteState>,
+}
+
+impl HistoricalTargetFlags {
+    fn for_original(historical_partition_enabled: bool, retirement_check_needed: bool) -> Self {
+        Self {
+            state: Mutex::new(HistoricalRouteState {
+                historical_target_path: None,
+                historical_partition_enabled,
+                retirement_check_needed,
+                route_generation: 0,
+                active_historical_batches: 0,
+                pending_restore_generation: None,
+            }),
+        }
+    }
+
+    fn for_historical(
+        historical_path: Arc<PhysicalTablePath>,
+        historical_partition_enabled: bool,
+    ) -> Self {
+        Self {
+            state: Mutex::new(HistoricalRouteState {
+                historical_target_path: Some(historical_path),
+                historical_partition_enabled,
+                retirement_check_needed: false,
+                route_generation: 0,
+                active_historical_batches: 0,
+                pending_restore_generation: None,
+            }),
+        }
+    }
+
+    fn is_historical_target(&self) -> bool {
+        self.state.lock().is_historical_target()
+    }
+
+    fn snapshot_for_ready(&self) -> (bool, bool, bool) {
+        let state = self.state.lock();
+        (
+            state.is_historical_target(),
+            state.is_pending_restore(),
+            state.needs_retirement_check(),
+        )
+    }
+
+    fn clear_stale_pending_restore(&self, cluster_generation: u64) {
+        let mut state = self.state.lock();
+        if state.active_historical_batches == 0
+            && state
+                .pending_restore_generation
+                .is_some_and(|pending_gen| cluster_generation >= pending_gen)
+        {
+            state.pending_restore_generation = None;
+        }
+    }
+
+    fn needs_retirement_check(&self) -> bool {
+        self.state.lock().needs_retirement_check()
+    }
+
+    fn clear_retirement_check(&self) {
+        self.state.lock().retirement_check_needed = false;
+    }
+
+    fn snapshot_for_drain(&self) -> (bool, u64) {
+        let state = self.state.lock();
+        (state.is_historical_target(), state.route_generation)
+    }
+}
+
+/// Physical RPC target and retirement-check state for one partition queue.
+struct HistoricalTargetState {
+    /// Physical partition used for metadata lookup, leader discovery, and write RPCs.
+    /// Equals the map key (`original_path`) for normal writes, or `__historical__` once rerouted.
+    target_path: Arc<PhysicalTablePath>,
+    /// Highest partition ID observed as retired before switching to `__historical__`, if any.
+    /// Restoration requires a strictly newer partition ID (`> retired_partition_id`).
+    retired_partition_id: Option<PartitionId>,
+    /// Minimum `Cluster::snapshot_generation()` required to restore when `retired_partition_id`
+    /// is `None`, preventing stale snapshots taken before the historical switch from undoing it.
+    switched_at_generation: u64,
+    flags: Arc<HistoricalTargetFlags>,
+}
+
+impl HistoricalTargetState {
+    fn for_original(
+        original_path: Arc<PhysicalTablePath>,
+        historical_partition_enabled: bool,
+        needs_retirement_check: bool,
+    ) -> Self {
+        Self {
+            target_path: original_path,
+            retired_partition_id: None,
+            switched_at_generation: 0,
+            flags: Arc::new(HistoricalTargetFlags::for_original(
+                historical_partition_enabled,
+                needs_retirement_check,
+            )),
+        }
+    }
+
+    fn for_historical(
+        historical_path: Arc<PhysicalTablePath>,
+        historical_partition_enabled: bool,
+    ) -> Self {
+        Self {
+            flags: Arc::new(HistoricalTargetFlags::for_historical(
+                Arc::clone(&historical_path),
+                historical_partition_enabled,
+            )),
+            target_path: historical_path,
+            retired_partition_id: None,
+            switched_at_generation: Cluster::next_snapshot_generation(),
+        }
+    }
+
+    fn is_historical_target(&self) -> bool {
+        self.flags.is_historical_target()
+    }
+
+    fn is_recreated_partition(&self, partition_id: PartitionId, cluster_generation: u64) -> bool {
+        if !self.is_historical_target() {
+            return false;
+        }
+        match self.retired_partition_id {
+            Some(retired) => partition_id > retired,
+            None => cluster_generation >= self.switched_at_generation,
+        }
+    }
+
+    fn needs_retirement_check(&self) -> bool {
+        self.flags.needs_retirement_check()
+    }
+
+    fn switch_to_historical(
+        &mut self,
+        historical_path: Arc<PhysicalTablePath>,
+        retired_partition_id: Option<PartitionId>,
+        switched_at_generation: u64,
+    ) -> (bool, u64) {
+        self.target_path = Arc::clone(&historical_path);
+        self.retired_partition_id = retired_partition_id;
+        self.switched_at_generation = switched_at_generation;
+        let mut state = self.flags.state.lock();
+        let was_historical = state.is_historical_target();
+        state.historical_target_path = Some(historical_path);
+        state.retirement_check_needed = false;
+        state.pending_restore_generation = None;
+        state.route_generation = state.route_generation.wrapping_add(1);
+        (was_historical, state.route_generation)
+    }
+
+    fn try_restore_original(
+        &mut self,
+        original_path: Arc<PhysicalTablePath>,
+        cluster_generation: u64,
+    ) -> Option<u64> {
+        let mut state = self.flags.state.lock();
+        if !state.is_historical_target() {
+            return None;
+        }
+        if state.active_historical_batches > 0 {
+            state.pending_restore_generation = Some(
+                state
+                    .pending_restore_generation
+                    .map_or(cluster_generation, |existing| {
+                        existing.max(cluster_generation)
+                    }),
+            );
+            return None;
+        }
+        state.historical_target_path = None;
+        state.retirement_check_needed = false;
+        state.pending_restore_generation = None;
+        state.route_generation = state.route_generation.wrapping_add(1);
+        let new_generation = state.route_generation;
+        drop(state);
+        self.target_path = original_path;
+        self.retired_partition_id = None;
+        self.switched_at_generation = 0;
+        Some(new_generation)
+    }
+
+    fn reset_for_table(
+        &mut self,
+        original_path: Arc<PhysicalTablePath>,
+        historical_partition_enabled: bool,
+    ) -> bool {
+        self.target_path = original_path;
+        self.retired_partition_id = None;
+        self.switched_at_generation = 0;
+        let mut state = self.flags.state.lock();
+        let was_historical = state.is_historical_target();
+        state.historical_target_path = None;
+        state.historical_partition_enabled = historical_partition_enabled;
+        state.retirement_check_needed = false;
+        state.pending_restore_generation = None;
+        state.route_generation = state.route_generation.wrapping_add(1);
+        was_historical
+    }
+
+    fn clear_retirement_check(&self) {
+        self.flags.clear_retirement_check();
+    }
 }
 
 struct BucketAndWriteBatches {
@@ -1765,6 +2765,7 @@ struct BucketAndWriteBatches {
     #[allow(dead_code)]
     is_partitioned_table: bool,
     partition_id: Option<PartitionId>,
+    historical_target: HistoricalTargetState,
     routing: Arc<BucketRouting>,
     has_bucket_key: bool,
     batches: HashMap<BucketId, Arc<Mutex<VecDeque<WriteBatch>>>>,
@@ -1775,10 +2776,12 @@ struct BucketAndWriteBatches {
 }
 
 impl BucketAndWriteBatches {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         table_id: TableId,
         is_partitioned_table: bool,
         partition_id: Option<PartitionId>,
+        historical_target: HistoricalTargetState,
         routing: Arc<BucketRouting>,
         has_bucket_key: bool,
         config: &Config,
@@ -1793,12 +2796,21 @@ impl BucketAndWriteBatches {
             table_id,
             is_partitioned_table,
             partition_id,
+            historical_target,
             routing,
             has_bucket_key,
             batches: Default::default(),
             compression_ratio_estimator: Arc::new(ArrowCompressionRatioEstimator::default()),
             dynamic_batch_size,
         }
+    }
+
+    fn is_historical_target(&self) -> bool {
+        self.historical_target.is_historical_target()
+    }
+
+    fn needs_retirement_check(&self) -> bool {
+        self.historical_target.needs_retirement_check()
     }
 }
 
@@ -1883,6 +2895,8 @@ mod tests {
     use bytes::Bytes;
     use futures::FutureExt;
     use std::sync::Arc;
+
+    mod historical_partition;
 
     fn disabled_idempotence() -> Arc<IdempotenceManager> {
         Arc::new(IdempotenceManager::new(false, 5))
@@ -2125,10 +3139,14 @@ mod tests {
             let receiver = broadcast.receiver();
             let handle = ResultHandle::new(receiver);
             let permit = accumulator.memory_limiter.acquire(1024).unwrap();
-            accumulator
-                .incomplete_batches
-                .write()
-                .insert(1, (handle, permit));
+            accumulator.incomplete_batches.write().insert(
+                1,
+                IncompleteBatch {
+                    handle,
+                    _permit: permit,
+                    historical_guard: None,
+                },
+            );
             // broadcast is dropped here, causing an error
         }
 

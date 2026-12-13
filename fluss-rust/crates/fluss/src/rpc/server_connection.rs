@@ -997,6 +997,11 @@ where
     }
 
     #[cfg(test)]
+    pub(crate) fn has_pending_requests_for_test(&self) -> bool {
+        matches!(&*self.state.lock(), ConnectionState::RequestMap(map) if !map.is_empty())
+    }
+
+    #[cfg(test)]
     pub(crate) async fn close_before_write_for_test<F: Future>(&self, request: F) -> F::Output {
         let write_guard = self.stream_write.lock().await;
         tokio::pin!(request);

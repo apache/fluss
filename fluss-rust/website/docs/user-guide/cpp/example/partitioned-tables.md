@@ -29,14 +29,16 @@ admin.CreateTable(table_path, descriptor, true);
 
 ### Writing to Partitioned Log Tables
 
-Include partition column values in each row, the client routes records to the correct partition automatically. A write to a partition that doesn't exist creates it, unless `writer_dynamic_create_partition_enabled` is `false`, in which case the write fails with `PARTITION_NOT_EXISTS`. The server still validates a created partition, e.g. its values and, from Fluss 1.0 on, whether it is within an auto-partitioned table's retention. With idempotence enabled, the default, a write already sent to a partition that was dropped meanwhile fails with `PARTITION_NOT_EXISTS` instead of re-creating it; writing it again creates the partition.
+Include partition column values in each row, the client routes records to the correct partition automatically. For ordinary missing partitions (outside historical partition routing), a write creates the partition unless `writer_dynamic_create_partition_enabled` is `false`, in which case it fails with `PARTITION_NOT_EXISTS`. The server still validates a created partition, e.g. its values and, from Fluss 1.0 on, whether it is within an auto-partitioned table's retention. With idempotence enabled, the default, a write already sent to an ordinary partition that was dropped meanwhile fails with `PARTITION_NOT_EXISTS` instead of re-creating it; writing it again creates the partition (if the prior request's server outcome was unknown, re-submitting may duplicate it).
 
 :::warning
 Before Fluss 1.0, the server also creates a partition outside an auto-partitioned table's retention. The write succeeds, but the partition and its rows are deleted at the next auto-partition check (`auto-partition.check.interval`, 10 minutes by default).
 :::
 
 :::note
-Unlike the Java client, this client doesn't support historical partition access yet. With `table.datalake.historical-partition.enabled`, a write to an expired partition isn't routed to the table's `__historical__` partition, but handled as any other missing partition.
+- **Routing:** For auto-partitioned Paimon tables with a single partition key and `table.datalake.historical-partition.enabled` set to `true`, writes to partitions that still exist on the server continue targeting the original partition, while writes to confirmed retired/expired partitions (matching the table's configured time format) route to `__historical__` even when `writer_dynamic_create_partition_enabled` is `false`.
+- **Failure, retry & restoration:** When metadata confirms that an expired partition is missing, the writer fails queued batches that already have a sequence for that partition. If a request to that partition is still in flight, the remaining queued writes also fail with `PARTITION_NOT_EXISTS`; otherwise they route to `__historical__`. An outstanding request can still succeed, and retrying a write with an unknown outcome can produce duplicates. Once the client observes the recreated original partition in its metadata and all outstanding historical batches for that partition finish, new writes switch back to the original partition.
+- **Version & lookup scope:** When the negotiated `PRODUCE_LOG` version is below 1 or `PUT_KV` is below 3, the client fails historical writes with `UNSUPPORTED_VERSION`. Historical partition lookups are not yet supported in the C++ client.
 :::
 
 ```cpp
@@ -51,8 +53,55 @@ row.SetInt32(0, 1);
 row.SetString(1, "user_login");
 row.SetString(2, "2024-01-15");
 row.SetString(3, "US");
-writer.Append(row);
-writer.Flush();
+fluss::WriteResult wr;
+auto res = writer.Append(row, wr);
+if (res.Ok()) {
+    res = wr.Wait();
+}
+```
+
+For an eligible auto-partitioned Paimon table with a single DAY partition key (`dt` in `yyyyMMdd` format), finite retention, and `table.datalake.historical-partition.enabled = true`, open a writer for that table and check the final status from `WriteResult::Wait()` to observe errors such as `PARTITION_NOT_EXISTS` or `UNSUPPORTED_VERSION`:
+
+```cpp
+auto hist_schema = fluss::Schema::NewBuilder()
+    .AddColumn("id", fluss::DataType::Int())
+    .AddColumn("dt", fluss::DataType::String())
+    .Build();
+auto hist_descriptor = fluss::TableDescriptor::NewBuilder()
+    .SetSchema(hist_schema)
+    .SetPartitionKeys({"dt"})
+    .SetBucketCount(1)
+    .SetProperty("table.datalake.enabled", "true")
+    .SetProperty("table.datalake.format", "paimon")
+    .SetProperty("table.datalake.historical-partition.enabled", "true")
+    .SetProperty("table.auto-partition.enabled", "true")
+    .SetProperty("table.auto-partition.time-unit", "DAY")
+    .SetProperty("table.auto-partition.num-retention", "7")
+    .Build();
+fluss::TablePath hist_table_path("fluss", "historical_events");
+auto hist_res = admin.CreateTable(hist_table_path, hist_descriptor, true);
+fluss::Table hist_table;
+if (hist_res.Ok()) {
+    hist_res = conn.GetTable(hist_table_path, hist_table);
+}
+fluss::AppendWriter hist_writer;
+if (hist_res.Ok()) {
+    hist_res = hist_table.NewAppend().CreateWriter(hist_writer);
+}
+if (hist_res.Ok()) {
+    fluss::GenericRow hist_row;
+    hist_row.SetInt32(0, 1);
+    hist_row.SetString(1, "20200101");
+    fluss::WriteResult hist_wr;
+    hist_res = hist_writer.Append(hist_row, hist_wr);
+    if (hist_res.Ok()) {
+        hist_res = hist_wr.Wait();
+    }
+}
+if (!hist_res.Ok()) {
+    std::cerr << "Historical write failed (" << hist_res.error_code
+              << "): " << hist_res.error_message << std::endl;
+}
 ```
 
 ### Reading from Partitioned Log Tables
@@ -160,8 +209,15 @@ row.Set("user_id", 1001);
 row.Set("region", "APAC");
 row.Set("zone", static_cast<int64_t>(1));
 row.Set("score", static_cast<int64_t>(1234));
-writer.Upsert(row);
-writer.Flush();
+fluss::WriteResult wr;
+auto res = writer.Upsert(row, wr);
+if (res.Ok()) {
+    res = wr.Wait();
+}
+if (!res.Ok()) {
+    std::cerr << "Upsert failed (" << res.error_code
+              << "): " << res.error_message << std::endl;
+}
 ```
 
 ### Looking Up Records in Partitioned Tables

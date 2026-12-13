@@ -118,6 +118,7 @@ match writer.append(&row) {
 | `FlussError::NotEnoughReplicasAfterAppendException` | 28 | Wrote to server but with low ISR size |
 | `FlussError::NotEnoughReplicasException`     | 29   | Low ISR size at write time                |
 | `FlussError::LeaderNotAvailableException`    | 44   | No leader available for partition         |
+| `FlussError::HistoricalPartitionThrottled`   | 73   | Too many historical partition requests    |
 
 All other `Error` variants (e.g. `RowConvertError`, `IllegalArgument`, `UnsupportedOperation`) always return `false` from `is_retriable()`.
 
@@ -165,7 +166,7 @@ match result {
 
 ### Partition Not Found
 
-The partition does not exist on a partitioned table.
+The partition does not exist on a partitioned table (for example when `writer_dynamic_create_partition_enabled` is `false` for non-historical writes, when a partition retires while requests to it are already sent or in flight, or when the `__historical__` partition target itself is missing). For tables with `table.datalake.historical-partition.enabled = true`, confirmed expired partitions route to `__historical__` even when dynamic creation is `false`.
 
 ```rust
 use fluss::error::FlussError;

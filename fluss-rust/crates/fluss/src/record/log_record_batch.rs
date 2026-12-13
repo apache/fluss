@@ -141,6 +141,30 @@ fn read_schema_id(header: &[u8]) -> i16 {
     LittleEndian::read_i16(&header[offset..])
 }
 
+/// Rewrites writer ID, batch sequence, and CRC32C in an already-serialized log record batch
+/// without re-encoding its statistics or Arrow payload.
+pub(crate) fn rewrite_log_batch_writer_state(
+    bytes: &Bytes,
+    writer_id: i64,
+    batch_sequence: i32,
+) -> Bytes {
+    let mut buf = bytes.to_vec();
+    let shift = header_field_shift(buf[MAGIC_OFFSET]);
+    let writer_id_offset = WRITE_CLIENT_ID_OFFSET + shift;
+    let batch_seq_offset = BATCH_SEQUENCE_OFFSET + shift;
+    let crc_offset = CRC_OFFSET + shift;
+    let schema_id_offset = SCHEMA_ID_OFFSET + shift;
+    debug_assert!(buf.len() >= batch_seq_offset + BATCH_SEQUENCE_LENGTH);
+
+    buf[writer_id_offset..writer_id_offset + WRITE_CLIENT_ID_LENGTH]
+        .copy_from_slice(&writer_id.to_le_bytes());
+    buf[batch_seq_offset..batch_seq_offset + BATCH_SEQUENCE_LENGTH]
+        .copy_from_slice(&batch_sequence.to_le_bytes());
+    let crc = crc32c(&buf[schema_id_offset..]);
+    buf[crc_offset..crc_offset + CRC_LENGTH].copy_from_slice(&crc.to_le_bytes());
+    Bytes::from(buf)
+}
+
 /// Safely convert batch size from i32 to usize with validation.
 ///
 /// Validates that:
@@ -1694,6 +1718,36 @@ mod tests {
                 .collect();
             let expected: Vec<i32> = (0..n as i32).collect();
             assert_eq!(ids, expected, "values for {n} records");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rewrite_log_batch_writer_state_updates_header_and_crc() -> Result<()> {
+        let (row_type, append_only) = build_append_only_batch(&[(1, "a"), (2, "b")]);
+        let read_context = ReadContext::new(to_arrow_schema(&row_type)?, Arc::new(row_type), false);
+        let v0 = Bytes::from(append_only.clone());
+        let v1_vec = splice_statistics_section(&append_only, &[0xCD_u8; 11]);
+        let v2 = Bytes::from(splice_leader_epoch(&v1_vec, 7));
+        let v1 = Bytes::from(v1_vec);
+
+        for (raw, expected_magic, expected_epoch) in [
+            (v0, LOG_MAGIC_VALUE_V0, NO_LEADER_EPOCH),
+            (v1, LOG_MAGIC_VALUE_V1, NO_LEADER_EPOCH),
+            (v2, LOG_MAGIC_VALUE_V2, 7),
+        ] {
+            let rewritten = rewrite_log_batch_writer_state(&raw, 99, 5);
+            let batch = LogRecordBatch::new(rewritten);
+            batch.ensure_valid()?;
+            assert_eq!(batch.magic(), expected_magic);
+            assert_eq!(batch.leader_epoch(), expected_epoch);
+            assert_eq!(batch.writer_id(), 99);
+            assert_eq!(batch.batch_sequence(), 5);
+            let ids: Vec<i32> = batch
+                .records(&read_context)?
+                .map(|r| r.row().get_int(0).expect("id"))
+                .collect();
+            assert_eq!(ids, vec![1, 2]);
         }
         Ok(())
     }

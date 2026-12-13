@@ -314,6 +314,21 @@ impl IdempotenceManager {
             .map(|b| b.batch_sequence)
     }
 
+    /// Snapshots the current effective in-flight sequence for every tracked batch on `bucket`
+    /// under a single lock acquisition so retry queue ordering compares consistent adjusted
+    /// sequences across batches sharing a physical bucket.
+    pub(crate) fn in_flight_sequences(&self, bucket: &TableBucket) -> HashMap<i64, i32> {
+        let entries = self.bucket_entries.lock();
+        let Some(entry) = entries.get(bucket) else {
+            return HashMap::new();
+        };
+        entry
+            .in_flight
+            .iter()
+            .map(|b| (b.batch_id, b.batch_sequence))
+            .collect()
+    }
+
     /// Returns the last acknowledged sequence, or -1 if no batch has been acknowledged.
     pub(crate) fn last_acked_sequence(&self, bucket: &TableBucket) -> i32 {
         self.bucket_entries
