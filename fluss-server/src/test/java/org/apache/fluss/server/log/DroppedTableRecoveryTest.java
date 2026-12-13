@@ -21,8 +21,10 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.LogTestBase;
 import org.apache.fluss.record.MemoryLogRecords;
@@ -37,6 +39,7 @@ import org.apache.fluss.server.zk.ZooKeeperExtension;
 import org.apache.fluss.server.zk.data.TableRegistration;
 import org.apache.fluss.server.zk.data.ZkData.IndexZNode;
 import org.apache.fluss.testutils.common.AllCallbackWrapper;
+import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.clock.SystemClock;
 import org.apache.fluss.utils.concurrent.FlussScheduler;
@@ -47,6 +50,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.nio.file.Files;
@@ -138,8 +143,27 @@ final class DroppedTableRecoveryTest extends LogTestBase {
         }
     }
 
-    @Test
-    void testUnreadableIndexRegistrationPreservesLocalTablets() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testUnreadableIndexRegistrationPreservesLocalTablets(boolean missing) throws Exception {
+        tablePath = TablePath.of(tablePath.getDatabaseName(), "indexed");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("value", DataTypes.STRING())
+                        .primaryKey("id")
+                        .index("by_value", "value")
+                        .build();
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .distributedBy(1)
+                        .build()
+                        .withReplicationFactor(1);
+        zkClient.registerTable(
+                tablePath,
+                TableRegistration.newTable(DATA1_TABLE_ID, DEFAULT_REMOTE_DATA_DIR, descriptor));
+        zkClient.registerFirstSchema(tablePath, schema);
         PhysicalTablePath path = PhysicalTablePath.of(tablePath);
         TableBucket index = new TableBucket(DATA1_TABLE_ID + 1, 0);
         File logDir =
@@ -151,10 +175,12 @@ final class DroppedTableRecoveryTest extends LogTestBase {
         kvManager.shutdown();
         kvManager = null;
         logManager.shutdown();
-        zkClient.getCuratorClient()
-                .create()
-                .creatingParentsIfNeeded()
-                .forPath(IndexZNode.path(tablePath, "by_value"), new byte[] {'{'});
+        if (!missing) {
+            zkClient.getCuratorClient()
+                    .create()
+                    .creatingParentsIfNeeded()
+                    .forPath(IndexZNode.path(tablePath, "by_value"), new byte[] {'{'});
+        }
         logManager =
                 LogManager.create(
                         conf,

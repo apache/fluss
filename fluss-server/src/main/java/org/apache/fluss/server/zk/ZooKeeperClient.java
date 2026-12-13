@@ -868,39 +868,36 @@ public class ZooKeeperClient implements AutoCloseable {
     public void registerTableWithIndexes(
             TablePath tablePath,
             int expectedDbVersion,
-            @Nullable Integer expectedCoordinatorEpochZkVersion,
+            int coordinatorEpochVersion,
             Schema firstSchema,
             TableRegistration mainTableRegistration,
             @Nullable TableAssignment mainTableAssignment,
-            Map<String, IndexRegistration> indexRegistrations,
-            Map<Long, TableAssignment> indexAssignments,
-            boolean createPartitionTombstone)
+            Map<String, Tuple2<IndexRegistration, TableAssignment>> indexes)
             throws Exception {
         ZkIndexOperations.registerTableWithIndexes(
-                zkClient,
+                this,
                 zkOp,
                 DEFAULT_SCHEMA_ID,
                 tablePath,
                 expectedDbVersion,
-                expectedCoordinatorEpochZkVersion,
+                coordinatorEpochVersion,
                 firstSchema,
                 mainTableRegistration,
                 mainTableAssignment,
-                indexRegistrations,
-                indexAssignments,
-                createPartitionTombstone);
+                indexes);
     }
 
-    /** Reads all existing index registrations for one table. */
-    public Map<String, IndexRegistration> getIndexRegistrations(TablePath tablePath)
+    /** Reads existing registrations for the indexes declared in the schema. */
+    public Map<String, IndexRegistration> getIndexRegistrations(TablePath tablePath, Schema schema)
             throws Exception {
-        return getIndexRegistrationsForTables(Collections.singleton(tablePath)).get(tablePath);
+        return getIndexRegistrationsForTables(Collections.singletonMap(tablePath, schema))
+                .get(tablePath);
     }
 
     /** Reads index registrations keyed by the requested table paths. */
     public Map<TablePath, Map<String, IndexRegistration>> getIndexRegistrationsForTables(
-            Collection<TablePath> tablePaths) throws Exception {
-        return ZkIndexOperations.getIndexRegistrationsForTables(this, tablePaths);
+            Map<TablePath, Schema> schemas) throws Exception {
+        return ZkIndexOperations.getIndexRegistrationsForTables(this, schemas);
     }
 
     /** Get the table in ZK. */

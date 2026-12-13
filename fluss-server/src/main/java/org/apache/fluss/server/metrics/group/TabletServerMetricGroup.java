@@ -36,6 +36,7 @@ import org.apache.fluss.server.kv.rocksdb.RocksDBStatistics;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongSupplier;
+import java.util.stream.Stream;
 
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
@@ -170,7 +171,9 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
         gauge(
                 MetricNames.ROCKSDB_MEMORY_USAGE_TOTAL,
                 () ->
-                        metricGroupByTable.values().stream()
+                        Stream.concat(
+                                                metricGroupByTable.values().stream(),
+                                                metricGroupByIndexTable.values().stream())
                                         .flatMap(TableMetricGroup::allRocksDBStatistics)
                                         .mapToLong(RocksDBStatistics::getTotalMemoryUsage)
                                         .sum()

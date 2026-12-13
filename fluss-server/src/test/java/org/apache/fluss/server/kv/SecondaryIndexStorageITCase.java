@@ -33,7 +33,6 @@ import org.apache.fluss.record.KvRecordTestUtils.KvRecordFactory;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvNamespace;
-import org.apache.fluss.server.coordinator.LakeCatalogDynamicLoader;
 import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.log.LogOffsetMetadata;
 import org.apache.fluss.server.metadata.TabletServerMetadataCache;
@@ -42,13 +41,12 @@ import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.server.testutils.RpcMessageTestUtils;
 import org.apache.fluss.server.zk.data.BucketAssignment;
 import org.apache.fluss.server.zk.data.TableAssignment;
+import org.apache.fluss.server.zk.data.ZkVersion;
 import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.FlussPaths;
 
-import org.junit.jupiter.api.AfterAll;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -80,31 +78,15 @@ class SecondaryIndexStorageITCase {
                                     .set(ConfigOptions.KV_SNAPSHOT_INTERVAL, Duration.ofHours(1)))
                     .build();
 
-    private static LakeCatalogDynamicLoader catalogs;
-    private static MetadataManager manager;
-
     private final TestTableNames tableNames = new TestTableNames();
-
-    @BeforeAll
-    static void setUp() {
-        Configuration conf = new Configuration();
-        catalogs = new LakeCatalogDynamicLoader(conf, null, true);
-        manager = new MetadataManager(FLUSS_CLUSTER_EXTENSION.getZooKeeperClient(), conf, catalogs);
-    }
-
-    @AfterAll
-    static void tearDown() throws Exception {
-        if (catalogs != null) {
-            catalogs.close();
-        }
-    }
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void testPhysicalIndexLifecycle(boolean dropDatabase) throws Exception {
         TablePath path = newTestPath("lifecycle");
-        long owner = createIndexedTable(path, descriptor(false));
-        long index = indexId(path);
+        TableDescriptor descriptor = descriptor(false);
+        long owner = createIndexedTable(path, descriptor);
+        long index = indexId(path, descriptor.getSchema());
         Replica replica =
                 FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(new TableBucket(index, 0));
         assertThat(((IndexTableInfo) replica.getTableInfo()).getMainTableId()).isEqualTo(owner);
@@ -122,6 +104,7 @@ class SecondaryIndexStorageITCase {
         FsPath kvRoot = remoteIndexDir(FlussPaths.remoteKvDir(remoteDataDir), path, owner, index);
         logRoot.getFileSystem().mkdirs(logRoot);
         kvRoot.getFileSystem().mkdirs(kvRoot);
+        MetadataManager manager = FLUSS_CLUSTER_EXTENSION.getMetadataManager();
         if (dropDatabase) {
             manager.dropDatabase(path.getDatabaseName(), false, true);
         } else {
@@ -139,7 +122,7 @@ class SecondaryIndexStorageITCase {
                     assertThat(
                                     FLUSS_CLUSTER_EXTENSION
                                             .getZooKeeperClient()
-                                            .getIndexRegistrations(path))
+                                            .getIndexRegistrations(path, descriptor.getSchema()))
                             .isEmpty();
                     assertThat(localKv).doesNotExist();
                     assertThat(localLog).doesNotExist();
@@ -151,8 +134,9 @@ class SecondaryIndexStorageITCase {
     @Test
     void testPartitionDropFiltersIndexAtTabletServer() throws Exception {
         TablePath path = newTestPath("partitioned_index");
-        createIndexedTable(path, descriptor(true));
-        long index = indexId(path);
+        TableDescriptor descriptor = descriptor(true);
+        createIndexedTable(path, descriptor);
+        long index = indexId(path, descriptor.getSchema());
         Replica replica =
                 FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(new TableBucket(index, 0));
         PartitionSpec spec = new PartitionSpec(Collections.singletonMap("pt", "p"));
@@ -169,7 +153,6 @@ class SecondaryIndexStorageITCase {
                 () ->
                         assertThat(replica.getKvTablet().lookupPhysicalKey(key).isPresent())
                                 .isFalse());
-        manager.dropDatabase(path.getDatabaseName(), false, true);
     }
 
     private static FsPath remoteIndexDir(FsPath root, TablePath path, long owner, long index) {
@@ -199,6 +182,7 @@ class SecondaryIndexStorageITCase {
 
     private static long createIndexedTable(TablePath path, TableDescriptor descriptor)
             throws Exception {
+        MetadataManager manager = FLUSS_CLUSTER_EXTENSION.getMetadataManager();
         manager.createDatabase(path.getDatabaseName(), DatabaseDescriptor.EMPTY, false);
         return manager.createTableWithIndexes(
                 path,
@@ -206,14 +190,14 @@ class SecondaryIndexStorageITCase {
                 descriptor,
                 descriptor.isPartitioned() ? null : ASSIGNMENT,
                 Collections.singletonMap(INDEX_NAME, ASSIGNMENT),
-                null,
+                ZkVersion.MATCH_ANY_VERSION.getVersion(),
                 false);
     }
 
-    private static long indexId(TablePath path) throws Exception {
+    private static long indexId(TablePath path, Schema schema) throws Exception {
         return FLUSS_CLUSTER_EXTENSION
                 .getZooKeeperClient()
-                .getIndexRegistrations(path)
+                .getIndexRegistrations(path, schema)
                 .get(INDEX_NAME)
                 .getIndexTableId();
     }

@@ -89,6 +89,7 @@ import org.apache.fluss.server.zk.data.BucketAssignment;
 import org.apache.fluss.server.zk.data.IndexRegistration;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.TableAssignment;
+import org.apache.fluss.server.zk.data.ZkVersion;
 import org.apache.fluss.testutils.DataTestUtils;
 import org.apache.fluss.testutils.common.ManuallyTriggeredScheduledExecutorService;
 import org.apache.fluss.types.DataTypes;
@@ -354,10 +355,11 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
                     descriptor,
                     null,
                     Collections.singletonMap("by_v", assignment),
-                    null,
+                    ZkVersion.MATCH_ANY_VERSION.getVersion(),
                     false);
             main = manager.getTable(path);
-            IndexRegistration reg = zkClient.getIndexRegistrations(path).get("by_v");
+            IndexRegistration reg =
+                    zkClient.getIndexRegistrations(path, main.getSchema()).get("by_v");
             index = reg.toIndexTableInfo(main, "by_v").get();
         }
         Replica replica =

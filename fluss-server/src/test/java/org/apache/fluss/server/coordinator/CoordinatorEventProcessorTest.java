@@ -242,10 +242,13 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
                 descriptor,
                 assignment,
                 Collections.singletonMap("by_value", assignment),
-                null,
+                ZkVersion.MATCH_ANY_VERSION.getVersion(),
                 false);
         long indexId =
-                zookeeperClient.getIndexRegistrations(path).get("by_value").getIndexTableId();
+                zookeeperClient
+                        .getIndexRegistrations(path, descriptor.getSchema())
+                        .get("by_value")
+                        .getIndexTableId();
         verifyTableCreated(indexId, assignment, 1, 1);
         eventProcessor.shutdown();
         String registrationPath = IndexZNode.path(path, "by_value");

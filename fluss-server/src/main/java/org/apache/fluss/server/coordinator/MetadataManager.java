@@ -70,6 +70,7 @@ import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.PartitionUtils;
 import org.apache.fluss.utils.function.RunnableWithException;
 import org.apache.fluss.utils.function.ThrowingRunnable;
+import org.apache.fluss.utils.types.Tuple2;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -531,12 +532,24 @@ public class MetadataManager {
             TableDescriptor tableToCreate,
             @Nullable TableAssignment mainTableAssignment,
             Map<String, TableAssignment> indexAssignmentsByName,
-            @Nullable Integer expectedCoordinatorEpochZkVersion,
+            int coordinatorEpochVersion,
             boolean ignoreIfExists) {
         Schema schema = tableToCreate.getSchema();
         checkArgument(
                 tableToCreate.isPartitioned() == (mainTableAssignment == null),
                 "Main table assignment must be absent for partitioned tables and present for non-partitioned tables.");
+        if (mainTableAssignment != null) {
+            validateBucketAssignment(
+                    mainTableAssignment,
+                    tableToCreate
+                            .getTableDistribution()
+                            .flatMap(TableDescriptor.TableDistribution::getBucketCount)
+                            .orElseThrow(
+                                    () ->
+                                            new IllegalArgumentException(
+                                                    "Main table bucket count is unresolved.")),
+                    "table " + tablePath);
+        }
         validateIndexAssignments(tablePath, tableToCreate, indexAssignmentsByName);
 
         try {
@@ -552,35 +565,29 @@ public class MetadataManager {
             long mainTableId = zookeeperClient.getTableIdAndIncrement();
             TableRegistration mainRegistration =
                     TableRegistration.newTable(mainTableId, remoteDataDir, tableToCreate);
-            Map<String, IndexRegistration> indexRegistrations = new HashMap<>();
-            Map<Long, TableAssignment> indexAssignments = new HashMap<>();
+            Map<String, Tuple2<IndexRegistration, TableAssignment>> indexes = new HashMap<>();
             for (Schema.Index index : schema.getIndexes()) {
                 String name = index.getIndexName();
                 long indexTableId = zookeeperClient.getTableIdAndIncrement();
-                indexRegistrations.put(
-                        name,
+                IndexRegistration registration =
                         IndexRegistration.newIndex(
-                                mainTableId, indexTableId, tableToCreate, index, remoteDataDir));
-                indexAssignments.put(indexTableId, indexAssignmentsByName.get(name));
+                                mainTableId, indexTableId, tableToCreate, index, remoteDataDir);
+                indexes.put(name, Tuple2.of(registration, indexAssignmentsByName.get(name)));
             }
-            try {
-                zookeeperClient.registerTableWithIndexes(
-                        tablePath,
-                        dbVersion,
-                        expectedCoordinatorEpochZkVersion,
-                        schema,
-                        mainRegistration,
-                        mainTableAssignment,
-                        indexRegistrations,
-                        indexAssignments,
-                        maintainsPartitionTombstone(tableToCreate.isPartitioned(), schema));
-                return mainTableId;
-            } catch (TableAlreadyExistException exists) {
-                if (ignoreIfExists) {
-                    return -1L;
-                }
-                throw exists;
+            zookeeperClient.registerTableWithIndexes(
+                    tablePath,
+                    dbVersion,
+                    coordinatorEpochVersion,
+                    schema,
+                    mainRegistration,
+                    mainTableAssignment,
+                    indexes);
+            return mainTableId;
+        } catch (TableAlreadyExistException exists) {
+            if (ignoreIfExists) {
+                return -1L;
             }
+            throw exists;
         } catch (RuntimeException failure) {
             throw failure;
         } catch (Exception failure) {
@@ -598,27 +605,27 @@ public class MetadataManager {
                 !schema.getIndexes().isEmpty(),
                 "Table %s must declare at least one index.",
                 tablePath);
-        Map<String, Integer> indexBucketCounts = new HashMap<>();
+        checkArgument(
+                indexAssignmentsByName.size() == schema.getIndexes().size(),
+                "Index assignments must match the declared indexes.");
         for (Schema.Index index : schema.getIndexes()) {
-            indexBucketCounts.put(
-                    index.getIndexName(),
-                    IndexRegistration.resolveBucketCount(tableToCreate, index));
+            String name = index.getIndexName();
+            validateBucketAssignment(
+                    indexAssignmentsByName.get(name),
+                    IndexRegistration.resolveBucketCount(tableToCreate, index),
+                    "index " + name);
         }
-        if (!indexBucketCounts.keySet().equals(indexAssignmentsByName.keySet())) {
-            throw new IllegalArgumentException(
-                    "Index assignments must match the declared indexes.");
-        }
-        indexBucketCounts.forEach(
-                (name, bucketCount) -> {
-                    TableAssignment assignment = indexAssignmentsByName.get(name);
-                    if (assignment == null
-                            || assignment.getBuckets().size() != bucketCount
-                            || assignment.getBuckets().stream()
-                                    .anyMatch(bucket -> bucket < 0 || bucket >= bucketCount)) {
-                        throw new IllegalArgumentException(
-                                "Invalid bucket assignment for index " + name + ".");
-                    }
-                });
+    }
+
+    private static void validateBucketAssignment(
+            @Nullable TableAssignment assignment, int expectedBucketCount, String target) {
+        checkArgument(
+                assignment != null
+                        && assignment.getBuckets().size() == expectedBucketCount
+                        && assignment.getBuckets().stream()
+                                .allMatch(bucket -> bucket >= 0 && bucket < expectedBucketCount),
+                "Invalid bucket assignment for %s.",
+                target);
     }
 
     public void alterTableSchema(
@@ -1302,17 +1309,27 @@ public class MetadataManager {
         if (mainTable.getTableId() == physicalTableId) {
             return mainTable;
         }
-        for (Map.Entry<String, IndexRegistration> entry :
+        Schema schema = mainTable.getSchema();
+        Map<String, IndexRegistration> registrations =
                 uncheck(
-                                () -> client.getIndexRegistrations(tablePath),
-                                "Failed to read indexes for " + tablePath)
-                        .entrySet()) {
+                        () -> client.getIndexRegistrations(tablePath, schema),
+                        "Failed to read indexes for " + tablePath);
+        for (Map.Entry<String, IndexRegistration> entry : registrations.entrySet()) {
             if (entry.getValue().getIndexTableId() == physicalTableId) {
                 Optional<IndexTableInfo> index =
                         entry.getValue().toIndexTableInfo(mainTable, entry.getKey());
                 if (index.isPresent()) {
                     return index.get();
                 }
+            }
+        }
+        for (Schema.Index index : schema.getIndexes()) {
+            if (!registrations.containsKey(index.getIndexName())) {
+                throw new IllegalStateException(
+                        "Missing index registration for "
+                                + tablePath
+                                + ": "
+                                + index.getIndexName());
             }
         }
         throw new TableNotExistException(

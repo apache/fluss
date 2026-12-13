@@ -262,7 +262,9 @@ public class TableChangeWatcher {
             creates.add(new CreateTableEvent(tableInfo, assignment));
             try {
                 for (Map.Entry<String, IndexRegistration> entry :
-                        zooKeeperClient.getIndexRegistrations(tablePath).entrySet()) {
+                        zooKeeperClient
+                                .getIndexRegistrations(tablePath, tableInfo.getSchema())
+                                .entrySet()) {
                     Optional<IndexTableInfo> index =
                             entry.getValue().toIndexTableInfo(tableInfo, entry.getKey());
                     if (index.isPresent()) {

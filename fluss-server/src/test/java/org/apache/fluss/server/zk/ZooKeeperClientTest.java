@@ -26,6 +26,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.CoordinatorEpochFencedException;
 import org.apache.fluss.exception.DatabaseNotExistException;
+import org.apache.fluss.exception.InvalidUpdateVersionException;
 import org.apache.fluss.exception.TableAlreadyExistException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.DatabaseDescriptor;
@@ -157,10 +158,10 @@ class ZooKeeperClientTest {
         TableRegistration main = TableRegistration.newTable(42, remoteDataDir, descriptor);
         IndexRegistration index =
                 new IndexRegistration(42, 43, 1, Collections.emptyMap(), remoteDataDir);
-        Map<String, IndexRegistration> indexes = Collections.singletonMap("idx_value", index);
         TableAssignment assignment =
                 TableAssignment.builder().add(0, BucketAssignment.of(0)).build();
-        Map<Long, TableAssignment> assignments = Collections.singletonMap(43L, assignment);
+        Map<String, Tuple2<IndexRegistration, TableAssignment>> indexes =
+                Collections.singletonMap("idx_value", Tuple2.of(index, assignment));
         RegisterIndexedTable register =
                 (databaseVersion, coordinatorEpoch) ->
                         zookeeperClient.registerTableWithIndexes(
@@ -170,13 +171,22 @@ class ZooKeeperClientTest {
                                 schema,
                                 main,
                                 null,
-                                indexes,
-                                assignments,
-                                true);
+                                indexes);
         CuratorFramework curator = zookeeperClient.getCuratorClient();
         String tableZNode = TableZNode.path(path);
 
         assertThatThrownBy(() -> register.run(staleDbVersion, epoch))
+                .isInstanceOf(InvalidUpdateVersionException.class);
+        assertThatThrownBy(
+                        () ->
+                                zookeeperClient.registerTableWithIndexes(
+                                        TablePath.of("missing_db", "indexed"),
+                                        dbVersion,
+                                        epoch,
+                                        schema,
+                                        main,
+                                        null,
+                                        indexes))
                 .isInstanceOf(DatabaseNotExistException.class);
         assertThatThrownBy(() -> register.run(dbVersion, staleEpoch))
                 .isInstanceOf(CoordinatorEpochFencedException.class);
@@ -191,7 +201,8 @@ class ZooKeeperClientTest {
 
         register.run(dbVersion, epoch);
         assertThat(zookeeperClient.getSchemaById(path, 1)).isPresent();
-        assertThat(zookeeperClient.getIndexRegistrations(path)).containsEntry("idx_value", index);
+        assertThat(zookeeperClient.getIndexRegistrations(path, schema))
+                .containsEntry("idx_value", index);
         assertThat(zookeeperClient.getTableAssignment(43)).contains(assignment);
         assertThat(zookeeperClient.getPartitionTombstones(Collections.singletonMap(42L, path)))
                 .containsEntry(42L, PartitionTombstone.EMPTY);

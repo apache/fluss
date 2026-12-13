@@ -43,6 +43,7 @@ import org.apache.fluss.server.zk.data.ZkData.IndexZNode;
 import org.apache.fluss.server.zk.data.ZkData.PartitionIdsZNode;
 import org.apache.fluss.server.zk.data.ZkData.PartitionTombstoneZNode;
 import org.apache.fluss.server.zk.data.ZkVersion;
+import org.apache.fluss.shaded.zookeeper3.org.apache.zookeeper.KeeperException;
 import org.apache.fluss.testutils.common.AllCallbackWrapper;
 import org.apache.fluss.testutils.common.CheckedThread;
 import org.apache.fluss.testutils.common.OneShotLatch;
@@ -181,11 +182,18 @@ class MetadataManagerTest {
                         .add(3, BucketAssignment.of(0))
                         .build());
         metadataManager.createTableWithIndexes(
-                path, remoteDataDir, descriptor, null, assignments, null, false);
+                path,
+                remoteDataDir,
+                descriptor,
+                null,
+                assignments,
+                ZkVersion.MATCH_ANY_VERSION.getVersion(),
+                false);
         metadataManager.alterBucketCount(
                 path, 8, false, null, ZkVersion.MATCH_ANY_VERSION.getVersion());
         assertThat(metadataManager.getTable(path).getNumBuckets()).isEqualTo(8);
-        Map<String, IndexRegistration> indexes = zookeeperClient.getIndexRegistrations(path);
+        Map<String, IndexRegistration> indexes =
+                zookeeperClient.getIndexRegistrations(path, schema);
         assertThat(
                         metadataManager
                                 .resolvePhysicalTableInfo(
@@ -200,9 +208,7 @@ class MetadataManagerTest {
                 .isEqualTo(4);
     }
 
-    @Test
-    void testResolvePhysicalIndexChecksMainTableGeneration() throws Exception {
-        TablePath path = TablePath.of(TABLE_PATH.getDatabaseName(), "indexed");
+    private static TableDescriptor indexedDescriptor() {
         Schema schema =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
@@ -210,12 +216,64 @@ class MetadataManagerTest {
                         .primaryKey("id")
                         .index("idx_value", "value")
                         .build();
-        TableDescriptor descriptor =
-                TableDescriptor.builder()
-                        .schema(schema)
-                        .distributedBy(1)
-                        .build()
-                        .withReplicationFactor(1);
+        return TableDescriptor.builder()
+                .schema(schema)
+                .distributedBy(1)
+                .build()
+                .withReplicationFactor(1);
+    }
+
+    @Test
+    void testIncompleteMainTableAssignmentIsRejected() {
+        TablePath path = TablePath.of(TABLE_PATH.getDatabaseName(), "incomplete_assignment");
+        TableAssignment assignment =
+                TableAssignment.builder().add(0, BucketAssignment.of(0)).build();
+        TableAssignment indexAssignment =
+                TableAssignment.builder()
+                        .add(0, BucketAssignment.of(0))
+                        .add(1, BucketAssignment.of(0))
+                        .add(2, BucketAssignment.of(0))
+                        .build();
+        assertThatThrownBy(
+                        () ->
+                                metadataManager.createTableWithIndexes(
+                                        path,
+                                        remoteDataDir,
+                                        indexedDescriptor().withBucketCount(3),
+                                        assignment,
+                                        Collections.singletonMap("idx_value", indexAssignment),
+                                        ZkVersion.MATCH_ANY_VERSION.getVersion(),
+                                        false))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid bucket assignment for table");
+    }
+
+    @Test
+    void testIgnoreIfExistsDoesNotSkipUninitializedTable() throws Exception {
+        TablePath path = TablePath.of(TABLE_PATH.getDatabaseName(), "uninitialized");
+        TableDescriptor descriptor = indexedDescriptor();
+        zookeeperClient.registerFirstSchema(path, descriptor.getSchema());
+        assertThat(zookeeperClient.tableExist(path)).isFalse();
+        TableAssignment assignment =
+                TableAssignment.builder().add(0, BucketAssignment.of(0)).build();
+        assertThatThrownBy(
+                        () ->
+                                metadataManager.createTableWithIndexes(
+                                        path,
+                                        remoteDataDir,
+                                        descriptor,
+                                        assignment,
+                                        Collections.singletonMap("idx_value", assignment),
+                                        ZkVersion.MATCH_ANY_VERSION.getVersion(),
+                                        true))
+                .isInstanceOf(FlussRuntimeException.class)
+                .hasCauseInstanceOf(KeeperException.NodeExistsException.class);
+    }
+
+    @Test
+    void testResolvePhysicalIndexChecksMainTableGeneration() throws Exception {
+        TablePath path = TablePath.of(TABLE_PATH.getDatabaseName(), "indexed");
+        TableDescriptor descriptor = indexedDescriptor();
         TableAssignment assignment =
                 TableAssignment.builder().add(0, BucketAssignment.of(0)).build();
         long mainId =
@@ -225,9 +283,12 @@ class MetadataManagerTest {
                         descriptor,
                         assignment,
                         Collections.singletonMap("idx_value", assignment),
-                        null,
+                        ZkVersion.MATCH_ANY_VERSION.getVersion(),
                         false);
-        IndexRegistration index = zookeeperClient.getIndexRegistrations(path).get("idx_value");
+        IndexRegistration index =
+                zookeeperClient
+                        .getIndexRegistrations(path, descriptor.getSchema())
+                        .get("idx_value");
         long indexId = index.getIndexTableId();
         assertThat(metadataManager.resolvePhysicalTableInfo(path, mainId).isIndexTable()).isFalse();
         IndexTableInfo indexInfo =

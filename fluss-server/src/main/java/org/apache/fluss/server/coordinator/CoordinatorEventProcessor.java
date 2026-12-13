@@ -785,13 +785,12 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
             }
         }
         Map<TablePath, TableInfo> tablePath2TableInfoMap = metadataManager.getTables(tablePathSet);
-        List<TablePath> indexedTablePaths =
+        Map<TablePath, Schema> indexedTableSchemas =
                 tablePath2TableInfoMap.values().stream()
                         .filter(info -> !info.getSchema().getIndexes().isEmpty())
-                        .map(TableInfo::getTablePath)
-                        .collect(Collectors.toList());
+                        .collect(Collectors.toMap(TableInfo::getTablePath, TableInfo::getSchema));
         Map<TablePath, Map<String, IndexRegistration>> registrations =
-                zooKeeperClient.getIndexRegistrationsForTables(indexedTablePaths);
+                zooKeeperClient.getIndexRegistrationsForTables(indexedTableSchemas);
         List<TablePath> partitionedTablePathList =
                 tablePath2TableInfoMap.entrySet().stream()
                         .filter(entry -> entry.getValue().isPartitioned())
