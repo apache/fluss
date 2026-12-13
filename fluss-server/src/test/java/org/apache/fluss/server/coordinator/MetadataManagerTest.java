@@ -468,9 +468,17 @@ class MetadataManagerTest {
 
     private TableInfo createIndexedTableWithPartition() {
         metadataManager.dropTable(TABLE_PATH, false);
+        TableAssignment indexAssignment =
+                TableAssignment.builder().add(0, BucketAssignment.of(0)).build();
         long indexedTableId =
-                metadataManager.createTable(
-                        TABLE_PATH, remoteDataDir, indexedPartitionedTable("dt"), null, false);
+                metadataManager.createTableWithIndexes(
+                        TABLE_PATH,
+                        remoteDataDir,
+                        indexedPartitionedTable("dt"),
+                        null,
+                        Collections.singletonMap("by_id", indexAssignment),
+                        ZkVersion.MATCH_ANY_VERSION.getVersion(),
+                        false);
         createPartition(metadataManager, indexedTableId, "p1", false);
         return metadataManager.getTable(TABLE_PATH);
     }

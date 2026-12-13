@@ -1303,7 +1303,15 @@ class BulkLoadBucketCommitTest {
     private CoordinatorEventManager startPublicationProcessor(
             ZooKeeperClient publisher, ExecutorService io) throws Exception {
         CoordinatorContext context = new CoordinatorContext(client.getCurrentEpoch());
-        context.registerTable(cluster.waitAndGetLeaderReplica(bucket).getTableInfo());
+        context.registerTable(
+                TableInfo.of(
+                        TABLE,
+                        bucket.getTableId(),
+                        1,
+                        DATA1_TABLE_DESCRIPTOR_PK.withBucketCount(1),
+                        remoteDataDir,
+                        0,
+                        0));
         context.putBucketLeaderAndIsr(bucket, client.getLeaderAndIsr(bucket).get());
         Configuration conf =
                 new Configuration()
