@@ -66,7 +66,7 @@ public class RemoteStorageCleaner {
                             tableId));
             return;
         }
-        if (tableInfo.hasPrimaryKey()) {
+        if (tableInfo.hasKvState()) {
             FsPath remoteKvDir = FlussPaths.remoteKvDir(remoteDataDir);
             asyncDeleteDir(FlussPaths.remoteTableDir(remoteKvDir, tablePath, tableId));
         }

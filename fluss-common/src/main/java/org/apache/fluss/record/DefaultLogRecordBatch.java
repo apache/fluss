@@ -17,11 +17,14 @@
 
 package org.apache.fluss.record;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.exception.CorruptMessageException;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.LogFormat;
+import org.apache.fluss.record.bytesview.MemorySegmentBytesView;
+import org.apache.fluss.record.bytesview.MultiBytesView;
 import org.apache.fluss.row.ProjectedRow;
 import org.apache.fluss.row.arrow.ArrowReader;
 import org.apache.fluss.row.columnar.ColumnarRow;
@@ -38,6 +41,8 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.nio.ByteBuffer;
+import java.util.Arrays;
+import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 
@@ -304,6 +309,67 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
         }
     }
 
+    /** Adds change types to an append-only Arrow batch, dropping its original statistics. */
+    @Internal
+    public MultiBytesView withChangeTypeVector(byte[] changeTypes) {
+        checkArgument(isAppendOnly(), "Expected an append-only Arrow batch");
+        int headerSize = recordBatchHeaderSize(magic);
+        int recordCount = getRecordCount();
+        checkArgument(recordCount > 0, "Expected a non-empty Arrow batch");
+        checkArgument(
+                lastOffsetDelta() == recordCount - 1,
+                "Expected dense offset delta matching record count");
+        checkArgument(
+                changeTypes != null && changeTypes.length == recordCount,
+                "Expected one change-type entry per record");
+        int oldRecordsOffset = recordsDataOffset();
+        checkArgument(
+                oldRecordsOffset >= headerSize && oldRecordsOffset <= sizeInBytes(),
+                "Invalid records data offset");
+        int arrowPayloadLength = sizeInBytes() - oldRecordsOffset;
+        long newSize = (long) headerSize + changeTypes.length + arrowPayloadLength;
+        checkArgument(newSize <= Integer.MAX_VALUE, "Record batch is too large");
+        byte[] prefix = new byte[headerSize + changeTypes.length];
+        segment.get(position, prefix, 0, headerSize);
+        MemorySegment header = MemorySegment.wrap(prefix);
+        header.put(attributeOffset(magic), (byte) (attributes() & ~APPEND_ONLY_FLAG_MASK));
+        if (magic >= LOG_MAGIC_VALUE_V1) {
+            header.putInt(statisticsLengthOffset(magic), 0);
+        }
+        System.arraycopy(changeTypes, 0, prefix, headerSize, changeTypes.length);
+        header.putInt(LENGTH_OFFSET, (int) newSize - LOG_OVERHEAD);
+        List<MemorySegmentBytesView> segments =
+                Arrays.asList(
+                        new MemorySegmentBytesView(header, 0, prefix.length),
+                        new MemorySegmentBytesView(
+                                segment, position + oldRecordsOffset, arrowPayloadLength));
+        header.putInt(crcOffset(magic), (int) Crc32C.compute(segments, schemaIdOffset(magic)));
+        return MultiBytesView.builder().addMemorySegmentByteViewList(segments).build();
+    }
+
+    /** Creates a header-only batch that preserves writer state and occupies one log offset. */
+    @Internal
+    public MemoryLogRecords toEmptyRecordBatch() {
+        int headerSize = recordBatchHeaderSize(magic);
+        byte[] bytes = new byte[headerSize];
+        segment.get(position, bytes, 0, headerSize);
+        MemorySegment header = MemorySegment.wrap(bytes);
+        header.putLong(BASE_OFFSET_OFFSET, 0L);
+        header.putLong(COMMIT_TIMESTAMP_OFFSET, 0L);
+        header.put(attributeOffset(magic), (byte) 0);
+        header.putInt(lastOffsetDeltaOffset(magic), 0);
+        header.putInt(recordsCountOffset(magic), 0);
+        if (magic >= LOG_MAGIC_VALUE_V1) {
+            header.putInt(statisticsLengthOffset(magic), 0);
+        }
+        header.putInt(LENGTH_OFFSET, bytes.length - LOG_OVERHEAD);
+        int schemaOffset = schemaIdOffset(magic);
+        header.putInt(
+                crcOffset(magic),
+                (int) Crc32C.compute(bytes, schemaOffset, bytes.length - schemaOffset));
+        return MemoryLogRecords.pointToBytes(bytes);
+    }
+
     @Override
     public boolean equals(Object o) {
         if (this == o) {
@@ -412,9 +478,11 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
             int changeTypeOffset = position + recordsDataOffset;
             ChangeTypeVector changeTypeVector =
                     new ChangeTypeVector(segment, changeTypeOffset, getRecordCount());
-            int arrowOffset = changeTypeOffset + changeTypeVector.sizeInBytes();
-            int arrowLength = sizeInBytes() - recordsDataOffset - changeTypeVector.sizeInBytes();
-            ArrowReader reader = plan.load(segment, arrowOffset, arrowLength);
+            ArrowReader reader =
+                    plan.load(
+                            segment,
+                            changeTypeOffset + changeTypeVector.sizeInBytes(),
+                            sizeInBytes() - recordsDataOffset - changeTypeVector.sizeInBytes());
             return columnRecordIterator(plan, reader, changeTypeVector);
         }
     }
@@ -426,54 +494,66 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
             plan.clear();
             throw new IllegalArgumentException(ARROW_ROW_COUNT_MISMATCH);
         }
-        return new ArrowLogRecordIterator(plan, reader, commitTimestamp(), plan.createOutputRow()) {
-            @Override
-            protected ChangeType getChangeType(int rowId) {
-                return changeTypes == null
-                        ? ChangeType.APPEND_ONLY
-                        : changeTypes.getChangeType(rowId);
-            }
-        };
+        return new ArrowLogRecordIterator(
+                plan, reader, commitTimestamp(), plan.createOutputRow(), changeTypes);
     }
 
-    boolean isAppendOnly() {
+    /** Returns whether the batch uses append-only encoding. */
+    @Internal
+    public boolean isAppendOnly() {
         return (attributes() & APPEND_ONLY_FLAG_MASK) > 0;
     }
 
     /** The basic implementation for Arrow log record iterator. */
-    private abstract class ArrowLogRecordIterator extends LogRecordIterator {
+    private final class ArrowLogRecordIterator extends LogRecordIterator {
         private final ArrowReadPlan plan;
         private final ArrowReader reader;
         private final long timestamp;
         private int rowId = 0;
         @Nullable private final ProjectedRow outputProjection;
+        @Nullable private final ChangeTypeVector changeTypes;
 
         private ArrowLogRecordIterator(
                 ArrowReadPlan plan,
                 ArrowReader reader,
                 long timestamp,
-                @Nullable ProjectedRow outputProjection) {
+                @Nullable ProjectedRow outputProjection,
+                @Nullable ChangeTypeVector changeTypes) {
             this.plan = plan;
             this.reader = reader;
             this.timestamp = timestamp;
             this.outputProjection = outputProjection;
+            this.changeTypes = changeTypes;
         }
 
-        protected abstract ChangeType getChangeType(int rowId);
+        private void advanceToNextValidRow() {
+            while (rowId < reader.getRowCount()
+                    && changeTypes != null
+                    && changeTypes.isSkipped(rowId)) {
+                rowId++;
+            }
+        }
 
         @Override
         public boolean hasNext() {
+            advanceToNextValidRow();
             return rowId < reader.getRowCount();
         }
 
         @Override
         protected LogRecord readNext(long baseOffset) {
+            advanceToNextValidRow();
+            if (rowId >= reader.getRowCount()) {
+                throw new NoSuchElementException();
+            }
             ColumnarRow originalRow = reader.read(rowId);
             LogRecord record =
                     new GenericRecord(
                             baseOffset + rowId,
                             timestamp,
-                            getChangeType(rowId),
+                            changeTypes == null
+                                    ? ChangeType.APPEND_ONLY
+                                    : changeTypes.getChangeType(rowId),
                             outputProjection == null
                                     ? originalRow
                                     : outputProjection.replaceRow(originalRow));

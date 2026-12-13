@@ -224,6 +224,7 @@ import org.apache.fluss.server.metadata.CoordinatorMetadataProvider;
 import org.apache.fluss.server.metadata.ServerInfo;
 import org.apache.fluss.server.metadata.SystemTables;
 import org.apache.fluss.server.utils.ServerRpcMessageUtils;
+import org.apache.fluss.server.utils.TableDescriptorValidation;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.ZooKeeperClient.TableBucketAndManifest;
 import org.apache.fluss.server.zk.data.BucketAssignment;
@@ -1100,7 +1101,7 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
     }
 
     private long getNewKvLeaderReplicaCount(TableDescriptor tableDescriptor) {
-        if (!tableDescriptor.hasPrimaryKey()) {
+        if (!(tableDescriptor.hasPrimaryKey() || tableDescriptor.hasDedupKeys())) {
             return 0;
         }
         long count = 0;
@@ -1354,14 +1355,18 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         // consumer-offset table must retain standard Fluss KV bucketing so that
         // ConsumerGroupManager
         // owner routing remains consistent with the bucket assignment of offset records.
+        boolean dataLakeEnabled = isDataLakeEnabled(newDescriptor);
         if (dataLakeFormat != null
                 && !SystemTables.isSystemTable(tablePath)
+                && (!newDescriptor.hasDedupKeys()
+                        || dataLakeEnabled
+                        || TableDescriptorValidation.isDedupLakeFormatCompatible(
+                                newDescriptor, dataLakeFormat))
                 && !properties.containsKey(ConfigOptions.TABLE_DATALAKE_FORMAT.key())) {
             newDescriptor = newDescriptor.withDataLakeFormat(dataLakeFormat);
         }
 
         // lake table can only be enabled when the cluster configures datalake format
-        boolean dataLakeEnabled = isDataLakeEnabled(tableDescriptor);
         if (dataLakeEnabled && !clusterDataLakeTableEnabled) {
             throw new InvalidTableException(
                     String.format(
@@ -1386,12 +1391,16 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
             }
         }
 
-        if (newDescriptor.hasPrimaryKey()) {
+        if (newDescriptor.hasPrimaryKey()
+                || (newDescriptor.hasDedupKeys()
+                        && newDescriptor
+                                .getProperties()
+                                .containsKey(ConfigOptions.TABLE_DEDUP_TTL.key()))) {
             Map<String, String> newProperties = new HashMap<>(newDescriptor.getProperties());
             Configuration newTableConf = Configuration.fromMap(newProperties);
             Integer formatVersion = newTableConf.get(ConfigOptions.TABLE_KV_FORMAT_VERSION);
             // The option has no default so that its absence continues to identify legacy tables.
-            if (formatVersion == null) {
+            if (newDescriptor.hasPrimaryKey() && formatVersion == null) {
                 newProperties.put(
                         ConfigOptions.TABLE_KV_FORMAT_VERSION.key(),
                         String.valueOf(CURRENT_KV_FORMAT_VERSION));
@@ -1399,7 +1408,7 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
 
             // row TTL tags each value with its timestamp, deletion vectors with its log offset
             int layoutVersion =
-                    newTableConf.getOptional(ConfigOptions.TABLE_KV_TTL).isPresent()
+                    new TableConfig(newTableConf).getKvTTL().isPresent()
                                     || newTableConf.get(
                                             ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED)
                             ? KvValueLayout.TAGGED.version()
@@ -1472,7 +1481,7 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
             throw e;
         }
 
-        long newKvLeaderReplicaCount = tableInfo.hasPrimaryKey() ? tableInfo.getNumBuckets() : 0;
+        long newKvLeaderReplicaCount = tableInfo.hasKvState() ? tableInfo.getNumBuckets() : 0;
         replicaCapacityController.checkCanCreateKvLeaderReplicas(newKvLeaderReplicaCount);
 
         // third, generate the PartitionAssignment.

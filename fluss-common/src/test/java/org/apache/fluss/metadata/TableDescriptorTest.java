@@ -19,7 +19,9 @@ package org.apache.fluss.metadata;
 
 import org.apache.fluss.config.ConfigBuilder;
 import org.apache.fluss.config.ConfigOption;
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.types.DataTypes;
+import org.apache.fluss.utils.InstantiationUtils;
 
 import org.junit.jupiter.api.Test;
 
@@ -428,5 +430,102 @@ class TableDescriptorTest {
         AggFunctions.of(AggFunctionType.HLL_SKETCH, params).validateDataType(DataTypes.BYTES());
         AggFunctions.of(AggFunctionType.KLL_DOUBLE_SKETCH, params)
                 .validateDataType(DataTypes.BYTES());
+    }
+
+    @Test
+    void testDescriptorRoundTripPreservesDedupKeysWithoutPrimaryKey() throws Exception {
+        TableDescriptor descriptor = dedupTable("tenant, id").build();
+        TableDescriptor restored = TableDescriptor.fromJsonBytes(descriptor.toJsonBytes());
+
+        assertThat(restored).isEqualTo(descriptor);
+        TableDescriptor serialized =
+                InstantiationUtils.deserializeObject(
+                        InstantiationUtils.serializeObject(descriptor),
+                        getClass().getClassLoader());
+        assertThat(serialized).isEqualTo(descriptor);
+        assertThat(serialized.getDedupKeys()).containsExactly("tenant", "id");
+        assertThat(restored.hasPrimaryKey()).isFalse();
+        assertThat(restored.hasDedupKeys()).isTrue();
+        assertThat(restored.getDedupKeys()).containsExactly("tenant", "id");
+        assertThat(restored.getSchema().getColumn("id").getDataType().isNullable()).isFalse();
+        assertThat(restored.getSchema().getColumn("tenant").getDataType().isNullable()).isFalse();
+    }
+
+    @Test
+    void testRejectsInvalidDedupKeys() {
+        assertThatThrownBy(() -> dedupTable("payload").build())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Deduplication key column 'payload' must be NOT NULL.");
+        assertThatThrownBy(() -> dedupTable("missing").build())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("missing");
+        assertThatThrownBy(
+                        () ->
+                                TableDescriptor.builder()
+                                        .schema(schemaBuilder().primaryKey("tenant").build())
+                                        .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
+                                        .build())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("cannot be combined");
+    }
+
+    @Test
+    void testDefaultRoutingUsesNonPartitionDedupColumns() {
+        TableDescriptor descriptor =
+                dedupTable("dt, tenant, id").partitionedBy("dt").distributedBy(8).build();
+
+        assertThat(descriptor.hasPrimaryKey()).isFalse();
+        assertThat(descriptor.isDefaultBucketKey()).isTrue();
+        assertThat(descriptor.getBucketKeys()).containsExactly("tenant", "id");
+        TableInfo tableInfo =
+                TableInfo.of(TablePath.of("db", "events"), 1L, 1, descriptor, null, 0L, 0L);
+        assertThat(tableInfo.hasPrimaryKey()).isFalse();
+        assertThat(tableInfo.hasDedupKeys()).isTrue();
+        assertThat(tableInfo.isDefaultBucketKey()).isTrue();
+        assertThat(tableInfo.getDedupKeys()).containsExactly("dt", "tenant", "id");
+        assertThat(tableInfo.getPhysicalDedupKeys()).containsExactly("tenant", "id");
+    }
+
+    @Test
+    void testAllowsBucketKeySubsetButRejectsUnrelatedRouting() {
+        assertThat(
+                        dedupTable("dt, tenant, id")
+                                .partitionedBy("dt")
+                                .distributedBy(8, "tenant")
+                                .build()
+                                .getBucketKeys())
+                .containsExactly("tenant");
+        assertThatThrownBy(
+                        () ->
+                                dedupTable("dt, tenant, id")
+                                        .partitionedBy("dt")
+                                        .distributedBy(8, "payload")
+                                        .build())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("deduplication");
+    }
+
+    @Test
+    void testPartitionColumnsMustBelongToDedupKey() {
+        assertThatThrownBy(() -> dedupTable("id").partitionedBy("dt").build())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Partition");
+        assertThatThrownBy(() -> dedupTable("dt").partitionedBy("dt").build())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("non-partition");
+    }
+
+    private static TableDescriptor.Builder dedupTable(String keys) {
+        return TableDescriptor.builder()
+                .schema(schemaBuilder().build())
+                .property(ConfigOptions.TABLE_DEDUP_KEYS, keys);
+    }
+
+    private static Schema.Builder schemaBuilder() {
+        return Schema.newBuilder()
+                .column("dt", DataTypes.STRING().copy(false))
+                .column("tenant", DataTypes.STRING().copy(false))
+                .column("id", DataTypes.BIGINT().copy(false))
+                .column("payload", DataTypes.STRING());
     }
 }

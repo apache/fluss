@@ -239,6 +239,10 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
                 toFlussClientConfig(resolvedCatalogTable.getOptions(), context.getConfiguration());
         boolean enableRetract = tableOptions.get(FlinkConnectorOptions.SINK_ENABLE_RETRACT);
         boolean sinkIgnoreDelete = tableOptions.get(FlinkConnectorOptions.SINK_IGNORE_DELETE);
+        if (toFlussTableConfig(tableOptions).hasDedupKeys() && sinkIgnoreDelete) {
+            throw new ValidationException(
+                    "Deduplicating log tables require insert-only input; sink.ignore-delete is unsupported.");
+        }
         MergeEngineType mergeEngineType =
                 tableOptions.get(toFlinkOption(ConfigOptions.TABLE_MERGE_ENGINE));
 

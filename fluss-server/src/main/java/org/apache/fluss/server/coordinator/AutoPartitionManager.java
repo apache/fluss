@@ -520,7 +520,7 @@ public class AutoPartitionManager implements AutoCloseable {
         int replicaFactor = tableInfo.getTableConfig().getReplicationFactor();
         TabletServerInfo[] servers = metadataCache.getLiveServers();
         String partitionName = partition.getPartitionName();
-        long newKvLeaderReplicaCount = tableInfo.hasPrimaryKey() ? bucketCount : 0;
+        long newKvLeaderReplicaCount = tableInfo.hasKvState() ? bucketCount : 0;
         try {
             if (!HISTORICAL_PARTITION_VALUE.equals(partitionName)) {
                 validatePartitionValueTypes(tableInfo, partition);

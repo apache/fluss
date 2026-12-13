@@ -322,6 +322,7 @@ public final class TabletService extends RpcServiceBase
                     request.getAcks(),
                     produceLogData,
                     userContext,
+                    currentSession().getApiVersion(),
                     responseCallback);
         } else {
             Map<TableBucket, MemoryLogRecords> recordsByBucket = new HashMap<>();
@@ -333,6 +334,7 @@ public final class TabletService extends RpcServiceBase
                     request.getAcks(),
                     recordsByBucket,
                     userContext,
+                    currentSession().getApiVersion(),
                     responseCallback);
         }
         return response;
@@ -414,6 +416,7 @@ public final class TabletService extends RpcServiceBase
                 fetchParams,
                 interesting,
                 new UserContext(currentSession().getPrincipal()),
+                currentSession().getApiVersion(),
                 fetchResponseMap ->
                         response.complete(
                                 makeFetchLogResponse(fetchResponseMap, errorResponseMap)));
@@ -640,7 +643,14 @@ public final class TabletService extends RpcServiceBase
                         request.hasPartitionId() ? request.getPartitionId() : null,
                         request.getBucketId()),
                 request.getLimit(),
-                value -> response.complete(makeLimitScanResponse(value)));
+                value -> {
+                    if (value.failed()
+                            && value.getError().error() == Errors.INVALID_TABLE_EXCEPTION) {
+                        response.completeExceptionally(value.getError().exception());
+                    } else {
+                        response.complete(makeLimitScanResponse(value));
+                    }
+                });
         return response;
     }
 

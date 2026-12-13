@@ -37,7 +37,9 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.metrics.Counter;
 import org.apache.fluss.record.ChangeType;
+import org.apache.fluss.record.DefaultLogRecordBatch;
 import org.apache.fluss.record.KvRecordBatch;
+import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.arrow.ArrowWriterPool;
 import org.apache.fluss.row.encode.KeyExcludedValueCodec;
@@ -174,7 +176,8 @@ public final class KvTablet {
     private final RocksDBKv rocksDBKv;
     private final KvPreWriteBuffer kvPreWriteBuffer;
     private final KvStateAccessor kvStateAccessor;
-    private final KvWriteProcessor kvWriteProcessor;
+    @Nullable private final KvWriteProcessor kvWriteProcessor;
+    @Nullable private final KvDedupWriteProcessor dedupWriteProcessor;
     private final TabletServerMetricGroup serverMetricGroup;
     private final KvFlushScheduler kvFlushScheduler;
     private final boolean closeFlushScheduler;
@@ -256,7 +259,8 @@ public final class KvTablet {
             boolean skipUnchangedUpsert,
             @Nullable KeyExcludedValueCodec projectedValueCodec,
             @Nullable KvVisibilityFilter visibilityFilter,
-            @Nullable DeletionVectorManager deletionVectorManager) {
+            @Nullable DeletionVectorManager deletionVectorManager,
+            boolean dedup) {
         this.keyLayout = keyLayout;
         this.physicalPath = physicalPath;
         this.tableBucket = tableBucket;
@@ -309,26 +313,38 @@ public final class KvTablet {
         this.rowTtlTimestampProvider = rowTtlTimestampProvider;
         this.rowTtlEnabled = rowTtlEnabled;
         this.kvWriteProcessor =
-                new KvWriteProcessor(
-                        tableBucket,
-                        logTablet,
-                        new ArrowWriterPool(arrowBufferAllocator),
-                        memorySegmentPool,
-                        kvFormat,
-                        rowMerger,
-                        arrowCompressionInfo,
-                        schemaGetter,
-                        changelogImage,
-                        autoIncrementManager,
-                        stateValueEncoder,
-                        historicalLocalValueDecoder,
-                        localValueDecoder,
-                        rowTtlTimestampProvider,
-                        clock,
-                        skipUnchangedUpsert,
-                        keyLayout,
-                        kvValueLayout,
-                        deletionVectorManager != null);
+                dedup
+                        ? null
+                        : new KvWriteProcessor(
+                                tableBucket,
+                                logTablet,
+                                new ArrowWriterPool(arrowBufferAllocator),
+                                memorySegmentPool,
+                                kvFormat,
+                                rowMerger,
+                                arrowCompressionInfo,
+                                schemaGetter,
+                                changelogImage,
+                                autoIncrementManager,
+                                stateValueEncoder,
+                                historicalLocalValueDecoder,
+                                localValueDecoder,
+                                rowTtlTimestampProvider,
+                                clock,
+                                skipUnchangedUpsert,
+                                keyLayout,
+                                kvValueLayout,
+                                deletionVectorManager != null);
+        this.dedupWriteProcessor =
+                dedup
+                        ? new KvDedupWriteProcessor(
+                                tableBucket,
+                                logTablet,
+                                schemaGetter,
+                                kvValueLayout,
+                                clock,
+                                arrowBufferAllocator)
+                        : null;
         this.rocksDBStatistics = rocksDBStatistics;
         this.deletionVectorManager = deletionVectorManager;
         this.autoIncrementManager = autoIncrementManager;
@@ -337,7 +353,10 @@ public final class KvTablet {
         // Historical state only contains the WAL tail that has not been tiered to lake, so it
         // cannot maintain a table-level row count.
         this.rowCount =
-                historicalPartition || changelogImage == ChangelogImage.WAL || rowTtlEnabled
+                dedup
+                                || historicalPartition
+                                || changelogImage == ChangelogImage.WAL
+                                || rowTtlEnabled
                         ? ROW_COUNT_DISABLED
                         : 0L;
     }
@@ -715,7 +734,8 @@ public final class KvTablet {
                     tableConfig.isUpsertSkipUnchanged(),
                     projectedValueCodec,
                     valueTagSpec == null ? null : valueTagSpec.getVisibilityFilter(),
-                    deletionVectorManager);
+                    deletionVectorManager,
+                    tableConfig.hasDedupKeys());
         } catch (RuntimeException | Error e) {
             IOUtils.closeQuietly(deletionVectorManager);
             IOUtils.closeQuietly(kv);
@@ -1042,14 +1062,15 @@ public final class KvTablet {
                 kvLock,
                 () -> {
                     rocksDBKv.checkIfRocksDBClosed();
-                    return kvWriteProcessor.probeLocalPreviousValues(
-                            kvRecords,
-                            targetColumns,
-                            mergeMode,
-                            kvStateAccessor,
-                            checkNotNull(
-                                    originalPartitionName,
-                                    "originalPartitionName must not be null"));
+                    return checkNotNull(kvWriteProcessor, "Expected a primary-key tablet")
+                            .probeLocalPreviousValues(
+                                    kvRecords,
+                                    targetColumns,
+                                    mergeMode,
+                                    kvStateAccessor,
+                                    checkNotNull(
+                                            originalPartitionName,
+                                            "originalPartitionName must not be null"));
                 });
     }
 
@@ -1061,32 +1082,21 @@ public final class KvTablet {
             @Nullable HistoricalValueLookup historicalValueLookup,
             List<KvSystemRecord> systemRecords)
             throws Exception {
+        if (kvWriteProcessor == null) {
+            throw new InvalidTableException("Deduplicating log tables require ProduceLog.");
+        }
         return inWriteLock(
                 kvLock,
                 () -> {
                     rocksDBKv.checkIfRocksDBClosed();
-
                     List<SystemKvCodec.EncodedSystemRecord> encodedSystemRecords =
                             kvWriteProcessor.encodeSystemRecords(systemRecords);
-                    long pendingFlushBytesAfterWrite =
-                            kvPreWriteBuffer.pendingFlushBytes() + kvRecords.sizeInBytes();
+                    long inputBytes = kvRecords.sizeInBytes();
                     for (SystemKvCodec.EncodedSystemRecord record : encodedSystemRecords) {
-                        pendingFlushBytesAfterWrite += record.stateBytes();
+                        inputBytes += record.stateBytes();
                     }
-
-                    // Write-path admission gate: reject the request if accepting this batch would
-                    // push the buffered KV view beyond RocksDB's safe write budget.
-                    if (rocksDBKv.wouldExceedFlushBudget(pendingFlushBytesAfterWrite)) {
-                        requestFlushInternal(
-                                Math.max(requestedFlushOffset, logTablet.getHighWatermark()));
-                        throw new StorageBackpressureException(
-                                String.format(
-                                        "Write rejected for %s: flush budget exceeded "
-                                                + "(storage pressure or buffer size limit reached). "
-                                                + "Retry after backoff.",
-                                        tableBucket));
-                    }
-
+                    checkTabletOpen();
+                    checkFlushBudget(inputBytes);
                     LogAppendInfo appendInfo =
                             kvWriteProcessor.putAsLeader(
                                     kvRecords,
@@ -1097,7 +1107,6 @@ public final class KvTablet {
                                     historicalValueLookup,
                                     encodedSystemRecords);
                     if (!appendInfo.duplicated()) {
-                        // KvWriteProcessor appends one WAL batch for each accepted KV batch.
                         kvPreWriteBuffer.markWalBatchEnd(appendInfo.lastOffset() + 1);
                     }
                     return appendInfo;
@@ -1112,6 +1121,51 @@ public final class KvTablet {
                     rocksDBKv.checkIfRocksDBClosed();
                     return kvStateAccessor.lookupFlushed(KvPreWriteBuffer.Key.of(physicalKey));
                 });
+    }
+
+    /** Appends a log batch through the same KV admission and commit path as PutKv. */
+    public LogAppendInfo appendDedupLog(
+            MemoryLogRecords records, TableInfo tableInfo, int bucketCount) throws Exception {
+        if (dedupWriteProcessor == null) {
+            throw new InvalidTableException("Expected a deduplicating log tablet.");
+        }
+        DefaultLogRecordBatch batch = dedupWriteProcessor.validateInputBatch(records);
+        return inWriteLock(
+                kvLock,
+                () -> {
+                    checkTabletOpen();
+                    LogAppendInfo appendInfo =
+                            dedupWriteProcessor.append(
+                                    records,
+                                    batch,
+                                    tableInfo,
+                                    bucketCount,
+                                    physicalPath.getPartitionName(),
+                                    kvStateAccessor,
+                                    this::checkFlushBudget);
+                    if (!appendInfo.duplicated()) {
+                        kvPreWriteBuffer.markWalBatchEnd(appendInfo.lastOffset() + 1);
+                    }
+                    return appendInfo;
+                });
+    }
+
+    private void checkTabletOpen() {
+        if (isClosed) {
+            throw new KvStorageException("KV tablet " + tableBucket + " is already closed.");
+        }
+        rocksDBKv.checkIfRocksDBClosed();
+    }
+
+    private void checkFlushBudget(long inputBytes) {
+        if (rocksDBKv.wouldExceedFlushBudget(kvPreWriteBuffer.pendingFlushBytes() + inputBytes)) {
+            requestFlushInternal(Math.max(requestedFlushOffset, logTablet.getHighWatermark()));
+            throw new StorageBackpressureException(
+                    String.format(
+                            "Write rejected for %s: flush budget exceeded "
+                                    + "(storage pressure or buffer size limit reached). Retry after backoff.",
+                            tableBucket));
+        }
     }
 
     /** Reads a physical key from the own-write view, preserving pending deletes. */
@@ -1765,20 +1819,12 @@ public final class KvTablet {
                         });
         if (shouldClose) {
             try {
-                if (closeFlushScheduler) {
-                    kvFlushScheduler.close();
-                }
-                try {
-                    if (rocksDBKv != null) {
-                        // Close outside kvLock so active reads and async flushes can release
-                        // leases.
-                        rocksDBKv.close(closeMode);
-                    }
-                } finally {
-                    if (deletionVectorManager != null) {
-                        deletionVectorManager.close();
-                    }
-                }
+                // Close outside kvLock so active reads and async flushes can release leases.
+                IOUtils.closeAll(
+                        dedupWriteProcessor,
+                        closeFlushScheduler ? kvFlushScheduler : null,
+                        rocksDBKv != null ? () -> rocksDBKv.close(closeMode) : null,
+                        deletionVectorManager);
                 closeCompletion.complete(null);
             } catch (Throwable t) {
                 closeCompletion.completeExceptionally(t);
