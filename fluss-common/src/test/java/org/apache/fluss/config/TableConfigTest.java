@@ -95,4 +95,16 @@ class TableConfigTest {
         conf.set(ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION, 2);
         assertThat(tableConfig.getKvValueLayoutVersion()).hasValue(2);
     }
+
+    @Test
+    void testMergeEngineVersionUpdateOnEqual() {
+        Configuration conf = new Configuration();
+        TableConfig tableConfig = new TableConfig(conf);
+
+        assertThat(tableConfig.isMergeEngineVersionUpdateOnEqual()).isTrue();
+        conf.set(ConfigOptions.TABLE_MERGE_ENGINE_VERSION_UPDATE_ON_EQUAL, false);
+        assertThat(tableConfig.isMergeEngineVersionUpdateOnEqual()).isFalse();
+        conf.set(ConfigOptions.TABLE_MERGE_ENGINE_VERSION_UPDATE_ON_EQUAL, true);
+        assertThat(tableConfig.isMergeEngineVersionUpdateOnEqual()).isTrue();
+    }
 }

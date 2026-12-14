@@ -2099,21 +2099,33 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                     .withSchema(rowType)
                     .isEqualTo(row(1, 1000L, "v1"));
 
-            // Strictly higher version updates the row; subsequent equal version is ignored.
+            // Strictly higher version updates the row.
             upsertWriter.upsert(row(1, 1001L, "v2"));
-            upsertWriter.upsert(row(1, 1001L, "v2_dup"));
             upsertWriter.flush();
             assertThatRow(lookuper.lookup(row(1)).get().getSingletonRow())
                     .withSchema(rowType)
                     .isEqualTo(row(1, 1001L, "v2"));
 
-            // Verify changelog only contains INSERT(v1), UPDATE_BEFORE(v1), UPDATE_AFTER(v2).
+            // Subsequent equal version in its own batch is ignored; a trailing sentinel row on
+            // another key bounds the changelog scan so any spurious update would be caught.
+            upsertWriter.upsert(row(1, 1001L, "v2_dup"));
+            upsertWriter.flush();
+            upsertWriter.upsert(row(2, 1L, "sentinel"));
+            upsertWriter.flush();
+            assertThatRow(lookuper.lookup(row(1)).get().getSingletonRow())
+                    .withSchema(rowType)
+                    .isEqualTo(row(1, 1001L, "v2"));
+
+            // Verify changelog only contains INSERT(v1), UPDATE_BEFORE(v1), UPDATE_AFTER(v2),
+            // and INSERT(sentinel).
             List<ScanRecord> expectedScanRecords = new ArrayList<>();
             expectedScanRecords.add(new ScanRecord(-1, -1, ChangeType.INSERT, row(1, 1000L, "v1")));
             expectedScanRecords.add(
                     new ScanRecord(-1, -1, ChangeType.UPDATE_BEFORE, row(1, 1000L, "v1")));
             expectedScanRecords.add(
                     new ScanRecord(-1, -1, ChangeType.UPDATE_AFTER, row(1, 1001L, "v2")));
+            expectedScanRecords.add(
+                    new ScanRecord(-1, -1, ChangeType.INSERT, row(2, 1L, "sentinel")));
 
             try (LogScanner logScanner = table.newScan().createLogScanner()) {
                 logScanner.subscribeFromBeginning(0);

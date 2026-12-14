@@ -39,30 +39,46 @@ The version column can be of the following data types:
 - `TIMESTAMP_LTZ(p)` (timestamp with local time zone and precision)
 
 
-### Equal versions
+### Equal Versions
 
 Set `table.merge-engine.versioned.update-on-equal` when creating a `versioned` table to choose how to handle equal versions, including two `NULL` versions:
 
 - `true` (default): The incoming row replaces the existing row.
 - `false`: The server keeps the row it already stores for the key and emits no change for the incoming row. Only a strictly higher version replaces the stored row.
 
-## Example
+This option can only be configured at table creation time and cannot be altered later.
 
 ```sql title="Flink SQL"
-CREATE TABLE VERSIONED (
+CREATE TABLE VERSIONED_KEEP_EXISTING (
     a INT NOT NULL PRIMARY KEY NOT ENFORCED,
-    b STRING, 
+    b STRING,
     ts BIGINT
- ) WITH (
+) WITH (
     'table.merge-engine' = 'versioned',
     'table.merge-engine.versioned.ver-column' = 'ts',
     'table.merge-engine.versioned.update-on-equal' = 'false'
 );
 
-INSERT INTO VERSIONED (a, b, ts) VALUES (1, 'v1', 1000);
+INSERT INTO VERSIONED_KEEP_EXISTING (a, b, ts) VALUES (1, 'v1', 1000);
+-- Equal version is ignored; the stored row remains (1, 'v1', 1000).
+INSERT INTO VERSIONED_KEEP_EXISTING (a, b, ts) VALUES (1, 'v1_retry', 1000);
+-- Strictly higher version updates the stored row to (1, 'v2', 2000).
+INSERT INTO VERSIONED_KEEP_EXISTING (a, b, ts) VALUES (1, 'v2', 2000);
+```
 
--- The stored value remains 'v1'. With the default setting, it would become 'retry'.
-INSERT INTO VERSIONED (a, b, ts) VALUES (1, 'retry', 1000);
+## Example
+
+```sql title="Flink SQL"
+CREATE TABLE VERSIONED (
+    a INT NOT NULL PRIMARY KEY NOT ENFORCED,
+    b STRING,
+    ts BIGINT
+ ) WITH (
+    'table.merge-engine' = 'versioned',
+    'table.merge-engine.versioned.ver-column' = 'ts'
+);
+
+INSERT INTO VERSIONED (a, b, ts) VALUES (1, 'v1', 1000);
 
 -- insert data with ts < 1000, no update will be made
 INSERT INTO VERSIONED (a, b, ts) VALUES (1, 'v2', 999);
@@ -73,6 +89,17 @@ SELECT * FROM VERSIONED WHERE a = 1;
 -- +---+-----+------+
 -- | 1 | v1  | 1000 |
 -- +---+-----+------+
+
+
+-- insert data with ts = 1000, update will be made by default
+INSERT INTO VERSIONED (a, b, ts) VALUES (1, 'v1_updated', 1000);
+SELECT * FROM VERSIONED WHERE a = 1;
+-- Output
+-- +---+------------+------+
+-- | a | b          | ts   |
+-- +---+------------+------+
+-- | 1 | v1_updated | 1000 |
+-- +---+------------+------+
 
 
 -- insert data with ts > 1000, update will be made

@@ -69,7 +69,6 @@ public class VersionedRowMerger implements RowMerger {
         this.updateOnEqual = updateOnEqual;
     }
 
-    /** Returns the existing value unchanged when the incoming version loses the comparison. */
     @Nullable
     @Override
     public BinaryValue merge(@Nullable BinaryValue oldValue, BinaryValue newValue) {

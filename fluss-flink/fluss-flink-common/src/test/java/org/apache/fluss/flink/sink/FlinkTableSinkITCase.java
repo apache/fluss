@@ -1529,6 +1529,43 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
     }
 
     @Test
+    void testVersionMergeEngineWithoutUpdateOnEqual() throws Exception {
+        String tableName = tableNames.tableName("versionedWithoutUpdateOnEqual");
+        tEnv.executeSql(
+                String.format(
+                        "create table %s (a int not null primary key not enforced,"
+                                + " b string, ts bigint) with("
+                                + "'table.merge-engine' = 'versioned',"
+                                + "'table.merge-engine.versioned.ver-column' = 'ts',"
+                                + "'table.merge-engine.versioned.update-on-equal' = 'false')",
+                        tableName));
+
+        tEnv.executeSql(
+                        String.format(
+                                "insert into %s (a, b, ts) VALUES "
+                                        + "(1, 'v1', 1000), (2, 'v2', 1000), (1, 'v1_eq', 1000), (1, 'v1_low', 999)",
+                                tableName))
+                .await();
+
+        CloseableIterator<Row> rowIter = tEnv.executeSql("select * from " + tableName).collect();
+        assertResultsIgnoreOrder(
+                rowIter, Arrays.asList("+I[1, v1, 1000]", "+I[2, v2, 1000]"), false);
+
+        // Equal version for id=2 must be ignored; strictly higher version for id=1 updates;
+        // id=3 is a fresh insert that bounds the stream check.
+        tEnv.executeSql(
+                        String.format(
+                                "insert into %s (a, b, ts) VALUES "
+                                        + "(2, 'v2_eq', 1000), (1, 'v1_high', 1001), (3, 'v3', 1000)",
+                                tableName))
+                .await();
+        assertResultsIgnoreOrder(
+                rowIter,
+                Arrays.asList("-U[1, v1, 1000]", "+U[1, v1_high, 1001]", "+I[3, v3, 1000]"),
+                true);
+    }
+
+    @Test
     void testVersionMergeEngineWithTypeTimestamp() throws Exception {
         tEnv.executeSql(
                         ("create table "
