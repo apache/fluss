@@ -158,13 +158,6 @@ public class FlussSinkBuilder<InputT> {
         return this;
     }
 
-    /** Enable or disable retraction for this sink's writer. */
-    public FlussSinkBuilder<InputT> setEnableRetract(boolean enableRetract) {
-        configOptions.put(
-                FlinkConnectorOptions.SINK_ENABLE_RETRACT.key(), Boolean.toString(enableRetract));
-        return this;
-    }
-
     /** Set a configuration option. */
     public FlussSinkBuilder<InputT> setOption(String key, String value) {
         configOptions.put(key, value);
@@ -227,6 +220,9 @@ public class FlussSinkBuilder<InputT> {
         checkArgument(
                 !enableRetract || mergeEngineType == MergeEngineType.AGGREGATION,
                 "sink.enable-retract requires an aggregation table.");
+        checkArgument(
+                !enableRetract || flussConfig.get(ConfigOptions.CLIENT_WRITER_ENABLE_IDEMPOTENCE),
+                "sink.enable-retract requires 'client.writer.enable-idempotence' to be enabled.");
 
         if (isUpsert) {
             // Validate distribution mode for primary key tables with merge engine

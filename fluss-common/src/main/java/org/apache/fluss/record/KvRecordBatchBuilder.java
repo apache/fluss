@@ -123,8 +123,7 @@ public class KvRecordBatchBuilder implements AutoCloseable {
 
     /**
      * Wrap a KvRecord with the given key, value and append the KvRecord to DefaultKvRecordBatch.
-     * The mutation type is inferred from the row: {@link MutationType#DELETE} for a null row,
-     * {@link MutationType#UPSERT} otherwise.
+     * The mutation type is inferred from the row: delete for a null row, upsert otherwise.
      *
      * @param key the key in the KvRecord to be appended
      * @param row the value in the KvRecord to be appended. If the value is null, it means the

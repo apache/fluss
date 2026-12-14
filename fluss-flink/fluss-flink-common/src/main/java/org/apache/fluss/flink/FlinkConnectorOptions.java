@@ -273,10 +273,9 @@ public class FlinkConnectorOptions {
                     .defaultValue(false)
                     .withDescription(
                             "Enable field retraction for aggregation sinks. UPDATE_BEFORE and "
-                                    + "DELETE retract their input contributions. "
-                                    + "sink.ignore-delete still drops both kinds. "
-                                    + "When false, changelog negotiation and deletion retain their "
-                                    + "existing behavior.");
+                                    + "DELETE retract their input contributions. Cannot be enabled "
+                                    + "together with sink.ignore-delete. When false, changelog "
+                                    + "negotiation and deletion retain their existing behavior.");
 
     public static final ConfigOption<String> SINK_PRODUCER_ID =
             ConfigOptions.key("sink.producer-id")

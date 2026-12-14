@@ -53,7 +53,7 @@ import java.nio.ByteBuffer;
  *
  * <ul>
  *   <li>Length => int32
- *   <li>MutationType => int8 (see {@link MutationType})
+ *   <li>MutationType => int8
  *   <li>KeyLength => unsigned varint
  *   <li>Key => bytes
  *   <li>Row => {@link BinaryRow}
@@ -293,6 +293,7 @@ public class DefaultKvRecord implements KvRecord {
     }
 
     @Override
+    @Internal
     public MutationType getMutationType() {
         return mutationType;
     }

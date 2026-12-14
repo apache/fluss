@@ -17,6 +17,7 @@
 
 package org.apache.fluss.flink.sink;
 
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.sink.shuffle.DistributionMode;
 import org.apache.fluss.metadata.DeleteBehavior;
@@ -50,8 +51,16 @@ class FlinkTableSinkTest {
     }
 
     @Test
-    void testIgnoreDeleteRetainsLegacyNegotiationWhenRetractEnabled() {
-        FlinkTableSink sink = createPkTableSink(true, true);
+    void testIgnoreDeleteConflictsWithEnableRetract() {
+        assertThatThrownBy(() -> createPkTableSink(true, true))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("sink.enable-retract")
+                .hasMessageContaining("sink.ignore-delete");
+    }
+
+    @Test
+    void testIgnoreDeleteWithoutRetractPreservesLegacyNegotiation() {
+        FlinkTableSink sink = createPkTableSink(true, false);
         assertThat(sink.getChangelogMode(ChangelogMode.all()).getContainedKinds())
                 .containsExactlyInAnyOrder(RowKind.INSERT, RowKind.UPDATE_AFTER, RowKind.DELETE);
     }
@@ -77,6 +86,21 @@ class FlinkTableSinkTest {
                 .hasMessageContaining("sink.enable-retract requires an aggregation table");
     }
 
+    @Test
+    void testRetractRequiresIdempotenceEnabled() {
+        Configuration nonIdempotentConf = new Configuration();
+        nonIdempotentConf.set(ConfigOptions.CLIENT_WRITER_ENABLE_IDEMPOTENCE, false);
+        assertThatThrownBy(
+                        () ->
+                                createPkTableSink(
+                                        false,
+                                        true,
+                                        MergeEngineType.AGGREGATION,
+                                        nonIdempotentConf))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("client.writer.enable-idempotence");
+    }
+
     private static FlinkTableSink createPkTableSink(
             boolean sinkIgnoreDelete, boolean enableRetract) {
         return createPkTableSink(sinkIgnoreDelete, enableRetract, MergeEngineType.AGGREGATION);
@@ -84,9 +108,17 @@ class FlinkTableSinkTest {
 
     private static FlinkTableSink createPkTableSink(
             boolean sinkIgnoreDelete, boolean enableRetract, MergeEngineType mergeEngine) {
+        return createPkTableSink(sinkIgnoreDelete, enableRetract, mergeEngine, new Configuration());
+    }
+
+    private static FlinkTableSink createPkTableSink(
+            boolean sinkIgnoreDelete,
+            boolean enableRetract,
+            MergeEngineType mergeEngine,
+            Configuration flussConfig) {
         return new FlinkTableSink(
                 TablePath.of("test_db", "test_table"),
-                new Configuration(),
+                flussConfig,
                 RowType.of(
                         new LogicalType[] {new IntType(), new IntType(), new IntType()},
                         new String[] {"id", "value", "other"}),

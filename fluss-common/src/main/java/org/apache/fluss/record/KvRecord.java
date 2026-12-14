@@ -17,6 +17,7 @@
 
 package org.apache.fluss.record;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.row.BinaryRow;
 
@@ -25,7 +26,7 @@ import javax.annotation.Nullable;
 import java.nio.ByteBuffer;
 
 /**
- * A kv record consisting of a key, a {@link MutationType}, and a nullable {@link BinaryRow}.
+ * A kv record consisting of a key and a nullable {@link BinaryRow}.
  *
  * @since 0.1
  */
@@ -40,9 +41,8 @@ public interface KvRecord {
     ByteBuffer getKey();
 
     /**
-     * Get the row of the kv record. {@link MutationType#DELETE} records carry no row ({@code
-     * null}); {@link MutationType#UPSERT} and {@link MutationType#RETRACT} records carry a non-null
-     * row.
+     * Get the row of the kv record. Delete records carry no row ({@code null}); upsert and retract
+     * records carry a non-null row.
      *
      * @return the row of the kv record, or {@code null} for deletes
      */
@@ -62,7 +62,7 @@ public interface KvRecord {
      * null row.
      *
      * @return the mutation type of this record
-     * @since 1.1
      */
+    @Internal
     MutationType getMutationType();
 }

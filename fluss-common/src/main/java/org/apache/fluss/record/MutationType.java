@@ -17,7 +17,7 @@
 
 package org.apache.fluss.record;
 
-import org.apache.fluss.annotation.PublicEvolving;
+import org.apache.fluss.annotation.Internal;
 
 /**
  * The mutation represented by a {@link KvRecord}.
@@ -25,10 +25,8 @@ import org.apache.fluss.annotation.PublicEvolving;
  * <p>The mutation type is either encoded explicitly in the record body (when enabled by the batch
  * attributes) or inferred from the presence of the row. This is independent of the
  * batch/request-level {@link org.apache.fluss.rpc.protocol.MergeMode}.
- *
- * @since 1.1
  */
-@PublicEvolving
+@Internal
 public enum MutationType {
     /** Upserts the row associated with the key. Row must not be null. */
     UPSERT((byte) 0),

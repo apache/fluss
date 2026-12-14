@@ -860,7 +860,7 @@ abstract class FlinkTableFactoryTest {
     }
 
     @Test
-    void testOnlyEffectiveRetractRequiresDisabledUpsertMaterializer() {
+    void testRetractOptionValidation() {
         ResolvedSchema schema = createBasicSchema();
         Map<String, String> options = getBasicOptionsWithBucketKey();
         options.put(ConfigOptions.TABLE_MERGE_ENGINE.key(), "aggregation");
@@ -882,7 +882,20 @@ abstract class FlinkTableFactoryTest {
         assertThat(createTableSink(OBJECT_IDENTIFIER, schema, options, batchMode))
                 .isInstanceOf(FlinkTableSink.class);
 
+        // Sink-level validation runs before the session upsert-materialize check.
+        Map<String, String> nonIdempotentOptions = new HashMap<>(options);
+        nonIdempotentOptions.put(ConfigOptions.CLIENT_WRITER_ENABLE_IDEMPOTENCE.key(), "false");
+        assertThatThrownBy(() -> createTableSink(schema, nonIdempotentOptions))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("client.writer.enable-idempotence");
+
         options.put(FlinkConnectorOptions.SINK_IGNORE_DELETE.key(), "true");
+        assertThatThrownBy(() -> createTableSink(schema, options))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("sink.enable-retract")
+                .hasMessageContaining("sink.ignore-delete");
+
+        options.put(FlinkConnectorOptions.SINK_ENABLE_RETRACT.key(), "false");
         DynamicTableSink sink = createTableSink(schema, options);
         assertThat(sink).isInstanceOf(FlinkTableSink.class);
         assertThat(sink.getChangelogMode(ChangelogMode.all()).getContainedKinds())

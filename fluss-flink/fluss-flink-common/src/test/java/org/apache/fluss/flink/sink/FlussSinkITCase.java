@@ -22,6 +22,7 @@ import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.scanner.log.ScanRecords;
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.flink.FlinkConnectorOptions;
 import org.apache.fluss.flink.row.OperationType;
 import org.apache.fluss.flink.row.RowWithOp;
 import org.apache.fluss.flink.sink.serializer.FlussSerializationSchema;
@@ -340,7 +341,7 @@ public class FlussSinkITCase extends FlinkTestBase {
                         .setBootstrapServers(bootstrapServers)
                         .setDatabase(DEFAULT_DB)
                         .setTable(path.getTableName())
-                        .setEnableRetract(true)
+                        .setOption(FlinkConnectorOptions.SINK_ENABLE_RETRACT.key(), "true")
                         .setSerializationSchema(new ContributionSerializer());
         if (partial) {
             builder.setPartialUpdateColumns("id", "total");
@@ -367,10 +368,40 @@ public class FlussSinkITCase extends FlinkTestBase {
                         .setDatabase(DEFAULT_DB)
                         .setTable(path.getTableName())
                         .setSerializationSchema(new ContributionSerializer())
-                        .setEnableRetract(true);
+                        .setOption(FlinkConnectorOptions.SINK_ENABLE_RETRACT.key(), "true");
         assertThatThrownBy(builder::build)
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("sink.enable-retract requires an aggregation table");
+    }
+
+    @Test
+    void testEnableRetractOptionValidation() throws Exception {
+        TablePath path = tableNames.tablePath(DEFAULT_DB, "retract_option_validation");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("total", DataTypes.INT(), AggFunctions.SUM())
+                        .primaryKey("id")
+                        .build();
+        createTable(
+                path,
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .property("table.merge-engine", "aggregation")
+                        .distributedBy(1)
+                        .build());
+
+        FlussSinkBuilder<Integer> nonIdempotentBuilder =
+                FlussSink.<Integer>builder()
+                        .setBootstrapServers(bootstrapServers)
+                        .setDatabase(DEFAULT_DB)
+                        .setTable(path.getTableName())
+                        .setSerializationSchema(new ContributionSerializer())
+                        .setOption(FlinkConnectorOptions.SINK_ENABLE_RETRACT.key(), "true")
+                        .setOption("client.writer.enable-idempotence", "false");
+        assertThatThrownBy(nonIdempotentBuilder::build)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("client.writer.enable-idempotence");
     }
 
     private static class ContributionSerializer implements FlussSerializationSchema<Integer> {

@@ -18,6 +18,7 @@
 
 package org.apache.fluss.record;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.metadata.DataLakeFormat;
@@ -105,6 +106,7 @@ public class KeyRecordBatch implements KvRecordBatch {
     }
 
     @Override
+    @Internal
     public boolean hasMutationType() {
         return false;
     }

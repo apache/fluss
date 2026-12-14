@@ -98,20 +98,9 @@ public interface Upsert {
     Upsert mergeMode(MergeMode mode);
 
     /**
-     * Enable aggregation retraction for writers created from this configuration. The writer uses
-     * mutation-typed KV batches from its first record. Only aggregation tables in the default merge
-     * mode with {@code client.writer.enable-idempotence} enabled support this option; {@link
-     * #createWriter()} and {@link #createTypedWriter(Class)} validate these preconditions eagerly.
-     *
-     * @return a new Upsert instance with retraction enabled
-     * @since 1.1
-     */
-    Upsert enableRetract();
-
-    /**
      * Create a new {@link UpsertWriter} using {@code InternalRow} with the optional {@link
-     * #partialUpdate(String...)}, {@link #mergeMode(MergeMode)}, and {@link #enableRetract()}
-     * information to upsert, retract, and delete data in a Primary Key Table.
+     * #partialUpdate(String...)} and {@link #mergeMode(MergeMode)} information to upsert, retract,
+     * and delete data in a Primary Key Table.
      */
     UpsertWriter createWriter();
 

@@ -211,6 +211,22 @@ public class FlinkSinkWriterTest extends FlinkTestBase {
         RowType plannedRowType = FlinkConversions.toFlinkRowType(planned.getRowType());
         MockWriterInitContext failingContext =
                 new MockWriterInitContext(new InterceptingOperatorMetricGroup());
+        Configuration nonIdempotentConf =
+                new Configuration(FLUSS_CLUSTER_EXTENSION.getClientConfig());
+        nonIdempotentConf.set(ConfigOptions.CLIENT_WRITER_ENABLE_IDEMPOTENCE, false);
+        assertThatThrownBy(
+                        () ->
+                                new UpsertSinkWriter<>(
+                                        sinkTablePath,
+                                        nonIdempotentConf,
+                                        plannedRowType,
+                                        null,
+                                        failingContext.getMailboxExecutor(),
+                                        RowDataSerializationSchema.forRetract(),
+                                        null,
+                                        true))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("client.writer.enable-idempotence");
         UpsertSinkWriter<RowData> failingWriter =
                 new UpsertSinkWriter<>(
                         sinkTablePath,

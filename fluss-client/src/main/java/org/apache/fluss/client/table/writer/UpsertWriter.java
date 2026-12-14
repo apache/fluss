@@ -46,12 +46,14 @@ public interface UpsertWriter extends TableWriter {
      * (or negates it when the accumulator is null). PRODUCT divides using the numeric type's
      * division rules; a null accumulator remains null. COLLECT removes matching occurrences, while
      * MERGE_MAP removes entries by key without restoring overwritten values. Their best-effort
-     * rules do not remember retracts received before the contribution. LAST_VALUE clears the field;
-     * it does not restore earlier values. Retraction also applies to keys without a current row.
-     * Zero and all-null aggregate fields do not delete the record. Primary keys and non-target
-     * fields are preserved. Use {@link #delete(InternalRow)} to request deletion instead. Fields
-     * configured with {@code fields.<column>.ignore-retract=true} keep their accumulators. This
-     * explicit API is independent of {@code table.delete.behavior} and Flink's sink opt-in.
+     * rules do not remember retracts received before the contribution. LAST_VALUE clears the field,
+     * and LAST_VALUE_IGNORE_NULLS (the default aggregate function) clears it on a non-null input
+     * while preserving the current value on a null input; neither restores earlier values.
+     * Retraction also applies to keys without a current row. Zero and all-null aggregate fields do
+     * not delete the record. Primary keys and non-target fields are preserved. Use {@link
+     * #delete(InternalRow)} to request deletion instead. Fields configured with {@code
+     * fields.<column>.ignore-retract=true} keep their accumulators. This explicit API is
+     * independent of {@code table.delete.behavior} and Flink's sink opt-in.
      *
      * <p>RETRACT requires the default merge mode. OVERWRITE bypasses aggregation and rejects
      * retract calls before enqueueing the write.
@@ -78,16 +80,16 @@ public interface UpsertWriter extends TableWriter {
      * externally (e.g., the Flink connector restores checkpoint state via undo recovery before
      * replaying).
      *
-     * @param row the input contribution to retract, including primary key fields
+     * @param record the input contribution to retract, including primary key fields
      * @return a future with the retract result, or one that completes exceptionally with {@link
      *     org.apache.fluss.exception.InvalidKvMutationException} on server-side retract validation
      *     or arithmetic failure
      * @throws IllegalStateException if the table does not use the AGGREGATION merge engine, the
      *     writer uses OVERWRITE merge mode, or writer idempotence is disabled
-     * @throws IllegalArgumentException if the row's field count does not match the writer schema
+     * @throws IllegalArgumentException if the record's field count does not match the writer schema
      * @since 1.1
      */
-    CompletableFuture<RetractResult> retract(InternalRow row);
+    CompletableFuture<RetractResult> retract(InternalRow record);
 
     /**
      * Delete a certain record from the Fluss table. The input must contain the primary key fields.

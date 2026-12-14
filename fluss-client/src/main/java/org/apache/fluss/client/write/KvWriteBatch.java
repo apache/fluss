@@ -113,7 +113,7 @@ public class KvWriteBatch extends WriteBatch {
                             this.mergeMode, writeRecord.getMergeMode()));
         }
 
-        // Keep an opted-in writer's records out of a legacy batch shared with another writer.
+        // Keep a mutation-typed record out of a legacy batch shared with another writer.
         if (!hasMutationType && writeRecord.hasMutationType()) {
             return false;
         }

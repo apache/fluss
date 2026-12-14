@@ -18,6 +18,7 @@
 package org.apache.fluss.flink.sink;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.sink.serializer.RowDataSerializationSchema;
 import org.apache.fluss.flink.sink.shuffle.DistributionMode;
@@ -126,24 +127,24 @@ public class FlinkTableSink
         this.lakeFormat = lakeFormat;
         this.producerId = producerId;
         this.enableRetract = enableRetract;
-        if (enableRetract && mergeEngineType != MergeEngineType.AGGREGATION) {
-            throw new ValidationException("sink.enable-retract requires an aggregation table.");
+        if (enableRetract) {
+            if (mergeEngineType != MergeEngineType.AGGREGATION) {
+                throw new ValidationException("sink.enable-retract requires an aggregation table.");
+            }
+            if (sinkIgnoreDelete) {
+                throw new ValidationException(
+                        "Cannot set both 'sink.enable-retract' and 'sink.ignore-delete' to true.");
+            }
+            if (!flussConfig.get(ConfigOptions.CLIENT_WRITER_ENABLE_IDEMPOTENCE)) {
+                throw new ValidationException(
+                        "sink.enable-retract requires 'client.writer.enable-idempotence' to be enabled.");
+            }
         }
-    }
-
-    /** Returns whether field retraction is active after considering {@code sink.ignore-delete}. */
-    @Internal
-    public static boolean isRetractActive(boolean enableRetract, boolean sinkIgnoreDelete) {
-        return enableRetract && !sinkIgnoreDelete;
-    }
-
-    private boolean isRetractActive() {
-        return isRetractActive(enableRetract, sinkIgnoreDelete);
     }
 
     @Override
     public ChangelogMode getChangelogMode(ChangelogMode requestedMode) {
-        if (isRetractActive()) {
+        if (enableRetract) {
             // The planner also probes capabilities. Validate fields only on actual writes.
             return requestedMode;
         }
@@ -230,7 +231,6 @@ public class FlinkTableSink
         // Enable undo recovery for aggregation tables
         boolean enableUndoRecovery = mergeEngineType == MergeEngineType.AGGREGATION;
 
-        boolean retractActive = isRetractActive();
         FlinkSink.SinkWriterBuilder<? extends FlinkSinkWriter, RowData> flinkSinkWriterBuilder =
                 (primaryKeyIndexes.length > 0)
                         ? new FlinkSink.UpsertSinkWriterBuilder<>(
@@ -243,12 +243,12 @@ public class FlinkTableSink
                                 partitionKeys,
                                 lakeFormat,
                                 distributionMode,
-                                retractActive
+                                enableRetract
                                         ? RowDataSerializationSchema.forRetract()
                                         : new RowDataSerializationSchema(false, sinkIgnoreDelete),
                                 enableUndoRecovery,
                                 producerId,
-                                retractActive)
+                                enableRetract)
                         : new FlinkSink.AppendSinkWriterBuilder<>(
                                 tablePath,
                                 flussConfig,

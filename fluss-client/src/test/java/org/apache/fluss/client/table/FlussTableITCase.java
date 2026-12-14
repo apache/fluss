@@ -2258,25 +2258,25 @@ class FlussTableITCase extends ClientToServerITCaseBase {
         try (Connection connection = ConnectionFactory.createConnection(config);
                 Table table = connection.getTable(path)) {
             Lookuper lookup = table.newLookup().createLookuper();
-            for (boolean enableRetract : new boolean[] {false, true}) {
-                int key = enableRetract ? 2 : 1;
-                UpsertWriter writer =
-                        enableRetract
-                                ? table.newUpsert().enableRetract().createWriter()
-                                : table.newUpsert().createWriter();
-                if (!enableRetract) {
-                    CompletableFuture<RetractResult> first = writer.retract(row(key, 2L));
-                    writer.flush();
-                    first.get();
-                }
-                CompletableFuture<UpsertResult> upsert = writer.upsert(row(key, 10L));
-                CompletableFuture<RetractResult> retract = writer.retract(row(key, 3L));
-                writer.flush();
-                assertThat(retract.get().getLogEndOffset())
-                        .isEqualTo(upsert.get().getLogEndOffset());
-                assertThat(lookupRow(lookup, row(key)).getLong(1))
-                        .isEqualTo(enableRetract ? 7L : 5L);
-            }
+            UpsertWriter writer = table.newUpsert().createWriter();
+            CompletableFuture<RetractResult> first = writer.retract(row(1, 2L));
+            writer.flush();
+            RetractResult firstResult = first.get();
+            assertThat(firstResult)
+                    .isEqualTo(
+                            new RetractResult(
+                                    firstResult.getBucket(), firstResult.getLogEndOffset()));
+            assertThat(firstResult)
+                    .hasSameHashCodeAs(
+                            new RetractResult(
+                                    firstResult.getBucket(), firstResult.getLogEndOffset()));
+            assertThat(firstResult.toString()).contains("RetractResult{");
+
+            CompletableFuture<UpsertResult> upsert = writer.upsert(row(1, 10L));
+            CompletableFuture<RetractResult> retract = writer.retract(row(1, 3L));
+            writer.flush();
+            assertThat(retract.get().getLogEndOffset()).isEqualTo(upsert.get().getLogEndOffset());
+            assertThat(lookupRow(lookup, row(1)).getLong(1)).isEqualTo(5L);
         }
     }
 
@@ -2285,15 +2285,6 @@ class FlussTableITCase extends ClientToServerITCaseBase {
         TablePath path = tableNames.tablePath("test_db_1", "overwrite_retract");
         createTable(path, aggSumTableDescriptor(), false);
         try (Table table = conn.getTable(path)) {
-            assertThatThrownBy(
-                            () ->
-                                    table.newUpsert()
-                                            .mergeMode(MergeMode.OVERWRITE)
-                                            .enableRetract()
-                                            .createWriter())
-                    .isInstanceOf(IllegalArgumentException.class)
-                    .hasMessageContaining("RETRACT")
-                    .hasMessageContaining("DEFAULT");
             UpsertWriter writer = table.newUpsert().mergeMode(MergeMode.OVERWRITE).createWriter();
             assertThatThrownBy(() -> writer.retract(row(1, 5L)))
                     .isInstanceOf(IllegalStateException.class)
@@ -2307,9 +2298,6 @@ class FlussTableITCase extends ClientToServerITCaseBase {
         nonIdempotentConf.set(ConfigOptions.CLIENT_WRITER_ENABLE_IDEMPOTENCE, false);
         try (Connection connection = ConnectionFactory.createConnection(nonIdempotentConf);
                 Table table = connection.getTable(path)) {
-            assertThatThrownBy(() -> table.newUpsert().enableRetract().createWriter())
-                    .isInstanceOf(IllegalStateException.class)
-                    .hasMessageContaining("client.writer.enable-idempotence");
             UpsertWriter writer = table.newUpsert().createWriter();
             assertThatThrownBy(() -> writer.retract(row(1, 10L)))
                     .isInstanceOf(IllegalStateException.class)
@@ -2327,10 +2315,6 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                         nonAggregationPath, TableDescriptor.builder().schema(schema).build(), false)
                 .get();
         try (Table table = conn.getTable(nonAggregationPath)) {
-            assertThatThrownBy(() -> table.newUpsert().enableRetract().createWriter())
-                    .isInstanceOf(IllegalArgumentException.class)
-                    .hasMessageContaining("RETRACT")
-                    .hasMessageContaining("aggregation");
             UpsertWriter writer = table.newUpsert().createWriter();
             assertThatThrownBy(() -> writer.retract(row(1, 10L)))
                     .isInstanceOf(IllegalStateException.class)

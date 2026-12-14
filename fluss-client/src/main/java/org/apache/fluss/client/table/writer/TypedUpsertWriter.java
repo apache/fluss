@@ -18,6 +18,7 @@
 package org.apache.fluss.client.table.writer;
 
 import org.apache.fluss.annotation.PublicEvolving;
+import org.apache.fluss.row.InternalRow;
 
 import java.util.concurrent.CompletableFuture;
 

@@ -23,6 +23,8 @@ import org.apache.fluss.row.InternalRow;
 
 import javax.annotation.Nullable;
 
+import java.util.Objects;
+
 /**
  * The result of retracting a record ({@link UpsertWriter#retract(InternalRow)}).
  *
@@ -72,5 +74,27 @@ public class RetractResult {
     /** Creates an empty result (for testing purposes). */
     public static RetractResult empty() {
         return new RetractResult(null, -1);
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) {
+            return true;
+        }
+        if (o == null || getClass() != o.getClass()) {
+            return false;
+        }
+        RetractResult that = (RetractResult) o;
+        return logEndOffset == that.logEndOffset && Objects.equals(bucket, that.bucket);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(bucket, logEndOffset);
+    }
+
+    @Override
+    public String toString() {
+        return "RetractResult{" + "bucket=" + bucket + ", logEndOffset=" + logEndOffset + '}';
     }
 }

@@ -97,7 +97,7 @@ public class FlussTypedClientITCase extends ClientToServerITCaseBase {
 
         try (Table table = conn.getTable(path)) {
             TypedUpsertWriter<ContributionPojo> writer =
-                    table.newUpsert().enableRetract().createTypedWriter(ContributionPojo.class);
+                    table.newUpsert().createTypedWriter(ContributionPojo.class);
             writer.upsert(new ContributionPojo(1, 10L)).get();
             writer.retract(new ContributionPojo(1, 3L)).get();
             assertThat(

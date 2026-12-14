@@ -1526,7 +1526,7 @@ For example, an aggregation table can configure `fields.maximum.ignore-retract=t
 
 Use SQL `OPTIONS` to set job options such as `sink.enable-retract` and `sink.ignore-delete`. Configure `fields.<column>.ignore-retract` in the table definition: it is stored with the column's aggregation function and is not a job option. The TabletServer applies the persisted field rules.
 
-Flink SQL aggregation sinks with `sink.enable-retract=true` and `sink.ignore-delete=false` require the sink upsert materializer to be disabled. Set the following option in the session before planning the INSERT.
+Flink SQL aggregation sinks with `sink.enable-retract=true` require the sink upsert materializer to be disabled. Set the following option in the session before planning the INSERT.
 
 ```sql
 SET 'table.exec.sink.upsert-materialize' = 'NONE';
@@ -1534,7 +1534,7 @@ SET 'table.exec.sink.upsert-materialize' = 'NONE';
 
 The materializer maintains an upsert view for each target primary key. It can suppress the original retraction and emit an older row as a new contribution. For example, if two source keys contribute 10 and 20 to the same target key, deleting the second source row should leave a SUM of 10. Restoring the earlier row as another contribution can produce 40. With retract disabled, the sink follows Flink's existing planning rules. On Flink 2.3+, when the source primary key differs from the target aggregation primary key, also configure `table.exec.sink.require-on-conflict` (or specify an `ON CONFLICT` clause) according to Flink's planner rules.
 
-For an aggregation sink with `sink.enable-retract=true` and `sink.ignore-delete=false`:
+For an aggregation sink with `sink.enable-retract=true`:
 
 | Changelog kind | Operation |
 | --- | --- |
@@ -1542,15 +1542,15 @@ For an aggregation sink with `sink.enable-retract=true` and `sink.ignore-delete=
 | UPDATE_BEFORE | Retract the input contribution. |
 | DELETE | Retract the input contribution. |
 
-`sink.ignore-delete=true` drops both UPDATE_BEFORE and DELETE, disabling sink retraction even if `sink.enable-retract=true`. Explicit deletes follow `table.delete.behavior`. `allow` permits deletion, `ignore` skips it, and `disable` rejects it.
+`sink.enable-retract=true` and `sink.ignore-delete=true` are mutually exclusive and fail validation during planning. If a table sets `'sink.enable-retract' = 'true'` in its DDL and a specific statement needs to ignore deletes instead, override both options explicitly in SQL hints: `/*+ OPTIONS('sink.enable-retract' = 'false', 'sink.ignore-delete' = 'true') */`. Explicit deletes follow `table.delete.behavior`. `allow` permits deletion, `ignore` skips it, and `disable` rejects it.
 
-Java callers can use `retract(row)` in the default merge mode independently of the sink option. `table.newUpsert().enableRetract()` creates a writer that uses mutation-typed batches from its first record; the option also applies to typed POJO writers. An `OVERWRITE` writer rejects retract calls before enqueueing them. DataStream applications with custom serializers choose their operation types explicitly; `FlussSinkBuilder.setEnableRetract(true)` enables their RETRACT operations, and both UPSERT and RETRACT use the target columns configured on the writer. The table's field rules apply to each retract.
+Java callers can use `UpsertWriter.retract(row)` (or `TypedUpsertWriter.retract(record)`) in the default merge mode independently of the sink option. An `OVERWRITE` writer rejects retract calls before enqueueing them. DataStream applications with custom serializers choose their operation types explicitly; configure `.setOption("sink.enable-retract", "true")` on `FlussSinkBuilder` to enable their RETRACT operations, and both UPSERT and RETRACT use the target columns configured on the writer. The table's field rules apply to each retract.
 
 ### Retract Validation and Paimon Compatibility
 
 #### Fluss Validation
 
-The Flink SQL sink validates its job options during planning. Field rules are validated when the table is created and stored in its schema; statement hints cannot change them. Writers created with `enableRetract()` (including retract-enabled Flink sinks) check `client.writer.enable-idempotence` when the writer is created, while a default Java writer checks it when `retract()` is called. The server checks participating fields against the record's input schema, the writer's target columns and the persisted aggregation rules. An unsupported participating field produces an `InvalidKvMutationException` that identifies the column.
+The Flink SQL sink validates its job options during planning, including `sink.enable-retract` compatibility with `sink.ignore-delete`, `table.exec.sink.upsert-materialize`, and `client.writer.enable-idempotence`. Field rules are validated when the table is created and stored in its schema; statement hints cannot change them. A Java writer checks `client.writer.enable-idempotence` when `retract()` is called. The server checks participating fields against the record's input schema, the writer's target columns and the persisted aggregation rules. An unsupported participating field produces an `InvalidKvMutationException` that identifies the column.
 
 For example, a table with a SUM field and a MAX field accepts forward contributions to both, even with retract enabled. An actual retract targeting both fields fails for MAX. Targeting only the SUM field, or configuring the MAX field with `ignore-retract=true`, permits the retract while preserving MAX. Ignoring retract does not recompute the maximum after a historical maximum is removed.
 
@@ -1591,7 +1591,7 @@ Each retract is processed independently in the order received. An adjacent retra
 
 Retract is not idempotent: applying a SUM retract twice subtracts the contribution twice. The client requires `client.writer.enable-idempotence` so transport retries can use writer-batch deduplication. This deduplication applies within a writer session; application replay with a new writer requires a recovery protocol. Flink undo recovery restores checkpoint state using OVERWRITE and is distinct from normal retract processing.
 
-Upgrade all TabletServers to support `PUT_KV` v4 or later before enabling retract. A Flink sink with retract enabled and deletes not ignored, and a Java writer created with `table.newUpsert().enableRetract()`, use mutation-typed batches from the first record, even for insert-only input. A default Java `UpsertWriter` created without `enableRetract()` does not request mutation-typed batches before its first `retract()` call, though its records may still be appended to an existing mutation-typed batch on a shared `Connection`; protocol version requirements apply per sent batch.
+Upgrade all TabletServers to support `PUT_KV` v4 or later before enabling retract. Writers keep the legacy KV batch layout until their first `retract()` call, after which they send mutation-typed batches requiring `PUT_KV` v4 (records from other writers sharing the same `Connection` may also be appended to an active mutation-typed batch; protocol version requirements apply per sent batch).
 
 SQL writers already running before `ADD COLUMN` keep using their original schema, so retract skips newly added fields. A sink can restart across `ADD COLUMN` with an explicit target-column list that is a strict subset of the planned table columns (for example, `INSERT INTO table_name (k, col1)` on a table planned with `k`, `col1`, and `col2`). Upserts and retracts remain scoped to that list. Listing every planned column is a full-row write: the retract-enabled sink fails to initialize with a `ValidationException` after `ADD COLUMN`. To evolve a full-row job, stop it with a savepoint, replan against the new schema or use a partial target-column list, and restore from the savepoint.
 

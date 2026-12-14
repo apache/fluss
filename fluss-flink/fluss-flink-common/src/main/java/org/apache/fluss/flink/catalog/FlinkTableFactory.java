@@ -231,20 +231,8 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
                 toFlussClientConfig(resolvedCatalogTable.getOptions(), context.getConfiguration());
         boolean enableRetract = tableOptions.get(FlinkConnectorOptions.SINK_ENABLE_RETRACT);
         boolean sinkIgnoreDelete = tableOptions.get(FlinkConnectorOptions.SINK_IGNORE_DELETE);
-        boolean retractActive = FlinkTableSink.isRetractActive(enableRetract, sinkIgnoreDelete);
         MergeEngineType mergeEngineType =
                 tableOptions.get(toFlinkOption(ConfigOptions.TABLE_MERGE_ENGINE));
-        if (isStreamingMode
-                && retractActive
-                && mergeEngineType == MergeEngineType.AGGREGATION
-                && context.getConfiguration().get(TABLE_EXEC_SINK_UPSERT_MATERIALIZE)
-                        != UpsertMaterialize.NONE) {
-            throw new ValidationException(
-                    "Flink SQL aggregation sinks with retract enabled require the upsert "
-                            + "materializer to be disabled. Run SET '"
-                            + TABLE_EXEC_SINK_UPSERT_MATERIALIZE.key()
-                            + "' = 'NONE' before planning the INSERT.");
-        }
 
         // For primary key tables with any merge engine, keyed shuffle must be enabled
         // to ensure correct data routing.
@@ -255,22 +243,36 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
             validateDistributionModeForMergeEngine(mergeEngineType, distributionMode);
         }
 
-        return new FlinkTableSink(
-                tablePath,
-                clientConfig,
-                rowType,
-                primaryKeyIndexes,
-                partitionKeys,
-                isStreamingMode,
-                mergeEngineType,
-                tableOptions.get(toFlinkOption(TABLE_DATALAKE_FORMAT)),
-                sinkIgnoreDelete,
-                tableOptions.get(toFlinkOption(TABLE_DELETE_BEHAVIOR)),
-                tableOptions.get(FlinkConnectorOptions.BUCKET_NUMBER),
-                getBucketKeys(tableOptions),
-                distributionMode,
-                tableOptions.getOptional(FlinkConnectorOptions.SINK_PRODUCER_ID).orElse(null),
-                enableRetract);
+        FlinkTableSink sink =
+                new FlinkTableSink(
+                        tablePath,
+                        clientConfig,
+                        rowType,
+                        primaryKeyIndexes,
+                        partitionKeys,
+                        isStreamingMode,
+                        mergeEngineType,
+                        tableOptions.get(toFlinkOption(TABLE_DATALAKE_FORMAT)),
+                        sinkIgnoreDelete,
+                        tableOptions.get(toFlinkOption(TABLE_DELETE_BEHAVIOR)),
+                        tableOptions.get(FlinkConnectorOptions.BUCKET_NUMBER),
+                        getBucketKeys(tableOptions),
+                        distributionMode,
+                        tableOptions
+                                .getOptional(FlinkConnectorOptions.SINK_PRODUCER_ID)
+                                .orElse(null),
+                        enableRetract);
+        if (isStreamingMode
+                && enableRetract
+                && context.getConfiguration().get(TABLE_EXEC_SINK_UPSERT_MATERIALIZE)
+                        != UpsertMaterialize.NONE) {
+            throw new ValidationException(
+                    "Flink SQL aggregation sinks with retract enabled require the upsert "
+                            + "materializer to be disabled. Run SET '"
+                            + TABLE_EXEC_SINK_UPSERT_MATERIALIZE.key()
+                            + "' = 'NONE' before planning the INSERT.");
+        }
+        return sink;
     }
 
     @Override

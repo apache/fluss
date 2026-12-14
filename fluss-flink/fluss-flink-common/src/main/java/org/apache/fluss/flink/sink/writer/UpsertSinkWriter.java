@@ -24,6 +24,7 @@ import org.apache.fluss.client.table.writer.TableWriter;
 import org.apache.fluss.client.table.writer.Upsert;
 import org.apache.fluss.client.table.writer.UpsertResult;
 import org.apache.fluss.client.table.writer.UpsertWriter;
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.row.OperationType;
 import org.apache.fluss.flink.sink.serializer.FlussSerializationSchema;
@@ -83,6 +84,10 @@ public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
                 flussSerializationSchema);
         this.offsetReporter = offsetReporter;
         this.retractEnabled = retractEnabled;
+        if (retractEnabled && !flussConfig.get(ConfigOptions.CLIENT_WRITER_ENABLE_IDEMPOTENCE)) {
+            throw new ValidationException(
+                    "sink.enable-retract requires 'client.writer.enable-idempotence' to be enabled.");
+        }
     }
 
     @Override
@@ -93,9 +98,6 @@ public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
             Upsert upsert = table.newUpsert();
             if (targetColumnIndexes != null) {
                 upsert = upsert.partialUpdate(targetColumnIndexes);
-            }
-            if (retractEnabled) {
-                upsert = upsert.enableRetract();
             }
             upsertWriter = upsert.createWriter();
             LOG.info("Finished opening Fluss {}.", this.getClass().getSimpleName());

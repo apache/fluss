@@ -68,10 +68,8 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
             TableInfo tableInfo,
             @Nullable int[] partialUpdateColumns,
             WriterClient writerClient,
-            MergeMode mergeMode,
-            boolean retractEnabled) {
+            MergeMode mergeMode) {
         super(tablePath, tableInfo, writerClient);
-        this.emitMutationType = retractEnabled;
         RowType rowType = tableInfo.getRowType();
         sanityCheck(
                 rowType,
@@ -268,7 +266,7 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
         return sendWithResult(record, RetractResult::new);
     }
 
-    static void checkIdempotenceEnabledForRetract(WriterClient writerClient) {
+    private static void checkIdempotenceEnabledForRetract(WriterClient writerClient) {
         // Retract is not idempotent (a duplicated retract subtracts twice), so it must not be
         // used when the idempotent writer is disabled: retries could silently corrupt the
         // aggregated value without server-side batch deduplication.

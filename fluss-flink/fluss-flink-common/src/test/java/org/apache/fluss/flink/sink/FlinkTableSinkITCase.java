@@ -1887,7 +1887,7 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
                         + target
                         + " (id INT NOT NULL, amount BIGINT, PRIMARY KEY (id) NOT ENFORCED)"
                         + " WITH ('table.merge-engine' = 'aggregation', 'fields.amount.agg' = 'max')");
-        // Retract-enabled sinks fail fast at writer initialization when idempotence is disabled.
+        // Retract-enabled sinks fail fast during planning when idempotence is disabled.
         assertThatThrownBy(
                         () ->
                                 tEnv.executeSql(
@@ -1898,7 +1898,7 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
                                                         + "VALUES (1, CAST(10 AS BIGINT))")
                                         .await(30, TimeUnit.SECONDS))
                 .rootCause()
-                .isInstanceOf(IllegalStateException.class)
+                .isInstanceOf(ValidationException.class)
                 .hasMessageContaining("client.writer.enable-idempotence");
 
         // Field retract support is validated when a retract is applied, so insert-only writes on a
