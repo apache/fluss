@@ -146,6 +146,12 @@ public class FlinkSource<OUT>
     }
 
     @VisibleForTesting
+    @Nullable
+    ScanProjection[] getVariantProjections() {
+        return variantProjections == null ? null : variantProjections.clone();
+    }
+
+    @VisibleForTesting
     OffsetsInitializer getStoppingOffsetsInitializer() {
         return stoppingOffsetsInitializer;
     }

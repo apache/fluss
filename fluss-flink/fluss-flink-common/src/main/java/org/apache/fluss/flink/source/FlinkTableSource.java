@@ -26,7 +26,6 @@ import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.flink.FlinkConnectorOptions;
 import org.apache.fluss.flink.adapter.SupportsExpressionPushDownAdapter;
 import org.apache.fluss.flink.adapter.SupportsLookupCustomShuffleAdapter;
-import org.apache.fluss.flink.adapter.SupportsLookupCustomShuffleAdapter.InputDataPartitionerAdapter;
 import org.apache.fluss.flink.row.FlinkAsFlussRow;
 import org.apache.fluss.flink.source.deserializer.RowDataDeserializationSchema;
 import org.apache.fluss.flink.source.lookup.FlinkAsyncLookupFunction;
@@ -357,8 +356,9 @@ public class FlinkTableSource
 
     @Override
     public ScanRuntimeProvider getScanRuntimeProvider(ScanContext scanContext) {
-        // handle single row filter scan
-        if (singleRowFilter != null || limit > 0 || selectRowCount) {
+        // BatchScanner cannot extract Variant fields. Flink still enforces LIMIT after the scan.
+        boolean pushDownLimit = limit > 0 && variantProjections == null;
+        if (singleRowFilter != null || pushDownLimit || selectRowCount) {
             Collection<RowData> results;
             if (singleRowFilter != null) {
                 results =
@@ -370,7 +370,7 @@ public class FlinkTableSource
                                 primaryKeyIndexes,
                                 projectedFields,
                                 lakeUnionReadEnabled);
-            } else if (limit > 0) {
+            } else if (pushDownLimit) {
                 results =
                         PushdownUtils.limitScan(
                                 tablePath, flussConfig, tableOutputType, projectedFields, limit);

@@ -81,13 +81,7 @@ final class VariantProjectionPushDown {
     private ResolvedExpression rewrite(ResolvedExpression expression, boolean allowMemberAccess) {
         if (expression instanceof FieldReferenceExpression) {
             FieldReferenceExpression field = (FieldReferenceExpression) expression;
-            if (field.getInputIndex() != 0
-                    || field.getFieldIndex() < 0
-                    || field.getFieldIndex() >= inputType.getFieldCount()
-                    || !field.getName().equals(inputType.getFieldNames().get(field.getFieldIndex()))
-                    || !field.getOutputDataType()
-                            .getLogicalType()
-                            .equals(inputType.getTypeAt(field.getFieldIndex()))) {
+            if (!isValidFieldReference(field)) {
                 return null;
             }
             return reference(ScanProjection.column(field.getName()), field);
@@ -119,6 +113,15 @@ final class VariantProjectionPushDown {
                 : null;
     }
 
+    private boolean isValidFieldReference(FieldReferenceExpression field) {
+        int index = field.getFieldIndex();
+        return field.getInputIndex() == 0
+                && index >= 0
+                && index < inputType.getFieldCount()
+                && field.getName().equals(inputType.getFields().get(index).getName())
+                && field.getOutputDataType().getLogicalType().equals(inputType.getTypeAt(index));
+    }
+
     @Nullable
     private ScanProjection memberSelection(CallExpression call) {
         List<ResolvedExpression> children = call.getResolvedChildren();
@@ -129,11 +132,8 @@ final class VariantProjectionPushDown {
             return null;
         }
         FieldReferenceExpression column = (FieldReferenceExpression) children.get(0);
-        if (column.getInputIndex() != 0
-                || column.getFieldIndex() < 0
-                || column.getFieldIndex() >= inputType.getFieldCount()
-                || !column.getName().equals(inputType.getFieldNames().get(column.getFieldIndex()))
-                || !VariantAdapter.isVariant(inputType.getTypeAt(column.getFieldIndex()))) {
+        if (!isValidFieldReference(column)
+                || !VariantAdapter.isVariant(column.getOutputDataType().getLogicalType())) {
             return null;
         }
         String key =
