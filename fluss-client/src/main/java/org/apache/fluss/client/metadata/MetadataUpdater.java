@@ -285,9 +285,13 @@ public class MetadataUpdater {
     /**
      * Looks up an index bucket leader without requesting metadata from the server.
      *
+     * @param index physical index metadata
+     * @param bucketId zero-based bucket ID within the index
      * @return the leader's server ID, or null if the index or leader is not cached
+     * @throws NullPointerException if {@code index} is null
      * @throws IllegalArgumentException if the bucket ID is outside the index
-     * @throws TableNotExistException if the cached index identity differs
+     * @throws TableNotExistException if the cached metadata shows the main table or index was
+     *     replaced
      */
     @Nullable
     public Integer getCachedIndexLeader(Cluster.IndexMetadata index, int bucketId) {
@@ -306,6 +310,26 @@ public class MetadataUpdater {
         Cluster.IndexMetadata cached =
                 snapshot.getIndexMetadata(index.getIndexTableId()).orElse(null);
         if (cached == null) {
+            Optional<Long> cachedTableId = snapshot.getTableId(index.getMainTablePath());
+            if (cachedTableId.isPresent() && cachedTableId.get() != index.getMainTableId()) {
+                throw new TableNotExistException(
+                        "Main table "
+                                + index.getMainTablePath()
+                                + " no longer has ID "
+                                + index.getMainTableId());
+            }
+            Optional<Cluster.IndexMetadata> replacement =
+                    snapshot.getIndexMetadata(index.getMainTableId(), index.getIndexName());
+            if (replacement.isPresent()
+                    && replacement.get().getIndexTableId() != index.getIndexTableId()) {
+                throw new TableNotExistException(
+                        "Index "
+                                + index.getIndexName()
+                                + " on "
+                                + index.getMainTablePath()
+                                + " no longer has ID "
+                                + index.getIndexTableId());
+            }
             return null;
         }
         if (cached.getMainTableId() != index.getMainTableId()
@@ -325,6 +349,10 @@ public class MetadataUpdater {
     /**
      * Returns the index bucket leader, refreshing metadata on a cache miss.
      *
+     * @param index physical index metadata
+     * @param bucketId zero-based bucket ID within the index
+     * @return the leader's server ID
+     * @throws NullPointerException if {@code index} is null
      * @throws IllegalArgumentException if the bucket ID is outside the index
      * @throws LeaderNotAvailableException if the bucket still has no leader after refresh
      * @throws TableNotExistException if either the main table or index was dropped or replaced

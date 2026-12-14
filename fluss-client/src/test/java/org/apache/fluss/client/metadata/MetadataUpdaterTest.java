@@ -628,6 +628,9 @@ public class MetadataUpdaterTest {
         assertThatThrownBy(() -> updater.leaderForIndex(original, 0))
                 .isInstanceOf(TableNotExistException.class)
                 .hasMessageContaining("no longer has ID 2");
+        assertThatThrownBy(() -> updater.getCachedIndexLeader(original, 0))
+                .isInstanceOf(TableNotExistException.class)
+                .hasMessageContaining("no longer has ID 2");
         assertThat(updater.getCluster().getIndexMetadata(2)).isEmpty();
         Cluster.IndexMetadata recreated = updater.resolveIndexMetadata(path, 1, "idx");
         updater.invalidateIndexRoutes(3);
@@ -635,6 +638,9 @@ public class MetadataUpdaterTest {
         index.setIndexTableId(5);
         assertThatThrownBy(() -> updater.leaderForIndex(recreated, 0))
                 .isInstanceOf(TableNotExistException.class);
+        assertThatThrownBy(() -> updater.getCachedIndexLeader(recreated, 0))
+                .isInstanceOf(TableNotExistException.class)
+                .hasMessageContaining("no longer has ID 1");
         assertThat(updater.getCluster().getIndexMetadata(3)).isEmpty();
         Cluster.IndexMetadata replacement = updater.resolveIndexMetadata(path, 4, "idx");
         updater.invalidateIndexRoutes(5);
