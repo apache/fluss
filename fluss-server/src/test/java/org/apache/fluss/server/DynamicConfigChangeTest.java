@@ -790,9 +790,17 @@ public class DynamicConfigChangeTest {
                                     ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS.key(),
                                     "1,1",
                                     AlterConfigOpType.SET)));
-            assertThat(zookeeperClient.fetchEntityConfig())
+            Map<String, String> beforeRepair = zookeeperClient.fetchEntityConfig();
+            assertThat(beforeRepair)
                     .containsEntry(key, reordered)
                     .containsEntry(ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS.key(), "1,1");
+
+            AlterConfig addDirectory =
+                    new AlterConfig(key, reordered + ",/tmp/third", AlterConfigOpType.SET);
+            assertThatThrownBy(() -> manager.alterConfigs(Collections.singletonList(addDirectory)))
+                    .isInstanceOf(ConfigException.class)
+                    .hasMessageContaining("first entry");
+            assertThat(zookeeperClient.fetchEntityConfig()).isEqualTo(beforeRepair);
 
             manager.alterConfigs(
                     Collections.singletonList(

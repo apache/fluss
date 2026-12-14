@@ -86,8 +86,10 @@ public class RemoteDirDynamicLoader implements ServerReconfigurable, AutoCloseab
                                 ConfigOptions.REMOTE_DATA_DIRS.key(),
                                 ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS.key()));
             }
-            // An older coordinator may have persisted a different order. Allow unrelated updates
-            // until the operator restores the startup directory to the first position.
+            // During startup replay, DynamicServerConfig.applyToServerReconfigurables calls
+            // reconfigure() even if validate() throws (skipErrorConfig=true). This loads the
+            // order persisted by an older coordinator into currentConfiguration so unrelated
+            // updates can proceed until the operator puts the default directory first.
             if (!newRemoteDataDirs.equals(oldRemoteDataDirs)
                     && !defaultRemoteDataDir.equals(newRemoteDataDirs.get(0))) {
                 throw new ConfigException(
