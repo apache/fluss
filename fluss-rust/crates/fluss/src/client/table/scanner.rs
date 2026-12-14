@@ -5069,6 +5069,7 @@ mod tests {
                     records: None,
                     filtered_end_offset,
                     min_retain_offset: None,
+                    all_index_acked_offset: None,
                 }],
             }],
         }
@@ -5125,6 +5126,7 @@ mod tests {
                     records: None,
                     filtered_end_offset: None,
                     min_retain_offset: None,
+                    all_index_acked_offset: None,
                 }],
             }],
         };
@@ -5186,6 +5188,7 @@ mod tests {
                     records: None,
                     filtered_end_offset: None,
                     min_retain_offset: None,
+                    all_index_acked_offset: None,
                 }],
             }],
         };
@@ -5537,6 +5540,7 @@ mod tests {
                             records: None,
                             filtered_end_offset: None,
                             min_retain_offset: None,
+                            all_index_acked_offset: None,
                         }],
                     }],
                 };

@@ -367,10 +367,10 @@ class VariantProjectionCompatibilityTest {
                 if (fetch.getFetchOffset() >= ROW_COUNT) {
                     result =
                             FetchLogResultForBucket.records(
-                                    BUCKET, MemoryLogRecords.EMPTY, ROW_COUNT, -1, -1);
+                                    BUCKET, MemoryLogRecords.EMPTY, ROW_COUNT, -1, null);
                 } else if (remote) {
                     returnedRemote = true;
-                    result = FetchLogResultForBucket.remote(BUCKET, remoteInfo, ROW_COUNT);
+                    result = FetchLogResultForBucket.remote(BUCKET, remoteInfo, ROW_COUNT, null);
                 } else {
                     projection.setCurrentProjection(
                             1,
@@ -382,7 +382,7 @@ class VariantProjectionCompatibilityTest {
                             projection.project(
                                     file.channel(), 0, file.sizeInBytes(), Integer.MAX_VALUE);
                     responseBytes = records.sizeInBytes();
-                    result = FetchLogResultForBucket.records(BUCKET, records, ROW_COUNT, -1, -1);
+                    result = FetchLogResultForBucket.records(BUCKET, records, ROW_COUNT, -1, null);
                 }
                 return CompletableFuture.completedFuture(
                         makeFetchLogResponse(Collections.singletonMap(BUCKET, result)));

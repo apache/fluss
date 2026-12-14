@@ -583,7 +583,7 @@ public class LogFetcherTest {
                         resultForBucketMap.put(
                                 tableBucket,
                                 FetchLogResultForBucket.remote(
-                                        tableBucket, remoteLogFetchInfo, 100L));
+                                        tableBucket, remoteLogFetchInfo, 100L, null));
                     });
             return CompletableFuture.completedFuture(makeFetchLogResponse(resultForBucketMap));
         }
@@ -636,7 +636,7 @@ public class LogFetcherTest {
                         tableBucket,
                         errorReturned
                                 ? FetchLogResultForBucket.records(
-                                        tableBucket, records, highWatermark, -1L, -1L)
+                                        tableBucket, records, highWatermark, -1L, null)
                                 : FetchLogResultForBucket.error(
                                         tableBucket, new ApiError(error, "mock fetch error")));
             }

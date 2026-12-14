@@ -341,7 +341,7 @@ public class LogFetchBufferTest {
                 tableBucket,
                 DATA1_TABLE_PATH,
                 FetchLogResultForBucket.records(
-                        tableBucket, genMemoryLogRecordsByObject(DATA1), 10L, -1L, -1L),
+                        tableBucket, genMemoryLogRecordsByObject(DATA1), 10L, -1L, null),
                 readContext,
                 logScannerStatus,
                 true,

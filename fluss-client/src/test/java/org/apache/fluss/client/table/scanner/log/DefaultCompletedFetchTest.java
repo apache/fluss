@@ -166,7 +166,7 @@ public class DefaultCompletedFetchTest {
                                 createMemoryLogRecords(DATA2, format, magic),
                                 10L,
                                 -1L,
-                                -1L),
+                                null),
                         0L);
         List<ScanRecord> selected = fetch.fetchRecords(10, record -> record.logOffset() % 2 == 0);
         assertThat(selected).extracting(ScanRecord::logOffset).containsExactly(0L, 2L, 4L, 6L, 8L);
@@ -178,7 +178,7 @@ public class DefaultCompletedFetchTest {
                                         createMemoryLogRecords(DATA2, format, magic),
                                         10L,
                                         -1L,
-                                        -1L),
+                                        null),
                                 0L)
                         .fetchRecords(10);
         fetch.drain();
@@ -199,7 +199,7 @@ public class DefaultCompletedFetchTest {
                         createMemoryLogRecords(DATA2, LogFormat.ARROW, recordBatchMagic),
                         10L,
                         -1L,
-                        -1L);
+                        null);
         DefaultCompletedFetch defaultCompletedFetch =
                 makeCompletedFetch(tb, resultForBucket0, fetchOffset);
         List<ScanRecord> scanRecords = defaultCompletedFetch.fetchRecords(8);
@@ -226,7 +226,7 @@ public class DefaultCompletedFetchTest {
                         createMemoryLogRecords(DATA2, LogFormat.ARROW, recordBatchMagic),
                         10L,
                         -1L,
-                        -1L);
+                        null);
         DefaultCompletedFetch defaultCompletedFetch =
                 makeCompletedFetch(tb, resultForBucket0, fetchOffset);
         List<ScanRecord> scanRecords = defaultCompletedFetch.fetchRecords(-10);
@@ -292,7 +292,7 @@ public class DefaultCompletedFetchTest {
             DefaultCompletedFetch fetch =
                     makeCompletedFetch(
                             tb,
-                            FetchLogResultForBucket.records(tb, data, 40L, -1L, -1L),
+                            FetchLogResultForBucket.records(tb, data, 40L, -1L, null),
                             fetchOffset,
                             projection,
                             checkCrcs);
@@ -329,7 +329,7 @@ public class DefaultCompletedFetchTest {
                 makeCompletedFetch(
                         tb,
                         FetchLogResultForBucket.records(
-                                tb, MemoryLogRecords.pointToBytes(batch), 30L, -1L, -1L),
+                                tb, MemoryLogRecords.pointToBytes(batch), 30L, -1L, null),
                         0L,
                         null,
                         false);
@@ -365,7 +365,7 @@ public class DefaultCompletedFetchTest {
                 makeCompletedFetch(
                         tb,
                         FetchLogResultForBucket.records(
-                                tb, concatBatches(bytes, arrowBatch(10L, magic)), 20L, -1L, -1L),
+                                tb, concatBatches(bytes, arrowBatch(10L, magic)), 20L, -1L, null),
                         0L);
         assertThat(fetch.fetchRecords(100)).extracting(ScanRecord::logOffset).containsExactly(0L);
         assertThatThrownBy(() -> fetch.fetchRecords(100))
@@ -415,7 +415,7 @@ public class DefaultCompletedFetchTest {
                 makeCompletedFetch(
                         bucket,
                         FetchLogResultForBucket.records(
-                                bucket, records, evolvedBaseOffset + DATA2.size(), -1L, -1L),
+                                bucket, records, evolvedBaseOffset + DATA2.size(), -1L, null),
                         0L);
         if (hasPrecedingBatch) {
             assertThat(readBatchBaseOffset(fetch, arrowBatches)).isZero();
@@ -468,7 +468,7 @@ public class DefaultCompletedFetchTest {
         DefaultCompletedFetch fetch =
                 makeCompletedFetch(
                         bucket,
-                        FetchLogResultForBucket.records(bucket, records, 2L * batchSize, -1L, -1L),
+                        FetchLogResultForBucket.records(bucket, records, 2L * batchSize, -1L, null),
                         0L);
 
         if (arrowBatches) {
@@ -499,7 +499,7 @@ public class DefaultCompletedFetchTest {
         int bucketId = 0; // records for 0-10.
         TableBucket tb = new TableBucket(DATA2_TABLE_ID, bucketId);
         FetchLogResultForBucket resultForBucket0 =
-                FetchLogResultForBucket.records(tb, MemoryLogRecords.EMPTY, 0L, -1L, -1L);
+                FetchLogResultForBucket.records(tb, MemoryLogRecords.EMPTY, 0L, -1L, null);
         DefaultCompletedFetch defaultCompletedFetch =
                 makeCompletedFetch(tb, resultForBucket0, fetchOffset);
         List<ScanRecord> scanRecords = defaultCompletedFetch.fetchRecords(10);
@@ -542,7 +542,7 @@ public class DefaultCompletedFetchTest {
             memoryLogRecords = createMemoryLogRecords(DATA2, LogFormat.INDEXED, magic);
         }
         FetchLogResultForBucket resultForBucket0 =
-                FetchLogResultForBucket.records(tb, memoryLogRecords, 10L, -1L, -1L);
+                FetchLogResultForBucket.records(tb, memoryLogRecords, 10L, -1L, null);
         DefaultCompletedFetch defaultCompletedFetch =
                 makeCompletedFetch(tb, resultForBucket0, fetchOffset, projection);
         List<ScanRecord> scanRecords = defaultCompletedFetch.fetchRecords(8);
@@ -692,7 +692,7 @@ public class DefaultCompletedFetchTest {
                                 LogFormat.ARROW),
                         3L,
                         -1L,
-                        -1L);
+                        null);
         DefaultCompletedFetch defaultCompletedFetch =
                 new DefaultCompletedFetch(
                         tb,

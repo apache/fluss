@@ -27,11 +27,13 @@ import org.apache.fluss.exception.OutOfOrderSequenceException;
 import org.apache.fluss.exception.StorageBackpressureException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.IndexTableInfo;
+import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.metrics.Gauge;
@@ -47,11 +49,13 @@ import org.apache.fluss.record.LogRecords;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.record.ProjectionPushdownCache;
 import org.apache.fluss.row.BinaryRow;
+import org.apache.fluss.rpc.entity.FollowerFetchOffsets;
 import org.apache.fluss.rpc.entity.PutIndexResultForBucket;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.server.coordinator.LakeCatalogDynamicLoader;
 import org.apache.fluss.server.coordinator.MetadataManager;
+import org.apache.fluss.server.entity.NotifyKvSnapshotOffsetData;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.entity.PutIndexDataForBucket;
 import org.apache.fluss.server.kv.KvFlushScheduler;
@@ -65,6 +69,7 @@ import org.apache.fluss.server.log.FetchParams;
 import org.apache.fluss.server.log.ListOffsetsParam;
 import org.apache.fluss.server.log.LogAppendInfo;
 import org.apache.fluss.server.log.LogReadInfo;
+import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.metadata.ClusterMetadata;
 import org.apache.fluss.server.metadata.PartitionTombstone;
 import org.apache.fluss.server.metadata.TableMetadata;
@@ -86,6 +91,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
@@ -103,6 +109,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -851,6 +858,219 @@ final class ReplicaTest extends ReplicaTestBase {
                 .withSchema(DATA2_ROW_TYPE)
                 .withSchemaGetter(schemaGetter)
                 .isEqualTo(expected);
+    }
+
+    @Test
+    void testSnapshotNotificationSkipsOnlyIndexedMainTable() throws Exception {
+        Replica main = makeIndexedLeader();
+        makeKvTableAsLeader(INDEX_ID, INDEXED_PATH, 0);
+        makeKvTableAsLeader(DATA1_TABLE_ID_PK, DATA1_TABLE_PATH_PK, 0);
+        Replica index = replicaManager.getReplicaOrException(new TableBucket(INDEX_ID, 0));
+        assertThat(index.getTableInfo().isIndexTable()).isTrue();
+        Replica ordinary =
+                replicaManager.getReplicaOrException(new TableBucket(DATA1_TABLE_ID_PK, 0));
+        for (Replica replica : Arrays.asList(main, index, ordinary)) {
+            CompletableFuture<Void> notified = new CompletableFuture<>();
+            replicaManager.notifyKvSnapshotOffset(
+                    new NotifyKvSnapshotOffsetData(
+                            replica.getTableBucket(), 7L, INITIAL_COORDINATOR_EPOCH),
+                    response -> notified.complete(null));
+            notified.get(10, TimeUnit.SECONDS);
+            assertThat(replica.getLogTablet().getMinRetainOffset())
+                    .isEqualTo(replica == main ? 0L : 7L);
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(IndexVisibility.class)
+    void testIndexedSnapshotRetention(IndexVisibility visibility, @TempDir File dir)
+            throws Exception {
+        TestSnapshotContext context = new TestSnapshotContext(dir.getPath());
+        Replica replica = indexedReplica(context, visibility, false);
+        makeKvReplicaAsLeader(replica);
+        putRecordsToLeader(
+                replica,
+                genKvRecordBatch(
+                        Tuple2.of("k1", new Object[] {1, "a"}),
+                        Tuple2.of("k2", new Object[] {2, "b"})));
+        replica.updateAllIndexAckedOffset(1L);
+        assertThat(replica.getLogTablet().getMinRetainOffset()).isZero();
+        context.scheduledExecutorService.triggerAllNonPeriodicTasks();
+        CompletedSnapshot snapshot =
+                context.testKvSnapshotStore.waitUntilSnapshotComplete(replica.getTableBucket(), 0);
+        assertThat(snapshot.getLogOffset()).isEqualTo(2L);
+        context.scheduledExecutorService.triggerNextNonPeriodicScheduledTask(
+                Duration.ofSeconds(10));
+        boolean sync = visibility == IndexVisibility.SYNC;
+        assertThat(replica.getLogTablet().getMinRetainOffset()).isEqualTo(sync ? 0L : 1L);
+        replica.updateAllIndexAckedOffset(3L);
+        assertThat(replica.getAllIndexAckedOffset()).isEqualTo(2L);
+        assertThat(replica.getLogTablet().getMinRetainOffset()).isEqualTo(sync ? 0L : 2L);
+    }
+
+    @Test
+    void testDemotionFencesPendingSnapshotCommit(@TempDir File dir) throws Exception {
+        CompletableFuture<Void> committing = new CompletableFuture<>();
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        TestingCompletedKvSnapshotCommitter committer =
+                new TestingCompletedKvSnapshotCommitter() {
+                    @Override
+                    public void commitKvSnapshot(
+                            CompletedSnapshot snapshot,
+                            int coordinatorEpoch,
+                            int leaderEpoch,
+                            Long previous) {
+                        committing.complete(null);
+                        release.join();
+                        super.commitKvSnapshot(snapshot, coordinatorEpoch, leaderEpoch, previous);
+                    }
+                };
+        ExecutorService worker = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            TestSnapshotContext context =
+                    new TestSnapshotContext(dir.getPath(), committer) {
+                        @Override
+                        public ExecutorService getAsyncOperationsThreadPool() {
+                            return worker;
+                        }
+                    };
+            Replica replica = indexedReplica(context, IndexVisibility.ASYNC, false);
+            makeKvReplicaAsLeader(replica, 0);
+            putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k1", new Object[] {1, "a"})));
+            context.scheduledExecutorService.triggerAllNonPeriodicTasks();
+            committing.get(10, TimeUnit.SECONDS);
+            makeKvReplicaAsFollower(replica, 1);
+            release.complete(null);
+            worker.submit(() -> {}).get(10, TimeUnit.SECONDS);
+            assertThat(
+                            committer
+                                    .getLatestCompletedSnapshot(replica.getTableBucket())
+                                    .getLogOffset())
+                    .isEqualTo(1L);
+            assertThat(replica.getSnapshotMinRetainOffset()).isZero();
+            replica.updateAllIndexAckedOffset(1L);
+            assertThat(replica.getAllIndexAckedOffset()).isZero();
+            assertThat(replica.getLogTablet().getMinRetainOffset()).isZero();
+        } finally {
+            release.complete(null);
+            worker.shutdownNow();
+        }
+    }
+
+    @Test
+    void testFollowerTruncationClampsIndexProgressBeforePromotion(@TempDir File dir)
+            throws Exception {
+        Replica replica =
+                indexedReplica(
+                        new TestSnapshotContext(dir.getPath()), IndexVisibility.ASYNC, false);
+        makeKvReplicaAsLeader(replica, 0);
+        putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k1", new Object[] {1, "a"})));
+        putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k2", new Object[] {2, "b"})));
+        makeKvReplicaAsFollower(replica, 1);
+        replica.updateFollowerFetchOffsets(FollowerFetchOffsets.of(0L, 2L));
+        assertThat(replica.getAllIndexAckedOffset()).isEqualTo(2L);
+
+        replica.truncateTo(1L);
+        assertThat(replica.getLogHighWatermark()).isEqualTo(1L);
+        assertThat(replica.getAllIndexAckedOffset()).isEqualTo(1L);
+        replica.updateFollowerFetchOffsets(FollowerFetchOffsets.of(0L, 1L));
+        assertThat(replica.getAllIndexAckedOffset()).isEqualTo(1L);
+        makeKvReplicaAsLeader(replica, 2);
+        assertThat(replica.getAllIndexAckedOffset()).isEqualTo(1L);
+    }
+
+    @Test
+    void testPromotionPreservesFetchedIndexProgress(@TempDir File dir) throws Exception {
+        Replica replica =
+                indexedReplica(
+                        new TestSnapshotContext(dir.getPath()), IndexVisibility.ASYNC, false);
+        makeKvReplicaAsLeader(replica, 0);
+        putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k1", new Object[] {1, "a"})));
+        makeKvReplicaAsFollower(replica, 1);
+        replica.updateFollowerFetchOffsets(FollowerFetchOffsets.of(0L, 1L));
+        assertThat(replica.getAllIndexAckedOffset()).isEqualTo(1L);
+        makeKvReplicaAsLeader(replica, 2);
+        assertThat(replica.getAllIndexAckedOffset()).isEqualTo(1L);
+        assertThat(replica.getSnapshotMinRetainOffset()).isZero();
+    }
+
+    @Test
+    void testLeaderReactivationRestoresSnapshotBoundAndKeepsIndexProgress(@TempDir File dir)
+            throws Exception {
+        TestSnapshotContext context = new TestSnapshotContext(dir.getPath());
+        Replica replica = indexedReplica(context, IndexVisibility.ASYNC, false);
+        makeKvReplicaAsLeader(replica, 0);
+        putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k1", new Object[] {1, "a"})));
+        replica.updateAllIndexAckedOffset(2L);
+        assertThat(replica.getAllIndexAckedOffset()).isEqualTo(1L);
+        context.scheduledExecutorService.triggerAllNonPeriodicTasks();
+        context.testKvSnapshotStore.waitUntilSnapshotComplete(replica.getTableBucket(), 0);
+        context.scheduledExecutorService.triggerNextNonPeriodicScheduledTask(
+                Duration.ofSeconds(10));
+        assertThat(replica.getSnapshotMinRetainOffset()).isEqualTo(1L);
+
+        context.testKvSnapshotStore.removeSnapshot(replica.getTableBucket(), 0);
+        makeKvReplicaAsLeader(replica, 1);
+        assertThat(replica.getAllIndexAckedOffset()).isEqualTo(1L);
+        assertThat(replica.getSnapshotMinRetainOffset()).isZero();
+    }
+
+    @Test
+    void testIndexedRecoveryExcludesLakeHistory(@TempDir File dir) throws Exception {
+        TestSnapshotContext context = new TestSnapshotContext(dir.getPath());
+        Replica replica = indexedReplica(context, IndexVisibility.ASYNC, true);
+        makeKvReplicaAsLeader(replica, 0);
+        putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k1", new Object[] {1, "a"})));
+        context.scheduledExecutorService.triggerAllNonPeriodicTasks();
+        context.testKvSnapshotStore.waitUntilSnapshotComplete(replica.getTableBucket(), 0);
+        makeKvReplicaAsFollower(replica, 1);
+        LogTablet log = replica.getLogTablet();
+        replica.truncateFullyAndStartAt(1L);
+        log.updateLakeLogStartOffset(0L);
+        log.updateRemoteLogOffsets(1L, 2L, 2L);
+        assertThat(log.logStartOffset()).isZero();
+        assertThat(log.walStartOffset()).isEqualTo(1L);
+        makeKvReplicaAsLeader(replica, 2);
+        assertThat(replica.getAllIndexAckedOffset()).isEqualTo(1L);
+        assertThat(log.getMinRetainOffset()).isEqualTo(1L);
+    }
+
+    @Test
+    void testIndexedRecoveryRejectsWalGap(@TempDir File dir) throws Exception {
+        Replica replica =
+                indexedReplica(new TestSnapshotContext(dir.getPath()), IndexVisibility.ASYNC, true);
+        replica.getLogTablet().updateLakeLogStartOffset(0L);
+        replica.getLogTablet().updateRemoteLogOffsets(1L, 2L, 2L);
+        assertThatThrownBy(() -> makeKvReplicaAsLeader(replica))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("WAL start offset 1 exceeds high watermark 0");
+        assertThat(replica.getKvTablet()).isNull();
+    }
+
+    private Replica indexedReplica(
+            TestSnapshotContext context, IndexVisibility visibility, boolean lake)
+            throws Exception {
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(indexedSchema(visibility))
+                        .distributedBy(3, "a")
+                        .property(ConfigOptions.TABLE_DATALAKE_ENABLED, lake)
+                        .build();
+        TableInfo info =
+                TableInfo.of(
+                        DATA1_TABLE_PATH_PK,
+                        DATA1_TABLE_ID_PK,
+                        DEFAULT_SCHEMA_ID,
+                        descriptor,
+                        conf.get(ConfigOptions.REMOTE_DATA_DIR),
+                        0L,
+                        0L);
+        return makeReplica(
+                DATA1_PHYSICAL_TABLE_PATH_PK,
+                new TableBucket(DATA1_TABLE_ID_PK, 1),
+                true,
+                context,
+                info);
     }
 
     @Test

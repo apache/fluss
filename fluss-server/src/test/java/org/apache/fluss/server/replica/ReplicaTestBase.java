@@ -24,6 +24,8 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.fs.FsPath;
+import org.apache.fluss.metadata.IndexType;
+import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
@@ -51,7 +53,6 @@ import org.apache.fluss.server.kv.snapshot.SnapshotContext;
 import org.apache.fluss.server.kv.snapshot.TestingCompletedKvSnapshotCommitter;
 import org.apache.fluss.server.log.LogManager;
 import org.apache.fluss.server.log.LogTablet;
-import org.apache.fluss.server.log.checkpoint.OffsetCheckpointFile;
 import org.apache.fluss.server.log.remote.RemoteLogManager;
 import org.apache.fluss.server.log.remote.TestingRemoteLogStorage;
 import org.apache.fluss.server.metadata.ClusterMetadata;
@@ -65,8 +66,11 @@ import org.apache.fluss.server.testutils.ServerTestTags;
 import org.apache.fluss.server.zk.NOPErrorHandler;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.ZooKeeperExtension;
+import org.apache.fluss.server.zk.data.BucketAssignment;
+import org.apache.fluss.server.zk.data.IndexRegistration;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
+import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.server.zk.data.TableRegistration;
 import org.apache.fluss.server.zk.data.ZkVersion;
 import org.apache.fluss.testutils.common.AllCallbackWrapper;
@@ -76,6 +80,7 @@ import org.apache.fluss.utils.clock.ManualClock;
 import org.apache.fluss.utils.concurrent.FlussScheduler;
 import org.apache.fluss.utils.function.FunctionWithException;
 import org.apache.fluss.utils.function.ThrowingRunnable;
+import org.apache.fluss.utils.types.Tuple2;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -124,7 +129,6 @@ import static org.apache.fluss.record.TestData.DATA3_TABLE_DESCRIPTOR_PK_AUTO_IN
 import static org.apache.fluss.record.TestData.DATA3_TABLE_ID_PK_AUTO_INC;
 import static org.apache.fluss.record.TestData.DATA3_TABLE_PATH_PK_AUTO_INC;
 import static org.apache.fluss.server.coordinator.CoordinatorContext.INITIAL_COORDINATOR_EPOCH;
-import static org.apache.fluss.server.replica.ReplicaManager.HIGH_WATERMARK_CHECKPOINT_FILE_NAME;
 import static org.apache.fluss.server.zk.data.LeaderAndIsr.INITIAL_BUCKET_EPOCH;
 import static org.apache.fluss.server.zk.data.LeaderAndIsr.INITIAL_LEADER_EPOCH;
 import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsWithWriterId;
@@ -142,6 +146,10 @@ public class ReplicaTestBase {
             new AllCallbackWrapper<>(new ZooKeeperExtension());
 
     protected static final int TABLET_SERVER_ID = 1;
+    protected static final TablePath INDEXED_PATH =
+            TablePath.of(DATA1_TABLE_PATH_PK.getDatabaseName(), "indexed");
+    protected static final long INDEXED_ID = 700001L;
+    protected static final long INDEX_ID = 700002L;
     private static final String TABLET_SERVER_RACK = "rack1";
     protected static ZooKeeperClient zkClient;
     protected static String remoteDataDir;
@@ -489,6 +497,54 @@ public class ReplicaTestBase {
 
     // TODO this is only for single tablet server unit test.
     // TODO add more test cases for partition table which make leader by this method.
+    /** Creates a main replica with a separately addressable physical index. */
+    protected Replica makeIndexedLeader() throws Exception {
+        Schema schema = indexedSchema(IndexVisibility.ASYNC);
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .distributedBy(3, "a")
+                        .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 1)
+                        .build();
+        String dir = conf.get(ConfigOptions.REMOTE_DATA_DIR);
+        IndexRegistration index =
+                IndexRegistration.newIndex(
+                        INDEXED_ID, INDEX_ID, descriptor, schema.getIndexes().get(0), dir);
+        TableAssignment assignment =
+                TableAssignment.builder().add(0, BucketAssignment.of(TABLET_SERVER_ID)).build();
+        int any = ZkVersion.MATCH_ANY_VERSION.getVersion();
+        zkClient.registerTableWithIndexes(
+                INDEXED_PATH,
+                any,
+                any,
+                schema,
+                TableRegistration.newTable(INDEXED_ID, dir, descriptor),
+                assignment,
+                Collections.singletonMap("by_b", Tuple2.of(index, assignment)));
+        TableBucket bucket = new TableBucket(INDEXED_ID, 0);
+        makeKvTableAsLeader(
+                bucket,
+                INDEXED_PATH,
+                Arrays.asList(TABLET_SERVER_ID, 2),
+                Collections.singletonList(TABLET_SERVER_ID),
+                INITIAL_LEADER_EPOCH,
+                false);
+        return replicaManager.getReplicaOrException(bucket);
+    }
+
+    /** Adds a secondary index to the standard KV schema. */
+    protected static Schema indexedSchema(IndexVisibility visibility) {
+        return Schema.newBuilder()
+                .fromSchema(DATA1_SCHEMA_PK)
+                .index(
+                        "by_b",
+                        IndexType.SECONDARY,
+                        Collections.singletonList("b"),
+                        visibility,
+                        null)
+                .build();
+    }
+
     protected void makeKvTableAsLeader(long tableId, TablePath tablePath, int bucketId) {
         makeKvTableAsLeader(
                 new TableBucket(tableId, bucketId), tablePath, INITIAL_LEADER_EPOCH, false);
@@ -617,8 +673,9 @@ public class ReplicaTestBase {
                 replicaManager
                         .getServerMetricGroup()
                         .addTableBucketMetricGroup(physicalTablePath, tableBucket, isPkTable);
+        File dataDir = localDiskManager.selectDataDirForNewBucket(isPkTable);
         return new Replica(
-                localDiskManager.selectDataDirForNewBucket(isPkTable),
+                dataDir,
                 physicalTablePath,
                 tableBucket,
                 logManager,
@@ -626,11 +683,7 @@ public class ReplicaTestBase {
                 conf.get(ConfigOptions.LOG_REPLICA_MAX_LAG_TIME).toMillis(),
                 () -> conf.get(ConfigOptions.LOG_REPLICA_MIN_IN_SYNC_REPLICAS_NUMBER),
                 TABLET_SERVER_ID,
-                new OffsetCheckpointFile.LazyOffsetCheckpoints(
-                        new OffsetCheckpointFile(
-                                new File(
-                                        localDiskManager.dataDirs().get(0),
-                                        HIGH_WATERMARK_CHECKPOINT_FILE_NAME))),
+                new ReplicaWatermarkCheckpoints(dataDir).newReader(),
                 replicaManager.getDelayedWriteManager(),
                 replicaManager.getDelayedFetchLogManager(),
                 replicaManager.getAdjustIsrManager(),

@@ -1272,9 +1272,10 @@ message PbFetchLogRespForBucket {
   // non-empty records field when only trailing batches were filtered. The client should start
   // its next fetch from the later of this offset and the end of the records it received.
   optional int64 filtered_end_offset = 9;
-  // The safe local log retention boundary confirmed by a committed KV snapshot. This is only
-  // returned for KV follower fetches and is distinct from the physical log_start_offset.
+  // The leader-computed WAL retention boundary for KV follower fetches. Distinct from physical log_start_offset.
   optional int64 min_retain_offset = 10;
+  // The exclusive offset acknowledged by all secondary indexes. Only returned to followers of indexed main tables.
+  optional int64 all_index_acked_offset = 11;
 }
 
 message PbPutKvReqForBucket {

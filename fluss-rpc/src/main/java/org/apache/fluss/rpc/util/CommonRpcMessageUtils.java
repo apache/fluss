@@ -26,6 +26,7 @@ import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.remote.RemoteLogFetchInfo;
 import org.apache.fluss.remote.RemoteLogSegment;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
+import org.apache.fluss.rpc.entity.FollowerFetchOffsets;
 import org.apache.fluss.rpc.messages.LookupRequest;
 import org.apache.fluss.rpc.messages.PbAclFilter;
 import org.apache.fluss.rpc.messages.PbAclInfo;
@@ -48,6 +49,8 @@ import org.apache.fluss.security.acl.Resource;
 import org.apache.fluss.security.acl.ResourceFilter;
 import org.apache.fluss.security.acl.ResourceType;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBuf;
+
+import javax.annotation.Nullable;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -231,7 +234,10 @@ public class CommonRpcMessageUtils {
                                 pbRlfInfo.getFirstStartPos());
                 fetchLogResultForBucket =
                         FetchLogResultForBucket.remote(
-                                tb, rlFetchInfo, respForBucket.getHighWatermark());
+                                tb,
+                                rlFetchInfo,
+                                respForBucket.getHighWatermark(),
+                                decodeFollowerFetchOffsets(respForBucket));
             } else {
                 ByteBuffer recordsBuffer = toByteBuffer(respForBucket.getRecordsSlice());
                 LogRecords records =
@@ -247,13 +253,21 @@ public class CommonRpcMessageUtils {
                                 records,
                                 respForBucket.getHighWatermark(),
                                 hasFilteredEndOffset ? respForBucket.getFilteredEndOffset() : -1L,
-                                respForBucket.hasMinRetainOffset()
-                                        ? respForBucket.getMinRetainOffset()
-                                        : -1L);
+                                decodeFollowerFetchOffsets(respForBucket));
             }
         }
 
         return fetchLogResultForBucket;
+    }
+
+    private static @Nullable FollowerFetchOffsets decodeFollowerFetchOffsets(
+            PbFetchLogRespForBucket resp) {
+        if (!resp.hasMinRetainOffset()) {
+            return null;
+        }
+        return FollowerFetchOffsets.of(
+                resp.getMinRetainOffset(),
+                resp.hasAllIndexAckedOffset() ? resp.getAllIndexAckedOffset() : -1L);
     }
 
     public static ByteBuffer toByteBuffer(ByteBuf buf) {

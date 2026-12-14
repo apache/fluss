@@ -60,6 +60,7 @@ import org.apache.fluss.remote.RemoteLogFetchInfo;
 import org.apache.fluss.remote.RemoteLogSegment;
 import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
+import org.apache.fluss.rpc.entity.FollowerFetchOffsets;
 import org.apache.fluss.rpc.entity.LimitScanResultForBucket;
 import org.apache.fluss.rpc.entity.ListOffsetsResultForBucket;
 import org.apache.fluss.rpc.entity.LookupResultForBucket;
@@ -1238,8 +1239,13 @@ public class ServerRpcMessageUtils {
             if (bucketResult.hasFilteredEndOffset()) {
                 fetchLogRespForBucket.setFilteredEndOffset(bucketResult.getFilteredEndOffset());
             }
-            if (bucketResult.hasMinRetainOffset()) {
-                fetchLogRespForBucket.setMinRetainOffset(bucketResult.getMinRetainOffset());
+            FollowerFetchOffsets followerOffsets = bucketResult.getFollowerOffsets();
+            if (followerOffsets != null) {
+                fetchLogRespForBucket.setMinRetainOffset(followerOffsets.getMinRetainOffset());
+                if (followerOffsets.hasAllIndexAckedOffset()) {
+                    fetchLogRespForBucket.setAllIndexAckedOffset(
+                            followerOffsets.getAllIndexAckedOffset());
+                }
             }
             if (tb.getPartitionId() != null) {
                 fetchLogRespForBucket.setPartitionId(tb.getPartitionId());

@@ -18,6 +18,9 @@
 package org.apache.fluss.server.log;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.rpc.entity.FollowerFetchOffsets;
+
+import javax.annotation.Nullable;
 
 /** Structure used for lower level reads. */
 @Internal
@@ -26,17 +29,18 @@ public class LogReadInfo {
     private final FetchDataInfo fetchedData;
     private final long highWatermark;
     private final long logEndOffset;
-    private final long minRetainOffset;
+    private final @Nullable FollowerFetchOffsets followerOffsets;
 
+    /** Creates a read result with optional KV follower offsets. */
     public LogReadInfo(
             FetchDataInfo fetchedData,
             long highWatermark,
             long logEndOffset,
-            long minRetainOffset) {
+            @Nullable FollowerFetchOffsets followerOffsets) {
         this.fetchedData = fetchedData;
         this.highWatermark = highWatermark;
         this.logEndOffset = logEndOffset;
-        this.minRetainOffset = minRetainOffset;
+        this.followerOffsets = followerOffsets;
     }
 
     public FetchDataInfo getFetchedData() {
@@ -51,12 +55,9 @@ public class LogReadInfo {
         return logEndOffset;
     }
 
-    public boolean hasMinRetainOffset() {
-        return minRetainOffset >= 0;
-    }
-
-    public long getMinRetainOffset() {
-        return minRetainOffset;
+    /** Returns the KV follower offsets, or null for other reads. */
+    public @Nullable FollowerFetchOffsets getFollowerOffsets() {
+        return followerOffsets;
     }
 
     @Override
@@ -68,8 +69,8 @@ public class LogReadInfo {
                 + highWatermark
                 + ", logEndOffset="
                 + logEndOffset
-                + ", minRetainOffset="
-                + minRetainOffset
+                + ", followerOffsets="
+                + followerOffsets
                 + ')';
     }
 }

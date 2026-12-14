@@ -31,6 +31,7 @@ import org.apache.fluss.remote.RemoteLogFetchInfo;
 import org.apache.fluss.remote.RemoteLogSegment;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
+import org.apache.fluss.rpc.entity.FollowerFetchOffsets;
 import org.apache.fluss.rpc.entity.LookupResultForBucket;
 import org.apache.fluss.rpc.entity.ProduceLogResultForBucket;
 import org.apache.fluss.rpc.entity.PutKvResultForBucket;
@@ -528,7 +529,8 @@ class ServerRpcMessageUtilsTest {
                                                     physicalPath.getPartitionName(),
                                                     Collections.singletonList(segment),
                                                     0),
-                                            10L)));
+                                            10L,
+                                            null)));
             RemoteLogFetchInfo decoded =
                     CommonRpcMessageUtils.getFetchLogResultForBucket(
                                     bucket,
@@ -621,46 +623,42 @@ class ServerRpcMessageUtilsTest {
     }
 
     @Test
-    void testFetchLogResponseContainsMinRetainOffset() {
-        TableBucket tableBucket = new TableBucket(1L, 0);
-        FetchLogResultForBucket result =
-                FetchLogResultForBucket.records(tableBucket, MemoryLogRecords.EMPTY, 10L, -1L, 8L);
+    void testFollowerFetchOffsetsRoundTrip() {
+        TableBucket bucket = new TableBucket(1L, 0);
+        for (FollowerFetchOffsets offsets :
+                Arrays.asList(
+                        FollowerFetchOffsets.of(10L, 0L),
+                        FollowerFetchOffsets.of(20L, 15L),
+                        FollowerFetchOffsets.of(10L),
+                        null)) {
+            assertFetchRoundTrip(
+                    FetchLogResultForBucket.records(
+                            bucket, MemoryLogRecords.EMPTY, 30L, -1L, offsets));
+        }
+        assertFetchRoundTrip(
+                FetchLogResultForBucket.remote(
+                        bucket,
+                        new RemoteLogFetchInfo("file:/tmp/log", null, Collections.emptyList(), 0),
+                        30L,
+                        FollowerFetchOffsets.of(12L, 8L)));
+    }
 
+    private static void assertFetchRoundTrip(FetchLogResultForBucket result) {
+        TableBucket bucket = result.getTableBucket();
+        FollowerFetchOffsets offsets = result.getFollowerOffsets();
         FetchLogResponse response =
                 ServerRpcMessageUtils.makeFetchLogResponse(
-                        Collections.singletonMap(tableBucket, result));
-
-        PbFetchLogRespForBucket bucketResponse =
+                        Collections.singletonMap(bucket, result));
+        PbFetchLogRespForBucket wire =
                 response.getTablesRespsList().get(0).getBucketsRespsList().get(0);
-        assertThat(bucketResponse.hasMinRetainOffset()).isTrue();
-        assertThat(bucketResponse.getMinRetainOffset()).isEqualTo(8L);
-
-        FetchLogResultForBucket decodedResult =
+        assertThat(wire.hasMinRetainOffset()).isEqualTo(offsets != null);
+        assertThat(wire.hasAllIndexAckedOffset())
+                .isEqualTo(offsets != null && offsets.hasAllIndexAckedOffset());
+        FetchLogResultForBucket decoded =
                 CommonRpcMessageUtils.getFetchLogResultForBucket(
-                        tableBucket, TablePath.of("db", "table"), bucketResponse);
-        assertThat(decodedResult.hasMinRetainOffset()).isTrue();
-        assertThat(decodedResult.getMinRetainOffset()).isEqualTo(8L);
-
-        FetchLogResponse responseWithoutMinRetainOffset =
-                ServerRpcMessageUtils.makeFetchLogResponse(
-                        Collections.singletonMap(
-                                tableBucket,
-                                FetchLogResultForBucket.records(
-                                        tableBucket, MemoryLogRecords.EMPTY, 10L, -1L, -1L)));
-        PbFetchLogRespForBucket bucketResponseWithoutMinRetainOffset =
-                responseWithoutMinRetainOffset
-                        .getTablesRespsList()
-                        .get(0)
-                        .getBucketsRespsList()
-                        .get(0);
-        assertThat(bucketResponseWithoutMinRetainOffset.hasMinRetainOffset()).isFalse();
-        assertThat(
-                        CommonRpcMessageUtils.getFetchLogResultForBucket(
-                                        tableBucket,
-                                        TablePath.of("db", "table"),
-                                        bucketResponseWithoutMinRetainOffset)
-                                .hasMinRetainOffset())
-                .isFalse();
+                        bucket, TablePath.of("db", "table"), wire);
+        assertThat(decoded.fetchFromRemote()).isEqualTo(result.fetchFromRemote());
+        assertThat(decoded.getFollowerOffsets()).isEqualTo(offsets);
     }
 
     @Test

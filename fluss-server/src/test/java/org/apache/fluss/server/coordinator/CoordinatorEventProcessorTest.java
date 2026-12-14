@@ -1340,6 +1340,94 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
     }
 
     @Test
+    void testSnapshotNotificationOnlyForPhysicalIndexAndOrdinaryKv(@TempDir Path dir)
+            throws Exception {
+        initCoordinatorChannel(Collections.singleton(ApiKeys.UPDATE_METADATA));
+        TablePath path = TablePath.of(defaultDatabase, "snapshot_index");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .primaryKey("id")
+                        .index("by_value", "v")
+                        .build();
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .distributedBy(1)
+                        .build()
+                        .withReplicationFactor(REPLICATION_FACTOR);
+        TableAssignment assignment =
+                TableAssignment.builder().add(0, BucketAssignment.of(0, 1, 2)).build();
+        long mainId =
+                metadataManager.createTableWithIndexes(
+                        path,
+                        remoteDataDir,
+                        descriptor,
+                        assignment,
+                        Collections.singletonMap("by_value", assignment),
+                        ZkVersion.MATCH_ANY_VERSION.getVersion(),
+                        false);
+        long indexId =
+                zookeeperClient
+                        .getIndexRegistrations(path, schema)
+                        .get("by_value")
+                        .getIndexTableId();
+        long ordinaryId =
+                createTable(
+                        TablePath.of(defaultDatabase, "snapshot_ordinary"),
+                        new TabletServerInfo[] {
+                            new TabletServerInfo(0, "rack0"),
+                            new TabletServerInfo(1, "rack1"),
+                            new TabletServerInfo(2, "rack2")
+                        });
+        for (long id : new long[] {mainId, indexId, ordinaryId}) {
+            TableBucket bucket = new TableBucket(id, 0);
+            LeaderAndIsr role =
+                    waitValue(
+                            () -> fromCtx(ctx -> ctx.getBucketLeaderAndIsr(bucket)),
+                            Duration.ofSeconds(30),
+                            "leader not elected");
+            CompletableFuture<CommitKvSnapshotResponse> committed = new CompletableFuture<>();
+            eventProcessor
+                    .getCoordinatorEventManager()
+                    .put(
+                            new CommitKvSnapshotEvent(
+                                    new CommitKvSnapshotData(
+                                            mockCompletedSnapshot(dir, bucket, 0),
+                                            role.coordinatorEpoch(),
+                                            role.leaderEpoch(),
+                                            null),
+                                    committed));
+            committed.get(10, TimeUnit.SECONDS);
+            fromCtx(ctx -> null);
+        }
+        retry(
+                Duration.ofSeconds(10),
+                () -> {
+                    List<Long> notified = new ArrayList<>();
+                    for (int server = 0; server < 3; server++) {
+                        TestTabletServerGateway gateway =
+                                (TestTabletServerGateway)
+                                        testCoordinatorChannelManager
+                                                .getTabletServerGateway(server)
+                                                .get();
+                        for (int request = 0; request < gateway.pendingRequestSize(); request++) {
+                            if (gateway.getRequest(request)
+                                    instanceof NotifyKvSnapshotOffsetRequest) {
+                                notified.add(
+                                        ((NotifyKvSnapshotOffsetRequest)
+                                                        gateway.getRequest(request))
+                                                .getTableId());
+                            }
+                        }
+                    }
+                    assertThat(notified)
+                            .containsExactlyInAnyOrder(indexId, indexId, ordinaryId, ordinaryId);
+                });
+    }
+
+    @Test
     void testNotifyOffsetsWithShrinkISR(@TempDir Path tempDir) throws Exception {
         initCoordinatorChannel(Collections.singleton(ApiKeys.UPDATE_METADATA));
         TablePath t1 = TablePath.of(defaultDatabase, "test_notify_with_shrink_isr");

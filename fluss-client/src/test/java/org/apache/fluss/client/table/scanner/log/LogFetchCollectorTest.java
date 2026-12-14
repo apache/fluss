@@ -104,7 +104,7 @@ public class LogFetchCollectorTest {
                 makeCompletedFetch(
                         bucket,
                         FetchLogResultForBucket.records(
-                                bucket, genMemoryLogRecordsByObject(DATA1), 10L, -1L, -1L),
+                                bucket, genMemoryLogRecordsByObject(DATA1), 10L, -1L, null),
                         0L);
         logFetchBuffer.add(fetch);
         logFetchCollector.setRecordFilter((ignored, record) -> false);
@@ -129,7 +129,7 @@ public class LogFetchCollectorTest {
         TableBucket tb = new TableBucket(DATA1_TABLE_ID, bucketId);
         FetchLogResultForBucket resultForBucket0 =
                 FetchLogResultForBucket.records(
-                        tb, genMemoryLogRecordsByObject(DATA1), 10L, -1L, -1L);
+                        tb, genMemoryLogRecordsByObject(DATA1), 10L, -1L, null);
         CompletedFetch completedFetch = makeCompletedFetch(tb, resultForBucket0, fetchOffset);
 
         // Validate that the buffer is empty until after we add the fetch data.
@@ -179,10 +179,10 @@ public class LogFetchCollectorTest {
 
         FetchLogResultForBucket resultForBucket1 =
                 FetchLogResultForBucket.records(
-                        tb1, genMemoryLogRecordsByObject(DATA1), 10L, -1L, -1L);
+                        tb1, genMemoryLogRecordsByObject(DATA1), 10L, -1L, null);
         FetchLogResultForBucket resultForBucket2 =
                 FetchLogResultForBucket.records(
-                        tb2, genMemoryLogRecordsByObject(DATA1), 10L, -1L, -1L);
+                        tb2, genMemoryLogRecordsByObject(DATA1), 10L, -1L, null);
         CompletedFetch completedFetch1 = makeCompletedFetch(tb1, resultForBucket1, 0L);
         CompletedFetch completedFetch2 = makeCompletedFetch(tb2, resultForBucket2, 0L);
 
@@ -214,13 +214,13 @@ public class LogFetchCollectorTest {
                 makeCompletedFetch(
                         tb1,
                         FetchLogResultForBucket.records(
-                                tb1, genMemoryLogRecordsByObject(DATA1), 10L, -1L, -1L),
+                                tb1, genMemoryLogRecordsByObject(DATA1), 10L, -1L, null),
                         0L);
         CompletedFetch completedFetch2 =
                 makeCompletedFetch(
                         tb2,
                         FetchLogResultForBucket.records(
-                                tb2, genMemoryLogRecordsByObject(DATA1), 10L, -1L, -1L),
+                                tb2, genMemoryLogRecordsByObject(DATA1), 10L, -1L, null),
                         0L);
 
         logFetchBuffer.add(completedFetch1);
@@ -265,7 +265,7 @@ public class LogFetchCollectorTest {
         TableBucket tb = new TableBucket(DATA1_TABLE_ID, 0);
         FetchLogResultForBucket result =
                 FetchLogResultForBucket.records(
-                        tb, genMemoryLogRecordsByObject(DATA1), 10L, -1L, -1L);
+                        tb, genMemoryLogRecordsByObject(DATA1), 10L, -1L, null);
         CompletedFetch completedFetch = makeCompletedFetch(tb, result, 0L);
         logFetchBuffer.add(completedFetch);
 
@@ -322,7 +322,7 @@ public class LogFetchCollectorTest {
                 makeCompletedFetch(
                         healthyBucket,
                         FetchLogResultForBucket.records(
-                                healthyBucket, genMemoryLogRecordsByObject(DATA1), 10L, -1L, -1L),
+                                healthyBucket, genMemoryLogRecordsByObject(DATA1), 10L, -1L, null),
                         0L);
         logFetchBuffer.add(failedFetch);
         logFetchBuffer.add(healthyFetch);
@@ -372,7 +372,7 @@ public class LogFetchCollectorTest {
                 makeCompletedFetch(
                         tb,
                         FetchLogResultForBucket.records(
-                                tb, genMemoryLogRecordsByObject(DATA1), 10L, -1L, -1L),
+                                tb, genMemoryLogRecordsByObject(DATA1), 10L, -1L, null),
                         0L);
         logFetchBuffer.add(completedFetch);
         logScannerStatus.unassignScanBuckets(Collections.singletonList(tb));
@@ -417,7 +417,8 @@ public class LogFetchCollectorTest {
                 new LogFetchCollector(logScannerStatus, conf, metadataUpdater);
 
         TableBucket tb = new TableBucket(DATA1_TABLE_ID, 0);
-        FetchLogResultForBucket result = FetchLogResultForBucket.records(tb, records, 4L, -1L, -1L);
+        FetchLogResultForBucket result =
+                FetchLogResultForBucket.records(tb, records, 4L, -1L, null);
         CompletedFetch completedFetch = makeCompletedFetch(tb, result, 0L);
         logFetchBuffer.add(completedFetch);
 

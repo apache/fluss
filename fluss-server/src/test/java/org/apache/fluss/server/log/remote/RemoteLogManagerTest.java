@@ -30,6 +30,7 @@ import org.apache.fluss.remote.RemoteLogFetchInfo;
 import org.apache.fluss.remote.RemoteLogManifest;
 import org.apache.fluss.remote.RemoteLogSegment;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
+import org.apache.fluss.rpc.entity.FollowerFetchOffsets;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
 import org.apache.fluss.server.coordinator.TestCoordinatorGateway;
@@ -64,6 +65,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -83,6 +85,63 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link RemoteLogManager}. */
 class RemoteLogManagerTest extends RemoteLogTestBase {
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testIndexedRemoteCleanupRespectsBothBounds(boolean lake) throws Exception {
+        Replica replica = makeIndexedLeader();
+        LogTablet log = replica.getLogTablet();
+        if (lake) {
+            updateTableConfig(replica, ConfigOptions.TABLE_DATALAKE_ENABLED, "true");
+            log.updateLakeLogEndOffset(10L);
+        }
+        addMultiSegmentsToLogTablet(log, 5, false);
+        remoteLogTaskScheduler.triggerPeriodicScheduledTasks();
+        RemoteLogTablet remote = remoteLogManager.remoteLogTablet(replica.getTableBucket());
+        assertThat(remote.allRemoteLogSegments()).hasSize(4);
+        manualClock.advanceTime(Duration.ofDays(8));
+        log.updateMinRetainOffset(20L);
+        remoteLogTaskScheduler.triggerPeriodicScheduledTasks();
+        assertThat(remote.getRemoteLogStartOffset()).isEqualTo(lake ? 10L : 20L);
+        if (lake) {
+            log.updateLakeLogEndOffset(40L);
+            remoteLogTaskScheduler.triggerPeriodicScheduledTasks();
+            assertThat(remote.getRemoteLogStartOffset()).isEqualTo(20L);
+        }
+        log.updateMinRetainOffset(40L);
+        remoteLogTaskScheduler.triggerPeriodicScheduledTasks();
+        assertThat(remote.allRemoteLogSegments()).isEmpty();
+    }
+
+    @Test
+    void testIndexedFetchOffsetsOnlyReturnedToFollowers() throws Exception {
+        Replica replica = makeIndexedLeader();
+        LogTablet log = replica.getLogTablet();
+        addMultiSegmentsToLogTablet(log, 5);
+        replica.updateAllIndexAckedOffset(45L);
+        log.updateMinRetainOffset(40L);
+        remoteLogTaskScheduler.triggerPeriodicScheduledTasks();
+        log.updateRemoteLogOffsets(0L, 40L, 40L);
+        assertThat(log.localLogStartOffset()).isPositive();
+        for (long offset : new long[] {0L, 50L}) {
+            TableBucket bucket = replica.getTableBucket();
+            for (int reader : new int[] {-1, 2}) {
+                CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> fetched =
+                        new CompletableFuture<>();
+                replicaManager.fetchLogRecords(
+                        new FetchParams(reader, Integer.MAX_VALUE),
+                        Collections.singletonMap(
+                                bucket, new FetchReqInfo(INDEXED_ID, offset, 1024)),
+                        null,
+                        fetched::complete);
+                FetchLogResultForBucket result = fetched.get(10, TimeUnit.SECONDS).get(bucket);
+                assertThat(result.getError()).isEqualTo(ApiError.NONE);
+                assertThat(result.fetchFromRemote()).isEqualTo(offset == 0L);
+                assertThat(result.getFollowerOffsets())
+                        .isEqualTo(reader == -1 ? null : FollowerFetchOffsets.of(40L, 45L));
+            }
+        }
+    }
 
     @BeforeEach
     public void setup() throws Exception {

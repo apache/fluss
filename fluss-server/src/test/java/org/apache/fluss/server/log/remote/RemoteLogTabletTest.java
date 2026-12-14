@@ -171,6 +171,14 @@ class RemoteLogTabletTest extends RemoteLogTestBase {
         // With a 1 ms TTL, the same segment is expired.
         assertThat(remoteLogTablet.expiredRemoteLogSegments(oneHourMs, null, 1L))
                 .containsExactly(segment);
+        long end = segment.remoteLogEndOffset();
+        for (long limit : new long[] {-1L, 0L, end - 1}) {
+            assertThat(remoteLogTablet.expiredRemoteLogSegments(oneHourMs, limit, 1L)).isEmpty();
+        }
+        for (long limit : new long[] {end, end + 1}) {
+            assertThat(remoteLogTablet.expiredRemoteLogSegments(oneHourMs, limit, 1L))
+                    .containsExactly(segment);
+        }
 
         // A non-positive current TTL disables expiration.
         assertThat(remoteLogTablet.expiredRemoteLogSegments(oneHourMs, null, -1L)).isEmpty();

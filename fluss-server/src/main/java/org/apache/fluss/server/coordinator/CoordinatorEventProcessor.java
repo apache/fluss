@@ -2971,6 +2971,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         TableBucket tb = event.getTableBucket();
         TablePath tablePath = coordinatorContext.getTablePathById(tb.getTableId());
         TableInfo tableInfo = coordinatorContext.getTableInfoById(tb.getTableId());
+        boolean hasIndexes = tableInfo != null && !tableInfo.getSchema().getIndexes().isEmpty();
         ioExecutor.execute(
                 () -> {
                     try {
@@ -2989,9 +2990,11 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                                 completedSnapshot,
                                 previousRecoverySnapshotId,
                                 event.getBucketLeaderEpoch());
-                        coordinatorEventManager.put(
-                                new NotifyKvSnapshotOffsetEvent(
-                                        tb, completedSnapshot.getLogOffset()));
+                        if (!hasIndexes) {
+                            coordinatorEventManager.put(
+                                    new NotifyKvSnapshotOffsetEvent(
+                                            tb, completedSnapshot.getLogOffset()));
+                        }
                         callback.complete(new CommitKvSnapshotResponse());
                     } catch (Exception e) {
                         callback.completeExceptionally(e);

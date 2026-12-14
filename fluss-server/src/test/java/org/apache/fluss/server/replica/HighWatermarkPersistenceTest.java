@@ -18,25 +18,123 @@
 package org.apache.fluss.server.replica;
 
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.exception.LogStorageException;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.server.coordinator.TestCoordinatorGateway;
+import org.apache.fluss.server.entity.StopReplicaData;
+import org.apache.fluss.server.entity.StopReplicaResultForBucket;
 import org.apache.fluss.server.log.checkpoint.OffsetCheckpointFile;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
+import java.nio.file.Files;
 import java.time.Duration;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 import static org.apache.fluss.record.TestData.ANOTHER_DATA1;
 import static org.apache.fluss.record.TestData.DATA1;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_ID;
+import static org.apache.fluss.server.coordinator.CoordinatorContext.INITIAL_COORDINATOR_EPOCH;
 import static org.apache.fluss.server.replica.ReplicaManager.HIGH_WATERMARK_CHECKPOINT_FILE_NAME;
+import static org.apache.fluss.server.replica.ReplicaWatermarkCheckpoints.ALL_INDEX_WATERMARK_CHECKPOINT_FILE_NAME;
 import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsByObject;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for the high watermark persistence. */
 final class HighWatermarkPersistenceTest extends ReplicaTestBase {
+
+    @Test
+    void testHighWatermarkSurvivesIndexCheckpointFailure(@TempDir File dir) throws Exception {
+        ReplicaWatermarkCheckpoints files = new ReplicaWatermarkCheckpoints(dir);
+        TableBucket bucket = new TableBucket(INDEXED_ID, 0);
+        File blockingDir = new File(dir, ALL_INDEX_WATERMARK_CHECKPOINT_FILE_NAME);
+        assertThat(blockingDir.mkdir()).isTrue();
+        assertThat(new File(blockingDir, "blocker").createNewFile()).isTrue();
+        assertThatThrownBy(
+                        () ->
+                                files.write(
+                                        Collections.singletonMap(bucket, 10L),
+                                        Collections.singletonMap(bucket, 7L)))
+                .isInstanceOf(LogStorageException.class);
+        assertThat(files.highWatermarkCheckpoint().read()).containsEntry(bucket, 10L);
+    }
+
+    @Test
+    void testIndexCheckpointTracksOnlyOnlineIndexedBuckets() throws Exception {
+        File file = new File(tempDir, ALL_INDEX_WATERMARK_CHECKPOINT_FILE_NAME);
+        replicaManager.checkpointHighWatermarks();
+        assertThat(file).doesNotExist();
+        Replica replica = makeIndexedLeader();
+        TableBucket bucket = replica.getTableBucket();
+        addMultiSegmentsToLogTablet(replica.getLogTablet(), 1);
+        replica.updateAllIndexAckedOffset(7L);
+        replicaManager.checkpointHighWatermarks();
+        assertThat(file).isFile();
+        OffsetCheckpointFile checkpoint = new OffsetCheckpointFile(file);
+        assertThat(checkpoint.read()).containsEntry(bucket, 7L);
+        replica.updateAllIndexAckedOffset(15L);
+        assertThat(replica.getAllIndexAckedOffset()).isEqualTo(10L);
+        replicaManager.checkpointHighWatermarks();
+        assertThat(highWatermarkFor(bucket)).isEqualTo(10L);
+        assertThat(checkpoint.read()).containsEntry(bucket, 10L);
+
+        CompletableFuture<List<StopReplicaResultForBucket>> stopped = new CompletableFuture<>();
+        replicaManager.stopReplicas(
+                INITIAL_COORDINATOR_EPOCH,
+                Collections.singletonList(
+                        new StopReplicaData(bucket, true, true, INITIAL_COORDINATOR_EPOCH, 1)),
+                stopped::complete);
+        assertThat(stopped.get(10, TimeUnit.SECONDS))
+                .containsOnly(new StopReplicaResultForBucket(bucket));
+        replicaManager.checkpointHighWatermarks();
+        assertThat(checkpoint.read()).isEmpty();
+    }
+
+    @Test
+    void testRecoveryCapsStaleIndexCheckpointAtRestoredHighWatermark() throws Exception {
+        Replica leader = makeIndexedLeader();
+        TableBucket bucket = leader.getTableBucket();
+        addMultiSegmentsToLogTablet(leader.getLogTablet(), 1);
+        ReplicaWatermarkCheckpoints files =
+                new ReplicaWatermarkCheckpoints(leader.getLogTablet().getDataDir());
+        files.write(Collections.singletonMap(bucket, 10L), Collections.singletonMap(bucket, 9L));
+        files.highWatermarkCheckpoint().write(Collections.singletonMap(bucket, 6L));
+        Replica restored =
+                makeReplica(
+                        leader.getPhysicalTablePath(), bucket, true, null, leader.getTableInfo());
+        assertThat(restored.getLogHighWatermark()).isEqualTo(6L);
+        assertThat(restored.getAllIndexAckedOffset()).isEqualTo(6L);
+    }
+
+    @Test
+    void testPreInitializationCheckpointPreservesExistingIndexWatermark() throws Exception {
+        TableBucket bucket = new TableBucket(INDEXED_ID, 0);
+        ReplicaWatermarkCheckpoints files = new ReplicaWatermarkCheckpoints(tempDir);
+        files.write(Collections.singletonMap(bucket, 10L), Collections.singletonMap(bucket, 8L));
+        replicaManager.becomeLeaderOrFollower(
+                INITIAL_COORDINATOR_EPOCH, Collections.emptyList(), resp -> {});
+        replicaManager.checkpointHighWatermarks();
+        assertThat(files.newReader().readAllIndexAckedOffset(bucket)).isEqualTo(8L);
+
+        // Loading an ordinary replica in the same directory must not wipe unloaded index progress.
+        makeLogTableAsLeader(0);
+        replicaManager.checkpointHighWatermarks();
+        assertThat(files.newReader().readAllIndexAckedOffset(bucket)).isEqualTo(8L);
+    }
+
+    @Test
+    void testCorruptIndexCheckpointFallsBackToZero() throws Exception {
+        File file = new File(tempDir, ALL_INDEX_WATERMARK_CHECKPOINT_FILE_NAME);
+        Files.write(file.toPath(), Collections.singletonList("invalid version"));
+        assertThat(makeIndexedLeader().getAllIndexAckedOffset()).isZero();
+    }
 
     @Test
     void testHighWatermarkPersistenceSingleReplica() throws Exception {
@@ -54,6 +152,11 @@ final class HighWatermarkPersistenceTest extends ReplicaTestBase {
         replicaManager.checkpointHighWatermarks();
         highWatermark = highWatermarkFor(tableBucket);
         assertThat(highWatermark).isEqualTo(10L);
+        assertThat(
+                        new File(
+                                replica.getLogTablet().getDataDir(),
+                                ALL_INDEX_WATERMARK_CHECKPOINT_FILE_NAME))
+                .doesNotExist();
 
         // set the high watermark for local replica.
         replica.getLogTablet().updateHighWatermark(10L);

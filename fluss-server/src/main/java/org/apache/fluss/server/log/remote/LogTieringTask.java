@@ -37,6 +37,8 @@ import org.apache.fluss.utils.clock.Clock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+
 import java.io.File;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -138,14 +140,11 @@ public class LogTieringTask implements Runnable {
             // clean up.
             List<EnrichedLogSegment> candidateToCopySegments =
                     candidateToCopyLogSegments(logTablet);
-            // Only delete segments that have been tiered to lake to ensure data safety
             TableConfig tableConfig = replica.getTableInfo().getTableConfig();
             List<RemoteLogSegment> expiredRemoteLogSegments =
                     remoteLog.expiredRemoteLogSegments(
                             clock.milliseconds(),
-                            tableConfig.isDataLakeEnabled()
-                                    ? logTablet.getLakeLogEndOffset()
-                                    : null,
+                            maxCleanupOffset(tableConfig, logTablet),
                             tableConfig.getLogTTLMs());
 
             // 1. For these candidateToCopySegments, we will first copy segment files to
@@ -215,6 +214,19 @@ public class LogTieringTask implements Runnable {
                         "Error occurred while copying log segments of bucket: {}", tableBucket, ex);
             }
         }
+    }
+
+    @Nullable
+    private Long maxCleanupOffset(TableConfig tableConfig, LogTablet logTablet) {
+        Long maxCleanupOffset =
+                tableConfig.isDataLakeEnabled() ? logTablet.getLakeLogEndOffset() : null;
+        if (replica.hasIndexes()) {
+            long minRetainOffset = logTablet.getMinRetainOffset();
+            return maxCleanupOffset == null
+                    ? minRetainOffset
+                    : Math.min(maxCleanupOffset, minRetainOffset);
+        }
+        return maxCleanupOffset;
     }
 
     private List<EnrichedLogSegment> candidateToCopyLogSegments(LogTablet log) {

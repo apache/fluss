@@ -225,6 +225,16 @@ public final class LogTablet {
         return Math.min(Math.min(localLogStartOffset(), remoteLogStartOffset), lakeLogStartOffset);
     }
 
+    /** Returns the earliest offset available in local or remote WAL, excluding lake storage. */
+    public long walStartOffset() {
+        long localStart = localLogStartOffset();
+        long remoteStart = remoteLogStartOffset;
+        if (remoteStart != Long.MAX_VALUE && localStart == localLogEndOffset()) {
+            return remoteStart;
+        }
+        return Math.min(localStart, remoteStart);
+    }
+
     public long localLogStartOffset() {
         return localLog.getLocalLogStartOffset();
     }
@@ -1686,7 +1696,7 @@ public final class LogTablet {
         return localLog.getSegments().values();
     }
 
-    @VisibleForTesting
+    /** Returns the minimum log offset that local and remote cleanup must retain. */
     public long getMinRetainOffset() {
         return minRetainOffset.get();
     }
