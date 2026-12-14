@@ -2307,6 +2307,9 @@ class FlussTableITCase extends ClientToServerITCaseBase {
         nonIdempotentConf.set(ConfigOptions.CLIENT_WRITER_ENABLE_IDEMPOTENCE, false);
         try (Connection connection = ConnectionFactory.createConnection(nonIdempotentConf);
                 Table table = connection.getTable(path)) {
+            assertThatThrownBy(() -> table.newUpsert().enableRetract().createWriter())
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("client.writer.enable-idempotence");
             UpsertWriter writer = table.newUpsert().createWriter();
             assertThatThrownBy(() -> writer.retract(row(1, 10L)))
                     .isInstanceOf(IllegalStateException.class)

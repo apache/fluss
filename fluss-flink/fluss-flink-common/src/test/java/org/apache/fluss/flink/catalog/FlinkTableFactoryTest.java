@@ -59,6 +59,7 @@ import org.apache.flink.table.factories.FactoryUtil;
 import org.apache.flink.table.functions.AsyncLookupFunction;
 import org.apache.flink.table.functions.LookupFunction;
 import org.apache.flink.table.runtime.connector.source.LookupRuntimeProviderContext;
+import org.apache.flink.types.RowKind;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -876,10 +877,16 @@ abstract class FlinkTableFactoryTest {
                                 .getChangelogMode(ChangelogMode.all()))
                 .isEqualTo(ChangelogMode.all());
 
+        Configuration batchMode = new Configuration();
+        batchMode.set(ExecutionOptions.RUNTIME_MODE, RuntimeExecutionMode.BATCH);
+        assertThat(createTableSink(OBJECT_IDENTIFIER, schema, options, batchMode))
+                .isInstanceOf(FlinkTableSink.class);
+
         options.put(FlinkConnectorOptions.SINK_IGNORE_DELETE.key(), "true");
         DynamicTableSink sink = createTableSink(schema, options);
         assertThat(sink).isInstanceOf(FlinkTableSink.class);
-        assertThat(sink.getChangelogMode(ChangelogMode.all())).isEqualTo(ChangelogMode.upsert());
+        assertThat(sink.getChangelogMode(ChangelogMode.all()).getContainedKinds())
+                .containsExactlyInAnyOrder(RowKind.INSERT, RowKind.UPDATE_AFTER, RowKind.DELETE);
     }
 
     private ResolvedSchema createBasicSchema() {

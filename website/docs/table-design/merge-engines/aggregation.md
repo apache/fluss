@@ -1532,7 +1532,7 @@ Flink SQL aggregation sinks with `sink.enable-retract=true` and `sink.ignore-del
 SET 'table.exec.sink.upsert-materialize' = 'NONE';
 ```
 
-The materializer maintains an upsert view for each target primary key. It can suppress the original retraction and emit an older row as a new contribution. For example, if two source keys contribute 10 and 20 to the same target key, deleting the second source row should leave a SUM of 10. Restoring the earlier row as another contribution can produce 40. With retract disabled, the sink follows Flink's existing planning rules.
+The materializer maintains an upsert view for each target primary key. It can suppress the original retraction and emit an older row as a new contribution. For example, if two source keys contribute 10 and 20 to the same target key, deleting the second source row should leave a SUM of 10. Restoring the earlier row as another contribution can produce 40. With retract disabled, the sink follows Flink's existing planning rules. On Flink 2.3+, when the source primary key differs from the target aggregation primary key, also configure `table.exec.sink.require-on-conflict` (or specify an `ON CONFLICT` clause) according to Flink's planner rules.
 
 For an aggregation sink with `sink.enable-retract=true` and `sink.ignore-delete=false`:
 

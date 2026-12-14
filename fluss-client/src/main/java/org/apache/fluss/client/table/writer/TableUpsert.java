@@ -127,6 +127,13 @@ public class TableUpsert implements Upsert {
                         "RETRACT requires an aggregation table in DEFAULT merge mode: "
                                 + tablePath);
             }
+            if (!writerClient.isIdempotenceEnabled()) {
+                throw new IllegalStateException(
+                        "RETRACT requires the idempotent writer to be enabled, because retract is "
+                                + "not idempotent and relies on server-side batch deduplication "
+                                + "for retry correctness. Please enable "
+                                + "'client.writer.enable-idempotence'.");
+            }
         }
         // Check that OVERWRITE mode is only used with tables that have a merge engine
         if (mergeMode == MergeMode.OVERWRITE) {

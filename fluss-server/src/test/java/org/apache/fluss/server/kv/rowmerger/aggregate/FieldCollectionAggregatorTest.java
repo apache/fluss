@@ -117,22 +117,31 @@ class FieldCollectionAggregatorTest {
         Schema schema = schema(DataTypes.ARRAY(DataTypes.INT()), AggFunctions.COLLECT(distinct));
         AggregateRowMerger merger = merger(schema, format);
         BinaryValue result =
-                merger.merge(null, value(schema, format, GenericArray.of(1, 1, 2, null)));
-        result = merger.retract(result, value(schema, format, GenericArray.of(1, null, 99)));
+                copyValue(
+                        merger.merge(null, value(schema, format, GenericArray.of(1, 1, 2, null))));
+        result =
+                copyValue(
+                        merger.retract(
+                                result, value(schema, format, GenericArray.of(1, null, 99))));
         assertCollectedValues(
                 result, DataTypes.INT(), distinct ? new Object[] {2} : new Object[] {1, 2});
-        result = merger.retract(result, value(schema, format, null));
+        result = copyValue(merger.retract(result, value(schema, format, null)));
         assertCollectedValues(
                 result, DataTypes.INT(), distinct ? new Object[] {2} : new Object[] {1, 2});
-        result = merger.retract(result, value(schema, format, GenericArray.of(1, 2)));
+        result = copyValue(merger.retract(result, value(schema, format, GenericArray.of(1, 2))));
         assertCollectedValues(result, DataTypes.INT());
 
-        BinaryValue absent = merger.retract(null, value(schema, format, GenericArray.of(1)));
+        BinaryValue absent =
+                copyValue(merger.retract(null, value(schema, format, GenericArray.of(1))));
         assertThat(absent.row.isNullAt(1)).isTrue();
         assertCollectedValues(
                 merger.merge(absent, value(schema, format, GenericArray.of(1))),
                 DataTypes.INT(),
                 1);
+    }
+
+    private static BinaryValue copyValue(BinaryValue value) {
+        return new BinaryValue(value.schemaId, value.row.copy());
     }
 
     @ParameterizedTest(name = "{0}, retract element={1}")

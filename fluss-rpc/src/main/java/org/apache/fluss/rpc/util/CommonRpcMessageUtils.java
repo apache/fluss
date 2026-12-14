@@ -33,6 +33,7 @@ import org.apache.fluss.rpc.messages.PbAclInfo;
 import org.apache.fluss.rpc.messages.PbFetchLogRespForBucket;
 import org.apache.fluss.rpc.messages.PbKeyValue;
 import org.apache.fluss.rpc.messages.PbPartitionSpec;
+import org.apache.fluss.rpc.messages.PbPutKvReqForBucket;
 import org.apache.fluss.rpc.messages.PbRemoteLogFetchInfo;
 import org.apache.fluss.rpc.messages.PbRemoteLogSegment;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
@@ -87,9 +88,13 @@ public class CommonRpcMessageUtils {
 
     /** Returns whether any batch in a put-KV request carries explicit mutation types. */
     public static boolean hasKvMutationType(PutKvRequest request) {
+        int headerSize = DefaultKvRecordBatch.RECORD_BATCH_HEADER_SIZE;
         for (int i = 0; i < request.getBucketsReqsCount(); i++) {
-            ByteBuf records = request.getBucketsReqAt(i).getRecordsSlice();
-            int headerSize = DefaultKvRecordBatch.RECORD_BATCH_HEADER_SIZE;
+            PbPutKvReqForBucket bucketReq = request.getBucketsReqAt(i);
+            if (!bucketReq.hasRecords()) {
+                continue;
+            }
+            ByteBuf records = bucketReq.getRecordsSlice();
             if (records.readableBytes() >= headerSize
                     && DefaultKvRecordBatch.hasMutationType(
                             records.nioBuffer(records.readerIndex(), headerSize))) {

@@ -224,8 +224,9 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
                             + "Table: "
                             + tablePath);
         }
-        if (mergeMode == MergeMode.OVERWRITE) {
-            throw new IllegalStateException("RETRACT cannot be applied in OVERWRITE merge mode.");
+        if (mergeMode != MergeMode.DEFAULT) {
+            throw new IllegalStateException(
+                    "RETRACT cannot be applied in " + mergeMode + " merge mode.");
         }
         // Retract is not idempotent (a duplicated retract subtracts twice), so it must not be
         // used when the idempotent writer is disabled: retries could silently corrupt the
@@ -237,7 +238,6 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
                             + "retry correctness. Please enable 'client.writer.enable-idempotence'.");
         }
         checkFieldCount(row);
-        useMutationType = true;
         byte[] key = primaryKeyEncoder.encodeKey(row);
         byte[] bucketKey = bucketCalculator.encodeKey(row, key);
         WriteRecord record =
@@ -250,6 +250,7 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
                         writeFormat,
                         targetColumns,
                         mergeMode);
+        useMutationType = true;
         return sendWithResult(record, RetractResult::new);
     }
 

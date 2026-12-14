@@ -41,6 +41,7 @@ import org.apache.fluss.flink.lake.LakeFlinkCatalog;
 import org.apache.fluss.flink.procedure.FlussProcedureContext;
 import org.apache.fluss.flink.procedure.ProcedureManager;
 import org.apache.fluss.flink.utils.CatalogExceptionUtils;
+import org.apache.fluss.flink.utils.FlinkAggFunctionParser;
 import org.apache.fluss.flink.utils.FlinkConversions;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.DatabaseChange;
@@ -745,7 +746,9 @@ public class FlinkCatalog extends AbstractCatalog {
             } else if (change instanceof TableChange.ResetOption) {
                 key = ((TableChange.ResetOption) change).getKey();
             }
-            if (key != null && ALTER_DISALLOW_OPTIONS.contains(key)) {
+            if (key != null
+                    && (ALTER_DISALLOW_OPTIONS.contains(key)
+                            || FlinkAggFunctionParser.isIgnoreRetractOption(key))) {
                 throw new CatalogException(
                         "The option '" + key + "' is not supported to alter yet.");
             }

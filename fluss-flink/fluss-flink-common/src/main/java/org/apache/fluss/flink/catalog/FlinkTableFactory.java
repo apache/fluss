@@ -234,7 +234,8 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
         boolean effectiveEnableRetract = enableRetract && !sinkIgnoreDelete;
         MergeEngineType mergeEngineType =
                 tableOptions.get(toFlinkOption(ConfigOptions.TABLE_MERGE_ENGINE));
-        if (effectiveEnableRetract
+        if (isStreamingMode
+                && effectiveEnableRetract
                 && mergeEngineType == MergeEngineType.AGGREGATION
                 && context.getConfiguration().get(TABLE_EXEC_SINK_UPSERT_MATERIALIZE)
                         != UpsertMaterialize.NONE) {

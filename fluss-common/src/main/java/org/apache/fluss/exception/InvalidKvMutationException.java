@@ -19,7 +19,11 @@ package org.apache.fluss.exception;
 
 import org.apache.fluss.annotation.PublicEvolving;
 
-/** Invalid operation or payload in a KV batch carrying explicit mutation types. */
+/**
+ * Invalid operation or payload in a KV batch carrying explicit mutation types.
+ *
+ * @since 1.1
+ */
 @PublicEvolving
 public class InvalidKvMutationException extends InvalidRecordException {
 
