@@ -270,6 +270,19 @@ public final class Cluster {
         return withIndexes(indexMetadataById, routes);
     }
 
+    /** Removes the identity and routes of the given physical index table. */
+    public Cluster removeIndexMetadata(long indexTableId) {
+        if (!indexMetadataById.containsKey(indexTableId)
+                && !availableIndexLocationsById.containsKey(indexTableId)) {
+            return this;
+        }
+        Map<Long, IndexMetadata> indexes = new HashMap<>(indexMetadataById);
+        Map<Long, List<BucketLocation>> routes = new HashMap<>(availableIndexLocationsById);
+        indexes.remove(indexTableId);
+        routes.remove(indexTableId);
+        return withIndexes(indexes, routes);
+    }
+
     /** Removes all index identities and routes for the given main table path. */
     public Cluster removeIndexMetadata(TablePath mainTablePath) {
         checkNotNull(mainTablePath, "mainTablePath must not be null");
@@ -535,6 +548,11 @@ public final class Cluster {
                 Collections.emptyMap(),
                 Collections.emptyMap(),
                 Collections.emptyMap());
+    }
+
+    /** Returns the cached leader of an index bucket, or null if unavailable. */
+    public @Nullable Integer leaderForIndex(long indexTableId, int bucketId) {
+        return leaderFor(new TableBucket(indexTableId, bucketId));
     }
 
     /** Get the current leader for the given table-bucket. */

@@ -105,6 +105,12 @@ class ClusterTest {
         assertThatThrownBy(() -> cluster.getIndexMetadataById().clear())
                 .isInstanceOf(UnsupportedOperationException.class);
         TableBucket bucket = new TableBucket(99L, 0);
+        Cluster removed = cluster.removeIndexMetadata(99L);
+        assertThat(removed.getIndexMetadata(99L)).isEmpty();
+        assertThat(removed.leaderForIndex(99L, 0)).isNull();
+        assertThat(removed.getIndexMetadata(100L)).contains(indexes.get(100L));
+        assertThat(removed.leaderForIndex(100L, 0)).isEqualTo(1);
+        assertThat(removed.removeIndexMetadata(99L)).isSameAs(removed);
         Cluster invalid =
                 cluster.invalidPhysicalTableBucketAndPartitionMeta(
                         Collections.singleton(DATA1_PHYSICAL_TABLE_PATH));

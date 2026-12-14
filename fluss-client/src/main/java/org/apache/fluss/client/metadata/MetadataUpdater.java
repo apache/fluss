@@ -285,78 +285,84 @@ public class MetadataUpdater {
     /**
      * Looks up an index bucket leader without requesting metadata from the server.
      *
-     * @param mainTablePath path of the main table
-     * @param mainTableId expected ID of the main table
-     * @param indexTableId physical index table ID
-     * @param bucketId zero-based bucket ID within the index
      * @return the leader's server ID, or null if the index or leader is not cached
-     * @throws NullPointerException if the path is null
-     * @throws IllegalArgumentException if the bucket ID is negative or outside the cached index
-     * @throws TableNotExistException if the cached index belongs to a different main table
+     * @throws IllegalArgumentException if the bucket ID is outside the index
+     * @throws TableNotExistException if the cached index identity differs
      */
     @Nullable
-    public Integer getCachedIndexLeader(
-            TablePath mainTablePath, long mainTableId, long indexTableId, int bucketId) {
-        checkNotNull(mainTablePath, "mainTablePath must not be null");
-        checkArgument(bucketId >= 0, "bucketId must be non-negative");
-        Cluster snapshot = cluster;
-        Cluster.IndexMetadata index = snapshot.getIndexMetadata(indexTableId).orElse(null);
-        if (index == null) {
-            return null;
-        }
+    public Integer getCachedIndexLeader(Cluster.IndexMetadata index, int bucketId) {
+        return getCachedIndexLeader(cluster, index, bucketId);
+    }
+
+    @Nullable
+    private static Integer getCachedIndexLeader(
+            Cluster snapshot, Cluster.IndexMetadata index, int bucketId) {
+        checkNotNull(index, "index must not be null");
         checkArgument(
-                bucketId < index.getBucketCount(),
+                bucketId >= 0 && bucketId < index.getBucketCount(),
                 "bucketId %s out of range [0, %s)",
                 bucketId,
                 index.getBucketCount());
-        if (index.getMainTableId() != mainTableId
-                || !index.getMainTablePath().equals(mainTablePath)) {
-            throw new TableNotExistException(
-                    "Index "
-                            + indexTableId
-                            + " does not belong to "
-                            + mainTablePath
-                            + " ("
-                            + mainTableId
-                            + ")");
+        Cluster.IndexMetadata cached =
+                snapshot.getIndexMetadata(index.getIndexTableId()).orElse(null);
+        if (cached == null) {
+            return null;
         }
-        return snapshot.leaderFor(new TableBucket(indexTableId, bucketId));
+        if (cached.getMainTableId() != index.getMainTableId()
+                || !cached.getMainTablePath().equals(index.getMainTablePath())
+                || !cached.getIndexName().equals(index.getIndexName())) {
+            throw new TableNotExistException(
+                    "Cached index "
+                            + index.getIndexTableId()
+                            + " does not match "
+                            + index.getIndexName()
+                            + " on "
+                            + index.getMainTablePath());
+        }
+        return snapshot.leaderForIndex(index.getIndexTableId(), bucketId);
     }
 
     /**
-     * Refreshes index routes without switching an existing reader to a recreated index.
+     * Returns the index bucket leader, refreshing metadata on a cache miss.
      *
-     * @param mainTablePath path of the main table
-     * @param mainTableId expected ID of the main table
-     * @param indexName name of the index declared on the main table
-     * @param expectedIndexTableId physical index table ID held by the reader
-     * @return the refreshed metadata for the expected index
-     * @throws NullPointerException if the path or name is null
-     * @throws IllegalArgumentException if the name is empty
+     * @throws IllegalArgumentException if the bucket ID is outside the index
+     * @throws LeaderNotAvailableException if the bucket still has no leader after refresh
      * @throws TableNotExistException if either the main table or index was dropped or replaced
      * @throws RetriableException if metadata is temporarily unavailable
      * @throws FlussRuntimeException if the refresh is interrupted or otherwise fails
      */
-    public Cluster.IndexMetadata refreshIndexRoutes(
-            TablePath mainTablePath,
-            long mainTableId,
-            String indexName,
-            long expectedIndexTableId) {
-        checkNotNull(mainTablePath, "mainTablePath must not be null");
-        checkNotNull(indexName, "indexName must not be null");
-        checkArgument(!indexName.isEmpty(), "indexName must not be empty");
-        Cluster updated = refreshIndexMetadata(mainTablePath);
-        Cluster.IndexMetadata index = requireIndex(updated, mainTablePath, mainTableId, indexName);
-        if (index.getIndexTableId() != expectedIndexTableId) {
+    public int leaderForIndex(Cluster.IndexMetadata index, int bucketId) {
+        Integer cached = getCachedIndexLeader(cluster, index, bucketId);
+        if (cached != null) {
+            return cached;
+        }
+        Cluster updated = refreshIndexMetadata(index.getMainTablePath());
+        Cluster.IndexMetadata refreshed =
+                requireIndex(
+                        updated,
+                        index.getMainTablePath(),
+                        index.getMainTableId(),
+                        index.getIndexName());
+        if (refreshed.getIndexTableId() != index.getIndexTableId()) {
             throw new TableNotExistException(
                     "Index "
-                            + indexName
+                            + index.getIndexName()
                             + " on "
-                            + mainTablePath
+                            + index.getMainTablePath()
                             + " no longer has ID "
-                            + expectedIndexTableId);
+                            + index.getIndexTableId());
         }
-        return index;
+        Integer leader = updated.leaderForIndex(index.getIndexTableId(), bucketId);
+        if (leader == null) {
+            throw new LeaderNotAvailableException(
+                    "Leader not available for index "
+                            + index.getIndexName()
+                            + " (tableId="
+                            + index.getIndexTableId()
+                            + ") bucket "
+                            + bucketId);
+        }
+        return leader;
     }
 
     private static Optional<Cluster.IndexMetadata> findIndex(
@@ -390,6 +396,11 @@ public class MetadataUpdater {
         cluster = cluster.invalidIndexBucketMeta(indexTableId);
     }
 
+    /** Discards the cached identity and routes of a dropped index. */
+    public void evictIndexMetadata(long indexTableId) {
+        cluster = cluster.removeIndexMetadata(indexTableId);
+    }
+
     private Cluster refreshIndexMetadata(TablePath mainTablePath) {
         ServerNode serverNode = null;
         try {
@@ -414,7 +425,9 @@ public class MetadataUpdater {
         } catch (Exception e) {
             Throwable t = stripExecutionException(e);
             if (t instanceof TableNotExistException) {
-                cluster = cluster.removeIndexMetadata(mainTablePath);
+                synchronized (this) {
+                    cluster = cluster.removeIndexMetadata(mainTablePath);
+                }
                 throw (TableNotExistException) t;
             }
             if (t instanceof LeaderNotAvailableException || t instanceof StaleMetadataException) {

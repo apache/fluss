@@ -122,13 +122,13 @@ class MetadataUpdaterITCase {
         cluster.waitAndGetLeaderReplica(new TableBucket(index, 0));
         MetadataUpdater updater =
                 new MetadataUpdater(cluster.getClientConfig(), cluster.getRpcClient());
-        assertThat(updater.resolveIndexMetadata(path, owner, "by_v").getIndexTableId())
-                .isEqualTo(index);
-        assertThat(updater.getCachedIndexLeader(path, owner, index, 0)).isZero();
+        Cluster.IndexMetadata metadata = updater.resolveIndexMetadata(path, owner, "by_v");
+        assertThat(metadata.getIndexTableId()).isEqualTo(index);
+        assertThat(updater.getCachedIndexLeader(metadata, 0)).isZero();
         updater.invalidateIndexRoutes(index);
-        assertThat(updater.getCachedIndexLeader(path, owner, index, 0)).isNull();
-        updater.refreshIndexRoutes(path, owner, "by_v", index);
-        assertThat(updater.getCachedIndexLeader(path, owner, index, 0)).isZero();
+        assertThat(updater.getCachedIndexLeader(metadata, 0)).isNull();
+        assertThat(updater.leaderForIndex(metadata, 0)).isZero();
+        assertThat(updater.getCachedIndexLeader(metadata, 0)).isZero();
     }
 
     @ParameterizedTest
