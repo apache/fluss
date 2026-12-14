@@ -587,15 +587,13 @@ public class KvRecoverHelper {
 
         @Override
         public AutoIncIDRange getNewRange() {
-            long newStart = current + 1;
-            // id range is starting from [1, end], so if newStart is greater than end, it means we
-            // have exhausted the id range, and the kv tablet has allocate a new range after the
-            // snapshot, so we calculate the new range based on the current new start
+            // Replay only proves that the segment containing the last consumed ID was allocated.
+            // At its boundary the range must stay empty until the generator reserves another one.
             long newEnd = end;
-            while (newStart > newEnd) {
+            while (current > newEnd) {
                 newEnd = newEnd + autoIncrementCacheSize;
             }
-            return new AutoIncIDRange(columnId, newStart, newEnd);
+            return new AutoIncIDRange(columnId, current + 1, newEnd);
         }
     }
 
