@@ -25,7 +25,7 @@ import javax.annotation.Nullable;
 import java.nio.ByteBuffer;
 
 /**
- * A kv record is a tuple consisting of a key, and a nullable {@link BinaryRow}.
+ * A kv record consisting of a key, a {@link MutationType}, and a nullable {@link BinaryRow}.
  *
  * @since 0.1
  */
@@ -40,9 +40,11 @@ public interface KvRecord {
     ByteBuffer getKey();
 
     /**
-     * Get the row of the kv record. If the row is null, it means the record is a delete record.
+     * Get the row of the kv record. {@link MutationType#DELETE} records carry no row ({@code
+     * null}); {@link MutationType#UPSERT} and {@link MutationType#RETRACT} records carry a non-null
+     * row.
      *
-     * @return the row of the kv record, which is BinaryRow.
+     * @return the row of the kv record, or {@code null} for deletes
      */
     @Nullable
     BinaryRow getRow();
@@ -58,7 +60,9 @@ public interface KvRecord {
      * Get the mutation type of this record. Records without an explicit mutation type infer it from
      * the row: {@link MutationType#UPSERT} for a non-null row, {@link MutationType#DELETE} for a
      * null row.
+     *
+     * @return the mutation type of this record
+     * @since 1.1
      */
-    @PublicEvolving
     MutationType getMutationType();
 }

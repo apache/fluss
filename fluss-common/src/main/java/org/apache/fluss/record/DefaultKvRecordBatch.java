@@ -21,6 +21,7 @@ import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.exception.CorruptMessageException;
+import org.apache.fluss.exception.InvalidKvMutationException;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.record.bytesview.BytesView;
 import org.apache.fluss.utils.CloseableIterator;
@@ -189,17 +190,21 @@ public class DefaultKvRecordBatch implements KvRecordBatch {
     }
 
     private Iterator<KvRecord> iterator(ReadContext readContext) {
+        final boolean hasMutationType = hasMutationType();
+        final int batchEnd = hasMutationType ? validatedBatchEnd() : 0;
         if (getRecordCount() == 0) {
+            if (hasMutationType && batchEnd != position + RECORD_BATCH_HEADER_SIZE) {
+                throw new InvalidKvMutationException(
+                        "Empty KV record batch with mutation type has "
+                                + (batchEnd - position - RECORD_BATCH_HEADER_SIZE)
+                                + " unexpected trailing bytes.");
+            }
             return Collections.emptyIterator();
         }
-        final boolean hasMutationType = hasMutationType();
-        final int batchEnd =
-                hasMutationType ? position + Math.min(sizeInBytes(), segment.size() - position) : 0;
 
         return new KvRecordIterator() {
             final short schemaId = schemaId();
             int position = DefaultKvRecordBatch.this.position + RECORD_BATCH_HEADER_SIZE;
-            int iteratorNumber = 0;
 
             @Override
             protected KvRecord readNext() {
@@ -211,13 +216,18 @@ public class DefaultKvRecordBatch implements KvRecordBatch {
                 } else {
                     kvRecord = DefaultKvRecord.readFrom(segment, position, schemaId, readContext);
                 }
-                iteratorNumber++;
                 position += kvRecord.getSizeInBytes();
                 return kvRecord;
             }
 
             @Override
             protected boolean ensureNoneRemaining() {
+                if (hasMutationType && position != batchEnd) {
+                    throw new InvalidKvMutationException(
+                            "KV record batch with mutation type has "
+                                    + (batchEnd - position)
+                                    + " unexpected trailing bytes.");
+                }
                 return true;
             }
 
@@ -226,6 +236,22 @@ public class DefaultKvRecordBatch implements KvRecordBatch {
                 // do nothing
             }
         };
+    }
+
+    private int validatedBatchEnd() {
+        int batchSize = sizeInBytes();
+        int available = segment.size() - position;
+        if (batchSize < RECORD_BATCH_HEADER_SIZE || batchSize > available) {
+            throw new InvalidKvMutationException(
+                    "Invalid KV record batch size "
+                            + batchSize
+                            + " at position "
+                            + position
+                            + " (available bytes: "
+                            + available
+                            + ").");
+        }
+        return position + batchSize;
     }
 
     private long computeChecksum() {

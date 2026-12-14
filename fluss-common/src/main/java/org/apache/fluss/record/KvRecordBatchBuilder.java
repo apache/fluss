@@ -41,6 +41,7 @@ import static org.apache.fluss.record.KvRecordBatch.CURRENT_KV_MAGIC_VALUE;
 import static org.apache.fluss.record.LogRecordBatchFormat.NO_BATCH_SEQUENCE;
 import static org.apache.fluss.record.LogRecordBatchFormat.NO_WRITER_ID;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
+import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /** Builder for {@link DefaultKvRecordBatch} memory bytes. */
 public class KvRecordBatchBuilder implements AutoCloseable {
@@ -116,10 +117,7 @@ public class KvRecordBatchBuilder implements AutoCloseable {
      * according to whether this builder includes the extra MutationType byte.
      */
     public boolean hasRoomFor(byte[] key, @Nullable BinaryRow row) {
-        int recordSize =
-                hasMutationType
-                        ? DefaultKvRecord.sizeOfWithMutationType(key, row)
-                        : DefaultKvRecord.sizeOf(key, row);
+        int recordSize = DefaultKvRecord.sizeOf(key, row, hasMutationType);
         return sizeInBytes + recordSize <= writeLimit;
     }
 
@@ -138,13 +136,14 @@ public class KvRecordBatchBuilder implements AutoCloseable {
         appendRecord(mutationType, key, row);
     }
 
-    /** Appends a record with an explicit operation to a batch with mutation types. */
+    /** Appends a record with an explicit {@link MutationType} to a batch with mutation types. */
     @Internal
     public void append(MutationType mutationType, byte[] key, @Nullable BinaryRow row)
             throws IOException {
         if (!hasMutationType) {
             throw new IllegalStateException("Batch does not carry explicit mutation types.");
         }
+        checkNotNull(mutationType, "mutationType must not be null");
         appendRecord(mutationType, key, row);
     }
 
@@ -160,18 +159,15 @@ public class KvRecordBatchBuilder implements AutoCloseable {
             throw new IllegalStateException(
                     "Tried to put a record, but KvRecordBatchBuilder is closed for record puts.");
         }
-        int recordByteSizes =
-                hasMutationType
-                        ? DefaultKvRecord.writeToWithMutationType(
-                                pagedOutputView, mutationType, key, validateRowFormat(row))
-                        : DefaultKvRecord.writeTo(pagedOutputView, key, validateRowFormat(row));
+        BinaryRow validatedRow = validateRowFormat(row);
+        int recordSize = DefaultKvRecord.writeTo(pagedOutputView, mutationType, key, validatedRow);
         currentRecordNumber++;
         if (currentRecordNumber == Integer.MAX_VALUE) {
             throw new IllegalArgumentException(
                     "Maximum number of records per batch exceeded, max records: "
                             + Integer.MAX_VALUE);
         }
-        sizeInBytes += recordByteSizes;
+        sizeInBytes += recordSize;
     }
 
     public void setWriterState(long writerId, int batchBaseSequence) {

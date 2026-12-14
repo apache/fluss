@@ -17,6 +17,7 @@
 
 package org.apache.fluss.record;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.row.decode.RowDecoder;
@@ -99,10 +100,11 @@ public interface KvRecordBatch {
     int getRecordCount();
 
     /**
-     * Whether each record in this batch carries an explicit {@link MutationType}. This is indicated
-     * by attributes bit 0 and does not change the batch magic.
+     * Returns whether records in this batch carry explicit {@link MutationType} values.
+     *
+     * @return {@code true} if each record carries an explicit mutation type
      */
-    @PublicEvolving
+    @Internal
     boolean hasMutationType();
 
     /**

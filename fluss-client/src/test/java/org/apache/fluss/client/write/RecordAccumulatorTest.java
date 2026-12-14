@@ -854,11 +854,11 @@ class RecordAccumulatorTest {
             assertThat(delete.getMutationType()).isEqualTo(MutationType.DELETE);
             assertThat(upsert.getEstimatedSizeInBytes())
                     .isEqualTo(
-                            DefaultKvRecord.sizeOfWithMutationType(key, row)
+                            DefaultKvRecord.sizeOf(key, row, true)
                                     + DefaultKvRecordBatch.RECORD_BATCH_HEADER_SIZE);
             assertThat(delete.getEstimatedSizeInBytes())
                     .isEqualTo(
-                            DefaultKvRecord.sizeOfWithMutationType(key, null)
+                            DefaultKvRecord.sizeOf(key, null, true)
                                     + DefaultKvRecordBatch.RECORD_BATCH_HEADER_SIZE);
             assertThat(retract.getEstimatedSizeInBytes())
                     .isEqualTo(upsert.getEstimatedSizeInBytes());

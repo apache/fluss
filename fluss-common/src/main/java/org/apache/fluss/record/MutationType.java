@@ -20,22 +20,23 @@ package org.apache.fluss.record;
 import org.apache.fluss.annotation.PublicEvolving;
 
 /**
- * The explicit mutation type of a {@link KvRecord}.
+ * The mutation represented by a {@link KvRecord}.
  *
- * <p>This is a per-record field inside the KvRecord body, independent of the batch/request-level
- * {@link org.apache.fluss.rpc.protocol.MergeMode}.
+ * <p>The mutation type is either encoded explicitly in the record body (when enabled by the batch
+ * attributes) or inferred from the presence of the row. This is independent of the
+ * batch/request-level {@link org.apache.fluss.rpc.protocol.MergeMode}.
  *
  * @since 1.1
  */
 @PublicEvolving
 public enum MutationType {
-    /** Normal upsert record. Row must not be null. */
+    /** Upserts the row associated with the key. Row must not be null. */
     UPSERT((byte) 0),
 
-    /** Explicit delete record. Row must be null. */
+    /** Deletes the record associated with the key. Row must be null. */
     DELETE((byte) 1),
 
-    /** Retract record carrying the old value to be retracted. Row must not be null. */
+    /** Retracts the contribution carried by the row. Row must not be null. */
     RETRACT((byte) 2);
 
     private final byte value;
@@ -45,7 +46,7 @@ public enum MutationType {
     }
 
     /** Returns the serialized byte value of this mutation type. */
-    byte getValue() {
+    byte toByteValue() {
         return value;
     }
 
@@ -54,7 +55,7 @@ public enum MutationType {
      *
      * @throws IllegalArgumentException if the value is unknown
      */
-    static MutationType fromValue(byte value) {
+    static MutationType fromByteValue(byte value) {
         switch (value) {
             case 0:
                 return UPSERT;

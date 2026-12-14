@@ -122,14 +122,17 @@ class DefaultKvRecordBatchTest extends KvTestBase {
                 assertThat(keyToBytes(record)).isEqualTo(key);
                 assertThat(record.getRow()).isEqualTo(expectedRow);
                 assertThat(record.getMutationType()).isEqualTo(operations[i]);
-                assertThat(record.getMutationType().getValue()).isEqualTo((byte) i);
+                assertThat(record.getMutationType().toByteValue()).isEqualTo((byte) i);
                 assertThat(record.getSizeInBytes())
-                        .isEqualTo(DefaultKvRecord.sizeOf(key, expectedRow) + 1);
+                        .isEqualTo(DefaultKvRecord.sizeOf(key, expectedRow, true));
                 i++;
             }
             assertThat(i).isEqualTo(operations.length);
+            assertThatThrownBy(() -> builder.append((MutationType) null, new byte[] {1}, null))
+                    .isInstanceOf(NullPointerException.class)
+                    .hasMessageContaining("mutationType must not be null");
         }
-        assertThatThrownBy(() -> MutationType.fromValue((byte) 3))
+        assertThatThrownBy(() -> MutationType.fromByteValue((byte) 3))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
@@ -138,7 +141,7 @@ class DefaultKvRecordBatchTest extends KvTestBase {
     void testTypedRecordRejectsOutOfBoundsLengths(int bodyLength, int keyLength) {
         MemorySegment segment = MemorySegment.allocateHeapMemory(7);
         segment.putInt(0, bodyLength);
-        segment.put(4, MutationType.DELETE.getValue());
+        segment.put(4, MutationType.DELETE.toByteValue());
         segment.put(5, (byte) keyLength);
         KvRecordReadContext context =
                 KvRecordReadContext.createReadContext(
@@ -148,6 +151,141 @@ class DefaultKvRecordBatchTest extends KvTestBase {
                                 DefaultKvRecord.readFromWithMutationType(
                                         segment, 0, segment.size(), schemaId, context))
                 .isInstanceOf(InvalidKvMutationException.class);
+    }
+
+    @Test
+    void testLegacyAndTypedRecordNotEqualWhenRawBytesMatch() throws Exception {
+        CompactedRow row = compactedRow(DATA1_ROW_TYPE, new Object[] {1, "a1"});
+        KvRecordReadContext context =
+                KvRecordReadContext.createReadContext(
+                        KvFormat.COMPACTED, new TestingSchemaGetter(1, DATA1_SCHEMA));
+
+        // Legacy record with key [0x01, 0x41] has body bytes [keyLen=0x02, 0x01, 0x41, row],
+        // which are identical to a typed RETRACT (0x02) record with key [0x41].
+        DefaultKvRecordBatch legacyBatch;
+        try (KvRecordBatchBuilder builder =
+                KvRecordBatchBuilder.builder(
+                        schemaId,
+                        Integer.MAX_VALUE,
+                        new UnmanagedPagedOutputView(100),
+                        KvFormat.COMPACTED)) {
+            builder.append(new byte[] {0x01, 0x41}, row);
+            legacyBatch = DefaultKvRecordBatch.pointToBytesView(builder.build());
+        }
+
+        DefaultKvRecordBatch typedBatch1;
+        try (KvRecordBatchBuilder builder =
+                KvRecordBatchBuilder.builder(
+                        schemaId,
+                        Integer.MAX_VALUE,
+                        new UnmanagedPagedOutputView(100),
+                        KvFormat.COMPACTED,
+                        true)) {
+            builder.append(MutationType.RETRACT, new byte[] {0x41}, row);
+            typedBatch1 = DefaultKvRecordBatch.pointToBytesView(builder.build());
+        }
+
+        DefaultKvRecordBatch typedBatch2;
+        try (KvRecordBatchBuilder builder =
+                KvRecordBatchBuilder.builder(
+                        schemaId,
+                        Integer.MAX_VALUE,
+                        new UnmanagedPagedOutputView(100),
+                        KvFormat.COMPACTED,
+                        true)) {
+            builder.append(MutationType.RETRACT, new byte[] {0x41}, row);
+            typedBatch2 = DefaultKvRecordBatch.pointToBytesView(builder.build());
+        }
+
+        KvRecord legacyRecord = legacyBatch.records(context).iterator().next();
+        KvRecord typedRecord1 = typedBatch1.records(context).iterator().next();
+        KvRecord typedRecord2 = typedBatch2.records(context).iterator().next();
+
+        assertThat(legacyRecord.getSizeInBytes()).isEqualTo(typedRecord1.getSizeInBytes());
+        assertThat(legacyRecord.getMutationType()).isEqualTo(MutationType.UPSERT);
+        assertThat(typedRecord1.getMutationType()).isEqualTo(MutationType.RETRACT);
+        assertThat(legacyRecord).isNotEqualTo(typedRecord1);
+        assertThat(typedRecord1).isNotEqualTo(legacyRecord);
+        assertThat(legacyRecord.hashCode()).isNotEqualTo(typedRecord1.hashCode());
+        assertThat(typedRecord1).isEqualTo(typedRecord2);
+        assertThat(typedRecord1).hasSameHashCodeAs(typedRecord2);
+    }
+
+    @Test
+    void testTypedBatchRejectsInvalidBatchBoundsAndTrailingBytes() throws Exception {
+        KvRecordReadContext context =
+                KvRecordReadContext.createReadContext(
+                        KvFormat.COMPACTED, new TestingSchemaGetter(1, DATA1_SCHEMA));
+
+        // 1. Overflowed batch length (Integer.MAX_VALUE + KV_OVERHEAD wraps negative).
+        MemorySegment overflowSegment =
+                MemorySegment.allocateHeapMemory(DefaultKvRecordBatch.RECORD_BATCH_HEADER_SIZE);
+        overflowSegment.putInt(DefaultKvRecordBatch.LENGTH_OFFSET, Integer.MAX_VALUE);
+        overflowSegment.put(
+                DefaultKvRecordBatch.ATTRIBUTES_OFFSET,
+                DefaultKvRecordBatch.HAS_MUTATION_TYPE_FLAG);
+        overflowSegment.putInt(DefaultKvRecordBatch.RECORDS_COUNT_OFFSET, 1);
+        DefaultKvRecordBatch overflowBatch = DefaultKvRecordBatch.pointToMemory(overflowSegment, 0);
+        assertThatThrownBy(() -> overflowBatch.records(context).iterator())
+                .isInstanceOf(InvalidKvMutationException.class);
+
+        // 2. Truncated batch (declared size exceeds available segment bytes).
+        DefaultKvRecordBatch validBatch;
+        try (KvRecordBatchBuilder builder =
+                KvRecordBatchBuilder.builder(
+                        schemaId,
+                        Integer.MAX_VALUE,
+                        new UnmanagedPagedOutputView(100),
+                        KvFormat.COMPACTED,
+                        true)) {
+            builder.append(
+                    MutationType.UPSERT,
+                    new byte[] {1},
+                    compactedRow(DATA1_ROW_TYPE, new Object[] {1, "a1"}));
+            validBatch = DefaultKvRecordBatch.pointToBytesView(builder.build());
+        }
+        byte[] validBytes = new byte[validBatch.sizeInBytes()];
+        validBatch
+                .getMemorySegment()
+                .get(validBatch.getPosition(), validBytes, 0, validBytes.length);
+        byte[] truncatedBytes = new byte[validBytes.length - 1];
+        System.arraycopy(validBytes, 0, truncatedBytes, 0, truncatedBytes.length);
+        DefaultKvRecordBatch truncatedBatch = DefaultKvRecordBatch.pointToBytes(truncatedBytes);
+        assertThatThrownBy(() -> truncatedBatch.records(context).iterator())
+                .isInstanceOf(InvalidKvMutationException.class);
+
+        // 3. Non-empty batch with trailing bytes after the declared records.
+        byte[] trailingBytes = new byte[validBytes.length + 2];
+        System.arraycopy(validBytes, 0, trailingBytes, 0, validBytes.length);
+        MemorySegment trailingSegment = MemorySegment.wrap(trailingBytes);
+        trailingSegment.putInt(
+                DefaultKvRecordBatch.LENGTH_OFFSET,
+                trailingBytes.length - DefaultKvRecordBatch.KV_OVERHEAD);
+        DefaultKvRecordBatch trailingBatch = DefaultKvRecordBatch.pointToMemory(trailingSegment, 0);
+        assertThatThrownBy(
+                        () -> {
+                            for (KvRecord ignored : trailingBatch.records(context)) {
+                                // consume all records to trigger trailing-bytes check
+                            }
+                        })
+                .isInstanceOf(InvalidKvMutationException.class)
+                .hasMessageContaining("trailing bytes");
+
+        // 4. Empty batch (recordCount == 0) with trailing bytes.
+        MemorySegment emptyWithTrailing =
+                MemorySegment.allocateHeapMemory(DefaultKvRecordBatch.RECORD_BATCH_HEADER_SIZE + 1);
+        emptyWithTrailing.putInt(
+                DefaultKvRecordBatch.LENGTH_OFFSET,
+                emptyWithTrailing.size() - DefaultKvRecordBatch.KV_OVERHEAD);
+        emptyWithTrailing.put(
+                DefaultKvRecordBatch.ATTRIBUTES_OFFSET,
+                DefaultKvRecordBatch.HAS_MUTATION_TYPE_FLAG);
+        emptyWithTrailing.putInt(DefaultKvRecordBatch.RECORDS_COUNT_OFFSET, 0);
+        DefaultKvRecordBatch emptyTrailingBatch =
+                DefaultKvRecordBatch.pointToMemory(emptyWithTrailing, 0);
+        assertThatThrownBy(() -> emptyTrailingBatch.records(context).iterator())
+                .isInstanceOf(InvalidKvMutationException.class)
+                .hasMessageContaining("trailing bytes");
     }
 
     @Test

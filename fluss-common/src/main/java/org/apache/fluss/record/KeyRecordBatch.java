@@ -250,7 +250,7 @@ public class KeyRecordBatch implements KvRecordBatch {
 
         @Override
         public MutationType getMutationType() {
-            return row == null ? MutationType.DELETE : MutationType.UPSERT;
+            return MutationType.UPSERT;
         }
 
         @Override

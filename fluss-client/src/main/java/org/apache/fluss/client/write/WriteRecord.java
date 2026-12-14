@@ -179,10 +179,7 @@ public final class WriteRecord {
         checkNotNull(bucketKey, "bucketKey must not be null");
         checkArgument(writeFormat.isKv(), "writeFormat must be a KV format");
         int estimatedSizeInBytes =
-                (mutationType != null
-                                ? DefaultKvRecord.sizeOfWithMutationType(key, row)
-                                : DefaultKvRecord.sizeOf(key, row))
-                        + RECORD_BATCH_HEADER_SIZE;
+                DefaultKvRecord.sizeOf(key, row, mutationType != null) + RECORD_BATCH_HEADER_SIZE;
         return new WriteRecord(
                 tableInfo,
                 tablePath,
