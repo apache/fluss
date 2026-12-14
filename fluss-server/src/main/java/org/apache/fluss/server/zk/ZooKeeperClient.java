@@ -1059,6 +1059,14 @@ public class ZooKeeperClient implements AutoCloseable {
         return getPartitionRegistrations(tablePath, getPartitions(tablePath));
     }
 
+    /** Freezes the partition only if both the table and partition IDs match. */
+    public Optional<PartitionRegistration> markPartitionFrozen(
+            TablePath tablePath, String partitionName, TablePartition expectedPartition)
+            throws Exception {
+        return ZkPartitionOperations.markPartitionFrozen(
+                this, tablePath, partitionName, expectedPartition);
+    }
+
     /** Get the partition name and registrations for the partitions of tables in ZK. */
     public Map<TablePath, Map<String, PartitionRegistration>>
             getPartitionNameAndRegistrationsForTables(List<TablePath> tablePaths) throws Exception {
@@ -1449,6 +1457,17 @@ public class ZooKeeperClient implements AutoCloseable {
                 }
             }
         }
+    }
+
+    /** Deletes the frozen partition selected by retention, recording a tombstone if required. */
+    public boolean deleteFrozenPartitionIfMatches(
+            TablePath tablePath,
+            String partitionName,
+            long expectedPartitionId,
+            boolean updateTombstone)
+            throws Exception {
+        return ZkPartitionOperations.deleteFrozenPartitionIfMatches(
+                this, tablePath, partitionName, expectedPartitionId, updateTombstone);
     }
 
     /** Register partition assignment and metadata in transaction. */

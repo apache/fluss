@@ -28,24 +28,28 @@ public final class NotifyLeaderAndIsrRequestContext {
     private final int leader;
     private final int leaderEpoch;
     private final int bucketEpoch;
+    // Matches the reply to a specific freeze request so a late reply cannot complete a newer one.
+    private final @Nullable Long partitionFreezeRequestId;
     private final @Nullable RebalanceExecutionKey rebalanceExecutionKey;
-
-    public NotifyLeaderAndIsrRequestContext(
-            int coordinatorEpoch, int leader, int leaderEpoch, int bucketEpoch) {
-        this(coordinatorEpoch, leader, leaderEpoch, bucketEpoch, null);
-    }
 
     public NotifyLeaderAndIsrRequestContext(
             int coordinatorEpoch,
             int leader,
             int leaderEpoch,
             int bucketEpoch,
-            @Nullable RebalanceExecutionKey rebalanceExecutionKey) {
+            @Nullable RebalanceExecutionKey rebalanceExecutionKey,
+            @Nullable Long partitionFreezeRequestId) {
+        this.partitionFreezeRequestId = partitionFreezeRequestId;
         this.coordinatorEpoch = coordinatorEpoch;
         this.leader = leader;
         this.leaderEpoch = leaderEpoch;
         this.bucketEpoch = bucketEpoch;
         this.rebalanceExecutionKey = rebalanceExecutionKey;
+    }
+
+    /** Returns the partition freeze request ID within the coordinator term, if tracked. */
+    public @Nullable Long getPartitionFreezeRequestId() {
+        return partitionFreezeRequestId;
     }
 
     public int getCoordinatorEpoch() {

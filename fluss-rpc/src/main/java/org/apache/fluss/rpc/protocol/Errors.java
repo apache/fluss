@@ -82,6 +82,7 @@ import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.exception.OperationNotAttemptedException;
 import org.apache.fluss.exception.OutOfOrderSequenceException;
 import org.apache.fluss.exception.PartitionAlreadyExistsException;
+import org.apache.fluss.exception.PartitionFrozenException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.RebalanceFailureException;
 import org.apache.fluss.exception.RecordTooLargeException;
@@ -346,7 +347,11 @@ public enum Errors {
     BULK_LOAD_INCOMPLETE(
             87, "BulkLoad transaction is incomplete.", BulkLoadIncompleteException::new),
     LOOKUP_LIMIT_EXCEEDED(
-            88, "The lookup candidate limit was exceeded.", LookupLimitExceededException::new);
+            88, "The lookup candidate limit was exceeded.", LookupLimitExceededException::new),
+    PARTITION_FROZEN(
+            89,
+            "The partition is frozen and no longer accepts writes.",
+            PartitionFrozenException::new);
 
     private static final Logger LOG = LoggerFactory.getLogger(Errors.class);
 

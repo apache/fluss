@@ -829,6 +829,9 @@ public class Sender implements Runnable {
                 failBatch(readyWriteBatch, exception, false);
             }
         } else {
+            // TODO: Avoid Flink failover on PARTITION_FROZEN by letting historical writers
+            // wait for the original partition to retire.
+            // See https://github.com/apache/fluss/issues/4166.
             LOG.warn(
                     "Get error write response on table bucket {}, fail. Error: {}",
                     readyWriteBatch.tableBucket(),
