@@ -109,7 +109,10 @@ public class FieldSumAgg extends FieldAggregator {
                 assert accDD.scale() == retDD.scale() : "Inconsistent scale of aggregate Decimal!";
                 assert accDD.precision() == retDD.precision()
                         : "Inconsistent precision of aggregate Decimal!";
-                return DecimalUtils.subtract(accDD, retDD, accDD.precision(), accDD.scale());
+                return Decimal.fromBigDecimal(
+                        accDD.toBigDecimal().subtract(retDD.toBigDecimal()),
+                        accDD.precision(),
+                        accDD.scale());
             case TINYINT:
                 return (byte) ((byte) accumulator - (byte) retractField);
             case SMALLINT:

@@ -1020,8 +1020,16 @@ class FieldAggregatorParameterizedTest {
 
     private static Stream<Arguments> sumRetractions() {
         DataType decimal = DataTypes.DECIMAL(10, 2);
+        DataType compactDecimal = DataTypes.DECIMAL(5, 2);
         Decimal max = Decimal.fromBigDecimal(new BigDecimal("999999999999999999.99"), 20, 2);
         Decimal min = Decimal.fromBigDecimal(new BigDecimal("-999999999999999999.99"), 20, 2);
+        Decimal compactPos = Decimal.fromBigDecimal(new BigDecimal("950.00"), 5, 2);
+        Decimal compactNeg = Decimal.fromBigDecimal(new BigDecimal("-950.00"), 5, 2);
+        Decimal compactDeltaPos = Decimal.fromBigDecimal(new BigDecimal("100.00"), 5, 2);
+        Decimal compactDeltaNeg = Decimal.fromBigDecimal(new BigDecimal("-100.00"), 5, 2);
+        Decimal compactBoundaryAcc = Decimal.fromBigDecimal(new BigDecimal("900.00"), 5, 2);
+        Decimal compactBoundaryDelta = Decimal.fromBigDecimal(new BigDecimal("-99.99"), 5, 2);
+        Decimal compactBoundaryExpected = Decimal.fromBigDecimal(new BigDecimal("999.99"), 5, 2);
         return Stream.of(
                 Arguments.of(DataTypes.TINYINT(), Byte.MIN_VALUE, (byte) 1, Byte.MAX_VALUE),
                 Arguments.of(DataTypes.SMALLINT(), Short.MAX_VALUE, (short) -1, Short.MIN_VALUE),
@@ -1035,6 +1043,13 @@ class FieldAggregatorParameterizedTest {
                         Float.NEGATIVE_INFINITY),
                 Arguments.of(DataTypes.DOUBLE(), 10.5, 2.0, 8.5),
                 Arguments.of(decimal, decimal("301.25"), decimal("100.50"), decimal("200.75")),
+                Arguments.of(compactDecimal, compactPos, compactDeltaNeg, null),
+                Arguments.of(compactDecimal, compactNeg, compactDeltaPos, null),
+                Arguments.of(
+                        compactDecimal,
+                        compactBoundaryAcc,
+                        compactBoundaryDelta,
+                        compactBoundaryExpected),
                 Arguments.of(DataTypes.DECIMAL(20, 2), max, min, null),
                 Arguments.of(DataTypes.TINYINT(), null, (byte) 10, (byte) -10),
                 Arguments.of(DataTypes.SMALLINT(), null, (short) 10, (short) -10),

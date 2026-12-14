@@ -952,6 +952,110 @@ class KvTabletMergeModeTest {
                                         row, new Object[] {1, null}, new Object[] {1, null})));
     }
 
+    @Test
+    void testCompactDecimalSumRetractPrecisionOverflow() throws Exception {
+        Schema nullableSchema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("amount", DataTypes.DECIMAL(5, 2), AggFunctions.SUM())
+                        .primaryKey("id")
+                        .build();
+        initTablets(nullableSchema);
+        RowType nullableRowType = nullableSchema.getRowType();
+        KvRecordTestUtils.KvRecordFactory nullableFactory =
+                KvRecordTestUtils.KvRecordFactory.of(nullableRowType);
+        byte[] key = "k1".getBytes();
+        Decimal neg100 = Decimal.fromBigDecimal(new BigDecimal("-100.00"), 5, 2);
+        Decimal pos900 = Decimal.fromBigDecimal(new BigDecimal("900.00"), 5, 2);
+        Decimal pos150 = Decimal.fromBigDecimal(new BigDecimal("150.00"), 5, 2);
+        Decimal pos950 = Decimal.fromBigDecimal(new BigDecimal("950.00"), 5, 2);
+        kvTablet.putAsLeader(
+                kvRecordBatchFactory.ofRecords(
+                        nullableFactory.ofRecord(key, new Object[] {1, neg100}),
+                        nullableFactory.ofRecord(key, new Object[] {1, pos900}),
+                        nullableFactory.ofRecord(key, new Object[] {1, pos150})),
+                null,
+                MergeMode.DEFAULT);
+
+        long offset = logTablet.localLogEndOffset();
+        kvTablet.putAsLeader(
+                kvRecordBatchFactory.ofRecordsWithMutationType(
+                        Collections.singletonList(
+                                MutationRecordEntry.of(
+                                        MutationType.RETRACT,
+                                        nullableFactory.ofRecord(key, new Object[] {1, neg100})))),
+                null,
+                MergeMode.DEFAULT);
+
+        byte[] storedBytes = kvTablet.getKvPreWriteBuffer().get(Key.of(key)).get();
+        assertThat(
+                        new ValueDecoder(schemaGetter, KvFormat.COMPACTED)
+                                .decodeValue(storedBytes)
+                                .row
+                                .isNullAt(1))
+                .isTrue();
+        assertThatLogRecords(readLogRecords(offset))
+                .withSchema(nullableRowType)
+                .isEqualTo(
+                        logRecords(
+                                nullableRowType,
+                                offset,
+                                Arrays.asList(ChangeType.UPDATE_BEFORE, ChangeType.UPDATE_AFTER),
+                                Arrays.asList(new Object[] {1, pos950}, new Object[] {1, null})));
+    }
+
+    @Test
+    void testNotNullCompactDecimalSumRetractOverflowRollsBackBatch() throws Exception {
+        Schema notNullSchema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("amount", DataTypes.DECIMAL(5, 2).copy(false), AggFunctions.SUM())
+                        .primaryKey("id")
+                        .build();
+        initTablets(notNullSchema);
+        RowType notNullRowType = notNullSchema.getRowType();
+        KvRecordTestUtils.KvRecordFactory factory =
+                KvRecordTestUtils.KvRecordFactory.of(notNullRowType);
+        byte[] key1 = "k1".getBytes();
+        byte[] key2 = "k2".getBytes();
+        Decimal neg100 = Decimal.fromBigDecimal(new BigDecimal("-100.00"), 5, 2);
+        Decimal pos900 = Decimal.fromBigDecimal(new BigDecimal("900.00"), 5, 2);
+        Decimal pos150 = Decimal.fromBigDecimal(new BigDecimal("150.00"), 5, 2);
+        Decimal pos950 = Decimal.fromBigDecimal(new BigDecimal("950.00"), 5, 2);
+        Decimal pos10 = Decimal.fromBigDecimal(new BigDecimal("10.00"), 5, 2);
+
+        kvTablet.putAsLeader(
+                kvRecordBatchFactory.ofRecords(
+                        factory.ofRecord(key1, new Object[] {1, neg100}),
+                        factory.ofRecord(key1, new Object[] {1, pos900}),
+                        factory.ofRecord(key1, new Object[] {1, pos150})),
+                null,
+                MergeMode.DEFAULT);
+        long endOffset = logTablet.localLogEndOffset();
+
+        KvRecordBatch failingBatch =
+                kvRecordBatchFactory.ofRecordsWithMutationType(
+                        Arrays.asList(
+                                MutationRecordEntry.of(
+                                        MutationType.UPSERT,
+                                        factory.ofRecord(key2, new Object[] {2, pos10})),
+                                MutationRecordEntry.of(
+                                        MutationType.RETRACT,
+                                        factory.ofRecord(key1, new Object[] {1, neg100}))));
+
+        assertThatThrownBy(() -> kvTablet.putAsLeader(failingBatch, null, MergeMode.DEFAULT))
+                .isInstanceOf(InvalidKvMutationException.class);
+        assertThat(logTablet.localLogEndOffset()).isEqualTo(endOffset);
+        assertThat(kvTablet.getKvPreWriteBuffer().get(Key.of(key2))).isNull();
+        byte[] storedBytes = kvTablet.getKvPreWriteBuffer().get(Key.of(key1)).get();
+        assertThat(
+                        new ValueDecoder(schemaGetter, KvFormat.COMPACTED)
+                                .decodeValue(storedBytes)
+                                .row
+                                .getDecimal(1, 5, 2))
+                .isEqualTo(pos950);
+    }
+
     // ==================== Helper Methods ====================
 
     private LogRecords readLogRecords(long startOffset) throws Exception {
