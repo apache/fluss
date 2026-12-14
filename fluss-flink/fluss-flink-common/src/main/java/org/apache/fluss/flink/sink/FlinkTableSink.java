@@ -127,10 +127,17 @@ public class FlinkTableSink
         this.lakeFormat = lakeFormat;
         this.producerId = producerId;
         this.enableRetract = enableRetract;
-        this.effectiveEnableRetract = enableRetract && !sinkIgnoreDelete;
+        this.effectiveEnableRetract = isEffectiveEnableRetract(enableRetract, sinkIgnoreDelete);
         if (enableRetract && mergeEngineType != MergeEngineType.AGGREGATION) {
             throw new ValidationException("sink.enable-retract requires an aggregation table.");
         }
+    }
+
+    /** Returns whether field retraction is active after considering {@code sink.ignore-delete}. */
+    @Internal
+    public static boolean isEffectiveEnableRetract(
+            boolean enableRetract, boolean sinkIgnoreDelete) {
+        return enableRetract && !sinkIgnoreDelete;
     }
 
     @Override

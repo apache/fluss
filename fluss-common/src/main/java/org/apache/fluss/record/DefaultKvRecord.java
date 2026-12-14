@@ -104,25 +104,26 @@ public class DefaultKvRecord implements KvRecord {
         this.offset = offset;
         this.sizeInBytes = sizeInBytes;
         this.mutationType = mutationType;
-        int keyOffset = offset + LENGTH_LENGTH + (mutationType == null ? 0 : MUTATION_TYPE_LENGTH);
+        boolean hasMutationType = mutationType != null;
+        int keyOffset = offset + LENGTH_LENGTH + (hasMutationType ? MUTATION_TYPE_LENGTH : 0);
         int keyLength;
         try {
             keyLength =
-                    mutationType == null
-                            ? VarLengthUtils.readUnsignedVarInt(segment, keyOffset)
-                            : VarLengthUtils.readUnsignedVarInt(
-                                    segment, keyOffset, offset + sizeInBytes);
+                    hasMutationType
+                            ? VarLengthUtils.readUnsignedVarInt(
+                                    segment, keyOffset, offset + sizeInBytes)
+                            : VarLengthUtils.readUnsignedVarInt(segment, keyOffset);
         } catch (IOException e) {
             throw new InvalidRecordException("Found invalid kv record structure.", e);
         } catch (IllegalArgumentException e) {
-            if (mutationType == null) {
+            if (!hasMutationType) {
                 throw e;
             }
             throw new InvalidKvMutationException(
                     "Invalid key length in typed KV record at position " + offset + ".", e);
         }
         keyOffset += VarLengthUtils.sizeOfUnsignedVarInt(keyLength);
-        if (mutationType != null && keyLength > offset + sizeInBytes - keyOffset) {
+        if (hasMutationType && keyLength > offset + sizeInBytes - keyOffset) {
             throw new InvalidKvMutationException(
                     "Invalid key length in typed KV record at position " + offset + ".");
         }

@@ -231,7 +231,8 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
                 toFlussClientConfig(resolvedCatalogTable.getOptions(), context.getConfiguration());
         boolean enableRetract = tableOptions.get(FlinkConnectorOptions.SINK_ENABLE_RETRACT);
         boolean sinkIgnoreDelete = tableOptions.get(FlinkConnectorOptions.SINK_IGNORE_DELETE);
-        boolean effectiveEnableRetract = enableRetract && !sinkIgnoreDelete;
+        boolean effectiveEnableRetract =
+                FlinkTableSink.isEffectiveEnableRetract(enableRetract, sinkIgnoreDelete);
         MergeEngineType mergeEngineType =
                 tableOptions.get(toFlinkOption(ConfigOptions.TABLE_MERGE_ENGINE));
         if (isStreamingMode

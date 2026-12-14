@@ -425,33 +425,34 @@ public final class AggregateFieldsProcessor {
     public static void retractFirstRow(
             BinaryRow input,
             AggregationContext inputContext,
-            AggregationContext target,
+            AggregationContext targetContext,
             @Nullable BitSet targetColumnIds,
             RowEncoder encoder) {
-        List<Schema.Column> columns = target.getSchema().getColumns();
+        List<Schema.Column> columns = targetContext.getSchema().getColumns();
         InternalRow.FieldGetter[] inputGetters = inputContext.getFieldGetters();
-        BitSet primaryKeyPositions = target.getPrimaryKeyColsBitSet();
-        FieldAggregator[] aggregators = target.getAggregators();
-        for (int i = 0; i < columns.size(); i++) {
-            int id = columns.get(i).getColumnId();
-            if (targetColumnIds != null && !targetColumnIds.get(id)) {
-                encodeRetractNull(i, target, encoder);
+        BitSet primaryKeyPositions = targetContext.getPrimaryKeyColsBitSet();
+        FieldAggregator[] aggregators = targetContext.getAggregators();
+        for (int position = 0; position < columns.size(); position++) {
+            int columnId = columns.get(position).getColumnId();
+            if (targetColumnIds != null && !targetColumnIds.get(columnId)) {
+                encodeRetractNull(position, targetContext, encoder);
                 continue;
             }
-            int pos = i;
-            if (inputContext != target) {
-                Integer inputPos = inputContext.getFieldIndex(id);
-                if (inputPos == null) {
-                    encodeRetractNull(i, target, encoder);
+            int inputPosition = position;
+            if (inputContext != targetContext) {
+                Integer mappedPosition = inputContext.getFieldIndex(columnId);
+                if (mappedPosition == null) {
+                    encodeRetractNull(position, targetContext, encoder);
                     continue;
                 }
-                pos = inputPos;
+                inputPosition = mappedPosition;
             }
-            Object field = inputGetters[pos].getFieldOrNull(input);
-            if (primaryKeyPositions.get(i)) {
-                encoder.encodeField(i, field);
+            Object field = inputGetters[inputPosition].getFieldOrNull(input);
+            if (primaryKeyPositions.get(position)) {
+                encoder.encodeField(position, field);
             } else {
-                retractAndEncode(null, field, aggregators[i], i, encoder, target);
+                retractAndEncode(
+                        null, field, aggregators[position], position, encoder, targetContext);
             }
         }
     }
@@ -562,14 +563,14 @@ public final class AggregateFieldsProcessor {
             Object accumulator,
             Object inputField,
             FieldAggregator aggregator,
-            int targetIdx,
+            int position,
             RowEncoder encoder,
             AggregationContext context) {
         Object result;
         try {
             result = aggregator.retract(accumulator, inputField);
         } catch (ArithmeticException e) {
-            Schema.Column column = context.getSchema().getColumns().get(targetIdx);
+            Schema.Column column = context.getSchema().getColumns().get(position);
             throw new InvalidRecordException(
                     String.format(
                             "Cannot retract field '%s' using %s: %s",
@@ -579,9 +580,9 @@ public final class AggregateFieldsProcessor {
                     e);
         }
         if (result == null) {
-            encodeRetractNull(targetIdx, context, encoder);
+            encodeRetractNull(position, context, encoder);
         } else {
-            encoder.encodeField(targetIdx, result);
+            encoder.encodeField(position, result);
         }
         return accumulator != result && !Objects.equals(accumulator, result);
     }

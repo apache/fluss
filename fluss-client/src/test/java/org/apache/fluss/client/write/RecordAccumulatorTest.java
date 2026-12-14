@@ -798,16 +798,26 @@ class RecordAccumulatorTest {
                 new CompactedKeyEncoder(DATA1_ROW_TYPE, DATA1_SCHEMA_PK.getPrimaryKeyIndexes())
                         .encodeKey(row);
         WriteRecord upsert =
-                WriteRecord.forUpsert(
-                        DATA1_TABLE_INFO_PK,
-                        DATA1_PHYSICAL_TABLE_PATH_PK,
-                        row,
-                        key,
-                        key,
-                        WriteFormat.COMPACTED_KV,
-                        null,
-                        MergeMode.DEFAULT,
-                        useMutationType);
+                useMutationType
+                        ? WriteRecord.forMutation(
+                                MutationType.UPSERT,
+                                DATA1_TABLE_INFO_PK,
+                                DATA1_PHYSICAL_TABLE_PATH_PK,
+                                row,
+                                key,
+                                key,
+                                WriteFormat.COMPACTED_KV,
+                                null,
+                                MergeMode.DEFAULT)
+                        : WriteRecord.forUpsert(
+                                DATA1_TABLE_INFO_PK,
+                                DATA1_PHYSICAL_TABLE_PATH_PK,
+                                row,
+                                key,
+                                key,
+                                WriteFormat.COMPACTED_KV,
+                                null,
+                                MergeMode.DEFAULT);
         WriteRecord retract =
                 WriteRecord.forRetract(
                         DATA1_TABLE_INFO_PK,
@@ -819,15 +829,25 @@ class RecordAccumulatorTest {
                         null,
                         MergeMode.DEFAULT);
         WriteRecord delete =
-                WriteRecord.forDelete(
-                        DATA1_TABLE_INFO_PK,
-                        DATA1_PHYSICAL_TABLE_PATH_PK,
-                        key,
-                        key,
-                        WriteFormat.COMPACTED_KV,
-                        null,
-                        MergeMode.DEFAULT,
-                        useMutationType);
+                useMutationType
+                        ? WriteRecord.forMutation(
+                                MutationType.DELETE,
+                                DATA1_TABLE_INFO_PK,
+                                DATA1_PHYSICAL_TABLE_PATH_PK,
+                                null,
+                                key,
+                                key,
+                                WriteFormat.COMPACTED_KV,
+                                null,
+                                MergeMode.DEFAULT)
+                        : WriteRecord.forDelete(
+                                DATA1_TABLE_INFO_PK,
+                                DATA1_PHYSICAL_TABLE_PATH_PK,
+                                key,
+                                key,
+                                WriteFormat.COMPACTED_KV,
+                                null,
+                                MergeMode.DEFAULT);
         if (useMutationType && !precedingLegacyUpsert) {
             assertThat(upsert.getMutationType()).isEqualTo(MutationType.UPSERT);
             assertThat(retract.getMutationType()).isEqualTo(MutationType.RETRACT);
@@ -856,8 +876,7 @@ class RecordAccumulatorTest {
                                 key,
                                 WriteFormat.COMPACTED_KV,
                                 null,
-                                MergeMode.DEFAULT,
-                                false)
+                                MergeMode.DEFAULT)
                         : upsert;
         List<WriteRecord> records = new ArrayList<>();
         records.add(first);
@@ -1642,8 +1661,7 @@ class RecordAccumulatorTest {
                 key,
                 WriteFormat.COMPACTED_KV,
                 null,
-                MergeMode.DEFAULT,
-                false);
+                MergeMode.DEFAULT);
     }
 
     private void drainAndDeallocate(RecordAccumulator accum, Cluster cluster) throws Exception {

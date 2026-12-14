@@ -210,8 +210,7 @@ class KvWriteBatchTest {
                 key,
                 WriteFormat.COMPACTED_KV,
                 null,
-                MergeMode.DEFAULT,
-                false);
+                MergeMode.DEFAULT);
     }
 
     private KvWriteBatch createKvWriteBatch(TableBucket tb) throws Exception {
@@ -346,7 +345,6 @@ class KvWriteBatchTest {
                 key,
                 WriteFormat.COMPACTED_KV,
                 null,
-                mergeMode,
-                false);
+                mergeMode);
     }
 }

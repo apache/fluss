@@ -114,7 +114,7 @@ public class KvWriteBatch extends WriteBatch {
         }
 
         // Keep an opted-in writer's records out of a legacy batch shared with another writer.
-        if (!hasMutationType && writeRecord.useMutationType()) {
+        if (!hasMutationType && writeRecord.hasMutationType()) {
             return false;
         }
 

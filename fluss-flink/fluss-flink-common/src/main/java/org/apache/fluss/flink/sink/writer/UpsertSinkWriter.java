@@ -89,24 +89,7 @@ public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
     public void initialize(SinkWriterMetricGroup metricGroup) {
         super.initialize(metricGroup);
         try {
-            if (retractEnabled && targetColumnIndexes == null) {
-                int plannedFieldCount = tableRowType.getFieldCount();
-                TableInfo tableInfo = table.getTableInfo();
-                int currentFieldCount = tableInfo.getRowType().getFieldCount();
-                if (plannedFieldCount < currentFieldCount) {
-                    throw new ValidationException(
-                            String.format(
-                                    "Table %s currently has %d columns, but this retract-enabled full-row sink "
-                                            + "was planned with %d columns. Restarting a full-row retract sink "
-                                            + "after ADD COLUMN is not supported because absent columns cannot be "
-                                            + "distinguished from explicit NULLs. Recompile the job against the "
-                                            + "latest schema, or specify partial target columns in SQL "
-                                            + "(INSERT INTO ... (col1, ...)) or DataStream (setPartialUpdateColumns(...)).",
-                                    tableInfo.getTablePath(),
-                                    currentFieldCount,
-                                    plannedFieldCount));
-                }
-            }
+            validateFullRowRetractSchema();
             Upsert upsert = table.newUpsert();
             if (targetColumnIndexes != null) {
                 upsert = upsert.partialUpdate(targetColumnIndexes);
@@ -126,6 +109,26 @@ public class UpsertSinkWriter<InputT> extends FlinkSinkWriter<InputT> {
                         closeException);
             }
             throw t;
+        }
+    }
+
+    private void validateFullRowRetractSchema() {
+        if (!retractEnabled || targetColumnIndexes != null) {
+            return;
+        }
+        int plannedFieldCount = tableRowType.getFieldCount();
+        TableInfo tableInfo = table.getTableInfo();
+        int currentFieldCount = tableInfo.getRowType().getFieldCount();
+        if (plannedFieldCount < currentFieldCount) {
+            throw new ValidationException(
+                    String.format(
+                            "Table %s currently has %d columns, but this retract-enabled full-row sink "
+                                    + "was planned with %d columns. Restarting a full-row retract sink "
+                                    + "after ADD COLUMN is not supported because absent columns cannot be "
+                                    + "distinguished from explicit NULLs. Recompile the job against the "
+                                    + "latest schema, or specify partial target columns in SQL "
+                                    + "(INSERT INTO ... (col1, ...)) or DataStream (setPartialUpdateColumns(...)).",
+                            tableInfo.getTablePath(), currentFieldCount, plannedFieldCount));
         }
     }
 

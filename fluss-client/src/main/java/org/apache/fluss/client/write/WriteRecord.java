@@ -72,7 +72,8 @@ public final class WriteRecord {
             WriteFormat writeFormat,
             @Nullable int[] targetColumns,
             MergeMode mergeMode) {
-        return forUpsert(
+        checkNotNull(row, "row must not be null");
+        return createKvRecord(
                 tableInfo,
                 tablePath,
                 row,
@@ -81,22 +82,32 @@ public final class WriteRecord {
                 writeFormat,
                 targetColumns,
                 mergeMode,
-                false);
+                null);
     }
 
-    /** Creates an upsert with the writer's KV batch format. */
-    public static WriteRecord forUpsert(
+    /**
+     * Creates a KV write record carrying an explicit {@link MutationType}.
+     *
+     * <p>{@link MutationType#DELETE} requires a {@code null} row; {@link MutationType#UPSERT} and
+     * {@link MutationType#RETRACT} require a non-null row.
+     */
+    public static WriteRecord forMutation(
+            MutationType mutationType,
             TableInfo tableInfo,
             PhysicalTablePath tablePath,
-            BinaryRow row,
+            @Nullable BinaryRow row,
             byte[] key,
             byte[] bucketKey,
             WriteFormat writeFormat,
             @Nullable int[] targetColumns,
-            MergeMode mergeMode,
-            boolean useMutationType) {
-        checkNotNull(row, "row must not be null");
-        return forKv(
+            MergeMode mergeMode) {
+        checkNotNull(mutationType, "mutationType must not be null");
+        if (mutationType == MutationType.DELETE) {
+            checkArgument(row == null, "DELETE record must not carry a row value");
+        } else {
+            checkNotNull(row, "row must not be null");
+        }
+        return createKvRecord(
                 tableInfo,
                 tablePath,
                 row,
@@ -105,7 +116,7 @@ public final class WriteRecord {
                 writeFormat,
                 targetColumns,
                 mergeMode,
-                useMutationType ? MutationType.UPSERT : null);
+                mutationType);
     }
 
     /**
@@ -121,8 +132,8 @@ public final class WriteRecord {
             WriteFormat writeFormat,
             @Nullable int[] targetColumns,
             MergeMode mergeMode) {
-        checkNotNull(row, "row must not be null");
-        return forKv(
+        return forMutation(
+                MutationType.RETRACT,
                 tableInfo,
                 tablePath,
                 row,
@@ -130,8 +141,7 @@ public final class WriteRecord {
                 bucketKey,
                 writeFormat,
                 targetColumns,
-                mergeMode,
-                MutationType.RETRACT);
+                mergeMode);
     }
 
     /** Creates a delete using the original KV batch format and the selected merge mode. */
@@ -143,21 +153,7 @@ public final class WriteRecord {
             WriteFormat writeFormat,
             @Nullable int[] targetColumns,
             MergeMode mergeMode) {
-        return forDelete(
-                tableInfo, tablePath, key, bucketKey, writeFormat, targetColumns, mergeMode, false);
-    }
-
-    /** Creates a delete with the writer's KV batch format. */
-    public static WriteRecord forDelete(
-            TableInfo tableInfo,
-            PhysicalTablePath tablePath,
-            byte[] key,
-            byte[] bucketKey,
-            WriteFormat writeFormat,
-            @Nullable int[] targetColumns,
-            MergeMode mergeMode,
-            boolean useMutationType) {
-        return forKv(
+        return createKvRecord(
                 tableInfo,
                 tablePath,
                 null,
@@ -166,10 +162,10 @@ public final class WriteRecord {
                 writeFormat,
                 targetColumns,
                 mergeMode,
-                useMutationType ? MutationType.DELETE : null);
+                null);
     }
 
-    private static WriteRecord forKv(
+    private static WriteRecord createKvRecord(
             TableInfo tableInfo,
             PhysicalTablePath tablePath,
             @Nullable BinaryRow row,
@@ -218,7 +214,8 @@ public final class WriteRecord {
                 WriteFormat.INDEXED_LOG,
                 null,
                 estimatedSizeInBytes,
-                MergeMode.DEFAULT);
+                MergeMode.DEFAULT,
+                null);
     }
 
     /** Creates a write record for append operation for Arrow format. */
@@ -240,7 +237,8 @@ public final class WriteRecord {
                 WriteFormat.ARROW_LOG,
                 null,
                 estimatedSizeInBytes,
-                MergeMode.DEFAULT);
+                MergeMode.DEFAULT,
+                null);
     }
 
     /** Creates a write record for append operation for Compacted format. */
@@ -261,7 +259,8 @@ public final class WriteRecord {
                 WriteFormat.COMPACTED_LOG,
                 null,
                 estimatedSizeInBytes,
-                MergeMode.DEFAULT);
+                MergeMode.DEFAULT,
+                null);
     }
 
     // ------------------------------------------------------------------------------------------
@@ -289,29 +288,6 @@ public final class WriteRecord {
     private final MergeMode mergeMode;
 
     private final @Nullable MutationType mutationType;
-
-    private WriteRecord(
-            TableInfo tableInfo,
-            PhysicalTablePath physicalTablePath,
-            @Nullable byte[] key,
-            @Nullable byte[] bucketKey,
-            @Nullable InternalRow row,
-            WriteFormat writeFormat,
-            @Nullable int[] targetColumns,
-            int estimatedSizeInBytes,
-            MergeMode mergeMode) {
-        this(
-                tableInfo,
-                physicalTablePath,
-                key,
-                bucketKey,
-                row,
-                writeFormat,
-                targetColumns,
-                estimatedSizeInBytes,
-                mergeMode,
-                null);
-    }
 
     private WriteRecord(
             TableInfo tableInfo,
@@ -380,8 +356,8 @@ public final class WriteRecord {
         return mutationType;
     }
 
-    /** Returns whether this record starts a batch carrying mutation types. */
-    public boolean useMutationType() {
+    /** Returns whether this record carries an explicit mutation type. */
+    public boolean hasMutationType() {
         return mutationType != null;
     }
 
