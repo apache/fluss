@@ -96,10 +96,15 @@ final class RequestProcessor implements Runnable {
                         try {
                             request.releaseBuffer();
                         } finally {
-                            long durationUs =
-                                    TimeUnit.NANOSECONDS.toMicros(clock.nanoseconds() - startNanos);
-                            if (metrics != null) {
-                                metrics.recordSyncProcessTimeUs(durationUs);
+                            try {
+                                long durationUs =
+                                        TimeUnit.NANOSECONDS.toMicros(
+                                                clock.nanoseconds() - startNanos);
+                                if (metrics != null) {
+                                    metrics.recordSyncProcessTimeUs(durationUs);
+                                }
+                            } finally {
+                                requestChannel.requestFinished();
                             }
                         }
                     }
@@ -126,7 +131,7 @@ final class RequestProcessor implements Runnable {
 
     public void initiateShutdown() {
         try {
-            requestChannel.putShutdownRequest();
+            requestChannel.close();
         } catch (Exception e) {
             LOG.warn("Failed to send shutdown request to request channel.", e);
         }

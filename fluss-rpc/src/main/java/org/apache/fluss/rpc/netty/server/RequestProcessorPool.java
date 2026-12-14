@@ -41,6 +41,10 @@ final class RequestProcessorPool {
     private static final Logger LOG = LoggerFactory.getLogger(RequestProcessorPool.class);
 
     private static final String PROCESSOR_INDEX = "processor_index";
+    // Bounds per-connection prefetch so one hot connection cannot monopolize the group quota while
+    // keeping enough pipeline depth (matching default client in-flight pipelining) to avoid idle
+    // bubbles between worker claim and EventLoop resume.
+    private static final int DEFAULT_MAX_PENDING_REQUESTS_PER_CONNECTION = 5;
 
     private final RequestChannel[] requestChannels;
     private final RequestProcessor[] processors;
@@ -58,14 +62,15 @@ final class RequestProcessorPool {
             int processorIndexOffset,
             String threadName) {
         this.processors = new RequestProcessor[numProcessors];
-        this.requestChannels = new RequestChannel[numProcessors];
+        this.requestChannels =
+                RequestChannel.forGroup(
+                        numProcessors,
+                        totalQueueCapacity,
+                        DEFAULT_MAX_PENDING_REQUESTS_PER_CONNECTION);
         this.threadName = threadName;
 
         for (int i = 0; i < numProcessors; i++) {
-            RequestChannel requestChannel = new RequestChannel(totalQueueCapacity / numProcessors);
-            requestChannels[i] = requestChannel;
-            // bind processor to a single channel to make requests from the
-            // same channel processed serializable
+            RequestChannel requestChannel = requestChannels[i];
             int processorIndex = processorIndexOffset + i;
             processors[i] =
                     new RequestProcessor(processorIndex, requestChannel, service, requestHandlers);
@@ -78,11 +83,7 @@ final class RequestProcessorPool {
     }
 
     public int getRequestQueueSize() {
-        // sum all the requests in all the requestChannels
-        return Arrays.stream(requestChannels)
-                .map(RequestChannel::requestsCount)
-                .reduce(Integer::sum)
-                .orElse(0);
+        return Arrays.stream(requestChannels).mapToInt(RequestChannel::requestsCount).sum();
     }
 
     public RequestChannel[] getRequestChannels() {
