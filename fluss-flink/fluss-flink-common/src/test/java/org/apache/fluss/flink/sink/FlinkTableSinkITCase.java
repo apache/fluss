@@ -1926,6 +1926,47 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
 
     @Test
     @MultiVersionTest
+    void testBatchDeleteStatementRejectedOnRetractEnabledAggregationTable() throws Exception {
+        String target = tableNames.tableName("retract_batch_delete_agg");
+        TablePath tablePath = TablePath.of(DEFAULT_DB, target);
+        tBatchEnv.executeSql(
+                "CREATE TABLE "
+                        + target
+                        + " (id INT NOT NULL, total BIGINT, PRIMARY KEY (id) NOT ENFORCED)"
+                        + " WITH ('table.merge-engine' = 'aggregation', "
+                        + "'fields.total.agg' = 'sum', "
+                        + "'table.delete.behavior' = 'allow', "
+                        + "'sink.enable-retract' = 'true')");
+        tBatchEnv.executeSql("INSERT INTO " + target + " VALUES (1, CAST(10 AS BIGINT))").await();
+
+        assertThatThrownBy(() -> tBatchEnv.executeSql("DELETE FROM " + target + " WHERE id = 1"))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage(
+                        "Table %s uses the 'AGGREGATION' merge engine which does not support DELETE or UPDATE statements.",
+                        tablePath);
+        assertThatThrownBy(() -> tBatchEnv.executeSql("DELETE FROM " + target + " WHERE total > 0"))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage(
+                        "Table %s uses the 'AGGREGATION' merge engine which does not support DELETE or UPDATE statements.",
+                        tablePath);
+
+        try (Connection connection =
+                        ConnectionFactory.createConnection(
+                                FLUSS_CLUSTER_EXTENSION.getClientConfig());
+                Table table = connection.getTable(tablePath)) {
+            assertThat(
+                            table.newLookup()
+                                    .createLookuper()
+                                    .lookup(GenericRow.of(1))
+                                    .get()
+                                    .getSingletonRow()
+                                    .getLong(1))
+                    .isEqualTo(10L);
+        }
+    }
+
+    @Test
+    @MultiVersionTest
     void testPartialSinkRetractsContributionsFromDistinctRows() throws Exception {
         String input = tableNames.tableName("contribution_input");
         String target = tableNames.tableName("contribution_agg");

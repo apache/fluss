@@ -51,9 +51,11 @@ public interface UpsertWriter extends TableWriter {
      * while preserving the current value on a null input; neither restores earlier values.
      * Retraction also applies to keys without a current row. Zero and all-null aggregate fields do
      * not delete the record. Primary keys and non-target fields are preserved. Use {@link
-     * #delete(InternalRow)} to request deletion instead. Fields configured with {@code
-     * fields.<column>.ignore-retract=true} keep their accumulators. This explicit API is
-     * independent of {@code table.delete.behavior} and Flink's sink opt-in.
+     * #delete(InternalRow)} to request deletion instead. Fields configured with {@link
+     * org.apache.fluss.metadata.AggFunction#withIgnoreRetract(boolean)
+     * AggFunction.withIgnoreRetract(true)} (or {@code fields.<column>.ignore-retract=true} in Flink
+     * SQL) keep their accumulators. This explicit API is independent of {@code
+     * table.delete.behavior} and Flink's sink opt-in.
      *
      * <p>RETRACT requires the default merge mode. OVERWRITE bypasses aggregation and rejects
      * retract calls before enqueueing the write.
