@@ -85,6 +85,7 @@ public interface UpsertWriter extends TableWriter {
      * @throws IllegalStateException if the table does not use the AGGREGATION merge engine, the
      *     writer uses OVERWRITE merge mode, or writer idempotence is disabled
      * @throws IllegalArgumentException if the row's field count does not match the writer schema
+     * @since 1.1
      */
     CompletableFuture<RetractResult> retract(InternalRow row);
 

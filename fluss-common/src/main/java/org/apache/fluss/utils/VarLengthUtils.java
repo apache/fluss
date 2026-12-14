@@ -165,6 +165,10 @@ public class VarLengthUtils {
         if (position < 0 || limit > segment.size() || position >= limit) {
             throw new IllegalArgumentException("Invalid unsigned varint boundary.");
         }
+        byte first = segment.get(position);
+        if (first >= 0) {
+            return first;
+        }
         long value = 0;
         for (int shift = 0; shift < Integer.SIZE && position < limit; shift += 7) {
             int octet = segment.get(position++) & 0xff;

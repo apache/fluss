@@ -1595,7 +1595,7 @@ Upgrade all TabletServers to support `PUT_KV` v4 or later before enabling retrac
 
 SQL writers already running before `ADD COLUMN` keep using their original schema, so retract skips newly added fields. A sink can restart across `ADD COLUMN` with an explicit target-column list that is a strict subset of the planned table columns (for example, `INSERT INTO table_name (k, col1)` on a table planned with `k`, `col1`, and `col2`). Upserts and retracts remain scoped to that list. Listing every planned column is a full-row write: the retract-enabled sink fails to initialize with a `ValidationException` after `ADD COLUMN`. To evolve a full-row job, stop it with a savepoint, replan against the new schema or use a partial target-column list, and restore from the savepoint.
 
-Integer SUM uses the same fixed-width arithmetic as forward aggregation, including wraparound at the type boundary.
+Integer SUM uses the same fixed-width arithmetic as forward aggregation, including wraparound at the type boundary. Decimal SUM subtraction returns `NULL` when the result exceeds the column's declared precision (and fails with `InvalidKvMutationException` on a `NOT NULL` column).
 
 ## Delete Behavior
 

@@ -95,12 +95,20 @@ public final class AggFunction implements Serializable {
         return parameters;
     }
 
-    /** Whether retract leaves this field's accumulator unchanged. */
+    /**
+     * Whether retract leaves this field's accumulator unchanged.
+     *
+     * @since 1.1
+     */
     public boolean isIgnoreRetract() {
         return Boolean.parseBoolean(parameters.get(AggFunctions.PARAM_IGNORE_RETRACT));
     }
 
-    /** Returns a function with the requested retract behavior. */
+    /**
+     * Returns a function with the requested retract behavior.
+     *
+     * @since 1.1
+     */
     public AggFunction withIgnoreRetract(boolean ignoreRetract) {
         Map<String, String> updated = new HashMap<>(parameters);
         if (ignoreRetract) {

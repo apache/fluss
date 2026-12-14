@@ -43,6 +43,8 @@ public interface TypedUpsertWriter<T> extends TableWriter {
      *
      * @param record the record whose contribution is retracted
      * @return the retract result when the operation completes
+     * @see UpsertWriter#retract(InternalRow)
+     * @since 1.1
      */
     CompletableFuture<RetractResult> retract(T record);
 

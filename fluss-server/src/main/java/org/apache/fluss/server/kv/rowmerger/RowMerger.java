@@ -36,7 +36,8 @@ public interface RowMerger {
 
     /** Error returned when a merge engine has no contribution removal semantics. */
     static InvalidKvMutationException unsupportedRetract() {
-        return new InvalidKvMutationException("RETRACT requires an aggregation merge engine.");
+        return new InvalidKvMutationException(
+                "RETRACT requires an aggregation merge engine in MergeMode.DEFAULT.");
     }
 
     /**

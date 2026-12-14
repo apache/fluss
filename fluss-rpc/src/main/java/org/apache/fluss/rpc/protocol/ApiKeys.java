@@ -55,8 +55,8 @@ public enum ApiKeys {
     //            KV storage engine rejects a write under pressure; older versions receive the
     //            retriable KV_STORAGE_EXCEPTION instead.
     // Version 3: Supports original_partition_name in requests and responses for historical writes.
-    // Version 4: Adds per-record MutationType byte to KvRecord format, enabling
-    //            UPSERT/DELETE/RETRACT identification at the record level.
+    // Version 4: Adds optional per-record MutationType byte (enabled by batch attributes bit 0)
+    //            to KvRecord format, enabling UPSERT/DELETE/RETRACT identification per record.
     PUT_KV(1016, 0, 4, PUBLIC),
 
     // Version 0: Uses lake's encoder for primary key encoding (legacy behavior).

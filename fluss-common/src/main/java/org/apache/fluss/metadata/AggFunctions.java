@@ -45,7 +45,11 @@ import java.util.Map;
 // CHECKSTYLE.OFF: MethodName - Factory methods use uppercase naming convention like DataTypes
 public final class AggFunctions {
 
-    /** Parameter name for preserving a field's accumulator on retract. */
+    /**
+     * Parameter name for preserving a field's accumulator on retract.
+     *
+     * @since 1.1
+     */
     public static final String PARAM_IGNORE_RETRACT = "ignore-retract";
 
     private AggFunctions() {
