@@ -28,6 +28,7 @@ import org.apache.paimon.data.InternalMap;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.InternalVector;
 import org.apache.paimon.data.Timestamp;
+import org.apache.paimon.data.variant.GenericVariant;
 import org.apache.paimon.data.variant.Variant;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataType;
@@ -155,9 +156,9 @@ public class FlussRowAsPaimonRow implements InternalRow {
     }
 
     @Override
-    public Variant getVariant(int i) {
-        throw new UnsupportedOperationException(
-                "getVariant is not support for Fluss record currently.");
+    public Variant getVariant(int pos) {
+        org.apache.fluss.types.variant.Variant variant = internalRow.getVariant(pos);
+        return variant == null ? null : new GenericVariant(variant.value(), variant.metadata());
     }
 
     @Override
