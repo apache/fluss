@@ -17,6 +17,7 @@
 
 package org.apache.fluss.metadata;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.StatisticsColumnsConfig;
@@ -28,6 +29,7 @@ import org.apache.fluss.types.RowType;
 import javax.annotation.Nullable;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -57,6 +59,8 @@ public final class TableInfo {
     private final RowType rowType;
     private final List<String> primaryKeys;
     private final List<String> physicalPrimaryKeys;
+    private final List<String> dedupKeys;
+    private final List<String> physicalDedupKeys;
     private final List<String> bucketKeys;
     private final List<String> partitionKeys;
     private final int numBuckets;
@@ -124,12 +128,14 @@ public final class TableInfo {
         this.schema = schema;
         this.rowType = schema.getRowType();
         this.primaryKeys = schema.getPrimaryKeyColumnNames();
-        this.physicalPrimaryKeys = generatePhysicalPrimaryKey(primaryKeys, partitionKeys);
+        this.physicalPrimaryKeys = physicalKeyColumns(primaryKeys, partitionKeys);
         this.bucketKeys = bucketKeys;
         this.partitionKeys = partitionKeys;
         this.numBuckets = numBuckets;
         this.properties = properties;
         this.tableConfig = new TableConfig(properties);
+        this.dedupKeys = this.tableConfig.getDedupKeys();
+        this.physicalDedupKeys = physicalKeyColumns(dedupKeys, partitionKeys);
         this.customProperties = customProperties;
         this.remoteDataDir = remoteDataDir;
         this.comment = comment;
@@ -210,6 +216,30 @@ public final class TableInfo {
     }
 
     /**
+     * Returns whether this log table filters subsequent records with the same deduplication key.
+     */
+    public boolean hasDedupKeys() {
+        return !dedupKeys.isEmpty();
+    }
+
+    /** Returns whether this table maintains bucket-local KV state. */
+    @Internal
+    public boolean hasKvState() {
+        return hasPrimaryKey() || hasDedupKeys();
+    }
+
+    /** Returns the logical deduplication key columns, including partition columns. */
+    public List<String> getDedupKeys() {
+        return dedupKeys;
+    }
+
+    /** Returns the deduplication key in declared order, excluding partition columns. */
+    @Internal
+    public List<String> getPhysicalDedupKeys() {
+        return physicalDedupKeys;
+    }
+
+    /**
      * Returns the logical primary keys of the table. The logical primary keys are the defined
      * PRIMARY KEY clause when creating table.
      */
@@ -244,12 +274,16 @@ public final class TableInfo {
      *
      * <ul>
      *   <li>is the same with {@link #physicalPrimaryKeys} if the table is a primary key table.
-     *   <li>is empty if the table is a log table.
+     *   <li>is the deduplication key excluding partition columns for a log table with
+     *       deduplication.
+     *   <li>is empty for other log tables.
      * </ul>
      */
     public boolean isDefaultBucketKey() {
         if (hasPrimaryKey()) {
             return bucketKeys.equals(physicalPrimaryKeys);
+        } else if (hasDedupKeys()) {
+            return bucketKeys.equals(physicalDedupKeys);
         } else {
             return bucketKeys.isEmpty();
         }
@@ -605,10 +639,10 @@ public final class TableInfo {
 
     // --------------------------------------------------------------------------------------------
 
-    private static List<String> generatePhysicalPrimaryKey(
-            List<String> primaryKeys, List<String> partitionKeys) {
-        return primaryKeys.stream()
-                .filter(pk -> !partitionKeys.contains(pk))
-                .collect(Collectors.toList());
+    private static List<String> physicalKeyColumns(List<String> keys, List<String> partitionKeys) {
+        return Collections.unmodifiableList(
+                keys.stream()
+                        .filter(key -> !partitionKeys.contains(key))
+                        .collect(Collectors.toList()));
     }
 }

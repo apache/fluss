@@ -76,6 +76,64 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 public class FlinkConversionsTest {
 
     @Test
+    void testDedupKeyConversion() {
+        Map<String, String> options = new HashMap<>();
+        options.put(ConfigOptions.TABLE_DEDUP_KEYS.key(), "id");
+        options.put(ConfigOptions.TABLE_DEDUP_TTL.key(), "24 h");
+        org.apache.flink.table.types.DataType idType =
+                org.apache.flink.table.api.DataTypes.BIGINT().notNull();
+        ResolvedSchema schema = ResolvedSchema.of(Column.physical("id", idType));
+        CatalogTable catalog =
+                CatalogTable.of(
+                        Schema.newBuilder().fromResolvedSchema(schema).build(),
+                        null,
+                        Collections.emptyList(),
+                        options);
+        TableDescriptor descriptor =
+                FlinkConversions.toFlussTable(new ResolvedCatalogTable(catalog, schema));
+        assertThat(descriptor.hasPrimaryKey()).isFalse();
+        assertThat(descriptor.getDedupKeys()).containsExactly("id");
+        assertThat(descriptor.getBucketKeys()).containsExactly("id");
+        assertThat(descriptor.getProperties()).containsAllEntriesOf(options);
+        assertThat(descriptor.getCustomProperties())
+                .doesNotContainKeys(
+                        ConfigOptions.TABLE_DEDUP_KEYS.key(), ConfigOptions.TABLE_DEDUP_TTL.key());
+        assertThat(descriptor.getSchema().getColumn("id").getDataType().isNullable()).isFalse();
+        CatalogTable restored =
+                (CatalogTable)
+                        FlinkConversions.toFlinkTable(
+                                TableInfo.of(
+                                        TablePath.of("db", "events"),
+                                        1L,
+                                        1,
+                                        descriptor.withBucketCount(4),
+                                        DEFAULT_REMOTE_DATA_DIR,
+                                        0L,
+                                        0L));
+        assertThat(restored.getOptions()).containsAllEntriesOf(options);
+        assertThat(new TestSchemaResolver().resolve(restored.getUnresolvedSchema()).getPrimaryKey())
+                .isEmpty();
+        ResolvedSchema nullable = ResolvedSchema.of(Column.physical("id", idType.nullable()));
+        assertThatThrownBy(
+                        () ->
+                                FlinkConversions.toFlussTable(
+                                        new ResolvedCatalogTable(catalog, nullable)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Deduplication key column 'id' must be NOT NULL.");
+        ResolvedSchema computed =
+                ResolvedSchema.of(
+                        Column.physical("source_id", idType),
+                        Column.computed(
+                                "id", new ResolvedExpressionMock(idType, () -> "source_id")));
+        assertThatThrownBy(
+                        () ->
+                                FlinkConversions.toFlussTable(
+                                        new ResolvedCatalogTable(catalog, computed)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Deduplication key column 'id' does not exist in the schema.");
+    }
+
+    @Test
     void testConvertBucketCountChange() {
         assertThat(
                         FlinkConversions.toFlussTableChanges(

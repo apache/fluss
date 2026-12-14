@@ -147,6 +147,39 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
         tEnv.executeSql(String.format("drop database %s cascade", DEFAULT_DB));
     }
 
+    @Test
+    @MultiVersionTest
+    void testDedupLogTable() throws Exception {
+        String table = tableNames.tableName("dedup_events");
+        tEnv.executeSql(
+                "create table "
+                        + table
+                        + " (id int not null, payload string) with "
+                        + "('bucket.num' = '1', 'table.dedup.keys' = 'id')");
+        tEnv.executeSql("insert into " + table + " values (1, 'first'), (2, 'second')").await();
+        tEnv.executeSql("insert into " + table + " values (1, 'replacement'), (3, 'third')")
+                .await();
+        tEnv.executeSql("insert into " + table + " values (1, 'ignored')").await();
+        assertResultsIgnoreOrder(
+                tEnv.executeSql("select * from " + table).collect(),
+                Arrays.asList("+I[1, first]", "+I[2, second]", "+I[3, third]"),
+                true);
+        assertResultsIgnoreOrder(
+                tBatchEnv.executeSql("select count(*) from " + table).collect(),
+                Collections.singletonList("+I[3]"),
+                true);
+        try (CloseableIterator<Row> rows =
+                tBatchEnv.executeSql("select * from " + table + " limit 1").collect()) {
+            assertThat(rows.hasNext()).isTrue();
+            rows.next();
+            assertThat(rows.hasNext()).isFalse();
+        }
+        assertResultsIgnoreOrder(
+                tBatchEnv.executeSql("select 1 from " + table + " limit 1").collect(),
+                Collections.singletonList("+I[1]"),
+                true);
+    }
+
     @ParameterizedTest
     @MultiVersionTest
     @ValueSource(booleans = {true, false})

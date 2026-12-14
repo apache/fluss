@@ -26,13 +26,73 @@ WITH ('bucket.num' = '3');
 The `bucket.num` should be a positive integer. If this value is not provided, a default value from the cluster will be used as the bucket number for the table.
 :::
 
+## Deduplication
+
+A log table can retain only the first committed record for each deduplication key.
+Later records with the same key are filtered, even when their other values differ.
+
+```sql title="Flink SQL"
+CREATE TABLE events (
+  tenant_id STRING NOT NULL,
+  event_id STRING NOT NULL,
+  payload STRING
+) WITH (
+  'bucket.num' = '16',
+  'table.dedup.keys' = 'tenant_id,event_id'
+);
+```
+
+Deduplication key columns must be physical columns declared `NOT NULL`. A table cannot define both
+a primary key and a deduplication key. The default bucket key consists of the
+deduplication columns excluding partition columns; an explicit bucket key must be
+a nonempty subset of those columns.
+
+For partitioned tables, include every partition column in the deduplication key.
+Deduplication applies within each partition instance. Deleting and recreating a
+partition resets its keys. For non-partitioned tables, it applies to the whole table.
+
+Keys remain present after the original records expire under log retention.
+Consequently, a duplicate may refer to a row that is no longer readable, and key
+state grows with the number of distinct keys. Dropping the table or partition
+removes that scope's keys.
+
+Set `'table.dedup.ttl' = '24 h'` to limit key retention. The TTL starts
+when the first record is accepted; duplicates do not refresh it. Cleanup uses
+the same best-effort RocksDB compaction mechanism as primary-key row TTL.
+An expired key can remain present until compaction removes it, after which a
+new record with that key is accepted. Key expiration does not delete accepted
+log records or emit DELETE records; log retention remains controlled separately
+by `table.log.ttl`. If the option is omitted, keys remain until their table or
+partition is dropped. The TTL must be at least one millisecond and cannot be
+changed after table creation.
+
+Java applications set the key on `TableDescriptor` and write through the normal
+append API. To set a retention period, use `ConfigOptions.TABLE_DEDUP_TTL`:
+
+```java
+TableDescriptor descriptor = TableDescriptor.builder()
+        .schema(schema)
+        .property(ConfigOptions.TABLE_DEDUP_KEYS, "event_id")
+        .property(ConfigOptions.TABLE_DEDUP_TTL, Duration.ofHours(24))
+        .build();
+```
+
+### Compatibility & Limitations
+
+- Deduplication requires `ARROW` log format and a cluster that supports deduplicating tables. Readers require `FETCH_LOG` v2.
+- Flink writes are insert-only. A successful append may filter every row and still advance the log offset and writer sequence.
+- The deduplication key cannot change after creation. Local log cleanup retains the WAL needed to recover from the latest completed KV snapshot.
+- Remote log tiering is supported. Lake tiering, `$lake` reads, and union reads are supported for Paimon, Iceberg, and Lance. Iceberg requires a single bucket key column whose type is supported by the Iceberg bucket transform. Hudi and historical partitions are not supported for deduplicating log tables.
+- Updates, deletes, keyed lookups, full-row KV snapshots, and `pollRecordBatch` are unsupported.
+- Use `LogScanner` instead of Java limit batch scans. Flink applies `LIMIT` and counts retained rows using regular log scans; exact row-count metadata is unavailable.
+
 ## Bucket Assigning
 Bucketing is the fundamental unit of parallelism and scalability in Fluss.  A single table in Fluss is divided into multiple buckets. A bucket is the smallest storage unit for reads and writes. See more details about [Bucketing](table-design/data-distribution/bucketing.md).
 
 When writing records into log table, Fluss will assign each record to a specific bucket based on the bucket assigning strategy. There are 3 strategies for bucket assigning in Fluss:
 1. **Sticky Bucket Strategy**: As the default strategy, randomly select a bucket and consistently write into that bucket until a record batch is full. Sets `client.writer.bucket.no-key-assigner=sticky` to the table property to enable this strategy.
 2. **Round-Robin Strategy**: Select a bucket in round-robin for each record before writing it in. Sets `client.writer.bucket.no-key-assigner=round_robin` to the table property to enable this strategy.
-3. **Hash-based Bucketing**: If `bucket.key` property is set in the table property, Fluss will determine to assign records to bucket based on the hash value of the specified bucket keys, and the property `client.writer.bucket.no-key-assigner` will be ignored. For example, setting `'bucket.key' = 'c1,c2'` will assign buckets based on the values of columns `c1` and `c2`. Different column names should be separated by commas.
+3. **Hash-based Bucketing**: If the table has a bucket key, Fluss assigns records to buckets by hashing the bucket key columns and ignores `client.writer.bucket.no-key-assigner`. Deduplicating log tables default to the non-partition columns of the deduplication key. To set an explicit bucket key, use comma-separated columns, for example `'bucket.key' = 'c1,c2'`.
 
 
 ## Data Consumption

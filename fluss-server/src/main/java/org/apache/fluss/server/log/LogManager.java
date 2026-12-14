@@ -513,6 +513,7 @@ public final class LogManager extends TabletManagerBase implements ServerReconfi
             }
         }
 
+        boolean hasKvState = tableInfo.hasKvState();
         LogTablet logTablet =
                 LogTablet.create(
                         dataDir,
@@ -524,12 +525,12 @@ public final class LogManager extends TabletManagerBase implements ServerReconfi
                         logRecoveryPoint,
                         scheduler,
                         tableInfo.getTableConfig(),
-                        tableInfo.hasPrimaryKey(),
+                        hasKvState,
                         clock,
                         isCleanShutdown);
 
         currentLogs.put(tableBucket, logTablet);
-        localDiskManager.recordReplicaLoad(dataDir, tableInfo.hasPrimaryKey());
+        localDiskManager.recordReplicaLoad(dataDir, hasKvState);
 
         return logTablet;
     }

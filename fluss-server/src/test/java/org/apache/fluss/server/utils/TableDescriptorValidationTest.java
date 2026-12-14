@@ -43,6 +43,7 @@ import org.apache.fluss.types.DataTypes;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -318,6 +319,171 @@ class TableDescriptorValidationTest {
                                                 ConfigOptions.TABLE_MIN_IN_SYNC_REPLICAS.key())))
                 .isInstanceOf(InvalidAlterTableException.class)
                 .hasMessageContaining(ConfigOptions.TABLE_MIN_IN_SYNC_REPLICAS.key());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"COMPACTED", "INDEXED"})
+    void testDedupRejectsNonArrowFormat(String format) {
+        TableDescriptor descriptor = dedupDescriptor().logFormat(LogFormat.valueOf(format)).build();
+        assertThatThrownBy(() -> validate(descriptor, null))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessage("Deduplicating log tables currently only support ARROW log format.");
+    }
+
+    @Test
+    void testDedupTtl() {
+        TableDescriptor descriptor =
+                dedupDescriptor()
+                        .property(ConfigOptions.TABLE_DEDUP_TTL.key(), "1 h")
+                        .property(ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION, 2)
+                        .build();
+
+        assertThatCode(() -> validate(descriptor, null)).doesNotThrowAnyException();
+    }
+
+    @Test
+    void testDedupRejectsPrimaryKeyTtlOption() {
+        assertThatThrownBy(
+                        () ->
+                                validate(
+                                        dedupDescriptor()
+                                                .property(ConfigOptions.TABLE_KV_TTL.key(), "1 d")
+                                                .build(),
+                                        null))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining(ConfigOptions.TABLE_KV_TTL.key());
+    }
+
+    @Test
+    void testDedupTtlRequiresDedupKey() {
+        assertThatThrownBy(
+                        () ->
+                                validate(
+                                        logTableWithProperty(
+                                                ConfigOptions.TABLE_DEDUP_TTL.key(), "1 h"),
+                                        null))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("deduplication key");
+        assertThatThrownBy(
+                        () ->
+                                validate(
+                                        pkTableWithProperty(
+                                                ConfigOptions.TABLE_DEDUP_TTL.key(), "1 h"),
+                                        null))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("deduplication key");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0 ms", "-1 ms", "1 ns", "106751991168 d"})
+    void testDedupTtlRejectsInvalidDuration(String ttl) {
+        TableDescriptor descriptor =
+                dedupDescriptor().property(ConfigOptions.TABLE_DEDUP_TTL.key(), ttl).build();
+
+        assertThatThrownBy(() -> validate(descriptor, null))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining(ConfigOptions.TABLE_DEDUP_TTL.key());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"table.dedup.keys", "table.dedup.ttl"})
+    void testDedupOptionsCannotBeAltered(String option) {
+        assertThatThrownBy(
+                        () ->
+                                TableDescriptorValidation.validateAlterTableProperties(
+                                        plainTableInfo(), Collections.singleton(option)))
+                .isInstanceOf(InvalidAlterTableException.class)
+                .hasMessageContaining(option);
+    }
+
+    @ParameterizedTest
+    @EnumSource(
+            value = DataLakeFormat.class,
+            names = {"PAIMON", "ICEBERG", "LANCE"})
+    void testDedupSupportsLakeStorage(DataLakeFormat format) {
+        TableDescriptor descriptor =
+                dedupDescriptor()
+                        .property(ConfigOptions.TABLE_DATALAKE_FORMAT, format)
+                        .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
+                        .build();
+        assertThatCode(() -> validate(descriptor, format)).doesNotThrowAnyException();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testDedupRejectsHudi(boolean enabled) {
+        TableDescriptor descriptor =
+                dedupDescriptor()
+                        .property(ConfigOptions.TABLE_DATALAKE_FORMAT, DataLakeFormat.HUDI)
+                        .property(ConfigOptions.TABLE_DATALAKE_ENABLED, enabled)
+                        .build();
+        assertThatThrownBy(() -> validate(descriptor, DataLakeFormat.HUDI))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessage("Deduplicating log tables do not support Hudi lake storage.");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"id, flag", "flag"})
+    void testDedupRejectsUnsupportedIcebergBucketKeys(String dedupKeys) {
+        TableDescriptor descriptor =
+                dedupDescriptor()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.BIGINT().copy(false))
+                                        .column("flag", DataTypes.BOOLEAN().copy(false))
+                                        .build())
+                        .property(ConfigOptions.TABLE_DEDUP_KEYS, dedupKeys)
+                        .property(ConfigOptions.TABLE_DATALAKE_FORMAT, DataLakeFormat.ICEBERG)
+                        .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
+                        .build();
+        assertThatThrownBy(() -> validate(descriptor, DataLakeFormat.ICEBERG))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining(
+                        "require a single bucket key column supported by the Iceberg bucket transform");
+    }
+
+    @Test
+    void testDedupRejectsHistoricalPartitions() {
+        TableDescriptor descriptor =
+                dedupDescriptor()
+                        .property(ConfigOptions.TABLE_DATALAKE_FORMAT, DataLakeFormat.PAIMON)
+                        .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
+                        .property(ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED, true)
+                        .build();
+        assertThatThrownBy(() -> validate(descriptor, DataLakeFormat.PAIMON))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("do not support historical partitions");
+    }
+
+    @Test
+    void testDedupCanEnablePaimonLakeStorage() {
+        TableDescriptor descriptor =
+                dedupDescriptor()
+                        .property(ConfigOptions.TABLE_DATALAKE_FORMAT, DataLakeFormat.PAIMON)
+                        .build();
+        TableInfo table =
+                TableInfo.of(TablePath.of("db", "events"), 1L, 1, descriptor, null, 0L, 0L);
+        assertThatCode(
+                        () -> {
+                            TableDescriptorValidation.validateAlterTableProperties(
+                                    table,
+                                    Collections.singleton(
+                                            ConfigOptions.TABLE_DATALAKE_ENABLED.key()));
+                            validate(
+                                    TableDescriptor.builder(table.toTableDescriptor())
+                                            .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
+                                            .build(),
+                                    DataLakeFormat.PAIMON);
+                        })
+                .doesNotThrowAnyException();
+    }
+
+    private static TableDescriptor.Builder dedupDescriptor() {
+        return TableDescriptor.builder()
+                .schema(Schema.newBuilder().column("id", DataTypes.BIGINT().copy(false)).build())
+                .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
+                .distributedBy(4)
+                .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 3);
     }
 
     @Test

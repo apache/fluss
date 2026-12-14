@@ -113,6 +113,44 @@ class PaimonTieringITCase extends FlinkPaimonTieringTestBase {
     }
 
     @Test
+    void testTieringDedupLogTable() throws Exception {
+        TablePath path = TablePath.of(DEFAULT_DB, "dedup_tiering");
+        long tableId =
+                createTable(
+                        path,
+                        TableDescriptor.builder()
+                                .schema(
+                                        Schema.newBuilder()
+                                                .column("id", DataTypes.INT().copy(false))
+                                                .column("category", DataTypes.STRING().copy(false))
+                                                .build())
+                                .distributedBy(1)
+                                .property(ConfigOptions.TABLE_DEDUP_KEYS, "id, category")
+                                .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
+                                .property(
+                                        ConfigOptions.TABLE_DATALAKE_FRESHNESS,
+                                        Duration.ofMillis(500))
+                                .build());
+        TableBucket bucket = new TableBucket(tableId, 0);
+        List<InternalRow> expected = Arrays.asList(row(1, "a"), row(1, "b"));
+        writeRows(path, Arrays.asList(row(1, "a"), row(1, "b"), row(1, "a")), true);
+        long firstEndOffset = getLeaderReplica(bucket).getLogTablet().localLogEndOffset();
+        assertThat(firstEndOffset).isEqualTo(3L);
+        JobClient job = buildTieringJob(execEnv);
+        try {
+            assertReplicaStatus(bucket, firstEndOffset);
+            checkDataInPaimonAppendOnlyTable(path, expected, 0L);
+            writeRows(path, Arrays.asList(row(1, "a"), row(1, "b")), true);
+            long secondEndOffset = getLeaderReplica(bucket).getLogTablet().localLogEndOffset();
+            assertThat(secondEndOffset).isGreaterThan(firstEndOffset);
+            assertReplicaStatus(bucket, secondEndOffset);
+            checkDataInPaimonAppendOnlyTable(path, expected, 0L);
+        } finally {
+            job.cancel().get();
+        }
+    }
+
+    @Test
     void testTiering() throws Exception {
         // create a pk table, write some records and wait until snapshot finished
         TablePath t1 = TablePath.of(DEFAULT_DB, "pkTable");

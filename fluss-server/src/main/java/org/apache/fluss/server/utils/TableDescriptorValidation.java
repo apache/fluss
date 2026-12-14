@@ -128,25 +128,36 @@ public class TableDescriptorValidation {
             }
         }
 
+        if (tableDescriptor.hasDedupKeys()) {
+            if (Boolean.TRUE.equals(
+                    tableConf.get(ConfigOptions.TABLE_KV_STANDBY_REPLICA_ENABLED))) {
+                throw new InvalidTableException(
+                        "Deduplicating log tables do not support standby KV replicas.");
+            }
+            checkKeyColumnTypes(
+                    schema.getRowType(), tableDescriptor.getDedupKeys(), "Deduplication key");
+        }
         KafkaTableSchema.validate(tableDescriptor);
 
         // check distribution
         checkDistribution(tableDescriptor, maxBucketNum);
+        checkDedupLakeFormat(tableDescriptor, tableConf, clusterDataLakeFormat);
         checkPrimaryKey(tableDescriptor);
         // check individual options
         checkReplicationFactor(tableConf);
         checkMinInSyncReplicas(tableConf);
         checkVariantStorageFormat(tableConf, schema);
-        checkLogFormat(tableConf, hasPrimaryKey);
+        checkLogFormat(tableConf, hasPrimaryKey, tableDescriptor.hasDedupKeys());
         checkArrowCompression(tableConf);
         checkMergeEngine(tableConf, hasPrimaryKey, schema);
         checkUpsertSkipUnchanged(tableConf, hasPrimaryKey);
         checkDeleteBehavior(tableConf, hasPrimaryKey);
         checkTieredLog(tableConf);
         checkHistoricalPartition(tableDescriptor, tableConf);
+        checkDedupTTL(tableConf, tableDescriptor.hasDedupKeys());
         checkKvTTL(tableConf, schema, hasPrimaryKey);
         checkKvFormatVersion(tableConf);
-        checkKvValueLayout(tableConf, hasPrimaryKey);
+        checkKvValueLayout(tableConf, hasPrimaryKey || tableDescriptor.hasDedupKeys());
         checkKvValueEncoding(tableConf, hasPrimaryKey);
         checkPartition(tableConf, tableDescriptor.getPartitionKeys(), schema.getRowType());
         checkSystemColumns(schema.getRowType());
@@ -194,10 +205,75 @@ public class TableDescriptorValidation {
         }
     }
 
+    /** Returns whether the dedup table's bucket keys can use the given lake format. */
+    public static boolean isDedupLakeFormatCompatible(
+            TableDescriptor tableDescriptor, DataLakeFormat lakeFormat) {
+        switch (lakeFormat) {
+            case PAIMON:
+            case LANCE:
+                return true;
+            case ICEBERG:
+                List<String> bucketKeys = tableDescriptor.getBucketKeys();
+                if (bucketKeys.size() != 1) {
+                    return false;
+                }
+                switch (tableDescriptor
+                        .getSchema()
+                        .getColumn(bucketKeys.get(0))
+                        .getDataType()
+                        .getTypeRoot()) {
+                    case INTEGER:
+                    case BIGINT:
+                    case DATE:
+                    case TIME_WITHOUT_TIME_ZONE:
+                    case TIMESTAMP_WITHOUT_TIME_ZONE:
+                    case DECIMAL:
+                    case STRING:
+                    case CHAR:
+                    case BINARY:
+                    case BYTES:
+                        return true;
+                    default:
+                        return false;
+                }
+            default:
+                return false;
+        }
+    }
+
+    private static void checkDedupLakeFormat(
+            TableDescriptor tableDescriptor,
+            Configuration tableConf,
+            @Nullable DataLakeFormat clusterDataLakeFormat) {
+        if (!tableDescriptor.hasDedupKeys()) {
+            return;
+        }
+        DataLakeFormat lakeFormat =
+                tableConf
+                        .getOptional(ConfigOptions.TABLE_DATALAKE_FORMAT)
+                        .orElse(
+                                tableConf.get(ConfigOptions.TABLE_DATALAKE_ENABLED)
+                                        ? clusterDataLakeFormat
+                                        : null);
+        if (lakeFormat == null || isDedupLakeFormatCompatible(tableDescriptor, lakeFormat)) {
+            return;
+        }
+        if (lakeFormat == DataLakeFormat.HUDI) {
+            throw new InvalidTableException(
+                    "Deduplicating log tables do not support Hudi lake storage.");
+        }
+        throw new InvalidTableException(
+                "Deduplicating log tables using Iceberg require a single bucket key column supported by the Iceberg bucket transform.");
+    }
+
     private static void checkHistoricalPartition(
             TableDescriptor tableDescriptor, Configuration tableConf) {
         if (!tableConf.get(ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED)) {
             return;
+        }
+        if (tableDescriptor.hasDedupKeys()) {
+            throw new InvalidTableException(
+                    "Deduplicating log tables do not support historical partitions.");
         }
 
         List<String> unmetRequirements = new ArrayList<>();
@@ -366,6 +442,19 @@ public class TableDescriptorValidation {
         }
     }
 
+    private static void checkDedupTTL(Configuration tableConf, boolean hasDedupKeys) {
+        Optional<Duration> ttl = tableConf.getOptional(ConfigOptions.TABLE_DEDUP_TTL);
+        if (!ttl.isPresent()) {
+            return;
+        }
+        String option = ConfigOptions.TABLE_DEDUP_TTL.key();
+        if (!hasDedupKeys) {
+            throw new InvalidTableException(
+                    String.format("'%s' requires a log table with a deduplication key.", option));
+        }
+        validateTtlDuration(ttl.get(), option);
+    }
+
     private static void checkKvTTL(Configuration tableConf, Schema schema, boolean hasPrimaryKey) {
         Optional<Duration> rowTTL = tableConf.getOptional(ConfigOptions.TABLE_KV_TTL);
         Optional<String> timeColumn = tableConf.getOptional(ConfigOptions.TABLE_KV_TTL_TIME_COLUMN);
@@ -388,7 +477,7 @@ public class TableDescriptorValidation {
                             ConfigOptions.TABLE_KV_TTL.key()));
         }
 
-        validateKvTTLDuration(rowTTL.get());
+        validateTtlDuration(rowTTL.get(), ConfigOptions.TABLE_KV_TTL.key());
 
         if (timeColumn.isPresent()) {
             Schema.Column column = getKvTTLTimeColumn(schema, timeColumn.get());
@@ -420,14 +509,12 @@ public class TableDescriptorValidation {
                         ConfigOptions.TABLE_KV_TTL_TIME_COLUMN.key(), dataType));
     }
 
-    private static void validateKvTTLDuration(Duration ttl) {
+    private static void validateTtlDuration(Duration ttl, String option) {
         try {
             RowTtlUtils.validateAndConvertTtlDurationToMillis(ttl);
         } catch (IllegalArgumentException e) {
             throw new InvalidConfigException(
-                    String.format(
-                            "Invalid value for '%s': %s",
-                            ConfigOptions.TABLE_KV_TTL.key(), e.getMessage()));
+                    String.format("Invalid value for '%s': %s", option, e.getMessage()));
         }
     }
 
@@ -442,8 +529,12 @@ public class TableDescriptorValidation {
         }
     }
 
-    private static void checkKvValueLayout(Configuration tableConf, boolean hasPrimaryKey) {
-        boolean rowTtlEnabled = tableConf.getOptional(ConfigOptions.TABLE_KV_TTL).isPresent();
+    private static void checkKvValueLayout(Configuration tableConf, boolean hasKvState) {
+        boolean rowTtlEnabled = new TableConfig(tableConf).getKvTTL().isPresent();
+        String ttlOption =
+                tableConf.contains(ConfigOptions.TABLE_DEDUP_TTL)
+                        ? ConfigOptions.TABLE_DEDUP_TTL.key()
+                        : ConfigOptions.TABLE_KV_TTL.key();
         Optional<Integer> layoutVersion =
                 tableConf.getOptional(ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION);
         if (!layoutVersion.isPresent()) {
@@ -451,15 +542,14 @@ public class TableDescriptorValidation {
                 throw new InvalidConfigException(
                         String.format(
                                 "'%s' must be set when '%s' is set.",
-                                ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION.key(),
-                                ConfigOptions.TABLE_KV_TTL.key()));
+                                ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION.key(), ttlOption));
             }
             return;
         }
-        if (!hasPrimaryKey) {
+        if (!hasKvState) {
             throw new InvalidConfigException(
                     String.format(
-                            "'%s' is only supported for primary key tables.",
+                            "'%s' is only supported for primary key tables or deduplicating log tables.",
                             ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION.key()));
         }
 
@@ -480,7 +570,7 @@ public class TableDescriptorValidation {
                             "'%s' version %d is incompatible with '%s'.",
                             ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION.key(),
                             layout.version(),
-                            ConfigOptions.TABLE_KV_TTL.key()));
+                            ttlOption));
         }
     }
 
@@ -516,38 +606,31 @@ public class TableDescriptorValidation {
                             bucketCount, maxBucketNum));
         }
         List<String> bucketKeys = tableDescriptor.getTableDistribution().get().getBucketKeys();
-        if (!bucketKeys.isEmpty()) {
-            // check bucket key type
-            RowType schema = tableDescriptor.getSchema().getRowType();
-            for (String bkColumn : bucketKeys) {
-                int bkIndex = schema.getFieldIndex(bkColumn);
-                DataType bkDataType = schema.getTypeAt(bkIndex);
-                if (KEY_UNSUPPORTED_TYPES.contains(bkDataType.getTypeRoot())) {
-                    throw new InvalidTableException(
-                            String.format(
-                                    "Bucket key column '%s' has unsupported data type %s. "
-                                            + "Currently, bucket key column does not support types: %s.",
-                                    bkColumn, bkDataType, KEY_UNSUPPORTED_TYPES));
-                }
-            }
-        }
+        checkKeyColumnTypes(tableDescriptor.getSchema().getRowType(), bucketKeys, "Bucket key");
     }
 
     private static void checkPrimaryKey(TableDescriptor tableDescriptor) {
         if (tableDescriptor.hasPrimaryKey()) {
-            // check primary key type
-            RowType schema = tableDescriptor.getSchema().getRowType();
-            Schema.PrimaryKey primaryKey = tableDescriptor.getSchema().getPrimaryKey().get();
-            for (String pkColumn : primaryKey.getColumnNames()) {
-                int pkIndex = schema.getFieldIndex(pkColumn);
-                DataType pkDataType = schema.getTypeAt(pkIndex);
-                if (KEY_UNSUPPORTED_TYPES.contains(pkDataType.getTypeRoot())) {
-                    throw new InvalidTableException(
-                            String.format(
-                                    "Primary key column '%s' has unsupported data type %s. "
-                                            + "Currently, primary key column does not support types: %s.",
-                                    pkColumn, pkDataType, KEY_UNSUPPORTED_TYPES));
-                }
+            Schema schema = tableDescriptor.getSchema();
+            checkKeyColumnTypes(
+                    schema.getRowType(),
+                    schema.getPrimaryKey().get().getColumnNames(),
+                    "Primary key");
+        }
+    }
+
+    private static void checkKeyColumnTypes(RowType rowType, List<String> columns, String keyKind) {
+        for (String column : columns) {
+            DataType type = rowType.getTypeAt(rowType.getFieldIndex(column));
+            if (KEY_UNSUPPORTED_TYPES.contains(type.getTypeRoot())) {
+                throw new InvalidTableException(
+                        String.format(
+                                "%s column '%s' has unsupported data type %s. Currently, %s column does not support types: %s.",
+                                keyKind,
+                                column,
+                                type,
+                                keyKind.toLowerCase(java.util.Locale.ROOT),
+                                KEY_UNSUPPORTED_TYPES));
             }
         }
     }
@@ -617,9 +700,15 @@ public class TableDescriptorValidation {
         return false;
     }
 
-    private static void checkLogFormat(Configuration tableConf, boolean hasPrimaryKey) {
+    private static void checkLogFormat(
+            Configuration tableConf, boolean hasPrimaryKey, boolean hasDedupKeys) {
         KvFormat kvFormat = tableConf.get(ConfigOptions.TABLE_KV_FORMAT);
         LogFormat logFormat = tableConf.get(ConfigOptions.TABLE_LOG_FORMAT);
+
+        if (hasDedupKeys && logFormat != LogFormat.ARROW) {
+            throw new InvalidConfigException(
+                    "Deduplicating log tables currently only support ARROW log format.");
+        }
 
         // Allow COMPACTED and ARROW log formats when KV format is COMPACTED for primary key tables
         if (hasPrimaryKey

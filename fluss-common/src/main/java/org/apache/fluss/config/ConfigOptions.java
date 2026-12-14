@@ -2337,6 +2337,26 @@ public class ConfigOptions {
                                     + "Disabled if not configured, including for tables created before this option was introduced. "
                                     + "Can be dynamically enabled via ALTER TABLE.");
 
+    public static final ConfigOption<String> TABLE_DEDUP_KEYS =
+            key("table.dedup.keys")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Comma-separated names of physical columns that identify records for first-write deduplication in a log table. "
+                                    + "Columns must be declared NOT NULL. The keys must include all partition columns "
+                                    + "and cannot be combined with a primary key or altered after table creation.");
+
+    public static final ConfigOption<Duration> TABLE_DEDUP_TTL =
+            key("table.dedup.ttl")
+                    .durationType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "The best-effort retention of deduplication keys in a log table. "
+                                    + "The duration starts when the first record is accepted; duplicates do not refresh it. "
+                                    + "Expired keys are removed by RocksDB compaction, after which the same key can be accepted again. "
+                                    + "If not set, keys remain until the table or partition is dropped. "
+                                    + "The duration must be at least 1 millisecond and does not change log retention.");
+
     public static final ConfigOption<Duration> TABLE_KV_TTL =
             key("table.kv.ttl")
                     .durationType()

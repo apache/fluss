@@ -17,9 +17,11 @@
 
 package org.apache.fluss.record;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.record.FileLogInputStream.FileChannelLogRecordBatch;
+import org.apache.fluss.record.bytesview.MultiBytesView;
 import org.apache.fluss.utils.AbstractIterator;
 import org.apache.fluss.utils.FileUtils;
 import org.apache.fluss.utils.IOUtils;
@@ -171,17 +173,29 @@ public class FileLogRecords implements LogRecords, Closeable {
     }
 
     public int append(MemoryLogRecords records) throws IOException {
-        if (records.sizeInBytes() > Integer.MAX_VALUE - size.get()) {
-            throw new IllegalArgumentException(
-                    "Append of size "
-                            + records.sizeInBytes()
-                            + " bytes is too large for segment with current file position at "
-                            + size.get());
-        }
-
+        checkAppendSize(records.sizeInBytes());
         int written = records.writeFullyTo(channel);
         size.getAndAdd(written);
         return written;
+    }
+
+    /** Appends memory-backed segments in order and returns the number of bytes written. */
+    @Internal
+    public int append(MultiBytesView bytesView) throws IOException {
+        checkAppendSize(bytesView.getBytesLength());
+        int written = bytesView.writeFullyTo(channel);
+        size.getAndAdd(written);
+        return written;
+    }
+
+    private void checkAppendSize(int appendBytes) {
+        if (appendBytes > Integer.MAX_VALUE - size.get()) {
+            throw new IllegalArgumentException(
+                    "Append of size "
+                            + appendBytes
+                            + " bytes is too large for segment with current file position at "
+                            + size.get());
+        }
     }
 
     /** Commit all written data to the physical disk. */

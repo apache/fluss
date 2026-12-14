@@ -986,7 +986,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         // During failover, an orphan assignment may outlive its table metadata. Conservatively
         // treat it as KV until lifecycle cleanup removes the buckets to avoid underestimating
         // the KV leader replica count.
-        if (tableInfo == null || tableInfo.hasPrimaryKey()) {
+        if (tableInfo == null || tableInfo.hasKvState()) {
             coordinatorContext.addKvBuckets(tableBuckets);
         }
     }
@@ -1608,8 +1608,8 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         // Remove table metrics before dropping their backing snapshot stores.
         coordinatorMetricGroup.removeTableMetricGroup(dropTableInfo.getTablePath(), tableId);
 
-        // If this is a primary key table, drop the kv snapshot store.
-        if (dropTableInfo.hasPrimaryKey()) {
+        // Persistent key state owns a KV snapshot store.
+        if (dropTableInfo.hasKvState()) {
             Set<TableBucket> deleteTableBuckets = coordinatorContext.getAllBucketsForTable(tableId);
             completedSnapshotStoreManager.removeCompletedSnapshotStoreByTableBuckets(
                     deleteTableBuckets);
@@ -1658,14 +1658,13 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         TablePartition tablePartition =
                 new TablePartition(tableId, dropPartitionEvent.getPartitionId());
 
-        // If this is a primary key table partition, drop the kv snapshot store.
         TableInfo dropTableInfo = coordinatorContext.getTableInfoById(tableId);
 
         // Remove partition metrics before dropping their backing snapshot stores.
         coordinatorMetricGroup.removeTablePartitionMetricsGroup(
                 dropTableInfo.getTablePath(), tableId, tablePartition.getPartitionId());
 
-        if (dropTableInfo.hasPrimaryKey()) {
+        if (dropTableInfo.hasKvState()) {
             Set<TableBucket> deleteTableBuckets =
                     coordinatorContext.getAllBucketsForPartition(
                             tableId, dropPartitionEvent.getPartitionId());

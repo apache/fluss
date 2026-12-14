@@ -36,9 +36,11 @@ import org.apache.flink.api.common.RuntimeExecutionMode;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.ExecutionOptions;
 import org.apache.flink.table.api.DataTypes;
+import org.apache.flink.table.api.EnvironmentSettings;
 import org.apache.flink.table.api.Schema;
 import org.apache.flink.table.api.TableException;
 import org.apache.flink.table.api.ValidationException;
+import org.apache.flink.table.api.internal.TableEnvironmentImpl;
 import org.apache.flink.table.catalog.Column;
 import org.apache.flink.table.catalog.CommonCatalogOptions;
 import org.apache.flink.table.catalog.ObjectIdentifier;
@@ -53,9 +55,11 @@ import org.apache.flink.table.connector.source.SourceProvider;
 import org.apache.flink.table.connector.source.lookup.AsyncLookupFunctionProvider;
 import org.apache.flink.table.connector.source.lookup.LookupFunctionProvider;
 import org.apache.flink.table.connector.source.lookup.cache.DefaultLookupCache;
+import org.apache.flink.table.expressions.AggregateExpression;
 import org.apache.flink.table.factories.Factory;
 import org.apache.flink.table.factories.FactoryUtil;
 import org.apache.flink.table.functions.AsyncLookupFunction;
+import org.apache.flink.table.functions.FunctionDefinition;
 import org.apache.flink.table.functions.LookupFunction;
 import org.apache.flink.table.runtime.connector.source.LookupRuntimeProviderContext;
 import org.junit.jupiter.api.Test;
@@ -99,6 +103,66 @@ abstract class FlinkTableFactoryTest {
 
     private static final ObjectIdentifier STREAM_TABLE_IDENTIFIER =
             ObjectIdentifier.of("default", "default", "t1$stream");
+
+    @Test
+    void testDedupLogSinkRejectsIgnoreDelete() {
+        ResolvedSchema schema =
+                ResolvedSchema.of(Column.physical("id", DataTypes.BIGINT().notNull()));
+        Map<String, String> options = getBasicOptions();
+        options.put("table.dedup.keys", "id");
+        options.put(ConfigOptions.TABLE_DEDUP_TTL.key(), "24 h");
+        options.put(FlinkConnectorOptions.BUCKET_NUMBER.key(), "1");
+        options.put(FlinkConnectorOptions.SINK_IGNORE_DELETE.key(), "true");
+        assertThatThrownBy(() -> createTableSink(schema, options))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("insert-only");
+    }
+
+    @Test
+    void testDedupLogDisablesCountAndLimitPushdown() throws Exception {
+        ClassLoader plannerLoader =
+                TableEnvironmentImpl.create(EnvironmentSettings.inBatchMode())
+                        .getPlanner()
+                        .getClass()
+                        .getClassLoader();
+        FunctionDefinition count =
+                Class.forName(
+                                "org.apache.flink.table.planner.functions.aggfunctions.Count1AggFunction",
+                                true,
+                                plannerLoader)
+                        .asSubclass(FunctionDefinition.class)
+                        .getConstructor()
+                        .newInstance();
+        AggregateExpression aggregate =
+                new AggregateExpression(
+                        count,
+                        Collections.emptyList(),
+                        null,
+                        DataTypes.BIGINT(),
+                        false,
+                        false,
+                        false);
+        Configuration batch = new Configuration();
+        batch.set(ExecutionOptions.RUNTIME_MODE, RuntimeExecutionMode.BATCH);
+        ResolvedSchema schema =
+                ResolvedSchema.of(Column.physical("id", DataTypes.BIGINT().notNull()));
+        Map<String, String> options = getBasicOptions();
+        options.put(BOOTSTRAP_SERVERS.key(), "");
+        options.put(ConfigOptions.TABLE_DEDUP_KEYS.key(), "id");
+        FlinkTableSource dedup =
+                (FlinkTableSource)
+                        createTableSource(
+                                OBJECT_IDENTIFIER, schema, options, Collections.emptyMap(), batch);
+        assertThat(
+                        dedup.applyAggregates(
+                                Collections.emptyList(),
+                                Collections.singletonList(aggregate),
+                                DataTypes.ROW(DataTypes.BIGINT())))
+                .isFalse();
+        dedup.applyLimit(1);
+        // Limit pushdown is skipped, so Flink uses the regular FlinkSource + Limit operator.
+        assertThat(dedup.getScanRuntimeProvider(null)).isInstanceOf(SourceProvider.class);
+    }
 
     @Test
     void testResolveToLakeObjectName() {

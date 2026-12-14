@@ -63,6 +63,7 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
     private final boolean isPartitionedTable;
     private final boolean isArrowLogFormat;
     private final boolean isLogTable;
+    private final boolean hasDedupKeys;
     private final boolean hasProjection;
 
     private final TableScanSpec scanSpec;
@@ -124,6 +125,7 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
         this.isPartitionedTable = tableInfo.isPartitioned();
         this.isArrowLogFormat = tableInfo.getTableConfig().getLogFormat() == LogFormat.ARROW;
         this.isLogTable = !tableInfo.hasPrimaryKey();
+        this.hasDedupKeys = tableInfo.hasDedupKeys();
         this.hasProjection = projectedFields != null;
         // add this table to metadata updater.
         metadataUpdater.checkAndUpdateTableMetadata(Collections.singleton(tablePath));
@@ -210,6 +212,10 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
      */
     @Internal
     public ArrowScanRecords pollRecordBatch(Duration timeout) {
+        if (hasDedupKeys) {
+            throw new UnsupportedOperationException(
+                    "Raw Arrow batch polling (pollRecordBatch) is not supported for deduplicating log tables; use poll() instead.");
+        }
         if (variantProjection != null) {
             throw new UnsupportedOperationException(
                     "Variant field projection requires row polling.");

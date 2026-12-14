@@ -44,9 +44,13 @@ public enum ApiKeys {
     // Version 1: table deletions carry the actual table ID and an explicit deletion flag.
     UPDATE_METADATA(1013, 0, 1, PRIVATE),
     // Version 1: Supports original_partition_name in requests and responses for historical writes.
-    PRODUCE_LOG(1014, 0, 1, PUBLIC),
+    // Version 2: Supports writing to deduplicating log tables and understands
+    // STORAGE_BACKPRESSURE_EXCEPTION (72) under KV flush pressure. Older versions receive
+    // retriable KV_STORAGE_EXCEPTION instead.
+    PRODUCE_LOG(1014, 0, 2, PUBLIC),
     // Version 1: Supports Variant field projection hints in fetch requests.
-    FETCH_LOG(1015, 0, 1, PUBLIC),
+    // Version 2: Supports skipped row slots in deduplicating Arrow batches.
+    FETCH_LOG(1015, 0, 2, PUBLIC),
 
     // Version 0: Uses lake's encoder for primary key encoding (legacy behavior).
     // Version 1: Uses CompactedKeyEncoder for primary key encoding when bucket key differs from

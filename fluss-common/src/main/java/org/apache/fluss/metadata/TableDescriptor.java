@@ -22,6 +22,7 @@ import org.apache.fluss.annotation.PublicStable;
 import org.apache.fluss.config.ConfigOption;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.ConfigurationUtils;
+import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.utils.json.JsonSerdeUtils;
 import org.apache.fluss.utils.json.TableDescriptorJsonSerde;
 
@@ -38,6 +39,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static java.util.Collections.unmodifiableMap;
@@ -91,14 +93,34 @@ public final class TableDescriptor implements Serializable {
                 unmodifiableMap(
                         checkNotNull(customProperties, "customProperties must not be null."));
 
-        // validate and normalize bucket keys.
-        this.tableDistribution = normalizeDistribution(schema, partitionKeys, tableDistribution);
+        checkArgument(
+                properties.entrySet().stream()
+                        .allMatch(e -> e.getKey() != null && e.getValue() != null),
+                "options cannot have null keys or values.");
+        List<String> dedupKeys =
+                TableConfig.parseDedupKeys(
+                        this.properties.get(ConfigOptions.TABLE_DEDUP_KEYS.key()));
+        checkArgument(
+                !(schema.getPrimaryKey().isPresent() && !dedupKeys.isEmpty()),
+                "Primary key and deduplication keys cannot be combined on the same table.");
 
-        // validate partition keys and bucket keys
-        Set<String> columnNames =
+        Map<String, Schema.Column> columnsByName =
                 schema.getColumns().stream()
-                        .map(Schema.Column::getName)
-                        .collect(Collectors.toSet());
+                        .collect(Collectors.toMap(Schema.Column::getName, Function.identity()));
+        Set<String> columnNames = columnsByName.keySet();
+        for (String column : dedupKeys) {
+            Schema.Column schemaColumn = columnsByName.get(column);
+            checkArgument(
+                    schemaColumn != null,
+                    "Deduplication key column '%s' does not exist in the schema.",
+                    column);
+            checkArgument(
+                    !schemaColumn.getDataType().isNullable(),
+                    "Deduplication key column '%s' must be NOT NULL.",
+                    column);
+        }
+        this.tableDistribution =
+                normalizeDistribution(schema, partitionKeys, dedupKeys, tableDistribution);
         if (schema.getPrimaryKey().isPresent()) {
             List<String> pkColumns = schema.getPrimaryKey().get().getColumnNames();
             partitionKeys.forEach(
@@ -108,7 +130,7 @@ public final class TableDescriptor implements Serializable {
                                     "Partitioned Primary Key Table requires partition key %s is a subset of the primary key %s.",
                                     partitionKeys,
                                     pkColumns));
-        } else {
+        } else if (dedupKeys.isEmpty()) {
             partitionKeys.forEach(
                     f ->
                             checkArgument(
@@ -117,7 +139,7 @@ public final class TableDescriptor implements Serializable {
                                     f));
         }
 
-        if (this.tableDistribution != null) {
+        if (dedupKeys.isEmpty() && this.tableDistribution != null) {
             this.tableDistribution
                     .getBucketKeys()
                     .forEach(
@@ -127,11 +149,6 @@ public final class TableDescriptor implements Serializable {
                                             "Bucket key '%s' does not exist in the schema.",
                                             f));
         }
-
-        checkArgument(
-                properties.entrySet().stream()
-                        .allMatch(e -> e.getKey() != null && e.getValue() != null),
-                "options cannot have null keys or values.");
 
         // we don't check property validation here, it will be checked in server,
         // as the property may be supported in future version.
@@ -163,13 +180,18 @@ public final class TableDescriptor implements Serializable {
      * Check if the table is using a default bucket key. A default bucket key is:
      *
      * <ul>
-     *   <li>the same as the primary keys excluding the partition keys.
-     *   <li>empty if the table is not a primary key table.
+     *   <li>the primary or deduplication key excluding partition columns for a keyed table.
+     *   <li>empty for other log tables.
      * </ul>
      */
     public boolean isDefaultBucketKey() {
         if (schema.getPrimaryKey().isPresent()) {
-            return getBucketKeys().equals(defaultBucketKeyOfPrimaryKeyTable(schema, partitionKeys));
+            return getBucketKeys()
+                    .equals(
+                            physicalKeyColumns(
+                                    schema.getPrimaryKey().get().getColumnNames(), partitionKeys));
+        } else if (hasDedupKeys()) {
+            return getBucketKeys().equals(physicalKeyColumns(getDedupKeys(), partitionKeys));
         } else {
             return getBucketKeys().isEmpty();
         }
@@ -187,6 +209,18 @@ public final class TableDescriptor implements Serializable {
     /** Check if the table has primary key or not. */
     public boolean hasPrimaryKey() {
         return schema.getPrimaryKey().isPresent();
+    }
+
+    /** Returns whether this log table filters records with an existing deduplication key. */
+    @PublicEvolving
+    public boolean hasDedupKeys() {
+        return !getDedupKeys().isEmpty();
+    }
+
+    /** Returns the deduplication key columns, including partition columns. */
+    @PublicEvolving
+    public List<String> getDedupKeys() {
+        return TableConfig.parseDedupKeys(properties.get(ConfigOptions.TABLE_DEDUP_KEYS.key()));
     }
 
     /**
@@ -381,7 +415,26 @@ public final class TableDescriptor implements Serializable {
     private static TableDistribution normalizeDistribution(
             Schema schema,
             List<String> partitionKeys,
+            List<String> dedupKeys,
             @Nullable TableDistribution originDistribution) {
+        if (!dedupKeys.isEmpty()) {
+            return normalizeDedupDistribution(dedupKeys, partitionKeys, originDistribution);
+        }
+        if (schema.getPrimaryKey().isPresent()
+                && (originDistribution == null || originDistribution.getBucketKeys().isEmpty())) {
+            List<String> primaryKeys = schema.getPrimaryKey().get().getColumnNames();
+            List<String> bucketKeys = physicalKeyColumns(primaryKeys, partitionKeys);
+            checkArgument(
+                    !bucketKeys.isEmpty(),
+                    "Primary Key constraint %s should not be same with partition fields %s.",
+                    primaryKeys,
+                    partitionKeys);
+            return new TableDistribution(
+                    originDistribution == null
+                            ? null
+                            : originDistribution.getBucketCount().orElse(null),
+                    bucketKeys);
+        }
         if (originDistribution != null) {
             // we may need to check and normalize bucket key
             List<String> bucketKeys = originDistribution.getBucketKeys();
@@ -395,55 +448,57 @@ public final class TableDescriptor implements Serializable {
 
             // if primary key set
             if (schema.getPrimaryKey().isPresent()) {
-                // if bucket key is empty, force to set bucket keys
-                if (bucketKeys.isEmpty()) {
-                    return new TableDistribution(
-                            originDistribution.getBucketCount().orElse(null),
-                            defaultBucketKeyOfPrimaryKeyTable(schema, partitionKeys));
-                } else {
-                    // check the provided bucket key
-                    List<String> pkColumns = schema.getPrimaryKey().get().getColumnNames();
-                    if (!new HashSet<>(pkColumns).containsAll(bucketKeys)) {
-                        throw new IllegalArgumentException(
-                                String.format(
-                                        "Bucket keys must be a subset of primary keys excluding partition "
-                                                + "keys for primary-key tables. The primary keys are %s, the "
-                                                + "partition keys are %s, but "
-                                                + "the user-defined bucket keys are %s.",
-                                        pkColumns, partitionKeys, bucketKeys));
-                    }
-                    return new TableDistribution(
-                            originDistribution.getBucketCount().orElse(null), bucketKeys);
+                // check the provided bucket key
+                List<String> pkColumns = schema.getPrimaryKey().get().getColumnNames();
+                if (!new HashSet<>(pkColumns).containsAll(bucketKeys)) {
+                    throw new IllegalArgumentException(
+                            String.format(
+                                    "Bucket keys must be a subset of primary keys excluding partition "
+                                            + "keys for primary-key tables. The primary keys are %s, the "
+                                            + "partition keys are %s, but "
+                                            + "the user-defined bucket keys are %s.",
+                                    pkColumns, partitionKeys, bucketKeys));
                 }
-            } else {
-                return originDistribution;
-            }
-        } else {
-            // if primary key is set, need to set the bucket keys
-            // to primary key (exclude partition key if it is partitioned table)
-            if (schema.getPrimaryKey().isPresent()) {
                 return new TableDistribution(
-                        null, defaultBucketKeyOfPrimaryKeyTable(schema, partitionKeys));
+                        originDistribution.getBucketCount().orElse(null), bucketKeys);
             } else {
                 return originDistribution;
             }
         }
+        return null;
     }
 
-    /** The default bucket key of primary key table is the primary key excluding partition keys. */
-    private static List<String> defaultBucketKeyOfPrimaryKeyTable(
-            Schema schema, List<String> partitionKeys) {
-        checkArgument(schema.getPrimaryKey().isPresent(), "Primary key must be set.");
-        List<String> bucketKeys = new ArrayList<>(schema.getPrimaryKey().get().getColumnNames());
-        bucketKeys.removeAll(partitionKeys);
-        if (bucketKeys.isEmpty()) {
-            throw new IllegalArgumentException(
-                    String.format(
-                            "Primary Key constraint %s should not be same with partition fields %s.",
-                            schema.getPrimaryKey().get().getColumnNames(), partitionKeys));
-        }
+    private static TableDistribution normalizeDedupDistribution(
+            List<String> dedupKeys,
+            List<String> partitionKeys,
+            @Nullable TableDistribution distribution) {
+        checkArgument(
+                dedupKeys.containsAll(partitionKeys),
+                "Partition columns %s must be included in deduplication key %s.",
+                partitionKeys,
+                dedupKeys);
+        List<String> physicalKeys = physicalKeyColumns(dedupKeys, partitionKeys);
+        checkArgument(
+                !physicalKeys.isEmpty(),
+                "Deduplication key must contain at least one non-partition column.");
+        List<String> bucketKeys =
+                distribution == null || distribution.getBucketKeys().isEmpty()
+                        ? physicalKeys
+                        : distribution.getBucketKeys();
+        checkArgument(
+                physicalKeys.containsAll(bucketKeys),
+                "Bucket keys %s must be a subset of non-partition deduplication key columns %s.",
+                bucketKeys,
+                physicalKeys);
+        return new TableDistribution(
+                distribution == null ? null : distribution.getBucketCount().orElse(null),
+                bucketKeys);
+    }
 
-        return bucketKeys;
+    private static List<String> physicalKeyColumns(List<String> keys, List<String> partitionKeys) {
+        List<String> physicalKeys = new ArrayList<>(keys);
+        physicalKeys.removeAll(partitionKeys);
+        return physicalKeys;
     }
 
     // ----------------------------------------------------------------------------------------
