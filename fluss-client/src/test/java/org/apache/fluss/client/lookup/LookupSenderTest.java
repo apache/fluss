@@ -321,6 +321,65 @@ public class LookupSenderTest {
     }
 
     @Test
+    void testIndexRouteRecoveryAndEviction() throws Exception {
+        restartLookupSenderWithoutThread(
+                new ExponentialBackoff(60000, 2, 60000, 0), new ManualClock(1000));
+        TableBucket bucket = new TableBucket(999L, 0);
+        Cluster.IndexMetadata index =
+                new Cluster.IndexMetadata(999L, DATA1_TABLE_ID_PK, DATA1_TABLE_PATH_PK, "idx", 2);
+        Cluster base = metadataUpdater.getCluster();
+        BucketLocation route =
+                new BucketLocation(
+                        PhysicalTablePath.of(DATA1_TABLE_PATH_PK), bucket, 1, new int[] {1});
+        Cluster routed =
+                new Cluster(
+                        base.getAliveTabletServers(),
+                        base.getCoordinatorServer(),
+                        base.getBucketLocationsByPath(),
+                        base.getTableIdByPath(),
+                        base.getPartitionIdByPath(),
+                        base.getBucketCountByTableOrPartition(),
+                        Collections.emptyMap(),
+                        Collections.singletonMap(999L, index),
+                        Collections.singletonMap(999L, Collections.singletonList(route)));
+        metadataUpdater.updateCluster(routed);
+        java.util.function.Function<TableBucket, PrefixLookupQuery> query =
+                target ->
+                        new PrefixLookupQuery(
+                                index.getMainTablePath(), target, bytes("k"), 2, 10, index);
+        gateway.setPrefixLookupHandler(
+                request ->
+                        createFailedPrefixLookupResponse(
+                                request, new NotLeaderOrFollowerException("moved")));
+        lookupSender.sendLookups(Collections.singletonList(query.apply(bucket)));
+        assertThat(metadataUpdater.getCachedIndexLeader(index, 0)).isNull();
+        assertThat(metadataUpdater.getCluster().getIndexMetadata(999L)).isPresent();
+        assertThat(metadataUpdater.getBucketLocation(tb1)).isPresent();
+        PrefixLookupQuery waiting = query.apply(bucket);
+        lookupSender.sendLookups(Collections.singletonList(waiting));
+        assertThat(lookupSender.getLookupsWaitingForLeader(bucket)).containsExactly(waiting);
+        metadataUpdater.updateCluster(routed);
+        gateway.setPrefixLookupHandler(this::createSuccessPrefixLookupResponse);
+        lookupSender.runOnce(false);
+        assertThat(waiting.future()).isCompleted();
+        TableBucket other = new TableBucket(999L, 1);
+        PrefixLookupQuery sibling = query.apply(other);
+        lookupSender.sendLookups(Collections.singletonList(sibling));
+        assertThat(lookupSender.getLookupsWaitingForLeader(other)).containsExactly(sibling);
+        gateway.setPrefixLookupHandler(
+                request ->
+                        createFailedPrefixLookupResponse(
+                                request, new TableNotExistException("gone")));
+        PrefixLookupQuery gone = query.apply(bucket);
+        lookupSender.sendLookups(Collections.singletonList(gone));
+        assertThatThrownBy(gone.future()::join).hasCauseInstanceOf(TableNotExistException.class);
+        assertThat(metadataUpdater.getCluster().getIndexMetadata(999L)).isEmpty();
+        lookupSender.sendLookups(Collections.singletonList(query.apply(bucket)));
+        assertThat(sibling.future()).isCompletedExceptionally();
+        assertThatThrownBy(sibling.future()::join).hasCauseInstanceOf(TableNotExistException.class);
+    }
+
+    @Test
     void testSendPrefixLookupRequestWithNotLeaderOrFollowerException() {
         assertThat(metadataUpdater.getBucketLocation(tb1))
                 .hasValue(
@@ -1646,6 +1705,17 @@ public class LookupSenderTest {
 
         int failedLeaderLookups() {
             return failedLeaderLookups.get();
+        }
+
+        @Override
+        public int leaderForIndex(Cluster.IndexMetadata index, int bucket) {
+            if (!cluster.getIndexMetadata(index.getIndexTableId()).isPresent()) {
+                throw new TableNotExistException("gone");
+            }
+            if (getCachedIndexLeader(index, bucket) == null) {
+                throw new FlussRuntimeException("Leader unavailable");
+            }
+            return super.leaderForIndex(index, bucket);
         }
 
         @Override

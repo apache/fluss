@@ -25,12 +25,16 @@ import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.decode.FixedSchemaDecoder;
 import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvValueLayout;
+import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.CopyOnWriteMap;
 import org.apache.fluss.utils.concurrent.FutureUtils;
+
+import javax.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -80,6 +84,33 @@ abstract class AbstractLookuper implements Lookuper {
                 targetSchemaId,
                 new FixedSchemaDecoder(
                         tableInfo.getTableConfig().getKvFormat(), tableInfo.getSchema()));
+    }
+
+    static Object[] snapshotLookupKey(InternalRow keyRow, InternalRow.FieldGetter[] getters) {
+        Object[] values = new Object[getters.length];
+        for (int i = 0; i < values.length; i++) {
+            values[i] = copyIfMutable(getters[i].getFieldOrNull(keyRow));
+        }
+        return values;
+    }
+
+    @Nullable
+    static Object copyIfMutable(@Nullable Object value) {
+        if (value instanceof BinaryString) {
+            return ((BinaryString) value).copy();
+        } else if (value instanceof byte[]) {
+            return ((byte[]) value).clone();
+        }
+        return value;
+    }
+
+    static InternalRow.FieldGetter[] createFieldGetters(RowType rowType, List<String> columns) {
+        InternalRow.FieldGetter[] getters = new InternalRow.FieldGetter[columns.size()];
+        for (int i = 0; i < getters.length; i++) {
+            int index = rowType.getFieldIndex(columns.get(i));
+            getters[i] = InternalRow.createFieldGetter(rowType.getTypeAt(index), index);
+        }
+        return getters;
     }
 
     protected PartitionRoutingInfo resolvePartitionRouting(String partitionName) {

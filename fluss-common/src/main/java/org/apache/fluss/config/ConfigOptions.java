@@ -2012,6 +2012,15 @@ public class ConfigOptions {
                                     + "consulting this option; Fluss-only reads still follow this option. "
                                     + "Currently only the Flink connector honours this option.");
 
+    public static final ConfigOption<Integer> CLIENT_LOOKUP_SECONDARY_INDEX_MAX_CANDIDATES =
+            key("client.lookup.secondary-index.max-candidates")
+                    .intType()
+                    .defaultValue(1024)
+                    .withDescription(
+                            "Maximum first-hop candidates per secondary index lookup after filtering locally tombstoned partitions, "
+                                    + "before deduplication and main table validation. Exceeding this limit fails the lookup "
+                                    + "without partial results. Must be positive.");
+
     public static final ConfigOption<Integer> CLIENT_LOOKUP_QUEUE_SIZE =
             key("client.lookup.queue-size")
                     .intType()

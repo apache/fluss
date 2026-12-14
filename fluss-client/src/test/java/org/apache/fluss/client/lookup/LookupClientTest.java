@@ -18,10 +18,13 @@
 package org.apache.fluss.client.lookup;
 
 import org.apache.fluss.bucketing.BucketingFunction;
+import org.apache.fluss.client.lookup.SecondaryIndexLookuper.LookupContinuation;
 import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.metadata.TestingMetadataUpdater;
+import org.apache.fluss.cluster.Cluster;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
@@ -32,6 +35,7 @@ import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.types.DataTypes;
+import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -108,9 +112,10 @@ class LookupClientTest {
         }
     }
 
-    private static final class RecordingLookupClient extends LookupClient {
+    static final class RecordingLookupClient extends LookupClient {
         private TableBucket lastBucket;
-        private byte[] lastKey;
+        byte[] lastKey;
+        int indexRequests;
 
         RecordingLookupClient(MetadataUpdater metadataUpdater) {
             super(new Configuration(), metadataUpdater);
@@ -131,11 +136,47 @@ class LookupClientTest {
 
         @Override
         public CompletableFuture<List<byte[]>> prefixLookup(
-                TablePath path, TableBucket bucket, byte[] key, int count) {
+                TablePath path,
+                TableBucket bucket,
+                byte[] key,
+                int count,
+                int limit,
+                Cluster.IndexMetadata index) {
             lastBucket = bucket;
             lastKey = key;
+            if (index != null) {
+                indexRequests++;
+                return FutureUtils.completedExceptionally(new TableNotExistException("gone"));
+            }
             return CompletableFuture.completedFuture(Collections.emptyList());
         }
+    }
+
+    @Test
+    void testContinuationShutdown() {
+        TestingMetadataUpdater updater = new TestingMetadataUpdater(Collections.emptyMap());
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.CLIENT_LOOKUP_SECONDARY_INDEX_MAX_CANDIDATES, 0);
+        assertThatThrownBy(() -> new LookupClient(conf, updater))
+                .isInstanceOf(IllegalArgumentException.class);
+        LookupClient client = new LookupClient(new Configuration(), updater);
+        CompletableFuture<LookupResult> blocker = new CompletableFuture<>();
+        for (int i = 0; i < LookupClient.LOOKUP_CONTINUATION_THREADS; i++) {
+            client.executeContinuation(
+                    new LookupContinuation(
+                            () -> CompletableFuture.completedFuture(blocker.join())));
+        }
+        LookupContinuation queued = new LookupContinuation(() -> blocker);
+        client.executeContinuation(queued);
+        try {
+            client.close(Duration.ZERO);
+        } finally {
+            blocker.complete(new LookupResult(Collections.emptyList()));
+        }
+        LookupContinuation rejected = new LookupContinuation(() -> blocker);
+        client.executeContinuation(rejected);
+        assertThatThrownBy(queued::join).hasCauseInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(rejected::join).hasCauseInstanceOf(IllegalStateException.class);
     }
 
     @Test

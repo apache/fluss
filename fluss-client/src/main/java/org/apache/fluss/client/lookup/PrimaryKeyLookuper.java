@@ -37,9 +37,9 @@ import javax.annotation.concurrent.NotThreadSafe;
 
 import java.time.Instant;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.apache.fluss.utils.PartitionUtils.isPastAutoPartition;
@@ -92,7 +92,7 @@ class PrimaryKeyLookuper extends AbstractLookuper implements Lookuper {
         this.numBuckets = tableInfo.getNumBuckets();
         this.insertIfNotExists = insertIfNotExists;
         this.historicalPartitionFallbackEnabled = historicalPartitionFallbackEnabled;
-        this.confirmedHistoricalPartitions = new HashSet<>();
+        this.confirmedHistoricalPartitions = ConcurrentHashMap.newKeySet();
 
         // the row type of the input lookup row
         RowType lookupRowType = tableInfo.getRowType().project(tableInfo.getPrimaryKeys());

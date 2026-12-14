@@ -18,6 +18,9 @@
 package org.apache.fluss.client.lookup;
 
 import org.apache.fluss.client.metadata.MetadataUpdater;
+import org.apache.fluss.cluster.Cluster;
+import org.apache.fluss.metadata.IndexType;
+import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableInfo;
@@ -154,9 +157,67 @@ public class TableLookup implements Lookup {
                                 + tableInfo.getPrimaryKeys()
                                 + ". Please use primary key lookup (Lookuper without lookupBy) instead.");
             }
+            List<String> prefixKeys;
+            try {
+                prefixKeys =
+                        PrefixKeyLookuper.validateAndGetPrefixKeys(tableInfo, lookupColumnNames);
+            } catch (IllegalArgumentException noPrefixPath) {
+                Schema.Index index = findCoveringIndex(lookupColumnNames);
+                if (index == null) {
+                    throw noPrefixPath;
+                }
+                Cluster.IndexMetadata metadata =
+                        metadataUpdater.resolveIndexMetadata(
+                                tableInfo.getTablePath(),
+                                tableInfo.getTableId(),
+                                index.getIndexName());
+                Lookuper pointLookup =
+                        new PrimaryKeyLookuper(
+                                tableInfo,
+                                schemaGetter,
+                                metadataUpdater,
+                                lookupClient,
+                                false,
+                                historicalPartitionFallbackEnabled);
+                return SecondaryIndexLookuper.create(
+                        tableInfo,
+                        index,
+                        lookupColumnNames,
+                        metadata,
+                        pointLookup,
+                        metadataUpdater,
+                        lookupClient);
+            }
             return new PrefixKeyLookuper(
-                    tableInfo, schemaGetter, metadataUpdater, lookupClient, lookupColumnNames);
+                    tableInfo,
+                    schemaGetter,
+                    metadataUpdater,
+                    lookupClient,
+                    lookupColumnNames,
+                    prefixKeys);
         }
+    }
+
+    @Nullable
+    private Schema.Index findCoveringIndex(List<String> columns) {
+        HashSet<String> requested = new HashSet<>(columns);
+        if (requested.size() != columns.size()) {
+            return null;
+        }
+        Schema.Index async = null;
+        for (Schema.Index index : tableInfo.getSchema().getIndexes()) {
+            if (index.getIndexType() == IndexType.SECONDARY
+                    && index.getColumnNames().size() == requested.size()
+                    && requested.containsAll(index.getColumnNames())) {
+                if (index.getVisibility() == IndexVisibility.SYNC) {
+                    return index;
+                }
+                if (async == null) {
+                    async = index;
+                }
+            }
+        }
+        return async;
     }
 
     private boolean lookupKeysArePrimaryKeys() {

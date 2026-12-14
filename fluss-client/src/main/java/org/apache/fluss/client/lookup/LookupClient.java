@@ -19,6 +19,7 @@ package org.apache.fluss.client.lookup;
 
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.client.metadata.MetadataUpdater;
+import org.apache.fluss.cluster.Cluster;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.LookupLimitExceededException;
@@ -38,6 +39,7 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -61,6 +63,11 @@ public class LookupClient {
     private static final Logger LOG = LoggerFactory.getLogger(LookupClient.class);
 
     public static final String LOOKUP_THREAD_PREFIX = "fluss-lookup-sender";
+    static final int LOOKUP_CONTINUATION_THREADS = 4;
+    private static final String CLOSED_BEFORE_LOOKUP =
+            "Lookup client closed before main table lookup.";
+    private final int secondaryIndexMaxCandidates;
+    private final ExecutorService lookupContinuationExecutor;
 
     private final LookupQueue lookupQueue;
 
@@ -68,9 +75,14 @@ public class LookupClient {
     private final LookupSender lookupSender;
 
     public LookupClient(Configuration conf, MetadataUpdater metadataUpdater) {
+        secondaryIndexMaxCandidates =
+                conf.get(ConfigOptions.CLIENT_LOOKUP_SECONDARY_INDEX_MAX_CANDIDATES);
+        checkArgument(
+                secondaryIndexMaxCandidates > 0,
+                "%s must be positive.",
+                ConfigOptions.CLIENT_LOOKUP_SECONDARY_INDEX_MAX_CANDIDATES.key());
         ExponentialBackoff retryBackoff = createRetryBackoff(conf);
         this.lookupQueue = new LookupQueue(conf);
-        this.lookupSenderThreadPool = createThreadPool();
         short acks = configureAcks(conf);
         this.lookupSender =
                 new LookupSender(
@@ -81,6 +93,11 @@ public class LookupClient {
                         retryBackoff,
                         acks,
                         (int) conf.get(ConfigOptions.CLIENT_REQUEST_TIMEOUT).toMillis());
+        this.lookupContinuationExecutor =
+                Executors.newFixedThreadPool(
+                        LOOKUP_CONTINUATION_THREADS,
+                        new ExecutorThreadFactory("fluss-lookup-continuation"));
+        this.lookupSenderThreadPool = createThreadPool();
         lookupSenderThreadPool.submit(lookupSender);
     }
 
@@ -168,14 +185,60 @@ public class LookupClient {
             byte[] keyBytes,
             int bucketCount,
             int maxCandidates) {
+        return prefixLookup(tablePath, tableBucket, keyBytes, bucketCount, maxCandidates, null);
+    }
+
+    CompletableFuture<List<byte[]>> prefixLookup(
+            TablePath tablePath,
+            TableBucket tableBucket,
+            byte[] keyBytes,
+            int bucketCount,
+            int maxCandidates,
+            @Nullable Cluster.IndexMetadata indexMetadata) {
         PrefixLookupQuery prefixLookup =
-                new PrefixLookupQuery(tablePath, tableBucket, keyBytes, bucketCount, maxCandidates);
+                new PrefixLookupQuery(
+                        tablePath,
+                        tableBucket,
+                        keyBytes,
+                        bucketCount,
+                        maxCandidates,
+                        indexMetadata);
         lookupQueue.appendLookup(prefixLookup);
         return prefixLookup.future();
     }
 
+    int secondaryIndexMaxCandidates() {
+        return secondaryIndexMaxCandidates;
+    }
+
+    void executeContinuation(SecondaryIndexLookuper.LookupContinuation continuation) {
+        try {
+            lookupContinuationExecutor.execute(continuation);
+        } catch (RejectedExecutionException e) {
+            continuation.completeExceptionally(new IllegalStateException(CLOSED_BEFORE_LOOKUP, e));
+        }
+    }
+
+    private void failQueuedContinuations() {
+        for (Runnable queued : lookupContinuationExecutor.shutdownNow()) {
+            ((SecondaryIndexLookuper.LookupContinuation) queued)
+                    .completeExceptionally(new IllegalStateException(CLOSED_BEFORE_LOOKUP));
+        }
+    }
+
     public void close(Duration timeout) {
         LOG.info("Closing lookup client and lookup sender.");
+
+        lookupContinuationExecutor.shutdown();
+        try {
+            if (!lookupContinuationExecutor.awaitTermination(
+                    timeout.toMillis(), TimeUnit.MILLISECONDS)) {
+                failQueuedContinuations();
+            }
+        } catch (InterruptedException e) {
+            failQueuedContinuations();
+            Thread.currentThread().interrupt();
+        }
 
         if (lookupSender != null) {
             lookupSender.initiateClose();

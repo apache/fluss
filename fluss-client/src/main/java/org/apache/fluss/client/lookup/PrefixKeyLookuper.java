@@ -20,18 +20,21 @@ package org.apache.fluss.client.lookup;
 import org.apache.fluss.bucketing.BucketingFunction;
 import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.table.getter.PartitionGetter;
+import org.apache.fluss.cluster.Cluster;
 import org.apache.fluss.exception.InvalidBucketRoutingException;
 import org.apache.fluss.exception.PartitionNotExistException;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.DataLakeFormat;
+import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
-import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.CompactedKeyEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
@@ -43,6 +46,9 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+
+import static org.apache.fluss.utils.Preconditions.checkArgument;
+import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /**
  * An implementation of {@link Lookuper} that lookups by prefix key. A prefix key is a prefix subset
@@ -59,6 +65,9 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
 
     private final BucketingFunction bucketingFunction;
     private final int numBuckets;
+    private final int maxCandidates;
+    @Nullable private final Cluster.IndexMetadata indexMetadata;
+    private volatile @Nullable TableNotExistException retiredIndex;
 
     /**
      * a getter to extract partition from prefix lookup key row, null when it's not a partitioned.
@@ -79,9 +88,25 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
             MetadataUpdater metadataUpdater,
             LookupClient lookupClient,
             List<String> lookupColumnNames) {
+        this(
+                tableInfo,
+                schemaGetter,
+                metadataUpdater,
+                lookupClient,
+                lookupColumnNames,
+                validateAndGetPrefixKeys(tableInfo, lookupColumnNames));
+    }
+
+    PrefixKeyLookuper(
+            TableInfo tableInfo,
+            SchemaGetter schemaGetter,
+            MetadataUpdater metadataUpdater,
+            LookupClient lookupClient,
+            List<String> lookupColumnNames,
+            List<String> prefixKeys) {
         super(tableInfo, metadataUpdater, lookupClient, schemaGetter);
-        // sanity check
-        List<String> prefixKeys = validateAndGetPrefixKeys(tableInfo, lookupColumnNames);
+        this.maxCandidates = 0;
+        this.indexMetadata = null;
         this.numBuckets = tableInfo.getNumBuckets();
         // the row type of the input lookup row
         RowType lookupRowType = tableInfo.getRowType().project(lookupColumnNames);
@@ -128,8 +153,33 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
                         : null;
     }
 
+    /**
+     * Index keys use nullable encoding for both routing and prefix matching. Index rows always
+     * carry the fixed index schema ID, so decoding never needs a remote schema getter.
+     */
+    PrefixKeyLookuper(
+            IndexTableInfo indexTableInfo,
+            Cluster.IndexMetadata indexMetadata,
+            MetadataUpdater metadataUpdater,
+            LookupClient lookupClient,
+            int maxCandidates) {
+        super(indexTableInfo, metadataUpdater, lookupClient, null);
+        checkArgument(maxCandidates > 0, "maxCandidates must be positive.");
+        this.maxCandidates = maxCandidates;
+        this.indexMetadata = checkNotNull(indexMetadata);
+        this.numBuckets = indexTableInfo.getNumBuckets();
+        List<String> prefixKeys = indexTableInfo.getBucketKeys();
+        RowType lookupRowType = indexTableInfo.getRowType().project(prefixKeys);
+        this.prefixKeyEncoder = KeyEncoder.ofIndexKeyEncoder(lookupRowType, prefixKeys);
+        this.bucketKeyEncoder = prefixKeyEncoder;
+        this.bucketingFunction = BucketingFunction.of(null);
+        this.partitionGetter = null;
+        this.clientFilterKeyGetters = new InternalRow.FieldGetter[0];
+        this.clientFilterResultGetters = clientFilterKeyGetters;
+    }
+
     /** Validates the lookup columns and returns them without the partition fields. */
-    private List<String> validateAndGetPrefixKeys(TableInfo tableInfo, List<String> lookupColumns) {
+    static List<String> validateAndGetPrefixKeys(TableInfo tableInfo, List<String> lookupColumns) {
         // verify is primary key table
         if (!tableInfo.hasPrimaryKey()) {
             throw new IllegalArgumentException(
@@ -212,10 +262,7 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
             return result;
         }
         // copied: the caller may reuse the row's buffers before the lookup completes
-        Object[] expected = new Object[clientFilterKeyGetters.length];
-        for (int i = 0; i < expected.length; i++) {
-            expected[i] = copyIfMutable(clientFilterKeyGetters[i].getFieldOrNull(prefixKey));
-        }
+        Object[] expected = snapshotLookupKey(prefixKey, clientFilterKeyGetters);
         return result.thenApply(
                 lookupResult -> {
                     List<InternalRow> rows = new ArrayList<>();
@@ -239,6 +286,10 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
     }
 
     private CompletableFuture<LookupResult> lookupPrefix(InternalRow prefixKey) {
+        TableNotExistException retired = retiredIndex;
+        if (retired != null) {
+            return FutureUtils.completedExceptionally(retired);
+        }
         byte[] prefixKeyBytes = prefixKeyEncoder.encodeKey(prefixKey);
         byte[] bucketKeyBytes =
                 prefixKeyEncoder == bucketKeyEncoder
@@ -272,39 +323,35 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
                         tableInfo.getTablePath(),
                         tableBucket,
                         keyLayout.encode(KvNamespace.DATA, prefixKeyBytes),
-                        bucketCount)
+                        bucketCount,
+                        maxCandidates,
+                        indexMetadata)
                 .whenComplete(
                         (result, error) -> {
-                            if (error != null) {
+                            if (error == null) {
+                                handleLookupResponse(result, lookupFuture);
+                            } else if (indexMetadata != null
+                                    && error instanceof TableNotExistException) {
+                                TableNotExistException failure =
+                                        new TableNotExistException(
+                                                "Secondary index '"
+                                                        + indexMetadata.getIndexName()
+                                                        + "' on "
+                                                        + indexMetadata.getMainTablePath()
+                                                        + " is no longer available. Replan the lookup.",
+                                                error);
+                                retiredIndex = failure;
+                                lookupFuture.completeExceptionally(failure);
+                            } else if (indexMetadata != null) {
+                                lookupFuture.completeExceptionally(error);
+                            } else {
                                 lookupFuture.completeExceptionally(
                                         new RuntimeException(
                                                 "Failed to perform prefix lookup for table: "
                                                         + tableInfo.getTablePath(),
                                                 error));
-                            } else {
-                                handleLookupResponse(result, lookupFuture);
                             }
                         });
         return lookupFuture;
-    }
-
-    /** Copies the key values that can be backed by mutable memory: strings and binaries. */
-    private static Object copyIfMutable(@Nullable Object value) {
-        if (value instanceof BinaryString) {
-            return ((BinaryString) value).copy();
-        } else if (value instanceof byte[]) {
-            return ((byte[]) value).clone();
-        }
-        return value;
-    }
-
-    private static InternalRow.FieldGetter[] createFieldGetters(
-            RowType rowType, List<String> columns) {
-        InternalRow.FieldGetter[] getters = new InternalRow.FieldGetter[columns.size()];
-        for (int i = 0; i < getters.length; i++) {
-            int index = rowType.getFieldIndex(columns.get(i));
-            getters[i] = InternalRow.createFieldGetter(rowType.getTypeAt(index), index);
-        }
-        return getters;
     }
 }

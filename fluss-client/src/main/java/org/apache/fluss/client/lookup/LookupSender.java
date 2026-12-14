@@ -29,6 +29,7 @@ import org.apache.fluss.exception.InvalidMetadataException;
 import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.RetriableException;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePartition;
@@ -220,10 +221,11 @@ class LookupSender implements Runnable {
                 lookupsByBucket.entrySet()) {
             TableBucket tb = entry.getKey();
             List<AbstractLookupQuery<?>> bucketLookups = entry.getValue();
+            Cluster.IndexMetadata index = indexMetadataOf(bucketLookups);
             LeaderlessBucket leaderlessBucket = leaderlessBuckets.get(tb);
             if (leaderlessBucket != null
                     && clock.milliseconds() < leaderlessBucket.nextLeaderLookupTimeMs
-                    && metadataUpdater.getCluster().leaderFor(tb) == null) {
+                    && !hasLeaderOrRetiredIndex(tb, index)) {
                 // Lookups that arrive while the bucket backs off wait for it as well, instead of
                 // blocking the sender thread on another metadata request.
                 leaderlessBucket.waitingLookups.addAll(bucketLookups);
@@ -237,20 +239,25 @@ class LookupSender implements Runnable {
                     // TODO Metadata requests are being sent too frequently here. consider first
                     // collecting the tables that need to be updated and then sending them together
                     // in one request.
-                    leader = metadataUpdater.leaderFor(bucketLookups.get(0).tablePath(), tb);
+                    leader = resolveLeader(bucketLookups.get(0), tb, index);
                 } catch (Exception e) {
                     leader = null;
                     leaderLookupError = e;
                     failedMetadataRefreshes.put(tableOrPartition, e);
                 }
             } else {
-                leader = metadataUpdater.getCluster().leaderFor(tb);
+                try {
+                    leader = cachedLeader(tb, index);
+                } catch (TableNotExistException retired) {
+                    leader = null;
+                    leaderLookupError = retired;
+                }
             }
             if (leader == null) {
-                if (leaderLookupError instanceof PartitionNotExistException) {
-                    // Metadata refresh confirmed that the queued lookups carry a deleted partition
-                    // id. Complete them instead of repeatedly enqueueing the stale TableBucket; a
-                    // primary key lookuper can then reroute by partition name.
+                if (index != null && leaderLookupError instanceof TableNotExistException) {
+                    failLookups(bucketLookups, leaderLookupError);
+                    failWaitingIndexLookups(index.getIndexTableId(), leaderLookupError);
+                } else if (leaderLookupError instanceof PartitionNotExistException) {
                     failLookups(bucketLookups, leaderLookupError);
                     // Completing a lookup runs its callbacks on this thread, e.g. that reroute.
                     // So the bucket's waiting lookups, however many, go back to the queue and fail
@@ -297,14 +304,14 @@ class LookupSender implements Runnable {
         if (leaderlessBuckets.isEmpty()) {
             return;
         }
-        Cluster cluster = metadataUpdater.getCluster();
         long nowMs = clock.milliseconds();
         Iterator<Map.Entry<TableBucket, LeaderlessBucket>> iterator =
                 leaderlessBuckets.entrySet().iterator();
         while (iterator.hasNext()) {
             Map.Entry<TableBucket, LeaderlessBucket> entry = iterator.next();
             LeaderlessBucket leaderlessBucket = entry.getValue();
-            boolean leaderCached = cluster.leaderFor(entry.getKey()) != null;
+            boolean leaderCached =
+                    hasLeaderOrRetiredIndex(entry.getKey(), leaderlessBucket.indexMetadata);
             if (leaderCached || nowMs >= leaderlessBucket.nextLeaderLookupTimeMs) {
                 if (!reEnqueueWaitingLookups(leaderlessBucket)) {
                     // The queue got closed. The sender closes next and sends what's left.
@@ -317,7 +324,53 @@ class LookupSender implements Runnable {
         }
     }
 
-    private static void failLookups(List<AbstractLookupQuery<?>> lookups, Exception exception) {
+    @Nullable
+    private static Cluster.IndexMetadata indexMetadataOf(
+            List<? extends AbstractLookupQuery<?>> lookups) {
+        AbstractLookupQuery<?> first = lookups.get(0);
+        return first instanceof PrefixLookupQuery
+                ? ((PrefixLookupQuery) first).indexMetadata()
+                : null;
+    }
+
+    private boolean hasLeaderOrRetiredIndex(
+            TableBucket bucket, @Nullable Cluster.IndexMetadata index) {
+        try {
+            return cachedLeader(bucket, index) != null;
+        } catch (TableNotExistException retired) {
+            return true;
+        }
+    }
+
+    @Nullable
+    private Integer cachedLeader(TableBucket bucket, @Nullable Cluster.IndexMetadata index) {
+        return index == null
+                ? metadataUpdater.getCluster().leaderFor(bucket)
+                : metadataUpdater.getCachedIndexLeader(index, bucket.getBucket());
+    }
+
+    private int resolveLeader(
+            AbstractLookupQuery<?> query,
+            TableBucket bucket,
+            @Nullable Cluster.IndexMetadata index) {
+        return index == null
+                ? metadataUpdater.leaderFor(query.tablePath(), bucket)
+                : metadataUpdater.leaderForIndex(index, bucket.getBucket());
+    }
+
+    private void failWaitingIndexLookups(long indexTableId, Exception error) {
+        Iterator<Map.Entry<TableBucket, LeaderlessBucket>> iterator =
+                leaderlessBuckets.entrySet().iterator();
+        while (iterator.hasNext()) {
+            Map.Entry<TableBucket, LeaderlessBucket> entry = iterator.next();
+            if (entry.getKey().getTableId() == indexTableId) {
+                iterator.remove();
+                failLookups(entry.getValue().waitingLookups, error);
+            }
+        }
+    }
+
+    private static void failLookups(Iterable<AbstractLookupQuery<?>> lookups, Exception exception) {
         for (AbstractLookupQuery<?> lookup : lookups) {
             lookup.future().completeExceptionally(exception);
         }
@@ -352,7 +405,8 @@ class LookupSender implements Runnable {
     private void backOffLeaderlessBucket(
             TableBucket tableBucket, List<AbstractLookupQuery<?>> lookups, Exception exception) {
         LeaderlessBucket leaderlessBucket =
-                leaderlessBuckets.computeIfAbsent(tableBucket, k -> new LeaderlessBucket());
+                leaderlessBuckets.computeIfAbsent(
+                        tableBucket, k -> new LeaderlessBucket(indexMetadataOf(lookups)));
         // Not counted toward max retries: a bucket can be leaderless for a while during a routine
         // rolling restart, and lookups should not fail because of that.
         long retryDelayMs = retryBackoff.backoff(leaderlessBucket.failedLeaderLookups++);
@@ -740,8 +794,17 @@ class LookupSender implements Runnable {
             List<? extends AbstractLookupQuery<?>> lookups,
             String lookupType) {
         ApiException exception = error.exception();
-        if (exception instanceof InvalidMetadataException
-                || exception instanceof InvalidBucketRoutingException) {
+        Cluster.IndexMetadata index = indexMetadataOf(lookups);
+        boolean invalidRoute =
+                exception instanceof InvalidMetadataException
+                        || exception instanceof InvalidBucketRoutingException;
+        if (index != null) {
+            if (exception instanceof TableNotExistException) {
+                metadataUpdater.evictIndexMetadata(index.getIndexTableId());
+            } else if (invalidRoute) {
+                metadataUpdater.invalidateIndexRoutes(index.getIndexTableId());
+            }
+        } else if (invalidRoute) {
             LOG.debug(
                     "Metadata or bucket routing error in {} request for bucket {}. Going to "
                             + "request metadata update.",
@@ -841,6 +904,7 @@ class LookupSender implements Runnable {
      * initial delay.
      */
     private static class LeaderlessBucket {
+        @Nullable private final Cluster.IndexMetadata indexMetadata;
         /** Failed leader lookups since the bucket last had a known leader. */
         private int failedLeaderLookups;
 
@@ -849,6 +913,10 @@ class LookupSender implements Runnable {
 
         /** The lookups waiting for the bucket's leader. */
         private final Deque<AbstractLookupQuery<?>> waitingLookups = new ArrayDeque<>();
+
+        private LeaderlessBucket(@Nullable Cluster.IndexMetadata indexMetadata) {
+            this.indexMetadata = indexMetadata;
+        }
 
         /**
          * Restarts the backoff after the leader is found. The next pass then releases the waiting
