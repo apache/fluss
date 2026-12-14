@@ -89,7 +89,6 @@ public class FlinkTableSink
     @Nullable private final String producerId;
 
     private final boolean enableRetract;
-    private final boolean effectiveEnableRetract;
 
     private boolean appliedUpdates = false;
     @Nullable private GenericRow deleteRow;
@@ -127,7 +126,6 @@ public class FlinkTableSink
         this.lakeFormat = lakeFormat;
         this.producerId = producerId;
         this.enableRetract = enableRetract;
-        this.effectiveEnableRetract = isEffectiveEnableRetract(enableRetract, sinkIgnoreDelete);
         if (enableRetract && mergeEngineType != MergeEngineType.AGGREGATION) {
             throw new ValidationException("sink.enable-retract requires an aggregation table.");
         }
@@ -135,14 +133,17 @@ public class FlinkTableSink
 
     /** Returns whether field retraction is active after considering {@code sink.ignore-delete}. */
     @Internal
-    public static boolean isEffectiveEnableRetract(
-            boolean enableRetract, boolean sinkIgnoreDelete) {
+    public static boolean isRetractActive(boolean enableRetract, boolean sinkIgnoreDelete) {
         return enableRetract && !sinkIgnoreDelete;
+    }
+
+    private boolean isRetractActive() {
+        return isRetractActive(enableRetract, sinkIgnoreDelete);
     }
 
     @Override
     public ChangelogMode getChangelogMode(ChangelogMode requestedMode) {
-        if (effectiveEnableRetract) {
+        if (isRetractActive()) {
             // The planner also probes capabilities. Validate fields only on actual writes.
             return requestedMode;
         }
@@ -229,6 +230,7 @@ public class FlinkTableSink
         // Enable undo recovery for aggregation tables
         boolean enableUndoRecovery = mergeEngineType == MergeEngineType.AGGREGATION;
 
+        boolean retractActive = isRetractActive();
         FlinkSink.SinkWriterBuilder<? extends FlinkSinkWriter, RowData> flinkSinkWriterBuilder =
                 (primaryKeyIndexes.length > 0)
                         ? new FlinkSink.UpsertSinkWriterBuilder<>(
@@ -241,12 +243,12 @@ public class FlinkTableSink
                                 partitionKeys,
                                 lakeFormat,
                                 distributionMode,
-                                effectiveEnableRetract
+                                retractActive
                                         ? RowDataSerializationSchema.forRetract()
                                         : new RowDataSerializationSchema(false, sinkIgnoreDelete),
                                 enableUndoRecovery,
                                 producerId,
-                                effectiveEnableRetract)
+                                retractActive)
                         : new FlinkSink.AppendSinkWriterBuilder<>(
                                 tablePath,
                                 flussConfig,

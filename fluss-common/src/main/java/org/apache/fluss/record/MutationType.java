@@ -45,7 +45,7 @@ public enum MutationType {
     }
 
     /** Returns the serialized byte value of this mutation type. */
-    public byte getValue() {
+    byte getValue() {
         return value;
     }
 
@@ -54,7 +54,7 @@ public enum MutationType {
      *
      * @throws IllegalArgumentException if the value is unknown
      */
-    public static MutationType fromValue(byte value) {
+    static MutationType fromValue(byte value) {
         switch (value) {
             case 0:
                 return UPSERT;

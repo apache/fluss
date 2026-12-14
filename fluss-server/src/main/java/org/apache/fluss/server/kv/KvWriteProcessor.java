@@ -21,7 +21,6 @@ import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.compression.ArrowCompressionInfo;
 import org.apache.fluss.exception.DeletionDisabledException;
 import org.apache.fluss.exception.InvalidKvMutationException;
-import org.apache.fluss.exception.InvalidRecordException;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.SchemaNotExistException;
 import org.apache.fluss.memory.MemorySegmentPool;
@@ -474,8 +473,6 @@ public final class KvWriteProcessor {
         try {
             newValue = writeContext.rowMerger.retract(oldValue, value);
         } catch (InvalidKvMutationException e) {
-            throw e;
-        } catch (InvalidRecordException e) {
             throw new InvalidKvMutationException(
                     String.format(
                             "Cannot retract record in %s with encoded primary key %s: %s",

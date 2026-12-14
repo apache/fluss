@@ -81,9 +81,7 @@ public class DefaultKvRecord implements KvRecord {
 
     private ByteBuffer key;
     private BinaryRow value;
-
-    // Records without an explicit mutation type infer it from row presence.
-    @Nullable private MutationType mutationType;
+    private MutationType mutationType;
 
     /**
      * Minimum record body size with a mutation type: 1 byte MutationType + 1 byte varint key
@@ -99,35 +97,17 @@ public class DefaultKvRecord implements KvRecord {
             MemorySegment segment,
             int offset,
             int sizeInBytes,
-            @Nullable MutationType mutationType) {
+            int keyOffset,
+            int keyLength,
+            @Nullable MutationType explicitMutationType) {
         this.segment = segment;
         this.offset = offset;
         this.sizeInBytes = sizeInBytes;
-        this.mutationType = mutationType;
-        boolean hasMutationType = mutationType != null;
-        int keyOffset = offset + LENGTH_LENGTH + (hasMutationType ? MUTATION_TYPE_LENGTH : 0);
-        int keyLength;
-        try {
-            keyLength =
-                    hasMutationType
-                            ? VarLengthUtils.readUnsignedVarInt(
-                                    segment, keyOffset, offset + sizeInBytes)
-                            : VarLengthUtils.readUnsignedVarInt(segment, keyOffset);
-        } catch (IOException e) {
-            throw new InvalidRecordException("Found invalid kv record structure.", e);
-        } catch (IllegalArgumentException e) {
-            if (!hasMutationType) {
-                throw e;
-            }
-            throw new InvalidKvMutationException(
-                    "Invalid key length in typed KV record at position " + offset + ".", e);
-        }
-        keyOffset += VarLengthUtils.sizeOfUnsignedVarInt(keyLength);
-        if (hasMutationType && keyLength > offset + sizeInBytes - keyOffset) {
-            throw new InvalidKvMutationException(
-                    "Invalid key length in typed KV record at position " + offset + ".");
-        }
         readKeyAndRow(keyOffset, keyLength);
+        this.mutationType =
+                explicitMutationType != null
+                        ? explicitMutationType
+                        : (value == null ? MutationType.DELETE : MutationType.UPSERT);
     }
 
     @Override
@@ -158,9 +138,17 @@ public class DefaultKvRecord implements KvRecord {
             int position,
             short schemaId,
             KvRecordBatch.ReadContext readContext) {
-        int sizeInBytes = segment.getInt(position);
+        int sizeInBytes = segment.getInt(position) + LENGTH_LENGTH;
+        int keyOffset = position + LENGTH_LENGTH;
+        int keyLength;
+        try {
+            keyLength = VarLengthUtils.readUnsignedVarInt(segment, keyOffset);
+        } catch (IOException e) {
+            throw new InvalidRecordException("Found invalid kv record structure.", e);
+        }
+        keyOffset += VarLengthUtils.sizeOfUnsignedVarInt(keyLength);
         DefaultKvRecord kvRecord = new DefaultKvRecord(readContext.getRowDecoder(schemaId));
-        kvRecord.pointTo(segment, position, sizeInBytes + LENGTH_LENGTH, null);
+        kvRecord.pointTo(segment, position, sizeInBytes, keyOffset, keyLength, null);
         return kvRecord;
     }
 
@@ -241,7 +229,21 @@ public class DefaultKvRecord implements KvRecord {
                             + ".",
                     e);
         }
-        kvRecord.pointTo(segment, position, sizeInBytes + LENGTH_LENGTH, mutationType);
+        int totalSize = sizeInBytes + LENGTH_LENGTH;
+        int keyOffset = position + LENGTH_LENGTH + MUTATION_TYPE_LENGTH;
+        int keyLength;
+        try {
+            keyLength = VarLengthUtils.readUnsignedVarInt(segment, keyOffset, position + totalSize);
+        } catch (IllegalArgumentException e) {
+            throw new InvalidKvMutationException(
+                    "Invalid key length in typed KV record at position " + position + ".", e);
+        }
+        keyOffset += VarLengthUtils.sizeOfUnsignedVarInt(keyLength);
+        if (keyLength > position + totalSize - keyOffset) {
+            throw new InvalidKvMutationException(
+                    "Invalid key length in typed KV record at position " + position + ".");
+        }
+        kvRecord.pointTo(segment, position, totalSize, keyOffset, keyLength, mutationType);
         return kvRecord;
     }
 
@@ -285,11 +287,7 @@ public class DefaultKvRecord implements KvRecord {
 
     @Override
     public MutationType getMutationType() {
-        if (mutationType != null) {
-            return mutationType;
-        }
-        // Infer the mutation type from row presence when it is not explicit.
-        return value == null ? MutationType.DELETE : MutationType.UPSERT;
+        return mutationType;
     }
 
     @Override

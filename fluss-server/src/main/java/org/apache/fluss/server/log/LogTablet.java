@@ -364,7 +364,12 @@ public final class LogTablet {
         return writerStateManager;
     }
 
-    /** Finds an already committed writer batch after a typed KV mutation fails during replay. */
+    /**
+     * Looks up an already committed writer batch under the tablet lock.
+     *
+     * <p>Intended only for cold-path duplicate recovery when a batch fails before reaching {@link
+     * #appendAsLeader}; do not call this as a pre-append check on the normal write path.
+     */
     public Optional<LogAppendInfo> findDuplicateBatch(long writerId, int batchSequence) {
         if (writerId == NO_WRITER_ID || batchSequence == NO_BATCH_SEQUENCE) {
             return Optional.empty();
@@ -375,19 +380,11 @@ public final class LogTablet {
                     .lastEntry(writerId)
                     .flatMap(entry -> entry.findDuplicateBatch(batchSequence))
                     .map(
-                            batch -> {
-                                LogAppendInfo info =
-                                        new LogAppendInfo(
-                                                batch.firstOffset(),
-                                                batch.lastOffset,
-                                                batch.timestamp,
-                                                batch.firstOffset(),
-                                                1,
-                                                0,
-                                                true);
-                                info.setDuplicated(true);
-                                return info;
-                            });
+                            batch ->
+                                    LogAppendInfo.duplicated(
+                                            batch.firstOffset(),
+                                            batch.lastOffset,
+                                            batch.timestamp));
         }
     }
 

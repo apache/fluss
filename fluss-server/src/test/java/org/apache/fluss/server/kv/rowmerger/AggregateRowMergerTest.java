@@ -21,7 +21,6 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.exception.InvalidKvMutationException;
-import org.apache.fluss.exception.InvalidRecordException;
 import org.apache.fluss.metadata.AggFunction;
 import org.apache.fluss.metadata.AggFunctions;
 import org.apache.fluss.metadata.DeleteBehavior;
@@ -188,7 +187,7 @@ class AggregateRowMergerTest {
                         (short) 2, compactedRow(schema.getRowType(), new Object[] {1, 10L, 0L}));
 
         assertThatThrownBy(() -> merger.retract(accumulated, contribution))
-                .isInstanceOf(InvalidRecordException.class)
+                .isInstanceOf(InvalidKvMutationException.class)
                 .hasMessageContaining("factor")
                 .hasMessageContaining("product")
                 .hasRootCauseInstanceOf(ArithmeticException.class);
