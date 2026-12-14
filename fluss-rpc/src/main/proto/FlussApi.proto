@@ -316,6 +316,18 @@ message PutKvResponse {
   repeated PbPutKvRespForBucket buckets_resp = 1;
 }
 
+// put index request and response
+message PutIndexRequest {
+  required int64 index_table_id = 1;
+  required int32 timeout_ms = 2;
+  required int64 main_table_id = 3;
+  repeated PbPutIndexReqForBucket buckets_req = 4;
+}
+
+message PutIndexResponse {
+  repeated PbPutIndexRespForBucket buckets_resp = 1;
+}
+
 // lookup request and response
 message LookupRequest {
   required int64 table_id = 1;
@@ -1290,6 +1302,23 @@ message PbPutKvRespForBucket {
   optional float pressure = 6;
   // The original partition name for historical PK writes. It is unset for normal writes.
   optional string original_partition_name = 7;
+}
+
+message PbPutIndexReqForBucket {
+  required int32 index_bucket_id = 1;
+  // Unset for a non-partitioned owner table.
+  optional int64 source_partition_id = 2;
+  required int32 source_bucket_id = 3;
+  // Exclusive end offset in the source WAL.
+  required int64 window_end_offset = 4;
+  // Compacted KvRecordBatch without a writer sequence.
+  required bytes records = 5;
+}
+
+message PbPutIndexRespForBucket {
+  required int32 index_bucket_id = 1;
+  optional int32 error_code = 2;
+  optional string error_message = 3;
 }
 
 message PbLookupReqForBucket {

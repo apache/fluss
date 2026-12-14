@@ -65,6 +65,7 @@ import org.apache.fluss.rpc.entity.ListOffsetsResultForBucket;
 import org.apache.fluss.rpc.entity.LookupResultForBucket;
 import org.apache.fluss.rpc.entity.PrefixLookupResultForBucket;
 import org.apache.fluss.rpc.entity.ProduceLogResultForBucket;
+import org.apache.fluss.rpc.entity.PutIndexResultForBucket;
 import org.apache.fluss.rpc.entity.PutKvResultForBucket;
 import org.apache.fluss.rpc.entity.TableStatsResultForBucket;
 import org.apache.fluss.rpc.messages.AcquireKvSnapshotLeaseRequest;
@@ -171,6 +172,8 @@ import org.apache.fluss.rpc.messages.PbPrefixLookupRespForBucket;
 import org.apache.fluss.rpc.messages.PbProduceLogReqForBucket;
 import org.apache.fluss.rpc.messages.PbProduceLogRespForBucket;
 import org.apache.fluss.rpc.messages.PbProducerTableOffsets;
+import org.apache.fluss.rpc.messages.PbPutIndexReqForBucket;
+import org.apache.fluss.rpc.messages.PbPutIndexRespForBucket;
 import org.apache.fluss.rpc.messages.PbPutKvReqForBucket;
 import org.apache.fluss.rpc.messages.PbPutKvRespForBucket;
 import org.apache.fluss.rpc.messages.PbRebalancePlanForBucket;
@@ -195,6 +198,8 @@ import org.apache.fluss.rpc.messages.PrefixLookupRequest;
 import org.apache.fluss.rpc.messages.PrefixLookupResponse;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
 import org.apache.fluss.rpc.messages.ProduceLogResponse;
+import org.apache.fluss.rpc.messages.PutIndexRequest;
+import org.apache.fluss.rpc.messages.PutIndexResponse;
 import org.apache.fluss.rpc.messages.PutKvRequest;
 import org.apache.fluss.rpc.messages.PutKvResponse;
 import org.apache.fluss.rpc.messages.RebalanceResponse;
@@ -220,6 +225,7 @@ import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrResultForBucket;
 import org.apache.fluss.server.entity.NotifyRemoteLogOffsetsData;
 import org.apache.fluss.server.entity.ProduceLogDataForBucket;
+import org.apache.fluss.server.entity.PutIndexDataForBucket;
 import org.apache.fluss.server.entity.PutKvDataForBucket;
 import org.apache.fluss.server.entity.StopReplicaData;
 import org.apache.fluss.server.entity.StopReplicaResultForBucket;
@@ -1420,6 +1426,32 @@ public class ServerRpcMessageUtils {
         return response;
     }
 
+    /** Extracts one source window per target index bucket. */
+    public static List<PutIndexDataForBucket> toPutIndexDataForBuckets(PutIndexRequest request) {
+        Set<Integer> buckets = new HashSet<>();
+        List<PutIndexDataForBucket> entries = new ArrayList<>(request.getBucketsReqsCount());
+        for (PbPutIndexReqForBucket bucket : request.getBucketsReqsList()) {
+            int indexBucketId = bucket.getIndexBucketId();
+            if (!buckets.add(indexBucketId)) {
+                throw new InvalidRequestException("Duplicate index bucket: " + indexBucketId);
+            }
+            ByteBuffer recordsBuffer = toByteBuffer(bucket.getRecordsSlice());
+            if (recordsBuffer.remaining() < DefaultKvRecordBatch.RECORD_BATCH_HEADER_SIZE) {
+                throw new InvalidRequestException(
+                        "PutIndex records batch is shorter than the header size.");
+            }
+            entries.add(
+                    new PutIndexDataForBucket(
+                            new TableBucket(request.getIndexTableId(), indexBucketId),
+                            request.getMainTableId(),
+                            bucket.hasSourcePartitionId() ? bucket.getSourcePartitionId() : null,
+                            bucket.getSourceBucketId(),
+                            bucket.getWindowEndOffset(),
+                            DefaultKvRecordBatch.pointToByteBuffer(recordsBuffer.slice())));
+        }
+        return entries;
+    }
+
     /**
      * Converts put-KV bucket requests while preserving their historical partition context.
      *
@@ -1684,6 +1716,20 @@ public class ServerRpcMessageUtils {
                                         new PbDeleteConsumerOffsetsResponseTable()
                                                 .setTableId(tableId)
                                                 .addAllBuckets(buckets))));
+        return response;
+    }
+
+    /** Returns the application status of each target bucket. */
+    public static PutIndexResponse makePutIndexResponse(
+            Collection<PutIndexResultForBucket> results) {
+        PutIndexResponse response = new PutIndexResponse();
+        for (PutIndexResultForBucket result : results) {
+            PbPutIndexRespForBucket bucket =
+                    response.addBucketsResp().setIndexBucketId(result.getBucketId());
+            if (result.failed()) {
+                bucket.setError(result.getErrorCode(), result.getErrorMessage());
+            }
+        }
         return response;
     }
 

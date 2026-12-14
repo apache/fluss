@@ -172,6 +172,11 @@ public final class KvStateAccessor {
         preWriteBuffer.truncateTo(logOffset, reason);
     }
 
+    /** Looks up flushed RocksDB state, applying the visibility filter. */
+    KvStateLookupResult lookupFlushed(Key key) throws IOException {
+        return filterInvisible(lookupRocksDB(key));
+    }
+
     /** Looks up the prewrite buffer, distinguishing missing keys from pending deletes. */
     private KvStateLookupResult lookupPreWriteBuffer(Key key) {
         KvPreWriteBuffer.Value preWriteValue = preWriteBuffer.get(key);
