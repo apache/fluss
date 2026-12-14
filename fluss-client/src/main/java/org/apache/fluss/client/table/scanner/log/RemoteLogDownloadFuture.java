@@ -52,14 +52,9 @@ public class RemoteLogDownloadFuture {
         return logFileFuture.isDone();
     }
 
-    public FileLogRecords getFileLogRecords(int startPosition) {
+    public FileLogRecords getFileLogRecords() {
         try {
-            FileLogRecords fileLogRecords = FileLogRecords.open(logFileFuture.join(), false);
-            if (startPosition > 0) {
-                return fileLogRecords.slice(startPosition, Integer.MAX_VALUE);
-            } else {
-                return fileLogRecords;
-            }
+            return FileLogRecords.open(logFileFuture.join(), false);
         } catch (IOException e) {
             throw new FlussRuntimeException(e);
         }
