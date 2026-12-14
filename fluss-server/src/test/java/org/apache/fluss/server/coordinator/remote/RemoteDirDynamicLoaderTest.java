@@ -140,12 +140,43 @@ class RemoteDirDynamicLoaderTest {
                     .hasMessageContaining("must contain all existing remote data directories")
                     .hasMessageContaining("hdfs://original-dir");
 
-            // 3. Including old remote.data.dir should pass
+            // 3. The original directory must stay first when migrating to multiple directories.
+            newConfig.set(
+                    ConfigOptions.REMOTE_DATA_DIRS,
+                    Arrays.asList("hdfs://dir2", "hdfs://original-dir"));
+            assertThatThrownBy(() -> loader.validate(newConfig))
+                    .isInstanceOf(ConfigException.class)
+                    .hasMessageContaining("first entry")
+                    .hasMessageContaining("hdfs://original-dir");
+
             Configuration validConfig = new Configuration();
             validConfig.set(
                     ConfigOptions.REMOTE_DATA_DIRS,
                     Arrays.asList("hdfs://original-dir", "hdfs://dir2"));
             loader.validate(validConfig);
+        }
+    }
+
+    @Test
+    void testOnlyNonDefaultRemoteDataDirsCanBeReordered() throws Exception {
+        Configuration conf = new Configuration();
+        conf.set(
+                ConfigOptions.REMOTE_DATA_DIRS,
+                Arrays.asList("hdfs://dir1", "hdfs://dir2", "hdfs://dir3"));
+        try (RemoteDirDynamicLoader loader = new RemoteDirDynamicLoader(conf)) {
+            Configuration update = new Configuration();
+            update.set(
+                    ConfigOptions.REMOTE_DATA_DIRS,
+                    Arrays.asList("hdfs://dir2", "hdfs://dir1", "hdfs://dir3"));
+            assertThatThrownBy(() -> loader.validate(update))
+                    .isInstanceOf(ConfigException.class)
+                    .hasMessageContaining("first entry")
+                    .hasMessageContaining("hdfs://dir1");
+
+            update.set(
+                    ConfigOptions.REMOTE_DATA_DIRS,
+                    Arrays.asList("hdfs://dir1", "hdfs://dir3", "hdfs://dir2"));
+            loader.validate(update);
         }
     }
 }
