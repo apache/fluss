@@ -35,10 +35,14 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
+
+import static org.apache.fluss.utils.Preconditions.checkArgument;
+import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /**
  * An immutable representation of a subset of the server nodes, tables, and buckets and schemas in
@@ -60,6 +64,9 @@ public final class Cluster {
     private final Map<Long, String> partitionNameById;
     private final Map<TableOrPartition, Integer> bucketCountByTableOrPartition;
     private final Map<Long, Long> bucketCountEpochByTableId;
+    private final Map<Long, IndexMetadata> indexMetadataById;
+    private final Map<Long, Map<String, IndexMetadata>> indexMetadataByMainTableId;
+    private final Map<Long, List<BucketLocation>> availableIndexLocationsById;
 
     /** Creates a metadata snapshot including table bucket-count epochs. */
     public Cluster(
@@ -70,6 +77,29 @@ public final class Cluster {
             Map<PhysicalTablePath, Long> partitionsIdByPath,
             Map<TableOrPartition, Integer> bucketCountByTableOrPartition,
             Map<Long, Long> bucketCountEpochByTableId) {
+        this(
+                aliveTabletServersById,
+                coordinatorServer,
+                bucketLocationsByPath,
+                tableIdByPath,
+                partitionsIdByPath,
+                bucketCountByTableOrPartition,
+                bucketCountEpochByTableId,
+                Collections.emptyMap(),
+                Collections.emptyMap());
+    }
+
+    /** Creates a snapshot with secondary index identities and their independent routes. */
+    public Cluster(
+            Map<Integer, ServerNode> aliveTabletServersById,
+            @Nullable ServerNode coordinatorServer,
+            Map<PhysicalTablePath, List<BucketLocation>> bucketLocationsByPath,
+            Map<TablePath, Long> tableIdByPath,
+            Map<PhysicalTablePath, Long> partitionsIdByPath,
+            Map<TableOrPartition, Integer> bucketCountByTableOrPartition,
+            Map<Long, Long> bucketCountEpochByTableId,
+            Map<Long, IndexMetadata> indexMetadataById,
+            Map<Long, List<BucketLocation>> indexBucketLocationsById) {
         this.coordinatorServer = coordinatorServer;
         this.aliveTabletServersById = Collections.unmodifiableMap(aliveTabletServersById);
         this.aliveTabletServers =
@@ -111,6 +141,41 @@ public final class Cluster {
                 tmpAvailableLocationsByPath.put(
                         physicalTablePath, Collections.unmodifiableList(bucketsForTable));
             }
+        }
+
+        if (indexMetadataById.isEmpty()) {
+            this.indexMetadataById = Collections.emptyMap();
+            this.indexMetadataByMainTableId = Collections.emptyMap();
+        } else {
+            this.indexMetadataById = Collections.unmodifiableMap(new HashMap<>(indexMetadataById));
+            Map<Long, Map<String, IndexMetadata>> byMainTableId = new HashMap<>();
+            for (IndexMetadata index : this.indexMetadataById.values()) {
+                byMainTableId
+                        .computeIfAbsent(index.mainTableId, ignored -> new HashMap<>())
+                        .put(index.indexName, index);
+            }
+            byMainTableId.replaceAll((id, indexes) -> Collections.unmodifiableMap(indexes));
+            this.indexMetadataByMainTableId = Collections.unmodifiableMap(byMainTableId);
+        }
+        if (indexBucketLocationsById.isEmpty()) {
+            this.availableIndexLocationsById = Collections.emptyMap();
+        } else {
+            Map<Long, List<BucketLocation>> routes = new HashMap<>();
+            indexBucketLocationsById.forEach(
+                    (id, locations) -> {
+                        List<BucketLocation> available = new ArrayList<>(locations.size());
+                        for (BucketLocation location : locations) {
+                            if (location.getLeader() != null) {
+                                available.add(location);
+                                tmpAvailableLocationByBucket.put(
+                                        location.getTableBucket(), location);
+                            }
+                        }
+                        if (!available.isEmpty()) {
+                            routes.put(id, Collections.unmodifiableList(available));
+                        }
+                    });
+            this.availableIndexLocationsById = Collections.unmodifiableMap(routes);
         }
 
         Map<Long, String> tmpPartitionNameById = new HashMap<>();
@@ -170,7 +235,9 @@ public final class Cluster {
                 new HashMap<>(tableIdByPath),
                 new HashMap<>(partitionsIdByPath),
                 newBucketCountByTableOrPartition,
-                new HashMap<>(bucketCountEpochByTableId));
+                new HashMap<>(bucketCountEpochByTableId),
+                indexMetadataById,
+                availableIndexLocationsById);
     }
 
     /** Invalidates bucket metadata and partition ID mappings for the given physical table paths. */
@@ -188,7 +255,71 @@ public final class Cluster {
                 new HashMap<>(tableIdByPath),
                 newPartitionsIdByPath,
                 new HashMap<>(cluster.bucketCountByTableOrPartition),
-                new HashMap<>(bucketCountEpochByTableId));
+                new HashMap<>(bucketCountEpochByTableId),
+                indexMetadataById,
+                availableIndexLocationsById);
+    }
+
+    /** Discards only the routes, retaining the index generation and bucket count. */
+    public Cluster invalidIndexBucketMeta(long indexTableId) {
+        if (!availableIndexLocationsById.containsKey(indexTableId)) {
+            return this;
+        }
+        Map<Long, List<BucketLocation>> routes = new HashMap<>(availableIndexLocationsById);
+        routes.remove(indexTableId);
+        return withIndexes(indexMetadataById, routes);
+    }
+
+    /** Removes all index identities and routes for the given main table path. */
+    public Cluster removeIndexMetadata(TablePath mainTablePath) {
+        checkNotNull(mainTablePath, "mainTablePath must not be null");
+        if (indexMetadataById.isEmpty()) {
+            return this;
+        }
+        Map<Long, IndexMetadata> indexes = new HashMap<>(indexMetadataById);
+        if (!indexes.values().removeIf(index -> index.getMainTablePath().equals(mainTablePath))) {
+            return this;
+        }
+        Map<Long, List<BucketLocation>> routes = new HashMap<>(availableIndexLocationsById);
+        routes.keySet().retainAll(indexes.keySet());
+        return withIndexes(indexes, routes);
+    }
+
+    private Cluster withIndexes(
+            Map<Long, IndexMetadata> indexes, Map<Long, List<BucketLocation>> routes) {
+        return new Cluster(
+                new HashMap<>(aliveTabletServersById),
+                coordinatorServer,
+                availableLocationsByPath,
+                new HashMap<>(tableIdByPath),
+                new HashMap<>(partitionsIdByPath),
+                new HashMap<>(bucketCountByTableOrPartition),
+                new HashMap<>(bucketCountEpochByTableId),
+                indexes,
+                routes);
+    }
+
+    /** Finds an index by physical ID. */
+    public Optional<IndexMetadata> getIndexMetadata(long indexTableId) {
+        return Optional.ofNullable(indexMetadataById.get(indexTableId));
+    }
+
+    /** Finds an index by the ID of its main table and its name. */
+    public Optional<IndexMetadata> getIndexMetadata(long mainTableId, String indexName) {
+        return Optional.ofNullable(
+                indexMetadataByMainTableId
+                        .getOrDefault(mainTableId, Collections.emptyMap())
+                        .get(indexName));
+    }
+
+    /** Returns index identities by physical ID. */
+    public Map<Long, IndexMetadata> getIndexMetadataById() {
+        return indexMetadataById;
+    }
+
+    /** Returns available index routes by physical ID. */
+    public Map<Long, List<BucketLocation>> getIndexBucketLocationsById() {
+        return availableIndexLocationsById;
     }
 
     @Nullable
@@ -413,6 +544,90 @@ public final class Cluster {
             return null;
         } else {
             return location.getLeader();
+        }
+    }
+
+    /** Identifies a physical index, its main table and its fixed bucket count. */
+    @Internal
+    public static final class IndexMetadata {
+        private final long indexTableId;
+        private final long mainTableId;
+        private final TablePath mainTablePath;
+        private final String indexName;
+        private final int bucketCount;
+
+        /** Creates a resolved index. */
+        public IndexMetadata(
+                long indexTableId,
+                long mainTableId,
+                TablePath mainTablePath,
+                String indexName,
+                int bucketCount) {
+            this.indexTableId = indexTableId;
+            this.mainTableId = mainTableId;
+            this.mainTablePath = checkNotNull(mainTablePath, "mainTablePath must not be null");
+            this.indexName = checkNotNull(indexName, "indexName must not be null");
+            checkArgument(!indexName.isEmpty(), "indexName must not be empty");
+            checkArgument(bucketCount > 0, "bucketCount must be positive");
+            this.bucketCount = bucketCount;
+        }
+
+        /** Returns the physical index ID. */
+        public long getIndexTableId() {
+            return indexTableId;
+        }
+
+        /** Returns the table ID of the owning main table. */
+        public long getMainTableId() {
+            return mainTableId;
+        }
+
+        /** Returns the path of the main table. */
+        public TablePath getMainTablePath() {
+            return mainTablePath;
+        }
+
+        /** Returns the declared index name. */
+        public String getIndexName() {
+            return indexName;
+        }
+
+        /** Returns the bucket count regardless of leader availability. */
+        public int getBucketCount() {
+            return bucketCount;
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (!(obj instanceof IndexMetadata)) {
+                return false;
+            }
+            IndexMetadata other = (IndexMetadata) obj;
+            return indexTableId == other.indexTableId
+                    && mainTableId == other.mainTableId
+                    && bucketCount == other.bucketCount
+                    && mainTablePath.equals(other.mainTablePath)
+                    && indexName.equals(other.indexName);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(indexTableId, mainTableId, mainTablePath, indexName, bucketCount);
+        }
+
+        @Override
+        public String toString() {
+            return "IndexMetadata{indexTableId="
+                    + indexTableId
+                    + ", mainTableId="
+                    + mainTableId
+                    + ", mainTablePath="
+                    + mainTablePath
+                    + ", indexName="
+                    + indexName
+                    + ", bucketCount="
+                    + bucketCount
+                    + "}";
         }
     }
 }

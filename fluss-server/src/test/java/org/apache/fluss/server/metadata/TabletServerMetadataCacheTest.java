@@ -24,6 +24,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.PhysicalTablePath;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
@@ -37,6 +38,7 @@ import org.apache.fluss.server.zk.data.PartitionRegistration;
 import org.apache.fluss.server.zk.data.TableRegistration;
 import org.apache.fluss.shaded.curator5.org.apache.curator.framework.CuratorFrameworkFactory;
 import org.apache.fluss.shaded.curator5.org.apache.curator.retry.RetryOneTime;
+import org.apache.fluss.types.DataTypes;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -68,6 +70,7 @@ import static org.apache.fluss.server.metadata.PartitionMetadata.DELETED_PARTITI
 import static org.apache.fluss.server.metadata.PartitionMetadata.DELETED_PARTITION_NAME;
 import static org.apache.fluss.server.metadata.TableMetadata.DELETED_TABLE_ID;
 import static org.apache.fluss.server.metadata.TableMetadata.DELETED_TABLE_PATH;
+import static org.apache.fluss.server.utils.ServerRpcMessageUtils.buildMetadataResponse;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getUpdateMetadataRequestData;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeUpdateMetadataRequest;
 import static org.apache.fluss.server.zk.data.LeaderAndIsr.NO_LEADER;
@@ -1172,6 +1175,86 @@ public class TabletServerMetadataCacheTest {
         assertThat(snapshot.getBucketMetadataForTable(indexId)).containsEntry(1, newer);
         assertThat(snapshot.getIndexes().get(indexId).getIndexName()).isEqualTo("by_key");
         assertThat(snapshot.getIndexes().get(indexId).getBucketCount()).isEqualTo(3);
+    }
+
+    @Test
+    void testIndexRefillAndDelayedBucketUpdate() {
+        TablePath path = TablePath.of("db", "indexed");
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column("v", DataTypes.INT())
+                                        .primaryKey("id")
+                                        .index("by_v", "v")
+                                        .build())
+                        .distributedBy(3)
+                        .build();
+        TableInfo owner =
+                TableInfo.of(path, 100L, 0, descriptor, DEFAULT_REMOTE_DATA_DIR, 100L, 100L);
+        metadataManager.tableInfoMap.put(path, owner);
+        serverMetadataCache.updateTableMetadata(new TableMetadata(owner, initialBucketMetadata));
+        assertThat(serverMetadataCache.getTableMetadata(path)).isEmpty();
+        BucketMetadata offline =
+                new BucketMetadata(
+                        0, NO_LEADER, 2, Arrays.asList(0, 1), Collections.emptyList(), 2);
+        publishIndex(
+                owner,
+                new TableMetadata.IndexMetadata(
+                        101, "by_v", 3, Collections.singletonList(offline), false));
+        assertThat(serverMetadataCache.getTableMetadata(path)).isEmpty();
+        BucketMetadata old =
+                new BucketMetadata(0, 0, 1, Arrays.asList(0, 1), Collections.singletonList(0), 1);
+        TableMetadata.IndexMetadata refill =
+                new TableMetadata.IndexMetadata(
+                        101,
+                        "by_v",
+                        3,
+                        Arrays.asList(
+                                old, initialBucketMetadata.get(1), initialBucketMetadata.get(2)),
+                        false);
+        serverMetadataCache.updateTableMetadata(
+                new TableMetadata(
+                        owner,
+                        initialBucketMetadata,
+                        false,
+                        null,
+                        Collections.singletonList(refill)));
+        publishIndex(
+                owner,
+                new TableMetadata.IndexMetadata(
+                        101, null, null, Collections.singletonList(old), false));
+        publishIndex(
+                owner,
+                new TableMetadata.IndexMetadata(102, "extra", 3, initialBucketMetadata, false));
+        TableMetadata cached = serverMetadataCache.getTableMetadata(path).get();
+        List<TableMetadata.IndexMetadata> indexes = cached.getIndexMetadataList();
+        assertThat(indexes).hasSize(1);
+        assertThat(indexes.get(0).getIndexTableId()).isEqualTo(101);
+        assertThat(indexes.get(0).getBucketMetadataList()).hasSize(3).contains(offline);
+        assertThat(
+                        buildMetadataResponse(
+                                        null,
+                                        Collections.emptySet(),
+                                        Collections.singletonList(cached),
+                                        Collections.emptyList())
+                                .getTableMetadataAt(0)
+                                .getIndexMetadataAt(0)
+                                .getBucketMetadatasList())
+                .filteredOn(bucket -> bucket.getBucketId() == 0)
+                .singleElement()
+                .satisfies(bucket -> assertThat(bucket.getLeaderId()).isEqualTo(NO_LEADER));
+        BucketMetadata recovered =
+                new BucketMetadata(0, 0, 4, Arrays.asList(0, 1), Collections.singletonList(0), 4);
+        publishIndex(
+                owner,
+                new TableMetadata.IndexMetadata(
+                        101, null, null, Collections.singletonList(recovered), false));
+        TableMetadata restored = serverMetadataCache.getTableMetadata(path).get();
+        assertThat(restored.getIndexMetadataList().get(0).getBucketMetadataList())
+                .hasSize(3)
+                .contains(recovered);
     }
 
     @Test

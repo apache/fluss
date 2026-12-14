@@ -26,10 +26,12 @@ import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.RetriableException;
 import org.apache.fluss.exception.StaleMetadataException;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePartition;
@@ -59,7 +61,9 @@ import java.util.stream.Collectors;
 
 import static org.apache.fluss.client.utils.MetadataUtils.getOneAvailableTabletServerNode;
 import static org.apache.fluss.client.utils.MetadataUtils.sendMetadataRequestAndRebuildCluster;
+import static org.apache.fluss.client.utils.MetadataUtils.sendTableMetadataRequestAndRebuildCluster;
 import static org.apache.fluss.utils.ExceptionUtils.stripExecutionException;
+import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /** The updater to initialize and update client metadata. */
@@ -247,6 +251,194 @@ public class MetadataUpdater {
             }
         }
         updateMetadata(updateTablePaths, updatePartitionPath, null);
+    }
+
+    /**
+     * Resolves a named index, refreshing the main table metadata on a cache miss.
+     *
+     * @param mainTablePath path of the main table
+     * @param mainTableId expected ID of the main table
+     * @param indexName name of the index declared on the main table
+     * @return the physical index identity and bucket count
+     * @throws NullPointerException if the path or name is null
+     * @throws IllegalArgumentException if the name is empty
+     * @throws TableNotExistException if the main table was dropped or replaced, or the index is
+     *     absent
+     * @throws RetriableException if metadata is temporarily unavailable
+     * @throws FlussRuntimeException if the refresh is interrupted or otherwise fails
+     */
+    public Cluster.IndexMetadata resolveIndexMetadata(
+            TablePath mainTablePath, long mainTableId, String indexName) {
+        checkNotNull(mainTablePath, "mainTablePath must not be null");
+        checkNotNull(indexName, "indexName must not be null");
+        checkArgument(!indexName.isEmpty(), "indexName must not be empty");
+        Cluster snapshot = cluster;
+        Optional<Cluster.IndexMetadata> cached =
+                findIndex(snapshot, mainTablePath, mainTableId, indexName);
+        if (cached.isPresent()) {
+            return cached.get();
+        }
+        Cluster updated = refreshIndexMetadata(mainTablePath);
+        return requireIndex(updated, mainTablePath, mainTableId, indexName);
+    }
+
+    /**
+     * Looks up an index bucket leader without requesting metadata from the server.
+     *
+     * @param mainTablePath path of the main table
+     * @param mainTableId expected ID of the main table
+     * @param indexTableId physical index table ID
+     * @param bucketId zero-based bucket ID within the index
+     * @return the leader's server ID, or null if the index or leader is not cached
+     * @throws NullPointerException if the path is null
+     * @throws IllegalArgumentException if the bucket ID is negative or outside the cached index
+     * @throws TableNotExistException if the cached index belongs to a different main table
+     */
+    @Nullable
+    public Integer getCachedIndexLeader(
+            TablePath mainTablePath, long mainTableId, long indexTableId, int bucketId) {
+        checkNotNull(mainTablePath, "mainTablePath must not be null");
+        checkArgument(bucketId >= 0, "bucketId must be non-negative");
+        Cluster snapshot = cluster;
+        Cluster.IndexMetadata index = snapshot.getIndexMetadata(indexTableId).orElse(null);
+        if (index == null) {
+            return null;
+        }
+        checkArgument(
+                bucketId < index.getBucketCount(),
+                "bucketId %s out of range [0, %s)",
+                bucketId,
+                index.getBucketCount());
+        if (index.getMainTableId() != mainTableId
+                || !index.getMainTablePath().equals(mainTablePath)) {
+            throw new TableNotExistException(
+                    "Index "
+                            + indexTableId
+                            + " does not belong to "
+                            + mainTablePath
+                            + " ("
+                            + mainTableId
+                            + ")");
+        }
+        return snapshot.leaderFor(new TableBucket(indexTableId, bucketId));
+    }
+
+    /**
+     * Refreshes index routes without switching an existing reader to a recreated index.
+     *
+     * @param mainTablePath path of the main table
+     * @param mainTableId expected ID of the main table
+     * @param indexName name of the index declared on the main table
+     * @param expectedIndexTableId physical index table ID held by the reader
+     * @return the refreshed metadata for the expected index
+     * @throws NullPointerException if the path or name is null
+     * @throws IllegalArgumentException if the name is empty
+     * @throws TableNotExistException if either the main table or index was dropped or replaced
+     * @throws RetriableException if metadata is temporarily unavailable
+     * @throws FlussRuntimeException if the refresh is interrupted or otherwise fails
+     */
+    public Cluster.IndexMetadata refreshIndexRoutes(
+            TablePath mainTablePath,
+            long mainTableId,
+            String indexName,
+            long expectedIndexTableId) {
+        checkNotNull(mainTablePath, "mainTablePath must not be null");
+        checkNotNull(indexName, "indexName must not be null");
+        checkArgument(!indexName.isEmpty(), "indexName must not be empty");
+        Cluster updated = refreshIndexMetadata(mainTablePath);
+        Cluster.IndexMetadata index = requireIndex(updated, mainTablePath, mainTableId, indexName);
+        if (index.getIndexTableId() != expectedIndexTableId) {
+            throw new TableNotExistException(
+                    "Index "
+                            + indexName
+                            + " on "
+                            + mainTablePath
+                            + " no longer has ID "
+                            + expectedIndexTableId);
+        }
+        return index;
+    }
+
+    private static Optional<Cluster.IndexMetadata> findIndex(
+            Cluster snapshot, TablePath mainTablePath, long mainTableId, String indexName) {
+        return snapshot.getTableId(mainTablePath)
+                .filter(id -> id == mainTableId)
+                .flatMap(id -> snapshot.getIndexMetadata(id, indexName));
+    }
+
+    private static Cluster.IndexMetadata requireIndex(
+            Cluster snapshot, TablePath mainTablePath, long mainTableId, String indexName) {
+        return findIndex(snapshot, mainTablePath, mainTableId, indexName)
+                .orElseThrow(
+                        () ->
+                                new TableNotExistException(
+                                        "Index "
+                                                + indexName
+                                                + " not found on "
+                                                + mainTablePath
+                                                + " ("
+                                                + mainTableId
+                                                + ")"));
+    }
+
+    /**
+     * Discards cached leaders while retaining the index identity and bucket count.
+     *
+     * @param indexTableId physical index table ID whose routes should be discarded
+     */
+    public void invalidateIndexRoutes(long indexTableId) {
+        cluster = cluster.invalidIndexBucketMeta(indexTableId);
+    }
+
+    private Cluster refreshIndexMetadata(TablePath mainTablePath) {
+        ServerNode serverNode = null;
+        try {
+            Cluster updated;
+            synchronized (this) {
+                serverNode = getOneAvailableTabletServerNode(cluster, unavailableTabletServerIds);
+                if (serverNode == null) {
+                    Cluster bootstrap = initializeCluster(conf, rpcClient);
+                    serverNode = bootstrap.getRandomTabletServer();
+                    if (serverNode == null) {
+                        throw new StaleMetadataException(
+                                "No available tablet server to update metadata.");
+                    }
+                }
+                updated =
+                        sendTableMetadataRequestAndRebuildCluster(
+                                cluster, rpcClient, mainTablePath, serverNode);
+                cluster = updated;
+            }
+            unavailableTabletServerIds.removeIf(updated.getAliveTabletServers()::containsKey);
+            return updated;
+        } catch (Exception e) {
+            Throwable t = stripExecutionException(e);
+            if (t instanceof TableNotExistException) {
+                cluster = cluster.removeIndexMetadata(mainTablePath);
+                throw (TableNotExistException) t;
+            }
+            if (t instanceof LeaderNotAvailableException || t instanceof StaleMetadataException) {
+                LOG.warn("Index metadata for {} is not ready.", mainTablePath, t);
+                throw (RetriableException) t;
+            }
+            if (t instanceof RetriableException || t instanceof TimeoutException) {
+                if (serverNode != null) {
+                    unavailableTabletServerIds.add(serverNode.id());
+                }
+                LOG.warn(
+                        "Failed to refresh index metadata for {} from {}.",
+                        mainTablePath,
+                        serverNode,
+                        t);
+                throw t instanceof RetriableException
+                        ? (RetriableException) t
+                        : new NetworkException(t);
+            }
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            throw new FlussRuntimeException("Failed to update metadata", t);
+        }
     }
 
     @VisibleForTesting

@@ -19,6 +19,7 @@ package org.apache.fluss.cluster;
 
 import org.apache.fluss.exception.InvalidBucketRoutingException;
 import org.apache.fluss.metadata.PhysicalTablePath;
+import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TableOrPartition;
 import org.apache.fluss.metadata.TablePath;
@@ -67,6 +68,59 @@ class ClusterTest {
         for (ServerNode node : NODES) {
             aliveTabletServersById.put(node.id(), node);
         }
+    }
+
+    @Test
+    void testIndexRoutesAreIndependentOfTablePaths() {
+        Map<Long, Cluster.IndexMetadata> indexes = new HashMap<>();
+        Map<Long, List<BucketLocation>> routes = new HashMap<>();
+        for (long id = 99; id < 200; id++) {
+            indexes.put(
+                    id,
+                    new Cluster.IndexMetadata(id, DATA1_TABLE_ID, DATA1_TABLE_PATH, "idx" + id, 2));
+            BucketLocation online =
+                    new BucketLocation(DATA1_PHYSICAL_TABLE_PATH, id, 0, 1, NODES_IDS);
+            BucketLocation offline =
+                    new BucketLocation(DATA1_PHYSICAL_TABLE_PATH, id, 1, null, NODES_IDS);
+            routes.put(id, Arrays.asList(online, offline));
+        }
+        TableOrPartition owner = TableOrPartition.ofTable(DATA1_TABLE_ID);
+        Cluster cluster =
+                new Cluster(
+                        aliveTabletServersById,
+                        COORDINATOR_SERVER,
+                        Collections.emptyMap(),
+                        Collections.singletonMap(DATA1_TABLE_PATH, DATA1_TABLE_ID),
+                        Collections.emptyMap(),
+                        Collections.singletonMap(owner, 5),
+                        Collections.singletonMap(DATA1_TABLE_ID, 3L),
+                        indexes,
+                        routes);
+        assertThat(cluster.getTablePath(99L)).isEmpty();
+        assertThat(cluster.getBucketLocationsByPath()).isEmpty();
+        assertThat(cluster.getIndexBucketLocationsById().get(99L))
+                .containsExactly(routes.get(99L).get(0));
+        assertThatThrownBy(() -> cluster.getIndexBucketLocationsById().get(99L).clear())
+                .isInstanceOf(UnsupportedOperationException.class);
+        assertThatThrownBy(() -> cluster.getIndexMetadataById().clear())
+                .isInstanceOf(UnsupportedOperationException.class);
+        TableBucket bucket = new TableBucket(99L, 0);
+        Cluster invalid =
+                cluster.invalidPhysicalTableBucketAndPartitionMeta(
+                        Collections.singleton(DATA1_PHYSICAL_TABLE_PATH));
+        assertThat(invalid.leaderFor(bucket)).isEqualTo(1);
+        Cluster cleared = cluster;
+        for (long id : indexes.keySet()) {
+            cleared = cleared.invalidIndexBucketMeta(id);
+        }
+        assertThat(cleared.leaderFor(bucket)).isNull();
+        assertThat(cleared.getIndexMetadata(DATA1_TABLE_ID, "idx99")).contains(indexes.get(99L));
+        assertThat(cluster.leaderFor(bucket)).isEqualTo(1);
+        assertThat(cleared.getIndexBucketLocationsById()).isEmpty();
+        assertThat(cleared.getIndexMetadataById()).isEqualTo(indexes);
+        assertThat(cleared.getTableId(DATA1_TABLE_PATH)).contains(DATA1_TABLE_ID);
+        assertThat(cleared.getBucketCount(owner)).hasValue(5);
+        assertThat(cleared.getBucketCountEpoch(DATA1_TABLE_ID)).hasValue(3);
     }
 
     @Test

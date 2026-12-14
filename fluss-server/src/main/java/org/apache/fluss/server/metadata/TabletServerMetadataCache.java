@@ -170,14 +170,52 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                 return Optional.empty();
             }
             Map<Integer, BucketMetadata> buckets = snapshot.getBucketMetadataForTable(tableId);
-            List<BucketMetadata> bucketMetadataList =
+            List<BucketMetadata> mainTableBuckets =
                     tableInfo.isPartitioned()
                             ? new ArrayList<>(buckets.values())
                             : getCompleteBucketMetadata(buckets, tableInfo.getNumBuckets());
-            if (bucketMetadataList == null) {
+            if (mainTableBuckets == null) {
                 return Optional.empty();
             }
-            return Optional.of(new TableMetadata(tableInfo, bucketMetadataList));
+            if (tableInfo.getSchema().getIndexes().isEmpty()) {
+                return Optional.of(new TableMetadata(tableInfo, mainTableBuckets));
+            }
+            Map<String, Long> indexIdsByName = new HashMap<>();
+            for (Map.Entry<Long, ServerMetadataSnapshot.IndexMetadataEntry> entry :
+                    snapshot.getIndexes().entrySet()) {
+                ServerMetadataSnapshot.IndexMetadataEntry index = entry.getValue();
+                if (index.getMainTableId() == tableId && index.getIndexName() != null) {
+                    if (indexIdsByName.put(index.getIndexName(), entry.getKey()) != null) {
+                        return Optional.empty();
+                    }
+                }
+            }
+            List<TableMetadata.IndexMetadata> indexes = new ArrayList<>();
+            for (Schema.Index index : tableInfo.getSchema().getIndexes()) {
+                Long indexTableId = indexIdsByName.get(index.getIndexName());
+                if (indexTableId == null) {
+                    return Optional.empty();
+                }
+                Integer bucketCount = snapshot.getIndexes().get(indexTableId).getBucketCount();
+                if (bucketCount == null || bucketCount <= 0) {
+                    return Optional.empty();
+                }
+                List<BucketMetadata> bucketMetadataList =
+                        getCompleteBucketMetadata(
+                                snapshot.getBucketMetadataForTable(indexTableId), bucketCount);
+                if (bucketMetadataList == null) {
+                    return Optional.empty();
+                }
+                indexes.add(
+                        new TableMetadata.IndexMetadata(
+                                indexTableId,
+                                index.getIndexName(),
+                                bucketCount,
+                                bucketMetadataList,
+                                false));
+            }
+            return Optional.of(
+                    new TableMetadata(tableInfo, mainTableBuckets, false, null, indexes));
         } catch (Exception e) {
             // If table doesn't exist in ZK but exists in cache, return empty
             // This maintains backward compatibility while fixing the semantic issue
@@ -572,10 +610,12 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                     boolean tableIdChanged = previousId != null && previousId != tableId;
                     Map<Long, ServerMetadataSnapshot.IndexMetadataEntry> indexes =
                             currentSnapshot.getIndexes();
+                    if (tableIdChanged || !tableMetadata.getIndexMetadataList().isEmpty()) {
+                        indexes = new HashMap<>(indexes);
+                    }
                     Map<Long, PartitionTombstone> partitionTombstones =
                             currentSnapshot.getPartitionTombstones();
                     if (tableIdChanged) {
-                        indexes = new HashMap<>(indexes);
                         retireIndexes(previousId, indexes, bucketMetadataMapForTables);
                         retireTableId(previousId);
                         tableProperties.remove(previousId);
@@ -593,6 +633,7 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                     }
                     bucketMetadataMapForTables.put(
                             tableId, Collections.unmodifiableMap(tableBucketMetadata));
+                    applyIndexMetadataUpdates(tableMetadata, indexes, bucketMetadataMapForTables);
 
                     // Copy other existing data
                     Map<PhysicalTablePath, Long> partitionIdByPath =

@@ -713,20 +713,23 @@ public class ServerRpcMessageUtils {
                 .setTableName(tablePath.getTableName());
         pbTableMetadata.addAllBucketMetadatas(
                 toPbBucketMetadata(tableMetadata.getBucketMetadataList()));
-        if (internal) {
-            for (TableMetadata.IndexMetadata index : tableMetadata.getIndexMetadataList()) {
-                PbIndexMetadata pbIndexMetadata =
-                        pbTableMetadata.addIndexMetadata().setIndexTableId(index.getIndexTableId());
-                if (index.getIndexName() != null) {
-                    pbIndexMetadata.setIndexName(index.getIndexName());
-                }
-                if (index.getBucketCount() != null) {
-                    pbIndexMetadata.setBucketCount(index.getBucketCount());
-                }
-                pbIndexMetadata
-                        .setDeleted(index.isDeleted())
-                        .addAllBucketMetadatas(toPbBucketMetadata(index.getBucketMetadataList()));
+        for (TableMetadata.IndexMetadata index : tableMetadata.getIndexMetadataList()) {
+            if (!internal && index.isDeleted()) {
+                continue;
             }
+            PbIndexMetadata pbIndexMetadata =
+                    pbTableMetadata.addIndexMetadata().setIndexTableId(index.getIndexTableId());
+            if (index.getIndexName() != null) {
+                pbIndexMetadata.setIndexName(index.getIndexName());
+            }
+            if (index.getBucketCount() != null) {
+                pbIndexMetadata.setBucketCount(index.getBucketCount());
+            }
+            if (internal) {
+                pbIndexMetadata.setDeleted(index.isDeleted());
+            }
+            pbIndexMetadata.addAllBucketMetadatas(
+                    toPbBucketMetadata(index.getBucketMetadataList()));
         }
         if (tableMetadata.isDeleted() && tableInfo.getTableId() != TableMetadata.DELETED_TABLE_ID) {
             pbTableMetadata.setDeleted(true);
