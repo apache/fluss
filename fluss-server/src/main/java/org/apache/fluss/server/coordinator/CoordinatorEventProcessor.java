@@ -1653,13 +1653,8 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                 if (notifyLeaderAndIsrResultForBucket.getError().error()
                                 == Errors.INVALID_UPDATE_VERSION_EXCEPTION
                         && sent != null
-                        && current != null
-                        && current.leader() != LeaderAndIsr.NO_LEADER
-                        && sent.getBucketEpoch() < current.bucketEpoch()
-                        && !coordinatorContext.isBulkLoadPublicationPending(tableBucket)) {
-                    // The rejected request predates the current LeaderAndIsr, so resend that.
-                    sendCurrentLeaderAndIsrRequest(
-                            tableBucket, coordinatorContext.getAssignment(tableBucket), current);
+                        && !coordinatorContext.isBulkLoadPublicationPending(tableBucket)
+                        && resendNewerPersistedLeaderAndIsr(tableBucket, sent)) {
                     continue;
                 }
                 offlineReplicas.add(new TableBucketReplica(tableBucket, serverId));
@@ -1685,6 +1680,29 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                     notifyLeaderAndIsrResponseReceivedEvent.getRequestContext(
                             notifyLeaderAndIsrResultForBucket.getTableBucket()));
         }
+    }
+
+    /**
+     * Resends the LeaderAndIsr persisted in ZooKeeper if it is newer than the rejected request. The
+     * cached one may carry a bucket epoch whose ZooKeeper write failed.
+     */
+    private boolean resendNewerPersistedLeaderAndIsr(
+            TableBucket tableBucket, NotifyLeaderAndIsrRequestContext rejected) {
+        LeaderAndIsr persisted;
+        try {
+            persisted = zooKeeperClient.getLeaderAndIsr(tableBucket).orElse(null);
+        } catch (Exception e) {
+            LOG.warn("Failed to read LeaderAndIsr for {}.", tableBucket, e);
+            return false;
+        }
+        if (persisted == null
+                || persisted.leader() == LeaderAndIsr.NO_LEADER
+                || rejected.getBucketEpoch() >= persisted.bucketEpoch()) {
+            return false;
+        }
+        sendCurrentLeaderAndIsrRequest(
+                tableBucket, coordinatorContext.getAssignment(tableBucket), persisted);
+        return true;
     }
 
     private void onReplicaBecomeOffline(Set<TableBucketReplica> offlineReplicas) {
