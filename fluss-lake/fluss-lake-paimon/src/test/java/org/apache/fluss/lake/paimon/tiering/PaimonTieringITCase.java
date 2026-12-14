@@ -45,7 +45,10 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.ArrowBatchData;
 import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.Decimal;
+import org.apache.fluss.row.GenericArray;
+import org.apache.fluss.row.GenericMap;
 import org.apache.fluss.row.GenericRow;
+import org.apache.fluss.row.InternalArray;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.TimestampLtz;
 import org.apache.fluss.row.TimestampNtz;
@@ -261,6 +264,55 @@ class PaimonTieringITCase extends FlinkPaimonTieringTestBase {
             checkDataInPaimonLegacyAppendOnlyTable(t, flussRows, 0);
         } finally {
             jobClient.cancel().get();
+        }
+    }
+
+    @Test
+    void testTieringForNestedVariant() throws Exception {
+        TablePath path = tableNames.tablePath(DEFAULT_DB, "nested_variant");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column(
+                                "items",
+                                DataTypes.MAP(
+                                        DataTypes.INT(), DataTypes.ARRAY(DataTypes.VARIANT())))
+                        .build();
+        long tableId =
+                createTable(
+                        path,
+                        TableDescriptor.builder()
+                                .schema(schema)
+                                .distributedBy(1)
+                                .property(ConfigOptions.TABLE_LOG_FORMAT, LogFormat.ARROW)
+                                .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
+                                .property(
+                                        ConfigOptions.TABLE_DATALAKE_FRESHNESS,
+                                        Duration.ofMillis(500))
+                                .build());
+        Variant value = Variant.fromJson("{\"x\":1}");
+        GenericArray items = new GenericArray(new Object[] {value, null, Variant.ofNull()});
+        writeRows(
+                path,
+                Collections.singletonList(
+                        row(1, new GenericMap(Collections.singletonMap(7, items)))),
+                true);
+
+        JobClient job = buildTieringJob(execEnv);
+        try {
+            assertReplicaStatus(new TableBucket(tableId, 0), 1);
+            try (CloseableIterator<org.apache.paimon.data.InternalRow> rows =
+                    getPaimonRowCloseableIterator(path)) {
+                InternalArray values =
+                        new PaimonRowAsFlussRow(rows.next()).getMap(1).valueArray().getArray(0);
+                assertThat(values.getVariant(0)).isEqualTo(value);
+                assertThat(values.isNullAt(1)).isTrue();
+                assertThat(values.isNullAt(2)).isFalse();
+                assertThat(values.getVariant(2)).isEqualTo(Variant.ofNull());
+                assertThat(rows.hasNext()).isFalse();
+            }
+        } finally {
+            job.cancel().get();
         }
     }
 
