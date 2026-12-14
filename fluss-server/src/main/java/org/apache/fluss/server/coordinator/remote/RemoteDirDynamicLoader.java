@@ -120,8 +120,13 @@ public class RemoteDirDynamicLoader implements ServerReconfigurable, AutoCloseab
             case ROUND_ROBIN:
                 return new RoundRobinRemoteDirSelector(remoteDataDir, remoteDataDirs);
             case WEIGHTED_ROUND_ROBIN:
-                return new WeightedRoundRobinRemoteDirSelector(
-                        remoteDataDir, remoteDataDirs, weights);
+                try {
+                    return new WeightedRoundRobinRemoteDirSelector(
+                            remoteDataDir, remoteDataDirs, weights);
+                } catch (IllegalArgumentException e) {
+                    // ZooKeeper config replay can continue after a validation failure.
+                    throw new ConfigException(e.getMessage(), e);
+                }
             default:
                 throw new IllegalArgumentException(
                         "Unsupported remote data directory select strategy: " + strategy);

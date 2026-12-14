@@ -17,8 +17,6 @@
 
 package org.apache.fluss.server.coordinator.remote;
 
-import org.apache.fluss.exception.ConfigException;
-
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -62,13 +60,13 @@ class WeightedRoundRobinRemoteDirSelectorTest {
                         () ->
                                 new WeightedRoundRobinRemoteDirSelector(
                                         DEFAULT_DIR, dirs, Arrays.asList(-1, 2)))
-                .isInstanceOf(ConfigException.class)
+                .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("non-negative");
         assertThatThrownBy(
                         () ->
                                 new WeightedRoundRobinRemoteDirSelector(
                                         DEFAULT_DIR, dirs, Arrays.asList(0, 0)))
-                .isInstanceOf(ConfigException.class)
+                .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("positive");
     }
 

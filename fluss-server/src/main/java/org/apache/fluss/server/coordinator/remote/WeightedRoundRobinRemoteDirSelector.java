@@ -17,8 +17,6 @@
 
 package org.apache.fluss.server.coordinator.remote;
 
-import org.apache.fluss.exception.ConfigException;
-
 import java.util.Collections;
 import java.util.List;
 
@@ -74,14 +72,12 @@ public class WeightedRoundRobinRemoteDirSelector implements RemoteDirSelector {
         long sum = 0;
         for (int i = 0; i < weights.size(); i++) {
             this.weights[i] = weights.get(i);
-            if (this.weights[i] < 0) {
-                throw new ConfigException("Remote directory weights must be non-negative.");
-            }
+            checkArgument(this.weights[i] >= 0, "Remote directory weights must be non-negative.");
             sum += this.weights[i];
         }
-        if (!weights.isEmpty() && sum == 0) {
-            throw new ConfigException("At least one remote directory weight must be positive.");
-        }
+        checkArgument(
+                weights.isEmpty() || sum > 0,
+                "At least one remote directory weight must be positive.");
         this.totalWeight = sum;
 
         // Initialize current weights to 0
