@@ -32,6 +32,8 @@ import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -132,8 +134,9 @@ class RowMergerCreateTest {
         assertThat(merger).isInstanceOf(FirstRowRowMerger.class);
     }
 
-    @Test
-    void testCreateVersionedRowMerger() {
+    @ParameterizedTest
+    @CsvSource({", true", "true, true", "false, false"})
+    void testCreateVersionedRowMerger(String configuredValue, boolean updateOnEqual) {
         Schema schema =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
@@ -145,12 +148,23 @@ class RowMergerCreateTest {
         Configuration conf = new Configuration();
         conf.setString(ConfigOptions.TABLE_MERGE_ENGINE.key(), MergeEngineType.VERSIONED.name());
         conf.setString(ConfigOptions.TABLE_MERGE_ENGINE_VERSION_COLUMN.key(), "version");
+        if (configuredValue != null) {
+            conf.setString(
+                    ConfigOptions.TABLE_MERGE_ENGINE_VERSION_UPDATE_ON_EQUAL.key(),
+                    configuredValue);
+        }
         TableConfig tableConfig = new TableConfig(conf);
 
         RowMerger merger =
                 RowMerger.create(tableConfig, KvFormat.COMPACTED, createSchemaGetter(schema));
 
         assertThat(merger).isInstanceOf(VersionedRowMerger.class);
+        merger.configureTargetColumns(null, SCHEMA_ID, schema);
+        BinaryValue oldValue =
+                toBinaryValue(compactedRow(schema.getRowType(), new Object[] {1, 10L, "old"}));
+        BinaryValue newValue =
+                toBinaryValue(compactedRow(schema.getRowType(), new Object[] {1, 10L, "new"}));
+        assertThat(merger.merge(oldValue, newValue)).isSameAs(updateOnEqual ? newValue : oldValue);
     }
 
     @Test

@@ -214,6 +214,11 @@ public class TableConfig {
         return config.getOptional(ConfigOptions.TABLE_MERGE_ENGINE_VERSION_COLUMN);
     }
 
+    /** Returns whether the versioned merge engine replaces the existing row on equal versions. */
+    public boolean isMergeEngineVersionUpdateOnEqual() {
+        return config.get(ConfigOptions.TABLE_MERGE_ENGINE_VERSION_UPDATE_ON_EQUAL);
+    }
+
     /** Gets the delete behavior of the table. */
     public Optional<DeleteBehavior> getDeleteBehavior() {
         return config.getOptional(ConfigOptions.TABLE_DELETE_BEHAVIOR);
