@@ -33,9 +33,12 @@ binary.
 | Non-partitioned and partitioned Primary Key Table reads | Supported, using bucket snapshots |
 | Lakehouse table reads | Not supported; metadata remains available |
 | Writes, DDL, lookup and Union Read | Not supported |
+| Top-level column projection | Supported for Log and Primary Key scans through the Fluss Client API |
 | Predicate capture and transport | Supported for Trino column domains; filters remain evaluated by Trino |
-| Partition pruning | Supported for single-value equality constraints on STRING, BOOLEAN, TINYINT, SMALLINT, INTEGER, BIGINT and DATE partition columns |
-| Row filtering, aggregation, limit, range/IN partition pruning, bucket pruning and PK lookup pushdown | Not implemented |
+| Partition pruning | Equality, IN and ranges on STRING, BOOLEAN, TINYINT, SMALLINT, INTEGER, BIGINT and DATE partition columns |
+| Bucket pruning | Equality and finite IN on complete bucket keys for supported layouts |
+| Arrow Log batch pruning | Equality, IN and ranges on supported statistics columns |
+| Row filtering, aggregation, limit and PK lookup pushdown | Not implemented |
 | Task retries / fault-tolerant execution | Not supported |
 | SASL authentication on JDK 25 | Not supported; configuration properties are retained |
 
@@ -49,12 +52,32 @@ For partitioned tables, single-value equality constraints on STRING, BOOLEAN,
 TINYINT, SMALLINT, INTEGER, BIGINT and DATE partition columns are used to
 restrict bucket discovery through Fluss's partition-aware Admin API. Multiple
 partition keys can be constrained independently, including partial partition
-specifications.
+specifications. The connector evaluates exact IN and range domains against
+the returned partition values before planning buckets and offsets.
 Unsupported predicates and partition types conservatively fall back to scanning
 all relevant buckets. The connector does not enforce row-level predicates, so
 all remaining filters continue to be evaluated by Trino.
 Contradictory constraints produce no splits without additional Fluss metadata
 requests during split planning.
+
+Bucket pruning applies to both Log and Primary Key tables with explicit or
+default bucket keys. Supported bucket-key types are STRING, BYTES, BOOLEAN,
+TINYINT, SMALLINT, INTEGER, BIGINT and DATE. All bucket-key columns must be
+constrained by non-null equality or finite IN predicates with at most 256
+complete key combinations. Ranges and larger or unsupported key sets fall back
+to scanning all candidate buckets. Fluss's key encoders and bucketing functions
+determine the selected buckets using each physical partition's bucket count. Partition
+pruning and bucket pruning can be combined. Default primary-key bucketing does
+not require equality predicates on partition columns.
+
+A lake format configured before lake storage is enabled still determines the
+encoding and bucketing strategy. Bucket pruning is disabled for all tables
+configured with the Hudi lake format, even when lake storage is not enabled.
+These tables scan all candidate buckets after any applicable partition pruning.
+
+Partitions explicitly reported as missing during offset discovery are skipped.
+Other metadata and offset errors fail the query. Concurrent deletion may also
+cause readers to fail.
 
 Trino-visible database and table names are normalized to lowercase. When multiple
 Fluss names differ only by case, resolving the ambiguous name fails rather than
@@ -179,6 +202,17 @@ connector supports executing `CREATE TABLE`.
 ## Read semantics
 
 ### Log Tables
+
+Arrow Log reads can skip record batches using min/max statistics. 
+Configure `table.statistics.columns` before writing to collect statistics 
+for filter columns. The connector uses the same scalar types as
+partition pruning, and Trino evaluates the original SQL predicate on the
+remaining rows.
+
+Set `fluss.domain_compaction_threshold` to a positive integer to control when
+Trino simplifies a column domain for Arrow batch pruning (default 256). This
+setting can widen a domain, so additional batches may be read. Partition and
+bucket selection continue to use the original domains.
 
 For non-partitioned tables, planning performs two sequential bulk Admin API
 lookups: earliest offsets, then latest offsets, each covering the selected

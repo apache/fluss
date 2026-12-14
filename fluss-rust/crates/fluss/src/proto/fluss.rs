@@ -320,12 +320,15 @@ pub struct DescribeClusterRequest {}
 pub struct DescribeClusterResponse {
     #[prost(message, optional, tag = "1")]
     pub coordinator_server: ::core::option::Option<PbServerNode>,
-    /// Live tablet servers with addresses, racks and server tags.
+    /// Live tablet servers with addresses, racks, server tags and software versions.
     #[prost(message, repeated, tag = "2")]
     pub tablet_servers: ::prost::alloc::vec::Vec<PbServerNode>,
     /// Also includes offline servers with assigned replicas. Missing loads are not zero counts.
     #[prost(message, repeated, tag = "3")]
     pub tablet_server_loads: ::prost::alloc::vec::Vec<PbTabletServerLoad>,
+    /// Live standby coordinators, excluding the active coordinator_server. Fluss versions >= 1.1.
+    #[prost(message, repeated, tag = "4")]
+    pub coordinator_standbys: ::prost::alloc::vec::Vec<PbServerNode>,
 }
 /// produce log request and response
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -417,6 +420,12 @@ pub struct PrefixLookupRequest {
     pub table_id: i64,
     #[prost(message, repeated, tag = "2")]
     pub buckets_req: ::prost::alloc::vec::Vec<PbPrefixLookupReqForBucket>,
+    /// Per-prefix positive candidate limit (v2). An absent limit means unbounded.
+    /// If any prefix in a bucket batch exceeds the limit, the entire bucket batch
+    /// returns LOOKUP_LIMIT_EXCEEDED with no partial results. Other buckets are
+    /// handled independently.
+    #[prost(int32, optional, tag = "3")]
+    pub max_candidates: ::core::option::Option<i32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PrefixLookupResponse {
@@ -606,21 +615,24 @@ pub struct FindConsumerGroupOwnerResponse {
     pub owner: PbServerNode,
 }
 /// Commit consumer offsets request and response.
+/// Concurrent commits for the same group may be appended in any order.
+/// Offset values may decrease for intentional consumption resets.
+/// Within one request, the last entry for each bucket supplies its offset and metadata.
+/// If that entry exceeds the metadata limit, the bucket returns a size error and is not updated.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CommitConsumerOffsetsRequest {
     #[prost(string, required, tag = "1")]
     pub group_id: ::prost::alloc::string::String,
-    /// An empty list, or tables containing no buckets, is a valid no-op and produces an empty
-    /// successful response.
+    /// Once the group and ownership are validated, a request with no buckets succeeds.
     #[prost(message, repeated, tag = "2")]
     pub tables: ::prost::alloc::vec::Vec<PbCommitConsumerOffsetsRequestTable>,
 }
-/// Request-level failures, such as authentication, authorization, malformed requests, or an
-/// unexpected server failure, are returned through the RPC ErrorResponse envelope. Logical commit
-/// failures, including group validation, ownership, and bucket write failures, are reported in each
-/// PbCommitConsumerOffsetsResponseBucket.
+/// Group validation, owner availability, authorization, and malformed requests (including
+/// negative offsets) use the RPC ErrorResponse envelope. Metadata-size and write failures are
+/// reported per bucket.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CommitConsumerOffsetsResponse {
+    /// One result per distinct bucket in the request.
     #[prost(message, repeated, tag = "1")]
     pub tables: ::prost::alloc::vec::Vec<PbCommitConsumerOffsetsResponseTable>,
 }
@@ -645,7 +657,7 @@ pub struct GetConsumerOffsetsResponse {
     #[prost(message, repeated, tag = "1")]
     pub tables: ::prost::alloc::vec::Vec<PbGetConsumerOffsetsResponseTable>,
 }
-/// Delete consumer offsets request and response.
+/// Delete committed offsets for selected buckets. Requires Group WRITE; no source-table permission.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DeleteConsumerOffsetsRequest {
     #[prost(string, required, tag = "1")]
@@ -663,9 +675,10 @@ pub struct DeleteConsumerOffsetsResponse {
     #[prost(message, repeated, tag = "1")]
     pub tables: ::prost::alloc::vec::Vec<PbDeleteConsumerOffsetsResponseTable>,
 }
-/// Lists consumer groups currently owned by the tablet server receiving this request. This is not
-/// a cluster-wide listing; callers that need a cluster-wide view must query every tablet server and
-/// merge the responses.
+/// Lists consumer groups currently owned by the tablet server receiving this request. Cluster
+/// DESCRIBE grants visibility to all locally owned groups; otherwise only groups with Group
+/// DESCRIBE are returned. This is not a cluster-wide listing; callers that need a cluster-wide
+/// view must query every tablet server and merge the responses.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ListConsumerGroupsRequest {}
 /// All failures are returned through the RPC ErrorResponse envelope.
@@ -674,7 +687,8 @@ pub struct ListConsumerGroupsResponse {
     #[prost(message, repeated, tag = "1")]
     pub groups: ::prost::alloc::vec::Vec<PbListedGroup>,
 }
-/// Delete consumer groups request and response.
+/// Deletes consumer-group metadata and all committed offsets. A later offset commit may
+/// recreate a deleted group. No source-table permission is required.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct DeleteConsumerGroupsRequest {
     /// An empty list is a valid no-op and produces an empty successful response.
@@ -697,6 +711,9 @@ pub struct CommitKvSnapshotRequest {
     pub coordinator_epoch: i32,
     #[prost(int32, required, tag = "3")]
     pub bucket_leader_epoch: i32,
+    /// The recovery snapshot this commit expects to replace (CAS precondition).
+    #[prost(int64, optional, tag = "4")]
+    pub previous_recovery_snapshot_id: ::core::option::Option<i64>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CommitKvSnapshotResponse {}
@@ -833,6 +850,10 @@ pub struct ListPartitionInfosRequest {
     pub partial_partition_spec: ::core::option::Option<PbPartitionSpec>,
     #[prost(bool, optional, tag = "3")]
     pub include_system_partitions: ::core::option::Option<bool>,
+    /// Filters regular partitions by schema field ID. Cannot be combined with partial_partition_spec.
+    /// System partitions are included independently of the predicate when requested.
+    #[prost(message, optional, tag = "4")]
+    pub partition_predicate: ::core::option::Option<PbPredicate>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListPartitionInfosResponse {
@@ -1195,6 +1216,10 @@ pub struct ListRebalanceProgressResponse {
     pub rebalance_status: ::core::option::Option<i32>,
     #[prost(message, repeated, tag = "3")]
     pub table_progress: ::prost::alloc::vec::Vec<PbRebalanceProgressForTable>,
+    #[prost(int64, optional, tag = "4")]
+    pub started_at_ms: ::core::option::Option<i64>,
+    #[prost(int64, optional, tag = "5")]
+    pub completed_at_ms: ::core::option::Option<i64>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CancelRebalanceRequest {
@@ -1258,6 +1283,147 @@ pub struct GetClusterHealthResponse {
     #[prost(int32, required, tag = "5")]
     pub status: i32,
 }
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PbBulkLoadHandle {
+    #[prost(int64, required, tag = "1")]
+    pub table_id: i64,
+    #[prost(string, required, tag = "2")]
+    pub bulk_load_id: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PbBulkLoadStatus {
+    #[prost(message, required, tag = "1")]
+    pub handle: PbBulkLoadHandle,
+    /// 0 = RUNNING, 1 = COMMITTED, 2 = ABORTED.
+    #[prost(int32, required, tag = "2")]
+    pub state: i32,
+    #[prost(int64, required, tag = "3")]
+    pub created_time: i64,
+    #[prost(int64, optional, tag = "4")]
+    pub finished_time: ::core::option::Option<i64>,
+    #[prost(string, optional, tag = "5")]
+    pub abort_message: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PbBulkLoadTargetInfo {
+    #[prost(int64, optional, tag = "1")]
+    pub partition_id: ::core::option::Option<i64>,
+    #[prost(string, optional, tag = "2")]
+    pub partition_name: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(int32, required, tag = "3")]
+    pub bucket_count: i32,
+    #[prost(string, required, tag = "4")]
+    pub remote_data_dir: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct BeginBulkLoadRequest {
+    #[prost(message, required, tag = "1")]
+    pub table_path: PbTablePath,
+    #[prost(string, repeated, tag = "2")]
+    pub partition_names: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "3")]
+    pub bulk_load_id: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BeginBulkLoadResponse {
+    #[prost(message, required, tag = "1")]
+    pub status: PbBulkLoadStatus,
+    #[prost(message, required, tag = "2")]
+    pub table_info: PbTableInfo,
+    #[prost(message, repeated, tag = "3")]
+    pub targets: ::prost::alloc::vec::Vec<PbBulkLoadTargetInfo>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AllocateBulkLoadBucketSnapshotRequest {
+    #[prost(message, required, tag = "1")]
+    pub handle: PbBulkLoadHandle,
+    #[prost(int64, optional, tag = "2")]
+    pub partition_id: ::core::option::Option<i64>,
+    #[prost(int32, required, tag = "3")]
+    pub bucket_id: i32,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AllocateBulkLoadBucketSnapshotResponse {
+    #[prost(int64, required, tag = "1")]
+    pub snapshot_id: i64,
+    /// 0 = ALLOCATED, 1 = COMMITTED.
+    #[prost(int32, required, tag = "2")]
+    pub state: i32,
+    #[prost(int64, required, tag = "3")]
+    pub log_offset: i64,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CommitBulkLoadBucketSnapshotRequest {
+    #[prost(message, required, tag = "1")]
+    pub handle: PbBulkLoadHandle,
+    #[prost(int64, optional, tag = "2")]
+    pub partition_id: ::core::option::Option<i64>,
+    #[prost(int32, required, tag = "3")]
+    pub bucket_id: i32,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CommitBulkLoadBucketSnapshotResponse {}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CommitBulkLoadRequest {
+    #[prost(message, required, tag = "1")]
+    pub handle: PbBulkLoadHandle,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CommitBulkLoadResponse {
+    #[prost(message, required, tag = "1")]
+    pub status: PbBulkLoadStatus,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AbortBulkLoadRequest {
+    #[prost(message, required, tag = "1")]
+    pub handle: PbBulkLoadHandle,
+    #[prost(string, optional, tag = "2")]
+    pub abort_message: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AbortBulkLoadResponse {
+    #[prost(message, required, tag = "1")]
+    pub status: PbBulkLoadStatus,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct GetBulkLoadInfoRequest {
+    #[prost(message, required, tag = "1")]
+    pub handle: PbBulkLoadHandle,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PbBulkLoadTargetProgress {
+    #[prost(int64, optional, tag = "1")]
+    pub partition_id: ::core::option::Option<i64>,
+    #[prost(int32, required, tag = "2")]
+    pub bucket_count: i32,
+    #[prost(int64, required, tag = "3")]
+    pub allocated_bucket_count: i64,
+    #[prost(int64, required, tag = "4")]
+    pub committed_bucket_count: i64,
+    #[prost(bool, required, tag = "5")]
+    pub withdrawn: bool,
+    #[prost(string, optional, tag = "6")]
+    pub partition_name: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetBulkLoadInfoResponse {
+    #[prost(message, required, tag = "1")]
+    pub status: PbBulkLoadStatus,
+    #[prost(message, repeated, tag = "2")]
+    pub targets: ::prost::alloc::vec::Vec<PbBulkLoadTargetProgress>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ListInProgressBulkLoadsRequest {
+    #[prost(message, required, tag = "1")]
+    pub table_path: PbTablePath,
+    #[prost(string, repeated, tag = "2")]
+    pub partition_names: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListInProgressBulkLoadsResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub transactions: ::prost::alloc::vec::Vec<PbBulkLoadStatus>,
+}
 /// --------------- Inner classes ----------------
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PbTabletServerLoad {
@@ -1319,6 +1485,9 @@ pub struct PbServerNode {
     pub rack: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(int32, optional, tag = "6")]
     pub server_tag: ::core::option::Option<i32>,
+    /// Reported only for live tablet servers in DescribeClusterResponse.
+    #[prost(string, optional, tag = "7")]
+    pub software_version: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PbTableMetadata {
@@ -1344,6 +1513,19 @@ pub struct PbTableMetadata {
     /// A table-level, monotonically increasing version for bucket.num changes.
     #[prost(int64, optional, tag = "9")]
     pub bucket_count_epoch: ::core::option::Option<i64>,
+    /// The table's default bucket count, independent of bucket location availability.
+    /// When present, bucket_count_epoch is also present, including epoch zero.
+    #[prost(int32, optional, tag = "10")]
+    pub bucket_count: ::core::option::Option<i32>,
+    /// UPDATE_METADATA v1: a deletion applies only to the table instance identified by table_id.
+    /// Version 0 uses a sentinel table_id or table_path instead.
+    #[prost(bool, optional, tag = "11")]
+    pub deleted: ::core::option::Option<bool>,
+    /// Internal deleted-partition baseline; serialized empty bitmap differs from absent.
+    #[prost(bytes = "vec", optional, tag = "12")]
+    pub deleted_partition_ids_bitmap: ::core::option::Option<
+        ::prost::alloc::vec::Vec<u8>,
+    >,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PbPartitionMetadata {
@@ -1447,6 +1629,17 @@ pub struct PbFetchLogReqForTable {
     pub filter_predicate: ::core::option::Option<PbPredicate>,
     #[prost(int32, optional, tag = "6")]
     pub filter_schema_id: ::core::option::Option<i32>,
+    /// FetchLog v1+: optional hints for top-level fields of projected VARIANT columns.
+    /// The column index refers to the table schema, not the projected row.
+    #[prost(message, repeated, tag = "7")]
+    pub variant_field_projections: ::prost::alloc::vec::Vec<PbVariantFieldProjection>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PbVariantFieldProjection {
+    #[prost(int32, optional, tag = "1")]
+    pub column_index: ::core::option::Option<i32>,
+    #[prost(string, repeated, tag = "2")]
+    pub field_names: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PbFetchLogReqForBucket {
@@ -2125,12 +2318,14 @@ pub struct PbCommitConsumerOffsetsRequestTable {
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PbCommitConsumerOffsetsRequestBucket {
+    /// Omit for non-partitioned tables; -1 is reserved for internal offset storage and must not be sent.
     #[prost(int64, optional, tag = "1")]
     pub partition_id: ::core::option::Option<i64>,
     #[prost(int32, required, tag = "2")]
     pub bucket_id: i32,
     #[prost(int64, required, tag = "3")]
     pub offset: i64,
+    /// Omitted metadata is stored as null. An explicit empty string is preserved.
     #[prost(string, optional, tag = "4")]
     pub metadata: ::core::option::Option<::prost::alloc::string::String>,
 }
@@ -2340,4 +2535,79 @@ pub struct PbLiteralValue {
     /// Serialized decimal (non-compact mode)
     #[prost(bytes = "vec", optional, tag = "13")]
     pub decimal_bytes: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+}
+/// * Frozen source boundaries shared by Java and native engine adapters.
+/// Version 1 describes bounded reads. Engines own task transport and scheduling.
+/// New optional fields must not alter read semantics for an older reader.
+/// Incompatible semantics require a new version; unknown versions/kinds fail.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PbUnionReadContext {
+    #[prost(int32, optional, tag = "1")]
+    pub version: ::core::option::Option<i32>,
+    #[prost(string, optional, tag = "2")]
+    pub database_name: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "3")]
+    pub table_name: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(int64, optional, tag = "4")]
+    pub table_id: ::core::option::Option<i64>,
+    #[prost(int32, optional, tag = "5")]
+    pub schema_id: ::core::option::Option<i32>,
+    #[prost(int32, optional, tag = "6")]
+    pub table_bucket_count: ::core::option::Option<i32>,
+    #[prost(string, repeated, tag = "7")]
+    pub bucket_keys: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, repeated, tag = "8")]
+    pub partition_keys: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "9")]
+    pub merge_engine: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(message, optional, tag = "10")]
+    pub lake: ::core::option::Option<PbUnionReadLake>,
+    /// Exact input scope, not a conservative pushdown hint. Absent means all partitions.
+    #[prost(message, optional, tag = "11")]
+    pub partition_scope: ::core::option::Option<PbPredicate>,
+    #[prost(message, repeated, tag = "12")]
+    pub log_ranges: ::prost::alloc::vec::Vec<PbUnionReadLogRange>,
+    /// 0: complete captured partitions; 1: one selected bucket, including its lake baseline.
+    /// 2: lake snapshot only; no Fluss log ranges are captured.
+    #[prost(int32, optional, tag = "13")]
+    pub coverage: ::core::option::Option<i32>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PbUnionReadLake {
+    #[prost(string, optional, tag = "1")]
+    pub format: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "2")]
+    pub database_name: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "3")]
+    pub table_name: ::core::option::Option<::prost::alloc::string::String>,
+    /// Absent: lake is enabled but no readable snapshot was captured. Zero is a valid ID.
+    #[prost(int64, optional, tag = "4")]
+    pub snapshot_id: ::core::option::Option<i64>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PbUnionReadLogRange {
+    /// Absent for an unpartitioned table. Values follow context.partition_keys order.
+    #[prost(int64, optional, tag = "1")]
+    pub partition_id: ::core::option::Option<i64>,
+    #[prost(string, repeated, tag = "2")]
+    pub partition_values: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(int32, optional, tag = "3")]
+    pub bucket_id: ::core::option::Option<i32>,
+    #[prost(int32, optional, tag = "4")]
+    pub bucket_count: ::core::option::Option<i32>,
+    /// 0: no baseline; 1: lake snapshot; 2: persisted KV snapshot.
+    /// For either snapshot kind, start_offset is its matching log seam.
+    #[prost(int32, optional, tag = "5")]
+    pub baseline: ::core::option::Option<i32>,
+    /// Concrete half-open range; no EARLIEST/LATEST sentinels.
+    #[prost(int64, optional, tag = "6")]
+    pub start_offset: ::core::option::Option<i64>,
+    #[prost(int64, optional, tag = "7")]
+    pub stop_offset: ::core::option::Option<i64>,
+    /// Observed retention lower bound, not a lease.
+    #[prost(int64, optional, tag = "8")]
+    pub earliest_offset: ::core::option::Option<i64>,
+    /// Required for baseline kind 2; absent for other kinds. Scoped to this bucket.
+    #[prost(int64, optional, tag = "9")]
+    pub kv_snapshot_id: ::core::option::Option<i64>,
 }

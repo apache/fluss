@@ -23,22 +23,37 @@ use crate::metadata::{SchemaInfo, TableInfo, TablePath};
 use std::sync::Arc;
 
 pub const EARLIEST_OFFSET: i64 = -2;
+/// Resolve a scanner subscription to the end of the bucket on poll.
+pub const LATEST_OFFSET: i64 = -1;
 
 mod append;
 mod batch_scanner;
+mod current_view;
+#[cfg(feature = "kv-snapshot")]
+mod kv_snapshot;
+mod kv_value_decoder;
 mod lookup;
+mod memory;
 
+mod follow_reader;
 mod log_fetch_buffer;
 mod partition_getter;
 mod read_context_resolver;
 mod reader;
+pub use follow_reader::{FollowLogEvent, FollowLogReader};
 mod remote_log;
 mod scanner;
 mod upsert;
 
 pub use append::{AppendWriter, TableAppend};
 pub use batch_scanner::LimitBatchScanner;
+pub use current_view::DeduplicateCurrentView;
+#[cfg(feature = "kv-snapshot")]
+pub use kv_snapshot::{
+    KvSnapshotLeaseMode, KvSnapshotReadLease, KvSnapshotReader, KvSnapshotReaderOptions,
+};
 pub use lookup::{LookupResult, Lookuper, PrefixKeyLookuper, TableLookup, TablePrefixLookup};
+pub use memory::{LimitedReadMemoryBudget, ReadMemoryBudget};
 pub use reader::{
     BoundedCollectOutcome, BoundedLogReadRange, RecordBatchLogReader, RecordBatchReadOutcome,
     SyncRecordBatchLogReader,

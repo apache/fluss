@@ -40,9 +40,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
-import org.junit.jupiter.api.io.TempDir;
 
-import java.nio.file.Path;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -81,14 +79,14 @@ class LakeTableHelperTest {
     }
 
     @Test
-    void testRegisterLakeTableSnapshotCompatibility(@TempDir Path tempDir) throws Exception {
+    void testRegisterLakeTableSnapshotCompatibility() throws Exception {
         // Create a ZooKeeperClient with REMOTE_DATA_DIR configuration
         Configuration conf = new Configuration();
         conf.setString(
                 ConfigOptions.ZOOKEEPER_ADDRESS,
                 ZOO_KEEPER_EXTENSION_WRAPPER.getCustomExtension().getConnectString());
         conf.setString(ConfigOptions.REMOTE_DATA_DIR, remoteDataDir);
-        LakeTableHelper lakeTableHelper = new LakeTableHelper(zookeeperClient, tempDir.toString());
+        LakeTableHelper lakeTableHelper = new LakeTableHelper(zookeeperClient);
         try (ZooKeeperClient zooKeeperClient =
                 ZooKeeperUtils.startZookeeperClient(conf, NOPErrorHandler.INSTANCE)) {
             // first create a table
@@ -124,7 +122,9 @@ class LakeTableHelperTest {
             long snapshot2Id = 2L;
             FsPath tieredOffsetsPath =
                     lakeTableHelper.storeLakeTableOffsetsFile(
-                            tablePath, new TableBucketOffsets(tableId, newBucketLogEndOffset));
+                            tableReg.remoteDataDir,
+                            tablePath,
+                            new TableBucketOffsets(tableId, newBucketLogEndOffset));
             lakeTableHelper.registerLakeTableSnapshotV2(
                     tableId,
                     new LakeTable.LakeSnapshotMetadata(
@@ -159,7 +159,9 @@ class LakeTableHelperTest {
             long snapshot3Id = 3L;
             tieredOffsetsPath =
                     lakeTableHelper.storeLakeTableOffsetsFile(
-                            tablePath, new TableBucketOffsets(tableId, newBucketLogEndOffset));
+                            tableReg.remoteDataDir,
+                            tablePath,
+                            new TableBucketOffsets(tableId, newBucketLogEndOffset));
             lakeTableHelper.registerLakeTableSnapshotV2(
                     tableId,
                     new LakeTable.LakeSnapshotMetadata(
@@ -170,8 +172,8 @@ class LakeTableHelperTest {
     }
 
     @Test
-    void testRegisterLakeTableSnapshotWithRetention(@TempDir Path tempDir) throws Exception {
-        LakeTableHelper lakeTableHelper = new LakeTableHelper(zookeeperClient, tempDir.toString());
+    void testRegisterLakeTableSnapshotWithRetention() throws Exception {
+        LakeTableHelper lakeTableHelper = new LakeTableHelper(zookeeperClient);
         long tableId = 1L;
         TablePath tablePath = TablePath.of("test_db", "retention_test");
 
@@ -253,12 +255,73 @@ class LakeTableHelperTest {
                 .containsExactly(4L, 5L, 6L);
     }
 
+    @Test
+    void testRegisterLakeTableSnapshotPreservesReferencedOffsets() throws Exception {
+        LakeTableHelper helper = new LakeTableHelper(zookeeperClient);
+        long tableId = 1L;
+        TablePath tablePath = TablePath.of("test_db", "shared_offsets");
+        zookeeperClient.registerTable(tablePath, createTableReg(tableId));
+
+        FsPath tieredPath = storeOffsetFile(helper, tablePath, tableId, 100L);
+        // Recovery registers only tiered offsets.
+        helper.registerLakeTableSnapshotV2(
+                tableId,
+                new LakeTable.LakeSnapshotMetadata(1L, tieredPath, null),
+                LakeCommitResult.KEEP_ALL_PREVIOUS);
+
+        // Add readable offsets through normal registration, then replay the same registration.
+        LakeTable.LakeSnapshotMetadata committed =
+                new LakeTable.LakeSnapshotMetadata(1L, tieredPath, tieredPath);
+        helper.registerLakeTableSnapshotV2(tableId, committed);
+        helper.registerLakeTableSnapshotV2(tableId, committed);
+
+        assertThat(zookeeperClient.getLakeTable(tableId).get().getLakeSnapshotMetadatas())
+                .containsExactly(committed);
+        LakeTableSnapshot expected =
+                new LakeTableSnapshot(
+                        1L, Collections.singletonMap(new TableBucket(tableId, 0), 100L));
+        assertThat(zookeeperClient.getLakeTableSnapshot(tableId, null)).contains(expected);
+        assertThat(zookeeperClient.getLatestReadableLakeTableSnapshot(tableId)).contains(expected);
+
+        FsPath readablePath = storeOffsetFile(helper, tablePath, tableId, 200L);
+        helper.registerLakeTableSnapshotV2(
+                tableId,
+                new LakeTable.LakeSnapshotMetadata(2L, tieredPath, readablePath),
+                LakeCommitResult.KEEP_ALL_PREVIOUS);
+        // Snapshots 2 and 3 share both files through opposite offset fields.
+        helper.registerLakeTableSnapshotV2(
+                tableId,
+                new LakeTable.LakeSnapshotMetadata(3L, readablePath, tieredPath),
+                LakeCommitResult.KEEP_ALL_PREVIOUS);
+
+        FsPath latestPath = storeOffsetFile(helper, tablePath, tableId, 300L);
+        // Snapshots 1 and 2 expire, but retained snapshot 3 still needs both files.
+        helper.registerLakeTableSnapshotV2(
+                tableId, new LakeTable.LakeSnapshotMetadata(4L, latestPath, latestPath), 3L);
+
+        FileSystem fs = tieredPath.getFileSystem();
+        assertThat(fs.exists(tieredPath)).isTrue();
+        assertThat(fs.exists(readablePath)).isTrue();
+        assertThat(fs.exists(latestPath)).isTrue();
+        assertThat(zookeeperClient.getLakeTable(tableId).get().getLakeSnapshotMetadatas())
+                .extracting(LakeTable.LakeSnapshotMetadata::getSnapshotId)
+                .containsExactly(3L, 4L);
+
+        // Once snapshot 3 expires, neither shared file has a remaining reference.
+        helper.registerLakeTableSnapshotV2(
+                tableId, new LakeTable.LakeSnapshotMetadata(5L, latestPath, latestPath));
+        assertThat(fs.exists(tieredPath)).isFalse();
+        assertThat(fs.exists(readablePath)).isFalse();
+        assertThat(fs.exists(latestPath)).isTrue();
+    }
+
     /** Helper to store offset files and return the FsPath. */
     private FsPath storeOffsetFile(
             LakeTableHelper helper, TablePath path, long tableId, long offset) throws Exception {
         Map<TableBucket, Long> offsets = new HashMap<>();
         offsets.put(new TableBucket(tableId, 0), offset);
-        return helper.storeLakeTableOffsetsFile(path, new TableBucketOffsets(tableId, offsets));
+        return helper.storeLakeTableOffsetsFile(
+                remoteDataDir, path, new TableBucketOffsets(tableId, offsets));
     }
 
     /** Helper to create a basic TableRegistration. */

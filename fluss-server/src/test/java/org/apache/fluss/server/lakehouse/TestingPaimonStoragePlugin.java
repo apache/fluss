@@ -19,6 +19,7 @@ package org.apache.fluss.server.lakehouse;
 
 import org.apache.fluss.config.ConfigOption;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.exception.TableAlreadyExistException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.lake.committer.CommittedLakeSnapshot;
@@ -62,9 +63,32 @@ public class TestingPaimonStoragePlugin implements LakeStoragePlugin {
 
     public static final String IDENTIFIER = DataLakeFormat.PAIMON.toString();
 
+    /**
+     * This plugin is registered through SPI in the server test jar, which modules that test against
+     * the real Paimon plugin also put on their classpath. Registering both under {@link
+     * #IDENTIFIER} is rejected as a duplicate, so this plugin uses another identifier whenever the
+     * real plugin is present.
+     */
+    private static final String REAL_PLUGIN_CLASS =
+            "org.apache.fluss.lake.paimon.PaimonLakeStoragePlugin";
+
+    private static final String SHADOWED_IDENTIFIER = "testing-paimon-shadowed";
+
+    private static final boolean REAL_PLUGIN_PRESENT = isRealPluginPresent();
+
     @Override
     public String identifier() {
-        return IDENTIFIER;
+        return REAL_PLUGIN_PRESENT ? SHADOWED_IDENTIFIER : IDENTIFIER;
+    }
+
+    private static boolean isRealPluginPresent() {
+        try {
+            Class.forName(
+                    REAL_PLUGIN_CLASS, false, TestingPaimonStoragePlugin.class.getClassLoader());
+            return true;
+        } catch (ClassNotFoundException e) {
+            return false;
+        }
     }
 
     @Override
@@ -86,7 +110,7 @@ public class TestingPaimonStoragePlugin implements LakeStoragePlugin {
         }
 
         @Override
-        public LakeSource<?> createLakeSource(TablePath tablePath) {
+        public LakeSource<?> createLakeSource(TablePath tablePath, TableConfig tableConfig) {
             throw new UnsupportedOperationException("Not implemented");
         }
 

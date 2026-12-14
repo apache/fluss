@@ -23,6 +23,7 @@ import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.metrics.ScannerMetricGroup;
 import org.apache.fluss.client.table.scanner.RemoteFileDownloader;
 import org.apache.fluss.client.table.scanner.Scan;
+import org.apache.fluss.client.table.scanner.VariantFieldProjection;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.WakeupException;
 import org.apache.fluss.metadata.LogFormat;
@@ -31,6 +32,7 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.predicate.Predicate;
+import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.rpc.metrics.ClientMetricGroup;
 import org.apache.fluss.types.RowType;
@@ -41,6 +43,7 @@ import javax.annotation.Nullable;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.ConcurrentModificationException;
+import java.util.function.BiPredicate;
 
 /**
  * The default impl of {@link LogScanner}.
@@ -62,11 +65,12 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
     private final boolean isLogTable;
     private final boolean hasProjection;
 
-    private final TableInfo tableInfo;
-    private final @Nullable Projection projection;
-    private final @Nullable Predicate recordBatchFilter;
+    private final TableScanSpec scanSpec;
     private final SchemaGetter schemaGetter;
+    @Nullable private final VariantFieldProjection variantProjection;
 
+    /** Creates a log scanner with optional top-level Variant field extraction. */
+    @Internal
     public LogScannerImpl(
             Configuration conf,
             TableInfo tableInfo,
@@ -75,7 +79,8 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
             RemoteFileDownloader remoteFileDownloader,
             @Nullable int[] projectedFields,
             SchemaGetter schemaGetter,
-            @Nullable Predicate recordBatchFilter) {
+            @Nullable Predicate recordBatchFilter,
+            @Nullable VariantFieldProjection variantProjection) {
         this(
                 conf,
                 tableInfo,
@@ -85,7 +90,8 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
                 remoteFileDownloader,
                 projectedFields,
                 schemaGetter,
-                recordBatchFilter);
+                recordBatchFilter,
+                variantProjection);
     }
 
     private LogScannerImpl(
@@ -97,7 +103,8 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
             RemoteFileDownloader remoteFileDownloader,
             @Nullable int[] projectedFields,
             SchemaGetter schemaGetter,
-            @Nullable Predicate recordBatchFilter) {
+            @Nullable Predicate recordBatchFilter,
+            @Nullable VariantFieldProjection variantProjection) {
         super(
                 tableInfo.getTablePath().toString(),
                 logScannerStatus,
@@ -109,7 +116,9 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
                         scannerMetricGroup,
                         remoteFileDownloader,
                         LogRecordReadContext.SchemaResolution.TARGET),
-                scannerMetricGroup);
+                scannerMetricGroup,
+                conf,
+                metadataUpdater);
         this.tablePath = tableInfo.getTablePath();
         this.tableId = tableInfo.getTableId();
         this.isPartitionedTable = tableInfo.isPartitioned();
@@ -119,10 +128,16 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
         // add this table to metadata updater.
         metadataUpdater.checkAndUpdateTableMetadata(Collections.singleton(tablePath));
         this.metadataUpdater = metadataUpdater;
-        this.projection = sanityProjection(projectedFields, tableInfo);
-        this.tableInfo = tableInfo;
-        this.recordBatchFilter = recordBatchFilter;
+        this.scanSpec =
+                new TableScanSpec(
+                        tableInfo,
+                        sanityProjection(projectedFields, tableInfo),
+                        recordBatchFilter,
+                        variantProjection == null
+                                ? Collections.emptyMap()
+                                : variantProjection.getFieldNames());
         this.schemaGetter = schemaGetter;
+        this.variantProjection = variantProjection;
     }
 
     /**
@@ -156,7 +171,7 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
 
     @Override
     protected ScanRecords toResult(ScanRecords scanRecords) {
-        return scanRecords;
+        return variantProjection == null ? scanRecords : variantProjection.project(scanRecords);
     }
 
     @Override
@@ -165,12 +180,40 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
     }
 
     /**
-     * Polls Arrow record batches for internal callers.
+     * Polls records after filtering their borrowed rows, before copying selected rows. The filter
+     * must not retain a record or its row. Returned records own their row values as in normal
+     * polls. Consumed offsets include filtered records. Only unprojected scanners support this
+     * operation.
+     */
+    @Internal
+    public ScanRecords pollFiltered(
+            Duration timeout, BiPredicate<TableBucket, LogRecord> recordFilter) {
+        if (hasProjection) {
+            throw new UnsupportedOperationException(
+                    "Filtered polling requires an unprojected scanner.");
+        }
+        acquireAndEnsureOpen();
+        try {
+            logFetcher.setRecordFilter(recordFilter);
+            return poll(timeout);
+        } finally {
+            logFetcher.setRecordFilter(null);
+            release();
+        }
+    }
+
+    /**
+     * Polls Arrow record batches for internal callers, applying the scan's projection and target
+     * schema to each batch.
      *
      * <p>This method is intentionally kept off the public {@link Scan} API surface for now.
      */
     @Internal
     public ArrowScanRecords pollRecordBatch(Duration timeout) {
+        if (variantProjection != null) {
+            throw new UnsupportedOperationException(
+                    "Variant field projection requires row polling.");
+        }
         if (!isArrowLogFormat) {
             throw new UnsupportedOperationException(
                     "Arrow record batch polling is only supported for tables whose log format is ARROW.");
@@ -179,21 +222,24 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
             throw new UnsupportedOperationException(
                     "Arrow record batch polling is only supported for log tables. CDC scanning is not supported.");
         }
-        if (hasProjection) {
-            throw new UnsupportedOperationException(
-                    "Arrow record batch polling does not support projection. Please create the scanner without projection.");
-        }
 
         acquireAndEnsureOpen();
         try {
+            long startNanos = System.nanoTime();
+            long timeoutNanos = timeout.toNanos();
             if (!logScannerStatus.prepareToPoll()) {
                 throw new IllegalStateException("LogScanner is not subscribed any buckets.");
             }
 
+            if (!initializeCommittedOffsets(startNanos, timeoutNanos)) {
+                return ArrowScanRecords.EMPTY;
+            }
+            maybeAutoCommit();
+            invokeCompletedOffsetCommitCallbacks();
+
             scannerMetricGroup.recordPollStart(System.currentTimeMillis());
-            long timeoutNanos = timeout.toNanos();
-            long startNanos = System.nanoTime();
             do {
+                logFetcher.resetPositionsIfNeeded();
                 ArrowScanRecords scanRecords = pollForRecordBatches();
                 if (scanRecords.isEmpty()) {
                     try {
@@ -238,10 +284,25 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
         acquireAndEnsureOpen();
         try {
             TableBucket tableBucket = new TableBucket(tableId, bucket);
-            this.logFetcher.registerTable(
-                    new TableScanSpec(tableInfo, projection, recordBatchFilter), schemaGetter);
+            this.logFetcher.registerTable(scanSpec, schemaGetter);
             this.metadataUpdater.checkAndUpdateTableMetadata(Collections.singleton(tablePath));
             this.logScannerStatus.assignScanBuckets(Collections.singletonMap(tableBucket, offset));
+        } finally {
+            release();
+        }
+    }
+
+    @Override
+    public void subscribeFromCommittedOffset(int bucket) {
+        if (isPartitionedTable) {
+            throw new IllegalStateException("The table is partitioned; provide a partition id.");
+        }
+        acquireAndEnsureOpen();
+        try {
+            TableBucket tableBucket = new TableBucket(tableId, bucket);
+            logFetcher.registerTable(scanSpec, schemaGetter);
+            metadataUpdater.checkAndUpdateTableMetadata(Collections.singleton(tablePath));
+            subscribeFromCommittedOffset(tableBucket);
         } finally {
             release();
         }
@@ -258,14 +319,30 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
         acquireAndEnsureOpen();
         try {
             TableBucket tableBucket = new TableBucket(tableId, partitionId, bucket);
-            this.logFetcher.registerTable(
-                    new TableScanSpec(tableInfo, projection, recordBatchFilter), schemaGetter);
+            this.logFetcher.registerTable(scanSpec, schemaGetter);
             // we make assumption that the partition id must belong to the current table
             // if we can't find the partition id from the table path, we'll consider the table
             // is not exist
             metadataUpdater.checkAndUpdatePartitionMetadata(
                     tablePath, Collections.singleton(partitionId));
             logScannerStatus.assignScanBuckets(Collections.singletonMap(tableBucket, offset));
+        } finally {
+            release();
+        }
+    }
+
+    @Override
+    public void subscribeFromCommittedOffset(long partitionId, int bucket) {
+        if (!isPartitionedTable) {
+            throw new IllegalStateException("The table is not partitioned; omit the partition id.");
+        }
+        acquireAndEnsureOpen();
+        try {
+            TableBucket tableBucket = new TableBucket(tableId, partitionId, bucket);
+            logFetcher.registerTable(scanSpec, schemaGetter);
+            metadataUpdater.checkAndUpdatePartitionMetadata(
+                    tablePath, Collections.singleton(partitionId));
+            subscribeFromCommittedOffset(tableBucket);
         } finally {
             release();
         }

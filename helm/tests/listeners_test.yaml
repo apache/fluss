@@ -1,0 +1,499 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+suite: default advertised listeners
+templates:
+  - templates/sts-coordinator.yaml
+  - templates/sts-tablet.yaml
+  - templates/svc-coordinator.yaml
+  - templates/svc-tablet.yaml
+tests:
+  - it: advertises in-cluster headless DNS on CLIENT and does not bind EXTERNAL
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'BIND_LISTENERS="INTERNAL://\$\{POD_IP\}:9123, CLIENT://\$\{POD_IP\}:9124"'
+        template: templates/sts-tablet.yaml
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'ADVERTISED_LISTENERS="CLIENT://\$\{FLUSS_ADVERTISED_LISTENER_CLIENT\}"'
+        template: templates/sts-tablet.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_CLIENT
+            value: $(POD_NAME).tablet-server-hs.$(POD_NAMESPACE).svc.cluster.local:9124
+        template: templates/sts-tablet.yaml
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'ADVERTISED_LISTENERS="CLIENT://\$\{FLUSS_ADVERTISED_LISTENER_CLIENT\}"'
+        template: templates/sts-coordinator.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_CLIENT
+            value: $(POD_NAME).coordinator-server-hs.$(POD_NAMESPACE).svc.cluster.local:9124
+        template: templates/sts-coordinator.yaml
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'EXTERNAL://'
+        template: templates/sts-tablet.yaml
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'EXTERNAL://'
+        template: templates/sts-coordinator.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            name: external
+        template: templates/sts-tablet.yaml
+      - notContains:
+          path: spec.ports
+          content:
+            name: external
+        template: templates/svc-tablet.yaml
+
+---
+
+suite: cluster domain
+templates:
+  - templates/sts-tablet.yaml
+  - templates/sts-coordinator.yaml
+tests:
+  - it: uses clusterDomain in the CLIENT advertised FQDN
+    set:
+      clusterDomain: example.local
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_CLIENT
+            value: $(POD_NAME).tablet-server-hs.$(POD_NAMESPACE).svc.example.local:9124
+        template: templates/sts-tablet.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_CLIENT
+            value: $(POD_NAME).coordinator-server-hs.$(POD_NAMESPACE).svc.example.local:9124
+        template: templates/sts-coordinator.yaml
+
+---
+
+
+suite: external listener
+templates:
+  - templates/sts-tablet.yaml
+  - templates/sts-coordinator.yaml
+  - templates/svc-tablet.yaml
+  - templates/svc-coordinator.yaml
+tests:
+  - it: binds and advertises EXTERNAL while keeping CLIENT on in-cluster DNS
+    set:
+      listeners.additional.EXTERNAL.port: 9125
+      coordinator.listeners.additional.EXTERNAL.advertisedHost: coordinator.example.com
+      tablet.listeners.additional.EXTERNAL.advertisedHosts:
+        - tablet-0.example.com
+        - tablet-1.example.com
+        - tablet-2.example.com
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'BIND_LISTENERS="INTERNAL://\$\{POD_IP\}:9123, CLIENT://\$\{POD_IP\}:9124, EXTERNAL://\$\{POD_IP\}:9125"'
+        template: templates/sts-tablet.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_EXTERNAL__0
+            value: tablet-0.example.com:9125
+        template: templates/sts-tablet.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_EXTERNAL__2
+            value: tablet-2.example.com:9125
+        template: templates/sts-tablet.yaml
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'eval "EXTERNAL_ADVERTISED_ADDRESS=\\\$\{FLUSS_ADVERTISED_LISTENER_EXTERNAL__\$\{FLUSS_SERVER_ID\}\}"'
+        template: templates/sts-tablet.yaml
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'EXTERNAL advertised address for ordinal \$\{FLUSS_SERVER_ID\} is missing'
+        template: templates/sts-tablet.yaml
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'ADVERTISED_LISTENERS="CLIENT://\$\{FLUSS_ADVERTISED_LISTENER_CLIENT\}, EXTERNAL://\$EXTERNAL_ADVERTISED_ADDRESS"'
+        template: templates/sts-tablet.yaml
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'ADVERTISED_LISTENERS="CLIENT://\$\{FLUSS_ADVERTISED_LISTENER_CLIENT\}, EXTERNAL://\$\{FLUSS_ADVERTISED_LISTENER_EXTERNAL\}"'
+        template: templates/sts-coordinator.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_EXTERNAL
+            value: coordinator.example.com:9125
+        template: templates/sts-coordinator.yaml
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            name: external
+            containerPort: 9125
+        template: templates/sts-tablet.yaml
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            name: external
+            containerPort: 9125
+        template: templates/sts-coordinator.yaml
+      - contains:
+          path: spec.ports
+          content:
+            name: external
+            port: 9125
+            targetPort: external
+            protocol: TCP
+        template: templates/svc-tablet.yaml
+      - contains:
+          path: spec.ports
+          content:
+            name: external
+            port: 9125
+            targetPort: external
+            protocol: TCP
+        template: templates/svc-coordinator.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_EXTERNAL
+          any: true
+        template: templates/sts-tablet.yaml
+
+---
+
+suite: node ip downward api
+templates:
+  - templates/sts-tablet.yaml
+  - templates/sts-coordinator.yaml
+tests:
+  - it: always exposes NODE_IP
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: NODE_IP
+            valueFrom:
+              fieldRef:
+                fieldPath: status.hostIP
+  - it: advertises ${NODE_IP} when advertisedHost is the whitelisted token
+    set:
+      listeners.additional.EXTERNAL.port: 9125
+      listeners.additional.EXTERNAL.advertisedHost: "${NODE_IP}"
+      tablet.listeners.additional.EXTERNAL.advertisedPorts: [30001, 30002, 30003]
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: NODE_IP
+            valueFrom:
+              fieldRef:
+                fieldPath: status.hostIP
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_EXTERNAL__1
+            value: $(NODE_IP):30002
+        template: templates/sts-tablet.yaml
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'EXTERNAL://\$EXTERNAL_ADVERTISED_ADDRESS'
+        template: templates/sts-tablet.yaml
+
+---
+
+suite: per-component advertised override
+templates:
+  - templates/sts-tablet.yaml
+  - templates/sts-coordinator.yaml
+tests:
+  - it: applies tablet advertisedPorts without changing coordinator
+    set:
+      listeners.additional.EXTERNAL.port: 9125
+      listeners.additional.EXTERNAL.advertisedHost: "127.0.0.1"
+      coordinator.listeners.additional.EXTERNAL.advertisedPort: 9125
+      tablet.listeners.additional.EXTERNAL.advertisedPorts: [9126, 9127, 9128]
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_EXTERNAL__0
+            value: 127.0.0.1:9126
+        template: templates/sts-tablet.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_EXTERNAL__2
+            value: 127.0.0.1:9128
+        template: templates/sts-tablet.yaml
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'EXTERNAL advertised address for ordinal \$\{FLUSS_SERVER_ID\} is missing; tablet\.listeners\.additional\.EXTERNAL has fewer per-ordinal entries'
+        template: templates/sts-tablet.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_EXTERNAL
+            value: 127.0.0.1:9125
+        template: templates/sts-coordinator.yaml
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'EXTERNAL://\$\{FLUSS_ADVERTISED_LISTENER_EXTERNAL\}'
+        template: templates/sts-coordinator.yaml
+
+---
+
+suite: external listener validation
+templates:
+  - templates/NOTES.txt
+tests:
+  - it: fails when only tablets set an advertised host
+    set:
+      listeners.additional.EXTERNAL.port: 9125
+      tablet.listeners.additional.EXTERNAL.advertisedHosts:
+        - tablet-0.example.com
+        - tablet-1.example.com
+        - tablet-2.example.com
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nlisteners.additional.EXTERNAL advertises an out-of-cluster address, so every component needs a host: set listeners.additional.EXTERNAL.advertisedHost (or tablet.listeners.additional.EXTERNAL.advertisedHost/advertisedHosts and coordinator.listeners.additional.EXTERNAL.advertisedHost)"
+
+  - it: fails when configurationOverrides sets advertised.listeners
+    set:
+      configurationOverrides:
+        advertised.listeners: "CLIENT://example.com:9124"
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nconfigurationOverrides cannot set advertised.listeners; the chart always writes it from listeners.* values"
+
+  - it: fails when configurationOverrides sets bind.listeners
+    set:
+      configurationOverrides:
+        bind.listeners: "INTERNAL://0.0.0.0:9123"
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nconfigurationOverrides cannot set bind.listeners; the chart always writes it from listeners.* values"
+
+  - it: fails when EXTERNAL port collides with CLIENT
+    set:
+      listeners.additional.EXTERNAL.port: 9124
+      listeners.additional.EXTERNAL.advertisedHost: "fluss.example.com"
+      tablet.listeners.additional.EXTERNAL.advertisedPorts: [9126, 9127, 9128]
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nlisteners CLIENT and EXTERNAL both use port 9124"
+
+  - it: fails when EXTERNAL port collides with metrics prometheus port
+    set:
+      listeners.additional.EXTERNAL.port: 9249
+      listeners.additional.EXTERNAL.advertisedHost: "fluss.example.com"
+      tablet.listeners.additional.EXTERNAL.advertisedPorts: [9126, 9127, 9128]
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nlistener EXTERNAL port 9249 must differ from metrics.prometheus.port"
+
+  - it: fails when advertisedHosts length does not match replica count
+    set:
+      listeners.additional.EXTERNAL.port: 9125
+      coordinator.listeners.additional.EXTERNAL.advertisedHost: coordinator.example.com
+      tablet.listeners.additional.EXTERNAL.advertisedHosts:
+        - tablet-0.example.com
+        - tablet-1.example.com
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\ntablet.listeners.additional.EXTERNAL.advertisedHosts length must equal tablet.numberOfReplicas (3)"
+
+  - it: fails when advertisedHost and advertisedHosts are both set
+    set:
+      listeners.additional.EXTERNAL.port: 9125
+      coordinator.listeners.additional.EXTERNAL.advertisedHost: coordinator.example.com
+      tablet.listeners.additional.EXTERNAL.advertisedHost: tablet.example.com
+      tablet.listeners.additional.EXTERNAL.advertisedHosts:
+        - tablet-0.example.com
+        - tablet-1.example.com
+        - tablet-2.example.com
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\ntablet.listeners.additional.EXTERNAL.advertisedHost and advertisedHosts cannot both be set"
+
+  - it: fails when coordinator sets per-ordinal arrays
+    set:
+      listeners.additional.EXTERNAL.port: 9125
+      listeners.additional.EXTERNAL.advertisedHost: "fluss.example.com"
+      tablet.listeners.additional.EXTERNAL.advertisedPorts: [9126, 9127, 9128]
+      coordinator.listeners.additional.EXTERNAL.advertisedHosts:
+        - coordinator.example.com
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\ncoordinator.listeners.additional.EXTERNAL.advertisedHosts is not a known key; allowed: advertisedHost, advertisedPort"
+
+  - it: fails when EXTERNAL is out-of-cluster with more than one coordinator
+    set:
+      listeners.additional.EXTERNAL.port: 9125
+      listeners.additional.EXTERNAL.advertisedHost: "fluss.example.com"
+      tablet.listeners.additional.EXTERNAL.advertisedPorts: [9126, 9127, 9128]
+      coordinator.numberOfReplicas: 3
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nlisteners.additional.EXTERNAL advertises an out-of-cluster address, which is not supported when coordinator.numberOfReplicas is greater than 1: every coordinator would advertise the same address, and a standby rejects metadata. Per-ordinal coordinator addresses are not supported yet"
+
+  - it: fails when EXTERNAL mechanism is invalid
+    set:
+      listeners.additional.EXTERNAL.port: 9125
+      security.additional.EXTERNAL.sasl.mechanism: bogus
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nsecurity.additional.EXTERNAL.sasl.mechanism must be empty or: plain"
+
+  - it: fails when mechanism is plain but EXTERNAL users are empty
+    set:
+      listeners.additional.EXTERNAL.port: 9125
+      listeners.additional.EXTERNAL.advertisedHost: "fluss.example.com"
+      tablet.listeners.additional.EXTERNAL.advertisedPorts: [9126, 9127, 9128]
+      security.additional.EXTERNAL.sasl.mechanism: plain
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nsecurity.additional.EXTERNAL.sasl.plain.users must contain at least one user when the matching mechanism is plain"
+
+  - it: fails when security is set for a listener that does not exist
+    set:
+      security.additional.EXTERNAL.sasl.mechanism: plain
+      security.additional.EXTERNAL.sasl.plain.users:
+        - username: ext-user
+          password: ext-pass
+    asserts:
+      - failedTemplate:
+          errorMessage: "VALUES VALIDATION:\nsecurity.additional.EXTERNAL has no matching listeners.additional.EXTERNAL"
+
+  - it: warns when EXTERNAL advertised address is shared across tablet replicas
+    set:
+      listeners.additional.EXTERNAL.port: 9125
+      listeners.additional.EXTERNAL.advertisedHost: "fluss.example.com"
+    asserts:
+      - matchRegexRaw:
+          pattern: 'VALUES WARNING:'
+      - matchRegexRaw:
+          pattern: 'listeners.additional.EXTERNAL advertised host/port is the same for every tablet pod'
+
+  - it: does not warn uniqueness when advertisedPorts are per-ordinal
+    set:
+      listeners.additional.EXTERNAL.port: 9125
+      listeners.additional.EXTERNAL.advertisedHost: "127.0.0.1"
+      tablet.listeners.additional.EXTERNAL.advertisedPorts: [9126, 9127, 9128]
+    asserts:
+      - notMatchRegexRaw:
+          pattern: 'advertised host/port is the same for every tablet pod'
+
+  - it: warns when EXTERNAL is PLAINTEXT
+    set:
+      listeners.additional.EXTERNAL.port: 9125
+      listeners.additional.EXTERNAL.advertisedHost: "fluss.example.com"
+      tablet.listeners.additional.EXTERNAL.advertisedPorts: [9126, 9127, 9128]
+    asserts:
+      - matchRegexRaw:
+          pattern: 'listeners.additional.EXTERNAL advertises an out-of-cluster address with PLAINTEXT; an unauthenticated listener is exposed outside the cluster'
+
+---
+
+suite: external listener sasl
+templates:
+  - templates/configmap.yaml
+  - templates/configmap-jaas-template.yaml
+  - templates/NOTES.txt
+tests:
+  - it: does not inherit CLIENT SASL onto EXTERNAL
+    set:
+      listeners.additional.EXTERNAL.port: 9125
+      listeners.additional.EXTERNAL.advertisedHost: "fluss.example.com"
+      tablet.listeners.additional.EXTERNAL.advertisedPorts: [9126, 9127, 9128]
+      coordinator.readinessProbe.healthCheckAuth: "client.security.protocol:SASL"
+      tablet.readinessProbe.healthCheckAuth: "client.security.protocol:SASL"
+      security.client.sasl.mechanism: plain
+      security.client.sasl.plain.users:
+        - username: client-user
+          password: client-pass
+    asserts:
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: 'security\.protocol\.map: INTERNAL:PLAINTEXT,CLIENT:SASL,EXTERNAL:PLAINTEXT'
+        template: templates/configmap.yaml
+      - notMatchRegex:
+          path: data["jaas.conf"]
+          pattern: 'external\.FlussServer'
+        template: templates/configmap-jaas-template.yaml
+
+  - it: shares credentials across CLIENT and EXTERNAL via the same existingSecret
+    set:
+      listeners.additional.EXTERNAL.port: 9125
+      listeners.additional.EXTERNAL.advertisedHost: "fluss.example.com"
+      tablet.listeners.additional.EXTERNAL.advertisedPorts: [9126, 9127, 9128]
+      coordinator.readinessProbe.healthCheckAuth: "client.security.protocol:SASL"
+      tablet.readinessProbe.healthCheckAuth: "client.security.protocol:SASL"
+      security.client.sasl.mechanism: plain
+      security.client.sasl.plain.users:
+        - existingSecret:
+            name: fluss-sasl-alice
+      security.additional.EXTERNAL.sasl.mechanism: plain
+      security.additional.EXTERNAL.sasl.plain.users:
+        - existingSecret:
+            name: fluss-sasl-alice
+    asserts:
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: 'security\.protocol\.map: INTERNAL:PLAINTEXT,CLIENT:SASL,EXTERNAL:SASL'
+        template: templates/configmap.yaml
+      - matchRegex:
+          path: data["jaas.conf"]
+          pattern: 'user_\$\{FLUSS_JAAS_CLIENT_USERNAME_0\}'
+        template: templates/configmap-jaas-template.yaml
+      - matchRegex:
+          path: data["jaas.conf"]
+          pattern: 'user_\$\{FLUSS_JAAS_EXTERNAL_USERNAME_0\}'
+        template: templates/configmap-jaas-template.yaml
+
+  - it: uses dedicated EXTERNAL users when mechanism is plain
+    set:
+      listeners.additional.EXTERNAL.port: 9125
+      listeners.additional.EXTERNAL.advertisedHost: "fluss.example.com"
+      tablet.listeners.additional.EXTERNAL.advertisedPorts: [9126, 9127, 9128]
+      security.additional.EXTERNAL.sasl.mechanism: plain
+      security.additional.EXTERNAL.sasl.plain.users:
+        - username: ext-user
+          password: ext-pass
+    asserts:
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: 'security\.protocol\.map: INTERNAL:PLAINTEXT,CLIENT:PLAINTEXT,EXTERNAL:SASL'
+        template: templates/configmap.yaml
+      - matchRegex:
+          path: data["jaas.conf"]
+          pattern: 'external\.FlussServer \{'
+        template: templates/configmap-jaas-template.yaml
+      - matchRegex:
+          path: data["jaas.conf"]
+          pattern: 'user_\$\{FLUSS_JAAS_EXTERNAL_USERNAME_0\}'
+        template: templates/configmap-jaas-template.yaml

@@ -66,6 +66,7 @@ import org.apache.fluss.server.kv.KvStateLookupResult;
 import org.apache.fluss.server.kv.KvTablet;
 import org.apache.fluss.server.kv.historical.HistoricalKvKeyEncoder;
 import org.apache.fluss.server.kv.historical.HistoricalKvTombstone;
+import org.apache.fluss.server.kv.rocksdb.RocksDBKv;
 import org.apache.fluss.server.log.FetchParams;
 import org.apache.fluss.server.log.LogAppendInfo;
 import org.apache.fluss.server.log.LogSegment;
@@ -98,6 +99,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.annotation.Nullable;
 
+import java.io.File;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -109,6 +111,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -374,7 +378,7 @@ class HistoricalPartitionManagerTest extends ReplicaTestBase {
             assertThat(replica.tableMetrics().failedHistoricalPutKvRequests().getCount()).isZero();
             replicaManager.putHistoricalRecordsToKv(
                     10_000,
-                    1,
+                    -1,
                     Collections.singletonList(
                             new PutKvDataForBucket(TABLE_BUCKET, updateBatch, ORIGINAL_PARTITION)),
                     null,
@@ -935,7 +939,7 @@ class HistoricalPartitionManagerTest extends ReplicaTestBase {
                                     new Object[] {
                                         1, "us", ANOTHER_ORIGINAL_PARTITION, "another-v1"
                                     })));
-            new LakeTableHelper(zkClient, DEFAULT_REMOTE_DATA_DIR)
+            new LakeTableHelper(zkClient)
                     .registerLakeTableSnapshotV1(
                             TABLE_ID,
                             new LakeTableSnapshot(
@@ -985,7 +989,12 @@ class HistoricalPartitionManagerTest extends ReplicaTestBase {
             assertThat(replica.getKvSnapshotManager()).isNull();
             assertThat(recoveredKvTablet.getFlushedLogOffset())
                     .isEqualTo(replica.getLogHighWatermark());
-            assertThat(recoveredKvTablet.getRocksDBKv().limitScan(10)).hasSize(2);
+            List<byte[]> recoveredValues = new ArrayList<>();
+            try (RocksDBKv.PrefixLookup lookup =
+                    recoveredKvTablet.getRocksDBKv().openPrefixLookup(new byte[0])) {
+                lookup.forEachUpTo(10, (key, value) -> recoveredValues.add(value));
+            }
+            assertThat(recoveredValues).hasSize(2);
             // The lake-only value is not replayed locally; newer WAL values and tombstones are.
             assertThat(
                             recoveredKvTablet.lookupHistoricalLocal(
@@ -1072,6 +1081,74 @@ class HistoricalPartitionManagerTest extends ReplicaTestBase {
                                     ChangeType.UPDATE_AFTER,
                                     new Object[] {1, "us", ORIGINAL_PARTITION, "v2"})),
                     schemaGetter(tableInfo));
+        }
+    }
+
+    @Test
+    void testShutdownCancelsLakeLookupWithoutDamagingWal() throws Exception {
+        TableInfo tableInfo = registerHistoricalTableAndBecomeLeader();
+        Replica replica = replicaManager.getReplicaOrException(TABLE_BUCKET);
+        TestingHistoricalLakeLookupManager lakeLookupManager =
+                new TestingHistoricalLakeLookupManager(lookupConfiguration());
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        CountDownLatch lookupStarted = new CountDownLatch(1);
+        CountDownLatch finishLookup = new CountDownLatch(1);
+        try {
+            long logEndOffset;
+            CompletableFuture<PutKvResultForBucket> request;
+            try (HistoricalPartitionManager manager =
+                    new HistoricalPartitionManager(
+                            new HistoricalPartitionTaskExecutor(lookupConfiguration(), executor),
+                            lakeLookupManager)) {
+                // Open the WAL first so a later interrupted write would damage the shared channel.
+                writeBatch(
+                        manager,
+                        replica,
+                        ORIGINAL_PARTITION,
+                        batch(
+                                tableInfo.getRowType(),
+                                upsert(2, "eu", ORIGINAL_PARTITION, "existing")));
+                logEndOffset = replica.getLogTablet().localLogEndOffset();
+                lakeLookupManager.setLookupHook(
+                        () -> {
+                            lookupStarted.countDown();
+                            try {
+                                finishLookup.await();
+                            } catch (InterruptedException e) {
+                                // Model a lookup that returns normally with the interrupt flag set.
+                                Thread.currentThread().interrupt();
+                            }
+                        });
+
+                request =
+                        manager.putKv(
+                                replica,
+                                new PutKvDataForBucket(
+                                        TABLE_BUCKET,
+                                        batch(
+                                                tableInfo.getRowType(),
+                                                upsert(1, "us", ORIGINAL_PARTITION, "v1")),
+                                        ORIGINAL_PARTITION),
+                                null,
+                                MergeMode.DEFAULT,
+                                1);
+                assertThat(lookupStarted.await(10, TimeUnit.SECONDS)).isTrue();
+            }
+
+            // Wait for actual termination: the old shutdown cancelled the request future
+            // before the interrupted task finished attempting its WAL write.
+            assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+            replica.getLogTablet().flush(true);
+            assertThat(request.get(10, TimeUnit.SECONDS).failed()).isTrue();
+            assertThat(replica.getLogTablet().localLogEndOffset()).isEqualTo(logEndOffset);
+
+            logManager.shutdown();
+            logManager = null;
+            assertThat(new File(tempDir, ".fluss_cleanshutdown")).exists();
+        } finally {
+            finishLookup.countDown();
+            executor.shutdown();
+            assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
         }
     }
 
@@ -1256,7 +1333,8 @@ class HistoricalPartitionManagerTest extends ReplicaTestBase {
                                         TABLE_ID,
                                         HISTORICAL_PARTITION,
                                         PARTITION_ID,
-                                        Collections.singletonList(bucketMetadata)))));
+                                        Collections.singletonList(bucketMetadata),
+                                        null))));
 
         CompletableFuture<List<NotifyLeaderAndIsrResultForBucket>> leaderFuture =
                 new CompletableFuture<>();

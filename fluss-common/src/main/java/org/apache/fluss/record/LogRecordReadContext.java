@@ -20,7 +20,6 @@ package org.apache.fluss.record;
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.LogFormat;
-import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.row.InternalRow;
@@ -29,21 +28,22 @@ import org.apache.fluss.row.ProjectedRow;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.AllocationManager;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocator;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocatorUtil;
-import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.RowType;
-import org.apache.fluss.utils.ArrowUtils;
 import org.apache.fluss.utils.IOUtils;
 import org.apache.fluss.utils.Projection;
+import org.apache.fluss.utils.SchemaUtil;
 import org.apache.fluss.utils.UnshadedArrowReadUtils;
 
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.IntStream;
 
+import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /** A simple implementation for {@link LogRecordBatch.ReadContext}. */
@@ -86,7 +86,7 @@ public class LogRecordReadContext
     @Nullable private volatile AutoCloseable unshadedBufferAllocator;
     private final boolean projectionPushDowned;
     private final SchemaGetter schemaGetter;
-    private final ConcurrentHashMap<Integer, VectorSchemaRoot> vectorSchemaRootMap =
+    private final ConcurrentHashMap<Integer, ArrowReadPlan> arrowReadPlans =
             new ConcurrentHashMap<>();
     private final Object unshadedArrowResourceLock = new Object();
     private final ConcurrentHashMap<Integer, FieldGetter[]> fieldGetterCache =
@@ -144,7 +144,13 @@ public class LogRecordReadContext
                 dataRowType = rowType;
                 selectedFields = projection.getProjection();
             }
-            target = new ReadTarget(schemaId, dataRowType, selectedFields, logFormat);
+            target =
+                    new ReadTarget(
+                            schemaId,
+                            dataRowType,
+                            selectedFields,
+                            logFormat,
+                            projectionPushDowned ? projection.getProjectionInOrder() : null);
         }
 
         if (logFormat == LogFormat.ARROW) {
@@ -222,7 +228,16 @@ public class LogRecordReadContext
             SchemaGetter schemaGetter,
             boolean projectionPushDowned) {
         int[] selectedFields = IntStream.range(0, rowType.getFieldCount()).toArray();
-        ReadTarget target = new ReadTarget(schemaId, rowType, selectedFields, LogFormat.ARROW);
+        int[] sourceFields =
+                projectionPushDowned
+                        ? rowType.getFieldNames().stream()
+                                .mapToInt(
+                                        schemaGetter.getSchema(schemaId).getRowType()
+                                                ::getFieldIndex)
+                                .toArray()
+                        : null;
+        ReadTarget target =
+                new ReadTarget(schemaId, rowType, selectedFields, LogFormat.ARROW, sourceFields);
         return createArrowReadContext(-1L, target, projectionPushDowned, schemaGetter, null);
     }
 
@@ -279,11 +294,18 @@ public class LogRecordReadContext
 
     @Override
     public RowType getRowType(int schemaId) {
-        if (isProjectionPushDowned() || (target != null && target.schemaId == schemaId)) {
-            assert target != null;
+        if (target != null && target.schemaId == schemaId) {
             return target.dataRowType;
         }
-        return schemaGetter.getSchema(schemaId).getRowType();
+        RowType historicalType = schemaGetter.getSchema(schemaId).getRowType();
+        if (isProjectionPushDowned()) {
+            int[] existingFields =
+                    Arrays.stream(target.sourceFields)
+                            .filter(p -> p < historicalType.getFieldCount())
+                            .toArray();
+            return historicalType.project(existingFields);
+        }
+        return historicalType;
     }
 
     /**
@@ -315,6 +337,19 @@ public class LogRecordReadContext
         return schemaGetter;
     }
 
+    /** Looks up the batch schemas before decoding so the scanner can report lookup failures. */
+    public void resolveBatchSchema(int schemaId) {
+        if (target == null || target.schemaId != schemaId) {
+            checkNotNull(schemaGetter.getSchema(schemaId), "Missing schema %s.", schemaId);
+            if (target != null && !projectionPushDowned) {
+                checkNotNull(
+                        schemaGetter.getSchema(target.schemaId),
+                        "Missing schema %s.",
+                        target.schemaId);
+            }
+        }
+    }
+
     /**
      * Returns the column index mapping for schema evolution, or {@code null} if the batch schema
      * matches the current schema and no remapping is needed.
@@ -324,29 +359,41 @@ public class LogRecordReadContext
      */
     @Nullable
     private int[] getSchemaEvolutionMapping(int schemaId) {
-        ProjectedRow projectedRow = getOutputProjectedRow(schemaId);
-        if (projectedRow == null) {
+        if (target == null || schemaId == target.schemaId) {
             return null;
         }
-        return projectedRow.getIndexMapping();
-    }
-
-    @Override
-    public VectorSchemaRoot getVectorSchemaRoot(int schemaId) {
-        if (logFormat != LogFormat.ARROW) {
-            throw new IllegalArgumentException(
-                    "Only Arrow log format provides vector schema root.");
+        if (isProjectionPushDowned()) {
+            int fieldCount = schemaGetter.getSchema(schemaId).getRowType().getFieldCount();
+            int[] mapping = new int[target.sourceFields.length];
+            int inputIndex = 0;
+            for (int i = 0; i < mapping.length; i++) {
+                mapping[i] = target.sourceFields[i] < fieldCount ? inputIndex++ : -1;
+            }
+            return mapping;
         }
-
-        RowType rowType = getRowType(schemaId);
-        return vectorSchemaRootMap.computeIfAbsent(
-                schemaId,
-                (id) ->
-                        VectorSchemaRoot.create(
-                                ArrowUtils.toArrowSchema(rowType), bufferAllocator));
+        return SchemaUtil.getIndexMapping(
+                schemaGetter.getSchema(schemaId), schemaGetter.getSchema(target.schemaId));
     }
 
     @Override
+    public ArrowReadPlan getArrowReadPlan(int schemaId) {
+        if (logFormat != LogFormat.ARROW) {
+            throw new IllegalArgumentException("Only Arrow log format provides Arrow read plan.");
+        }
+        return arrowReadPlans.computeIfAbsent(schemaId, this::createArrowReadPlan);
+    }
+
+    private ArrowReadPlan createArrowReadPlan(int schemaId) {
+        RowType rowType = getRowType(schemaId);
+        int[] selectedFields =
+                target == null
+                        ? IntStream.range(0, rowType.getFieldCount()).toArray()
+                        : target.selectedFields;
+        return new ArrowReadPlan(
+                rowType, getSchemaEvolutionMapping(schemaId), selectedFields, bufferAllocator);
+    }
+
+    /** Gets the buffer allocator of the {@link LogFormat#ARROW} read plans. */
     public BufferAllocator getBufferAllocator() {
         if (logFormat != LogFormat.ARROW) {
             throw new IllegalArgumentException("Only Arrow log format provides buffer allocator.");
@@ -367,20 +414,16 @@ public class LogRecordReadContext
     @Nullable
     @Override
     public ProjectedRow getOutputProjectedRow(int schemaId) {
-
-        if (target == null || isProjectionPushDowned() || schemaId == target.schemaId) {
-            return null;
-        }
-
-        // TODO: should we cache the projection?
-        Schema originSchema = schemaGetter.getSchema(schemaId);
-        Schema expectedSchema = schemaGetter.getSchema(target.schemaId);
-        return ProjectedRow.from(originSchema, expectedSchema);
+        checkArgument(
+                logFormat == LogFormat.INDEXED || logFormat == LogFormat.COMPACTED,
+                "Only indexed and compacted log formats provide output projected rows.");
+        int[] mapping = getSchemaEvolutionMapping(schemaId);
+        return mapping == null ? null : ProjectedRow.from(mapping);
     }
 
     public void close() {
-        vectorSchemaRootMap.values().forEach(VectorSchemaRoot::close);
-        vectorSchemaRootMap.clear();
+        arrowReadPlans.values().forEach(ArrowReadPlan::close);
+        arrowReadPlans.clear();
         if (bufferAllocator != null) {
             bufferAllocator.close();
         }
@@ -417,36 +460,52 @@ public class LogRecordReadContext
 
     private final class UnshadedArrowBatchAccessImpl implements UnshadedArrowBatchAccess {
         private final org.apache.arrow.memory.BufferAllocator allocator;
+        private final RowType rowType;
         private org.apache.arrow.vector.VectorSchemaRoot readRoot;
         private org.apache.arrow.vector.VectorSchemaRoot outputRoot;
 
         private UnshadedArrowBatchAccessImpl(int schemaId) {
+            this.rowType = getRowType(schemaId);
             this.allocator =
                     (org.apache.arrow.memory.BufferAllocator) getOrCreateUnshadedBufferAllocator();
             this.readRoot =
                     org.apache.arrow.vector.VectorSchemaRoot.create(
-                            org.apache.fluss.utils.UnshadedArrowReadUtils.toArrowSchema(
-                                    getRowType(schemaId)),
+                            org.apache.fluss.utils.UnshadedArrowReadUtils.toArrowSchema(rowType),
                             allocator);
             this.outputRoot = readRoot;
         }
 
         @Override
         public void loadArrowBatch(MemorySegment segment, int arrowOffset, int arrowLength) {
-            UnshadedArrowReadUtils.loadArrowBatch(
-                    segment, arrowOffset, arrowLength, readRoot, allocator);
+            readRoot =
+                    UnshadedArrowReadUtils.loadArrowBatch(
+                            segment, arrowOffset, arrowLength, readRoot, allocator, rowType);
+            outputRoot = readRoot;
         }
 
         @Override
         public ArrowBatchData createArrowBatchData(
                 long baseLogOffset, long timestamp, int schemaId) {
-            int[] schemaMapping = getSchemaEvolutionMapping(schemaId);
-            if (schemaMapping != null) {
-                outputRoot =
-                        UnshadedArrowReadUtils.projectVectorSchemaRoot(
-                                readRoot, target.dataRowType, schemaMapping, allocator);
-                readRoot.close();
-                readRoot = null;
+            if (target != null) {
+                int[] schemaMapping = getSchemaEvolutionMapping(schemaId);
+                int[] outputMapping =
+                        Arrays.stream(target.selectedFields)
+                                .map(i -> schemaMapping == null ? i : schemaMapping[i])
+                                .toArray();
+                boolean identity = outputMapping.length == readRoot.getFieldVectors().size();
+                for (int i = 0; identity && i < outputMapping.length; i++) {
+                    identity = outputMapping[i] == i;
+                }
+                if (!identity) {
+                    outputRoot =
+                            UnshadedArrowReadUtils.projectVectorSchemaRoot(
+                                    readRoot,
+                                    target.dataRowType.project(target.selectedFields),
+                                    outputMapping,
+                                    allocator);
+                    readRoot.close();
+                    readRoot = null;
+                }
             }
             ArrowBatchData arrowBatchData =
                     new ArrowBatchData(outputRoot, baseLogOffset, timestamp, schemaId);
@@ -504,10 +563,23 @@ public class LogRecordReadContext
         /** The field indices to select from the data row type. */
         final int[] selectedFields;
 
+        /** Sorted positions in the full target schema for server-side projection, or null. */
+        @Nullable final int[] sourceFields;
+
         /** Pre-built field getters corresponding to {@link #selectedFields}. */
         final FieldGetter[] fieldGetters;
 
         ReadTarget(int schemaId, RowType dataRowType, int[] selectedFields, LogFormat logFormat) {
+            this(schemaId, dataRowType, selectedFields, logFormat, null);
+        }
+
+        ReadTarget(
+                int schemaId,
+                RowType dataRowType,
+                int[] selectedFields,
+                LogFormat logFormat,
+                @Nullable int[] sourceFields) {
+            this.sourceFields = sourceFields;
             this.schemaId = schemaId;
             this.dataRowType = dataRowType;
             this.selectedFields = selectedFields;

@@ -22,6 +22,7 @@ import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.cluster.ConfigEntry;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.InvalidPartitionException;
 import org.apache.fluss.exception.KvSnapshotNotExistException;
 import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
 import org.apache.fluss.exception.NonPrimaryKeyTableException;
@@ -39,6 +40,7 @@ import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.predicate.Predicate;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.rpc.RpcGatewayService;
 import org.apache.fluss.rpc.gateway.AdminReadOnlyGateway;
@@ -82,6 +84,7 @@ import org.apache.fluss.rpc.messages.TableExistsResponse;
 import org.apache.fluss.rpc.netty.server.Session;
 import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.ApiManager;
+import org.apache.fluss.rpc.util.PredicateMessageUtils;
 import org.apache.fluss.security.acl.AclBinding;
 import org.apache.fluss.security.acl.AclBindingFilter;
 import org.apache.fluss.security.acl.OperationType;
@@ -99,9 +102,11 @@ import org.apache.fluss.server.metadata.TableMetadata;
 import org.apache.fluss.server.tablet.TabletService;
 import org.apache.fluss.server.utils.ServerRpcMessageUtils;
 import org.apache.fluss.server.zk.ZooKeeperClient;
+import org.apache.fluss.server.zk.ZooKeeperUtils;
 import org.apache.fluss.server.zk.data.BucketSnapshot;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
+import org.apache.fluss.types.RowType;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -137,6 +142,7 @@ import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toPbDatabaseSu
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toTablePath;
 import static org.apache.fluss.server.zk.data.LeaderAndIsr.NO_LEADER;
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
+import static org.apache.fluss.utils.PartitionUtils.partitionRowType;
 import static org.apache.fluss.utils.Preconditions.checkState;
 
 /**
@@ -391,7 +397,7 @@ public abstract class RpcServiceBase extends RpcGatewayService implements AdminR
     private Map<Long, List<BucketMetadata>> getPartitionBucketMetadataForDescribeBuckets(
             TablePath tablePath, Collection<Long> partitionIds) {
         try {
-            return zkClient.getBucketMetadataForPartitions(partitionIds);
+            return ZooKeeperUtils.describePartitionBuckets(zkClient, partitionIds);
         } catch (Exception e) {
             throw new FlussRuntimeException(
                     String.format("Failed to describe buckets for table '%s'.", tablePath), e);
@@ -401,8 +407,7 @@ public abstract class RpcServiceBase extends RpcGatewayService implements AdminR
     private List<BucketMetadata> getTableBucketMetadataForDescribeBuckets(
             TablePath tablePath, long tableId) {
         try {
-            return zkClient.getBucketMetadataForTables(Collections.singleton(tableId))
-                    .getOrDefault(tableId, Collections.emptyList());
+            return ZooKeeperUtils.describeTableBuckets(zkClient, tableId);
         } catch (Exception e) {
             throw new FlussRuntimeException(
                     String.format("Failed to describe buckets for table '%s'.", tablePath), e);
@@ -633,8 +638,32 @@ public abstract class RpcServiceBase extends RpcGatewayService implements AdminR
         TableInfo tableInfo = metadataManager.getTable(tablePath);
         List<String> partitionKeys = tableInfo.getPartitionKeys();
 
+        boolean includeSystemPartitions =
+                request.hasIncludeSystemPartitions() && request.isIncludeSystemPartitions();
         Map<String, PartitionRegistration> partitionRegistrations;
-        if (request.hasPartialPartitionSpec()) {
+        if (request.hasPartitionPredicate()) {
+            if (request.hasPartialPartitionSpec()) {
+                throw new InvalidPartitionException(
+                        "A partition predicate cannot be combined with a partition spec.");
+            }
+            if (!tableInfo.isPartitioned()) {
+                throw new TableNotPartitionedException(
+                        "Table '" + tablePath + "' is not a partitioned table.");
+            }
+            RowType partitionType = partitionRowType(tableInfo);
+            Predicate predicate;
+            try {
+                predicate =
+                        PredicateMessageUtils.toPredicate(
+                                request.getPartitionPredicate(), partitionType);
+            } catch (IllegalArgumentException | IllegalStateException e) {
+                throw new InvalidPartitionException(
+                        "Invalid partition predicate: " + e.getMessage());
+            }
+            partitionRegistrations =
+                    metadataManager.listPartitionsByPredicate(
+                            tableInfo, partitionType, predicate, includeSystemPartitions);
+        } else if (request.hasPartialPartitionSpec()) {
             ResolvedPartitionSpec partitionSpecFromRequest =
                     toResolvedPartitionSpec(request.getPartialPartitionSpec());
             partitionRegistrations =
@@ -642,8 +671,6 @@ public abstract class RpcServiceBase extends RpcGatewayService implements AdminR
         } else {
             partitionRegistrations = metadataManager.listPartitions(tablePath, tableInfo, null);
         }
-        boolean includeSystemPartitions =
-                request.hasIncludeSystemPartitions() && request.isIncludeSystemPartitions();
         if (!includeSystemPartitions) {
             partitionRegistrations.remove(HISTORICAL_PARTITION_VALUE);
         }
@@ -732,7 +759,8 @@ public abstract class RpcServiceBase extends RpcGatewayService implements AdminR
         AclBindingFilter aclBindingFilter = toAclFilter(request.getAclFilter());
         try {
             Collection<AclBinding> acls = authorizer.listAcls(currentSession(), aclBindingFilter);
-            return CompletableFuture.completedFuture(makeListAclsResponse(acls));
+            boolean includeGroupAcls = currentApiVersion() >= 1;
+            return CompletableFuture.completedFuture(makeListAclsResponse(acls, includeGroupAcls));
         } catch (Exception e) {
             throw new FlussRuntimeException(
                     String.format("Failed to list acls for resource: %s", aclBindingFilter), e);
@@ -851,13 +879,14 @@ public abstract class RpcServiceBase extends RpcGatewayService implements AdminR
                 authorizedPartitions.add(path);
             }
         }
+        Map<PhysicalTablePath, PartitionMetadata> metadataFromCache =
+                metadataProvider.getPartitionsMetadataFromCache(authorizedPartitions);
         List<PartitionMetadata> partitionsMetadata = new ArrayList<>();
         List<PhysicalTablePath> unknownPartitions = new ArrayList<>();
         for (PhysicalTablePath partitionPath : authorizedPartitions) {
-            Optional<PartitionMetadata> metadataFromCache =
-                    metadataProvider.getPartitionMetadataFromCache(partitionPath);
-            if (metadataFromCache.isPresent()) {
-                partitionsMetadata.add(metadataFromCache.get());
+            PartitionMetadata cached = metadataFromCache.get(partitionPath);
+            if (cached != null) {
+                partitionsMetadata.add(cached);
             } else {
                 unknownPartitions.add(partitionPath);
             }

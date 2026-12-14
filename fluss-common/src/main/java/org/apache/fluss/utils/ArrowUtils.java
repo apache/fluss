@@ -19,6 +19,7 @@ package org.apache.fluss.utils;
 
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.compression.ArrowCompressionFactory;
+import org.apache.fluss.exception.CorruptMessageException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.record.FlussVectorLoader;
@@ -41,6 +42,8 @@ import org.apache.fluss.row.arrow.vectors.ArrowTimestampNtzColumnVector;
 import org.apache.fluss.row.arrow.vectors.ArrowTinyIntColumnVector;
 import org.apache.fluss.row.arrow.vectors.ArrowVarBinaryColumnVector;
 import org.apache.fluss.row.arrow.vectors.ArrowVarCharColumnVector;
+import org.apache.fluss.row.arrow.vectors.ArrowVariantColumnVector;
+import org.apache.fluss.row.arrow.vectors.ShreddedVariantColumnVector;
 import org.apache.fluss.row.arrow.writers.ArrowArrayWriter;
 import org.apache.fluss.row.arrow.writers.ArrowBigIntWriter;
 import org.apache.fluss.row.arrow.writers.ArrowBinaryWriter;
@@ -53,6 +56,7 @@ import org.apache.fluss.row.arrow.writers.ArrowFloatWriter;
 import org.apache.fluss.row.arrow.writers.ArrowIntWriter;
 import org.apache.fluss.row.arrow.writers.ArrowMapWriter;
 import org.apache.fluss.row.arrow.writers.ArrowRowWriter;
+import org.apache.fluss.row.arrow.writers.ArrowShreddedVariantWriter;
 import org.apache.fluss.row.arrow.writers.ArrowSmallIntWriter;
 import org.apache.fluss.row.arrow.writers.ArrowTimeWriter;
 import org.apache.fluss.row.arrow.writers.ArrowTimestampLtzWriter;
@@ -60,9 +64,14 @@ import org.apache.fluss.row.arrow.writers.ArrowTimestampNtzWriter;
 import org.apache.fluss.row.arrow.writers.ArrowTinyIntWriter;
 import org.apache.fluss.row.arrow.writers.ArrowVarBinaryWriter;
 import org.apache.fluss.row.arrow.writers.ArrowVarCharWriter;
+import org.apache.fluss.row.arrow.writers.ArrowVariantWriter;
 import org.apache.fluss.row.columnar.ColumnVector;
 import org.apache.fluss.row.columnar.VectorizedColumnBatch;
 import org.apache.fluss.shaded.arrow.com.google.flatbuffers.FlatBufferBuilder;
+import org.apache.fluss.shaded.arrow.org.apache.arrow.flatbuf.BodyCompression;
+import org.apache.fluss.shaded.arrow.org.apache.arrow.flatbuf.Buffer;
+import org.apache.fluss.shaded.arrow.org.apache.arrow.flatbuf.FieldNode;
+import org.apache.fluss.shaded.arrow.org.apache.arrow.flatbuf.Message;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.flatbuf.MessageHeader;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.flatbuf.RecordBatch;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.ArrowBuf;
@@ -132,14 +141,20 @@ import org.apache.fluss.types.StringType;
 import org.apache.fluss.types.TimeType;
 import org.apache.fluss.types.TimestampType;
 import org.apache.fluss.types.TinyIntType;
+import org.apache.fluss.types.VariantType;
+
+import javax.annotation.Nullable;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
+import java.nio.channels.FileChannel;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 import static org.apache.fluss.shaded.arrow.org.apache.arrow.vector.ipc.message.MessageSerializer.deserializeRecordBatch;
@@ -168,23 +183,124 @@ public class ArrowUtils {
             VectorSchemaRoot schemaRoot,
             BufferAllocator allocator,
             RowType rowType) {
+        try (ArrowRecordBatch batch =
+                deserializeArrowRecordBatch(segment, arrowOffset, arrowLength, allocator)) {
+            new FlussVectorLoader(schemaRoot, ArrowCompressionFactory.INSTANCE).load(batch);
+        }
+        return createArrowReader(schemaRoot, rowType);
+    }
+
+    /** Creates an {@link ArrowReader} over the vectors already loaded into the schema root. */
+    public static ArrowReader createArrowReader(VectorSchemaRoot loadedRoot, RowType rowType) {
+        List<FieldVector> fieldVectors = loadedRoot.getFieldVectors();
+        ColumnVector[] columnVectors = new ColumnVector[fieldVectors.size()];
+        for (int i = 0; i < columnVectors.length; i++) {
+            columnVectors[i] = createArrowColumnVector(fieldVectors.get(i), rowType.getTypeAt(i));
+        }
+        return new ArrowReader(columnVectors, loadedRoot.getRowCount());
+    }
+
+    /**
+     * Deserializes an {@link ArrowRecordBatch} from the specified memory segment. The buffers are
+     * still compressed; the caller owns the returned batch and must close it.
+     */
+    public static ArrowRecordBatch deserializeArrowRecordBatch(
+            MemorySegment segment, int arrowOffset, int arrowLength, BufferAllocator allocator) {
         ByteBuffer arrowBatchBuffer = segment.wrap(arrowOffset, arrowLength);
         try (ReadChannel channel =
-                        new ReadChannel(new ByteBufferReadableChannel(arrowBatchBuffer));
-                ArrowRecordBatch batch = deserializeRecordBatch(channel, allocator)) {
-            FlussVectorLoader vectorLoader =
-                    new FlussVectorLoader(schemaRoot, ArrowCompressionFactory.INSTANCE);
-            vectorLoader.load(batch);
-            List<ColumnVector> columnVectors = new ArrayList<>();
-            List<FieldVector> fieldVectors = schemaRoot.getFieldVectors();
-            for (int i = 0; i < fieldVectors.size(); i++) {
-                columnVectors.add(
-                        createArrowColumnVector(fieldVectors.get(i), rowType.getTypeAt(i)));
-            }
-            return new ArrowReader(
-                    columnVectors.toArray(new ColumnVector[0]), schemaRoot.getRowCount());
+                new ReadChannel(new ByteBufferReadableChannel(arrowBatchBuffer))) {
+            return deserializeRecordBatch(channel, allocator);
         } catch (IOException e) {
             throw new RuntimeException("Failed to deserialize ArrowRecordBatch.", e);
+        }
+    }
+
+    /**
+     * Deserializes a batch using metadata already read by the caller. The supplied range starts at
+     * the IPC body. Null index arrays load the whole body; otherwise only selected field nodes and
+     * buffers are copied. The caller owns the returned, still-compressed batch.
+     *
+     * @param nodeCount the expected total number of field nodes in the source batch
+     * @param bufferCount the expected total number of buffers in the source batch
+     * @param nodeIndexes source field node indexes in projected schema order, or null for all
+     * @param bufferIndexes source buffer indexes for the selected nodes, or null for all
+     */
+    public static ArrowRecordBatch deserializeArrowRecordBatch(
+            Message metadata,
+            MemorySegment segment,
+            int bodyOffset,
+            int bodyLength,
+            BufferAllocator allocator,
+            int nodeCount,
+            int bufferCount,
+            @Nullable int[] nodeIndexes,
+            @Nullable int[] bufferIndexes) {
+        RecordBatch batch =
+                validateRecordBatchMetadata(metadata, bodyLength, nodeCount, bufferCount);
+        try {
+            if (nodeIndexes == null) {
+                ArrowBuf body = allocator.buffer(metadata.bodyLength());
+                boolean transferred = false;
+                try {
+                    body.setBytes(0, segment.wrap(bodyOffset, (int) metadata.bodyLength()));
+                    body.writerIndex(metadata.bodyLength());
+                    // MessageSerializer consumes the initial body reference on success.
+                    ArrowRecordBatch result = MessageSerializer.deserializeRecordBatch(batch, body);
+                    transferred = true;
+                    return result;
+                } finally {
+                    if (!transferred) {
+                        body.close();
+                    }
+                }
+            }
+            return copySelectedBuffers(
+                    (offset, target, targetOffset, length) ->
+                            target.setBytes(
+                                    targetOffset, segment.wrap(bodyOffset + offset, length)),
+                    metadata.bodyLength(),
+                    batch,
+                    allocator,
+                    nodeIndexes,
+                    bufferIndexes);
+        } catch (IOException e) {
+            throw new CorruptMessageException("Failed to deserialize Arrow record batch.", e);
+        }
+    }
+
+    /**
+     * Deserializes selected field nodes and buffers directly from a file using metadata already
+     * read by the caller. The range starts at the IPC body. Selected buffers are read into
+     * Arrow-owned memory without changing the channel position.
+     */
+    public static ArrowRecordBatch deserializeProjectedArrowRecordBatch(
+            Message metadata,
+            FileChannel channel,
+            long bodyOffset,
+            int bodyLength,
+            BufferAllocator allocator,
+            int nodeCount,
+            int bufferCount,
+            int[] nodeIndexes,
+            int[] bufferIndexes) {
+        checkArgument(nodeIndexes != null && bufferIndexes != null, "A projection is required.");
+        RecordBatch batch =
+                validateRecordBatchMetadata(metadata, bodyLength, nodeCount, bufferCount);
+        try {
+            return copySelectedBuffers(
+                    (offset, target, targetOffset, length) ->
+                            FileUtils.readFullyOrFail(
+                                    channel,
+                                    target.nioBuffer(targetOffset, length),
+                                    bodyOffset + offset,
+                                    "projected Arrow buffer"),
+                    metadata.bodyLength(),
+                    batch,
+                    allocator,
+                    nodeIndexes,
+                    bufferIndexes);
+        } catch (IOException e) {
+            throw new FlussRuntimeException("Failed to read projected Arrow record batch.", e);
         }
     }
 
@@ -252,18 +368,120 @@ public class ArrowUtils {
         }
     }
 
+    /** Estimates the IPC body size, including child buffers and per-buffer 8-byte padding. */
     public static long estimateArrowBodyLength(VectorSchemaRoot root) {
         long bufferSize = 0;
         for (FieldVector vector : root.getFieldVectors()) {
-            for (ArrowBuf buf : vector.getFieldBuffers()) {
-                bufferSize += buf.readableBytes();
-                bufferSize = DataSizeRoundingUtil.roundUpTo8Multiple(bufferSize);
-            }
+            bufferSize += estimateArrowBodyLength(vector);
+        }
+        return bufferSize;
+    }
+
+    private static long estimateArrowBodyLength(FieldVector vector) {
+        long bufferSize = 0;
+        for (ArrowBuf buffer : vector.getFieldBuffers()) {
+            bufferSize += DataSizeRoundingUtil.roundUpTo8Multiple(buffer.readableBytes());
+        }
+        for (FieldVector child : vector.getChildrenFromFields()) {
+            bufferSize += estimateArrowBodyLength(child);
         }
         return bufferSize;
     }
 
     // ------------------------------------------------------------------------------------------
+
+    private static RecordBatch validateRecordBatchMetadata(
+            Message metadata, int availableBodyBytes, int nodeCount, int bufferCount) {
+        checkArgument(
+                metadata.headerType() == MessageHeader.RecordBatch,
+                "Expected Arrow record batch, but found message type %s.",
+                metadata.headerType());
+        checkArgument(
+                metadata.bodyLength() >= 0 && metadata.bodyLength() <= availableBodyBytes,
+                "Invalid Arrow body length %s: only %s bytes available.",
+                metadata.bodyLength(),
+                availableBodyBytes);
+        RecordBatch batch = (RecordBatch) metadata.header(new RecordBatch());
+        checkArgument(
+                batch.nodesLength() == nodeCount,
+                "Expected %s Arrow field nodes, but found %s.",
+                nodeCount,
+                batch.nodesLength());
+        checkArgument(
+                batch.buffersLength() == bufferCount,
+                "Expected %s Arrow buffers, but found %s.",
+                bufferCount,
+                batch.buffersLength());
+        return batch;
+    }
+
+    @FunctionalInterface
+    private interface SelectedBufferReader {
+        void read(int offset, ArrowBuf target, long targetOffset, int length) throws IOException;
+    }
+
+    private static ArrowRecordBatch copySelectedBuffers(
+            SelectedBufferReader reader,
+            long bodyLength,
+            RecordBatch batch,
+            BufferAllocator allocator,
+            int[] nodeIndexes,
+            int[] bufferIndexes)
+            throws IOException {
+        checkArgument(
+                batch.length() >= 0 && batch.length() <= Integer.MAX_VALUE,
+                "Invalid Arrow record count: %s.",
+                batch.length());
+        List<ArrowFieldNode> nodes = new ArrayList<>(nodeIndexes.length);
+        for (int index : nodeIndexes) {
+            FieldNode node = batch.nodes(index);
+            nodes.add(new ArrowFieldNode(node.length(), node.nullCount()));
+        }
+
+        int[] offsets = new int[bufferIndexes.length];
+        int[] lengths = new int[bufferIndexes.length];
+        long selectedBodyLength = 0;
+        for (int i = 0; i < bufferIndexes.length; i++) {
+            Buffer buffer = batch.buffers(bufferIndexes[i]);
+            long offset = buffer.offset();
+            long length = buffer.length();
+            checkArgument(
+                    offset >= 0 && length >= 0 && offset <= bodyLength - length,
+                    "Arrow buffer %s range [%s, %s) exceeds body length %s.",
+                    bufferIndexes[i],
+                    offset,
+                    offset + length,
+                    bodyLength);
+            offsets[i] = (int) offset;
+            lengths[i] = (int) length;
+            selectedBodyLength += DataSizeRoundingUtil.roundUpTo8Multiple(length);
+        }
+        checkArgument(
+                selectedBodyLength <= Integer.MAX_VALUE,
+                "Projected Arrow body is too large: %s bytes.",
+                selectedBodyLength);
+        BodyCompression compression = batch.compression();
+        ArrowBodyCompression bodyCompression =
+                compression == null
+                        ? NoCompressionCodec.DEFAULT_BODY_COMPRESSION
+                        : new ArrowBodyCompression(compression.codec(), compression.method());
+
+        // Use one compact allocation and keep each selected buffer aligned. The record batch
+        // retains its slices, so closing this allocation releases only our initial reference.
+        try (ArrowBuf body = allocator.buffer(selectedBodyLength)) {
+            List<ArrowBuf> buffers = new ArrayList<>(bufferIndexes.length);
+            long offset = 0;
+            for (int i = 0; i < bufferIndexes.length; i++) {
+                int length = lengths[i];
+                if (length > 0) {
+                    reader.read(offsets[i], body, offset, length);
+                }
+                buffers.add(body.slice(offset, length));
+                offset += DataSizeRoundingUtil.roundUpTo8Multiple((long) length);
+            }
+            return new ArrowRecordBatch((int) batch.length(), nodes, buffers, bodyCompression);
+        }
+    }
 
     private static List<Field> flattenFields(List<Field> fields) {
         List<Field> allFields = new ArrayList<>();
@@ -363,6 +581,11 @@ public class ArrowUtils {
                                 fieldVectors.get(i), rowType.getTypeAt(i));
             }
             return new ArrowRowWriter(vector, fieldWriters);
+        } else if (vector instanceof StructVector && dataType instanceof VariantType) {
+            StructVector variant = (StructVector) vector;
+            return variant.getChild("typed_value") == null
+                    ? new ArrowVariantWriter(variant)
+                    : new ArrowShreddedVariantWriter(variant);
         } else {
             throw new UnsupportedOperationException(
                     String.format("Unsupported type %s.", dataType));
@@ -427,6 +650,11 @@ public class ArrowUtils {
                                 fieldVectors.get(i), rowType.getTypeAt(i));
             }
             return new ArrowRowColumnVector(structVector, new VectorizedColumnBatch(columnVectors));
+        } else if (vector instanceof StructVector && dataType instanceof VariantType) {
+            StructVector variant = (StructVector) vector;
+            return variant.getChild("typed_value") == null
+                    ? new ArrowVariantColumnVector(variant)
+                    : new ShreddedVariantColumnVector(variant);
         } else {
             throw new UnsupportedOperationException(
                     String.format("Unsupported type %s.", dataType));
@@ -434,6 +662,26 @@ public class ArrowUtils {
     }
 
     private static Field toArrowField(String fieldName, DataType logicalType) {
+        if (logicalType instanceof VariantType) {
+            // Arrow 15 preserves extension metadata on the storage struct without requiring
+            // a registered extension type or a newer Arrow dependency.
+            Map<String, String> metadata = new HashMap<>();
+            metadata.put("ARROW:extension:name", "arrow.parquet.variant");
+            metadata.put("ARROW:extension:metadata", "");
+            List<Field> children = new ArrayList<>();
+            children.add(
+                    new Field(
+                            "metadata",
+                            new FieldType(false, ArrowType.Binary.INSTANCE, null),
+                            null));
+            children.add(
+                    new Field("value", new FieldType(true, ArrowType.Binary.INSTANCE, null), null));
+            return new Field(
+                    fieldName,
+                    new FieldType(
+                            logicalType.isNullable(), ArrowType.Struct.INSTANCE, null, metadata),
+                    children);
+        }
         FieldType fieldType =
                 new FieldType(
                         logicalType.isNullable(),

@@ -45,8 +45,8 @@ The **Coordinator Server** uses a multi-stage shutdown process to safely termina
 # Graceful shutdown via SIGTERM
 kill -TERM <coordinator-pid>
 
-# Or using the shutdown script (if available)
-./bin/stop-coordinator.sh
+# Or using the shutdown script
+./bin/coordinator-server.sh stop
 ```
 
 ### Tablet Server Shutdown
@@ -127,7 +127,6 @@ Monitor shutdown-related metrics:
 |---------------|-------------|---------|
 | `tablet-server.controlled-shutdown.max-retries` | Maximum retries for controlled shutdown | 3 |
 | `tablet-server.controlled-shutdown.retry-interval` | Interval between retry attempts | 1000ms |
-| `shutdown.timeout.ms` | General shutdown timeout | 30000 |
 
 ## See Also
 

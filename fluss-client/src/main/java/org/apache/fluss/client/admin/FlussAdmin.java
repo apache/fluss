@@ -28,19 +28,26 @@ import org.apache.fluss.client.utils.ClientRpcMessageUtils;
 import org.apache.fluss.client.utils.ClientUtils;
 import org.apache.fluss.cluster.Cluster;
 import org.apache.fluss.cluster.ServerNode;
+import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.cluster.rebalance.GoalType;
 import org.apache.fluss.cluster.rebalance.RebalanceProgress;
 import org.apache.fluss.cluster.rebalance.ServerTag;
 import org.apache.fluss.config.cluster.AlterConfig;
 import org.apache.fluss.config.cluster.ConfigEntry;
+import org.apache.fluss.exception.ConsumerGroupOwnerNotAvailableException;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.InvalidServerTypeException;
 import org.apache.fluss.exception.LeaderNotAvailableException;
+import org.apache.fluss.exception.NotCoordinatorLeaderException;
 import org.apache.fluss.exception.PartitionNotExistException;
+import org.apache.fluss.exception.RetriableException;
+import org.apache.fluss.exception.TableNotPartitionedException;
 import org.apache.fluss.metadata.BucketInfo;
 import org.apache.fluss.metadata.DatabaseChange;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.DatabaseInfo;
 import org.apache.fluss.metadata.DatabaseSummary;
+import org.apache.fluss.metadata.GroupId;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.PhysicalTablePath;
@@ -53,6 +60,7 @@ import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.metadata.TableStats;
+import org.apache.fluss.predicate.Predicate;
 import org.apache.fluss.rpc.GatewayClientProxy;
 import org.apache.fluss.rpc.RetryableGatewayClientProxy;
 import org.apache.fluss.rpc.RpcClient;
@@ -65,13 +73,15 @@ import org.apache.fluss.rpc.messages.AlterClusterConfigsRequest;
 import org.apache.fluss.rpc.messages.AlterDatabaseRequest;
 import org.apache.fluss.rpc.messages.AlterTableRequest;
 import org.apache.fluss.rpc.messages.CancelRebalanceRequest;
+import org.apache.fluss.rpc.messages.CommitConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.CreateAclsRequest;
 import org.apache.fluss.rpc.messages.CreateDatabaseRequest;
 import org.apache.fluss.rpc.messages.CreateTableFromLakeRequest;
-import org.apache.fluss.rpc.messages.CreateTableFromLakeResponse;
 import org.apache.fluss.rpc.messages.CreateTableRequest;
 import org.apache.fluss.rpc.messages.DatabaseExistsRequest;
 import org.apache.fluss.rpc.messages.DatabaseExistsResponse;
+import org.apache.fluss.rpc.messages.DeleteConsumerGroupsRequest;
+import org.apache.fluss.rpc.messages.DeleteConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.DeleteProducerOffsetsRequest;
 import org.apache.fluss.rpc.messages.DescribeBucketsRequest;
 import org.apache.fluss.rpc.messages.DescribeClusterConfigsRequest;
@@ -79,7 +89,9 @@ import org.apache.fluss.rpc.messages.DescribeClusterRequest;
 import org.apache.fluss.rpc.messages.DropAclsRequest;
 import org.apache.fluss.rpc.messages.DropDatabaseRequest;
 import org.apache.fluss.rpc.messages.DropTableRequest;
+import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerRequest;
 import org.apache.fluss.rpc.messages.GetClusterHealthRequest;
+import org.apache.fluss.rpc.messages.GetConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.GetDatabaseInfoRequest;
 import org.apache.fluss.rpc.messages.GetKvSnapshotMetadataRequest;
 import org.apache.fluss.rpc.messages.GetLakeSnapshotRequest;
@@ -90,6 +102,7 @@ import org.apache.fluss.rpc.messages.GetTableSchemaRequest;
 import org.apache.fluss.rpc.messages.GetTableStatsRequest;
 import org.apache.fluss.rpc.messages.GetTableStatsResponse;
 import org.apache.fluss.rpc.messages.ListAclsRequest;
+import org.apache.fluss.rpc.messages.ListConsumerGroupsRequest;
 import org.apache.fluss.rpc.messages.ListDatabasesRequest;
 import org.apache.fluss.rpc.messages.ListDatabasesResponse;
 import org.apache.fluss.rpc.messages.ListKvSnapshotsRequest;
@@ -104,9 +117,8 @@ import org.apache.fluss.rpc.messages.ListTablesResponse;
 import org.apache.fluss.rpc.messages.PbAlterConfig;
 import org.apache.fluss.rpc.messages.PbKeyValue;
 import org.apache.fluss.rpc.messages.PbListOffsetsRespForBucket;
+import org.apache.fluss.rpc.messages.PbListedGroup;
 import org.apache.fluss.rpc.messages.PbPartitionInfo;
-import org.apache.fluss.rpc.messages.PbTableInfo;
-import org.apache.fluss.rpc.messages.PbTablePath;
 import org.apache.fluss.rpc.messages.PbTableStatsRespForBucket;
 import org.apache.fluss.rpc.messages.RebalanceRequest;
 import org.apache.fluss.rpc.messages.RebalanceResponse;
@@ -115,9 +127,12 @@ import org.apache.fluss.rpc.messages.RemoveServerTagRequest;
 import org.apache.fluss.rpc.messages.TableExistsRequest;
 import org.apache.fluss.rpc.messages.TableExistsResponse;
 import org.apache.fluss.rpc.protocol.ApiError;
+import org.apache.fluss.rpc.util.PredicateMessageUtils;
 import org.apache.fluss.security.acl.AclBinding;
 import org.apache.fluss.security.acl.AclBindingFilter;
+import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.ExceptionUtils;
+import org.apache.fluss.utils.PartitionUtils;
 import org.apache.fluss.utils.concurrent.ExecutorThreadFactory;
 import org.apache.fluss.utils.concurrent.FutureUtils;
 
@@ -127,9 +142,11 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -166,7 +183,9 @@ public class FlussAdmin implements Admin {
 
     /**
      * Retries on the coordinator after a metadata refresh, so that a stale coordinator address is
-     * recovered. Only use it for idempotent read requests, see the TODO in the constructor.
+     * recovered. Only use it for idempotent read requests, because it retries on any {@link
+     * RetriableException}. Non-idempotent writes go through {@link #gateway}, which only retries
+     * errors that are guaranteed to be raised before the request is executed.
      */
     private final AdminGateway retryableCoordinatorGateway;
 
@@ -181,15 +200,25 @@ public class FlussAdmin implements Admin {
                     1, new ExecutorThreadFactory("fluss-admin-metadata-refresh"));
 
     public FlussAdmin(RpcClient client, MetadataUpdater metadataUpdater) {
-        // TODO: AdminGateway includes non-idempotent write operations (createTable, dropTable,
-        //  createDatabase, etc.). Wrapping it with RetryableGatewayClientProxy is unsafe because
-        //  a request may succeed on the server while the response is lost (surfacing as a
-        //  RetriableException), causing a duplicate mutation on retry. A future phase should
-        //  introduce idempotent retry semantics (e.g., request-id deduplication) before enabling
-        //  retry on the write gateway.
-        this.gateway =
+        AdminGateway rawGateway =
                 GatewayClientProxy.createGatewayProxy(
                         metadataUpdater::getCoordinatorServer, client, AdminGateway.class);
+        // Refresh metadata for recoverable failures, but don't retry generic network errors because
+        // a non-idempotent write may already have succeeded. NotCoordinatorLeaderException is safe
+        // to retry because the standby rejects the request before invoking the coordinator API,
+        // and InvalidServerTypeException is raised during the handshake before sending the request.
+        this.gateway =
+                RetryableGatewayClientProxy.createRetryableGatewayProxy(
+                        rawGateway,
+                        metadataUpdater::refreshClusterUntilAvailable,
+                        refreshExecutor,
+                        cause ->
+                                cause instanceof NotCoordinatorLeaderException
+                                        || cause instanceof RetriableException,
+                        cause ->
+                                cause instanceof NotCoordinatorLeaderException
+                                        || cause instanceof InvalidServerTypeException,
+                        AdminGateway.class);
         AdminGateway rawReadOnlyGateway =
                 GatewayClientProxy.createGatewayProxy(
                         metadataUpdater::getRandomTabletServer, client, AdminGateway.class);
@@ -201,7 +230,7 @@ public class FlussAdmin implements Admin {
                         AdminGateway.class);
         this.retryableCoordinatorGateway =
                 RetryableGatewayClientProxy.createRetryableGatewayProxy(
-                        gateway,
+                        rawGateway,
                         metadataUpdater::refreshClusterUntilAvailable,
                         refreshExecutor,
                         AdminGateway.class);
@@ -359,7 +388,10 @@ public class FlussAdmin implements Admin {
                 .setDatabaseName(tablePath.getDatabaseName())
                 .setTableName(tablePath.getTableName());
         return gateway.createTableFromLake(request)
-                .thenApply(response -> toTableInfo(tablePath, response));
+                .thenApply(
+                        response ->
+                                ClientRpcMessageUtils.toTableInfo(
+                                        tablePath, response.getTableInfo()));
     }
 
     @Override
@@ -473,15 +505,44 @@ public class FlussAdmin implements Admin {
         return listPartitionInfos(tablePath, partitionSpec, false);
     }
 
+    @Override
+    public CompletableFuture<List<PartitionInfo>> listPartitionInfosByPredicate(
+            TableInfo tableInfo, Predicate predicate, boolean includeSystemPartitions) {
+        TablePath tablePath = tableInfo.getTablePath();
+        if (!tableInfo.isPartitioned()) {
+            return FutureUtils.completedExceptionally(
+                    new TableNotPartitionedException(
+                            "Table '" + tablePath + "' is not a partitioned table."));
+        }
+        RowType partitionRowType = PartitionUtils.partitionRowType(tableInfo);
+        ListPartitionInfosRequest request = createListPartitionInfosRequest(tablePath);
+        try {
+            request.setPartitionPredicate(
+                    PredicateMessageUtils.toPbPredicate(predicate, partitionRowType));
+        } catch (IllegalArgumentException e) {
+            return FutureUtils.completedExceptionally(e);
+        }
+
+        if (includeSystemPartitions) {
+            request.setIncludeSystemPartitions(true);
+        }
+
+        return sendListPartitionInfosRequest(tablePath, includeSystemPartitions, request)
+                .thenApply(
+                        // Older servers ignore the optional predicate and return all partitions.
+                        partitions ->
+                                ClientUtils.filterPartitionInfos(
+                                        partitions,
+                                        partitionRowType,
+                                        predicate,
+                                        includeSystemPartitions));
+    }
+
     private CompletableFuture<List<PartitionInfo>> listPartitionInfos(
             TablePath tablePath,
             @Nullable PartitionSpec partitionSpec,
             boolean includeSystemPartitions) {
-        ListPartitionInfosRequest request = new ListPartitionInfosRequest();
-        request.setTablePath(
-                new PbTablePath()
-                        .setDatabaseName(tablePath.getDatabaseName())
-                        .setTableName(tablePath.getTableName()));
+        ListPartitionInfosRequest request = createListPartitionInfosRequest(tablePath);
         if (partitionSpec != null) {
             request.setPartialPartitionSpec(makePbPartitionSpec(partitionSpec));
         }
@@ -489,6 +550,13 @@ public class FlussAdmin implements Admin {
             request.setIncludeSystemPartitions(true);
         }
 
+        return sendListPartitionInfosRequest(tablePath, includeSystemPartitions, request);
+    }
+
+    private CompletableFuture<List<PartitionInfo>> sendListPartitionInfosRequest(
+            TablePath tablePath,
+            boolean includeSystemPartitions,
+            ListPartitionInfosRequest request) {
         return readOnlyGateway
                 .listPartitionInfos(request)
                 .thenCompose(
@@ -741,6 +809,228 @@ public class FlussAdmin implements Admin {
             Collection<Integer> buckets,
             OffsetSpec offsetSpec) {
         return listOffsets(PhysicalTablePath.of(tablePath, partitionName), buckets, offsetSpec);
+    }
+
+    @Override
+    public AlterConsumerGroupOffsetsResult alterConsumerGroupOffsets(
+            String groupId, Map<TableBucket, OffsetMetadata> newOffsets) {
+        checkNotNull(groupId, "groupId must not be null");
+        checkNotNull(newOffsets, "newOffsets must not be null");
+        Map<TableBucket, CompletableFuture<Void>> futures = new HashMap<>();
+        for (TableBucket tableBucket : newOffsets.keySet()) {
+            futures.put(tableBucket, new CompletableFuture<>());
+        }
+        if (futures.isEmpty()) {
+            return new AlterConsumerGroupOffsetsResult(futures);
+        }
+        CommitConsumerOffsetsRequest request =
+                ClientRpcMessageUtils.makeCommitConsumerOffsetsRequest(groupId, newOffsets);
+        groupOwnerGateway(groupId)
+                .thenCompose(owner -> owner.commitConsumerOffsets(request))
+                .whenComplete(
+                        (response, failure) -> {
+                            if (failure != null) {
+                                futures.values()
+                                        .forEach(future -> future.completeExceptionally(failure));
+                                return;
+                            }
+                            Map<TableBucket, ApiError> errors =
+                                    ClientRpcMessageUtils.toCommitConsumerOffsetsErrors(response);
+                            futures.forEach(
+                                    (tableBucket, future) -> {
+                                        ApiError error = errors.get(tableBucket);
+                                        if (error == null) {
+                                            future.completeExceptionally(
+                                                    new FlussRuntimeException(
+                                                            "AlterConsumerOffsets response is "
+                                                                    + "missing bucket "
+                                                                    + tableBucket));
+                                        } else if (error.isFailure()) {
+                                            future.completeExceptionally(error.exception());
+                                        } else {
+                                            future.complete(null);
+                                        }
+                                    });
+                        });
+        return new AlterConsumerGroupOffsetsResult(futures);
+    }
+
+    @Override
+    public CompletableFuture<Map<TableBucket, OffsetMetadata>> listConsumerGroupOffsets(
+            String groupId) {
+        return listConsumerGroupOffsets(groupId, (Set<TableBucket>) null);
+    }
+
+    @Override
+    public CompletableFuture<Map<TableBucket, OffsetMetadata>> listConsumerGroupOffsets(
+            String groupId, Set<TableBucket> buckets) {
+        checkNotNull(groupId, "groupId must not be null");
+        if (buckets != null && buckets.isEmpty()) {
+            return CompletableFuture.completedFuture(Collections.emptyMap());
+        }
+        GetConsumerOffsetsRequest request =
+                ClientRpcMessageUtils.makeGetConsumerOffsetsRequest(groupId, buckets);
+        return groupOwnerGateway(groupId)
+                .thenCompose(owner -> owner.getConsumerOffsets(request))
+                .thenApply(ClientRpcMessageUtils::toConsumerOffsets);
+    }
+
+    @Override
+    public CompletableFuture<Collection<String>> listConsumerGroups() {
+        return getServerNodes().thenCompose(this::listConsumerGroupsOnServers);
+    }
+
+    private CompletableFuture<Collection<String>> listConsumerGroupsOnServers(
+            List<ServerNode> serverNodes) {
+        List<CompletableFuture<List<String>>> requests = new ArrayList<>();
+        for (ServerNode server : serverNodes) {
+            if (server.serverType() != ServerType.TABLET_SERVER) {
+                continue;
+            }
+            TabletServerGateway tabletServer = metadataUpdater.newTabletServerClientForNode(server);
+            requests.add(
+                    tabletServer
+                            .listConsumerGroups(new ListConsumerGroupsRequest())
+                            .thenApply(
+                                    response -> {
+                                        List<String> groups = new ArrayList<>();
+                                        for (PbListedGroup group : response.getGroupsList()) {
+                                            groups.add(group.getGroupId());
+                                        }
+                                        return groups;
+                                    }));
+        }
+        if (requests.isEmpty()) {
+            return CompletableFuture.completedFuture(Collections.emptyList());
+        }
+        return CompletableFuture.allOf(requests.toArray(new CompletableFuture[0]))
+                .thenApply(
+                        ignored -> {
+                            Set<String> groups = new HashSet<>();
+                            for (CompletableFuture<List<String>> request : requests) {
+                                groups.addAll(request.join());
+                            }
+                            return groups;
+                        });
+    }
+
+    @Override
+    public DeleteConsumerGroupsResult deleteConsumerGroups(Collection<String> groupIds) {
+        checkNotNull(groupIds, "groupIds must not be null");
+        Set<String> uniqueGroupIds = new HashSet<>();
+        for (String groupId : groupIds) {
+            uniqueGroupIds.add(GroupId.of(groupId).getGroupId());
+        }
+        Map<String, CompletableFuture<Void>> results = new HashMap<>();
+        for (String groupId : uniqueGroupIds) {
+            DeleteConsumerGroupsRequest request = new DeleteConsumerGroupsRequest();
+            request.addGroup(groupId);
+            CompletableFuture<Void> result =
+                    groupOwnerGateway(groupId)
+                            .thenCompose(owner -> owner.deleteConsumerGroups(request))
+                            .thenApply(
+                                    response -> {
+                                        Map<String, ApiError> errors =
+                                                ClientRpcMessageUtils.toDeleteConsumerGroupsErrors(
+                                                        response);
+                                        ApiError error = errors.get(groupId);
+                                        if (error == null) {
+                                            throw new FlussRuntimeException(
+                                                    "DeleteConsumerGroups response is missing "
+                                                            + "group "
+                                                            + groupId);
+                                        }
+                                        if (error.isFailure()) {
+                                            throw error.exception();
+                                        }
+                                        return null;
+                                    });
+            results.put(groupId, result);
+        }
+        return new DeleteConsumerGroupsResult(results);
+    }
+
+    @Override
+    public DeleteConsumerGroupOffsetsResult deleteConsumerGroupOffsets(
+            String groupId, Set<TableBucket> buckets) {
+        checkNotNull(groupId, "groupId must not be null");
+        checkNotNull(buckets, "buckets must not be null");
+        Map<TableBucket, CompletableFuture<Void>> results = new HashMap<>();
+        for (TableBucket bucket : buckets) {
+            results.put(checkNotNull(bucket, "bucket must not be null"), new CompletableFuture<>());
+        }
+        if (results.isEmpty()) {
+            return new DeleteConsumerGroupOffsetsResult(results);
+        }
+
+        DeleteConsumerOffsetsRequest request =
+                ClientRpcMessageUtils.makeDeleteConsumerOffsetsRequest(groupId, buckets);
+        groupOwnerGateway(groupId)
+                .thenCompose(owner -> owner.deleteConsumerOffsets(request))
+                .whenComplete(
+                        (response, failure) -> {
+                            if (failure != null) {
+                                results.values()
+                                        .forEach(future -> future.completeExceptionally(failure));
+                                return;
+                            }
+                            Map<TableBucket, ApiError> errors =
+                                    ClientRpcMessageUtils.toDeleteConsumerOffsetsErrors(response);
+                            results.forEach(
+                                    (bucket, future) -> {
+                                        ApiError error = errors.getOrDefault(bucket, ApiError.NONE);
+                                        if (error.isFailure()) {
+                                            future.completeExceptionally(error.exception());
+                                        } else {
+                                            future.complete(null);
+                                        }
+                                    });
+                        });
+        return new DeleteConsumerGroupOffsetsResult(results);
+    }
+
+    private CompletableFuture<TabletServerGateway> groupOwnerGateway(String groupId) {
+        ServerNode discoveryNode = metadataUpdater.getRandomTabletServer();
+        if (discoveryNode == null) {
+            return failedFuture(
+                    new ConsumerGroupOwnerNotAvailableException(
+                            "No tablet server is known while discovering owner for " + groupId));
+        }
+        TabletServerGateway discoveryGateway =
+                metadataUpdater.newTabletServerClientForNode(discoveryNode.id());
+        if (discoveryGateway == null) {
+            return failedFuture(
+                    new ConsumerGroupOwnerNotAvailableException(
+                            "No gateway is available while discovering owner for " + groupId));
+        }
+        return discoveryGateway
+                .findConsumerGroupOwner(new FindConsumerGroupOwnerRequest().setGroupId(groupId))
+                .thenApply(
+                        response -> {
+                            if (response == null || !response.hasOwner()) {
+                                throw new ConsumerGroupOwnerNotAvailableException(
+                                        "FindConsumerGroupOwner returned no owner for " + groupId);
+                            }
+                            ServerNode owner =
+                                    new ServerNode(
+                                            response.getOwner().getNodeId(),
+                                            response.getOwner().getHost(),
+                                            response.getOwner().getPort(),
+                                            ServerType.TABLET_SERVER);
+                            TabletServerGateway gateway =
+                                    metadataUpdater.newTabletServerClientForNode(owner);
+                            if (gateway == null) {
+                                throw new ConsumerGroupOwnerNotAvailableException(
+                                        "No gateway is available for group owner " + owner.id());
+                            }
+                            return gateway;
+                        });
+    }
+
+    private static <T> CompletableFuture<T> failedFuture(Throwable failure) {
+        CompletableFuture<T> future = new CompletableFuture<>();
+        future.completeExceptionally(failure);
+        return future;
     }
 
     @Override
@@ -1160,20 +1450,6 @@ public class FlussAdmin implements Admin {
     }
 
     private static TableInfo toTableInfo(
-            TablePath tablePath, CreateTableFromLakeResponse response) {
-        PbTableInfo pbTableInfo = response.getTableInfo();
-        return toTableInfo(
-                tablePath,
-                pbTableInfo.getTableId(),
-                pbTableInfo.getSchemaId(),
-                pbTableInfo.getTableJson(),
-                pbTableInfo.hasRemoteDataDir() ? pbTableInfo.getRemoteDataDir() : null,
-                pbTableInfo.getCreatedTime(),
-                pbTableInfo.getModifiedTime(),
-                pbTableInfo.hasBucketCountEpoch() ? pbTableInfo.getBucketCountEpoch() : 0L);
-    }
-
-    private static TableInfo toTableInfo(
             TablePath tablePath,
             long tableId,
             int schemaId,
@@ -1225,5 +1501,13 @@ public class FlussAdmin implements Admin {
                     !isNullOrWhitespaceOnly(rack),
                     "rack element must not be null, empty, or whitespace-only");
         }
+    }
+
+    private static ListPartitionInfosRequest createListPartitionInfosRequest(TablePath tablePath) {
+        ListPartitionInfosRequest request = new ListPartitionInfosRequest();
+        request.setTablePath()
+                .setDatabaseName(tablePath.getDatabaseName())
+                .setTableName(tablePath.getTableName());
+        return request;
     }
 }

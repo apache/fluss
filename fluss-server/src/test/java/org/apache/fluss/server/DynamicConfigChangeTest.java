@@ -276,6 +276,58 @@ public class DynamicConfigChangeTest {
     }
 
     @Test
+    void testExistingConfigOfOtherLakeFormatDoesNotBlockConfigChanges() throws Exception {
+        // the static server config isn't validated on startup, so it may carry a datalake config
+        // of a format that is not the datalake format of the cluster
+        Configuration configuration = new Configuration();
+        configuration.setString(DATALAKE_FORMAT.key(), "paimon");
+        configuration.setString("datalake.iceberg.type", "rest");
+        try (LakeCatalogDynamicLoader lakeCatalogDynamicLoader =
+                new LakeCatalogDynamicLoader(configuration, null, true)) {
+            DynamicConfigManager dynamicConfigManager = createManager(configuration);
+            dynamicConfigManager.register(lakeCatalogDynamicLoader);
+            dynamicConfigManager.startup();
+
+            // the existing config is already ignored, it must not block other config changes
+            dynamicConfigManager.alterConfigs(
+                    Collections.singletonList(
+                            new AlterConfig(
+                                    "datalake.paimon.metastore",
+                                    "filesystem",
+                                    AlterConfigOpType.SET)));
+            assertThat(
+                            lakeCatalogDynamicLoader
+                                    .getLakeCatalogContainer()
+                                    .getDefaultTableLakeOptions())
+                    .isEqualTo(
+                            Collections.singletonMap(
+                                    "table.datalake.paimon.metastore", "filesystem"));
+
+            // changing the existing config or adding a new one of another format is still invalid
+            assertThatThrownBy(
+                            () ->
+                                    dynamicConfigManager.alterConfigs(
+                                            Collections.singletonList(
+                                                    new AlterConfig(
+                                                            "datalake.iceberg.type",
+                                                            "hive",
+                                                            AlterConfigOpType.SET))))
+                    .hasMessage(
+                            "Invalid configuration 'datalake.iceberg.type' for 'paimon' datalake format");
+            assertThatThrownBy(
+                            () ->
+                                    dynamicConfigManager.alterConfigs(
+                                            Collections.singletonList(
+                                                    new AlterConfig(
+                                                            "datalake.iceberg.warehouse",
+                                                            "/tmp/iceberg",
+                                                            AlterConfigOpType.SET))))
+                    .hasMessage(
+                            "Invalid configuration 'datalake.iceberg.warehouse' for 'paimon' datalake format");
+        }
+    }
+
+    @Test
     void testWrongLakeFormatPrefix() throws Exception {
         Configuration configuration = new Configuration();
         try (LakeCatalogDynamicLoader lakeCatalogDynamicLoader =
@@ -647,6 +699,74 @@ public class DynamicConfigChangeTest {
         assertThat(zkConfig.get(ConfigOptions.KV_LEADER_REPLICA_MEMORY_RESERVED.key()))
                 .isEqualTo("0b");
         assertThat(reconfiguredMemoryReserved.get()).isEqualTo(MemorySize.ZERO);
+    }
+
+    @Test
+    void testDynamicRebalanceMaxInflightTasksChange() throws Exception {
+        Configuration configuration = new Configuration();
+        configuration.set(ConfigOptions.COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS, 1);
+        DynamicConfigManager dynamicConfigManager = createManager(configuration);
+        RebalanceConcurrencyConfigRecorder recorder = new RebalanceConcurrencyConfigRecorder();
+        dynamicConfigManager.registerAndApplyCurrentConfig(recorder);
+        dynamicConfigManager.startup();
+
+        assertThat(recorder.value).isEqualTo(1);
+        dynamicConfigManager.alterConfigs(
+                Collections.singletonList(
+                        new AlterConfig(
+                                ConfigOptions.COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS.key(),
+                                "5",
+                                AlterConfigOpType.SET)));
+
+        assertThat(zookeeperClient.fetchEntityConfig())
+                .containsEntry(ConfigOptions.COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS.key(), "5");
+        assertThat(recorder.value).isEqualTo(5);
+
+        dynamicConfigManager.alterConfigs(
+                Collections.singletonList(
+                        new AlterConfig(
+                                ConfigOptions.COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS.key(),
+                                "2",
+                                AlterConfigOpType.SET)));
+        assertThat(recorder.value).isEqualTo(2);
+
+        dynamicConfigManager.alterConfigs(
+                Collections.singletonList(
+                        new AlterConfig(
+                                ConfigOptions.COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS.key(),
+                                null,
+                                AlterConfigOpType.DELETE)));
+        assertThat(zookeeperClient.fetchEntityConfig())
+                .doesNotContainKey(ConfigOptions.COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS.key());
+        assertThat(recorder.value).isEqualTo(1);
+    }
+
+    @Test
+    void testLateRegisterReceivesCurrentDynamicRebalanceMaxInflightTasks() throws Exception {
+        Configuration configuration = new Configuration();
+        configuration.set(ConfigOptions.COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS, 1);
+        DynamicConfigManager dynamicConfigManager = createManager(configuration);
+        dynamicConfigManager.startup();
+        dynamicConfigManager.alterConfigs(
+                Collections.singletonList(
+                        new AlterConfig(
+                                ConfigOptions.COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS.key(),
+                                "4",
+                                AlterConfigOpType.SET)));
+
+        RebalanceConcurrencyConfigRecorder recorder = new RebalanceConcurrencyConfigRecorder();
+        dynamicConfigManager.registerAndApplyCurrentConfig(recorder);
+
+        assertThat(recorder.value).isEqualTo(4);
+
+        dynamicConfigManager.unregister(recorder);
+        dynamicConfigManager.alterConfigs(
+                Collections.singletonList(
+                        new AlterConfig(
+                                ConfigOptions.COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS.key(),
+                                "6",
+                                AlterConfigOpType.SET)));
+        assertThat(recorder.value).isEqualTo(4);
     }
 
     @Test
@@ -1239,5 +1359,17 @@ public class DynamicConfigChangeTest {
                         .findFirst()
                         .get();
         assertThat(entry.value()).isEqualTo("******");
+    }
+
+    private static final class RebalanceConcurrencyConfigRecorder implements ServerReconfigurable {
+        private int value;
+
+        @Override
+        public void validate(Configuration newConfig) throws ConfigException {}
+
+        @Override
+        public void reconfigure(Configuration newConfig) {
+            value = newConfig.get(ConfigOptions.COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS);
+        }
     }
 }

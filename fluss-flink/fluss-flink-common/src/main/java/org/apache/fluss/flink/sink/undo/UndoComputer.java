@@ -18,8 +18,11 @@
 package org.apache.fluss.flink.sink.undo;
 
 import org.apache.fluss.client.table.scanner.ScanRecord;
+import org.apache.fluss.client.table.writer.DeleteResult;
+import org.apache.fluss.client.table.writer.UpsertResult;
 import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.record.ChangeType;
+import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.utils.ByteArrayWrapper;
@@ -29,7 +32,7 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
-import java.util.Set;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 
 /**
@@ -68,34 +71,49 @@ public class UndoComputer {
         this.writer = writer;
     }
 
+    boolean selectRecord(
+            LogRecord record,
+            UndoRecoveryDeduplicationStore deduplicationStore,
+            Map<ByteArrayWrapper, Long> selectedKeys) {
+        if (record.getChangeType() == ChangeType.UPDATE_AFTER) {
+            return false;
+        }
+        byte[] key = keyEncoder.encodeKey(record.getRow());
+        if (deduplicationStore.contains(key)) {
+            return false;
+        }
+        // A fetch can retry materializing the same record before the poll returns.
+        Long selectedOffset =
+                selectedKeys.putIfAbsent(new ByteArrayWrapper(key), record.logOffset());
+        return selectedOffset == null || selectedOffset == record.logOffset();
+    }
+
     /**
      * Processes a changelog record and executes the undo operation immediately.
      *
      * <p>Only the first change for each primary key triggers an undo operation.
      *
      * @param record the changelog record
-     * @param processedKeys set of already processed primary keys for deduplication
-     * @return CompletableFuture for the async write, or null if skipped
+     * @param deduplicationStore primary keys with a submitted undo write
+     * @return future containing the acknowledged log end offset, or null if skipped
      */
     @Nullable
-    public CompletableFuture<?> processRecord(
-            ScanRecord record, Set<ByteArrayWrapper> processedKeys) {
+    public CompletableFuture<Long> processRecord(
+            ScanRecord record, UndoRecoveryDeduplicationStore deduplicationStore) {
         // Skip UPDATE_AFTER before key encoding — UPDATE_BEFORE already handled the undo
         if (record.getChangeType() == ChangeType.UPDATE_AFTER) {
             return null;
         }
 
         byte[] encodedKey = keyEncoder.encodeKey(record.getRow());
-        ByteArrayWrapper keyWrapper = new ByteArrayWrapper(encodedKey);
-
         // Skip if we already processed this key
-        if (processedKeys.contains(keyWrapper)) {
+        if (deduplicationStore.contains(encodedKey)) {
             return null;
         }
 
-        CompletableFuture<?> future = computeAndExecuteUndo(record);
+        CompletableFuture<Long> future = computeAndExecuteUndo(record);
         if (future != null) {
-            processedKeys.add(keyWrapper);
+            deduplicationStore.add(encodedKey);
         }
         return future;
     }
@@ -117,22 +135,22 @@ public class UndoComputer {
      * </ul>
      *
      * @param record the changelog record
-     * @return CompletableFuture for the async write, or null if no action needed (e.g.,
+     * @return future containing the acknowledged log end offset, or null if no action needed (e.g.,
      *     UPDATE_AFTER)
      */
     @Nullable
-    private CompletableFuture<?> computeAndExecuteUndo(ScanRecord record) {
+    private CompletableFuture<Long> computeAndExecuteUndo(ScanRecord record) {
         ChangeType changeType = record.getChangeType();
         InternalRow row = record.getRow();
 
         switch (changeType) {
             case INSERT:
                 // Row was inserted after checkpoint → delete it
-                return writer.delete(row);
+                return writer.delete(row).thenApply(DeleteResult::getLogEndOffset);
 
             case UPDATE_BEFORE:
                 // Row was updated after checkpoint → restore old value
-                return writer.upsert(row);
+                return writer.upsert(row).thenApply(UpsertResult::getLogEndOffset);
 
             case UPDATE_AFTER:
                 // Ignored: UPDATE_BEFORE already handled the undo logic for this key.
@@ -140,7 +158,7 @@ public class UndoComputer {
 
             case DELETE:
                 // Row was deleted after checkpoint → re-insert it
-                return writer.upsert(row);
+                return writer.upsert(row).thenApply(UpsertResult::getLogEndOffset);
 
             default:
                 LOG.warn("Unexpected change type for undo: {}", changeType);

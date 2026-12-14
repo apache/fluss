@@ -24,6 +24,7 @@ import org.apache.fluss.server.zk.ZooKeeperClient;
 
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 /**
@@ -77,6 +78,12 @@ public class TabletServerMetadataProvider extends ZkBasedMetadataProvider {
     }
 
     @Override
+    public Map<PhysicalTablePath, PartitionMetadata> getPartitionsMetadataFromCache(
+            Collection<PhysicalTablePath> physicalTablePaths) {
+        return metadataCache.getPartitionsMetadata(physicalTablePaths);
+    }
+
+    @Override
     public Optional<PhysicalTablePath> getPhysicalTablePathFromCache(long partitionId) {
         return metadataCache.getPhysicalTablePath(partitionId);
     }
@@ -93,9 +100,9 @@ public class TabletServerMetadataProvider extends ZkBasedMetadataProvider {
     @Override
     public List<PartitionMetadata> getPartitionsMetadataFromZK(
             Collection<PhysicalTablePath> partitionPaths) {
+        ServerMetadataSnapshot snapshot = metadataCache.getSnapshot();
         List<PartitionMetadata> result = super.getPartitionsMetadataFromZK(partitionPaths);
-        // Update local cache after successfully fetching from ZooKeeper
-        result.forEach(metadataCache::updatePartitionMetadata);
+        metadataCache.updatePartitionMetadata(result, snapshot);
         return result;
     }
 }

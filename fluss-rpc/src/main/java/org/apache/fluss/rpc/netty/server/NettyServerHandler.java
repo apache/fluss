@@ -25,13 +25,11 @@ import org.apache.fluss.record.send.Send;
 import org.apache.fluss.rpc.messages.ApiMessage;
 import org.apache.fluss.rpc.messages.AuthenticateRequest;
 import org.apache.fluss.rpc.messages.AuthenticateResponse;
-import org.apache.fluss.rpc.messages.FetchLogRequest;
-import org.apache.fluss.rpc.messages.LookupRequest;
-import org.apache.fluss.rpc.messages.PutKvRequest;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.ApiManager;
 import org.apache.fluss.rpc.protocol.ApiMethod;
+import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MessageCodec;
 import org.apache.fluss.security.auth.ServerAuthenticator;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBuf;
@@ -39,6 +37,7 @@ import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBufAllocator;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelFutureListener;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelHandlerContext;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelInboundHandlerAdapter;
+import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.SslHandler;
 import org.apache.fluss.shaded.netty4.io.netty.handler.timeout.IdleState;
 import org.apache.fluss.shaded.netty4.io.netty.handler.timeout.IdleStateEvent;
 import org.apache.fluss.utils.ExceptionUtils;
@@ -47,18 +46,21 @@ import org.apache.fluss.utils.IOUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+import javax.net.ssl.SSLSession;
+
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 
 import static org.apache.fluss.rpc.protocol.MessageCodec.encodeErrorResponse;
 import static org.apache.fluss.rpc.protocol.MessageCodec.encodeServerFailure;
 import static org.apache.fluss.rpc.protocol.MessageCodec.encodeSuccessResponse;
-import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasHistoricalLookup;
-import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasHistoricalPut;
 
 /** Implementation of the channel handler to process inbound requests for RPC server. */
 public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
@@ -136,6 +138,7 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
                             authenticator.isCompleted() ? authenticator.createPrincipal() : null,
                             ((InetSocketAddress) ctx.channel().remoteAddress()).getAddress(),
                             future);
+            resolveMetrics(request);
 
             // Reject requests from inactive connections before they enter the request queue. Lazy
             // requests retain the underlying ByteBuf and rely on the request processor to release
@@ -244,6 +247,7 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
                 CompletableFuture<ApiMessage> f = request.getResponseFuture();
                 sendSuccessResponse(ctx, request, f.get());
             } catch (Throwable t) {
+                ExceptionUtils.rethrowIfFatalErrorOrOOM(t);
                 sendError(ctx, request, t);
             }
         } else {
@@ -268,8 +272,10 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
                     request.getRequestCompletedTimeMs() - request.getRequestDequeTimeMs(),
                     requestEndTimeMs - request.getRequestCompletedTimeMs(),
                     request.getAddress());
-            updateRequestMetrics(request, requestEndTimeMs);
+            tryUpdateRequestMetrics(request, requestEndTimeMs);
+            tryUpdateResponseErrorMetrics(request, responseMessage);
         } catch (Throwable t) {
+            ExceptionUtils.rethrowIfFatalErrorOrOOM(t);
             LOG.error("Failed to send response to client.", t);
             sendError(ctx, request, t);
         }
@@ -282,7 +288,45 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
         ByteBuf byteBuf = encodeErrorResponse(alloc, request.getRequestId(), error);
         ctx.writeAndFlush(byteBuf);
 
-        getMetrics(request).ifPresent(metrics -> metrics.markError(error.error()));
+        try {
+            getMetrics(request).ifPresent(metrics -> metrics.markError(error.error()));
+        } catch (Throwable metricFailure) {
+            logMetricsFailure("Failed to update request error metrics.", metricFailure);
+        }
+    }
+
+    private void tryUpdateRequestMetrics(FlussRequest request, long requestEndTimeMs) {
+        try {
+            updateRequestMetrics(request, requestEndTimeMs);
+        } catch (Throwable t) {
+            logMetricsFailure("Failed to update request metrics.", t);
+        }
+    }
+
+    private void tryUpdateResponseErrorMetrics(FlussRequest request, ApiMessage responseMessage) {
+        try {
+            Optional<RequestsMetrics.Metrics> metrics = getMetrics(request);
+            if (!metrics.isPresent()) {
+                return;
+            }
+
+            Map<Integer, Integer> errorCounts = new HashMap<>();
+            responseMessage.collectErrorCounts(errorCounts);
+            errorCounts.forEach(
+                    (errorCode, count) -> {
+                        Errors error = Errors.forCode(errorCode);
+                        if (error != Errors.NONE) {
+                            metrics.get().markErrorCount(error, count);
+                        }
+                    });
+        } catch (Throwable t) {
+            logMetricsFailure("Failed to update response error metrics.", t);
+        }
+    }
+
+    private void logMetricsFailure(String message, Throwable t) {
+        ExceptionUtils.rethrowIfFatalErrorOrOOM(t);
+        LOG.warn(message, t);
     }
 
     private void updateRequestMetrics(FlussRequest request, long requestEndTimeMs) {
@@ -293,35 +337,26 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
             return;
         }
 
-        // now, we need to update metrics
-        RequestsMetrics.Metrics metrics = optMetrics.get();
+        optMetrics
+                .get()
+                .recordRequest(
+                        request.getMessage().totalSize(),
+                        request.getStartTimeMs(),
+                        request.getRequestDequeTimeMs(),
+                        request.getRequestCompletedTimeMs(),
+                        requestEndTimeMs);
+    }
 
-        metrics.getRequestsCount().inc();
-        metrics.getRequestBytes().update(request.getMessage().totalSize());
-
-        // update metrics related to time
-        long requestDequeTimeMs = request.getRequestDequeTimeMs();
-        long requestCompletedTimeMs = request.getRequestCompletedTimeMs();
-        metrics.getRequestQueueTimeMs().update(requestDequeTimeMs - request.getStartTimeMs());
-        metrics.getRequestProcessTimeMs().update(requestCompletedTimeMs - requestDequeTimeMs);
-        metrics.getResponseSendTimeMs().update(requestEndTimeMs - requestCompletedTimeMs);
-        metrics.getTotalTimeMs().update(requestEndTimeMs - request.getStartTimeMs());
+    private void resolveMetrics(FlussRequest request) {
+        try {
+            request.setMetrics(requestsMetrics.getMetrics(request).orElse(null));
+        } catch (Throwable t) {
+            logMetricsFailure("Failed to resolve request metrics.", t);
+        }
     }
 
     private Optional<RequestsMetrics.Metrics> getMetrics(FlussRequest request) {
-        boolean isFromFollower = false;
-        boolean isHistorical = false;
-        ApiMessage requestMessage = request.getMessage();
-        if (request.getApiKey() == ApiKeys.FETCH_LOG.id) {
-            // for fetch, we need to identify it's from client or follower
-            FetchLogRequest fetchLogRequest = (FetchLogRequest) requestMessage;
-            isFromFollower = fetchLogRequest.getFollowerServerId() >= 0;
-        } else if (request.getApiKey() == ApiKeys.LOOKUP.id) {
-            isHistorical = hasHistoricalLookup((LookupRequest) requestMessage);
-        } else if (request.getApiKey() == ApiKeys.PUT_KV.id) {
-            isHistorical = hasHistoricalPut((PutKvRequest) requestMessage);
-        }
-        return requestsMetrics.getMetrics(request.getApiKey(), isFromFollower, isHistorical);
+        return Optional.ofNullable(request.getMetrics());
     }
 
     @VisibleForTesting
@@ -347,6 +382,7 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
         try {
             authenticator.matchProtocol(authenticateRequest.getProtocol());
         } catch (AuthenticationException e) {
+            logFailedAuthentication(e);
             future.completeExceptionally(e);
             return;
         }
@@ -376,6 +412,8 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
                         e);
                 authenticator.initialize(
                         new DefaultAuthenticateContext(authenticateRequest.getProtocol()));
+            } else {
+                logFailedAuthentication(e);
             }
 
             future.completeExceptionally(e);
@@ -384,6 +422,14 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
         if (authenticator.isCompleted()) {
             switchState(ConnectionState.READY);
         }
+    }
+
+    private void logFailedAuthentication(AuthenticationException e) {
+        LOG.info(
+                "Failed authentication with {} on listener '{}': {}",
+                remoteAddress,
+                listenerName,
+                e.getMessage());
     }
 
     private void switchState(ConnectionState targetState) {
@@ -428,6 +474,13 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
         @Override
         public String protocol() {
             return protocolName;
+        }
+
+        @Nullable
+        @Override
+        public SSLSession sslSession() {
+            SslHandler sslHandler = ctx.pipeline().get(SslHandler.class);
+            return sslHandler == null ? null : sslHandler.engine().getSession();
         }
     }
 }

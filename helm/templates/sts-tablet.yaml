@@ -16,10 +16,13 @@
 # limitations under the License.
 #
 
+{{- /* The listener model, built once for this file. */}}
+{{- $model := include "fluss.listeners.model" . | fromYaml }}
+
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
-  name: tablet-server
+  name: {{ include "fluss.tablet.name" . }}
   labels:
   {{- include "fluss.labels" . | nindent 4 }}
   {{- with .Values.tablet.annotations }}
@@ -27,7 +30,7 @@ metadata:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
-  serviceName: tablet-server-hs
+  serviceName: {{ include "fluss.tablet.serviceName" . }}
   replicas: {{ .Values.tablet.numberOfReplicas }}
   updateStrategy:
     type: RollingUpdate
@@ -94,6 +97,11 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            - name: NODE_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+            {{- include "fluss.listeners.advertisedEnv" (dict "model" $model "component" "tablet") | trim | nindent 12 }}
             {{- if (include "fluss.security.jaas.required" .) }}
             - name: FLUSS_ENV_JAVA_OPTS
               value: "-Djava.security.auth.login.config=/etc/fluss/conf/jaas.conf"
@@ -109,10 +117,7 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
           ports:
-            - name: internal
-              containerPort: {{ .Values.listeners.internal.port }}
-            - name: client
-              containerPort: {{ .Values.listeners.client.port }}
+            {{- include "fluss.listeners.containerPorts" $model | trim | nindent 12 }}
           command:
             - "/bin/sh"
             - "-c"
@@ -120,8 +125,12 @@ spec:
               export FLUSS_SERVER_ID=${POD_NAME##*-} && \
               cp /opt/conf/server.yaml $FLUSS_HOME/conf && \
 
-              BIND_LISTENERS="INTERNAL://${POD_IP}:{{ .Values.listeners.internal.port }}, CLIENT://${POD_IP}:{{ .Values.listeners.client.port }}" && \
-              ADVERTISED_LISTENERS="CLIENT://${POD_NAME}.tablet-server-hs.${POD_NAMESPACE}.svc.cluster.local:{{ .Values.listeners.client.port }}" && \
+              BIND_LISTENERS="{{ include "fluss.listeners.bind" $model }}" && \
+              {{- $tabletOrdinal := include "fluss.listeners.ordinalSetup" (dict "model" $model "component" "tablet") | trim }}
+              {{- if $tabletOrdinal }}
+              {{ $tabletOrdinal }} && \
+              {{- end }}
+              ADVERTISED_LISTENERS="{{ include "fluss.listeners.advertised" (dict "model" $model "component" "tablet") }}" && \
 
               echo "" >> $FLUSS_HOME/conf/server.yaml && \
               echo "tablet-server.id: ${FLUSS_SERVER_ID}" >> $FLUSS_HOME/conf/server.yaml && \
@@ -164,8 +173,10 @@ spec:
           volumeMounts:
             - name: fluss-conf
               mountPath: /opt/conf
-            - name: data
-              mountPath: /tmp/fluss/data
+            {{- range (include "fluss.tablet.storage.volumes" . | fromYamlArray) }}
+            - name: {{ .name | toYaml }}
+              mountPath: /tmp/fluss/{{ .name }}
+            {{- end }}
             {{- if (include "fluss.security.jaas.required" .) }}
             - name: sasl-config
               mountPath: /etc/fluss/conf
@@ -180,10 +191,12 @@ spec:
       volumes:
         - name: fluss-conf
           configMap:
-            name: fluss-conf-file
+            name: {{ include "fluss.configMapName" . }}
         {{- if not .Values.tablet.storage.enabled }}
-        - name: data
+        {{- range (include "fluss.tablet.storage.volumes" . | fromYamlArray) }}
+        - name: {{ .name | toYaml }}
           emptyDir: {}
+        {{- end }}
         {{- end }}
         {{- if (include "fluss.security.jaas.required" .) }}
         {{- include "fluss.security.jaas.volumes" . | nindent 8 }}
@@ -196,12 +209,14 @@ spec:
         {{- end }}
   {{- if .Values.tablet.storage.enabled }}
   volumeClaimTemplates:
+    {{- range (include "fluss.tablet.storage.volumes" . | fromYamlArray) }}
     - metadata:
-        name: data
+        name: {{ .name | toYaml }}
       spec:
         accessModes: [ "ReadWriteOnce" ]
         resources:
           requests:
-            storage: {{ .Values.tablet.storage.size }}
-        storageClassName: {{ .Values.tablet.storage.storageClass }}
+            storage: {{ .size | toYaml }}
+        storageClassName: {{ if .storageClass }}{{ .storageClass | toYaml }}{{ end }}
+    {{- end }}
   {{- end}}

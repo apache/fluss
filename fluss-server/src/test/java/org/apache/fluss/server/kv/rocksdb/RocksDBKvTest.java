@@ -17,14 +17,21 @@
 
 package org.apache.fluss.server.kv.rocksdb;
 
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.LookupLimitExceededException;
+import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.metrics.SimpleCounter;
 import org.apache.fluss.metrics.util.TestHistogram;
 import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.encode.CompactedKeyEncoder;
 import org.apache.fluss.server.kv.KvCloseMode;
+import org.apache.fluss.server.kv.KvManager;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
 
@@ -34,11 +41,15 @@ import io.github.fluss_contrib.rocksdb.RocksDBException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -48,6 +59,33 @@ import static org.mockito.Mockito.spy;
 
 /** Test for {@link org.apache.fluss.server.kv.rocksdb.RocksDBKv}. */
 class RocksDBKvTest {
+
+    @Test
+    void testBoundedPrefixLookup(@TempDir Path tempDir) throws Exception {
+        try (RocksDBKv kv = buildRocksDBKv(tempDir.toFile())) {
+            kv.put(new byte[] {1, 0}, new byte[] {10});
+            kv.put(new byte[] {1, 1}, new byte[] {11});
+            kv.put(new byte[] {2, 0}, new byte[] {20});
+            try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(new byte[] {3})) {
+                assertThat(lookup.readAll(1)).isEmpty();
+                assertThatThrownBy(() -> lookup.readAll(-1))
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessage("maxCandidates must be nonnegative.");
+            }
+            assertThat(kv.getResourceGuard().getLeaseCount()).isZero();
+            try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(new byte[] {1})) {
+                assertThat(lookup.readAll(2)).containsExactly(new byte[] {10}, new byte[] {11});
+                assertThatThrownBy(() -> lookup.readAll(1))
+                        .isInstanceOf(LookupLimitExceededException.class);
+            }
+            assertThat(kv.getResourceGuard().getLeaseCount()).isZero();
+            kv.put(new byte[] {1, 2}, new byte[] {12});
+            try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(new byte[] {1})) {
+                assertThat(lookup.readAll())
+                        .containsExactly(new byte[] {10}, new byte[] {11}, new byte[] {12});
+            }
+        }
+    }
 
     @Test
     void testRocksDbKv(@TempDir Path tempDir) throws Exception {
@@ -146,10 +184,18 @@ class RocksDBKvTest {
         }
     }
 
-    @Test
-    void testPrefixLookupWithEncodedKeysAndMixedSstAndMemtable(@TempDir Path tempDir)
+    @ParameterizedTest
+    @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+    void testPrefixLookupWithEncodedKeysAndMixedSstAndMemtable(
+            boolean prefixBloomEnabled, boolean partitioned, @TempDir Path tempDir)
             throws Exception {
-        RowType keyType = RowType.of(DataTypes.STRING(), DataTypes.INT());
+        Schema schema =
+                Schema.newBuilder()
+                        .column("bucket", DataTypes.STRING())
+                        .column("id", DataTypes.INT())
+                        .primaryKey("bucket", "id")
+                        .build();
+        RowType keyType = schema.getRowType();
         CompactedKeyEncoder keyEncoder = new CompactedKeyEncoder(keyType);
         CompactedKeyEncoder prefixEncoder = new CompactedKeyEncoder(keyType, new int[] {0});
         byte[] prefix = prefixEncoder.encodeKey(GenericRow.of(BinaryString.fromString("ab"), 0));
@@ -158,7 +204,32 @@ class RocksDBKvTest {
         byte[] key3 = keyEncoder.encodeKey(GenericRow.of(BinaryString.fromString("ab"), 3));
         byte[] key4 = keyEncoder.encodeKey(GenericRow.of(BinaryString.fromString("ab"), 4));
         byte[] other = keyEncoder.encodeKey(GenericRow.of(BinaryString.fromString("ac"), 1));
-        try (RocksDBKv kv = buildRocksDBKv(tempDir.toFile())) {
+        TableDescriptor table =
+                TableDescriptor.builder().schema(schema).distributedBy(1, "bucket").build();
+        Configuration config = new Configuration();
+        config.set(ConfigOptions.KV_PARTITIONED_INDEX_FILTERS, partitioned);
+        RocksDBResourceContainer resources =
+                new RocksDBResourceContainer(
+                        config,
+                        tempDir.toFile(),
+                        false,
+                        KvManager.getDefaultRateLimiter(),
+                        null,
+                        null,
+                        prefixBloomEnabled
+                                ? RocksDBPrefixBloomUtils.createPrefixLayout(
+                                        TableInfo.of(
+                                                TablePath.of("db", "table"),
+                                                1L,
+                                                1,
+                                                table,
+                                                "/tmp/fluss",
+                                                0L,
+                                                0L))
+                                : null);
+        ColumnFamilyOptions columnOptions = resources.getColumnOptions();
+        try (RocksDBKv kv =
+                new RocksDBKvBuilder(tempDir.toFile(), resources, columnOptions).build()) {
             kv.put(key1, new byte[] {1});
             kv.put(key2, new byte[] {2});
             kv.put(key3, new byte[] {3});
@@ -169,8 +240,25 @@ class RocksDBKvTest {
                 kv.delete(key2);
                 kv.put(key4, new byte[] {4});
                 try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(prefix)) {
+                    assertThat(lookup.readAll(3))
+                            .containsExactly(new byte[] {5}, new byte[] {3}, new byte[] {4});
+                    assertThatThrownBy(() -> lookup.readAll(2))
+                            .isInstanceOf(LookupLimitExceededException.class);
+                }
+                assertThat(kv.getResourceGuard().getLeaseCount()).isZero();
+                try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(prefix)) {
                     assertThat(lookup.readAll())
                             .containsExactly(new byte[] {5}, new byte[] {3}, new byte[] {4});
+                    List<byte[]> keys = new ArrayList<>();
+                    lookup.forEachUpTo(4, (key, value) -> keys.add(key.get()));
+                    assertThat(keys).containsExactly(key1, key3, key4);
+                }
+                try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(new byte[0])) {
+                    List<byte[]> values = new ArrayList<>();
+                    lookup.forEachUpTo(4, (key, value) -> values.add(value));
+                    assertThat(values)
+                            .containsExactly(
+                                    new byte[] {5}, new byte[] {3}, new byte[] {4}, new byte[] {9});
                 }
                 kv.db.flush(options);
                 try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(prefix)) {
@@ -221,6 +309,39 @@ class RocksDBKvTest {
                 assertThat(lookup.readAll()).isEmpty();
             }
             assertThat(kv.getResourceGuard().getLeaseCount()).isZero();
+        }
+    }
+
+    @Test
+    void testMultiGetSnapshotSurvivesFlushCompactionAndDelete(@TempDir Path tempDir)
+            throws Exception {
+        try (RocksDBKv kv = buildRocksDBKv(tempDir.toFile())) {
+            byte[] key = new byte[] {1};
+            byte[] missing = new byte[] {2};
+            kv.put(key, new byte[] {10});
+            RocksDBKv.MultiGetLookup lookup = kv.openMultiGet();
+            try {
+                assertThat(kv.getResourceGuard().getLeaseCount()).isEqualTo(1);
+                assertThat(kv.db.getLongProperty("rocksdb.num-snapshots")).isEqualTo(1);
+                kv.delete(key);
+                kv.put(missing, new byte[] {20});
+                try (FlushOptions options = new FlushOptions().setWaitForFlush(true)) {
+                    kv.db.flush(options);
+                }
+                kv.db.compactRange();
+                assertThat(lookup.read(Arrays.asList(key, missing, key)))
+                        .containsExactly(new byte[] {10}, null, new byte[] {10});
+            } finally {
+                lookup.close();
+            }
+            lookup.close();
+            assertThat(kv.getResourceGuard().getLeaseCount()).isZero();
+            assertThat(kv.db.getLongProperty("rocksdb.num-snapshots")).isZero();
+            assertThatThrownBy(() -> lookup.read(Arrays.asList(key)))
+                    .isInstanceOf(IOException.class)
+                    .hasMessageContaining("closed");
+            assertThat(kv.multiGet(Arrays.asList(key, missing)))
+                    .containsExactly(null, new byte[] {20});
         }
     }
 

@@ -24,10 +24,13 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePartition;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * The generated rebalance task for this cluster.
@@ -45,6 +48,12 @@ public class RebalanceTask {
     /** The rebalance status for the overall rebalance. */
     private final RebalanceStatus rebalanceStatus;
 
+    /** Whether cancellation has been requested and unfinished tasks should only be drained. */
+    private final boolean cancelRequested;
+
+    /** Buckets that were explicitly canceled before the task reached its final status. */
+    private final Set<TableBucket> canceledBuckets;
+
     /** A mapping from tableBucket to RebalancePlanForBuckets of none-partitioned table. */
     private final Map<Long, List<RebalancePlanForBucket>> planForBuckets;
 
@@ -52,12 +61,51 @@ public class RebalanceTask {
     private final Map<TablePartition, List<RebalancePlanForBucket>>
             planForBucketsOfPartitionedTable;
 
+    /** The time when this rebalance task was started, or {@code -1} if unset. */
+    private final long startedAtMs;
+
+    /** The time when this rebalance task reached a final status, or {@code -1} if unset. */
+    private final long completedAtMs;
+
     public RebalanceTask(
             String rebalanceId,
             RebalanceStatus rebalanceStatus,
             Map<TableBucket, RebalancePlanForBucket> bucketPlan) {
+        this(rebalanceId, rebalanceStatus, bucketPlan, false);
+    }
+
+    public RebalanceTask(
+            String rebalanceId,
+            RebalanceStatus rebalanceStatus,
+            Map<TableBucket, RebalancePlanForBucket> bucketPlan,
+            boolean cancelRequested) {
+        this(rebalanceId, rebalanceStatus, bucketPlan, cancelRequested, Collections.emptySet());
+    }
+
+    public RebalanceTask(
+            String rebalanceId,
+            RebalanceStatus rebalanceStatus,
+            Map<TableBucket, RebalancePlanForBucket> bucketPlan,
+            boolean cancelRequested,
+            Set<TableBucket> canceledBuckets) {
+        this(rebalanceId, rebalanceStatus, bucketPlan, cancelRequested, canceledBuckets, -1, -1);
+    }
+
+    /** Creates a task with the started and completed timestamps, -1 if unset. */
+    public RebalanceTask(
+            String rebalanceId,
+            RebalanceStatus rebalanceStatus,
+            Map<TableBucket, RebalancePlanForBucket> bucketPlan,
+            boolean cancelRequested,
+            Set<TableBucket> canceledBuckets,
+            long startedAtMs,
+            long completedAtMs) {
         this.rebalanceId = rebalanceId;
         this.rebalanceStatus = rebalanceStatus;
+        this.cancelRequested = cancelRequested;
+        this.canceledBuckets = new HashSet<>(canceledBuckets);
+        this.startedAtMs = startedAtMs;
+        this.completedAtMs = completedAtMs;
         this.planForBuckets = new HashMap<>();
         this.planForBucketsOfPartitionedTable = new HashMap<>();
 
@@ -84,6 +132,26 @@ public class RebalanceTask {
 
     public RebalanceStatus getRebalanceStatus() {
         return rebalanceStatus;
+    }
+
+    public boolean isCancelRequested() {
+        return cancelRequested;
+    }
+
+    public Set<TableBucket> getCanceledBuckets() {
+        return Collections.unmodifiableSet(canceledBuckets);
+    }
+
+    /** The time when this rebalance task was started, in epoch milliseconds. -1 if unset. */
+    public long getStartedAtMs() {
+        return startedAtMs;
+    }
+
+    /**
+     * The time when this rebalance task reached a final status, in epoch milliseconds. -1 if unset.
+     */
+    public long getCompletedAtMs() {
+        return completedAtMs;
     }
 
     public Map<Long, List<RebalancePlanForBucket>> getPlanForBuckets() {
@@ -121,10 +189,18 @@ public class RebalanceTask {
                 + rebalanceId
                 + ", rebalanceStatus="
                 + rebalanceStatus
+                + ", cancelRequested="
+                + cancelRequested
+                + ", canceledBuckets="
+                + canceledBuckets
                 + ", planForBuckets="
                 + planForBuckets
                 + ", planForBucketsOfPartitionedTable="
                 + planForBucketsOfPartitionedTable
+                + ", startedAtMs="
+                + startedAtMs
+                + ", completedAtMs="
+                + completedAtMs
                 + '}';
     }
 
@@ -138,8 +214,12 @@ public class RebalanceTask {
         }
 
         RebalanceTask that = (RebalanceTask) o;
-        return rebalanceStatus == that.rebalanceStatus
+        return cancelRequested == that.cancelRequested
+                && startedAtMs == that.startedAtMs
+                && completedAtMs == that.completedAtMs
+                && rebalanceStatus == that.rebalanceStatus
                 && Objects.equals(rebalanceId, that.rebalanceId)
+                && Objects.equals(canceledBuckets, that.canceledBuckets)
                 && Objects.equals(planForBuckets, that.planForBuckets)
                 && Objects.equals(
                         planForBucketsOfPartitionedTable, that.planForBucketsOfPartitionedTable);
@@ -148,6 +228,13 @@ public class RebalanceTask {
     @Override
     public int hashCode() {
         return Objects.hash(
-                rebalanceId, rebalanceStatus, planForBuckets, planForBucketsOfPartitionedTable);
+                rebalanceId,
+                rebalanceStatus,
+                cancelRequested,
+                canceledBuckets,
+                planForBuckets,
+                planForBucketsOfPartitionedTable,
+                startedAtMs,
+                completedAtMs);
     }
 }

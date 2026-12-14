@@ -22,6 +22,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -58,6 +59,8 @@ struct Lookuper;
 struct PrefixLookuper;
 struct PendingLookup;
 struct PendingPrefixLookup;
+struct LookupCompletion;
+struct PrefixLookupCompletion;
 struct ScanResultInner;
 struct GenericRowInner;
 struct LookupResultInner;
@@ -72,13 +75,16 @@ enum class FfiPredicateLeafFunction : int32_t;
 /// Named constants for Fluss API error codes.
 ///
 /// Server API errors have error_code > 0 or == -1.
-/// Client-side errors have error_code == CLIENT_ERROR (-2).
+/// Client-side errors have error_code == CLIENT_ERROR (-2), except for
+/// admission failures reported as QUEUE_FULL (-3).
 /// These constants match the Rust core FlussError enum and are stable across protocol versions.
 /// New server error codes work automatically (error_code is a raw int, not a closed enum) —
 /// these constants are convenience names, not an exhaustive list.
 struct ErrorCode {
     /// Client-side error (not from server API protocol). Check error_message for details.
     static constexpr int CLIENT_ERROR = -2;
+    /// The client-side asynchronous lookup capacity is full.
+    static constexpr int QUEUE_FULL = -3;
     /// No error.
     static constexpr int NONE = 0;
     /// The server experienced an unexpected error when processing the request.
@@ -231,19 +237,26 @@ struct ErrorCode {
     static constexpr int HISTORICAL_PARTITION_THROTTLED = 73;
     /// The request's bucket routing is missing or stale; refresh metadata and rebuild it.
     static constexpr int INVALID_BUCKET_ROUTING = 74;
+    static constexpr int INVALID_CONSUMER_GROUP_ID = 75;
+    static constexpr int CONSUMER_GROUP_OWNER_LOADING = 76;
+    static constexpr int CONSUMER_GROUP_OWNER_NOT_AVAILABLE = 77;
+    static constexpr int NOT_CONSUMER_GROUP_OWNER = 78;
+    static constexpr int CONSUMER_GROUP_ID_NOT_FOUND = 79;
+    static constexpr int CONSUMER_OFFSET_METADATA_TOO_LARGE = 80;
 
     /// Returns true if retrying the request may succeed. Mirrors Java's RetriableException hierarchy.
     static constexpr bool IsRetriable(int32_t code) {
-        return code == NETWORK_EXCEPTION || code == CORRUPT_MESSAGE ||
+        return code == QUEUE_FULL || code == NETWORK_EXCEPTION || code == CORRUPT_MESSAGE ||
                code == SCHEMA_NOT_EXIST || code == LOG_STORAGE_EXCEPTION ||
                code == KV_STORAGE_EXCEPTION || code == NOT_LEADER_OR_FOLLOWER ||
                code == CORRUPT_RECORD_EXCEPTION ||
                code == UNKNOWN_TABLE_OR_BUCKET_EXCEPTION || code == REQUEST_TIME_OUT ||
-               code == STORAGE_EXCEPTION ||
-               code == NOT_ENOUGH_REPLICAS_AFTER_APPEND_EXCEPTION ||
+               code == STORAGE_EXCEPTION || code == NOT_ENOUGH_REPLICAS_AFTER_APPEND_EXCEPTION ||
                code == NOT_ENOUGH_REPLICAS_EXCEPTION || code == LEADER_NOT_AVAILABLE_EXCEPTION ||
-               code == STORAGE_BACKPRESSURE_EXCEPTION || code == DISK_WRITE_LOCKED ||
-               code == HISTORICAL_PARTITION_THROTTLED;
+               code == NOT_COORDINATOR_LEADER_EXCEPTION || code == STORAGE_BACKPRESSURE_EXCEPTION ||
+               code == DISK_WRITE_LOCKED || code == HISTORICAL_PARTITION_THROTTLED ||
+               code == CONSUMER_GROUP_OWNER_LOADING || code == CONSUMER_GROUP_OWNER_NOT_AVAILABLE ||
+               code == NOT_CONSUMER_GROUP_OWNER;
     }
 };
 
@@ -543,6 +556,8 @@ inline DataType DataType::Row(std::vector<std::pair<std::string, DataType>> fiel
 }
 
 constexpr int64_t EARLIEST_OFFSET = -2;
+/// Resolve the bucket end during poll.
+constexpr int64_t LATEST_OFFSET = -1;
 
 enum class OffsetType {
     Earliest = 0,
@@ -567,7 +582,7 @@ struct Result {
 
     /// Returns true if retrying the request may succeed. Does not guarantee that a failed
     /// write had no effect or that application resubmission is duplicate-safe.
-    /// Client-side errors always return false.
+    /// Client-side errors return false, except QUEUE_FULL.
     bool IsRetriable() const { return ErrorCode::IsRetriable(error_code); }
 };
 
@@ -1272,6 +1287,68 @@ struct TableBucket {
     bool operator!=(const TableBucket& other) const { return !(*this == other); }
 };
 
+/// Persisted next offset, with null metadata distinct from an empty string.
+struct OffsetAndMetadata {
+    int64_t offset;
+    std::optional<std::string> metadata;
+};
+
+struct ConsumerGroupOptions {
+    std::string group_id;
+    uint64_t timeout_ms{30000};
+};
+
+/// Options for restoring and committing offsets on a group scanner.
+struct ConsumerOffsetOptions {
+    bool auto_commit_enabled{false};
+    /// Must be positive when enabled; ignored when disabled.
+    uint64_t auto_commit_interval_ms{5000};
+    /// Start for buckets without a commit: earliest, latest or none (poll error).
+    std::string auto_offset_reset{"earliest"};
+};
+
+struct ConsumerOffset {
+    TableBucket bucket;
+    OffsetAndMetadata value;
+};
+
+struct CommittedOffset {
+    TableBucket bucket;
+    /// Absent means this group currently has no saved offset for the bucket.
+    std::optional<OffsetAndMetadata> value;
+};
+
+struct BucketOffsetCommitResult {
+    TableBucket bucket;
+    Result result;
+    bool outcome_unknown{false};
+};
+
+/// Inspect both the request result and every bucket outcome.
+struct OffsetCommitResult {
+    Result result;
+    bool outcome_unknown{false};
+    std::vector<BucketOffsetCommitResult> buckets;
+    /// This request was not sent: an earlier write could overwrite the requested rewind.
+    bool needs_recovery{false};
+
+    bool Ok() const {
+        if (!result.Ok() || outcome_unknown) return false;
+        for (const auto& bucket : buckets) {
+            if (!bucket.result.Ok() || bucket.outcome_unknown) return false;
+        }
+        return true;
+    }
+};
+
+using OffsetCommitCallback = std::function<void(const OffsetCommitResult&)>;
+
+struct ConsumerGroupDeleteResult {
+    std::string group_id;
+    Result result;
+    bool outcome_unknown{false};
+};
+
 /// A single scan record. Contains metadata and a RowView for field access.
 ///
 /// ScanRecord is a value type that can be freely copied, stored, and
@@ -1401,6 +1478,8 @@ class ArrowRecordBatch {
     // timestamp, which is the case for a limit scan because it merges several
     // log batches into one Arrow batch.
     static constexpr int64_t NO_COMMIT_TIMESTAMP = -1;
+    // No single source schema ID, including results of a limit scan.
+    static constexpr int32_t NO_SCHEMA_ID = -1;
 
     std::shared_ptr<arrow::RecordBatch> GetArrowRecordBatch() const { return batch_; }
 
@@ -1417,13 +1496,16 @@ class ArrowRecordBatch {
     int64_t GetLastOffset() const;
     // Epoch milliseconds, or NO_COMMIT_TIMESTAMP when unavailable.
     int64_t GetCommitTimestamp() const;
+    // Source log batch schema ID, or NO_SCHEMA_ID when unavailable.
+    int32_t GetSchemaId() const;
 
    private:
     friend class LogScanner;
     friend struct detail::ArrowBatchImporter;
     explicit ArrowRecordBatch(std::shared_ptr<arrow::RecordBatch> batch, int64_t table_id,
                               int64_t partition_id, int32_t bucket_id,
-                              int64_t base_offset, int64_t commit_timestamp) noexcept;
+                              int64_t base_offset, int64_t commit_timestamp,
+                              int32_t schema_id) noexcept;
 
     std::shared_ptr<arrow::RecordBatch> batch_{nullptr};
 
@@ -1434,6 +1516,7 @@ class ArrowRecordBatch {
     // Defaults to the sentinel so any future construction path that forgets to
     // set it reports "unknown" rather than an arbitrary value.
     int64_t commit_timestamp_{NO_COMMIT_TIMESTAMP};
+    int32_t schema_id_{NO_SCHEMA_ID};
 };
 
 struct ArrowRecordBatches {
@@ -1639,6 +1722,8 @@ struct Configuration {
     int32_t writer_dynamic_batch_size_min{256 * 1024};
     // Bucket assigner for tables without bucket keys: "sticky" or "round_robin"
     std::string writer_bucket_no_key_assigner{"sticky"};
+    // Create a missing partition on write; if false, such writes fail with PARTITION_NOT_EXISTS
+    bool writer_dynamic_create_partition_enabled{true};
     // Number of remote log batches to prefetch during scanning
     size_t scanner_remote_log_prefetch_num{4};
     // Number of threads for downloading remote log data
@@ -1657,6 +1742,8 @@ struct Configuration {
     int32_t scanner_log_fetch_wait_max_time_ms{500};
     // Maximum bytes per fetch response per bucket for LogScanner (1 MB)
     int32_t scanner_log_fetch_max_bytes_for_bucket{1024 * 1024};
+    // Whether to check the CRC of fetched log batches
+    bool scanner_log_check_crc{true};
     int64_t writer_batch_timeout_ms{100};
     // Whether to enable idempotent writes
     bool writer_enable_idempotence{true};
@@ -1675,8 +1762,12 @@ struct Configuration {
     uint64_t writer_retry_backoff_ms{100};
     // Maximum writer retry backoff (ms) after exponential growth
     uint64_t writer_retry_max_backoff_ms{1000};
-    // Connect timeout in milliseconds for TCP transport connect
+    // Connection establishment timeout in milliseconds, including TCP connect,
+    // API negotiation and SASL authentication
     uint64_t connect_timeout_ms{15000};
+    // Close cached connections without reads or writes for this long (ms), failing the requests
+    // still waiting on them with a retriable error. 0 disables closing idle connections
+    uint64_t connection_max_idle_time_ms{600000};
     // Security protocol: "PLAINTEXT" (default, no auth) or "sasl" (SASL auth)
     std::string security_protocol{"PLAINTEXT"};
     // SASL mechanism (only "PLAIN" is supported)
@@ -1685,16 +1776,28 @@ struct Configuration {
     std::string security_sasl_username;
     // SASL password (required when security_protocol is "sasl")
     std::string security_sasl_password;
-    // Maximum number of pending lookup operations
+    // Capacity of the send queue; new lookups wait when it is full.
+    // Each bucket also holds up to this many lookups while waiting for a leader.
+    // Additional lookups for that bucket fail immediately with a buffer exhaustion error
     size_t lookup_queue_size{25600};
+    // Maximum number of async lookups per lookuper not yet returned by Poll
+    size_t lookup_max_pending_operations{25600};
     // Maximum batch size of merging lookup operations to one lookup request
     size_t lookup_max_batch_size{128};
     // Maximum time to wait for the lookup batch to fill (in milliseconds)
     uint64_t lookup_batch_timeout_ms{100};
     // Maximum number of unacknowledged lookup requests
     size_t lookup_max_inflight_requests{128};
-    // Maximum number of lookup retries
+    // Maximum number of times a lookup is resent after a retriable error. Waiting for a bucket's
+    // leader is not a retry, so this does not bound how long a lookup waits for one
     int32_t lookup_max_retries{std::numeric_limits<int32_t>::max()};
+    // Base delay (ms) before resending a lookup that failed with a retriable error, growing per
+    // retry of that lookup, and before refreshing a bucket without a known leader again, growing
+    // per refresh of that bucket and shared by its lookups
+    uint64_t lookup_retry_backoff_ms{100};
+    // Cap (ms) for the delays of lookup_retry_backoff_ms after exponential growth, before +/-20%
+    // jitter; must be >= lookup_retry_backoff_ms
+    uint64_t lookup_retry_max_backoff_ms{1000};
 };
 
 class Connection {
@@ -1712,9 +1815,12 @@ class Connection {
     bool Available() const;
 
     Result GetAdmin(Admin& out);
+    /// Creates a handle with a positive deadline for consumer offset and group operations.
+    Result GetAdmin(uint64_t request_timeout_ms, Admin& out);
     Result GetTable(const TablePath& table_path, Table& out);
 
    private:
+    Result GetAdminImpl(uint64_t request_timeout_ms, Admin& out);
     void Destroy() noexcept;
     ffi::Connection* conn_{nullptr};
 };
@@ -1740,6 +1846,24 @@ class Admin {
     Result DropTable(const TablePath& table_path, bool ignore_if_not_exists = false);
 
     Result GetTableInfo(const TablePath& table_path, TableInfo& out);
+
+    /// Queries all visible saved offsets; unauthorized source tables are omitted.
+    Result ListConsumerGroupOffsets(const std::string& group_id, std::vector<CommittedOffset>& out);
+    /// Stop consumers before altering/deleting offsets; unknown outcomes must not be retried
+    /// blindly.
+    OffsetCommitResult AlterConsumerGroupOffsets(const std::string& group_id,
+                                                 const std::vector<ConsumerOffset>& offsets);
+    /// Any bucket failure fails the aggregate result; buckets retains every individual outcome.
+    OffsetCommitResult DeleteConsumerGroupOffsets(const std::string& group_id,
+                                                  const std::vector<TableBucket>& buckets);
+    Result ListConsumerGroups(std::vector<std::string>& out);
+    /// Returns an error if any group fails; out retains the individual group results.
+    Result DeleteConsumerGroups(const std::vector<std::string>& groups,
+                                std::vector<ConsumerGroupDeleteResult>& out);
+    /// Queries saved next offsets across tables without moving a scanner. Missing commits
+    /// have no value. Any bucket error fails the query; the Admin timeout includes retries (default 30 seconds).
+    Result GetConsumerOffsets(const std::string& group_id, const std::vector<TableBucket>& buckets,
+                              std::vector<CommittedOffset>& out);
 
     Result GetLatestLakeSnapshot(const TablePath& table_path, LakeSnapshot& out);
 
@@ -1903,6 +2027,7 @@ class TableLookup {
     ffi::Table* table_{nullptr};
 };
 
+
 class TableScan {
    public:
     TableScan(const TableScan&) = delete;
@@ -1929,6 +2054,10 @@ class TableScan {
     /// or `-D` (delete). A log table yields `+A` (append-only). Requires the
     /// ARROW log format.
     Result CreateLogScanner(LogScanner& out);
+    /// Creates a scanner with persisted group offsets. Use SubscribeFromCommitted to resume.
+    Result CreateLogScanner(const ConsumerGroupOptions& group, LogScanner& out);
+    Result CreateLogScanner(const ConsumerGroupOptions& group, const ConsumerOffsetOptions& options,
+                            LogScanner& out);
 
     /// Creates a batch-mode log scanner that yields Arrow record batches.
     ///
@@ -1937,6 +2066,11 @@ class TableScan {
     /// changelog with `CreateLogScanner()` instead. Requires the ARROW log
     /// format.
     Result CreateRecordBatchLogScanner(RecordBatchLogScanner& out);
+    /// Creates a scanner with persisted group offsets. Use SubscribeFromCommitted to resume.
+    Result CreateRecordBatchLogScanner(const ConsumerGroupOptions& group, RecordBatchLogScanner& out);
+    Result CreateRecordBatchLogScanner(const ConsumerGroupOptions& group,
+                                       const ConsumerOffsetOptions& options,
+                                       RecordBatchLogScanner& out);
 
     /// Legacy overload. Prefer the strongly typed RecordBatchLogScanner.
     Result CreateRecordBatchLogScanner(LogScanner& out);
@@ -1963,7 +2097,11 @@ class TableScan {
     explicit TableScan(ffi::Table* table) noexcept;
 
     std::vector<size_t> ResolveNameProjection() const;
-    Result DoCreateScanner(LogScanner& out, bool is_record_batch);
+    Result DoCreateBatchScanner(RecordBatchLogScanner& out, const ConsumerGroupOptions* group,
+                                const ConsumerOffsetOptions& options = {});
+    Result DoCreateScanner(LogScanner& out, bool is_record_batch,
+                           const ConsumerGroupOptions* group = nullptr,
+                           const ConsumerOffsetOptions& options = {});
 
     ffi::Table* table_{nullptr};
     std::vector<size_t> projection_;
@@ -1986,6 +2124,7 @@ class WriteResult {
 
     /// Wait for server acknowledgment of the write.
     /// For fire-and-forget, simply let the WriteResult go out of scope.
+    /// Flush() doesn't return the error of such a write.
     Result Wait();
 
    private:
@@ -2024,6 +2163,8 @@ class AppendWriter {
     /// Like the callback Append overload, but notifies once for the entire batch.
     Result AppendArrowBatch(const std::shared_ptr<arrow::RecordBatch>& batch,
                             WriteCallback callback);
+    /// Waits for all queued writes. The error of a failed write goes only to its
+    /// WriteResult or callback.
     Result Flush();
 
    private:
@@ -2070,6 +2211,8 @@ class UpsertWriter {
     Result Delete(const GenericRow& row, WriteResult& out);
     /// Like the callback Upsert overload, but deletes a row by primary key.
     Result Delete(const GenericRow& row, WriteCallback callback);
+    /// Waits for all queued writes. The error of a failed write goes only to its
+    /// WriteResult or callback.
     Result Flush();
 
    private:
@@ -2151,6 +2294,32 @@ class PendingPrefixLookup {
     ffi::PendingPrefixLookup* pending_{nullptr};
 };
 
+struct LookupCompletion {
+    LookupCompletion() = default;
+    ~LookupCompletion();
+    LookupCompletion(LookupCompletion&&) noexcept;
+    LookupCompletion& operator=(LookupCompletion&&) noexcept;
+    LookupCompletion(const LookupCompletion&) = delete;
+    LookupCompletion& operator=(const LookupCompletion&) = delete;
+
+    uint64_t request_id{0};
+    Result result;
+    LookupResult lookup;
+};
+
+struct PrefixLookupCompletion {
+    PrefixLookupCompletion() = default;
+    ~PrefixLookupCompletion();
+    PrefixLookupCompletion(PrefixLookupCompletion&&) noexcept;
+    PrefixLookupCompletion& operator=(PrefixLookupCompletion&&) noexcept;
+    PrefixLookupCompletion(const PrefixLookupCompletion&) = delete;
+    PrefixLookupCompletion& operator=(const PrefixLookupCompletion&) = delete;
+
+    uint64_t request_id{0};
+    Result result;
+    PrefixLookupResult lookup;
+};
+
 class Lookuper {
    public:
     Lookuper() noexcept;
@@ -2171,6 +2340,16 @@ class Lookuper {
     /// Starts the lookup without blocking; `out` waits for its row. Lookups started this way
     /// share batches too, so one thread can keep many in flight.
     Result Lookup(const GenericRow& pk_row, PendingLookup& out) const;
+
+    /// Starts a lookup and reports its completion through Poll(). The request ID is returned
+    /// unchanged in the corresponding LookupCompletion.
+    Result LookupAsync(const GenericRow& pk_row, uint64_t request_id) const;
+
+    /// Waits up to `timeout_ms` (including lock acquisition) for one completion, then drains
+    /// up to `max_results` completions already available. Replaces `out`. A timeout is
+    /// successful and leaves unfinished lookups active.
+    Result Poll(int64_t timeout_ms, std::vector<LookupCompletion>& out,
+                size_t max_results = 1024) const;
 
    private:
     friend class Table;
@@ -2200,6 +2379,16 @@ class PrefixLookuper {
     /// Starts the lookup without blocking, like Lookuper::Lookup(pk_row, PendingLookup&).
     Result PrefixLookup(const GenericRow& prefix_row, PendingPrefixLookup& out) const;
 
+    /// Starts a prefix lookup and reports its completion through Poll(). The request ID is
+    /// returned unchanged in the corresponding PrefixLookupCompletion.
+    Result PrefixLookupAsync(const GenericRow& prefix_row, uint64_t request_id) const;
+
+    /// Waits up to `timeout_ms` (including lock acquisition) for one completion, then drains
+    /// up to `max_results` completions already available. Replaces `out`. A timeout is
+    /// successful and leaves unfinished lookups active.
+    Result Poll(int64_t timeout_ms, std::vector<PrefixLookupCompletion>& out,
+                size_t max_results = 1024) const;
+
    private:
     friend class Table;
     PrefixLookuper(ffi::PrefixLookuper* lookuper) noexcept;
@@ -2218,6 +2407,24 @@ class LogScanner {
     LogScanner& operator=(LogScanner&& other) noexcept;
 
     bool Available() const;
+
+    /// Commits current next positions. Process all returned records first.
+    OffsetCommitResult CommitSync();
+    /// Resolves this group's positions on poll. Buckets without a commit use the group's
+    /// auto_offset_reset policy.
+    Result SubscribeFromCommitted(const std::vector<TableBucket>& buckets);
+    /// Submits an automatic commit if due and waits for pending commits up to the group timeout.
+    /// Use CommitSync() before Close() to confirm the final positions.
+    Result Close();
+    /// Commits explicit next offsets, allowing partially processed poll results.
+    OffsetCommitResult CommitSync(const std::vector<ConsumerOffset>& offsets);
+    /// Enqueues a snapshot now. Calls on one scanner execute in invocation order.
+    /// Ready callbacks run on a subsequent Poll, commit or Close. Keep them short.
+    /// An enqueue error is returned directly and does not invoke the callback.
+    /// After an unknown outcome, unsafe rewinds are rejected.
+    /// Drive polls, subscriptions and commit initiation from one consumer thread.
+    Result CommitAsync(OffsetCommitCallback callback);
+    Result CommitAsync(const std::vector<ConsumerOffset>& offsets, OffsetCommitCallback callback);
 
     Result Subscribe(int32_t bucket_id, int64_t start_offset);
     Result Subscribe(const std::vector<BucketSubscription>& bucket_offsets);
@@ -2276,6 +2483,22 @@ class RecordBatchLogScanner {
     RecordBatchLogScanner& operator=(RecordBatchLogScanner&& other) noexcept;
 
     bool Available() const;
+
+    /// Consumer offset methods have the same contracts as LogScanner's methods.
+    /// Process all batches returned by Poll before calling no-argument CommitSync/Async.
+    /// Use explicit offsets for partially processed batches. Drive the scanner from one
+    /// consumer thread; the scanner submits commits in order and guards rewinds after an unknown
+    /// outcome.
+    OffsetCommitResult CommitSync();
+    /// Resolves this group's positions on poll. Buckets without a commit use the group's
+    /// auto_offset_reset policy.
+    Result SubscribeFromCommitted(const std::vector<TableBucket>& buckets);
+    /// Submits an automatic commit if due and waits for pending commits up to the group timeout.
+    /// Use CommitSync() before Close() to confirm the final positions.
+    Result Close();
+    OffsetCommitResult CommitSync(const std::vector<ConsumerOffset>& offsets);
+    Result CommitAsync(OffsetCommitCallback callback);
+    Result CommitAsync(const std::vector<ConsumerOffset>& offsets, OffsetCommitCallback callback);
 
     Result Subscribe(int32_t bucket_id, int64_t start_offset);
     Result Subscribe(const std::vector<BucketSubscription>& bucket_offsets);

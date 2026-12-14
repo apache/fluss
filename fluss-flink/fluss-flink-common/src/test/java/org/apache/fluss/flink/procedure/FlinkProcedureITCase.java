@@ -27,17 +27,25 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.exception.AuthorizationException;
+import org.apache.fluss.exception.InvalidConsumerGroupIdException;
 import org.apache.fluss.exception.NoRebalanceInProgressException;
 import org.apache.fluss.exception.SecurityDisabledException;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.security.acl.AccessControlEntryFilter;
+import org.apache.fluss.security.acl.AclBindingFilter;
+import org.apache.fluss.security.acl.Resource;
+import org.apache.fluss.security.acl.ResourceFilter;
+import org.apache.fluss.security.acl.ResourceType;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.data.ServerTags;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.testutils.common.MultiVersionTest;
 
+import org.apache.flink.runtime.util.EnvironmentInformation;
 import org.apache.flink.table.api.EnvironmentSettings;
 import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.types.Row;
@@ -52,6 +60,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -70,6 +79,7 @@ import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatNoException;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assumptions.assumeThat;
 
 /** ITCase for Flink Procedure. */
 public abstract class FlinkProcedureITCase {
@@ -90,6 +100,8 @@ public abstract class FlinkProcedureITCase {
     static String bootstrapServers;
     static Connection conn;
     static Admin admin;
+
+    private final TestTableNames tableNames = new TestTableNames();
 
     TableEnvironment tEnv;
 
@@ -132,6 +144,27 @@ public abstract class FlinkProcedureITCase {
     void after() {
         tEnv.useDatabase(BUILTIN_DATABASE);
         tEnv.executeSql(String.format("drop database %s cascade", DEFAULT_DB));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"'missing'", "'missing', ''", "`table` => 'missing'"})
+    @MultiVersionTest
+    void testEnableFlussOnLakeTableCallSignatures(String arguments) {
+        assumeThat(
+                        arguments.contains("=>")
+                                && EnvironmentInformation.getVersion().startsWith("1.18"))
+                .as("Named procedure arguments require Flink 1.19 or later")
+                .isFalse();
+        // Resolve the SQL signature before rejecting the missing source table.
+        assertThatThrownBy(
+                        () ->
+                                tEnv.executeSql(
+                                        "CALL "
+                                                + CATALOG_NAME
+                                                + ".sys.enable_fluss_on_lake_table("
+                                                + arguments
+                                                + ")"))
+                .hasStackTraceContaining("EnableFlussOnLakeTableProcedure.call");
     }
 
     @Test
@@ -186,7 +219,7 @@ public abstract class FlinkProcedureITCase {
 
     @Test
     void testListPartitionInfos() throws Exception {
-        String tableName = "partition_infos_table";
+        String tableName = tableNames.tableName("partition_infos_table");
         tEnv.executeSql(
                 String.format(
                         "create table %s (a int, b varchar) partitioned by (b) "
@@ -285,6 +318,48 @@ public abstract class FlinkProcedureITCase {
     }
 
     @Test
+    void testAclProcedureWithColonsInPrincipalName() throws Exception {
+        String principal = "User:spiffe://example.org/fluss";
+        String listAcl =
+                String.format(
+                        "Call %s.sys.list_acl( resource => 'ANY', principal => '%s' )",
+                        CATALOG_NAME, principal);
+        tEnv.executeSql(
+                        String.format(
+                                "Call %s.sys.add_acl('CLUSTER', 'ALLOW', '%s', 'READ', '*' )",
+                                CATALOG_NAME, principal))
+                .await();
+        try (CloseableIterator<Row> listProceduresIterator = tEnv.executeSql(listAcl).collect()) {
+            assertCallResult(
+                    listProceduresIterator,
+                    new String[] {
+                        "+I[resource=\"cluster\";permission=\"ALLOW\";principal=\"User:spiffe://example.org/fluss\";operation=\"READ\";host=\"*\"]"
+                    });
+        }
+        tEnv.executeSql(
+                        String.format(
+                                "Call %s.sys.drop_acl('CLUSTER', 'ALLOW', '%s', 'READ', '*' )",
+                                CATALOG_NAME, principal))
+                .await();
+        try (CloseableIterator<Row> listProceduresIterator = tEnv.executeSql(listAcl).collect()) {
+            assertCallResult(listProceduresIterator, new String[0]);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"User:", ":Alice"})
+    void testAclProcedureRejectsEmptyPrincipalTypeOrName(String principal) {
+        assertThatThrownBy(
+                        () ->
+                                tEnv.executeSql(
+                                                String.format(
+                                                        "Call %s.sys.add_acl('CLUSTER', 'ALLOW', '%s', 'READ', '*' )",
+                                                        CATALOG_NAME, principal))
+                                        .await())
+                .hasMessageContaining("principal must be in format PrincipalType:PrincipalName");
+    }
+
+    @Test
     void testNotAllowFilterWhenAddAcl() {
         assertThatThrownBy(
                         () ->
@@ -295,6 +370,117 @@ public abstract class FlinkProcedureITCase {
                                         .wait())
                 .hasMessageContaining(
                         "Wildcard 'ANY' can only be used for filtering, not for adding ACL entries.");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"default-consumer", "Default_consumer-1", "group1", "fluss-cluster"})
+    void testConsumerGroupAcls(String groupId) throws Exception {
+        String sqlResource = "group:" + groupId;
+        tEnv.executeSql(
+                        String.format(
+                                "CALL %s.sys.add_acl('group:%s', 'ALLOW', 'User:group-consumer', 'DESCRIBE', '*')",
+                                CATALOG_NAME, groupId))
+                .await();
+        AclBindingFilter filter =
+                new AclBindingFilter(
+                        new ResourceFilter(ResourceType.GROUP, groupId),
+                        AccessControlEntryFilter.ANY);
+        assertThat(admin.listAcls(filter).get())
+                .singleElement()
+                .satisfies(
+                        binding ->
+                                assertThat(binding.getResource())
+                                        .isEqualTo(Resource.group(groupId)));
+
+        String listAcl = String.format("CALL %s.sys.list_acl('%s')", CATALOG_NAME, sqlResource);
+        try (CloseableIterator<Row> rows = tEnv.executeSql(listAcl).collect()) {
+            assertCallResult(
+                    rows,
+                    new String[] {
+                        String.format(
+                                "+I[resource=\"%s\";permission=\"ALLOW\";principal=\"User:group-consumer\";operation=\"DESCRIBE\";host=\"*\"]",
+                                sqlResource)
+                    });
+        }
+
+        tEnv.executeSql(
+                        String.format(
+                                "CALL %s.sys.drop_acl('%s', 'ALLOW', 'User:group-consumer', 'DESCRIBE', '*')",
+                                CATALOG_NAME, sqlResource))
+                .await();
+        assertThat(admin.listAcls(filter).get()).isEmpty();
+        try (CloseableIterator<Row> rows = tEnv.executeSql(listAcl).collect()) {
+            assertCallResult(rows, new String[0]);
+        }
+    }
+
+    @Test
+    void testGroupWildcardAclRevocationLeavesNamedGroupAcls() throws Exception {
+        String wildcardResource = "group:*";
+        String namedResource = "group:named-group";
+        String principal = "User:group-consumer";
+
+        tEnv.executeSql(
+                        String.format(
+                                "CALL %s.sys.add_acl('%s', 'ALLOW', '%s', 'DESCRIBE', '*')",
+                                CATALOG_NAME, wildcardResource, principal))
+                .await();
+        tEnv.executeSql(
+                        String.format(
+                                "CALL %s.sys.add_acl('%s', 'ALLOW', '%s', 'DESCRIBE', '*')",
+                                CATALOG_NAME, namedResource, principal))
+                .await();
+
+        AclBindingFilter wildcardFilter =
+                new AclBindingFilter(
+                        new ResourceFilter(ResourceType.GROUP, Resource.WILDCARD_RESOURCE),
+                        AccessControlEntryFilter.ANY);
+        AclBindingFilter namedFilter =
+                new AclBindingFilter(
+                        new ResourceFilter(ResourceType.GROUP, "named-group"),
+                        AccessControlEntryFilter.ANY);
+        assertThat(admin.listAcls(wildcardFilter).get()).hasSize(1);
+        assertThat(admin.listAcls(namedFilter).get()).hasSize(1);
+
+        tEnv.executeSql(
+                        String.format(
+                                "CALL %s.sys.drop_acl('%s', 'ALLOW', '%s', 'DESCRIBE', '*')",
+                                CATALOG_NAME, wildcardResource, principal))
+                .await();
+
+        assertThat(admin.listAcls(wildcardFilter).get()).isEmpty();
+        assertThat(admin.listAcls(namedFilter).get()).hasSize(1);
+
+        tEnv.executeSql(
+                        String.format(
+                                "CALL %s.sys.drop_acl('%s', 'ALLOW', '%s', 'DESCRIBE', '*')",
+                                CATALOG_NAME, namedResource, principal))
+                .await();
+        assertThat(admin.listAcls(namedFilter).get()).isEmpty();
+    }
+
+    @Test
+    void testInvalidConsumerGroupAclNames() {
+        for (String groupId :
+                Arrays.asList(
+                        "",
+                        "__internal",
+                        "default-*",
+                        "a*b",
+                        "default.consumer",
+                        "default/consumer",
+                        "default:consumer",
+                        "消费组")) {
+            for (String procedure : Arrays.asList("add_acl", "drop_acl", "list_acl")) {
+                String sql =
+                        String.format(
+                                "CALL %s.sys.%s('group:%s', 'ALLOW', 'User:group-consumer', 'DESCRIBE', '*')",
+                                CATALOG_NAME, procedure, groupId);
+                assertThatThrownBy(() -> tEnv.executeSql(sql).await())
+                        .rootCause()
+                        .isInstanceOf(InvalidConsumerGroupIdException.class);
+            }
+        }
     }
 
     @Test
@@ -886,7 +1072,7 @@ public abstract class FlinkProcedureITCase {
 
         // first create some unbalance assignment table.
         for (int i = 0; i < 2; i++) {
-            String tableName = "reblance_test_tab_" + i;
+            String tableName = tableNames.tableName("reblance_test_tab_" + i);
             tEnv.executeSql(
                     String.format(
                             "create table %s (a int, b varchar, c bigint, d int ) "
@@ -948,6 +1134,18 @@ public abstract class FlinkProcedureITCase {
             assertCallResult(listProceduresIterator, new String[] {"+I[success]"});
         }
 
+        // The task may complete before the cancel request is processed. Wait for either valid
+        // terminal status before cleaning up the persisted task.
+        retry(
+                Duration.ofMinutes(2),
+                () -> {
+                    Optional<RebalanceProgress> finalProgressOpt =
+                            admin.listRebalanceProgress(progress.rebalanceId()).get();
+                    assertThat(finalProgressOpt).isPresent();
+                    assertThat(finalProgressOpt.get().status())
+                            .isIn(RebalanceStatus.CANCELED, RebalanceStatus.COMPLETED);
+                });
+
         // delete rebalance plan to avoid conflict with other tests.
         FLUSS_CLUSTER_EXTENSION.getZooKeeperClient().deleteRebalanceTask();
     }
@@ -967,7 +1165,7 @@ public abstract class FlinkProcedureITCase {
 
         // first create some unbalance assignment table.
         for (int i = 0; i < 10; i++) {
-            String tableName = "reblance_test_tab_" + i;
+            String tableName = tableNames.tableName("reblance_test_tab_" + i);
             tEnv.executeSql(
                     String.format(
                             "create table %s (a int, b varchar, c bigint, d int ) "
@@ -1016,11 +1214,14 @@ public abstract class FlinkProcedureITCase {
                                     .collect()) {
                         List<Row> listProgressResult = CollectionUtil.iteratorToList(rows);
                         Row row = listProgressResult.get(0);
-                        assertThat(row.getArity()).isEqualTo(4);
+                        assertThat(row.getArity()).isEqualTo(6);
                         assertThat(row.getField(0)).isEqualTo(progress.rebalanceId());
                         assertThat(row.getField(1)).isEqualTo(RebalanceStatus.COMPLETED.toString());
                         assertThat((String) row.getField(2)).endsWith("%");
                         assertThat((String) row.getField(3)).startsWith("{\"rebalance_id\":");
+                        assertThat(row.getField(4)).isInstanceOf(Instant.class);
+                        assertThat((Instant) row.getField(5))
+                                .isAfterOrEqualTo((Instant) row.getField(4));
                     }
                 });
     }

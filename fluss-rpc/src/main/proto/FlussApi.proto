@@ -259,10 +259,12 @@ message DescribeClusterRequest {
 
 message DescribeClusterResponse {
   optional PbServerNode coordinator_server = 1;
-  // Live tablet servers with addresses, racks and server tags.
+  // Live tablet servers with addresses, racks, server tags and software versions.
   repeated PbServerNode tablet_servers = 2;
   // Also includes offline servers with assigned replicas. Missing loads are not zero counts.
   repeated PbTabletServerLoad tablet_server_loads = 3;
+  // Live standby coordinators, excluding the active coordinator_server. Fluss versions >= 1.1.
+  repeated PbServerNode coordinator_standbys = 4;
 }
 
 // produce log request and response
@@ -331,6 +333,11 @@ message LookupResponse {
 message PrefixLookupRequest {
   required int64 table_id = 1;
   repeated PbPrefixLookupReqForBucket buckets_req = 2;
+  // Per-prefix positive candidate limit (v2). An absent limit means unbounded.
+  // If any prefix in a bucket batch exceeds the limit, the entire bucket batch
+  // returns LOOKUP_LIMIT_EXCEEDED with no partial results. Other buckets are
+  // handled independently.
+  optional int32 max_candidates = 3;
 }
 
 message PrefixLookupResponse {
@@ -467,18 +474,21 @@ message FindConsumerGroupOwnerResponse {
 }
 
 // Commit consumer offsets request and response.
+// Concurrent commits for the same group may be appended in any order.
+// Offset values may decrease for intentional consumption resets.
+// Within one request, the last entry for each bucket supplies its offset and metadata.
+// If that entry exceeds the metadata limit, the bucket returns a size error and is not updated.
 message CommitConsumerOffsetsRequest {
   required string group_id = 1;
-  // An empty list, or tables containing no buckets, is a valid no-op and produces an empty
-  // successful response.
+  // Once the group and ownership are validated, a request with no buckets succeeds.
   repeated PbCommitConsumerOffsetsRequestTable tables = 2;
 }
 
-// Request-level failures, such as authentication, authorization, malformed requests, or an
-// unexpected server failure, are returned through the RPC ErrorResponse envelope. Logical commit
-// failures, including group validation, ownership, and bucket write failures, are reported in each
-// PbCommitConsumerOffsetsResponseBucket.
+// Group validation, owner availability, authorization, and malformed requests (including
+// negative offsets) use the RPC ErrorResponse envelope. Metadata-size and write failures are
+// reported per bucket.
 message CommitConsumerOffsetsResponse {
+  // One result per distinct bucket in the request.
   repeated PbCommitConsumerOffsetsResponseTable tables = 1;
 }
 
@@ -499,7 +509,7 @@ message GetConsumerOffsetsResponse {
   repeated PbGetConsumerOffsetsResponseTable tables = 1;
 }
 
-// Delete consumer offsets request and response.
+// Delete committed offsets for selected buckets. Requires Group WRITE; no source-table permission.
 message DeleteConsumerOffsetsRequest {
   required string group_id = 1;
   // An empty list, or tables containing no buckets, is a valid no-op and produces an empty
@@ -514,9 +524,10 @@ message DeleteConsumerOffsetsResponse {
   repeated PbDeleteConsumerOffsetsResponseTable tables = 1;
 }
 
-// Lists consumer groups currently owned by the tablet server receiving this request. This is not
-// a cluster-wide listing; callers that need a cluster-wide view must query every tablet server and
-// merge the responses.
+// Lists consumer groups currently owned by the tablet server receiving this request. Cluster
+// DESCRIBE grants visibility to all locally owned groups; otherwise only groups with Group
+// DESCRIBE are returned. This is not a cluster-wide listing; callers that need a cluster-wide
+// view must query every tablet server and merge the responses.
 message ListConsumerGroupsRequest {}
 
 // All failures are returned through the RPC ErrorResponse envelope.
@@ -524,7 +535,8 @@ message ListConsumerGroupsResponse {
   repeated PbListedGroup groups = 1;
 }
 
-// Delete consumer groups request and response.
+// Deletes consumer-group metadata and all committed offsets. A later offset commit may
+// recreate a deleted group. No source-table permission is required.
 message DeleteConsumerGroupsRequest {
   // An empty list is a valid no-op and produces an empty successful response.
   repeated string groups = 1;
@@ -541,6 +553,8 @@ message CommitKvSnapshotRequest {
   required bytes completed_snapshot = 1;
   required int32 coordinator_epoch = 2;
   required int32 bucket_leader_epoch = 3;
+  // The recovery snapshot this commit expects to replace (CAS precondition).
+  optional int64 previous_recovery_snapshot_id = 4;
 }
 
 message CommitKvSnapshotResponse {
@@ -640,6 +654,9 @@ message ListPartitionInfosRequest {
   required PbTablePath table_path = 1;
   optional PbPartitionSpec partial_partition_spec = 2;
   optional bool include_system_partitions = 3;
+  // Filters regular partitions by schema field ID. Cannot be combined with partial_partition_spec.
+  // System partitions are included independently of the predicate when requested.
+  optional PbPredicate partition_predicate = 4;
 }
 
 message ListPartitionInfosResponse {
@@ -912,6 +929,8 @@ message ListRebalanceProgressResponse {
   optional string rebalance_id = 1;
   optional int32 rebalance_status = 2;
   repeated PbRebalanceProgressForTable table_progress = 3;
+  optional int64 started_at_ms = 4;
+  optional int64 completed_at_ms = 5;
 }
 
 message CancelRebalanceRequest {
@@ -967,6 +986,97 @@ message GetClusterHealthResponse {
 }
 
 
+message PbBulkLoadHandle {
+  required int64 table_id = 1;
+  required string bulk_load_id = 2;
+}
+
+message PbBulkLoadStatus {
+  required PbBulkLoadHandle handle = 1;
+  // 0 = RUNNING, 1 = COMMITTED, 2 = ABORTED.
+  required int32 state = 2;
+  required int64 created_time = 3;
+  optional int64 finished_time = 4;
+  optional string abort_message = 5;
+}
+
+message PbBulkLoadTargetInfo {
+  optional int64 partition_id = 1;
+  optional string partition_name = 2;
+  required int32 bucket_count = 3;
+  required string remote_data_dir = 4;
+}
+message BeginBulkLoadRequest {
+  required PbTablePath table_path = 1;
+  repeated string partition_names = 2;
+  optional string bulk_load_id = 3;
+}
+
+message BeginBulkLoadResponse {
+  required PbBulkLoadStatus status = 1;
+  required PbTableInfo table_info = 2;
+  repeated PbBulkLoadTargetInfo targets = 3;
+}
+message AllocateBulkLoadBucketSnapshotRequest {
+  required PbBulkLoadHandle handle = 1;
+  optional int64 partition_id = 2;
+  required int32 bucket_id = 3;
+}
+
+message AllocateBulkLoadBucketSnapshotResponse {
+  required int64 snapshot_id = 1;
+  // 0 = ALLOCATED, 1 = COMMITTED.
+  required int32 state = 2;
+  required int64 log_offset = 3;
+}
+message CommitBulkLoadBucketSnapshotRequest {
+  required PbBulkLoadHandle handle = 1;
+  optional int64 partition_id = 2;
+  required int32 bucket_id = 3;
+}
+
+message CommitBulkLoadBucketSnapshotResponse {}
+message CommitBulkLoadRequest {
+  required PbBulkLoadHandle handle = 1;
+}
+
+message CommitBulkLoadResponse {
+  required PbBulkLoadStatus status = 1;
+}
+message AbortBulkLoadRequest {
+  required PbBulkLoadHandle handle = 1;
+  optional string abort_message = 2;
+}
+
+message AbortBulkLoadResponse {
+  required PbBulkLoadStatus status = 1;
+}
+message GetBulkLoadInfoRequest {
+  required PbBulkLoadHandle handle = 1;
+}
+
+message PbBulkLoadTargetProgress {
+  optional int64 partition_id = 1;
+  required int32 bucket_count = 2;
+  required int64 allocated_bucket_count = 3;
+  required int64 committed_bucket_count = 4;
+  required bool withdrawn = 5;
+  optional string partition_name = 6;
+}
+
+message GetBulkLoadInfoResponse {
+  required PbBulkLoadStatus status = 1;
+  repeated PbBulkLoadTargetProgress targets = 2;
+}
+message ListInProgressBulkLoadsRequest {
+  required PbTablePath table_path = 1;
+  repeated string partition_names = 2;
+}
+
+message ListInProgressBulkLoadsResponse {
+  repeated PbBulkLoadStatus transactions = 1;
+}
+
 // --------------- Inner classes ----------------
 message PbTabletServerLoad {
   required int32 server_id = 1;
@@ -1007,6 +1117,8 @@ message PbServerNode {
   optional string listeners = 4;
   optional string rack = 5;
   optional int32 server_tag = 6;
+  // Reported only for live tablet servers in DescribeClusterResponse.
+  optional string software_version = 7;
 }
 
 message PbTableMetadata {
@@ -1024,8 +1136,16 @@ message PbTableMetadata {
   // A table-level, monotonically increasing version for bucket.num changes.
   optional int64 bucket_count_epoch = 9;
 
-  // TODO add a new filed 'deleted_table' to indicate this table is deleted in UpdateMetadataRequest.
-  // trace by: https://github.com/apache/fluss/issues/981
+  // The table's default bucket count, independent of bucket location availability.
+  // When present, bucket_count_epoch is also present, including epoch zero.
+  optional int32 bucket_count = 10;
+
+  // UPDATE_METADATA v1: a deletion applies only to the table instance identified by table_id.
+  // Version 0 uses a sentinel table_id or table_path instead.
+  optional bool deleted = 11;
+
+  // Internal deleted-partition baseline; serialized empty bitmap differs from absent.
+  optional bytes deleted_partition_ids_bitmap = 12;
 }
 
 message PbPartitionMetadata {
@@ -1093,6 +1213,14 @@ message PbFetchLogReqForTable {
   // the schema against which the predicate was compiled.
   optional PbPredicate filter_predicate = 5;
   optional int32 filter_schema_id = 6;
+  // FetchLog v1+: optional hints for top-level fields of projected VARIANT columns.
+  // The column index refers to the table schema, not the projected row.
+  repeated PbVariantFieldProjection variant_field_projections = 7;
+}
+
+message PbVariantFieldProjection {
+  optional int32 column_index = 1;
+  repeated string field_names = 2;
 }
 
 message PbFetchLogReqForBucket {
@@ -1544,9 +1672,11 @@ message PbCommitConsumerOffsetsRequestTable {
 }
 
 message PbCommitConsumerOffsetsRequestBucket {
+  // Omit for non-partitioned tables; -1 is reserved for internal offset storage and must not be sent.
   optional int64 partition_id = 1;
   required int32 bucket_id = 2;
   required int64 offset = 3;
+  // Omitted metadata is stored as null. An explicit empty string is preserved.
   optional string metadata = 4;
 }
 
@@ -1732,4 +1862,54 @@ message PbLiteralValue {
   optional int64 timestamp_millis_value = 11;      // Epoch millis
   optional int32 timestamp_nano_of_millis_value = 12; // Nano of millis
   optional bytes decimal_bytes = 13;   // Serialized decimal (non-compact mode)
+}
+
+/** Frozen source boundaries shared by Java and native engine adapters.
+ * Version 1 describes bounded reads. Engines own task transport and scheduling.
+ * New optional fields must not alter read semantics for an older reader.
+ * Incompatible semantics require a new version; unknown versions/kinds fail.
+ */
+message PbUnionReadContext {
+  optional int32 version = 1;
+  optional string database_name = 2;
+  optional string table_name = 3;
+  optional int64 table_id = 4;
+  optional int32 schema_id = 5;
+  optional int32 table_bucket_count = 6;
+  repeated string bucket_keys = 7;
+  repeated string partition_keys = 8;
+  optional string merge_engine = 9;
+  optional PbUnionReadLake lake = 10;
+  // Exact input scope, not a conservative pushdown hint. Absent means all partitions.
+  optional PbPredicate partition_scope = 11;
+  repeated PbUnionReadLogRange log_ranges = 12;
+  // 0: complete captured partitions; 1: one selected bucket, including its lake baseline.
+  // 2: lake snapshot only; no Fluss log ranges are captured.
+  optional int32 coverage = 13;
+}
+
+message PbUnionReadLake {
+  optional string format = 1;
+  optional string database_name = 2;
+  optional string table_name = 3;
+  // Absent: lake is enabled but no readable snapshot was captured. Zero is a valid ID.
+  optional int64 snapshot_id = 4;
+}
+
+message PbUnionReadLogRange {
+  // Absent for an unpartitioned table. Values follow context.partition_keys order.
+  optional int64 partition_id = 1;
+  repeated string partition_values = 2;
+  optional int32 bucket_id = 3;
+  optional int32 bucket_count = 4;
+  // 0: no baseline; 1: lake snapshot; 2: persisted KV snapshot.
+  // For either snapshot kind, start_offset is its matching log seam.
+  optional int32 baseline = 5;
+  // Concrete half-open range; no EARLIEST/LATEST sentinels.
+  optional int64 start_offset = 6;
+  optional int64 stop_offset = 7;
+  // Observed retention lower bound, not a lease.
+  optional int64 earliest_offset = 8;
+  // Required for baseline kind 2; absent for other kinds. Scoped to this bucket.
+  optional int64 kv_snapshot_id = 9;
 }

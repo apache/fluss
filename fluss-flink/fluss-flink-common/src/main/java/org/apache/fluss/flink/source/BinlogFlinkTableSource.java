@@ -42,6 +42,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
+import static org.apache.fluss.flink.FlinkConnectorOptions.SCAN_FILTER_UNCHANGED_ROW_ENABLED;
+
 /** A Flink table source for the $binlog virtual table. */
 public class BinlogFlinkTableSource
         implements ScanTableSource, SupportsProjectionPushDown, SupportsFilterPushDown {
@@ -162,6 +164,11 @@ public class BinlogFlinkTableSource
                 offsetsInitializer =
                         OffsetsInitializer.timestamp(startupOptions.startupTimestampMs);
                 break;
+            case GROUP_OFFSETS:
+                offsetsInitializer =
+                        OffsetsInitializer.committed(
+                                startupOptions.groupId, startupOptions.consumerOffsetReset);
+                break;
             default:
                 throw new IllegalArgumentException(
                         "Unsupported startup mode: " + startupOptions.startupMode);
@@ -170,9 +177,12 @@ public class BinlogFlinkTableSource
         // Create the source with the binlog deserialization schema
         OffsetsInitializer stoppingOffsetsInitializer =
                 FlinkConnectorOptionsUtils.toStoppingOffsetsInitializer(streaming, boundedOptions);
+        Configuration sourceConf = new Configuration(flussConfig);
+        // Preserve change history even when projected values are unchanged.
+        sourceConf.setBoolean(SCAN_FILTER_UNCHANGED_ROW_ENABLED.key(), false);
         FlinkSource<RowData> source =
                 new FlinkSource<>(
-                        flussConfig,
+                        sourceConf,
                         tablePath,
                         false,
                         isPartitioned,
@@ -191,7 +201,8 @@ public class BinlogFlinkTableSource
                         // top-level partition filter is pushable; always scan without one.
                         null,
                         null,
-                        LeaseContext.DEFAULT);
+                        LeaseContext.DEFAULT,
+                        FlinkConnectorOptionsUtils.commitOffsetsOnCheckpoint(tableOptions));
 
         return SourceProvider.of(source);
     }

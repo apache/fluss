@@ -18,6 +18,7 @@ Complete API reference for the Fluss Rust client.
 | `writer_dynamic_batch_size_min`       | `i32`           | `262144` (256 KB)  | Lower bound for the dynamic batch size estimator (ignored when `writer_dynamic_batch_size_enabled` is `false`) |
 | `writer_batch_timeout_ms`             | `i64`           | `100`              | Maximum time in ms to wait for a writer batch to fill up before sending              |
 | `writer_bucket_no_key_assigner`       | `NoKeyAssigner` | `sticky`           | Bucket assignment strategy for tables without bucket keys: `sticky` or `round_robin` |
+| `writer_dynamic_create_partition_enabled` | `bool`     | `true`             | Create a partition that a write targets but that does not exist yet. When `false`, such writes fail with `PartitionNotExists` |
 | `scanner_remote_log_prefetch_num`     | `usize`         | `4`                | Number of remote log segments to prefetch                                            |
 | `remote_file_download_thread_num`     | `usize`         | `3`                | Number of threads for remote log downloads                                           |
 | `scanner_remote_log_read_concurrency` | `usize`         | `4`                | Streaming read concurrency within a remote log file                                  |
@@ -27,7 +28,16 @@ Complete API reference for the Fluss Rust client.
 | `scanner_log_fetch_min_bytes`         | `i32`           | `1`                | Minimum bytes the server must accumulate before returning a fetch response           |
 | `scanner_log_fetch_wait_max_time_ms`  | `i32`           | `500`              | Maximum time (ms) the server may wait to satisfy min-bytes                           |
 | `scanner_log_fetch_max_bytes_for_bucket`| `i32`         | `1048576` (1 MB)   | Maximum bytes per fetch response per bucket for LogScanner                           |
-| `connect_timeout_ms`                  | `u64`           | `120000`           | TCP connect timeout in milliseconds                                                  |
+| `scanner_log_check_crc`               | `bool`          | `true`             | Check the CRC of fetched log batches, so a corrupted batch fails the scan. Batches the server projected are not checked |
+| `lookup_queue_size`                   | `usize`         | `25600`            | Send queue capacity; new lookups wait when it is full. Each bucket also holds up to this many lookups while waiting for a leader; additional lookups for that bucket fail immediately with a buffer exhaustion error |
+| `lookup_max_batch_size`               | `usize`         | `128`              | Maximum number of lookups merged into one request                                    |
+| `lookup_batch_timeout_ms`             | `u64`           | `100`              | Maximum time in ms a lookup waits for its batch to fill                              |
+| `lookup_max_inflight_requests`        | `usize`         | `128`              | Maximum number of unacknowledged lookup requests                                     |
+| `lookup_max_retries`                  | `i32`           | `i32::MAX`         | Maximum number of times a lookup is resent after a retriable error. Waiting for a bucket's leader is not a retry, so this is not a lookup timeout |
+| `lookup_retry_backoff_ms`             | `u64`           | `100`              | Initial delay in ms before a lookup that failed with a retriable error is resent, doubling with each retry of that lookup; also before a bucket without a known leader is refreshed again, doubling with each refresh of that bucket and shared by its lookups. ±20% jitter; `0` resends and refreshes immediately |
+| `lookup_retry_max_backoff_ms`         | `u64`           | `1000`             | Cap in ms for the lookup retry delay and the refresh delay of a bucket without a known leader, applied before jitter; must be >= `lookup_retry_backoff_ms` |
+| `connect_timeout_ms`                  | `u64`           | `15000`            | Connection establishment timeout in milliseconds, including TCP connect, API negotiation and SASL authentication |
+| `connection_max_idle_time_ms`         | `u64`           | `600000` (10 min)  | Idle cached connections are closed after this many milliseconds, failing the requests still waiting on them with a retriable error; `0` disables closing idle connections |
 | `security_protocol`                   | `String`        | `"PLAINTEXT"`      | `PLAINTEXT` (default) or `sasl` for SASL auth                                        |
 | `security_sasl_mechanism`             | `String`        | `"PLAIN"`          | SASL mechanism (only `PLAIN` is supported)                                           |
 | `security_sasl_username`              | `String`        | (empty)            | SASL username (required when protocol is `sasl`)                                     |
@@ -185,6 +195,115 @@ Single-consumer: overlapping `poll` calls on handles that share state, or `poll`
 | `fn table_path(&self) -> &TablePath`                                                                      | Get the table path                                       |
 | `fn table_id(&self) -> TableId`                                                                           | Get the table ID                                         |
 
+## Consumer offsets
+
+Both log scanner types support persisted offsets for manually assigned buckets. Configure a
+nonempty group ID, restore subscriptions, process a poll, then commit:
+
+```rust
+use fluss::client::ConsumerGroupOptions;
+
+let mut group = ConsumerGroupOptions::new("orders-worker");
+group.auto_commit_enabled = false;
+let scanner = table.new_scan()
+    .with_consumer_group(group)?
+    .create_log_scanner()?;
+scanner.subscribe_from_committed(0)?;
+let records = scanner.poll(std::time::Duration::from_secs(5)).await?;
+process_all(&records)?; // Commit only after processing succeeds.
+scanner.commit_sync().await?;
+```
+
+| Method | Contract |
+| --- | --- |
+| `subscribe_from_committed(bucket_id)` / `subscribe_partition_from_committed(partition_id, bucket_id)` / `subscribe_buckets_from_committed(buckets)` | On poll, resume each bucket at this group’s saved offset, or use `ConsumerGroupOptions::auto_offset_reset` when it has none: `ConsumerOffsetReset::Earliest` (default), `Latest`, or `None` to fail the poll. Lookup errors propagate. |
+| `admin.get_consumer_offsets(group_id, buckets).await` | Query saved positions across tables independently of a scanner. Missing commits are `None`, distinct from zero; any bucket error fails the query. |
+| `commit_sync().await` | Commit the explicit start position even before the first poll. After polling, commit the next position, including ranges skipped by the filter. Prefetch is excluded. Process all returned records first. |
+| `commit_offsets_sync(offsets).await` | Commit explicit next offsets for this scanner's table, with optional metadata. Use for partially processed poll results. |
+| `commit_async(callback)` / `commit_offsets_async(offsets, callback)` | Call from a Tokio runtime to enqueue and capture the offsets. Outside a runtime, the call returns an error. A later poll, commit or explicit close invokes the callback in submission order. The callback receives the final commit result. Enqueue errors are returned directly. |
+
+For a timestamp or another group’s position, query Admin and pass the resulting offset to `subscribe` or `subscribe_partition`.
+Existing explicit-offset subscriptions keep their behavior. Rust uses distinct names for explicit
+commits because it does not support method overloading.
+
+A scanner submits commits in invocation order and normally permits offset decreases. Drive poll,
+subscription changes and commit initiation from one consumer task. Different scanners/processes
+using the same group are independent writers: assign each bucket to one active consumer yourself.
+There is no membership management or rebalance. Group IDs are sent unchanged and validated by the
+server. For compatibility with servers enforcing group naming rules, use 1–200 ASCII letters,
+digits, underscores or hyphens, without a `__` prefix. For nonpartitioned buckets, use
+`TableBucket::new`; do not send partition ID `-1`.
+
+Offset operations reuse the connection's authentication credentials. Selected-offset queries need
+DESCRIBE on each source table; commits need READ. Servers with group ACLs also enforce permissions
+on the group. Authorization failures are returned to the caller and never trigger offset fallback.
+Records processed after the last successful commit can replay after reconnecting.
+
+On a broken connection or an owner change, the scanner rediscovers the owner and retries the same
+offsets and metadata within the operation deadline. If any bucket fails, sync commits and async callbacks return `OffsetCommitError::BucketFailures(outcomes)`, including the acknowledged buckets;
+do not retry successful buckets just because another failed. A rejection means the write is known
+not to have applied. If a dispatched attempt may have applied, the result can be unknown even if a
+retry was rejected.
+
+If a write may still arrive, the same scanner can commit a higher offset for that bucket or repeat
+the same offset and metadata. A batch that goes below the highest potentially late offset or changes
+its metadata at that offset fails with `NeedsRecovery`, even after a seek. Other buckets can still
+be committed separately. A late write can overwrite a higher acknowledged offset, so recovery may
+replay records. Neither reading the stored offset nor creating a new scanner fences that write:
+settle outstanding writes before intentionally rewinding.
+
+Process each batch before committing. A crash between processing and commit can replay that
+batch, so downstream effects must tolerate replay.
+
+A successful synchronous commit delivers earlier async callbacks on this scanner before
+returning. Check each callback: confirming offset 150 does not imply an earlier commit of 100
+succeeded. To hand off a bucket, stop submitting on the old scanner, check the final commit
+and callback results, then close it before starting the replacement.
+
+Set the scanner's offset request timeout with `ConsumerGroupOptions::new(group).with_request_timeout(duration)` (default 30 seconds). It also bounds each latest-offset lookup and metadata refresh; a later poll can retry a failed lookup. The commit deadline starts at submission and includes queueing, discovery
+and retries. Application callbacks run inline; keep them short. If no attempt started writing,
+the expired commit is rejected and cannot be sent later. Close waits for pending results, delivers callbacks, and reports a drain timeout.
+Check the callbacks even if close succeeds: draining a failed commit does not make it succeed.
+At most 64 commits may be pending. If admission returns `Error::BufferExhausted`, wait for
+a pending commit to finish before retrying.
+
+Scanners without a group keep their existing behavior. Bounded readers and UnionRead do not
+manage group offsets. Unsupported server APIs return an error, as does a committed position
+that has fallen behind log retention.
+
+A short poll can return empty while the committed-offset lookup continues. With explicit numeric subscription, `LATEST_OFFSET` resolves each bucket’s end during poll.
+
+### Periodic commits
+
+Group scanners enable automatic commits by default with a five-second interval. Set
+`auto_commit_enabled = false` for manual commits. When enabled, the interval must be positive.
+Once it has elapsed, the next poll enqueues the current positions, including explicit seeks. Process the whole previous result before
+polling again. There is no timer writing offsets while the application is processing a batch.
+Poll does not wait for a periodic commit. Failures are logged. After an unknown outcome, the same per-bucket rewind rules apply as for explicit commits.
+
+For shutdown, finish processing the last result, use `commit_sync().await?` to confirm the final positions, then call `scanner.close().await?`. Close submits a periodic commit only if due and waits up to the group timeout for outstanding commits. Drop alone does not commit. Applications
+that dispatch work to another thread should use explicit commits after that work completes.
+
+### Managing saved offsets
+
+| Admin method | Contract |
+| --- | --- |
+| `list_consumer_groups()` | Fans out to all current TabletServers, deduplicates visible groups, and fails if a server cannot be queried. This is not a transactional snapshot during owner movement. |
+| `list_consumer_group_offsets(group)` | Returns all saved offsets visible to the caller; unauthorized source tables are omitted. Requires group DESCRIBE. |
+| `alter_consumer_group_offsets(group, offsets)` | Sets or rewinds explicit next offsets across tables, with metadata and per-bucket results. Requires group READ and source table READ. |
+| `delete_consumer_group_offsets(group, buckets)` | Deletes selected entries, including entries for dropped tables; missing entries succeed. Requires group WRITE. Returns per-bucket results. |
+| `delete_consumer_groups(groups)` | Validates all IDs first, then deletes each distinct group and its offsets once. Missing groups succeed. Requires group DROP; returns a result for every group. |
+
+Use `connection.get_admin_with_request_timeout(duration)?` to set the deadline for this handle's consumer group operations, including discovery and retries. The default Admin uses 30 seconds. This does not change scanner timeouts or unrelated Admin calls.
+
+For alter and both delete operations, `.await?` succeeds only when every item succeeds. On partial failure, `OffsetCommitError::BucketFailures` (alter) or `DeleteConsumerError::ItemFailures` (delete) contains every outcome, including successes and unknown writes. A batch error does not roll back successful items.
+
+Stop consumers before resetting or deleting their offsets: these operations do not fence concurrent
+writers, and later commits can recreate deleted groups. Mutation failures distinguish rejection
+from unknown outcomes using `OffsetCommitError`; a timeout after dispatch must not be blindly
+retried, since a later deletion could erase a newer commit. List/delete APIs require server support
+for consumer group management. Cancellation of a multi-group deletion may leave some groups deleted.
+
 ## `RecordBatchLogReader`
 
 Bounded log reader that consumes data up to specified stopping offsets, then terminates.
@@ -289,11 +408,18 @@ for record in records {
 | `fn base_offset(&self) -> i64`      | First record offset               |
 | `fn last_offset(&self) -> i64`      | Last record offset                |
 | `fn commit_timestamp(&self) -> i64` | Commit time in epoch milliseconds |
+| `fn schema_id(&self) -> i32`      | Schema ID from the source log batch |
 | `fn num_records(&self) -> usize`    | Number of records in the batch    |
 
 `commit_timestamp` is `fluss::record::NO_COMMIT_TIMESTAMP` (`-1`) when the batch
 carries no single timestamp, which is the case for a limit scan because it
 merges several log batches into one Arrow batch.
+
+`schema_id` is the ID of the schema the log batch was written with. It can differ
+from the schema of the batch's columns, because by default the scanner aligns every
+batch to the table schema it was created with. It is
+`fluss::record::NO_SCHEMA_ID` (`-1`) for a limit scan, which merges several log
+batches into one.
 
 ## `TableUpsert`
 
@@ -322,6 +448,16 @@ merges several log batches into one Arrow batch.
 | Method                                                                       |  Description                |
 |------------------------------------------------------------------------------|-----------------------------|
 | `async fn lookup(&self, key: &impl InternalRow) -> Result<LookupResult>`     | Lookup a row by primary key |
+
+A lookup whose bucket has no known leader waits while the client refreshes the bucket's
+metadata, backing off with `lookup_retry_backoff_ms`. Up to `lookup_queue_size` lookups wait per
+bucket; further ones fail with `Error::BufferExhausted`. A waiting lookup fails with the API error
+`TableNotExist` if its table was dropped or recreated, `PartitionNotExists` if its partition was
+dropped, or `AuthorizationException` if the client may not access its table's metadata. Rejected
+credentials or API versions also fail it; other refresh errors, e.g. for a schema that is not
+visible yet or a server that does not answer the metadata request within 30 seconds, keep it
+waiting. Lookups to a closed client, lookups still without a leader after the final refresh on
+close, and lookups left unfinished when the close times out fail with `Error::LookupClosed`.
 
 ## `LookupResult`
 

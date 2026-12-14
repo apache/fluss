@@ -28,11 +28,11 @@ import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.read.InputPartition
 import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2ScanRelation}
-import org.assertj.core.api.Assertions.assertThat
+import org.assertj.core.api.IntegerAssert
 
 import java.time.Duration
 
-import scala.jdk.CollectionConverters._
+import scala.collection.JavaConverters._
 
 /**
  * Base class for lake-enabled table read tests. Subclasses provide the lake format config and lake
@@ -123,7 +123,7 @@ abstract class SparkLakeTableReadTestBase extends FlussSparkTestBase {
         }
       }
 
-      assertThat(syncedBuckets.size)
+      new IntegerAssert(syncedBuckets.size)
         .withFailMessage(s"Not all buckets of $tablePath synced to lake within $SYNC_TIMEOUT")
         .isEqualTo(tableBuckets.size)
     } finally {
@@ -144,7 +144,7 @@ abstract class SparkLakeTableReadTestBase extends FlussSparkTestBase {
       df.queryExecution.executedPlan.collect {
         case b: BatchScanExec => b.scan
       } ++ df.queryExecution.optimizedPlan.collect {
-        case DataSourceV2ScanRelation(_, scan, _, _, _) => scan
+        case relation: DataSourceV2ScanRelation => relation.scan
       }
     scans.collect { case s: FlussScan => s }
   }
@@ -168,7 +168,7 @@ abstract class SparkLakeTableReadTestBase extends FlussSparkTestBase {
       df.queryExecution.executedPlan.collect {
         case b: BatchScanExec => b.scan
       } ++ df.queryExecution.optimizedPlan.collect {
-        case DataSourceV2ScanRelation(_, scan, _, _, _) => scan
+        case relation: DataSourceV2ScanRelation => relation.scan
       }
     scans
       .collect {

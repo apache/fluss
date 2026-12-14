@@ -16,10 +16,13 @@
 # limitations under the License.
 #
 
+{{- /* The listener model, built once for this file. */}}
+{{- $model := include "fluss.listeners.model" . | fromYaml }}
+
 apiVersion: v1
 kind: Service
 metadata:
-  name: tablet-server-hs
+  name: {{ include "fluss.tablet.serviceName" . }}
   labels:
     {{- include "fluss.labels" . | nindent 4 }}
     app.kubernetes.io/component: tablet
@@ -32,14 +35,7 @@ spec:
   type: ClusterIP
   publishNotReadyAddresses: {{ .Values.tablet.service.publishNotReadyAddresses }}
   ports:
-    - name: internal
-      protocol: TCP
-      port: {{ .Values.listeners.internal.port }}
-      targetPort: internal
-    - name: client
-      protocol: TCP
-      port: {{ .Values.listeners.client.port }}
-      targetPort: client
+    {{- include "fluss.listeners.servicePorts" $model | trim | nindent 4 }}
   selector:
     {{- include "fluss.selectorLabels" . | nindent 4 }}
     app.kubernetes.io/component: tablet

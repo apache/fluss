@@ -17,7 +17,7 @@
 
 package org.apache.fluss.spark.read.lake
 
-import org.apache.fluss.config.{ConfigOptions, Configuration}
+import org.apache.fluss.config.{ConfigOptions, Configuration, TableConfig}
 import org.apache.fluss.lake.lakestorage.LakeStoragePluginSetUp
 import org.apache.fluss.lake.source.{LakeSource, LakeSplit}
 import org.apache.fluss.metadata.{LakeTableUtil, TablePath}
@@ -53,8 +53,9 @@ object FlussLakeUtils extends Logging {
       tableProperties: util.Map[String, String],
       tablePath: TablePath): LakeSource[LakeSplit] = {
     val tableConfig = Configuration.fromMap(tableProperties)
-    // TODO: Support reading custom Paimon lake table paths in Spark.
-    // See https://github.com/apache/fluss/issues/3832.
+    // TODO: Support reading custom Paimon and Iceberg lake table paths in Spark.
+    // See https://github.com/apache/fluss/issues/3832 (Paimon)
+    // and https://github.com/apache/fluss/issues/4712 (Iceberg).
     if (LakeTableUtil.resolveLakeTablePath(tablePath, tableConfig) != tablePath) {
       throw new UnsupportedOperationException(
         "Custom lake table path is not supported for Spark lake reads yet.")
@@ -73,7 +74,9 @@ object FlussLakeUtils extends Logging {
     val lakeStoragePlugin =
       LakeStoragePluginSetUp.fromDataLakeFormat(datalakeFormat.toString, null)
     val lakeStorage = lakeStoragePlugin.createLakeStorage(lakeConfig)
-    lakeStorage.createLakeSource(tablePath).asInstanceOf[LakeSource[LakeSplit]]
+    lakeStorage
+      .createLakeSource(tablePath, new TableConfig(tableConfig))
+      .asInstanceOf[LakeSource[LakeSplit]]
   }
 
   def lakeProjection(projection: Array[Int]): Array[Array[Int]] = {

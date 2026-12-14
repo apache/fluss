@@ -20,7 +20,9 @@ package org.apache.fluss.flink.utils;
 import org.apache.fluss.client.initializer.LatestOffsetsInitializer;
 import org.apache.fluss.client.initializer.NoStoppingOffsetsInitializer;
 import org.apache.fluss.client.initializer.TimestampOffsetsInitializer;
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.config.ConsumerOffsetReset;
 import org.apache.fluss.flink.FlinkConnectorOptions.ScanBoundedMode;
 
 import org.apache.flink.api.connector.source.Boundedness;
@@ -34,11 +36,15 @@ import java.util.Set;
 import java.util.TimeZone;
 
 import static org.apache.flink.configuration.CoreOptions.TMP_DIRS;
+import static org.apache.fluss.config.ConfigOptions.CLIENT_IO_TMP_DIR;
 import static org.apache.fluss.config.ConfigOptions.CLIENT_SCANNER_IO_TMP_DIR;
 import static org.apache.fluss.config.ConfigOptions.LAKE_TIERING_IO_TMP_DIRS;
 import static org.apache.fluss.flink.FlinkConnectorOptions.SCAN_SPLIT_ASSIGNMENT_BATCH_SIZE;
+import static org.apache.fluss.flink.FlinkConnectorOptions.SCAN_STARTUP_MODE;
 import static org.apache.fluss.flink.FlinkConnectorOptions.SCAN_STARTUP_TIMESTAMP;
+import static org.apache.fluss.flink.FlinkConnectorOptions.ScanStartupMode.GROUP_OFFSETS;
 import static org.apache.fluss.flink.utils.FlinkConnectorOptionsUtils.parseTimestamp;
+import static org.apache.fluss.flink.utils.FlinkConversions.toFlinkOption;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -89,6 +95,24 @@ class FlinkConnectorOptionsUtilTest {
     }
 
     @Test
+    void testGetStartupOptionsForGroupOffsets() {
+        org.apache.flink.configuration.Configuration tableOptions =
+                new org.apache.flink.configuration.Configuration();
+        tableOptions.set(SCAN_STARTUP_MODE, GROUP_OFFSETS);
+        tableOptions.set(toFlinkOption(ConfigOptions.CLIENT_CONSUMER_GROUP_ID), "test-group");
+        tableOptions.set(
+                toFlinkOption(ConfigOptions.CLIENT_CONSUMER_AUTO_OFFSET_RESET),
+                ConsumerOffsetReset.LATEST);
+
+        FlinkConnectorOptionsUtils.StartupOptions startupOptions =
+                FlinkConnectorOptionsUtils.getStartupOptions(tableOptions, ZoneId.systemDefault());
+
+        assertThat(startupOptions.startupMode).isEqualTo(GROUP_OFFSETS);
+        assertThat(startupOptions.groupId).isEqualTo("test-group");
+        assertThat(startupOptions.consumerOffsetReset).isEqualTo(ConsumerOffsetReset.LATEST);
+    }
+
+    @Test
     void testStoppingOffsetsAndBoundedness() {
         FlinkConnectorOptionsUtils.BoundedOptions boundedOptions =
                 FlinkConnectorOptionsUtils.BoundedOptions.unbounded();
@@ -128,6 +152,9 @@ class FlinkConnectorOptionsUtilTest {
                 .isEqualTo("/fluss_tmp_dir");
         assertThat(FlinkConnectorOptionsUtils.getClientScannerIoTmpDir(flussConfig, flinkConfig))
                 .isEqualTo("/fluss_tmp_dir");
+        flussConfig.set(CLIENT_IO_TMP_DIR, "/client_tmp_dir");
+        assertThat(FlinkConnectorOptionsUtils.getClientScannerIoTmpDir(flussConfig, flinkConfig))
+                .isEqualTo("/client_tmp_dir");
         String property = System.getProperty("java.io.tmpdir");
         assertThat(
                         FlinkConnectorOptionsUtils.getClientScannerIoTmpDir(
@@ -135,8 +162,6 @@ class FlinkConnectorOptionsUtilTest {
                                 new org.apache.flink.configuration.Configuration()))
                 .isEqualTo(new File(property, "fluss").getAbsolutePath());
 
-        // only replace when flussConfig not contains CLIENT_SCANNER_IO_TMP_DIR while flinkConfig
-        // contains TMP_DIRS.
         assertThat(
                         FlinkConnectorOptionsUtils.getClientScannerIoTmpDir(
                                 new Configuration(), flinkConfig))

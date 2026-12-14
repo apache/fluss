@@ -19,17 +19,20 @@ package org.apache.fluss.server.kv;
 
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.record.BinaryValue;
-import org.apache.fluss.row.encode.ValueDecoder;
+import org.apache.fluss.row.encode.KvKeyLayout;
+import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.server.kv.historical.HistoricalKvKeyEncoder;
 import org.apache.fluss.server.kv.historical.HistoricalKvTombstone;
 import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer;
 import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer.Key;
 import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer.TruncateReason;
 import org.apache.fluss.server.kv.rocksdb.RocksDBKv;
+import org.apache.fluss.utils.BytesUtils;
 
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.function.Supplier;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -42,9 +45,14 @@ public final class KvStateAccessor {
     private final KvPreWriteBuffer preWriteBuffer;
     private final RocksDBKv rocksDBKv;
     private final boolean historicalPartition;
+    private final KvKeyLayout keyLayout;
 
     KvStateAccessor(
-            KvPreWriteBuffer preWriteBuffer, RocksDBKv rocksDBKv, boolean historicalPartition) {
+            KvPreWriteBuffer preWriteBuffer,
+            RocksDBKv rocksDBKv,
+            boolean historicalPartition,
+            KvKeyLayout keyLayout) {
+        this.keyLayout = keyLayout;
         this.preWriteBuffer = preWriteBuffer;
         this.rocksDBKv = rocksDBKv;
         this.historicalPartition = historicalPartition;
@@ -53,23 +61,34 @@ public final class KvStateAccessor {
     /**
      * Encodes the logical primary key into the physical key used by this state.
      *
-     * <p>Normal KV state keeps the primary key unchanged. Historical KV state also encodes the
-     * original partition context because multiple original partitions share one historical KV
-     * tablet. {@code originalPartitionName} is null for normal state and must be present for
-     * historical state.
+     * <p>Normal PLAIN KV state keeps the primary key unchanged. Namespaced state prefixes the DATA
+     * namespace. Historical KV state encodes the original partition context because multiple
+     * original partitions share one historical KV tablet. {@code originalPartitionName} is null for
+     * normal state and must be present for historical state.
      */
     public Key encodeKey(byte[] primaryKey, @Nullable String originalPartitionName) {
         if (!historicalPartition) {
             checkArgument(
                     originalPartitionName == null,
                     "A normal KV state key must not carry an original partition name");
-            return Key.of(primaryKey);
+            return Key.of(keyLayout.encode(KvNamespace.DATA, primaryKey));
         }
 
         String partitionName =
                 checkNotNull(originalPartitionName, "originalPartitionName must not be null");
         checkArgument(!partitionName.isEmpty(), "originalPartitionName must not be empty");
         return Key.of(HistoricalKvKeyEncoder.encode(partitionName, primaryKey));
+    }
+
+    /** Encodes the remaining bytes of the logical primary key into a physical state key. */
+    public Key encodeKey(ByteBuffer primaryKey, @Nullable String originalPartitionName) {
+        if (!historicalPartition) {
+            checkArgument(
+                    originalPartitionName == null,
+                    "A normal KV state key must not carry an original partition name");
+            return Key.of(keyLayout.encode(KvNamespace.DATA, primaryKey));
+        }
+        return encodeKey(BytesUtils.toArray(primaryKey), originalPartitionName);
     }
 
     /** Looks up local state, preserving the distinction between missing keys and deletes. */
@@ -88,25 +107,30 @@ public final class KvStateAccessor {
      * value is returned directly without reading RocksDB or decoding it again.
      *
      * <p>Callers must hold the KV lock. Write batches must keep the write lock throughout apply so
-     * their prewrite mutations remain visible to later records in the batch.
+     * their prewrite mutations remain visible to later records in the batch. A decoder may return a
+     * row backed by reusable storage; consume it before the next lookup.
      *
-     * @param key the encoded physical key to look up
-     * @param valueDecoder decodes values read from local state
+     * @param storageKey the local-state key, including the historical partition prefix when needed
+     * @param valueDecoder decodes values read from local state using the physical key
      * @param fallbackLookup an in-memory lookup of previously saved results, or null to read
      *     RocksDB on a prewrite buffer miss
      */
     @Nullable
     public BinaryValue lookup(
-            Key key, ValueDecoder valueDecoder, @Nullable Supplier<BinaryValue> fallbackLookup)
+            Key storageKey,
+            KvStateValueDecoder valueDecoder,
+            @Nullable Supplier<BinaryValue> fallbackLookup)
             throws IOException {
-        KvStateLookupResult localResult = lookupPreWriteBuffer(key);
+        KvStateLookupResult localResult = lookupPreWriteBuffer(storageKey);
         if (localResult.status() == KvStateLookupResult.Status.NOT_FOUND) {
             if (fallbackLookup != null) {
                 return fallbackLookup.get();
             }
-            localResult = lookupRocksDB(key);
+            localResult = lookupRocksDB(storageKey);
         }
-        return localResult.isPresent() ? valueDecoder.decodeValue(localResult.value()) : null;
+        return localResult.isPresent()
+                ? valueDecoder.decode(storageKey.get(), localResult.value())
+                : null;
     }
 
     /** Adds an insert mutation to the prewrite buffer. */
@@ -129,6 +153,11 @@ public final class KvStateAccessor {
     /** Adds a delete mutation to the prewrite buffer. */
     public void delete(Key key, long logOffset) {
         preWriteBuffer.delete(key, logOffset);
+    }
+
+    /** Writes or deletes (when value is null) system state without changing business rowCount. */
+    public void putSystemRecord(Key key, @Nullable byte[] value, long logOffset) {
+        preWriteBuffer.putSystemRecord(key, value, logOffset);
     }
 
     /** Truncates pending mutations to the given log offset. */

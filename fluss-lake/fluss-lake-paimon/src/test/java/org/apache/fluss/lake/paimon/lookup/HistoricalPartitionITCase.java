@@ -22,6 +22,7 @@ import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.lookup.LookupResult;
 import org.apache.fluss.client.lookup.Lookuper;
 import org.apache.fluss.client.table.Table;
+import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.AutoPartitionTimeUnit;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.lake.paimon.testutils.FlinkPaimonTieringTestBase;
@@ -38,21 +39,29 @@ import org.apache.fluss.server.zk.data.PartitionRegistration;
 import org.apache.fluss.types.DataTypes;
 
 import org.apache.flink.core.execution.JobClient;
+import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.table.api.EnvironmentSettings;
+import org.apache.flink.table.api.TableEnvironment;
+import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
+import org.apache.flink.types.Row;
 import org.apache.paimon.utils.CloseableIterator;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 
+import static org.apache.fluss.flink.source.testutils.FlinkRowAssertionsUtils.collectRowsUntilEndWithTimeout;
+import static org.apache.fluss.flink.source.testutils.FlinkRowAssertionsUtils.collectRowsWithTimeout;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.InternalRowAssert.assertThatRow;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
@@ -79,14 +88,24 @@ class HistoricalPartitionITCase extends FlinkPaimonTieringTestBase {
         FlinkPaimonTieringTestBase.beforeAll(FLUSS_CLUSTER_EXTENSION.getClientConfig());
     }
 
-    @Test
-    void testWriteAndTierHistoricalKvToPaimon() throws Exception {
-        TablePath tablePath = TablePath.of(DEFAULT_DB, "historical_write_tiering");
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testWriteAndTierHistoricalKvToPaimon(boolean withBranch) throws Exception {
+        TablePath tablePath = TablePath.of(DEFAULT_DB, "historical_write_tiering_" + withBranch);
         Schema schema = partitionedPkSchema(true);
-        long tableId =
-                createTable(
-                        tablePath,
+        TableDescriptor.Builder descriptor =
+                TableDescriptor.builder(
                         partitionedDescriptor(schema, true, EXPIRED_PARTITION_RETENTION));
+        if (withBranch) {
+            descriptor.property(ConfigOptions.TABLE_DATALAKE_BRANCH, "rt");
+        }
+        long tableId = createTable(tablePath, descriptor.build());
+        TablePath lakeTablePath =
+                withBranch
+                        ? TablePath.of(
+                                tablePath.getDatabaseName(),
+                                tablePath.getTableName() + "$branch_rt")
+                        : tablePath;
 
         try {
             long historicalPartitionId = waitUntilHistoricalPartitionReady(tablePath, tableId);
@@ -102,7 +121,7 @@ class HistoricalPartitionITCase extends FlinkPaimonTieringTestBase {
             TableBucket historicalBucket = new TableBucket(tableId, historicalPartitionId, 0);
             assertThat(getLeaderReplica(historicalBucket).getLocalLogEndOffset()).isEqualTo(1);
             tierAndVerifyPaimonRows(
-                    tablePath, historicalBucket, 1L, "1|" + EXPIRED_PARTITION_NAME + "|Alice");
+                    lakeTablePath, historicalBucket, 1L, "1|" + EXPIRED_PARTITION_NAME + "|Alice");
 
             // Leave an untiered update after the Paimon snapshot. Restart recovery must apply this
             // changelog over the tiered row.
@@ -121,23 +140,37 @@ class HistoricalPartitionITCase extends FlinkPaimonTieringTestBase {
             assertThat(getLeaderReplica(historicalBucket).getLocalLogEndOffset()).isEqualTo(5);
             assertThat(getLeaderReplica(historicalBucket).getLakeLogEndOffset()).isEqualTo(1);
             tierAndVerifyPaimonRows(
-                    tablePath,
+                    lakeTablePath,
                     historicalBucket,
                     5L,
                     "1|" + EXPIRED_PARTITION_NAME + "|Alice-after-recovery");
+            if (withBranch) {
+                assertThat(readPaimonRows(tablePath)).isEmpty();
+            }
         } finally {
             dropTable(tablePath);
         }
     }
 
-    @Test
-    void testWriteAndTierHistoricalLogToPaimon() throws Exception {
-        TablePath tablePath = TablePath.of(DEFAULT_DB, "historical_log_write_tiering");
-        long tableId =
-                createTable(
-                        tablePath,
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testWriteAndTierHistoricalLogToPaimon(boolean withBranch) throws Exception {
+        TablePath tablePath =
+                TablePath.of(DEFAULT_DB, "historical_log_write_tiering_" + withBranch);
+        TableDescriptor.Builder descriptor =
+                TableDescriptor.builder(
                         partitionedDescriptor(
                                 partitionedLogSchema(), true, EXPIRED_PARTITION_RETENTION));
+        if (withBranch) {
+            descriptor.property(ConfigOptions.TABLE_DATALAKE_BRANCH, "rt");
+        }
+        long tableId = createTable(tablePath, descriptor.build());
+        TablePath lakeTablePath =
+                withBranch
+                        ? TablePath.of(
+                                tablePath.getDatabaseName(),
+                                tablePath.getTableName() + "$branch_rt")
+                        : tablePath;
 
         try {
             long historicalPartitionId = waitUntilHistoricalPartitionReady(tablePath, tableId);
@@ -154,11 +187,146 @@ class HistoricalPartitionITCase extends FlinkPaimonTieringTestBase {
             TableBucket historicalBucket = new TableBucket(tableId, historicalPartitionId, 0);
             assertThat(getLeaderReplica(historicalBucket).getLocalLogEndOffset()).isEqualTo(2);
             tierAndVerifyPaimonRows(
-                    tablePath,
+                    lakeTablePath,
                     historicalBucket,
                     2L,
                     "1|" + EXPIRED_PARTITION_NAME + "|Alice",
                     "2|" + EXPIRED_PARTITION_NAME + "|Bob");
+            if (withBranch) {
+                assertThat(readPaimonRows(tablePath)).isEmpty();
+            }
+        } finally {
+            dropTable(tablePath);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"full, true", "earliest, true", "full, false", "earliest, false"})
+    void testFlinkConsumesHistoricalChangelog(String startupMode, boolean primaryKey)
+            throws Exception {
+        TablePath tablePath =
+                TablePath.of(DEFAULT_DB, "historical_flink_" + startupMode + "_" + primaryKey);
+        long tableId =
+                createTable(
+                        tablePath,
+                        partitionedDescriptor(
+                                primaryKey ? partitionedPkSchema(true) : partitionedLogSchema(),
+                                true,
+                                EXPIRED_PARTITION_RETENTION));
+        try {
+            long historicalPartitionId = waitUntilHistoricalPartitionReady(tablePath, tableId);
+            writeRows(
+                    tablePath,
+                    Arrays.asList(
+                            row(1, EXPIRED_PARTITION_NAME, "Alice"),
+                            row(1, SECOND_EXPIRED_PARTITION_NAME, "Filtered")),
+                    !primaryKey);
+            tierAndVerifyPaimonRows(
+                    tablePath,
+                    new TableBucket(tableId, historicalPartitionId, 0),
+                    2L,
+                    "1|" + EXPIRED_PARTITION_NAME + "|Alice",
+                    "1|" + SECOND_EXPIRED_PARTITION_NAME + "|Filtered");
+
+            List<PartitionInfo> activePartitions = admin.listPartitionInfos(tablePath).get();
+            assertThat(activePartitions)
+                    .noneMatch(p -> HISTORICAL_PARTITION_VALUE.equals(p.getPartitionName()));
+            String activePartition = activePartitions.get(0).getPartitionName();
+            // Leave changes after the lake snapshot to exercise the full-mode handoff.
+            writeRows(
+                    tablePath,
+                    Arrays.asList(
+                            row(1, EXPIRED_PARTITION_NAME, "Alice-updated"),
+                            row(1, activePartition, "Active")),
+                    !primaryKey);
+
+            StreamExecutionEnvironment readEnv =
+                    StreamExecutionEnvironment.getExecutionEnvironment();
+            readEnv.setParallelism(2);
+            StreamTableEnvironment tableEnv = StreamTableEnvironment.create(readEnv);
+            tableEnv.executeSql(
+                    String.format(
+                            "CREATE CATALOG %s WITH ('type' = 'fluss', 'bootstrap.servers' = '%s')",
+                            CATALOG_NAME,
+                            String.join(",", clientConf.get(ConfigOptions.BOOTSTRAP_SERVERS))));
+            tableEnv.useCatalog(CATALOG_NAME);
+            tableEnv.useDatabase(DEFAULT_DB);
+            // Select business dates while projecting dt out. The internal historical partition
+            // name does not match this predicate, but its log must still supply the selected rows.
+            try (org.apache.flink.util.CloseableIterator<Row> results =
+                    tableEnv.executeSql(
+                                    String.format(
+                                            "SELECT id, name FROM %s /*+ OPTIONS('scan.startup.mode' = '%s') */ "
+                                                    + "WHERE (dt = '%s' OR dt = '%s') AND id = 1",
+                                            tablePath.getTableName(),
+                                            startupMode,
+                                            EXPIRED_PARTITION_NAME,
+                                            activePartition))
+                            .collect()) {
+                List<String> initial = collectRowsWithTimeout(results, primaryKey ? 4 : 3, false);
+                if (primaryKey) {
+                    assertThat(initial)
+                            .containsExactlyInAnyOrder(
+                                    "+I[1, Alice]",
+                                    "-U[1, Alice]",
+                                    "+U[1, Alice-updated]",
+                                    "+I[1, Active]");
+                    assertThat(initial)
+                            .filteredOn(value -> !value.contains("Active"))
+                            .containsExactly(
+                                    "+I[1, Alice]", "-U[1, Alice]", "+U[1, Alice-updated]");
+
+                    try (Table table = conn.getTable(tablePath)) {
+                        UpsertWriter writer = table.newUpsert().createWriter();
+                        writer.upsert(row(1, EXPIRED_PARTITION_NAME, "Alice-latest")).get();
+                        writer.delete(row(1, EXPIRED_PARTITION_NAME, "Alice-latest")).get();
+                        writer.upsert(row(1, SECOND_EXPIRED_PARTITION_NAME, "Still-filtered"))
+                                .get();
+                        writer.upsert(row(1, activePartition, "Active-updated")).get();
+                    }
+                    List<String> changes = collectRowsWithTimeout(results, 5, false);
+                    assertThat(changes)
+                            .containsExactlyInAnyOrder(
+                                    "-U[1, Alice-updated]",
+                                    "+U[1, Alice-latest]",
+                                    "-D[1, Alice-latest]",
+                                    "-U[1, Active]",
+                                    "+U[1, Active-updated]");
+                    assertThat(changes)
+                            .filteredOn(value -> !value.contains("Active"))
+                            .containsExactly(
+                                    "-U[1, Alice-updated]",
+                                    "+U[1, Alice-latest]",
+                                    "-D[1, Alice-latest]");
+                } else {
+                    // Full startup reads lake and log splits independently for append-only rows.
+                    assertThat(initial)
+                            .containsExactlyInAnyOrder(
+                                    "+I[1, Alice]", "+I[1, Alice-updated]", "+I[1, Active]");
+                    writeRows(
+                            tablePath,
+                            Arrays.asList(
+                                    row(1, EXPIRED_PARTITION_NAME, "Alice-latest"),
+                                    row(1, SECOND_EXPIRED_PARTITION_NAME, "Still-filtered"),
+                                    row(1, activePartition, "Active-latest")),
+                            true);
+                    assertThat(collectRowsWithTimeout(results, 2, false))
+                            .containsExactlyInAnyOrder(
+                                    "+I[1, Alice-latest]", "+I[1, Active-latest]");
+                }
+            }
+            assertQueryResults(
+                    tableEnv,
+                    String.format(
+                            "SELECT id, name FROM `%s$stream` "
+                                    + "/*+ OPTIONS('scan.startup.mode' = 'earliest', "
+                                    + "'scan.bounded.mode' = 'latest-offset') */",
+                            tablePath.getTableName()),
+                    primaryKey
+                            ? new String[] {
+                                "+I[1, Active]", "-U[1, Active]", "+U[1, Active-updated]"
+                            }
+                            : new String[] {"+I[1, Active]", "+I[1, Active-latest]"});
         } finally {
             dropTable(tablePath);
         }
@@ -312,12 +480,119 @@ class HistoricalPartitionITCase extends FlinkPaimonTieringTestBase {
                     .withSchema(evolvedSchema.getRowType())
                     .isEqualTo(expectedNewRow);
         }
+        assertStreamReadsExcludeExpiredPartitions(tablePath, tableId, defaultBucketKey);
         dropTable(tablePath);
     }
 
     @Override
     protected FlussClusterExtension getFlussClusterExtension() {
         return FLUSS_CLUSTER_EXTENSION;
+    }
+
+    private void assertStreamReadsExcludeExpiredPartitions(
+            TablePath tablePath, long tableId, boolean defaultBucketKey) throws Exception {
+        // Keep an untiered row in a regular partition to distinguish Fluss-only reads from an
+        // incorrectly empty result. Pick the newest partition to avoid the retention boundary.
+        PartitionInfo activePartition =
+                admin.listPartitionInfos(tablePath).get().stream()
+                        .max(Comparator.comparing(PartitionInfo::getPartitionName))
+                        .orElseThrow(() -> new AssertionError("No active Fluss partition"));
+        writeRows(
+                tablePath,
+                Collections.singletonList(
+                        evolvedDataRow(
+                                defaultBucketKey,
+                                4,
+                                "sub-4",
+                                "Dave",
+                                null,
+                                activePartition.getPartitionName())),
+                false);
+        FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshots(
+                Collections.singletonList(
+                        new TableBucket(tableId, activePartition.getPartitionId(), 0)));
+
+        TableEnvironment tEnv = createTableEnvironment(EnvironmentSettings.inBatchMode());
+        String tableName = tablePath.getTableName();
+        try {
+            assertQueryResults(
+                    tEnv,
+                    "SELECT id, name FROM " + tableName,
+                    "+I[1, Alice]",
+                    "+I[2, Bob]",
+                    "+I[3, Carol]",
+                    "+I[4, Dave]");
+            for (String strategy : Arrays.asList("snapshot-merge", "server-scan")) {
+                assertQueryResults(
+                        tEnv,
+                        String.format(
+                                "SELECT id, name FROM `%s$stream` "
+                                        + "/*+ OPTIONS('client.scanner.kv.batch-strategy' = '%s') */",
+                                tableName, strategy),
+                        "+I[4, Dave]");
+            }
+
+            tEnv.getCatalog(CATALOG_NAME).get().close();
+            tEnv = createTableEnvironment(EnvironmentSettings.inStreamingMode());
+            assertQueryResults(
+                    tEnv,
+                    String.format(
+                            "SELECT id, name FROM `%s$stream` "
+                                    + "/*+ OPTIONS('scan.startup.mode' = 'earliest', "
+                                    + "'scan.bounded.mode' = 'latest-offset') */",
+                            tableName),
+                    "+I[4, Dave]");
+            tEnv.executeSql(
+                    String.format(
+                            "CREATE TEMPORARY VIEW lookup_keys AS "
+                                    + "SELECT *, PROCTIME() AS proc FROM (VALUES "
+                                    + "(1, 'sub-1', '%s'), (3, 'sub-3', '%s'), (4, 'sub-4', '%s')) "
+                                    + "AS keys(id, sub_id, dt)",
+                            EXPIRED_PARTITION_NAME,
+                            SECOND_EXPIRED_PARTITION_NAME,
+                            activePartition.getPartitionName()));
+            String lookupQuery =
+                    "SELECT src.id, dim.name FROM lookup_keys AS src "
+                            + "LEFT JOIN `%s` /*+ OPTIONS('lookup.async' = '%s') */ "
+                            + "FOR SYSTEM_TIME AS OF src.proc AS dim "
+                            + "ON src.id = dim.id AND src.dt = dim.dt"
+                            + (defaultBucketKey ? "" : " AND src.sub_id = dim.sub_id");
+            for (boolean async : Arrays.asList(false, true)) {
+                assertQueryResults(
+                        tEnv,
+                        String.format(lookupQuery, tableName, async),
+                        "+I[1, Alice]",
+                        "+I[3, Carol]",
+                        "+I[4, Dave]");
+                assertQueryResults(
+                        tEnv,
+                        String.format(lookupQuery, tableName + "$stream", async),
+                        "+I[1, null]",
+                        "+I[3, null]",
+                        "+I[4, Dave]");
+            }
+        } finally {
+            tEnv.getCatalog(CATALOG_NAME).get().close();
+        }
+    }
+
+    private static void assertQueryResults(
+            TableEnvironment tEnv, String query, String... expectedRows) {
+        assertThat(collectRowsUntilEndWithTimeout(tEnv.executeSql(query).collect()))
+                .as(query)
+                .containsExactlyInAnyOrder(expectedRows);
+    }
+
+    private static TableEnvironment createTableEnvironment(EnvironmentSettings settings) {
+        TableEnvironment tEnv = TableEnvironment.create(settings);
+        tEnv.getConfig().set("parallelism.default", "1");
+        tEnv.executeSql(
+                String.format(
+                        "CREATE CATALOG %s WITH ('type' = 'fluss', 'bootstrap.servers' = '%s')",
+                        CATALOG_NAME, FLUSS_CLUSTER_EXTENSION.getBootstrapServers()));
+        tEnv.useCatalog(CATALOG_NAME);
+        tEnv.useDatabase(DEFAULT_DB);
+        return tEnv;
     }
 
     private static long waitUntilHistoricalPartitionReady(TablePath tablePath, long tableId)
@@ -345,7 +620,7 @@ class HistoricalPartitionITCase extends FlinkPaimonTieringTestBase {
     }
 
     private void tierAndVerifyPaimonRows(
-            TablePath tablePath,
+            TablePath lakeTablePath,
             TableBucket historicalBucket,
             long expectedLogEndOffset,
             String... expectedRows)
@@ -354,8 +629,9 @@ class HistoricalPartitionITCase extends FlinkPaimonTieringTestBase {
         try {
             assertReplicaStatus(historicalBucket, expectedLogEndOffset);
             checkFlussOffsetsInSnapshot(
-                    tablePath, Collections.singletonMap(historicalBucket, expectedLogEndOffset));
-            assertThat(readPaimonRows(tablePath)).containsExactlyInAnyOrder(expectedRows);
+                    lakeTablePath,
+                    Collections.singletonMap(historicalBucket, expectedLogEndOffset));
+            assertThat(readPaimonRows(lakeTablePath)).containsExactlyInAnyOrder(expectedRows);
         } finally {
             jobClient.cancel().get();
         }

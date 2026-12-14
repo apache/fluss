@@ -18,6 +18,7 @@
 package org.apache.fluss.kafka;
 
 import org.apache.fluss.kafka.security.KafkaSaslConnection;
+import org.apache.fluss.rpc.netty.server.RequestsMetrics;
 import org.apache.fluss.rpc.netty.server.RpcRequest;
 import org.apache.fluss.rpc.protocol.RequestType;
 import org.apache.fluss.security.acl.FlussPrincipal;
@@ -28,6 +29,7 @@ import org.apache.fluss.shaded.netty4.io.netty.util.ReferenceCountUtil;
 import org.apache.kafka.common.protocol.ApiKeys;
 import org.apache.kafka.common.protocol.ApiMessage;
 import org.apache.kafka.common.protocol.ByteBufferAccessor;
+import org.apache.kafka.common.protocol.Errors;
 import org.apache.kafka.common.protocol.Message;
 import org.apache.kafka.common.protocol.ObjectSerializationCache;
 import org.apache.kafka.common.requests.AbstractRequest;
@@ -35,7 +37,10 @@ import org.apache.kafka.common.requests.AbstractResponse;
 import org.apache.kafka.common.requests.RequestHeader;
 import org.apache.kafka.common.requests.ResponseHeader;
 
+import javax.annotation.Nullable;
+
 import java.nio.ByteBuffer;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -55,10 +60,15 @@ public class KafkaRequest implements RpcRequest {
     private final ByteBuf buffer;
     private final ChannelHandlerContext ctx;
     private final long startTimeMs;
+    private final int requestBytes;
+    private volatile long requestDequeTimeMs;
+    private volatile long requestCompletedTimeMs;
     private final CompletableFuture<AbstractResponse> future;
     private final AtomicBoolean bufferReleased = new AtomicBoolean();
     private volatile boolean cancelled = false;
     private volatile boolean closeConnectionAfterResponse;
+    // Set once by the decoder before the request is published through the queue.
+    @Nullable private RequestsMetrics.Metrics metrics;
 
     /** Creates a request that snapshots identity from the supplied connection security state. */
     protected KafkaRequest(
@@ -81,6 +91,7 @@ public class KafkaRequest implements RpcRequest {
         this.buffer = buffer.retain();
         this.ctx = ctx;
         this.startTimeMs = System.currentTimeMillis();
+        this.requestBytes = buffer.readableBytes();
         this.future = future;
     }
 
@@ -94,6 +105,16 @@ public class KafkaRequest implements RpcRequest {
         if (bufferReleased.compareAndSet(false, true)) {
             ReferenceCountUtil.safeRelease(buffer);
         }
+    }
+
+    @Nullable
+    @Override
+    public RequestsMetrics.Metrics getMetrics() {
+        return metrics;
+    }
+
+    void setMetrics(@Nullable RequestsMetrics.Metrics metrics) {
+        this.metrics = metrics;
     }
 
     public ApiKeys apiKey() {
@@ -143,6 +164,7 @@ public class KafkaRequest implements RpcRequest {
     }
 
     public void complete(AbstractResponse response) {
+        requestCompletedTimeMs = System.currentTimeMillis();
         future.complete(response);
     }
 
@@ -178,6 +200,34 @@ public class KafkaRequest implements RpcRequest {
         } finally {
             releaseBuffer();
         }
+    }
+
+    int requestBytes() {
+        return requestBytes;
+    }
+
+    void setRequestDequeTimeMs(long requestDequeTimeMs) {
+        this.requestDequeTimeMs = requestDequeTimeMs;
+    }
+
+    long requestDequeTimeMs() {
+        return requestDequeTimeMs;
+    }
+
+    long requestCompletedTimeMs() {
+        return requestCompletedTimeMs;
+    }
+
+    boolean failed() {
+        if (future.isCompletedExceptionally()) {
+            return true;
+        }
+        for (Map.Entry<Errors, Integer> error : future.join().errorCounts().entrySet()) {
+            if (error.getKey() != Errors.NONE && error.getValue() > 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private ByteBuf serialize(AbstractResponse response) {

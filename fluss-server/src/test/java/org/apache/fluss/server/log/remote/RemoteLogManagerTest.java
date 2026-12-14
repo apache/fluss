@@ -44,7 +44,6 @@ import org.apache.fluss.server.replica.ReplicaManager;
 import org.apache.fluss.server.testutils.ServerTestTags;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.RemoteLogManifestHandle;
-import org.apache.fluss.utils.FlussPaths;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
@@ -986,8 +985,8 @@ class RemoteLogManagerTest extends RemoteLogTestBase {
         // The tablet owns the assigned directory independently of manifest metadata.
         RemoteLogTablet remoteLogTablet = remoteLogManager.remoteLogTablet(tb);
         assertThat(remoteLogTablet).isNotNull();
-        FsPath expectedRemoteLogDir = FlussPaths.remoteLogDir(conf);
-        assertThat(remoteLogTablet.getRemoteLogDir()).isEqualTo(expectedRemoteLogDir);
+        assertThat(remoteLogTablet.getRemoteLogTabletDir())
+                .isEqualTo(getRemoteLogTabletDir(logTablet));
 
         // Loading preserves every segment without attaching directory state.
         List<RemoteLogSegment> fixedSegments = remoteLogTablet.allRemoteLogSegments();

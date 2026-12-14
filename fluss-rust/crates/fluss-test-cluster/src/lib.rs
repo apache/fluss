@@ -26,10 +26,10 @@ use testcontainers::bollard::Docker;
 use testcontainers::bollard::query_parameters::{
     ListContainersOptionsBuilder, RemoveContainerOptionsBuilder,
 };
-use testcontainers::core::ContainerPort;
 use testcontainers::core::client::docker_client_instance;
+use testcontainers::core::{CmdWaitFor, ContainerPort, ExecCommand, Mount};
 use testcontainers::runners::AsyncRunner;
-use testcontainers::{ContainerAsync, GenericImage, ImageExt};
+use testcontainers::{ContainerAsync, ContainerRequest, GenericImage, ImageExt};
 
 /// testcontainers' own shared `bollard::Docker` — the same client (and daemon
 /// resolution) it uses for `image.start()`, so teardown and existence checks act on
@@ -105,6 +105,10 @@ pub const FLUSS_VERSION: &str = env!("FLUSS_VERSION");
 pub const ZOOKEEPER_IMAGE: &str = env!("ZOOKEEPER_IMAGE");
 pub const ZOOKEEPER_VERSION: &str = env!("ZOOKEEPER_VERSION");
 
+pub fn fluss_version() -> String {
+    std::env::var("FLUSS_VERSION").unwrap_or_else(|_| FLUSS_VERSION.to_string())
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct ClusterInfo {
     pub bootstrap_servers: String,
@@ -139,6 +143,12 @@ impl FlussTestingClusterBuilder {
             dir.to_string_lossy().to_string(),
         );
         self.remote_data_dir = Some(dir);
+        self
+    }
+
+    pub fn with_tablet_servers(mut self, number_of_tablet_servers: u16) -> Self {
+        assert!(number_of_tablet_servers > 0);
+        self.number_of_tablet_servers = number_of_tablet_servers;
         self
     }
 
@@ -184,7 +194,7 @@ impl FlussTestingClusterBuilder {
             plain_client_port: None,
             // runtime env overrides the compile-time default (server-compat CI lane)
             image: std::env::var("FLUSS_IMAGE").unwrap_or_else(|_| FLUSS_IMAGE.to_string()),
-            image_tag: std::env::var("FLUSS_VERSION").unwrap_or_else(|_| FLUSS_VERSION.to_string()),
+            image_tag: fluss_version(),
         }
     }
 
@@ -359,6 +369,17 @@ impl FlussTestingClusterBuilder {
             .unwrap()
     }
 
+    fn server_image(&self) -> ContainerRequest<GenericImage> {
+        let image = GenericImage::new(&self.image, &self.image_tag).with_network(self.network);
+        // The coordinator writes snapshot manifests that tablet servers must be able to read.
+        if let Some(dir) = &self.remote_data_dir {
+            let path = dir.to_string_lossy();
+            image.with_mount(Mount::bind_mount(path.as_ref(), path.as_ref()))
+        } else {
+            image
+        }
+    }
+
     async fn start_coordinator_server(&mut self) -> ContainerAsync<GenericImage> {
         let port = self.coordinator_host_port;
         let container_name = self.coordinator_server_container_name();
@@ -399,10 +420,10 @@ impl FlussTestingClusterBuilder {
 
         coordinator_confs.insert("internal.listener.name", "INTERNAL".to_string());
 
-        let mut image = GenericImage::new(&self.image, &self.image_tag)
+        let mut image = self
+            .server_image()
             .with_container_name(self.coordinator_server_container_name())
             .with_mapped_port(port, ContainerPort::Tcp(port))
-            .with_network(self.network)
             .with_cmd(vec!["coordinatorServer"])
             .with_env_var(
                 "FLUSS_PROPERTIES",
@@ -452,10 +473,10 @@ impl FlussTestingClusterBuilder {
         tablet_server_confs.insert("internal.listener.name", "INTERNAL".to_string());
         tablet_server_confs.insert("tablet-server.id", tablet_server_id);
 
-        let mut image = GenericImage::new(&self.image, &self.image_tag)
+        let mut image = self
+            .server_image()
             .with_cmd(vec!["tabletServer"])
             .with_mapped_port(expose_host_port, ContainerPort::Tcp(port))
-            .with_network(self.network)
             .with_container_name(self.tablet_server_container_name(server_id))
             .with_env_var(
                 "FLUSS_PROPERTIES",
@@ -465,15 +486,6 @@ impl FlussTestingClusterBuilder {
         if let Some(plain_port) = self.plain_client_port {
             let plain_expose_host_port = plain_port + 1 + server_id;
             image = image.with_mapped_port(plain_expose_host_port, ContainerPort::Tcp(plain_port));
-        }
-
-        if let Some(ref remote_data_dir) = self.remote_data_dir {
-            use testcontainers::core::Mount;
-            std::fs::create_dir_all(remote_data_dir)
-                .expect("Failed to create remote data directory for mount");
-            let host_path = remote_data_dir.to_string_lossy().to_string();
-            let container_path = remote_data_dir.to_string_lossy().to_string();
-            image = image.with_mount(Mount::bind_mount(host_path, container_path));
         }
 
         image.start().await.unwrap()
@@ -506,6 +518,48 @@ pub struct FlussTestingCluster {
 }
 
 impl FlussTestingCluster {
+    /// Kills a tablet server, as if it crashed, preserving its container and data for restart.
+    pub async fn kill_tablet_server(&self, server_id: u16) {
+        self.tablet_server(server_id)
+            .stop_with_timeout(Some(0))
+            .await
+            .expect("failed to kill tablet server");
+    }
+
+    /// Shuts a tablet server down gracefully, preserving its container and data for restart.
+    /// The server then checkpoints its high watermarks; after a kill, the only replica of a bucket
+    /// truncates its log to the last periodic checkpoint on restart and loses the rows above it.
+    pub async fn stop_tablet_server(&self, server_id: u16) {
+        self.tablet_server(server_id)
+            .stop_with_timeout(Some(60))
+            .await
+            .expect("failed to stop tablet server");
+    }
+
+    /// Restarts a tablet server previously killed or stopped.
+    pub async fn start_tablet_server(&self, server_id: u16) {
+        self.tablet_server(server_id)
+            .start()
+            .await
+            .expect("failed to start tablet server");
+    }
+
+    fn tablet_server(&self, server_id: u16) -> &ContainerAsync<GenericImage> {
+        self.tablet_servers
+            .get(&server_id)
+            .expect("unknown tablet server")
+    }
+
+    /// Executes a command as the tablet server container's user and waits for exit code zero.
+    pub async fn exec_in_tablet_server(&self, server_id: u16, command: Vec<String>) {
+        self.tablet_servers
+            .get(&server_id)
+            .expect("tablet server must exist")
+            .exec(ExecCommand::new(command).with_cmd_ready_condition(CmdWaitFor::exit_code(0)))
+            .await
+            .expect("tablet server command must succeed");
+    }
+
     pub fn stop(&self) {
         let names = self.container_names.clone();
         run_blocking(async move {

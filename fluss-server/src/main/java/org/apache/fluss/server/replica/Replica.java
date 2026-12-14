@@ -53,6 +53,7 @@ import org.apache.fluss.record.KvRecordBatch;
 import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.record.LogRecords;
 import org.apache.fluss.record.MemoryLogRecords;
+import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.rpc.util.PredicateMessageUtils;
@@ -195,6 +196,7 @@ public final class Replica {
     private final AdjustIsrManager adjustIsrManager;
 
     private final SchemaGetter schemaGetter;
+    private final @Nullable Integer tableMinInSyncReplicas;
     private volatile TableInfo tableInfo;
 
     // Routing state carried with activation: both values are immutable per bucket, so they are
@@ -290,6 +292,7 @@ public final class Replica {
                         tableInfo.getSchema());
         this.tableInfo = tableInfo;
         TableConfig tableConfig = tableInfo.getTableConfig();
+        this.tableMinInSyncReplicas = tableConfig.getMinInSyncReplicas().orElse(null);
         String partitionName = physicalPath.getPartitionName();
         this.historicalPartition = HISTORICAL_PARTITION_VALUE.equals(partitionName);
         this.logFormat = tableConfig.getLogFormat();
@@ -445,7 +448,7 @@ public final class Replica {
     }
 
     public boolean isAtMinIsr() {
-        return isLeader() && isrState.isr().size() == minInSyncReplicasSupplier.getAsInt();
+        return isLeader() && isrState.isr().size() == getMinInSyncReplicas();
     }
 
     public BucketMetricGroup bucketMetrics() {
@@ -487,6 +490,19 @@ public final class Replica {
         return remoteDataDir;
     }
 
+    /** Returns the remote directory assigned to this replica's log tablet. */
+    public FsPath getRemoteLogTabletDir() {
+        return FlussPaths.remoteLogTabletDir(
+                FlussPaths.remoteLogDir(getRemoteDataDir()), physicalPath, tableBucket);
+    }
+
+    boolean requiresLeaderActivation(int requestLeaderEpoch) {
+        return requestLeaderEpoch > leaderEpoch
+                || (requestLeaderEpoch == leaderEpoch
+                        && isKvTable()
+                        && leaderReplicaIdOpt.get() == null);
+    }
+
     public void makeLeader(NotifyLeaderAndIsrData data) throws IOException {
         boolean leaderHWIncremented =
                 inWriteLock(
@@ -495,11 +511,11 @@ public final class Replica {
                             int requestBucketEpoch = data.getBucketEpoch();
                             validateBucketEpoch(requestBucketEpoch);
 
+                            int requestLeaderEpoch = data.getLeaderEpoch();
+                            boolean activate = requiresLeaderActivation(requestLeaderEpoch);
                             // Resolve recovery metadata before changing role state or dropping KV.
                             KvRecovery recovery =
-                                    data.getLeaderEpoch() > leaderEpoch && isKvTable()
-                                            ? prepareKvRecovery()
-                                            : null;
+                                    activate && isKvTable() ? prepareKvRecovery() : null;
 
                             coordinatorEpoch = data.getCoordinatorEpoch();
                             updateRoutingState(data);
@@ -513,9 +529,13 @@ public final class Replica {
                                     data.getIsr(),
                                     data.getStandbyReplicas());
 
-                            int requestLeaderEpoch = data.getLeaderEpoch();
-                            if (requestLeaderEpoch > leaderEpoch) {
+                            if (activate) {
                                 boolean isNewLeader = !isLeader();
+                                if (recovery != null) {
+                                    // Leave a failed KV activation retryable at the published
+                                    // epoch.
+                                    leaderReplicaIdOpt.set(null);
+                                }
                                 leaderEpoch = requestLeaderEpoch;
                                 onBecomeNewLeader(recovery);
                                 leaderReplicaIdOpt.set(localTabletServerId);
@@ -882,7 +902,8 @@ public final class Replica {
      */
     private Optional<CompletedSnapshot> initKvTablet(KvRecovery recovery) {
         checkNotNull(kvManager);
-        TableConfig tableConfig = getTableConfig();
+        TableInfo recoveryTableInfo = tableInfo;
+        TableConfig tableConfig = recoveryTableInfo.getTableConfig();
         long startTime = clock.milliseconds();
         LOG.info("Start to init kv tablet for {} of table {}.", tableBucket, physicalPath);
 
@@ -950,10 +971,8 @@ public final class Replica {
                                 physicalPath,
                                 tableBucket,
                                 logTablet,
-                                tableConfig.getKvFormat(),
+                                recoveryTableInfo,
                                 schemaGetter,
-                                tableConfig,
-                                arrowCompressionInfo,
                                 this::onKvFlushComplete);
 
                 rowCount =
@@ -1128,8 +1147,7 @@ public final class Replica {
                                 rowCount,
                                 autoIncIDRange,
                                 recoverContext,
-                                tableConfig.getKvFormat(),
-                                tableConfig.getLogFormat(),
+                                tableConfig,
                                 schemaGetter,
                                 remoteLogFetcher,
                                 isHistoricalPartition());
@@ -1209,19 +1227,6 @@ public final class Replica {
                             zkClient.getCuratorClient(),
                             ZkData.BucketSnapshotSequenceIdZNode.path(tableBucket));
 
-            // todo: it's hack logic for snapshot target
-            // to get bucket/coordinator leader epoch.
-            // and it will happen when the snapshot target
-            // is doing snapshot(leader epoch = 0), and then leader switch to another(leader epoch =
-            // 1),
-            // and again switch to this(leader epoch = 2). The snapshot target will
-            // get the leader epoch = 2, and use the epoch 2 to submit snapshot
-            // which will cause older snapshot overwrite the newer snapshot
-
-            // refactor the snapshot logic in FLUSS-56282058, may should prepare the
-            // bucket/coordinator leader epoch, kv snapshot data in replica
-            // instead of a separate class
-            Supplier<Integer> bucketLeaderEpochSupplier = () -> leaderEpoch;
             Supplier<Integer> coordinatorEpochSupplier = () -> coordinatorEpoch;
 
             FsPath remoteKvDir = FlussPaths.remoteKvDir(remoteDataDir);
@@ -1241,7 +1246,7 @@ public final class Replica {
                             snapshotIDCounter,
                             kvTablet::getTabletState,
                             logTablet::updateMinRetainOffset,
-                            bucketLeaderEpochSupplier,
+                            leaderEpoch,
                             coordinatorEpochSupplier,
                             lastCompletedSnapshotLogOffset,
                             snapshotSize);
@@ -1715,6 +1720,14 @@ public final class Replica {
         return followerReplica;
     }
 
+    private void validateDataQueryKeys(List<byte[]> keys) {
+        if (kvTablet.getKvKeyLayout() == KvKeyLayout.NAMESPACED) {
+            for (byte[] key : keys) {
+                kvTablet.getKvKeyLayout().validateDataKey(key);
+            }
+        }
+    }
+
     public List<ByteArraySlice> lookups(List<byte[]> keys) {
         if (!isKvTable()) {
             throw new NonPrimaryKeyTableException(
@@ -1732,6 +1745,7 @@ public final class Replica {
                         }
                         checkNotNull(
                                 kvTablet, "KvTablet for the replica to get key shouldn't be null.");
+                        validateDataQueryKeys(keys);
                         return kvTablet.multiGet(keys);
                     } catch (IOException e) {
                         String errorMsg =
@@ -1748,7 +1762,8 @@ public final class Replica {
      * Lookups that also see entries still pending in the kv pre-write buffer. Only for internal
      * reads that must observe their own just-written data (e.g. the re-lookup of
      * lookup-with-insert-if-not-exists after an {@code acks = 1} insert, where the asynchronous
-     * flush may not have materialized the insert into RocksDB yet).
+     * flush may not have materialized the insert into RocksDB yet). Keys must already satisfy the
+     * DATA physical-key contract validated by the external lookup entry point.
      */
     public List<ByteArraySlice> lookupsFromBufferOrKv(List<byte[]> keys) {
         if (!isKvTable()) {
@@ -1780,6 +1795,11 @@ public final class Replica {
     }
 
     public List<ByteArraySlice> prefixLookup(byte[] prefixKey) {
+        return prefixLookup(prefixKey, 0);
+    }
+
+    /** Returns the local prefix matches subject to the candidate limit. */
+    public List<ByteArraySlice> prefixLookup(byte[] prefixKey, int maxCandidates) {
         if (!isKvTable()) {
             throw new NonPrimaryKeyTableException(
                     "Try to do prefix lookup on a non primary key table: " + getTablePath());
@@ -1797,7 +1817,8 @@ public final class Replica {
                         }
                         checkNotNull(
                                 kvTablet, "KvTablet for the replica to get key shouldn't be null.");
-                        return kvTablet.prefixLookup(prefixKey);
+                        kvTablet.getKvKeyLayout().validateDataKey(prefixKey);
+                        return kvTablet.prefixLookup(prefixKey, maxCandidates);
                     } catch (IOException e) {
                         String errorMsg =
                                 String.format(
@@ -1948,7 +1969,7 @@ public final class Replica {
             }
 
             if (logTablet.getHighWatermark() >= requiredOffset) {
-                if (minInSyncReplicasSupplier.getAsInt() <= curMaximalIsr.size()) {
+                if (getMinInSyncReplicas() <= curMaximalIsr.size()) {
                     return Tuple2.of(true, Errors.NONE);
                 } else {
                     return Tuple2.of(true, Errors.NOT_ENOUGH_REPLICAS_AFTER_APPEND_EXCEPTION);
@@ -2579,7 +2600,7 @@ public final class Replica {
 
     private void validateInSyncReplicaSize(int requiredAcks) {
         int inSyncSize = isrState.isr().size();
-        if (inSyncSize < minInSyncReplicasSupplier.getAsInt() && requiredAcks == -1) {
+        if (inSyncSize < getMinInSyncReplicas() && requiredAcks == -1) {
             throw new NotEnoughReplicasException(
                     String.format(
                             "The size of the current ISR %s is insufficient to satisfy "
@@ -2594,7 +2615,13 @@ public final class Replica {
     }
 
     public boolean isUnderMinIsr() {
-        return isLeader() && isrState.isr().size() < minInSyncReplicasSupplier.getAsInt();
+        return isLeader() && isrState.isr().size() < getMinInSyncReplicas();
+    }
+
+    private int getMinInSyncReplicas() {
+        return tableMinInSyncReplicas != null
+                ? tableMinInSyncReplicas
+                : minInSyncReplicasSupplier.getAsInt();
     }
 
     private LogTablet localLogOrThrow(boolean requireLeader) {

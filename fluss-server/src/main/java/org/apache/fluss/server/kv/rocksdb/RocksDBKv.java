@@ -19,6 +19,7 @@ package org.apache.fluss.server.kv.rocksdb;
 
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.LookupLimitExceededException;
 import org.apache.fluss.metrics.Counter;
 import org.apache.fluss.metrics.Histogram;
 import org.apache.fluss.rocksdb.RocksDBOperationUtils;
@@ -36,6 +37,7 @@ import io.github.fluss_contrib.rocksdb.RocksDB;
 import io.github.fluss_contrib.rocksdb.RocksDBException;
 import io.github.fluss_contrib.rocksdb.RocksIterator;
 import io.github.fluss_contrib.rocksdb.Slice;
+import io.github.fluss_contrib.rocksdb.Snapshot;
 import io.github.fluss_contrib.rocksdb.Statistics;
 import io.github.fluss_contrib.rocksdb.WriteOptions;
 import org.slf4j.Logger;
@@ -50,6 +52,9 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
+
+import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /** A wrapper for the operation of {@link io.github.fluss_contrib.rocksdb.RocksDB}. */
 public class RocksDBKv implements AutoCloseable {
@@ -212,6 +217,85 @@ public class RocksDBKv implements AutoCloseable {
     }
 
     /**
+     * Fixes a multi-get read view. The caller must serialize creation with tablet mutations and
+     * close, and close the returned lookup after use.
+     */
+    public MultiGetLookup openMultiGet() throws IOException {
+        ResourceGuard.Lease lease = rocksDBResourceGuard.acquireResource();
+        Snapshot snapshot = null;
+        ReadOptions readOptions = null;
+        try {
+            snapshot = db.getSnapshot();
+            readOptions = new ReadOptions();
+            readOptions.setSnapshot(snapshot);
+            return new MultiGetLookup(db, snapshot, readOptions, lease);
+        } catch (Throwable t) {
+            try {
+                closeMultiGet(db, snapshot, readOptions, lease);
+            } catch (Throwable closeFailure) {
+                t.addSuppressed(closeFailure);
+            }
+            throw t;
+        }
+    }
+
+    /** A single-owner multi-get view with a lease on its RocksDB instance. */
+    public static class MultiGetLookup implements AutoCloseable {
+        private final RocksDB db;
+        private final Snapshot snapshot;
+        private final ReadOptions readOptions;
+        private final ResourceGuard.Lease lease;
+        private boolean closed;
+
+        private MultiGetLookup(
+                RocksDB db, Snapshot snapshot, ReadOptions readOptions, ResourceGuard.Lease lease) {
+            this.db = db;
+            this.snapshot = snapshot;
+            this.readOptions = readOptions;
+            this.lease = lease;
+        }
+
+        /** Reads keys in input order from the view fixed when this lookup was opened. */
+        public List<byte[]> read(List<byte[]> keys) throws IOException {
+            if (closed) {
+                throw new IOException("Multi-get lookup is closed.");
+            }
+            try {
+                return db.multiGetAsList(readOptions, keys);
+            } catch (RocksDBException e) {
+                throw new IOException("Fail to get keys.", e);
+            }
+        }
+
+        @Override
+        public void close() {
+            if (!closed) {
+                closed = true;
+                closeMultiGet(db, snapshot, readOptions, lease);
+            }
+        }
+    }
+
+    private static void closeMultiGet(
+            RocksDB db,
+            @Nullable Snapshot snapshot,
+            @Nullable ReadOptions readOptions,
+            ResourceGuard.Lease lease) {
+        try {
+            IOUtils.closeQuietly(readOptions);
+            if (snapshot != null) {
+                try {
+                    db.releaseSnapshot(snapshot);
+                } finally {
+                    snapshot.close();
+                }
+            }
+        } finally {
+            lease.close();
+        }
+    }
+
+    /**
      * Fixes a prefix lookup's read view without seeking. The caller must serialize creation with
      * tablet mutations and close, and must close the returned lookup after use.
      */
@@ -225,7 +309,9 @@ public class RocksDBKv implements AutoCloseable {
             if (upperBound != null) {
                 upperBoundSlice = new Slice(upperBound);
             }
-            readOptions = new ReadOptions().setTotalOrderSeek(true);
+            // Keep total-order seeks outside the extractor's domain. For in-domain seeks,
+            // prefixSameAsStart allows compatible SSTs to use their prefix filters.
+            readOptions = new ReadOptions().setTotalOrderSeek(true).setPrefixSameAsStart(true);
             if (upperBoundSlice != null) {
                 readOptions.setIterateUpperBound(upperBoundSlice);
             }
@@ -268,15 +354,57 @@ public class RocksDBKv implements AutoCloseable {
 
         /** Seeks and collects values from the view fixed when this lookup was opened. */
         public List<byte[]> readAll() throws IOException {
+            return readAll(0);
+        }
+
+        /**
+         * Seeks and collects values from the view fixed when this lookup was opened.
+         *
+         * @param maxCandidates maximum values per prefix, or 0 for an unbounded lookup
+         * @throws IllegalArgumentException if maxCandidates is negative
+         * @throws LookupLimitExceededException if another candidate exists beyond the limit
+         */
+        public List<byte[]> readAll(int maxCandidates) throws IOException {
+            List<byte[]> values = new ArrayList<>();
+            forEach(maxCandidates, (key, value) -> values.add(value));
+            return values;
+        }
+
+        /** Visits every matching entry, failing if a nonzero candidate limit is exceeded. */
+        public void forEach(int maxCandidates, EntryConsumer consumer) throws IOException {
+            checkArgument(maxCandidates >= 0, "maxCandidates must be nonnegative.");
+            iterate(null, maxCandidates, consumer);
+        }
+
+        /** Visits at most the requested number of entries without advancing past them. */
+        public void forEachUpTo(int limit, EntryConsumer consumer) throws IOException {
+            iterate(limit, 0, consumer);
+        }
+
+        private void iterate(@Nullable Integer limit, int maxCandidates, EntryConsumer consumer)
+                throws IOException {
             if (closed) {
                 throw new IOException("Prefix lookup is closed.");
             }
-            List<byte[]> values = new ArrayList<>();
+            if (limit != null && limit <= 0) {
+                return;
+            }
             try {
                 iterator.seek(prefixKey);
-                while (iterator.isValid()) {
-                    values.add(iterator.value());
-                    iterator.next();
+                int count = 0;
+                Supplier<byte[]> keySupplier = iterator::key;
+                while (iterator.isValid() && (limit == null || count < limit)) {
+                    if (maxCandidates > 0 && count == maxCandidates) {
+                        throw new LookupLimitExceededException(
+                                "The lookup candidate limit of "
+                                        + maxCandidates
+                                        + " was exceeded.");
+                    }
+                    consumer.accept(keySupplier, iterator.value());
+                    count++;
+                    if (limit == null || count < limit) {
+                        iterator.next();
+                    }
                 }
             } catch (RuntimeException e) {
                 if (e.getCause() instanceof RocksDBException) {
@@ -284,7 +412,13 @@ public class RocksDBKv implements AutoCloseable {
                 }
                 throw e;
             }
-            return values;
+        }
+
+        /** Consumes a stored key and value pair during a prefix lookup. */
+        @FunctionalInterface
+        public interface EntryConsumer {
+            /** Processes the current value; its key supplier is valid only during this callback. */
+            void accept(Supplier<byte[]> keySupplier, byte[] value) throws IOException;
         }
 
         @Override
@@ -297,27 +431,6 @@ public class RocksDBKv implements AutoCloseable {
                 lease.close();
             }
         }
-    }
-
-    public List<byte[]> limitScan(Integer limit) {
-        List<byte[]> pkList = new ArrayList<>();
-        ReadOptions readOptions = new ReadOptions();
-        RocksIterator iterator = db.newIterator(defaultColumnFamilyHandle, readOptions);
-
-        int count = 0;
-        try {
-            iterator.seekToFirst();
-            while (iterator.isValid() && count < limit) {
-                pkList.add(iterator.value());
-                iterator.next();
-                count++;
-            }
-        } finally {
-            readOptions.close();
-            iterator.close();
-        }
-
-        return pkList;
     }
 
     public void put(byte[] key, byte[] value) throws IOException {

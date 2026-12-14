@@ -53,6 +53,7 @@ import org.apache.fluss.server.kv.snapshot.CompletedSnapshot;
 import org.apache.fluss.server.kv.snapshot.CompletedSnapshotHandle;
 import org.apache.fluss.server.kv.snapshot.PeriodicSnapshotManager;
 import org.apache.fluss.server.metadata.ServerInfo;
+import org.apache.fluss.server.metadata.SystemTables;
 import org.apache.fluss.server.metadata.TabletServerMetadataCache;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.replica.ReplicaManager;
@@ -114,7 +115,8 @@ import static org.assertj.core.api.Assertions.fail;
 /**
  * A Junit {@link Extension} which starts a Fluss Cluster.
  *
- * <p>Note: after each test, it'll always drop all the databases and tables.
+ * <p>After each test, drops all databases and tables unless system tables are configured to be
+ * preserved. Tests that preserve system tables must clean up their own system-table records.
  */
 public final class FlussClusterExtension
         implements BeforeAllCallback, AfterAllCallback, BeforeEachCallback, AfterEachCallback {
@@ -141,6 +143,7 @@ public final class FlussClusterExtension
     private final String[] racks;
     private final List<String> remoteDirNames;
     private final boolean useRemoteDataDir;
+    private final boolean preserveSystemTables;
 
     /** Creates a new {@link Builder} for {@link FlussClusterExtension}. */
     public static Builder builder() {
@@ -155,7 +158,8 @@ public final class FlussClusterExtension
             Clock clock,
             String[] racks,
             List<String> remoteDirNames,
-            boolean useRemoteDataDir) {
+            boolean useRemoteDataDir,
+            boolean preserveSystemTables) {
         this.initialNumOfTabletServers = numOfTabletServers;
         this.tabletServers = new HashMap<>(numOfTabletServers);
         this.coordinatorServerListeners = coordinatorServerListeners;
@@ -169,6 +173,7 @@ public final class FlussClusterExtension
         this.racks = racks;
         this.remoteDirNames = remoteDirNames;
         this.useRemoteDataDir = useRemoteDataDir;
+        this.preserveSystemTables = preserveSystemTables;
     }
 
     @Override
@@ -192,6 +197,10 @@ public final class FlussClusterExtension
         CoordinatorGateway coordinatorGateway = newCoordinatorClient();
         List<CompletableFuture<?>> dropFutures = new ArrayList<>();
         for (String db : dbs) {
+            if (preserveSystemTables && SystemTables.SYSTEM_DATABASE.equals(db)) {
+                // Cached system-table metadata remains valid for the lifetime of the servers.
+                continue;
+            }
             if (BUILTIN_DATABASE.equals(db)) {
                 // if it's built-in database, we just drop all tables in it but not drop the
                 // database itself.
@@ -224,6 +233,12 @@ public final class FlussClusterExtension
                         clusterConf,
                         new LakeCatalogDynamicLoader(clusterConf, null, true));
 
+        // The helper client reaches the servers through whichever listener the test helpers
+        // pick: the first configured one by default, the internal one in collectAllRpcGateways.
+        // It takes the cluster's client TLS settings so that it can talk to those listeners when
+        // they are TLS, as in TlsDataPathITCase, whose only listener is TLS, or mTLS, as in
+        // TlsAuthenticationITCase.
+        copyClientSecurityConfig(conf);
         rpcClient =
                 RpcClient.create(
                         conf,
@@ -266,11 +281,16 @@ public final class FlussClusterExtension
 
     /** Start a coordinator server. start a new one if no coordinator server exists. */
     public void startCoordinatorServer() throws Exception {
+        startCoordinatorServer(coordinatorServerListeners);
+    }
+
+    /** Start a coordinator server with the given listeners. */
+    public void startCoordinatorServer(String bindListeners) throws Exception {
         if (coordinatorServer == null) {
             // if no coordinator server exists, create a new coordinator server and start
             Configuration conf = new Configuration(clusterConf);
             conf.setString(ConfigOptions.ZOOKEEPER_ADDRESS, zooKeeperServer.getConnectString());
-            conf.setString(ConfigOptions.BIND_LISTENERS, coordinatorServerListeners);
+            conf.setString(ConfigOptions.BIND_LISTENERS, bindListeners);
             setRemoteDataDir(conf);
             setRemoteDataDirs(conf);
             coordinatorServer = new CoordinatorServer(conf, clock);
@@ -313,6 +333,16 @@ public final class FlussClusterExtension
         startTabletServer(serverId, false);
     }
 
+    /** Start a new tablet server with the given listeners. */
+    public void startTabletServer(int serverId, String bindListeners) throws Exception {
+        if (tabletServers.containsKey(serverId)) {
+            throw new IllegalArgumentException("Tablet server " + serverId + " already exists.");
+        }
+        Configuration overwriteConfig = new Configuration();
+        overwriteConfig.setString(ConfigOptions.BIND_LISTENERS, bindListeners);
+        startTabletServer(serverId, overwriteConfig);
+    }
+
     public void startTabletServer(int serverId, boolean forceStartIfExists) throws Exception {
         if (tabletServers.containsKey(serverId)) {
             if (!forceStartIfExists) {
@@ -320,7 +350,7 @@ public final class FlussClusterExtension
                         "Tablet server " + serverId + " already exists.");
             }
         }
-        startTabletServer(serverId, null);
+        startTabletServer(serverId, (Configuration) null);
     }
 
     private void startTabletServer(int serverId, @Nullable Configuration overwriteConfig)
@@ -446,7 +476,24 @@ public final class FlussClusterExtension
         flussConf.set(ConfigOptions.CLIENT_WRITER_BUFFER_MEMORY_SIZE, MemorySize.parse("2mb"));
         flussConf.set(ConfigOptions.CLIENT_WRITER_BATCH_SIZE, MemorySize.parse("256kb"));
         flussConf.set(ConfigOptions.CLIENT_WRITER_BUFFER_PAGE_SIZE, MemorySize.parse("1kb"));
+        copyClientSecurityConfig(flussConf);
         return flussConf;
+    }
+
+    /**
+     * Carries the cluster's {@code client.security.ssl.*} options and {@code
+     * client.security.protocol} over, if it has any. An mTLS listener needs both.
+     */
+    private void copyClientSecurityConfig(Configuration target) {
+        clusterConf.toMap().entrySet().stream()
+                .filter(
+                        e ->
+                                e.getKey().startsWith("client.security.ssl.")
+                                        || e.getKey()
+                                                .equals(
+                                                        ConfigOptions.CLIENT_SECURITY_PROTOCOL
+                                                                .key()))
+                .forEach(e -> target.setString(e.getKey(), e.getValue()));
     }
 
     public TabletServer getTabletServerById(int serverId) {
@@ -574,7 +621,7 @@ public final class FlussClusterExtension
         }
     }
 
-    /** Wait until all the table assignments buckets are ready for table. */
+    /** Wait until all assigned table buckets have online replicas, metadata, and a ready leader. */
     public void waitUntilTableReady(long tableId) {
         ZooKeeperClient zkClient = getZooKeeperClient();
         retry(
@@ -583,8 +630,42 @@ public final class FlussClusterExtension
                     Optional<TableAssignment> tableAssignmentOpt =
                             zkClient.getTableAssignment(tableId);
                     assertThat(tableAssignmentOpt).isPresent();
-                    waitReplicaInAssignmentReady(zkClient, tableAssignmentOpt.get(), tableId, null);
+                    assertReplicasInAssignmentReady(
+                            zkClient, tableAssignmentOpt.get(), tableId, null);
                 });
+    }
+
+    /**
+     * Wait until a table is ready using the table or partition assignment waits. For
+     * auto-partitioned tables, waits for the configured precreated partitions. Manual partitions
+     * must have been created before calling this method.
+     */
+    public void waitUntilTableReady(TablePath tablePath) throws Exception {
+        Optional<TableRegistration> tableRegistration = zooKeeperClient.getTable(tablePath);
+        assertThat(tableRegistration).isPresent();
+        TableRegistration table = tableRegistration.get();
+        if (table.isPartitioned()) {
+            Configuration tableConf = Configuration.fromMap(table.properties);
+            Map<String, Long> partitions;
+            if (tableConf.get(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED)) {
+                partitions =
+                        waitUntilPartitionsCreated(
+                                tablePath,
+                                tableConf.get(ConfigOptions.TABLE_AUTO_PARTITION_NUM_PRECREATE));
+            } else {
+                partitions =
+                        zooKeeperClient.getPartitionRegistrations(tablePath).entrySet().stream()
+                                .collect(
+                                        Collectors.toMap(
+                                                Map.Entry::getKey,
+                                                e -> e.getValue().getPartitionId()));
+            }
+            for (long partitionId : partitions.values()) {
+                waitUntilTablePartitionReady(table.tableId, partitionId);
+            }
+        } else {
+            waitUntilTableReady(table.tableId);
+        }
     }
 
     /**
@@ -621,6 +702,7 @@ public final class FlussClusterExtension
                 });
     }
 
+    /** Wait until all partition buckets have online replicas, metadata, and a ready leader. */
     public void waitUntilTablePartitionReady(long tableId, long partitionId) {
         ZooKeeperClient zkClient = getZooKeeperClient();
         retry(
@@ -629,28 +711,19 @@ public final class FlussClusterExtension
                     Optional<PartitionAssignment> partitionAssignmentOpt =
                             zkClient.getPartitionAssignment(partitionId);
                     assertThat(partitionAssignmentOpt).isPresent();
-                    waitReplicaInAssignmentReady(
+                    assertReplicasInAssignmentReady(
                             zkClient, partitionAssignmentOpt.get(), tableId, partitionId);
                 });
     }
 
-    private void waitReplicaInAssignmentReady(
+    private void assertReplicasInAssignmentReady(
             ZooKeeperClient zkClient,
             TableAssignment tableAssignment,
             long tableId,
             Long partitionId)
             throws Exception {
-        Set<Integer> buckets = tableAssignment.getBucketAssignments().keySet();
-        for (int bucketId : buckets) {
-            TableBucket tb = new TableBucket(tableId, partitionId, bucketId);
-            Optional<LeaderAndIsr> leaderAndIsrOpt = zkClient.getLeaderAndIsr(tb);
-            assertThat(leaderAndIsrOpt).isPresent();
-            List<Integer> isr = leaderAndIsrOpt.get().isr();
-            for (int replicaId : isr) {
-                ReplicaManager replicaManager = getTabletServerById(replicaId).getReplicaManager();
-                assertThat(replicaManager.getReplica(tb))
-                        .isInstanceOf(ReplicaManager.OnlineReplica.class);
-            }
+        for (int bucketId : tableAssignment.getBucketAssignments().keySet()) {
+            assertAllReplicasReady(zkClient, new TableBucket(tableId, partitionId, bucketId));
         }
     }
 
@@ -680,41 +753,38 @@ public final class FlussClusterExtension
                 });
     }
 
-    /** Wait until all the replicas are ready if we have multi replica for one table bucket. */
+    /** Wait until a bucket has online ISR replicas, table metadata, and a ready local leader. */
     public void waitUntilAllReplicaReady(TableBucket tableBucket) {
         ZooKeeperClient zkClient = getZooKeeperClient();
-        retry(
-                Duration.ofMinutes(1),
-                () -> {
-                    Optional<LeaderAndIsr> leaderAndIsrOpt = zkClient.getLeaderAndIsr(tableBucket);
-                    assertThat(leaderAndIsrOpt).isPresent();
-                    LeaderAndIsr leaderAndIsr = leaderAndIsrOpt.get();
-                    List<Integer> isr = leaderAndIsr.isr();
-                    for (int replicaId : isr) {
-                        TabletServer tabletServer = getTabletServerById(replicaId);
-                        assertThat(tabletServer)
-                                .as("Tablet server %s should be available.", replicaId)
-                                .isNotNull();
-                        ReplicaManager replicaManager = tabletServer.getReplicaManager();
-                        assertThat(replicaManager.getReplica(tableBucket))
-                                .isInstanceOf(ReplicaManager.OnlineReplica.class);
+        retry(Duration.ofMinutes(1), () -> assertAllReplicasReady(zkClient, tableBucket));
+    }
 
-                        // check table metadata.
-                        TabletServerMetadataCache serverMetadataCache =
-                                tabletServer.getMetadataCache();
-                        assertThat(serverMetadataCache.getTablePath(tableBucket.getTableId()))
-                                .isPresent();
-                    }
+    private void assertAllReplicasReady(ZooKeeperClient zkClient, TableBucket tableBucket)
+            throws Exception {
+        Optional<LeaderAndIsr> leaderAndIsrOpt = zkClient.getLeaderAndIsr(tableBucket);
+        assertThat(leaderAndIsrOpt).isPresent();
+        LeaderAndIsr leaderAndIsr = leaderAndIsrOpt.get();
+        for (int replicaId : leaderAndIsr.isr()) {
+            TabletServer tabletServer = getTabletServerById(replicaId);
+            assertThat(tabletServer)
+                    .as("Tablet server %s should be available.", replicaId)
+                    .isNotNull();
+            ReplicaManager replicaManager = tabletServer.getReplicaManager();
+            assertThat(replicaManager.getReplica(tableBucket))
+                    .isInstanceOf(ReplicaManager.OnlineReplica.class);
 
-                    int leader = leaderAndIsr.leader();
-                    TabletServer leaderServer = getTabletServerById(leader);
-                    assertThat(leaderServer)
-                            .as("Leader tablet server %s should be available.", leader)
-                            .isNotNull();
-                    ReplicaManager replicaManager = leaderServer.getReplicaManager();
-                    assertThat(replicaManager.getReplicaOrException(tableBucket).isLeader())
-                            .isTrue();
-                });
+            TabletServerMetadataCache serverMetadataCache = tabletServer.getMetadataCache();
+            assertThat(serverMetadataCache.getTablePath(tableBucket.getTableId())).isPresent();
+        }
+
+        TabletServer leaderServer = getTabletServerById(leaderAndIsr.leader());
+        assertThat(leaderServer)
+                .as("Leader tablet server %s should be available.", leaderAndIsr.leader())
+                .isNotNull();
+        ReplicaManager.HostedReplica leaderReplica =
+                leaderServer.getReplicaManager().getReplica(tableBucket);
+        assertThat(leaderReplica).isInstanceOf(ReplicaManager.OnlineReplica.class);
+        assertThat(((ReplicaManager.OnlineReplica) leaderReplica).getReplica().isLeader()).isTrue();
     }
 
     /**
@@ -1031,6 +1101,7 @@ public final class FlussClusterExtension
         private String[] racks = new String[] {"rack-0"};
         private List<String> remoteDirNames = Collections.emptyList();
         private boolean useRemoteDataDir = true;
+        private boolean preserveSystemTables;
 
         private final Configuration clusterConf = new Configuration();
 
@@ -1038,6 +1109,8 @@ public final class FlussClusterExtension
             // reduce testing resources
             clusterConf.set(ConfigOptions.NETTY_SERVER_NUM_NETWORK_THREADS, 1);
             clusterConf.set(ConfigOptions.NETTY_SERVER_NUM_WORKER_THREADS, 3);
+            // Keep pending work available for tests that inspect or cancel a running rebalance.
+            clusterConf.set(ConfigOptions.COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS, 1);
             // Use short cleanup timeouts so that a slow in-flight drop does not block
             // subsequent drops beyond the test's retry window.
             clusterConf.set(
@@ -1097,6 +1170,15 @@ public final class FlussClusterExtension
             return this;
         }
 
+        /**
+         * Preserves system tables between tests while the servers keep running. Tests must clean up
+         * their own system-table records when this is enabled.
+         */
+        public Builder setPreserveSystemTables(boolean preserveSystemTables) {
+            this.preserveSystemTables = preserveSystemTables;
+            return this;
+        }
+
         public FlussClusterExtension build() {
             if (numOfTabletServers > 1 && racks.length == 1) {
                 String[] racks = new String[numOfTabletServers];
@@ -1114,7 +1196,8 @@ public final class FlussClusterExtension
                     clock,
                     racks,
                     remoteDirNames,
-                    useRemoteDataDir);
+                    useRemoteDataDir,
+                    preserveSystemTables);
         }
     }
 }

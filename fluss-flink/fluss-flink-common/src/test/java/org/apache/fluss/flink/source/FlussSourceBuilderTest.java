@@ -22,6 +22,7 @@ import org.apache.fluss.client.initializer.NoStoppingOffsetsInitializer;
 import org.apache.fluss.client.initializer.OffsetsInitializer;
 import org.apache.fluss.client.initializer.TimestampOffsetsInitializer;
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.source.deserializer.FlussDeserializationSchema;
 import org.apache.fluss.flink.utils.FlinkTestBase;
 import org.apache.fluss.metadata.TablePath;
@@ -47,7 +48,7 @@ public class FlussSourceBuilderTest extends FlinkTestBase {
     public void setup() throws Exception {
         bootstrapServers = conn.getConfiguration().get(ConfigOptions.BOOTSTRAP_SERVERS).get(0);
 
-        createTable(DEFAULT_TABLE_PATH, DEFAULT_PK_TABLE_DESCRIPTOR);
+        createTable(defaultTablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
     }
 
     @Test
@@ -57,7 +58,7 @@ public class FlussSourceBuilderTest extends FlinkTestBase {
                 FlussSource.<TestRecord>builder()
                         .setBootstrapServers(bootstrapServers)
                         .setDatabase(DEFAULT_DB)
-                        .setTable(DEFAULT_TABLE_PATH.getTableName())
+                        .setTable(defaultTablePath.getTableName())
                         .setStartingOffsets(OffsetsInitializer.earliest())
                         .setScanPartitionDiscoveryIntervalMs(1000L)
                         .setDeserializationSchema(new TestDeserializationSchema())
@@ -69,6 +70,34 @@ public class FlussSourceBuilderTest extends FlinkTestBase {
         assertThat(source.isStreaming()).isTrue();
         assertThat(source.getStoppingOffsetsInitializer())
                 .isInstanceOf(NoStoppingOffsetsInitializer.class);
+    }
+
+    @Test
+    public void testCommitOffsetOnCheckpointIsOrderIndependent() {
+        Configuration groupConf =
+                new Configuration().set(ConfigOptions.CLIENT_CONSUMER_GROUP_ID, "test-group");
+
+        FlussSource<TestRecord> commitThenConf =
+                FlussSource.<TestRecord>builder()
+                        .setBootstrapServers(bootstrapServers)
+                        .setDatabase(DEFAULT_DB)
+                        .setTable(defaultTablePath.getTableName())
+                        .setDeserializationSchema(new TestDeserializationSchema())
+                        .setCommitOffsetOnCheckpoint(true)
+                        .setFlussConfig(groupConf)
+                        .build();
+        FlussSource<TestRecord> confThenCommit =
+                FlussSource.<TestRecord>builder()
+                        .setBootstrapServers(bootstrapServers)
+                        .setDatabase(DEFAULT_DB)
+                        .setTable(defaultTablePath.getTableName())
+                        .setDeserializationSchema(new TestDeserializationSchema())
+                        .setFlussConfig(groupConf)
+                        .setCommitOffsetOnCheckpoint(true)
+                        .build();
+
+        assertThat(commitThenConf.isCommitOffsetOnCheckpoint()).isTrue();
+        assertThat(confThenCommit.isCommitOffsetOnCheckpoint()).isTrue();
     }
 
     @Test
@@ -95,7 +124,7 @@ public class FlussSourceBuilderTest extends FlinkTestBase {
                 FlussSource.<TestRecord>builder()
                         .setBootstrapServers(bootstrapServers)
                         .setDatabase(DEFAULT_DB)
-                        .setTable(DEFAULT_TABLE_PATH.getTableName())
+                        .setTable(defaultTablePath.getTableName())
                         .setStartingOffsets(OffsetsInitializer.earliest())
                         .setStoppingOffsets(OffsetsInitializer.latest())
                         .setDeserializationSchema(new TestDeserializationSchema())
@@ -113,7 +142,7 @@ public class FlussSourceBuilderTest extends FlinkTestBase {
                 FlussSource.<TestRecord>builder()
                         .setBootstrapServers(bootstrapServers)
                         .setDatabase(DEFAULT_DB)
-                        .setTable(DEFAULT_TABLE_PATH.getTableName())
+                        .setTable(defaultTablePath.getTableName())
                         .setBatch()
                         .setDeserializationSchema(new TestDeserializationSchema())
                         .build();
@@ -126,7 +155,7 @@ public class FlussSourceBuilderTest extends FlinkTestBase {
 
     @Test
     public void testBatchAndStoppingOffsetsAreOrderIndependent() throws Exception {
-        TablePath logTablePath = TablePath.of(DEFAULT_DB, "batch-with-stopping-offsets");
+        TablePath logTablePath = tableNames.tablePath(DEFAULT_DB, "batch-with-stopping-offsets");
         createTable(logTablePath, DEFAULT_LOG_TABLE_DESCRIPTOR);
 
         FlussSource<TestRecord> batchThenStopping =
@@ -165,7 +194,7 @@ public class FlussSourceBuilderTest extends FlinkTestBase {
                                 FlussSource.<TestRecord>builder()
                                         .setBootstrapServers(bootstrapServers)
                                         .setDatabase(DEFAULT_DB)
-                                        .setTable(DEFAULT_TABLE_PATH.getTableName())
+                                        .setTable(defaultTablePath.getTableName())
                                         .setBatch()
                                         .setStoppingOffsets(OffsetsInitializer.latest())
                                         .setDeserializationSchema(new TestDeserializationSchema())
@@ -179,7 +208,7 @@ public class FlussSourceBuilderTest extends FlinkTestBase {
                                 FlussSource.<TestRecord>builder()
                                         .setBootstrapServers(bootstrapServers)
                                         .setDatabase(DEFAULT_DB)
-                                        .setTable(DEFAULT_TABLE_PATH.getTableName())
+                                        .setTable(defaultTablePath.getTableName())
                                         .setBatch()
                                         .setStartingOffsets(OffsetsInitializer.earliest())
                                         .setStoppingOffsets(OffsetsInitializer.latest())
@@ -196,7 +225,7 @@ public class FlussSourceBuilderTest extends FlinkTestBase {
                 FlussSource.<TestRecord>builder()
                         .setBootstrapServers(bootstrapServers)
                         .setDatabase(DEFAULT_DB)
-                        .setTable(DEFAULT_TABLE_PATH.getTableName())
+                        .setTable(defaultTablePath.getTableName())
                         .setBounded()
                         .setDeserializationSchema(new TestDeserializationSchema())
                         .build();
@@ -214,7 +243,7 @@ public class FlussSourceBuilderTest extends FlinkTestBase {
                 () ->
                         FlussSource.<TestRecord>builder()
                                 .setDatabase(DEFAULT_DB)
-                                .setTable(DEFAULT_TABLE_PATH.getTableName())
+                                .setTable(defaultTablePath.getTableName())
                                 .setStartingOffsets(OffsetsInitializer.earliest())
                                 .setScanPartitionDiscoveryIntervalMs(1000L)
                                 .setDeserializationSchema(new TestDeserializationSchema())
@@ -234,7 +263,7 @@ public class FlussSourceBuilderTest extends FlinkTestBase {
                         FlussSource.<TestRecord>builder()
                                 .setBootstrapServers("")
                                 .setDatabase(DEFAULT_DB)
-                                .setTable(DEFAULT_TABLE_PATH.getTableName())
+                                .setTable(defaultTablePath.getTableName())
                                 .setStartingOffsets(OffsetsInitializer.earliest())
                                 .setScanPartitionDiscoveryIntervalMs(1000L)
                                 .setDeserializationSchema(new TestDeserializationSchema())
@@ -253,7 +282,7 @@ public class FlussSourceBuilderTest extends FlinkTestBase {
                 () ->
                         FlussSource.<TestRecord>builder()
                                 .setBootstrapServers(bootstrapServers)
-                                .setTable(DEFAULT_TABLE_PATH.getTableName())
+                                .setTable(defaultTablePath.getTableName())
                                 .setStartingOffsets(OffsetsInitializer.earliest())
                                 .setScanPartitionDiscoveryIntervalMs(1000L)
                                 .setDeserializationSchema(new TestDeserializationSchema())
@@ -273,7 +302,7 @@ public class FlussSourceBuilderTest extends FlinkTestBase {
                         FlussSource.<TestRecord>builder()
                                 .setBootstrapServers(bootstrapServers)
                                 .setDatabase("")
-                                .setTable(DEFAULT_TABLE_PATH.getTableName())
+                                .setTable(defaultTablePath.getTableName())
                                 .setStartingOffsets(OffsetsInitializer.earliest())
                                 .setScanPartitionDiscoveryIntervalMs(1000L)
                                 .setDeserializationSchema(new TestDeserializationSchema())
@@ -331,7 +360,7 @@ public class FlussSourceBuilderTest extends FlinkTestBase {
                 FlussSource.<TestRecord>builder()
                         .setBootstrapServers(bootstrapServers)
                         .setDatabase(DEFAULT_DB)
-                        .setTable(DEFAULT_TABLE_PATH.getTableName())
+                        .setTable(defaultTablePath.getTableName())
                         .setStartingOffsets(OffsetsInitializer.earliest())
                         .setDeserializationSchema(new TestDeserializationSchema())
                         .build();
@@ -347,7 +376,7 @@ public class FlussSourceBuilderTest extends FlinkTestBase {
                 FlussSource.<TestRecord>builder()
                         .setBootstrapServers(bootstrapServers)
                         .setDatabase(DEFAULT_DB)
-                        .setTable(DEFAULT_TABLE_PATH.getTableName())
+                        .setTable(defaultTablePath.getTableName())
                         .setScanPartitionDiscoveryIntervalMs(1000L)
                         .setDeserializationSchema(new TestDeserializationSchema())
                         .build();
@@ -364,7 +393,7 @@ public class FlussSourceBuilderTest extends FlinkTestBase {
                         FlussSource.<TestRecord>builder()
                                 .setBootstrapServers(bootstrapServers)
                                 .setDatabase(DEFAULT_DB)
-                                .setTable(DEFAULT_TABLE_PATH.getTableName())
+                                .setTable(defaultTablePath.getTableName())
                                 .setStartingOffsets(OffsetsInitializer.earliest())
                                 .setScanPartitionDiscoveryIntervalMs(10000L)
                                 .build();
@@ -382,7 +411,7 @@ public class FlussSourceBuilderTest extends FlinkTestBase {
                 FlussSource.<TestRecord>builder()
                         .setBootstrapServers(bootstrapServers)
                         .setDatabase(DEFAULT_DB)
-                        .setTable(DEFAULT_TABLE_PATH.getTableName())
+                        .setTable(defaultTablePath.getTableName())
                         .setStartingOffsets(OffsetsInitializer.earliest())
                         .setScanPartitionDiscoveryIntervalMs(1000L)
                         .setDeserializationSchema(new TestDeserializationSchema())
@@ -400,7 +429,7 @@ public class FlussSourceBuilderTest extends FlinkTestBase {
                 FlussSource.<TestRecord>builder()
                         .setBootstrapServers(bootstrapServers)
                         .setDatabase(DEFAULT_DB)
-                        .setTable(DEFAULT_TABLE_PATH.getTableName())
+                        .setTable(defaultTablePath.getTableName())
                         .setStartingOffsets(OffsetsInitializer.earliest())
                         .setScanPartitionDiscoveryIntervalMs(1000L)
                         .setDeserializationSchema(new TestDeserializationSchema())

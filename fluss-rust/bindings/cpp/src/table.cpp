@@ -21,7 +21,9 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdio>
 #include <ctime>
+#include <deque>
 #include <functional>
 
 #include "ffi_converter.hpp"
@@ -36,6 +38,15 @@
 #include <arrow/type.h>
 
 namespace fluss {
+
+LookupCompletion::~LookupCompletion() = default;
+LookupCompletion::LookupCompletion(LookupCompletion&&) noexcept = default;
+LookupCompletion& LookupCompletion::operator=(LookupCompletion&&) noexcept = default;
+
+PrefixLookupCompletion::~PrefixLookupCompletion() = default;
+PrefixLookupCompletion::PrefixLookupCompletion(PrefixLookupCompletion&&) noexcept = default;
+PrefixLookupCompletion& PrefixLookupCompletion::operator=(PrefixLookupCompletion&&) noexcept =
+    default;
 
 static constexpr int kSecondsPerDay = 24 * 60 * 60;
 
@@ -1457,9 +1468,35 @@ std::vector<size_t> TableScan::ResolveNameProjection() const {
 
 Result TableScan::CreateLogScanner(LogScanner& out) { return DoCreateScanner(out, false); }
 
+Result TableScan::CreateLogScanner(const ConsumerGroupOptions& group, LogScanner& out) {
+    return DoCreateScanner(out, false, &group);
+}
+
+Result TableScan::CreateLogScanner(const ConsumerGroupOptions& group,
+                                   const ConsumerOffsetOptions& options, LogScanner& out) {
+    return DoCreateScanner(out, false, &group, options);
+}
+
 Result TableScan::CreateRecordBatchLogScanner(RecordBatchLogScanner& out) {
+    return DoCreateBatchScanner(out, nullptr);
+}
+
+Result TableScan::CreateRecordBatchLogScanner(const ConsumerGroupOptions& group,
+                                             RecordBatchLogScanner& out) {
+    return DoCreateBatchScanner(out, &group);
+}
+
+Result TableScan::CreateRecordBatchLogScanner(const ConsumerGroupOptions& group,
+                                              const ConsumerOffsetOptions& options,
+                                              RecordBatchLogScanner& out) {
+    return DoCreateBatchScanner(out, &group, options);
+}
+
+Result TableScan::DoCreateBatchScanner(RecordBatchLogScanner& out,
+                                       const ConsumerGroupOptions* group,
+                                       const ConsumerOffsetOptions& options) {
     LogScanner scanner;
-    auto result = DoCreateScanner(scanner, true);
+    auto result = DoCreateScanner(scanner, true, group, options);
     if (result.Ok()) {
         out = RecordBatchLogScanner(scanner.scanner_);
         scanner.scanner_ = nullptr;
@@ -1471,7 +1508,9 @@ Result TableScan::CreateRecordBatchLogScanner(LogScanner& out) {
     return DoCreateScanner(out, true);
 }
 
-Result TableScan::DoCreateScanner(LogScanner& out, bool is_record_batch) {
+Result TableScan::DoCreateScanner(LogScanner& out, bool is_record_batch,
+                                  const ConsumerGroupOptions* group,
+                                  const ConsumerOffsetOptions& options) {
     if (table_ == nullptr) {
         return utils::make_client_error("Table not available");
     }
@@ -1521,8 +1560,9 @@ Result TableScan::DoCreateScanner(LogScanner& out, bool is_record_batch) {
             append_node(predicate_->root_);
         }
 
-        auto ffi_result = table_->create_scanner(std::move(rust_indices), std::move(rust_predicate),
-                                                 is_record_batch);
+        auto ffi_result =
+            table_->create_scanner(std::move(rust_indices), std::move(rust_predicate),
+                                   is_record_batch, utils::to_ffi_group_options(group, options));
         auto result = utils::from_ffi_result(ffi_result.result);
         if (result.Ok()) {
             out.scanner_ = utils::ptr_from_ffi<ffi::LogScanner>(ffi_result);
@@ -2015,6 +2055,48 @@ Result Lookuper::Lookup(const GenericRow& pk_row, PendingLookup& out) const {
     return result;
 }
 
+Result Lookuper::LookupAsync(const GenericRow& pk_row, uint64_t request_id) const {
+    if (!Available()) {
+        return utils::make_client_error("Lookuper not available");
+    }
+    if (!pk_row.Available()) {
+        return utils::make_client_error("GenericRow not available");
+    }
+    return utils::from_ffi_result(lookuper_->lookup_async_poll(*pk_row.inner_, request_id));
+}
+
+Result Lookuper::Poll(int64_t timeout_ms, std::vector<LookupCompletion>& out,
+                      size_t max_results) const {
+    if (!Available()) {
+        return utils::make_client_error("Lookuper not available");
+    }
+    if (max_results == 0) {
+        return utils::make_client_error("Poll max_results must be greater than zero");
+    }
+    out.clear();
+    auto poll = [&](int64_t wait_ms) { return lookuper_->poll_lookup(wait_ms); };
+    while (out.size() < max_results) {
+        auto ffi_result = poll(out.empty() ? timeout_ms : 0);
+        auto result = utils::from_ffi_result(ffi_result.result);
+        if (!result.Ok()) {
+            return result;
+        }
+        if (ffi_result.ptr == 0) {
+            break;
+        }
+        auto completion = utils::ptr_from_ffi<ffi::LookupCompletion>(ffi_result);
+        if (!completion) {
+            break;
+        }
+        LookupCompletion item;
+        item.request_id = completion->lookup_completion_request_id();
+        item.result = item.lookup.Adopt(completion->lookup_completion_take_result().into_raw());
+        ffi::delete_lookup_completion(completion);
+        out.push_back(std::move(item));
+    }
+    return {};
+}
+
 // ============================================================================
 // PendingLookup
 // ============================================================================
@@ -2122,6 +2204,49 @@ Result PrefixLookuper::PrefixLookup(const GenericRow& prefix_row, PendingPrefixL
     return result;
 }
 
+Result PrefixLookuper::PrefixLookupAsync(const GenericRow& prefix_row, uint64_t request_id) const {
+    if (!Available()) {
+        return utils::make_client_error("PrefixLookuper not available");
+    }
+    if (!prefix_row.Available()) {
+        return utils::make_client_error("GenericRow not available");
+    }
+    return utils::from_ffi_result(
+        lookuper_->prefix_lookup_async_poll(*prefix_row.inner_, request_id));
+}
+
+Result PrefixLookuper::Poll(int64_t timeout_ms, std::vector<PrefixLookupCompletion>& out,
+                            size_t max_results) const {
+    if (!Available()) {
+        return utils::make_client_error("PrefixLookuper not available");
+    }
+    if (max_results == 0) {
+        return utils::make_client_error("Poll max_results must be greater than zero");
+    }
+    out.clear();
+    while (out.size() < max_results) {
+        auto ffi_result = lookuper_->poll_prefix_lookup(out.empty() ? timeout_ms : 0);
+        auto result = utils::from_ffi_result(ffi_result.result);
+        if (!result.Ok()) {
+            return result;
+        }
+        if (ffi_result.ptr == 0) {
+            break;
+        }
+        auto completion = utils::ptr_from_ffi<ffi::PrefixLookupCompletion>(ffi_result);
+        if (!completion) {
+            break;
+        }
+        PrefixLookupCompletion item;
+        item.request_id = completion->prefix_lookup_completion_request_id();
+        item.result =
+            item.lookup.Adopt(completion->prefix_lookup_completion_take_result().into_raw());
+        ffi::delete_prefix_lookup_completion(completion);
+        out.push_back(std::move(item));
+    }
+    return {};
+}
+
 Result PrefixLookupResult::Adopt(ffi::PrefixLookupResultInner* inner) {
     auto owned = rust::Box<ffi::PrefixLookupResultInner>::from_raw(inner);
     if (owned->plv_has_error()) {
@@ -2226,6 +2351,193 @@ LogScanner& LogScanner::operator=(LogScanner&& other) noexcept {
 
 bool LogScanner::Available() const { return scanner_ != nullptr; }
 
+namespace {
+ffi::FfiConsumerOffset offset_entry(const TableBucket& bucket) {
+    ffi::FfiConsumerOffset value{};
+    value.table_id = bucket.table_id;
+    value.bucket_id = bucket.bucket_id;
+    value.has_partition = bucket.partition_id.has_value();
+    value.partition_id = bucket.partition_id.value_or(0);
+    return value;
+}
+
+rust::Vec<ffi::FfiConsumerOffset> offset_buckets(const std::vector<TableBucket>& buckets) {
+    rust::Vec<ffi::FfiConsumerOffset> values;
+    for (const auto& bucket : buckets) values.push_back(offset_entry(bucket));
+    return values;
+}
+
+TableBucket offset_bucket(const ffi::FfiConsumerOffset& value) {
+    return {value.table_id, value.bucket_id,
+            value.has_partition ? std::optional<int64_t>(value.partition_id) : std::nullopt};
+}
+
+OffsetCommitResult commit_result(ffi::FfiConsumerOffsetsResult value) {
+    OffsetCommitResult result{utils::from_ffi_result(value.result), value.unknown, {},
+                              value.needs_recovery};
+    for (const auto& entry : value.offsets) {
+        result.buckets.push_back(
+            {offset_bucket(entry), utils::from_ffi_result(entry.result), entry.unknown});
+    }
+    return result;
+}
+
+rust::Vec<ffi::FfiConsumerOffset> commit_values(const std::vector<ConsumerOffset>& offsets) {
+    rust::Vec<ffi::FfiConsumerOffset> values;
+    for (const auto& offset : offsets) {
+        auto value = offset_entry(offset.bucket);
+        value.offset = offset.value.offset;
+        if (offset.value.metadata) {
+            value.has_metadata = true;
+            value.metadata = rust::String(*offset.value.metadata);
+        }
+        values.push_back(std::move(value));
+    }
+    return values;
+}
+
+// Core reports completions inline on the consumer thread. Run user code only
+// after the FFI call and result conversion have released the scanner.
+thread_local std::deque<std::pair<OffsetCommitCallback, OffsetCommitResult>> ready_commits;
+
+struct DeliverCommitCallbacks {
+    ~DeliverCommitCallbacks() {
+        while (!ready_commits.empty()) {
+            auto [callback, result] = std::move(ready_commits.front());
+            ready_commits.pop_front();
+            try {
+                callback(result);
+            } catch (...) {
+                std::fputs("Fluss offset commit callback threw an exception\n", stderr);
+            }
+        }
+    }
+};
+
+Result start_commit(ffi::LogScanner* scanner, bool current,
+                    const std::vector<ConsumerOffset>& offsets, OffsetCommitCallback callback) {
+    if (!scanner) return utils::make_client_error("LogScanner not available");
+    if (!callback) return utils::make_client_error("Offset commit callback is empty");
+    DeliverCommitCallbacks deliver;
+    auto done = std::make_unique<ffi::CommitCallback>(
+        [cb = std::move(callback)](ffi::FfiConsumerOffsetsResult& value) mutable {
+            ready_commits.emplace_back(std::move(cb), commit_result(std::move(value)));
+        });
+    return utils::from_ffi_result(
+        scanner->begin_commit(current, commit_values(offsets), std::move(done)));
+}
+
+OffsetCommitResult commit_sync(ffi::LogScanner* scanner, bool current,
+                               const std::vector<ConsumerOffset>& offsets) {
+    if (!scanner) return {utils::make_client_error("LogScanner not available"), false, {}};
+    DeliverCommitCallbacks deliver;
+    return commit_result(scanner->commit_sync(current, commit_values(offsets)));
+}
+Result read_committed_offsets(const ffi::FfiConsumerOffsetsResult& response,
+                              std::vector<CommittedOffset>& out) {
+    auto result = utils::from_ffi_result(response.result);
+    if (!result.Ok()) return result;
+    for (const auto& value : response.offsets) {
+        std::optional<OffsetAndMetadata> saved;
+        if (value.has_offset) {
+            saved = OffsetAndMetadata{value.offset,
+                                      value.has_metadata
+                                          ? std::optional<std::string>(std::string(value.metadata))
+                                          : std::nullopt};
+        }
+        out.push_back({offset_bucket(value), std::move(saved)});
+    }
+    return result;
+}
+}  // namespace
+
+Result LogScanner::SubscribeFromCommitted(const std::vector<TableBucket>& buckets) {
+    if (!Available()) return utils::make_client_error("LogScanner not available");
+    return utils::from_ffi_result(scanner_->subscribe_from_committed(offset_buckets(buckets)));
+}
+Result LogScanner::Close() {
+    if (!scanner_) return {};
+    DeliverCommitCallbacks deliver;
+    return utils::from_ffi_result(ffi::close_log_scanner(
+        rust::Box<ffi::LogScanner>::from_raw(std::exchange(scanner_, nullptr))));
+}
+Result Admin::GetConsumerOffsets(const std::string& group_id,
+                                 const std::vector<TableBucket>& buckets,
+                                 std::vector<CommittedOffset>& out) {
+    out.clear();
+    if (!Available()) return utils::make_client_error("Admin not available");
+    auto response = admin_->get_consumer_offsets(group_id, offset_buckets(buckets));
+    return read_committed_offsets(response, out);
+}
+
+Result Admin::ListConsumerGroupOffsets(const std::string& group_id,
+                                       std::vector<CommittedOffset>& out) {
+    out.clear();
+    if (!Available()) return utils::make_client_error("Admin not available");
+    auto response = admin_->list_consumer_group_offsets(group_id);
+    return read_committed_offsets(response, out);
+}
+OffsetCommitResult Admin::AlterConsumerGroupOffsets(const std::string& group_id,
+                                                    const std::vector<ConsumerOffset>& offsets) {
+    if (!Available()) return {utils::make_client_error("Admin not available"), false, {}};
+    return commit_result(admin_->alter_consumer_group_offsets(group_id, commit_values(offsets)));
+}
+OffsetCommitResult Admin::DeleteConsumerGroupOffsets(const std::string& group_id,
+                                                     const std::vector<TableBucket>& buckets) {
+    if (!Available()) return {utils::make_client_error("Admin not available"), false, {}};
+    return commit_result(admin_->delete_consumer_group_offsets(group_id, offset_buckets(buckets)));
+}
+Result Admin::ListConsumerGroups(std::vector<std::string>& out) {
+    out.clear();
+    if (!Available()) return utils::make_client_error("Admin not available");
+    auto response = admin_->list_consumer_groups();
+    auto result = utils::from_ffi_result(response.result);
+    if (result.Ok())
+        for (const auto& group : response.groups) out.push_back(std::string(group.group_id));
+    return result;
+}
+Result Admin::DeleteConsumerGroups(const std::vector<std::string>& groups,
+                                   std::vector<ConsumerGroupDeleteResult>& out) {
+    out.clear();
+    if (!Available()) return utils::make_client_error("Admin not available");
+    rust::Vec<rust::String> values;
+    for (const auto& group : groups) values.push_back(rust::String(group));
+    auto response = admin_->delete_consumer_groups(std::move(values));
+    for (const auto& group : response.groups) {
+        out.push_back(
+            {std::string(group.group_id), utils::from_ffi_result(group.result), group.unknown});
+    }
+    return utils::from_ffi_result(response.result);
+}
+
+Result LogScanner::CommitAsync(OffsetCommitCallback callback) {
+    return start_commit(scanner_, true, {}, std::move(callback));
+}
+Result LogScanner::CommitAsync(const std::vector<ConsumerOffset>& offsets,
+                               OffsetCommitCallback callback) {
+    return start_commit(scanner_, false, offsets, std::move(callback));
+}
+OffsetCommitResult LogScanner::CommitSync() { return commit_sync(scanner_, true, {}); }
+OffsetCommitResult LogScanner::CommitSync(const std::vector<ConsumerOffset>& offsets) {
+    return commit_sync(scanner_, false, offsets);
+}
+
+Result RecordBatchLogScanner::SubscribeFromCommitted(const std::vector<TableBucket>& buckets) {
+    return scanner_.SubscribeFromCommitted(buckets);
+}
+Result RecordBatchLogScanner::Close() { return scanner_.Close(); }
+Result RecordBatchLogScanner::CommitAsync(OffsetCommitCallback callback) {
+    return scanner_.CommitAsync(std::move(callback));
+}
+Result RecordBatchLogScanner::CommitAsync(const std::vector<ConsumerOffset>& offsets,
+                                          OffsetCommitCallback callback) {
+    return scanner_.CommitAsync(offsets, std::move(callback));
+}
+OffsetCommitResult RecordBatchLogScanner::CommitSync() { return scanner_.CommitSync(); }
+OffsetCommitResult RecordBatchLogScanner::CommitSync(const std::vector<ConsumerOffset>& offsets) {
+    return scanner_.CommitSync(offsets);
+}
+
 Result LogScanner::Subscribe(int32_t bucket_id, int64_t start_offset) {
     if (!Available()) {
         return utils::make_client_error("LogScanner not available");
@@ -2304,14 +2616,15 @@ Result LogScanner::Poll(int64_t timeout_ms, ScanRecords& out) {
         return utils::make_client_error("LogScanner not available");
     }
 
+    DeliverCommitCallbacks deliver;
     auto result_box = scanner_->poll(timeout_ms);
     if (result_box->sv_has_error()) {
         return utils::make_error(result_box->sv_error_code(),
                                  std::string(result_box->sv_error_message()));
     }
 
-    // Wrap raw pointer in ScanData immediately so it's never leaked on exception.
-    auto data = std::make_shared<detail::ScanData>(result_box.into_raw(), detail::ColumnMap{});
+    auto data = std::make_shared<detail::ScanData>(nullptr, detail::ColumnMap{});
+    data->raw = result_box.into_raw();
     // Build column map eagerly — shared by all RowViews/BucketRecords.
     auto col_count = data->raw->sv_column_count();
     for (size_t i = 0; i < col_count; ++i) {
@@ -2325,13 +2638,15 @@ Result LogScanner::Poll(int64_t timeout_ms, ScanRecords& out) {
 
 ArrowRecordBatch::ArrowRecordBatch(std::shared_ptr<arrow::RecordBatch> batch, int64_t table_id,
                                    int64_t partition_id, int32_t bucket_id,
-                                   int64_t base_offset, int64_t commit_timestamp) noexcept
+                                   int64_t base_offset, int64_t commit_timestamp,
+                                   int32_t schema_id) noexcept
     : batch_(std::move(batch)),
       table_id_(table_id),
       partition_id_(partition_id),
       bucket_id_(bucket_id),
       base_offset_(base_offset),
-      commit_timestamp_(commit_timestamp) {}
+      commit_timestamp_(commit_timestamp),
+      schema_id_(schema_id) {}
 
 bool ArrowRecordBatch::Available() const { return batch_ != nullptr; }
 
@@ -2370,6 +2685,11 @@ int64_t ArrowRecordBatch::GetCommitTimestamp() const {
     return this->commit_timestamp_;
 }
 
+int32_t ArrowRecordBatch::GetSchemaId() const {
+    if (!Available()) return NO_SCHEMA_ID;
+    return this->schema_id_;
+}
+
 namespace detail {
 // Imports FFI Arrow batches (C Data Interface) into C++ ArrowRecordBatch
 // wrappers. A friend of ArrowRecordBatch so it can build the wrapper's private
@@ -2381,21 +2701,29 @@ struct ArrowBatchImporter {
     }
 
     static Result ImportAppend(ffi::FfiArrowRecordBatches& src, ArrowRecordBatches& out) {
+        // Arrow consumes the contents, but Rust still owns each pair of container structs.
+        // Keep all pairs owned until exit, including the suffix after a failed import.
+        struct Release {
+            ffi::FfiArrowRecordBatches& source;
+            ~Release() {
+                for (const auto& batch : source.batches) {
+                    ffi::free_arrow_ffi_structures(batch.array_ptr, batch.schema_ptr);
+                }
+            }
+        } release{src};
         for (const auto& ffi_batch : src.batches) {
             auto* c_array = reinterpret_cast<struct ArrowArray*>(ffi_batch.array_ptr);
             auto* c_schema = reinterpret_cast<struct ArrowSchema*>(ffi_batch.schema_ptr);
 
             auto import_result = arrow::ImportRecordBatch(c_array, c_schema);
-            // Free the Rust-allocated container structures whether or not the
-            // import succeeded, to avoid leaks.
-            ffi::free_arrow_ffi_structures(ffi_batch.array_ptr, ffi_batch.schema_ptr);
             if (!import_result.ok()) {
                 return utils::make_client_error("Failed to import Arrow record batch: " +
                                                 import_result.status().ToString());
             }
             out.batches.push_back(std::unique_ptr<ArrowRecordBatch>(new ArrowRecordBatch(
                 import_result.ValueOrDie(), ffi_batch.table_id, ffi_batch.partition_id,
-                ffi_batch.bucket_id, ffi_batch.base_offset, ffi_batch.commit_timestamp)));
+                ffi_batch.bucket_id, ffi_batch.base_offset, ffi_batch.commit_timestamp,
+                ffi_batch.schema_id)));
         }
         return utils::make_ok();
     }
@@ -2421,6 +2749,7 @@ Result LogScanner::PollRecordBatch(int64_t timeout_ms, ArrowRecordBatches& out) 
         return utils::make_client_error("LogScanner not available");
     }
 
+    DeliverCommitCallbacks deliver;
     auto ffi_result = scanner_->poll_record_batch(timeout_ms);
     auto result = utils::from_ffi_result(ffi_result.result);
     if (!result.Ok()) {

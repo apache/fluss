@@ -18,11 +18,13 @@
 package org.apache.fluss.server.coordinator.event;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.exception.NotCoordinatorLeaderException;
 import org.apache.fluss.metadata.TableBucketReplica;
 import org.apache.fluss.metadata.TablePartition;
 import org.apache.fluss.metrics.DescriptiveStatisticsHistogram;
 import org.apache.fluss.metrics.Histogram;
 import org.apache.fluss.metrics.MetricNames;
+import org.apache.fluss.metrics.groups.MetricGroup;
 import org.apache.fluss.server.coordinator.CoordinatorContext;
 import org.apache.fluss.server.coordinator.statemachine.ReplicaState;
 import org.apache.fluss.server.metrics.group.CoordinatorEventMetricGroup;
@@ -54,6 +56,7 @@ public final class CoordinatorEventManager implements EventManager {
 
     private final EventProcessor eventProcessor;
     private final CoordinatorMetricGroup coordinatorMetricGroup;
+    private final MetricGroup eventManagerMetricGroup;
 
     private final LinkedBlockingQueue<QueuedEvent> queue = new LinkedBlockingQueue<>();
     private final CoordinatorEventThread thread =
@@ -86,29 +89,31 @@ public final class CoordinatorEventManager implements EventManager {
             EventProcessor eventProcessor, CoordinatorMetricGroup coordinatorMetricGroup) {
         this.eventProcessor = eventProcessor;
         this.coordinatorMetricGroup = coordinatorMetricGroup;
+        this.eventManagerMetricGroup = coordinatorMetricGroup.createEventManagerMetricGroup();
         registerMetrics();
     }
 
     private void registerMetrics() {
         eventQueueTime =
-                coordinatorMetricGroup.histogram(
+                eventManagerMetricGroup.histogram(
                         MetricNames.EVENT_QUEUE_TIME_MS,
-                        new DescriptiveStatisticsHistogram(WINDOW_SIZE));
+                        new DescriptiveStatisticsHistogram(
+                                WINDOW_SIZE, DescriptiveStatisticsHistogram.DEFAULT_MAX_AGE));
 
         // Register coordinator metrics
-        coordinatorMetricGroup.gauge(MetricNames.ACTIVE_COORDINATOR_COUNT, () -> 1);
-        coordinatorMetricGroup.gauge(
+        eventManagerMetricGroup.gauge(MetricNames.ACTIVE_COORDINATOR_COUNT, () -> 1);
+        eventManagerMetricGroup.gauge(
                 MetricNames.ALIVE_COORDINATOR_COUNT, () -> aliveCoordinatorServerCount);
-        coordinatorMetricGroup.gauge(
+        eventManagerMetricGroup.gauge(
                 MetricNames.ACTIVE_TABLET_SERVER_COUNT, () -> tabletServerCount);
-        coordinatorMetricGroup.gauge(MetricNames.OFFLINE_BUCKET_COUNT, () -> offlineBucketCount);
-        coordinatorMetricGroup.gauge(MetricNames.BUCKET_COUNT, () -> bucketCount);
-        coordinatorMetricGroup.gauge(MetricNames.TABLE_COUNT, () -> tableCount);
-        coordinatorMetricGroup.gauge(MetricNames.LAKE_TABLE_COUNT, () -> lakeTableCount);
-        coordinatorMetricGroup.gauge(MetricNames.PARTITION_COUNT, () -> partitionCount);
-        coordinatorMetricGroup.gauge(
+        eventManagerMetricGroup.gauge(MetricNames.OFFLINE_BUCKET_COUNT, () -> offlineBucketCount);
+        eventManagerMetricGroup.gauge(MetricNames.BUCKET_COUNT, () -> bucketCount);
+        eventManagerMetricGroup.gauge(MetricNames.TABLE_COUNT, () -> tableCount);
+        eventManagerMetricGroup.gauge(MetricNames.LAKE_TABLE_COUNT, () -> lakeTableCount);
+        eventManagerMetricGroup.gauge(MetricNames.PARTITION_COUNT, () -> partitionCount);
+        eventManagerMetricGroup.gauge(
                 MetricNames.REPLICAS_TO_DELETE_COUNT, () -> replicasToDeleteCount);
-        coordinatorMetricGroup.gauge(
+        eventManagerMetricGroup.gauge(
                 MetricNames.PENDING_LEADER_ACTIVATION_COUNT, () -> pendingLeaderActivationCount);
     }
 
@@ -212,6 +217,8 @@ public final class CoordinatorEventManager implements EventManager {
             thread.awaitShutdown();
         } catch (InterruptedException e) {
             LOG.error("Fail to close coordinator event thread.");
+        } finally {
+            eventManagerMetricGroup.close();
         }
     }
 
@@ -219,6 +226,9 @@ public final class CoordinatorEventManager implements EventManager {
         inLock(
                 putLock,
                 () -> {
+                    if (thread.isShutdownInitiated() && rejectPendingEvent(event)) {
+                        return;
+                    }
                     try {
                         QueuedEvent queuedEvent =
                                 new QueuedEvent(event, System.currentTimeMillis());
@@ -232,6 +242,7 @@ public final class CoordinatorEventManager implements EventManager {
                                 event,
                                 event.getClass());
                     } catch (InterruptedException e) {
+                        rejectPendingEvent(event);
                         LOG.error("Fail to put coordinator event {}.", event, e);
                     }
                 });
@@ -241,9 +252,24 @@ public final class CoordinatorEventManager implements EventManager {
         inLock(
                 putLock,
                 () -> {
-                    queue.clear();
+                    QueuedEvent pending;
+                    while ((pending = queue.poll()) != null) {
+                        rejectPendingEvent(pending.event);
+                    }
                     put(event);
                 });
+    }
+
+    private static boolean rejectPendingEvent(CoordinatorEvent event) {
+        if (event instanceof CoordinatorEventWithResult<?>) {
+            ((CoordinatorEventWithResult<?>) event)
+                    .getResultFuture()
+                    .completeExceptionally(
+                            new NotCoordinatorLeaderException(
+                                    "Coordinator could not process the pending event."));
+            return true;
+        }
+        return false;
     }
 
     private class CoordinatorEventThread extends ShutdownableThread {

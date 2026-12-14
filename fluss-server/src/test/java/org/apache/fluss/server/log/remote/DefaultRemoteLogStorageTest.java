@@ -19,10 +19,9 @@ package org.apache.fluss.server.log.remote;
 
 import org.apache.fluss.exception.RemoteStorageException;
 import org.apache.fluss.fs.FsPath;
-import org.apache.fluss.metadata.PhysicalTablePath;
-import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.remote.RemoteLogManifest;
 import org.apache.fluss.remote.RemoteLogSegment;
+import org.apache.fluss.server.log.LogSegment;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.log.remote.RemoteLogStorage.IndexType;
 import org.apache.fluss.shaded.guava32.com.google.common.io.Files;
@@ -30,12 +29,14 @@ import org.apache.fluss.utils.FlussPaths;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.io.InputStream;
 import java.nio.file.StandardCopyOption;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -96,7 +97,7 @@ class DefaultRemoteLogStorageTest extends RemoteLogTestBase {
         assertThat(remoteFiles).hasSize(4);
 
         remoteLogStorageManager.deleteLogSegmentFiles(
-                FlussPaths.remoteLogDir(conf), remoteLogSegment);
+                getRemoteLogTabletDir(logTablet), remoteLogSegment);
         remoteLogDir = getTestingRemoteLogSegmentDir(remoteLogSegment);
         assertThat(remoteLogDir.exists()).isFalse();
     }
@@ -117,7 +118,7 @@ class DefaultRemoteLogStorageTest extends RemoteLogTestBase {
         File tmpIndexFile = new File(tempDir, "tmp-index");
         try (InputStream inputStream =
                 remoteLogStorageManager.fetchIndex(
-                        FlussPaths.remoteLogDir(conf), remoteLogSegment, IndexType.OFFSET)) {
+                        getRemoteLogTabletDir(logTablet), remoteLogSegment, IndexType.OFFSET)) {
             java.nio.file.Files.copy(
                     inputStream, tmpIndexFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
         }
@@ -154,7 +155,7 @@ class DefaultRemoteLogStorageTest extends RemoteLogTestBase {
 
         FsPath remoteSnapshotDir =
                 remoteLogStorageManager.writeRemoteLogManifestSnapshot(
-                        FlussPaths.remoteLogDir(conf), manifestSnapshot);
+                        remoteLogTablet.getRemoteLogTabletDir(), manifestSnapshot);
         assertThat(remoteSnapshotDir).isNotNull();
         File snapshotFile = new File(remoteSnapshotDir.getPath());
         assertThat(snapshotFile.exists()).isTrue();
@@ -186,28 +187,67 @@ class DefaultRemoteLogStorageTest extends RemoteLogTestBase {
         File[] remoteFiles = remoteLogDir.listFiles();
         assertThat(remoteFiles).hasSize(4);
 
-        PhysicalTablePath physicalTablePath = logTablet.getPhysicalTablePath();
-        TableBucket tableBucket = logTablet.getTableBucket();
-        File remoteDirForBucket =
-                new File(
-                        FlussPaths.remoteLogTabletDir(
-                                        FlussPaths.remoteLogDir(conf),
-                                        physicalTablePath,
-                                        tableBucket)
-                                .toString());
+        FsPath tabletDir = getRemoteLogTabletDir(logTablet);
+        File remoteDirForBucket = new File(tabletDir.toString());
         assertThat(remoteDirForBucket.exists()).isTrue();
 
-        remoteLogStorageManager.deleteTableBucket(
-                FlussPaths.remoteLogDir(conf), physicalTablePath, tableBucket);
+        remoteLogStorageManager.deleteTableBucket(tabletDir);
         assertThat(remoteDirForBucket.exists()).isFalse();
         assertThatThrownBy(
                         () ->
                                 remoteLogStorageManager.fetchIndex(
-                                        FlussPaths.remoteLogDir(conf),
-                                        remoteLogSegment,
-                                        IndexType.OFFSET))
+                                        tabletDir, remoteLogSegment, IndexType.OFFSET))
                 .isInstanceOf(RemoteStorageException.class)
                 .hasMessageContaining("Failed to fetch index file type: OFFSET from path");
+    }
+
+    @Test
+    void testStorageUsesSuppliedTabletDirectory() throws Exception {
+        FsPath tabletDir = new FsPath(new File(tempDir, "custom/nested/dir/0").toString());
+        LogTablet logTablet = makeLogTabletAndAddSegments(false);
+        RemoteLogSegment segment = createRemoteLogSegmentList(logTablet).get(0);
+        LogSegment localSegment = logTablet.getSegments().get(0);
+        File localData = localSegment.getFileLogRecords().file();
+        File localIndex = localSegment.offsetIndex().file();
+        File localWriterSnapshot =
+                logTablet.writerStateManager().fetchSnapshot(segment.remoteLogEndOffset()).get();
+        remoteLogStorageManager.copyLogSegmentFiles(
+                tabletDir,
+                segment,
+                new LogSegmentFiles(
+                        localData.toPath(),
+                        localIndex.toPath(),
+                        localSegment.timeIndex().file().toPath(),
+                        localWriterSnapshot.toPath()));
+
+        FsPath segmentDir = new FsPath(tabletDir, segment.remoteLogSegmentId().toString());
+        assertThat(segmentDir.getFileSystem().exists(segmentDir)).isTrue();
+        try (InputStream data = remoteLogStorageManager.fetchLogData(tabletDir, segment);
+                InputStream index =
+                        remoteLogStorageManager.fetchIndex(tabletDir, segment, IndexType.OFFSET);
+                InputStream writerSnapshot =
+                        remoteLogStorageManager.fetchIndex(
+                                tabletDir, segment, IndexType.WRITER_ID_SNAPSHOT)) {
+            assertThat(data).hasBinaryContent(Files.toByteArray(localData));
+            assertThat(index).hasBinaryContent(Files.toByteArray(localIndex));
+            assertThat(writerSnapshot).hasBinaryContent(Files.toByteArray(localWriterSnapshot));
+        }
+
+        RemoteLogManifest manifest =
+                new RemoteLogManifest(
+                        segment.physicalTablePath(),
+                        segment.tableBucket(),
+                        Collections.singletonList(segment));
+        FsPath manifestFile =
+                remoteLogStorageManager.writeRemoteLogManifestSnapshot(tabletDir, manifest);
+        assertThat(manifestFile.getParent()).isEqualTo(new FsPath(tabletDir, "metadata"));
+        assertThat(remoteLogStorageManager.readRemoteLogManifestSnapshot(manifestFile))
+                .isEqualTo(manifest);
+
+        remoteLogStorageManager.deleteLogSegmentFiles(tabletDir, segment);
+        assertThat(segmentDir.getFileSystem().exists(segmentDir)).isFalse();
+        remoteLogStorageManager.deleteTableBucket(tabletDir);
+        assertThat(tabletDir.getFileSystem().exists(tabletDir)).isFalse();
     }
 
     private File getTestingRemoteLogSegmentDir(RemoteLogSegment remoteLogSegment) {

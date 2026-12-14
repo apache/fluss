@@ -20,6 +20,7 @@ package org.apache.fluss.trino;
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.Admin;
+import org.apache.fluss.client.table.BucketCalculator;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.ConfigOptions;
@@ -211,6 +212,72 @@ class FlussPrimaryKeyReadITCase {
                 .containsExactly(Arrays.asList(0, 1, "other tenant"));
         assertThat(rows("SELECT count(*), sum(id) FROM composite_state"))
                 .containsExactly(Arrays.asList(300L, 44850L));
+    }
+
+    @Test
+    void testDefaultPrimaryKeyBucketPruningAcrossKvFormats() throws Exception {
+        for (int formatVersion : new int[] {1, 2}) {
+            String name = "bucket_kv_format_" + formatVersion;
+            TablePath tablePath = path(name);
+            admin.createTable(
+                            tablePath,
+                            TableDescriptor.builder()
+                                    .schema(SCHEMA)
+                                    .distributedBy(8)
+                                    .property(ConfigOptions.TABLE_KV_FORMAT_VERSION, formatVersion)
+                                    .build(),
+                            false)
+                    .get(30, TimeUnit.SECONDS);
+            CLUSTER.waitUntilTableReady(
+                    admin.getTableInfo(tablePath).get(30, TimeUnit.SECONDS).getTableId());
+
+            try (Table table = connection.getTable(tablePath)) {
+                UpsertWriter writer = table.newUpsert().createWriter();
+                List<CompletableFuture<?>> writes = new ArrayList<>();
+                for (int id = 0; id < 64; id++) {
+                    writes.add(writer.upsert(row(id, "value-" + id)));
+                }
+                CompletableFuture.allOf(writes.toArray(new CompletableFuture[0]))
+                        .get(30, TimeUnit.SECONDS);
+            }
+            assertThat(runner.execute("SELECT count(*) FROM " + name).getOnlyValue())
+                    .isEqualTo(64L);
+
+            for (int id : new int[] {0, 1, 7, 17, 42, 63}) {
+                int before = gate.createdSources();
+
+                assertThat(rows("SELECT id, name FROM " + name + " WHERE id = " + id))
+                        .containsExactly(Arrays.asList(id, "value-" + id));
+                assertThat(gate.createdSources() - before).isEqualTo(1);
+            }
+
+            int before = gate.createdSources();
+
+            assertThat(rows("SELECT id FROM " + name + " WHERE id IN (7, 42)" + " ORDER BY id"))
+                    .containsExactly(Collections.singletonList(7), Collections.singletonList(42));
+            BucketCalculator calculator =
+                    BucketCalculator.forBucketKeyRow(
+                            admin.getTableInfo(tablePath).get(30, TimeUnit.SECONDS));
+            long expectedBuckets =
+                    Arrays.asList(7, 42).stream()
+                            .map(
+                                    id ->
+                                            calculator.getBucketId(
+                                                    calculator.encodeKey(GenericRow.of(id)), 8))
+                            .distinct()
+                            .count();
+            assertThat(gate.createdSources() - before).isEqualTo((int) expectedBuckets);
+
+            before = gate.createdSources();
+            assertThat(
+                            rows(
+                                    "SELECT id FROM "
+                                            + name
+                                            + " WHERE id = 17"
+                                            + " AND length(name) > 100"))
+                    .isEmpty();
+            assertThat(gate.createdSources() - before).isEqualTo(1);
+        }
     }
 
     @Test
@@ -548,6 +615,13 @@ class FlussPrimaryKeyReadITCase {
 
         assertThat(runner.execute("SELECT * FROM all_types ORDER BY id").getMaterializedRows())
                 .containsExactlyElementsOf(runner.execute(expected).getMaterializedRows());
+        assertThat(
+                        runner.execute("SELECT nested, mapping, items FROM all_types")
+                                .getMaterializedRows())
+                .containsExactlyElementsOf(
+                        runner.execute(
+                                        "VALUES (ROW(7, '世界'), MAP(ARRAY['k'], ARRAY[CAST(NULL AS INTEGER)]), ARRAY[1, NULL, 3])")
+                                .getMaterializedRows());
         GenericRow nulls = new GenericRow(schema.getColumns().size());
         nulls.setField(0, 2);
         upsert("all_types", nulls);

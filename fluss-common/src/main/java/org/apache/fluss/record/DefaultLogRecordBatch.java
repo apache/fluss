@@ -25,11 +25,8 @@ import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.row.ProjectedRow;
 import org.apache.fluss.row.arrow.ArrowReader;
 import org.apache.fluss.row.columnar.ColumnarRow;
-import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocator;
-import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.RowType;
-import org.apache.fluss.utils.ArrowUtils;
 import org.apache.fluss.utils.CloseableIterator;
 import org.apache.fluss.utils.IOUtils;
 import org.apache.fluss.utils.MurmurHashUtils;
@@ -87,6 +84,8 @@ import static org.apache.fluss.utils.Preconditions.checkArgument;
 @PublicEvolving
 public class DefaultLogRecordBatch implements LogRecordBatch {
     private static final Logger LOG = LoggerFactory.getLogger(DefaultLogRecordBatch.class);
+    private static final String ARROW_ROW_COUNT_MISMATCH =
+            "Arrow row count does not match log batch record count.";
 
     public static final byte APPEND_ONLY_FLAG_MASK = 0x01;
 
@@ -154,21 +153,24 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
     @Override
     public void ensureValid() {
         int sizeInBytes = sizeInBytes();
-        if (sizeInBytes < recordBatchHeaderSize(magic)) {
+        int headerSize = recordBatchHeaderSize(magic);
+        if (sizeInBytes < headerSize) {
             throw new CorruptMessageException(
                     "Record batch is corrupt (the size "
                             + sizeInBytes
                             + " is smaller than the minimum allowed overhead "
-                            + recordBatchHeaderSize(magic)
+                            + headerSize
                             + ")");
         }
 
-        if (!isValid()) {
+        long storedCrc = checksum();
+        long computedCrc = computeChecksum();
+        if (storedCrc != computedCrc) {
             throw new CorruptMessageException(
                     "Record batch is corrupt (stored crc = "
-                            + checksum()
+                            + storedCrc
                             + ", computed crc = "
-                            + computeChecksum()
+                            + computedCrc
                             + ")");
         }
     }
@@ -238,27 +240,29 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
     @Override
     public CloseableIterator<LogRecord> records(ReadContext context) {
         if (getRecordCount() == 0) {
+            checkArgument(
+                    recordsDataOffset() == sizeInBytes(),
+                    "Invalid payload length for a log batch with zero record count.");
             return CloseableIterator.emptyIterator();
         }
 
         int schemaId = schemaId();
         long timestamp = commitTimestamp();
         LogFormat logFormat = context.getLogFormat();
-        RowType rowType = context.getRowType(schemaId);
-        ProjectedRow outputProjection = context.getOutputProjectedRow(schemaId);
 
         switch (logFormat) {
             case ARROW:
-                return columnRecordIterator(
-                        rowType,
-                        outputProjection,
-                        context.getVectorSchemaRoot(schemaId),
-                        context.getBufferAllocator(),
-                        timestamp);
+                return columnRecordIterator(context.getArrowReadPlan(schemaId));
             case INDEXED:
-                return rowRecordIterator(rowType, outputProjection, timestamp);
+                return rowRecordIterator(
+                        context.getRowType(schemaId),
+                        context.getOutputProjectedRow(schemaId),
+                        timestamp);
             case COMPACTED:
-                return compactedRowRecordIterator(rowType, outputProjection, timestamp);
+                return compactedRowRecordIterator(
+                        context.getRowType(schemaId),
+                        context.getOutputProjectedRow(schemaId),
+                        timestamp);
             default:
                 throw new IllegalArgumentException("Unsupported log format: " + logFormat);
         }
@@ -289,6 +293,10 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
             ArrowBatchData arrowBatchData =
                     batchAccess.createArrowBatchData(baseLogOffset(), commitTimestamp(), schemaId);
             batchAccess = null;
+            if (arrowBatchData.getRecordCount() != getRecordCount()) {
+                arrowBatchData.close();
+                throw new IllegalArgumentException(ARROW_ROW_COUNT_MISMATCH);
+            }
             return arrowBatchData;
         } catch (Throwable t) {
             IOUtils.closeQuietly(batchAccess);
@@ -388,12 +396,7 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
         };
     }
 
-    private CloseableIterator<LogRecord> columnRecordIterator(
-            RowType rowType,
-            @Nullable ProjectedRow outputProjection,
-            VectorSchemaRoot root,
-            BufferAllocator allocator,
-            long timestamp) {
+    private CloseableIterator<LogRecord> columnRecordIterator(ArrowReadPlan plan) {
         boolean isAppendOnly = isAppendOnly();
         int recordsDataOffset = recordsDataOffset();
         if (isAppendOnly) {
@@ -401,15 +404,8 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
             // the start of the arrow data is the beginning of the batch records
             int arrowOffset = position + recordsDataOffset;
             int arrowLength = sizeInBytes() - recordsDataOffset;
-            ArrowReader reader =
-                    ArrowUtils.createArrowReader(
-                            segment, arrowOffset, arrowLength, root, allocator, rowType);
-            return new ArrowLogRecordIterator(root, reader, timestamp, outputProjection) {
-                @Override
-                protected ChangeType getChangeType(int rowId) {
-                    return ChangeType.APPEND_ONLY;
-                }
-            };
+            ArrowReader reader = plan.load(segment, arrowOffset, arrowLength);
+            return columnRecordIterator(plan, reader, null);
         } else {
             // with change type, decode the change type vector first,
             // the arrow data starts after the change type vector
@@ -418,36 +414,46 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
                     new ChangeTypeVector(segment, changeTypeOffset, getRecordCount());
             int arrowOffset = changeTypeOffset + changeTypeVector.sizeInBytes();
             int arrowLength = sizeInBytes() - recordsDataOffset - changeTypeVector.sizeInBytes();
-            ArrowReader reader =
-                    ArrowUtils.createArrowReader(
-                            segment, arrowOffset, arrowLength, root, allocator, rowType);
-            return new ArrowLogRecordIterator(root, reader, timestamp, outputProjection) {
-                @Override
-                protected ChangeType getChangeType(int rowId) {
-                    return changeTypeVector.getChangeType(rowId);
-                }
-            };
+            ArrowReader reader = plan.load(segment, arrowOffset, arrowLength);
+            return columnRecordIterator(plan, reader, changeTypeVector);
         }
     }
 
-    private boolean isAppendOnly() {
+    /** Creates an iterator from already loaded Arrow data and this batch's header. */
+    CloseableIterator<LogRecord> columnRecordIterator(
+            ArrowReadPlan plan, ArrowReader reader, @Nullable ChangeTypeVector changeTypes) {
+        if (reader.getRowCount() != getRecordCount()) {
+            plan.clear();
+            throw new IllegalArgumentException(ARROW_ROW_COUNT_MISMATCH);
+        }
+        return new ArrowLogRecordIterator(plan, reader, commitTimestamp(), plan.createOutputRow()) {
+            @Override
+            protected ChangeType getChangeType(int rowId) {
+                return changeTypes == null
+                        ? ChangeType.APPEND_ONLY
+                        : changeTypes.getChangeType(rowId);
+            }
+        };
+    }
+
+    boolean isAppendOnly() {
         return (attributes() & APPEND_ONLY_FLAG_MASK) > 0;
     }
 
     /** The basic implementation for Arrow log record iterator. */
     private abstract class ArrowLogRecordIterator extends LogRecordIterator {
-        private final VectorSchemaRoot root;
+        private final ArrowReadPlan plan;
         private final ArrowReader reader;
         private final long timestamp;
         private int rowId = 0;
         @Nullable private final ProjectedRow outputProjection;
 
         private ArrowLogRecordIterator(
-                VectorSchemaRoot root,
+                ArrowReadPlan plan,
                 ArrowReader reader,
                 long timestamp,
                 @Nullable ProjectedRow outputProjection) {
-            this.root = root;
+            this.plan = plan;
             this.reader = reader;
             this.timestamp = timestamp;
             this.outputProjection = outputProjection;
@@ -484,7 +490,7 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
         public void close() {
             // Clear old buffers before the next batch load to avoid temporary
             // duplication of buffers (old + new) during loadFieldBuffers.
-            root.clear();
+            plan.clear();
         }
     }
 

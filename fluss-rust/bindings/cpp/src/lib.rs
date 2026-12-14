@@ -19,7 +19,9 @@ mod lookup;
 mod types;
 mod write_callback;
 use lookup::{
-    PendingLookup, PendingPrefixLookup, delete_pending_lookup, delete_pending_prefix_lookup,
+    LookupCompletion, PendingLookup, PendingPrefixLookup, PrefixLookupCompletion,
+    delete_lookup_completion, delete_pending_lookup, delete_pending_prefix_lookup,
+    delete_prefix_lookup_completion,
 };
 use write_callback::ensure_callback_executor;
 
@@ -51,6 +53,10 @@ mod ffi {
     unsafe extern "C++" {
         include!("write_callback.hpp");
 
+        include!("commit_callback.hpp");
+        type CommitCallback;
+        fn complete(self: Pin<&mut CommitCallback>, result: &mut FfiConsumerOffsetsResult);
+
         type WriteCallback;
 
         #[cxx_name = "Complete"]
@@ -71,6 +77,7 @@ mod ffi {
         writer_dynamic_batch_size_enabled: bool,
         writer_dynamic_batch_size_min: i32,
         writer_bucket_no_key_assigner: String,
+        writer_dynamic_create_partition_enabled: bool,
         scanner_remote_log_prefetch_num: usize,
         remote_file_download_thread_num: usize,
         scanner_remote_log_read_concurrency: usize,
@@ -80,6 +87,7 @@ mod ffi {
         scanner_log_fetch_min_bytes: i32,
         scanner_log_fetch_wait_max_time_ms: i32,
         scanner_log_fetch_max_bytes_for_bucket: i32,
+        scanner_log_check_crc: bool,
         writer_batch_timeout_ms: i64,
         writer_enable_idempotence: bool,
         writer_max_inflight_requests_per_bucket: usize,
@@ -89,20 +97,61 @@ mod ffi {
         writer_retry_backoff_ms: u64,
         writer_retry_max_backoff_ms: u64,
         connect_timeout_ms: u64,
+        connection_max_idle_time_ms: u64,
         security_protocol: String,
         security_sasl_mechanism: String,
         security_sasl_username: String,
         security_sasl_password: String,
         lookup_queue_size: usize,
+        lookup_max_pending_operations: usize,
         lookup_max_batch_size: usize,
         lookup_batch_timeout_ms: u64,
         lookup_max_inflight_requests: usize,
         lookup_max_retries: i32,
+        lookup_retry_backoff_ms: u64,
+        lookup_retry_max_backoff_ms: u64,
     }
 
     struct FfiResult {
         error_code: i32,
         error_message: String,
+    }
+
+    struct FfiConsumerGroupOptions {
+        enabled: bool,
+        group_id: String,
+        timeout_ms: u64,
+        auto_commit_enabled: bool,
+        auto_commit_ms: u64,
+        auto_offset_reset: String,
+    }
+    struct FfiConsumerOffset {
+        table_id: i64,
+        bucket_id: i32,
+        has_partition: bool,
+        partition_id: i64,
+        has_offset: bool,
+        offset: i64,
+        has_metadata: bool,
+        metadata: String,
+        result: FfiResult,
+        unknown: bool,
+    }
+
+    struct FfiConsumerGroupResult {
+        group_id: String,
+        result: FfiResult,
+        unknown: bool,
+    }
+    struct FfiConsumerGroupsResult {
+        result: FfiResult,
+        groups: Vec<FfiConsumerGroupResult>,
+    }
+    struct FfiConsumerOffsetsResult {
+        result: FfiResult,
+        unknown: bool,
+        needs_recovery: bool,
+        offsets: Vec<FfiConsumerOffset>,
     }
 
     struct FfiTablePath {
@@ -256,6 +305,7 @@ mod ffi {
         bucket_id: i32,
         base_offset: i64,
         commit_timestamp: i64,
+        schema_id: i32,
     }
 
     struct FfiArrowRecordBatches {
@@ -431,6 +481,8 @@ mod ffi {
         type PrefixLookuper;
         type PendingLookup;
         type PendingPrefixLookup;
+        type LookupCompletion;
+        type PrefixLookupCompletion;
 
         // Opaque types for optimized FFI
         type ScanResultInner;
@@ -444,7 +496,7 @@ mod ffi {
         // Connection
         fn new_connection(config: &FfiConfig) -> FfiPtrResult;
         unsafe fn delete_connection(conn: *mut Connection);
-        fn get_admin(self: &Connection) -> FfiPtrResult;
+        fn get_admin(self: &Connection, request_timeout_ms: u64) -> FfiPtrResult;
         fn get_table(self: &Connection, table_path: &FfiTablePath) -> FfiPtrResult;
 
         // Admin
@@ -526,6 +578,7 @@ mod ffi {
             column_indices: Vec<usize>,
             predicate_nodes: Vec<FfiPredicateNode>,
             batch: bool,
+            group: FfiConsumerGroupOptions,
         ) -> FfiPtrResult;
         fn create_bucket_batch_scanner(
             self: &Table,
@@ -683,8 +736,8 @@ mod ffi {
         // configured buffer wait timeout, >= 0 caps the wait at that many ms
         // (0 = non-blocking), letting callers keep a submit within a fixed budget.
         fn append(self: &mut AppendWriter, row: &GenericRowInner, budget_ms: i64) -> FfiPtrResult;
-        // Partition (if partitioned) comes from the first row, so all rows must
-        // share one partition; rows are distributed across buckets by key.
+        // Rows are routed to their respective partitions and distributed across
+        // buckets by their bucket key when configured.
         fn append_arrow_batch(
             self: &mut AppendWriter,
             array_ptr: usize,
@@ -712,11 +765,20 @@ mod ffi {
         unsafe fn delete_lookuper(lookuper: *mut Lookuper);
         fn lookup(self: &Lookuper, pk_row: &GenericRowInner) -> Box<LookupResultInner>;
         fn lookup_async(self: &Lookuper, pk_row: &GenericRowInner) -> FfiPtrResult;
+        fn lookup_async_poll(
+            self: &Lookuper,
+            pk_row: &GenericRowInner,
+            request_id: u64,
+        ) -> FfiResult;
+        fn poll_lookup(self: &Lookuper, timeout_ms: i64) -> FfiPtrResult;
 
         // PendingLookup. A negative timeout_ms waits without limit.
         unsafe fn delete_pending_lookup(pending: *mut PendingLookup);
         fn lookup_wait(self: &mut PendingLookup, timeout_ms: i64) -> Box<LookupResultInner>;
         fn lookup_is_pending(self: &PendingLookup) -> bool;
+        unsafe fn delete_lookup_completion(completion: *mut LookupCompletion);
+        fn lookup_completion_request_id(self: &LookupCompletion) -> u64;
+        fn lookup_completion_take_result(self: &mut LookupCompletion) -> Box<LookupResultInner>;
 
         // LookupResultInner accessors
         fn lv_has_error(self: &LookupResultInner) -> bool;
@@ -779,6 +841,12 @@ mod ffi {
         ) -> Box<PrefixLookupResultInner>;
         fn prefix_lookup_async(self: &PrefixLookuper, prefix_row: &GenericRowInner)
         -> FfiPtrResult;
+        fn prefix_lookup_async_poll(
+            self: &PrefixLookuper,
+            prefix_row: &GenericRowInner,
+            request_id: u64,
+        ) -> FfiResult;
+        fn poll_prefix_lookup(self: &PrefixLookuper, timeout_ms: i64) -> FfiPtrResult;
 
         // PendingPrefixLookup. A negative timeout_ms waits without limit.
         unsafe fn delete_pending_prefix_lookup(pending: *mut PendingPrefixLookup);
@@ -787,6 +855,11 @@ mod ffi {
             timeout_ms: i64,
         ) -> Box<PrefixLookupResultInner>;
         fn prefix_lookup_is_pending(self: &PendingPrefixLookup) -> bool;
+        unsafe fn delete_prefix_lookup_completion(completion: *mut PrefixLookupCompletion);
+        fn prefix_lookup_completion_request_id(self: &PrefixLookupCompletion) -> u64;
+        fn prefix_lookup_completion_take_result(
+            self: &mut PrefixLookupCompletion,
+        ) -> Box<PrefixLookupResultInner>;
 
         // PrefixLookupResultInner accessors — like LookupResultInner but indexed
         // by record, since a prefix lookup returns zero-or-more rows.
@@ -840,6 +913,40 @@ mod ffi {
         ) -> Result<Box<ValueInner>>;
 
         // LogScanner
+        fn subscribe_from_committed(
+            self: &LogScanner,
+            buckets: Vec<FfiConsumerOffset>,
+        ) -> FfiResult;
+        fn list_consumer_group_offsets(self: &Admin, group_id: &str) -> FfiConsumerOffsetsResult;
+        fn alter_consumer_group_offsets(
+            self: &Admin,
+            group_id: &str,
+            offsets: Vec<FfiConsumerOffset>,
+        ) -> FfiConsumerOffsetsResult;
+        fn delete_consumer_group_offsets(
+            self: &Admin,
+            group_id: &str,
+            buckets: Vec<FfiConsumerOffset>,
+        ) -> FfiConsumerOffsetsResult;
+        fn list_consumer_groups(self: &Admin) -> FfiConsumerGroupsResult;
+        fn delete_consumer_groups(self: &Admin, groups: Vec<String>) -> FfiConsumerGroupsResult;
+        fn get_consumer_offsets(
+            self: &Admin,
+            group_id: &str,
+            buckets: Vec<FfiConsumerOffset>,
+        ) -> FfiConsumerOffsetsResult;
+        fn close_log_scanner(scanner: Box<LogScanner>) -> FfiResult;
+        fn begin_commit(
+            self: &LogScanner,
+            current: bool,
+            offsets: Vec<FfiConsumerOffset>,
+            callback: UniquePtr<CommitCallback>,
+        ) -> FfiResult;
+        fn commit_sync(
+            self: &LogScanner,
+            current: bool,
+            offsets: Vec<FfiConsumerOffset>,
+        ) -> FfiConsumerOffsetsResult;
         unsafe fn delete_log_scanner(scanner: *mut LogScanner);
         fn subscribe(self: &LogScanner, bucket_id: i32, start_offset: i64) -> FfiResult;
         fn subscribe_buckets(
@@ -1001,6 +1108,7 @@ mod ffi {
 
 pub struct Connection {
     inner: Arc<fcore::client::FlussConnection>,
+    lookup_max_pending_operations: usize,
 }
 
 pub struct Admin {
@@ -1013,6 +1121,7 @@ pub struct Table {
     table_info: fcore::metadata::TableInfo,
     table_path: fcore::metadata::TablePath,
     has_pk: bool,
+    lookup_max_pending_operations: usize,
 }
 
 pub struct AppendWriter {
@@ -1052,6 +1161,12 @@ pub struct UpsertWriter {
 pub struct Lookuper {
     inner: Arc<fcore::client::Lookuper>,
     table_info: Arc<TableInfo>,
+    completion_sender: tokio::sync::mpsc::UnboundedSender<LookupCompletion>,
+    completion_receiver: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<LookupCompletion>>,
+    completion_permits: Arc<tokio::sync::Semaphore>,
+    completion_capacity: usize,
+    completion_idle: tokio::sync::Notify,
+    async_tasks: Mutex<tokio::task::JoinSet<()>>,
 }
 
 pub struct PrefixLookuper {
@@ -1059,6 +1174,13 @@ pub struct PrefixLookuper {
     table_info: Arc<TableInfo>,
     /// Full-schema indices of the lookup columns, used to compact the input row.
     lookup_column_indices: Vec<usize>,
+    completion_sender: tokio::sync::mpsc::UnboundedSender<PrefixLookupCompletion>,
+    completion_receiver:
+        tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<PrefixLookupCompletion>>,
+    completion_permits: Arc<tokio::sync::Semaphore>,
+    completion_capacity: usize,
+    completion_idle: tokio::sync::Notify,
+    async_tasks: Mutex<tokio::task::JoinSet<()>>,
 }
 
 // C++ callers may share one lookuper across threads.
@@ -1073,6 +1195,7 @@ const _: () = {
 /// detects client-side errors as failures. The value -2 is outside the server API error
 /// code range (-1 .. 57+), so it will never collide with current or future API codes.
 const CLIENT_ERROR_CODE: i32 = -2;
+const QUEUE_FULL_ERROR_CODE: i32 = -3;
 
 fn ok_result() -> ffi::FfiResult {
     ffi::FfiResult {
@@ -1102,6 +1225,13 @@ fn err_from_core_error(e: &Error) -> ffi::FfiResult {
             err_result(CoreFlussError::NetworkException.code(), e.to_string())
         }
         _ => client_err(e.to_string()),
+    }
+}
+
+fn to_ffi_result(result: Result<(), fluss::error::Error>) -> ffi::FfiResult {
+    match result {
+        Ok(()) => ok_result(),
+        Err(e) => err_from_core_error(&e),
     }
 }
 
@@ -1191,6 +1321,7 @@ fn new_connection(config: &ffi::FfiConfig) -> ffi::FfiPtrResult {
         writer_dynamic_batch_size_min: config.writer_dynamic_batch_size_min,
         writer_batch_timeout_ms: config.writer_batch_timeout_ms,
         writer_bucket_no_key_assigner: assigner_type,
+        writer_dynamic_create_partition_enabled: config.writer_dynamic_create_partition_enabled,
         scanner_remote_log_prefetch_num: config.scanner_remote_log_prefetch_num,
         remote_file_download_thread_num: config.remote_file_download_thread_num,
         scanner_remote_log_read_concurrency: config.scanner_remote_log_read_concurrency,
@@ -1201,6 +1332,7 @@ fn new_connection(config: &ffi::FfiConfig) -> ffi::FfiPtrResult {
         scanner_log_fetch_min_bytes: config.scanner_log_fetch_min_bytes,
         scanner_log_fetch_wait_max_time_ms: config.scanner_log_fetch_wait_max_time_ms,
         scanner_log_fetch_max_bytes_for_bucket: config.scanner_log_fetch_max_bytes_for_bucket,
+        scanner_log_check_crc: config.scanner_log_check_crc,
         writer_enable_idempotence: config.writer_enable_idempotence,
         writer_max_inflight_requests_per_bucket: config.writer_max_inflight_requests_per_bucket,
         writer_buffer_memory_size: config.writer_buffer_memory_size,
@@ -1209,22 +1341,29 @@ fn new_connection(config: &ffi::FfiConfig) -> ffi::FfiPtrResult {
         writer_retry_backoff_ms: config.writer_retry_backoff_ms,
         writer_retry_max_backoff_ms: config.writer_retry_max_backoff_ms,
         connect_timeout_ms: config.connect_timeout_ms,
+        connection_max_idle_time_ms: config.connection_max_idle_time_ms,
         security_protocol: config.security_protocol.to_string(),
         security_sasl_mechanism: config.security_sasl_mechanism.to_string(),
         security_sasl_username: config.security_sasl_username.to_string(),
         security_sasl_password: config.security_sasl_password.to_string(),
+        security_sasl_authorization_id: None,
         lookup_queue_size: config.lookup_queue_size,
         lookup_max_batch_size: config.lookup_max_batch_size,
         lookup_batch_timeout_ms: config.lookup_batch_timeout_ms,
         lookup_max_inflight_requests: config.lookup_max_inflight_requests,
         lookup_max_retries: config.lookup_max_retries,
+        lookup_retry_backoff_ms: config.lookup_retry_backoff_ms,
+        lookup_retry_max_backoff_ms: config.lookup_retry_max_backoff_ms,
     };
 
     let conn = RUNTIME.block_on(async { fcore::client::FlussConnection::new(config_core).await });
 
     match conn {
         Ok(c) => {
-            let ptr = Box::into_raw(Box::new(Connection { inner: Arc::new(c) }));
+            let ptr = Box::into_raw(Box::new(Connection {
+                inner: Arc::new(c),
+                lookup_max_pending_operations: config.lookup_max_pending_operations,
+            }));
             ok_ptr(ptr as usize)
         }
         Err(e) => err_ptr_from_core(&e),
@@ -1240,8 +1379,15 @@ unsafe fn delete_connection(conn: *mut Connection) {
 }
 
 impl Connection {
-    fn get_admin(&self) -> ffi::FfiPtrResult {
-        let admin_result = self.inner.get_admin();
+    fn get_admin(&self, request_timeout_ms: u64) -> ffi::FfiPtrResult {
+        let admin_result = if request_timeout_ms == 0 {
+            self.inner.get_admin()
+        } else {
+            self.inner
+                .get_admin_with_request_timeout(std::time::Duration::from_millis(
+                    request_timeout_ms,
+                ))
+        };
 
         match admin_result {
             Ok(admin) => {
@@ -1268,6 +1414,7 @@ impl Connection {
                     table_info: t.get_table_info().clone(),
                     table_path: t.table_path().clone(),
                     has_pk: t.has_primary_key(),
+                    lookup_max_pending_operations: self.lookup_max_pending_operations,
                 }));
                 ok_ptr(ptr as usize)
             }
@@ -1998,10 +2145,22 @@ impl Table {
         column_indices: Vec<usize>,
         predicate_nodes: Vec<ffi::FfiPredicateNode>,
         batch: bool,
+        group: ffi::FfiConsumerGroupOptions,
     ) -> ffi::FfiPtrResult {
         RUNTIME.block_on(async {
             let fluss_table = self.fluss_table();
             let scan = fluss_table.new_scan();
+            let scan = if group.enabled {
+                match group
+                    .core_options()
+                    .and_then(|options| scan.with_consumer_group(options))
+                {
+                    Ok(scan) => scan,
+                    Err(error) => return err_ptr_from_core(&error),
+                }
+            } else {
+                scan
+            };
             let scan =
                 match predicate_from_ffi_nodes(&predicate_nodes, self.table_info.get_row_type()) {
                     Ok(Some(predicate)) => match scan.filter(predicate) {
@@ -2169,10 +2328,23 @@ impl Table {
             Ok(l) => l,
             Err(e) => return err_ptr_from_core(&e),
         };
+        let completion_capacity = self.lookup_max_pending_operations;
+        if completion_capacity == 0 {
+            return client_err_ptr(
+                "lookup_max_pending_operations must be greater than zero".to_string(),
+            );
+        }
+        let (completion_sender, completion_receiver) = tokio::sync::mpsc::unbounded_channel();
 
         let ptr = Box::into_raw(Box::new(Lookuper {
             inner: Arc::new(lookuper),
             table_info: Arc::new(self.table_info.clone()),
+            completion_sender,
+            completion_receiver: tokio::sync::Mutex::new(completion_receiver),
+            completion_permits: Arc::new(tokio::sync::Semaphore::new(completion_capacity)),
+            completion_capacity,
+            completion_idle: tokio::sync::Notify::new(),
+            async_tasks: Mutex::new(tokio::task::JoinSet::new()),
         }));
         ok_ptr(ptr as usize)
     }
@@ -2200,11 +2372,24 @@ impl Table {
             Ok(l) => l,
             Err(e) => return err_ptr_from_core(&e),
         };
+        let completion_capacity = self.lookup_max_pending_operations;
+        if completion_capacity == 0 {
+            return client_err_ptr(
+                "lookup_max_pending_operations must be greater than zero".to_string(),
+            );
+        }
+        let (completion_sender, completion_receiver) = tokio::sync::mpsc::unbounded_channel();
 
         let ptr = Box::into_raw(Box::new(PrefixLookuper {
             inner: Arc::new(lookuper),
             table_info: Arc::new(self.table_info.clone()),
             lookup_column_indices,
+            completion_sender,
+            completion_receiver: tokio::sync::Mutex::new(completion_receiver),
+            completion_permits: Arc::new(tokio::sync::Semaphore::new(completion_capacity)),
+            completion_capacity,
+            completion_idle: tokio::sync::Notify::new(),
+            async_tasks: Mutex::new(tokio::task::JoinSet::new()),
         }));
         ok_ptr(ptr as usize)
     }
@@ -2406,6 +2591,15 @@ unsafe fn delete_prefix_lookuper(lookuper: *mut PrefixLookuper) {
             drop(Box::from_raw(lookuper));
         }
     }
+}
+
+fn close_log_scanner(scanner: Box<LogScanner>) -> ffi::FfiResult {
+    to_ffi_result(RUNTIME.block_on(async {
+        match scanner.scanner {
+            ScannerKind::Record(s) => s.close().await,
+            ScannerKind::Batch(s) => s.close().await,
+        }
+    }))
 }
 
 // LogScanner implementation
@@ -4539,3 +4733,5 @@ fn structurally_compatible(a: &fcore::metadata::DataType, b: &fcore::metadata::D
         _ => false,
     }
 }
+
+mod consumer_offsets;

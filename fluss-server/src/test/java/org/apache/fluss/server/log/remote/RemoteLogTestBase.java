@@ -20,6 +20,7 @@ package org.apache.fluss.server.log.remote;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
+import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.remote.RemoteLogSegment;
@@ -127,7 +128,7 @@ public class RemoteLogTestBase extends ReplicaTestBase {
                         .build();
 
         remoteLogStorage.copyLogSegmentFiles(
-                FlussPaths.remoteLogDir(conf), remoteLogSegment, logSegmentFiles);
+                getRemoteLogTabletDir(logTablet), remoteLogSegment, logSegmentFiles);
         return remoteLogSegment;
     }
 
@@ -135,7 +136,14 @@ public class RemoteLogTestBase extends ReplicaTestBase {
         return new RemoteLogTablet(
                 logTablet.getPhysicalTablePath(),
                 logTablet.getTableBucket(),
-                FlussPaths.remoteLogDir(conf));
+                getRemoteLogTabletDir(logTablet));
+    }
+
+    protected FsPath getRemoteLogTabletDir(LogTablet logTablet) {
+        return FlussPaths.remoteLogTabletDir(
+                FlussPaths.remoteLogDir(conf),
+                logTablet.getPhysicalTablePath(),
+                logTablet.getTableBucket());
     }
 
     protected List<RemoteLogSegment> createRemoteLogSegmentList(LogTablet logTablet) {

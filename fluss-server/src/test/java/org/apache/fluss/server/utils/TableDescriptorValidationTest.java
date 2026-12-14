@@ -27,12 +27,15 @@ import org.apache.fluss.metadata.AggFunction;
 import org.apache.fluss.metadata.AggFunctionType;
 import org.apache.fluss.metadata.AggFunctions;
 import org.apache.fluss.metadata.DataLakeFormat;
+import org.apache.fluss.metadata.KvFormat;
+import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.MergeEngineType;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.TestData;
+import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
@@ -41,18 +44,281 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.stream.Stream;
 
 import static org.apache.fluss.config.ConfigOptions.KV_FORMAT_VERSION_2;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link TableDescriptorValidation}. */
 class TableDescriptorValidationTest {
+
+    @Test
+    void testKvKeyLayoutIsInternalAndFixed() {
+        String key = ConfigOptions.TABLE_KV_KEY_LAYOUT.key();
+        assertThat(plainTableInfo().getTableConfig().getKvKeyLayout()).isEqualTo(KvKeyLayout.PLAIN);
+        assertThatCode(() -> validate(pkTableWithProperty(key, "PLAIN"), null))
+                .doesNotThrowAnyException();
+        assertThatCode(() -> validate(pkTableWithProperty(key, "NAMESPACED"), null))
+                .doesNotThrowAnyException();
+        assertThatThrownBy(() -> validate(pkTableWithProperty(key, "invalid"), null))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining(key);
+        assertThatThrownBy(
+                        () ->
+                                TableDescriptorValidation.validateAlterTableProperties(
+                                        plainTableInfo(), Collections.singleton(key)))
+                .isInstanceOf(InvalidAlterTableException.class)
+                .hasMessageContaining(key);
+    }
+
+    @Test
+    void testRejectIndexDeclarations() {
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column("value", DataTypes.STRING())
+                                        .primaryKey("id")
+                                        .index("idx_value", "value")
+                                        .build())
+                        .build();
+        assertThatThrownBy(() -> validate(descriptor, null))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessage("Creating tables with indexes is not supported yet.");
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, -1, 4})
+    void testRejectInvalidMinInSyncReplicas(int minInSyncReplicas) {
+        TableDescriptor tableDescriptor =
+                logTableWithProperty(
+                                ConfigOptions.TABLE_MIN_IN_SYNC_REPLICAS.key(),
+                                String.valueOf(minInSyncReplicas))
+                        .withReplicationFactor(3);
+
+        assertThatThrownBy(() -> validate(tableDescriptor, null))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining(ConfigOptions.TABLE_MIN_IN_SYNC_REPLICAS.key())
+                .hasMessageContaining(ConfigOptions.TABLE_REPLICATION_FACTOR.key());
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1, 3})
+    void testMinInSyncReplicasBounds(int minInSyncReplicas) {
+        TableDescriptor tableDescriptor =
+                logTableWithProperty(
+                                ConfigOptions.TABLE_MIN_IN_SYNC_REPLICAS.key(),
+                                String.valueOf(minInSyncReplicas))
+                        .withReplicationFactor(3);
+
+        assertThatCode(() -> validate(tableDescriptor, null)).doesNotThrowAnyException();
+    }
+
+    @ParameterizedTest
+    @MethodSource("variantStorageFormats")
+    void testVariantStorageFormatOnCreation(
+            DataType payloadType, LogFormat logFormat, KvFormat kvFormat, boolean primaryKeyTable) {
+        TableDescriptor descriptor =
+                variantTable(payloadType, logFormat, kvFormat, primaryKeyTable);
+        if (logFormat != LogFormat.COMPACTED && logFormat != LogFormat.ARROW) {
+            assertThatThrownBy(() -> validate(descriptor, null))
+                    .isInstanceOf(InvalidTableException.class)
+                    .hasMessageContaining("VARIANT")
+                    .hasMessageContaining(ConfigOptions.TABLE_LOG_FORMAT.key());
+        } else if (primaryKeyTable && kvFormat != KvFormat.COMPACTED) {
+            assertThatThrownBy(() -> validate(descriptor, null))
+                    .isInstanceOf(InvalidTableException.class)
+                    .hasMessageContaining("VARIANT")
+                    .hasMessageContaining(ConfigOptions.TABLE_KV_FORMAT.key());
+        } else {
+            assertThatCode(() -> validate(descriptor, null)).doesNotThrowAnyException();
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("variantStorageFormats")
+    void testVariantStorageFormatOnSchemaAlteration(
+            DataType payloadType, LogFormat logFormat, KvFormat kvFormat, boolean primaryKeyTable) {
+        TableInfo table =
+                TableInfo.of(
+                        TablePath.of("db", "variants"),
+                        1L,
+                        1,
+                        variantTable(DataTypes.STRING(), logFormat, kvFormat, primaryKeyTable),
+                        null,
+                        1L,
+                        1L);
+        Schema newSchema =
+                variantTable(payloadType, logFormat, kvFormat, primaryKeyTable).getSchema();
+        if (logFormat != LogFormat.COMPACTED && logFormat != LogFormat.ARROW) {
+            assertThatThrownBy(
+                            () ->
+                                    TableDescriptorValidation.validateAlterTableSchema(
+                                            table, newSchema))
+                    .isInstanceOf(InvalidTableException.class)
+                    .hasMessageContaining("VARIANT")
+                    .hasMessageContaining(ConfigOptions.TABLE_LOG_FORMAT.key());
+        } else if (primaryKeyTable && kvFormat != KvFormat.COMPACTED) {
+            assertThatThrownBy(
+                            () ->
+                                    TableDescriptorValidation.validateAlterTableSchema(
+                                            table, newSchema))
+                    .isInstanceOf(InvalidTableException.class)
+                    .hasMessageContaining("VARIANT")
+                    .hasMessageContaining(ConfigOptions.TABLE_KV_FORMAT.key());
+        } else {
+            assertThatCode(
+                            () ->
+                                    TableDescriptorValidation.validateAlterTableSchema(
+                                            table, newSchema))
+                    .doesNotThrowAnyException();
+        }
+    }
+
+    @Test
+    void testVariantDefaultLogFormat() {
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(Schema.newBuilder().column("payload", DataTypes.VARIANT()).build())
+                        .distributedBy(1)
+                        .build()
+                        .withReplicationFactor(1);
+        assertThatCode(() -> validate(descriptor, null)).doesNotThrowAnyException();
+    }
+
+    private static Stream<Arguments> variantStorageFormats() {
+        List<DataType> types =
+                Arrays.asList(
+                        DataTypes.VARIANT(),
+                        DataTypes.ROW(DataTypes.VARIANT()),
+                        DataTypes.ARRAY(DataTypes.VARIANT()),
+                        DataTypes.MAP(DataTypes.VARIANT(), DataTypes.STRING()),
+                        DataTypes.MAP(DataTypes.STRING(), DataTypes.VARIANT()),
+                        DataTypes.ARRAY(
+                                DataTypes.ROW(
+                                        DataTypes.MAP(DataTypes.STRING(), DataTypes.VARIANT()))));
+        List<Arguments> cases = new ArrayList<>();
+        for (DataType type : types) {
+            for (LogFormat log : LogFormat.values()) {
+                for (KvFormat kv : KvFormat.values()) {
+                    cases.add(Arguments.of(type, log, kv, false));
+                    cases.add(Arguments.of(type, log, kv, true));
+                }
+            }
+        }
+        return cases.stream();
+    }
+
+    private static TableDescriptor variantTable(
+            DataType payloadType, LogFormat logFormat, KvFormat kvFormat, boolean primaryKeyTable) {
+        Schema.Builder schema =
+                Schema.newBuilder().column("id", DataTypes.INT()).column("payload", payloadType);
+        if (primaryKeyTable) {
+            schema.primaryKey("id");
+        }
+        return TableDescriptor.builder()
+                .schema(schema.build())
+                .distributedBy(1, "id")
+                .logFormat(logFormat)
+                .kvFormat(kvFormat)
+                .build()
+                .withReplicationFactor(1);
+    }
+
+    @Test
+    void testVariantPrimaryKeyRejected() {
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column("payload", DataTypes.VARIANT())
+                                        .primaryKey("id", "payload")
+                                        .build())
+                        .distributedBy(1, "id")
+                        .build()
+                        .withReplicationFactor(1);
+        assertThatThrownBy(
+                        () ->
+                                TableDescriptorValidation.validateTableDescriptor(
+                                        descriptor, 100, null))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining(
+                        "Primary key column 'payload' has unsupported data type VARIANT");
+    }
+
+    @Test
+    void testVariantBucketKeyRejected() {
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(Schema.newBuilder().column("payload", DataTypes.VARIANT()).build())
+                        .distributedBy(1, "payload")
+                        .build()
+                        .withReplicationFactor(1);
+        assertThatThrownBy(
+                        () ->
+                                TableDescriptorValidation.validateTableDescriptor(
+                                        descriptor, 100, null))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining(
+                        "Bucket key column 'payload' has unsupported data type VARIANT");
+    }
+
+    @Test
+    void testVariantPartitionKeyRejected() {
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column("payload", DataTypes.VARIANT())
+                                        .build())
+                        .distributedBy(1, "id")
+                        .partitionedBy("payload")
+                        .logFormat(LogFormat.COMPACTED)
+                        .build()
+                        .withReplicationFactor(1);
+        assertThatThrownBy(
+                        () ->
+                                TableDescriptorValidation.validateTableDescriptor(
+                                        descriptor, 100, null))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("partition key 'payload' with data type VARIANT");
+    }
+
+    @Test
+    void testRejectMalformedMinInSyncReplicas() {
+        TableDescriptor tableDescriptor =
+                logTableWithProperty(ConfigOptions.TABLE_MIN_IN_SYNC_REPLICAS.key(), "invalid")
+                        .withReplicationFactor(3);
+
+        assertThatThrownBy(() -> validate(tableDescriptor, null))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining(ConfigOptions.TABLE_MIN_IN_SYNC_REPLICAS.key());
+    }
+
+    @Test
+    void testMinInSyncReplicasCannotBeAltered() {
+        assertThatThrownBy(
+                        () ->
+                                TableDescriptorValidation.validateAlterTableProperties(
+                                        plainTableInfo(),
+                                        Collections.singleton(
+                                                ConfigOptions.TABLE_MIN_IN_SYNC_REPLICAS.key())))
+                .isInstanceOf(InvalidAlterTableException.class)
+                .hasMessageContaining(ConfigOptions.TABLE_MIN_IN_SYNC_REPLICAS.key());
+    }
 
     @Test
     void testSkipUnchangedUpsertsWithDefaultMergeBehavior() {
@@ -265,6 +531,42 @@ class TableDescriptorValidationTest {
     }
 
     @Test
+    void testLakeBranchValidation() {
+        TableDescriptor descriptor =
+                tableDescriptorWithLakeName(ConfigOptions.TABLE_DATALAKE_BRANCH, "rt");
+        validate(descriptor, DataLakeFormat.PAIMON);
+        for (DataLakeFormat format :
+                new DataLakeFormat[] {
+                    DataLakeFormat.ICEBERG, DataLakeFormat.LANCE, DataLakeFormat.HUDI
+                }) {
+            assertThatThrownBy(() -> validate(descriptor, format))
+                    .isInstanceOf(InvalidConfigException.class)
+                    .hasMessageContaining("only supported for Paimon");
+        }
+        assertThatThrownBy(
+                        () ->
+                                validate(
+                                        tableDescriptorWithLakeName(
+                                                ConfigOptions.TABLE_DATALAKE_BRANCH, " "),
+                                        DataLakeFormat.PAIMON))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining("must not be empty");
+    }
+
+    @Test
+    void testCustomLakePathRejectedForUnsupportedFormat() {
+        assertThatThrownBy(
+                        () ->
+                                validate(
+                                        tableDescriptorWithLakeName(
+                                                ConfigOptions.TABLE_DATALAKE_DATABASE_NAME,
+                                                "lance_db"),
+                                        DataLakeFormat.LANCE))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining("only supported for Paimon and Iceberg");
+    }
+
+    @Test
     void testKvFormatVersionStillRejectsValuesAboveVersionTwo() {
         TableDescriptor descriptor =
                 pkTableWithProperty(
@@ -341,6 +643,44 @@ class TableDescriptorValidationTest {
     }
 
     @Test
+    void testKvValueEncodingIsInternalAndFixed() {
+        TableDescriptor descriptor =
+                pkTableWithProperty(ConfigOptions.TABLE_KV_VALUE_ENCODING.key(), "KEY_EXCLUDED");
+        assertThatCode(() -> validate(descriptor, null)).doesNotThrowAnyException();
+        assertThatThrownBy(
+                        () ->
+                                TableDescriptorValidation.validateAlterTableProperties(
+                                        plainTableInfo(),
+                                        Collections.singleton(
+                                                ConfigOptions.TABLE_KV_VALUE_ENCODING.key())))
+                .isInstanceOf(InvalidAlterTableException.class)
+                .hasMessageContaining(ConfigOptions.TABLE_KV_VALUE_ENCODING.key());
+    }
+
+    @Test
+    void testKeyExcludedRequiresNonLakeCompactedPrimaryKeyTable() {
+        TableDescriptor noPrimaryKey =
+                logTableWithProperty(ConfigOptions.TABLE_KV_VALUE_ENCODING.key(), "KEY_EXCLUDED");
+        TableDescriptor indexed =
+                pkTableWithProperties(
+                        ConfigOptions.TABLE_KV_VALUE_ENCODING.key(),
+                        "KEY_EXCLUDED",
+                        ConfigOptions.TABLE_KV_FORMAT.key(),
+                        "INDEXED");
+        TableDescriptor lake =
+                pkTableWithProperties(
+                        ConfigOptions.TABLE_KV_VALUE_ENCODING.key(),
+                        "KEY_EXCLUDED",
+                        ConfigOptions.TABLE_DATALAKE_FORMAT.key(),
+                        "PAIMON");
+        for (TableDescriptor descriptor : Arrays.asList(noPrimaryKey, indexed, lake)) {
+            assertThatThrownBy(() -> validate(descriptor, null))
+                    .isInstanceOf(InvalidConfigException.class)
+                    .hasMessageContaining("KEY_EXCLUDED requires");
+        }
+    }
+
+    @Test
     void testAlterHistoricalLookupMode() {
         TableInfo currentTable =
                 TableInfo.of(
@@ -400,16 +740,15 @@ class TableDescriptorValidationTest {
         assertThatCode(() -> validate(tableDescriptor, DataLakeFormat.PAIMON))
                 .doesNotThrowAnyException();
 
-        // custom lake paths are not supported for Iceberg
-        assertThatThrownBy(
+        // custom lake paths are now supported for Iceberg
+        assertThatCode(
                         () ->
                                 validate(
                                         tableDescriptorWithLakeName(
                                                 ConfigOptions.TABLE_DATALAKE_TABLE_NAME,
                                                 "lake_table"),
                                         DataLakeFormat.ICEBERG))
-                .isInstanceOf(InvalidConfigException.class)
-                .hasMessageContaining("Custom lake table path is only supported for Paimon");
+                .doesNotThrowAnyException();
     }
 
     @Test

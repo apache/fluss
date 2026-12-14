@@ -21,8 +21,10 @@ import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.LookupLimitExceededException;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.utils.ExponentialBackoff;
 import org.apache.fluss.utils.concurrent.ExecutorThreadFactory;
 
 import org.slf4j.Logger;
@@ -37,6 +39,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+
+import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /**
  * A client that lookups value of keys from server.
@@ -64,6 +68,7 @@ public class LookupClient {
     private final LookupSender lookupSender;
 
     public LookupClient(Configuration conf, MetadataUpdater metadataUpdater) {
+        ExponentialBackoff retryBackoff = createRetryBackoff(conf);
         this.lookupQueue = new LookupQueue(conf);
         this.lookupSenderThreadPool = createThreadPool();
         short acks = configureAcks(conf);
@@ -73,9 +78,24 @@ public class LookupClient {
                         lookupQueue,
                         conf.getInt(ConfigOptions.CLIENT_LOOKUP_MAX_INFLIGHT_SIZE),
                         conf.getInt(ConfigOptions.CLIENT_LOOKUP_MAX_RETRIES),
+                        retryBackoff,
                         acks,
                         (int) conf.get(ConfigOptions.CLIENT_REQUEST_TIMEOUT).toMillis());
         lookupSenderThreadPool.submit(lookupSender);
+    }
+
+    private static ExponentialBackoff createRetryBackoff(Configuration conf) {
+        Duration initial = conf.get(ConfigOptions.CLIENT_LOOKUP_RETRY_BACKOFF);
+        Duration maximum = conf.get(ConfigOptions.CLIENT_LOOKUP_RETRY_BACKOFF_MAX);
+        checkArgument(
+                !initial.isNegative()
+                        && initial.compareTo(maximum) <= 0
+                        && maximum.compareTo(Duration.ofMillis(Integer.MAX_VALUE)) <= 0,
+                "%s and %s must satisfy 0ms <= initial <= maximum <= %sms.",
+                ConfigOptions.CLIENT_LOOKUP_RETRY_BACKOFF.key(),
+                ConfigOptions.CLIENT_LOOKUP_RETRY_BACKOFF_MAX.key(),
+                Integer.MAX_VALUE);
+        return new ExponentialBackoff(initial.toMillis(), 2, maximum.toMillis(), 0.2);
     }
 
     private short configureAcks(Configuration conf) {
@@ -101,11 +121,13 @@ public class LookupClient {
      *
      * @param tablePath path of the table to look up
      * @param tableBucket bucket to look up
-     * @param keyBytes serialized key to look up
+     * @param keyBytes the final KV storage key for a non-partitioned table or active partition, or
+     *     the original partition primary key for historical lookup, which keeps its existing
+     *     partition-name adaptation
      * @param insertIfNotExists whether to insert the key when it does not exist
-     * @param originalPartitionName null for a regular lookup against an active Fluss partition; the
-     *     original partition name for a historical lookup against a partition whose Fluss data has
-     *     expired and is looked up from lake storage
+     * @param originalPartitionName null for a regular lookup against a non-partitioned table or
+     *     active Fluss partition; the original partition name for a historical lookup against a
+     *     partition whose Fluss data has expired and is looked up from lake storage
      * @return a future containing the serialized value, or null if the key does not exist
      */
     public CompletableFuture<byte[]> lookup(
@@ -127,10 +149,27 @@ public class LookupClient {
         return lookup.future();
     }
 
+    /** Queries the supplied final physical prefix without a candidate limit or byte adaptation. */
     public CompletableFuture<List<byte[]>> prefixLookup(
             TablePath tablePath, TableBucket tableBucket, byte[] keyBytes, int bucketCount) {
+        return prefixLookup(tablePath, tableBucket, keyBytes, bucketCount, 0);
+    }
+
+    /**
+     * Looks up a prefix with a per-prefix candidate limit, or 0 for an unbounded lookup.
+     *
+     * <p>If any prefix in the same bucket batch exceeds {@code maxCandidates}, every lookup in that
+     * batch completes exceptionally with {@link LookupLimitExceededException}. The failed batch
+     * returns no partial results. Lookups in other buckets are handled independently.
+     */
+    public CompletableFuture<List<byte[]>> prefixLookup(
+            TablePath tablePath,
+            TableBucket tableBucket,
+            byte[] keyBytes,
+            int bucketCount,
+            int maxCandidates) {
         PrefixLookupQuery prefixLookup =
-                new PrefixLookupQuery(tablePath, tableBucket, keyBytes, bucketCount);
+                new PrefixLookupQuery(tablePath, tableBucket, keyBytes, bucketCount, maxCandidates);
         lookupQueue.appendLookup(prefixLookup);
         return prefixLookup.future();
     }

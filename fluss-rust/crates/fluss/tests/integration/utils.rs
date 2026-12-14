@@ -53,6 +53,11 @@ static SHARED_CLUSTER: LazyLock<FlussTestingCluster> = LazyLock::new(|| {
                 .expect("Failed to canonicalize remote data directory path");
 
             let mut cluster_conf = HashMap::new();
+            // The offset system table defaults to three replicas; this cluster has one tablet.
+            cluster_conf.insert(
+                "server.consumer-offsets.table.replication-factor".to_string(),
+                "1".to_string(),
+            );
             cluster_conf.insert("log.segment.file-size".to_string(), "120b".to_string());
             cluster_conf.insert(
                 "remote.log.task-interval-duration".to_string(),
@@ -88,6 +93,10 @@ static SHARED_CLUSTER: LazyLock<FlussTestingCluster> = LazyLock::new(|| {
 /// Returns an `Arc` to the shared test cluster.
 pub fn get_shared_cluster() -> Arc<FlussTestingCluster> {
     Arc::new(SHARED_CLUSTER.clone())
+}
+
+pub fn server_predates_1_0() -> bool {
+    fluss_test_cluster::fluss_version().starts_with("0.")
 }
 
 pub async fn create_table(

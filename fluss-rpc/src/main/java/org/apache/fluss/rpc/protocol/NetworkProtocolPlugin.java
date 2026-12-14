@@ -22,12 +22,13 @@ import org.apache.fluss.plugin.Plugin;
 import org.apache.fluss.rpc.RpcGatewayService;
 import org.apache.fluss.rpc.netty.server.RequestChannel;
 import org.apache.fluss.rpc.netty.server.RequestHandler;
+import org.apache.fluss.rpc.netty.server.RequestsMetrics;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelHandler;
 
 import java.util.List;
 
 /** A network protocol plugin that provides the server side implementation of a network protocol. */
-public interface NetworkProtocolPlugin extends Plugin {
+public interface NetworkProtocolPlugin extends Plugin, AutoCloseable {
 
     String FLUSS_PROTOCOL_NAME = RequestType.FLUSS.name();
     String KAFKA_PROTOCOL_NAME = RequestType.KAFKA.name();
@@ -43,13 +44,18 @@ public interface NetworkProtocolPlugin extends Plugin {
 
     /**
      * Creates a Netty {@link ChannelHandler} for handling server side I/O events and operations of
-     * the network protocol.
+     * the network protocol, using the request metrics shared by this server's listeners.
      */
-    ChannelHandler createChannelHandler(RequestChannel[] requestChannels, String listenerName);
+    ChannelHandler createChannelHandler(
+            RequestChannel[] requestChannels, String listenerName, RequestsMetrics requestsMetrics);
 
     /**
      * Creates a {@link RequestHandler} for processing the incoming requests of the network
      * protocol.
      */
     RequestHandler<?> createRequestHandler(RpcGatewayService service);
+
+    /** Releases the resources of the plugin, such as threads, when the server shuts down. */
+    @Override
+    default void close() {}
 }

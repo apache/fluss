@@ -65,7 +65,7 @@ class MessageCodecTest {
     @BeforeEach
     void beforeEach() throws Exception {
         this.responseReceiver = new ResponseReceiver();
-        this.clientHandler = new NettyClientHandler(responseReceiver);
+        this.clientHandler = new NettyClientHandler(responseReceiver, null);
         this.requestChannel = new RequestChannel(100);
         MetricGroup metricGroup = NOPMetricsGroup.newInstance();
         this.serverHandler =

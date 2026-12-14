@@ -100,7 +100,7 @@ For primary key tables, changelogs are also generated in the Paimon format, enab
 
 ### Configure a Custom Paimon Table Path
 
-To use a different database or table name for the Paimon table, set the following options when creating the Fluss table. These options are currently supported only for Paimon and map the Fluss table to the physical Paimon database and table name; they do not rename the Fluss table:
+To use a different database or table name for the Paimon table, set the following options when creating the Fluss table. These options map the Fluss table to the physical Paimon database and table name; they do not rename the Fluss table:
 
 ```sql
 'table.datalake.database-name' = 'paimon_database',
@@ -118,6 +118,21 @@ ALTER TABLE fluss_table SET (
 ```
 
 Tables created before datalake was configured for the Fluss cluster do not support altering these options. Once the Paimon table has been created, including an automatically created Paimon table, the name mapping options cannot be modified.
+
+### Configure a Target Paimon Branch
+
+Use `table.datalake.branch` to select the Paimon branch used for lake storage. If unset, the default
+behavior is unchanged. Before the Paimon table is created, enable lake storage with the `rt` branch:
+
+```sql title="Flink SQL"
+ALTER TABLE fluss_table SET (
+    'table.datalake.enabled' = 'true',
+    'table.datalake.branch' = 'rt'
+);
+```
+
+Fluss automatically creates missing Paimon tables and empty branches. Once the target branch is
+created, `table.datalake.branch` cannot be changed or reset, even if lake storage is disabled.
 
 ### Configure Paimon Table Properties
 

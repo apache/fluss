@@ -49,6 +49,8 @@ import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.predicate.Predicate;
+import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.security.acl.FlussPrincipal;
 import org.apache.fluss.server.entity.DatabasePropertyChanges;
 import org.apache.fluss.server.entity.TablePropertyChanges;
@@ -59,8 +61,11 @@ import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
 import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.server.zk.data.TableRegistration;
+import org.apache.fluss.server.zk.data.ZkData.PartitionTombstoneZNode;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
 import org.apache.fluss.shaded.zookeeper3.org.apache.zookeeper.KeeperException;
+import org.apache.fluss.types.RowType;
+import org.apache.fluss.utils.PartitionUtils;
 import org.apache.fluss.utils.function.RunnableWithException;
 import org.apache.fluss.utils.function.ThrowingRunnable;
 
@@ -80,10 +85,13 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 
 import static org.apache.fluss.server.utils.TableDescriptorValidation.validateAlterTableProperties;
 import static org.apache.fluss.server.utils.TableDescriptorValidation.validateAlterTableSchema;
+import static org.apache.fluss.utils.concurrent.LockUtils.inLock;
 
 /** A manager for metadata. */
 public class MetadataManager {
@@ -100,6 +108,10 @@ public class MetadataManager {
     private final int maxPartitionNum;
     private final int maxBucketNum;
     private final LakeCatalogDynamicLoader lakeCatalogDynamicLoader;
+
+    // Auto partitioning and DDL share this manager. Keep table identity validation and
+    // partition registration atomic with table deletion, including cascading database drops.
+    private final Lock partitionRegistrationLock = new ReentrantLock();
 
     public static final Set<String> SENSITIVE_TABLE_OPTIONS = new HashSet<>();
 
@@ -342,8 +354,52 @@ public class MetadataManager {
         }
     }
 
+    /**
+     * Lists matching regular partitions and optionally system partitions, reading registrations
+     * only for selected names. System partitions bypass predicate evaluation.
+     */
+    public Map<String, PartitionRegistration> listPartitionsByPredicate(
+            TableInfo tableInfo,
+            RowType partitionRowType,
+            Predicate predicate,
+            boolean includeSystemPartitions) {
+        TablePath tablePath = tableInfo.getTablePath();
+        List<String> partitionKeys = tableInfo.getPartitionKeys();
+        List<String> matchingNames = new ArrayList<>();
+        for (String name : getPartitions(tablePath)) {
+            if (PartitionUtils.HISTORICAL_PARTITION_VALUE.equals(name)) {
+                if (includeSystemPartitions) {
+                    matchingNames.add(name);
+                }
+                continue;
+            }
+            GenericRow row;
+            try {
+                ResolvedPartitionSpec spec =
+                        ResolvedPartitionSpec.fromPartitionName(partitionKeys, name);
+                row = PartitionUtils.toPartitionRow(spec.getPartitionValues(), partitionRowType);
+            } catch (RuntimeException e) {
+                throw new FlussRuntimeException(
+                        String.format(
+                                "Failed to parse partition '%s' of table '%s' as %s.",
+                                name, tablePath, partitionRowType),
+                        e);
+            }
+            if (predicate.test(row)) {
+                matchingNames.add(name);
+            }
+        }
+        return getPartitionRegistrations(tablePath, matchingNames);
+    }
+
     public void dropDatabase(String name, boolean ignoreIfNotExists, boolean cascade)
             throws DatabaseNotExistException, DatabaseNotEmptyException {
+        inLock(
+                partitionRegistrationLock,
+                () -> dropDatabaseLocked(name, ignoreIfNotExists, cascade));
+    }
+
+    private void dropDatabaseLocked(String name, boolean ignoreIfNotExists, boolean cascade) {
         if (CoordinatorServer.DEFAULT_DATABASE.equals(name)) {
             throw new UnsupportedOperationException(
                     "Cannot drop the default database '"
@@ -365,6 +421,10 @@ public class MetadataManager {
 
     public void dropTable(TablePath tablePath, boolean ignoreIfNotExists)
             throws TableNotExistException {
+        inLock(partitionRegistrationLock, () -> dropTableLocked(tablePath, ignoreIfNotExists));
+    }
+
+    private void dropTableLocked(TablePath tablePath, boolean ignoreIfNotExists) {
         if (!tableExists(tablePath)) {
             if (ignoreIfNotExists) {
                 return;
@@ -445,11 +505,15 @@ public class MetadataManager {
                         // register table assignment
                         zookeeperClient.registerTableAssignment(tableId, tableAssignment);
                     }
-                    // register the table
-                    zookeeperClient.registerTable(
-                            tablePath,
-                            TableRegistration.newTable(tableId, remoteDataDir, tableToCreate),
-                            false);
+                    TableRegistration registration =
+                            TableRegistration.newTable(tableId, remoteDataDir, tableToCreate);
+                    if (maintainsPartitionTombstone(
+                            tableToCreate.isPartitioned(), tableToCreate.getSchema())) {
+                        zookeeperClient.registerTableWithPartitionTombstone(
+                                tablePath, registration);
+                    } else {
+                        zookeeperClient.registerTable(tablePath, registration, false);
+                    }
                     return tableId;
                 },
                 "Fail to create table " + tablePath);
@@ -960,7 +1024,12 @@ public class MetadataManager {
                 lakeCatalogDynamicLoader.getLakeCatalogContainer().getLakeCatalog();
         boolean enablingDataLake =
                 isDataLakeEnabled(newDescriptor) && !isDataLakeEnabled(tableDescriptor);
-        Long currentLakeSnapshotId = enablingDataLake ? getCurrentLakeSnapshotId(tableInfo) : null;
+        boolean changingLakeDestination =
+                tableChanges.stream().anyMatch(LakeTableUtil::isLakeTablePathChange);
+        Long currentLakeSnapshotId =
+                enablingDataLake || changingLakeDestination
+                        ? getCurrentLakeSnapshotId(tableInfo)
+                        : null;
         LakeCatalog.Context lakeCatalogContext =
                 new CoordinatorService.DefaultLakeCatalogContext(
                         false,
@@ -1002,13 +1071,11 @@ public class MetadataManager {
         // We should always alter lake table even though datalake is disabled.
         // Otherwise, if user alter the fluss table when datalake is disabled, then enable datalake
         // again, the lake table will mismatch.
-        // Sync to lake if this table has ever opted into datalake (key present regardless of
-        // value), or if this change is enabling datalake now. The latter is needed because
-        // resetting table.datalake.enabled removes the key entirely (see
-        // #getUpdatedTableDescriptor), so a later re-enable would otherwise see an old descriptor
-        // without the key and skip the alterTable call that re-applies lakestream.enabled.
+        // Resetting table.datalake.enabled removes the key entirely. Enabling lake storage or
+        // changing its destination must still invoke the lake catalog to validate the binding.
         if (lakeCatalog != null
                 && (enablingDataLake
+                        || changingLakeDestination
                         || tableDescriptor
                                 .getProperties()
                                 .containsKey(ConfigOptions.TABLE_DATALAKE_ENABLED.key()))) {
@@ -1149,6 +1216,8 @@ public class MetadataManager {
                                         .getLakeCatalogContainer()
                                         .getDefaultTableLakeOptions()));
             }
+        } catch (TableNotExistException e) {
+            throw e;
         } catch (Exception e) {
             throw new FlussRuntimeException(
                     String.format("Failed to get tables '%s'.", tablePaths), e);
@@ -1167,6 +1236,23 @@ public class MetadataManager {
             throw new TableNotExistException("Table '" + tablePath + "' does not exist.");
         }
         return optionalTable.get();
+    }
+
+    /**
+     * Returns the ZK registrations of the given partitions of a table, read in one batch.
+     * Partitions that are not registered are absent from the result.
+     */
+    public Map<String, PartitionRegistration> getPartitionRegistrations(
+            TablePath tablePath, Collection<String> partitionNames) {
+        try {
+            return zookeeperClient.getPartitionRegistrations(tablePath, partitionNames);
+        } catch (Exception e) {
+            throw new FlussRuntimeException(
+                    String.format(
+                            "Failed to get partitions %s of table '%s'.",
+                            partitionNames, tablePath),
+                    e);
+        }
     }
 
     /**
@@ -1249,6 +1335,31 @@ public class MetadataManager {
             ResolvedPartitionSpec partition,
             boolean ignoreIfExists,
             int bucketCount) {
+        inLock(
+                partitionRegistrationLock,
+                () ->
+                        createPartitionLocked(
+                                tablePath,
+                                tableId,
+                                remoteDataDir,
+                                partitionAssignment,
+                                partition,
+                                ignoreIfExists,
+                                bucketCount));
+    }
+
+    private void createPartitionLocked(
+            TablePath tablePath,
+            long tableId,
+            String remoteDataDir,
+            PartitionAssignment partitionAssignment,
+            ResolvedPartitionSpec partition,
+            boolean ignoreIfExists,
+            int bucketCount) {
+        // A delayed task must not register partitions under a replacement table, even if
+        // ignoreIfExists is true and the new table already has a partition with this name.
+        checkTableGeneration(tablePath, tableId, getTableRegistration(tablePath).tableId);
+
         String partitionName = partition.getPartitionName();
         Optional<PartitionRegistration> optionalPartitionRegistration =
                 getOptionalPartitionRegistration(tablePath, partitionName);
@@ -1320,30 +1431,69 @@ public class MetadataManager {
         }
     }
 
+    /** Deletes a partition using already resolved table metadata. */
     public void dropPartition(
-            TablePath tablePath, ResolvedPartitionSpec partition, boolean ignoreIfNotExists) {
-        String partitionName = partition.getPartitionName();
-        Optional<PartitionRegistration> optionalPartitionRegistration =
-                getOptionalPartitionRegistration(tablePath, partitionName);
-        if (!optionalPartitionRegistration.isPresent()) {
-            if (ignoreIfNotExists) {
-                return;
-            }
+            TableInfo table, ResolvedPartitionSpec partition, boolean ignoreIfNotExists) {
+        inLock(
+                partitionRegistrationLock,
+                () -> dropPartitionLocked(table, partition, ignoreIfNotExists));
+    }
 
+    private void dropPartitionLocked(
+            TableInfo table, ResolvedPartitionSpec partition, boolean ignoreIfNotExists) {
+        TablePath tablePath = table.getTablePath();
+        long tableId = table.getTableId();
+        String partitionName = partition.getPartitionName();
+        PartitionRegistration registration =
+                getOptionalPartitionRegistration(tablePath, partitionName).orElse(null);
+        boolean indexed = maintainsPartitionTombstone(table);
+        KeeperException.NoNodeException missing = null;
+        if (registration != null) {
+            checkTableGeneration(tablePath, tableId, registration.getTableId());
+            try {
+                if (!indexed) {
+                    zookeeperClient.deletePartition(tablePath, partitionName);
+                    return;
+                }
+                if (zookeeperClient.deletePartitionWithTombstone(
+                        tablePath, tableId, partitionName, registration.getPartitionId())) {
+                    return;
+                }
+            } catch (KeeperException.NoNodeException e) {
+                missing = e;
+            } catch (Exception e) {
+                throw new FlussRuntimeException(
+                        "Failed to delete partition " + partitionName + " of " + tablePath, e);
+            }
+        }
+        checkTableGeneration(tablePath, tableId, getTableRegistration(tablePath).tableId);
+        if (indexed && missing != null) {
+            throw new FlussRuntimeException(
+                    "Missing partition tombstone "
+                            + PartitionTombstoneZNode.path(tablePath, tableId),
+                    missing);
+        }
+        if (!ignoreIfNotExists) {
             throw new PartitionNotExistException(
                     String.format(
                             "Partition '%s' does not exist for table %s",
                             partition.getPartitionQualifiedName(), tablePath));
         }
+    }
 
-        try {
-            zookeeperClient.deletePartition(tablePath, partitionName);
-        } catch (Exception e) {
-            throw new FlussRuntimeException(
-                    String.format(
-                            "Fail to delete partition '%s' from zookeeper for table %s.",
-                            partitionName, tablePath),
-                    e);
+    /** Whether this table owns persistent deleted-partition metadata. */
+    public static boolean maintainsPartitionTombstone(TableInfo table) {
+        return maintainsPartitionTombstone(table.isPartitioned(), table.getSchema());
+    }
+
+    private static boolean maintainsPartitionTombstone(boolean partitioned, Schema schema) {
+        return partitioned && !schema.getIndexes().isEmpty();
+    }
+
+    private static void checkTableGeneration(TablePath tablePath, long tableId, long registeredId) {
+        if (registeredId != tableId) {
+            throw new TableNotExistException(
+                    String.format("Table '%s' with id %s does not exist.", tablePath, tableId));
         }
     }
 

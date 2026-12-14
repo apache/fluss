@@ -19,6 +19,7 @@ use crate::rpc::api_key::ApiKey;
 use crate::rpc::api_version::ApiVersion;
 use prost::DecodeError;
 use std::sync::Arc;
+use std::time::Duration;
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -42,6 +43,9 @@ pub enum RpcError {
     #[error("Connection is poisoned: {0}")]
     Poisoned(Arc<RpcError>),
 
+    #[error("Connection closed after {0:?} without reads or writes")]
+    IdleConnectionClosed(Duration),
+
     #[error(
         "Data left at the end of the message. Got {message_size} bytes but only read {read} bytes. api_key={api_key:?} api_version={api_version}"
     )]
@@ -51,4 +55,20 @@ pub enum RpcError {
         api_key: ApiKey,
         api_version: ApiVersion,
     },
+}
+
+impl RpcError {
+    /// A broken transport can be retried on a new connection. Invalid frames or
+    /// undecodable responses do not become valid by rediscovering the endpoint.
+    pub(crate) fn is_transport_failure(&self) -> bool {
+        match self {
+            Self::Poisoned(cause) => cause.is_transport_failure(),
+            Self::IO(_)
+            | Self::ConnectionError(_)
+            | Self::IdleConnectionClosed(_)
+            | Self::ReadMessageError(crate::rpc::frame::ReadError::IO(_))
+            | Self::WriteMessageError(crate::rpc::frame::WriteError::IO(_)) => true,
+            _ => false,
+        }
+    }
 }

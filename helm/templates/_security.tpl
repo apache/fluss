@@ -52,25 +52,33 @@ Usage:
 {{- end -}}
 
 {{/*
-Returns true if any of the listeners uses SASL based authentication mechanism ('plain' for now).
+Returns true if any listener uses chart-managed SASL, read from the listener model.
 Usage:
   include "fluss.security.sasl.enabled" .
 */}}
 {{- define "fluss.security.sasl.enabled" -}}
-{{- $internal := include "fluss.security.listener.mechanism" (dict "context" .Values "listener" "internal") -}}
-{{- $client := include "fluss.security.listener.mechanism" (dict "context" .Values "listener" "client") -}}
-{{- if or (ne $internal "") (ne $client "") -}}true{{- end -}}
+{{- $found := false -}}
+{{- range (include "fluss.listeners.model" . | fromYaml).listeners -}}
+{{- if ne (dig "security" "mechanism" "" .) "" -}}
+{{- $found = true -}}
+{{- end -}}
+{{- end -}}
+{{- if $found -}}true{{- end -}}
 {{- end -}}
 
 {{/*
-Returns true if any of the listeners uses 'plain' authentication mechanism.
+Returns true if any listener uses the 'plain' SASL mechanism, read from the listener model.
 Usage:
   include "fluss.security.sasl.plain.enabled" .
 */}}
 {{- define "fluss.security.sasl.plain.enabled" -}}
-{{- $internal := include "fluss.security.listener.mechanism" (dict "context" .Values "listener" "internal") -}}
-{{- $client := include "fluss.security.listener.mechanism" (dict "context" .Values "listener" "client") -}}
-{{- if or (eq $internal "plain") (eq $client "plain") -}}true{{- end -}}
+{{- $found := false -}}
+{{- range (include "fluss.listeners.model" . | fromYaml).listeners -}}
+{{- if eq (dig "security" "mechanism" "" .) "plain" -}}
+{{- $found = true -}}
+{{- end -}}
+{{- end -}}
+{{- if $found -}}true{{- end -}}
 {{- end -}}
 
 {{/*
@@ -84,71 +92,51 @@ Usage:
 {{- end -}}
 
 {{/*
-Returns comma separated list of enabled mechanisms.
+Returns comma separated list of enabled mechanisms, in listener order, read
+from the listener model.
 Usage:
   include "fluss.security.sasl.enabledMechanisms" .
 */}}
 {{- define "fluss.security.sasl.enabledMechanisms" -}}
 {{- $mechanisms := list -}}
-{{- range $listener := list "internal" "client" -}}
-  {{- $current := include "fluss.security.listener.mechanism" (dict "context" $.Values "listener" $listener) -}}
-  {{- if and (ne $current "") (not (has (upper $current) $mechanisms)) -}}
-    {{- $mechanisms = append $mechanisms (upper $current) -}}
-  {{- end -}}
+{{- range (include "fluss.listeners.model" . | fromYaml).listeners -}}
+{{- $current := upper (dig "security" "mechanism" "" .) -}}
+{{- if and (ne $current "") (not (has $current $mechanisms)) -}}
+{{- $mechanisms = append $mechanisms $current -}}
+{{- end -}}
 {{- end -}}
 {{- join "," $mechanisms -}}
 {{- end -}}
 
 {{/*
-Validates that SASL mechanisms are valid.
-Returns an error message if invalid, empty string otherwise.
-Usage:
-  include "fluss.security.sasl.validateMechanisms" .
-*/}}
-{{- define "fluss.security.sasl.validateMechanisms" -}}
-{{- $allowedMechanisms := list "" "plain" -}}
-{{- range $listener := list "internal" "client" -}}
-  {{- $listenerValues := index $.Values.security $listener | default (dict) -}}
-  {{- $sasl := $listenerValues.sasl | default (dict) -}}
-  {{- $mechanism := lower (default "" $sasl.mechanism) -}}
-  {{- if not (has $mechanism $allowedMechanisms) -}}
-    {{- printf "security.%s.sasl.mechanism must be empty or: plain" $listener -}}
-  {{- end -}}
-{{- end -}}
-{{- end -}}
-
-{{/*
-Validates security.client.sasl.plain.users. Each entry is either a literal
+Validates a SASL PLAIN users list. Each entry is either a literal
 {username, password} pair OR {existingSecret: {name, usernameKey?, passwordKey?}}.
 Mixing the two shapes within one entry is not allowed.
-Returns an error message if invalid, empty string otherwise.
 Usage:
-  include "fluss.security.sasl.validateClientPlainUsers" .
+  include "fluss.security.sasl.validatePlainUsersList" (dict "users" $users "path" "security.client.sasl.plain.users")
 */}}
-{{- define "fluss.security.sasl.validateClientPlainUsers" -}}
-{{- $clientMechanism := include "fluss.security.listener.mechanism" (dict "context" .Values "listener" "client") -}}
-{{- if eq $clientMechanism "plain" -}}
-  {{- $users := .Values.security.client.sasl.plain.users | default (list) -}}
-  {{- if eq (len $users) 0 -}}
-    {{- print "security.client.sasl.plain.users must contain at least one user when security.client.sasl.mechanism is plain" -}}
-  {{- else -}}
-    {{- $errs := list -}}
-    {{- range $idx, $user := $users -}}
-      {{- $ref := $user.existingSecret | default (dict) -}}
-      {{- $hasLiteral := or (not (empty $user.username)) (not (empty $user.password)) -}}
-      {{- $hasRef := not (empty $ref.name) -}}
-      {{- if and $hasLiteral $hasRef -}}
-        {{- $errs = append $errs (printf "security.client.sasl.plain.users[%d] cannot set username/password and existingSecret" $idx) -}}
-      {{- else if $hasRef -}}
-        {{/* existingSecret path — name is the only required field */}}
-      {{- else -}}
-        {{- if or (empty $user.username) (empty $user.password) -}}
-          {{- $errs = append $errs (printf "security.client.sasl.plain.users[%d] must set both username and password (or existingSecret)" $idx) -}}
-        {{- end -}}
+{{- define "fluss.security.sasl.validatePlainUsersList" -}}
+{{- $users := .users | default (list) -}}
+{{- $path := .path -}}
+{{- if eq (len $users) 0 -}}
+  {{- printf "%s must contain at least one user when the matching mechanism is plain" $path -}}
+{{- else -}}
+  {{- $errs := list -}}
+  {{- range $idx, $user := $users -}}
+    {{- $ref := $user.existingSecret | default (dict) -}}
+    {{- $hasLiteral := or (not (empty $user.username)) (not (empty $user.password)) -}}
+    {{- $hasRef := not (empty $ref.name) -}}
+    {{- if and $hasLiteral $hasRef -}}
+      {{- $errs = append $errs (printf "%s[%d] cannot set username/password and existingSecret" $path $idx) -}}
+    {{- else if $hasRef -}}
+      {{/* existingSecret path: name is the only required field */}}
+    {{- else -}}
+      {{- if or (empty $user.username) (empty $user.password) -}}
+        {{- $errs = append $errs (printf "%s[%d] must set both username and password (or existingSecret)" $path $idx) -}}
       {{- end -}}
     {{- end -}}
-    {{- join "\n" $errs -}}
   {{- end -}}
+  {{- join "\n" $errs -}}
 {{- end -}}
 {{- end -}}
 
@@ -283,7 +271,10 @@ Usage:
   include "fluss.security.validateWarning" .
 */}}
 {{- define "fluss.security.validateWarning" -}}
-{{- include "fluss.security.sasl.warnInternalUser" . -}}
+{{- $msgs := list -}}
+{{- $msgs = append $msgs (include "fluss.security.sasl.warnInternalUser" .) -}}
+{{- $msgs = without $msgs "" -}}
+{{- join "\n" $msgs -}}
 {{- end -}}
 
 {{/*
@@ -293,14 +284,50 @@ Usage:
 */}}
 {{- define "fluss.security.validateError" -}}
 {{- $errMessages := list -}}
-{{- $errMessages = append $errMessages (include "fluss.security.sasl.validateMechanisms" .) -}}
-{{- $errMessages = append $errMessages (include "fluss.security.sasl.validateClientPlainUsers" .) -}}
+{{- $errMessages = append $errMessages (include "fluss.security.sasl.validateHealthCheckAuth" .) -}}
 {{- $errMessages = append $errMessages (include "fluss.security.zookeeper.sasl.validateMechanism" .) -}}
 {{- $errMessages = append $errMessages (include "fluss.security.zookeeper.sasl.validateLoginModuleClass" .) -}}
 {{- $errMessages = append $errMessages (include "fluss.security.zookeeper.sasl.validateUsername" .) -}}
 {{- $errMessages = append $errMessages (include "fluss.security.zookeeper.sasl.validatePassword" .) -}}
 {{- $errMessages = without $errMessages "" -}}
 {{- join "\n" $errMessages -}}
+{{- end -}}
+
+{{/*
+Validates that the readiness probes can authenticate. Both probes call servers on
+the client listener (the coordinator probe of a standby also calls the other
+coordinators); with client SASL enabled and no healthCheckAuth,
+the probe fails authentication and the pod stays NotReady for the whole
+healthCheckTimeoutSeconds budget (20 minutes by default), stalling a rollout.
+The credential can also come from a Secret as a READINESS_HEALTH_CHECK_AUTH
+container env var, through secrets.env (both components) or <component>.extraEnv.
+The exec probe inherits the container environment. envFrom cannot be inspected
+at render time, so it does not count.
+Usage:
+  include "fluss.security.sasl.validateHealthCheckAuth" .
+*/}}
+{{- define "fluss.security.sasl.validateHealthCheckAuth" -}}
+{{- $client := include "fluss.security.listener.mechanism" (dict "context" .Values "listener" "client") -}}
+{{- if ne $client "" -}}
+  {{- $sharedEnv := false -}}
+  {{- range (.Values.secrets | default (dict)).env -}}
+    {{- if eq .name "READINESS_HEALTH_CHECK_AUTH" -}}{{- $sharedEnv = true -}}{{- end -}}
+  {{- end -}}
+  {{- $missing := list -}}
+  {{- range $component := list "coordinator" "tablet" -}}
+    {{- $values := index $.Values $component -}}
+    {{- $set := or $sharedEnv (($values.readinessProbe | default (dict)).healthCheckAuth) -}}
+    {{- range $values.extraEnv -}}
+      {{- if eq .name "READINESS_HEALTH_CHECK_AUTH" -}}{{- $set = true -}}{{- end -}}
+    {{- end -}}
+    {{- if not $set -}}
+      {{- $missing = append $missing (printf "%s.readinessProbe.healthCheckAuth" $component) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if $missing -}}
+    {{- printf "security.client.sasl.mechanism is set, so %s must be set for the readiness probe to authenticate against the client listener. To keep the credential in a Secret, add a READINESS_HEALTH_CHECK_AUTH entry to secrets.env instead" (join " and " $missing) -}}
+  {{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{/*
@@ -353,12 +380,12 @@ Usage:
 {{- end -}}
 
 {{/*
-Returns the env-var name for a client user credential field at a given index.
+Returns the env-var name for a SASL PLAIN user credential field of a listener
+(client or an additional listener) at a given index.
 Usage:
-  include "fluss.security.sasl.plain.client.envVarName" (dict "field" "username" "idx" 2)
+  include "fluss.security.sasl.plain.listener.envVarName" (dict "listener" "client" "field" "username" "idx" 2)
   =>  FLUSS_JAAS_CLIENT_USERNAME_2
 */}}
-{{- define "fluss.security.sasl.plain.client.envVarName" -}}
-{{- printf "FLUSS_JAAS_CLIENT_%s_%d" (upper .field) (int .idx) -}}
+{{- define "fluss.security.sasl.plain.listener.envVarName" -}}
+{{- printf "FLUSS_JAAS_%s_%s_%d" (upper .listener) (upper .field) (int .idx) -}}
 {{- end -}}
-

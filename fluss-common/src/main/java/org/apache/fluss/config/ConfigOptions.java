@@ -19,6 +19,7 @@ package org.apache.fluss.config;
 
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
+import org.apache.fluss.annotation.docs.ConfigOverrideDefault;
 import org.apache.fluss.compression.ArrowCompressionType;
 import org.apache.fluss.metadata.ChangelogImage;
 import org.apache.fluss.metadata.DataLakeFormat;
@@ -27,6 +28,8 @@ import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.LakeLookupMode;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.MergeEngineType;
+import org.apache.fluss.row.encode.KvKeyLayout;
+import org.apache.fluss.row.encode.KvValueEncoding;
 import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
 import org.apache.fluss.utils.ArrayUtils;
 
@@ -212,6 +215,22 @@ public class ConfigOptions {
                                             + PLUGIN_ALWAYS_PARENT_FIRST_LOADER_PATTERNS.key()
                                             + "\".");
 
+    public static final ConfigOption<Integer> COORDINATOR_BULKLOAD_MAX_TARGETS =
+            key("coordinator.bulkload.max-targets")
+                    .intType()
+                    .defaultValue(1000)
+                    .withDescription(
+                            "Maximum number of targets in one bulk load transaction. A bulk load target is"
+                                    + " an entire non-partitioned table or one selected partition of a partitioned table,"
+                                    + " regardless of how many buckets it contains.");
+
+    public static final ConfigOption<Duration> COORDINATOR_BULKLOAD_RESULT_RETENTION =
+            key("coordinator.bulkload.result-retention")
+                    .durationType()
+                    .defaultValue(Duration.ofDays(7))
+                    .withDescription(
+                            "Minimum retention of terminal BulkLoad results while the table exists.");
+
     public static final ConfigOption<Duration> AUTO_PARTITION_CHECK_INTERVAL =
             key("auto-partition.check.interval")
                     .durationType()
@@ -240,6 +259,50 @@ public class ConfigOptions {
                                     "The periodic interval at which the coordinator's "
                                             + "TableLifecycleThrottler scans in-flight drops for "
                                             + "timeouts.");
+
+    public static final ConfigOption<Duration> COORDINATOR_REBALANCE_TARGET_UNAVAILABLE_TIMEOUT =
+            key("coordinator.rebalance.target-unavailable-timeout")
+                    .durationType()
+                    .defaultValue(Duration.ofMinutes(30))
+                    .withDescription(
+                            "The time after which a timed-out bucket migration is marked FAILED "
+                                    + "if its target tablet servers remain unavailable and no "
+                                    + "bucket-state progress is observed. Observed progress or all "
+                                    + "target servers becoming live resets this timer. Must be at "
+                                    + "least 1 ms and fit in a signed 64-bit millisecond value.");
+
+    public static final ConfigOption<Duration> COORDINATOR_REBALANCE_NO_PROGRESS_TIMEOUT =
+            key("coordinator.rebalance.no-progress-timeout")
+                    .durationType()
+                    .defaultValue(Duration.ofHours(24))
+                    .withDescription(
+                            "The time after which a timed-out bucket migration is marked FAILED "
+                                    + "if no bucket-state progress is observed, even when its target "
+                                    + "tablet servers are live. Observed progress resets this timer; "
+                                    + "this does not limit the total migration duration. Must be at "
+                                    + "least 1 ms and fit in a signed 64-bit millisecond value.");
+
+    public static final ConfigOption<Integer> COORDINATOR_REBALANCE_MAX_TRACKED_TIMED_OUT_TASKS =
+            key("coordinator.rebalance.max-tracked-timed-out-tasks")
+                    .intType()
+                    .defaultValue(8)
+                    .withDescription(
+                            "The maximum number of non-final timed-out bucket migrations tracked "
+                                    + "before the coordinator stops admitting new bucket migrations. "
+                                    + "Admission resumes when a tracked migration reaches a final "
+                                    + "status. This limits concurrent migrations and reconciliation "
+                                    + "work on the coordinator and ZooKeeper. Must be at least 1.");
+
+    public static final ConfigOption<Integer> COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS =
+            key("coordinator.rebalance.max-inflight-tasks")
+                    .intType()
+                    .defaultValue(4)
+                    .withDescription(
+                            "The maximum number of bucket-level rebalance tasks that can be "
+                                    + "executed concurrently by the coordinator. A higher value "
+                                    + "can speed up rebalance, while a lower value reduces the "
+                                    + "number of simultaneous bucket movements. Must be at least "
+                                    + "1.");
 
     public static final ConfigOption<Duration> COORDINATOR_OFFLINE_LEADER_RETRY_DELAY =
             key("coordinator.offline-leader.retry-delay")
@@ -634,6 +697,8 @@ public class ConfigOptions {
                             "A map defining the authentication protocol for each listener. "
                                     + "The format is `listenerName1:protocol1,listenerName2:protocol2`, e.g., `INTERNAL:PLAINTEXT,CLIENT:GSSAPI`. "
                                     + "Each listener can be associated with a specific authentication protocol. "
+                                    + "The built-in protocols are `PLAINTEXT`, `SASL` and `mTLS`. "
+                                    + "An `mTLS` listener must be listed in `security.ssl.enabled.listeners` and authenticates clients by their TLS certificate. "
                                     + "Listeners not included in the map will use PLAINTEXT by default, which does not require authentication.");
 
     public static final ConfigOption<Map<String, String>> SERVER_SASL_CREDENTIALS =
@@ -667,7 +732,8 @@ public class ConfigOptions {
                     .noDefaultValue()
                     .withDescription(
                             "Listener names with TLS enabled, e.g. `CLIENT,INTERNAL`; others "
-                                    + "accept plaintext. Requires `security.ssl.keystore.path`. A "
+                                    + "accept plaintext. Requires `security.ssl.keystore.path`, or "
+                                    + "`security.ssl.certificate.path` and `security.ssl.key.path`. A "
                                     + "listener whose `security.protocol.map` entry is `mTLS` must "
                                     + "be listed here, since it authenticates by certificate. Names "
                                     + "match exactly: spell and case them as in `bind.listeners` "
@@ -697,7 +763,9 @@ public class ConfigOptions {
                     .noDefaultValue()
                     .withDescription(
                             "Keystore file with the server certificate and key. Required with "
-                                    + "`security.ssl.enabled.listeners`.");
+                                    + "`security.ssl.enabled.listeners`, unless "
+                                    + "`security.ssl.certificate.path` and "
+                                    + "`security.ssl.key.path` are set.");
 
     public static final ConfigOption<Password> SERVER_SSL_KEYSTORE_PASSWORD =
             key("security.ssl.keystore.password")
@@ -725,7 +793,8 @@ public class ConfigOptions {
                     .noDefaultValue()
                     .withDescription(
                             "Truststore file holding the certificates the server trusts. Required "
-                                    + "for `mTLS` listeners, to validate client certificates.");
+                                    + "for `mTLS` listeners, to validate client certificates, "
+                                    + "unless `security.ssl.ca.path` is set.");
 
     public static final ConfigOption<Password> SERVER_SSL_TRUSTSTORE_PASSWORD =
             key("security.ssl.truststore.password")
@@ -739,6 +808,29 @@ public class ConfigOptions {
                     .defaultValue("JKS")
                     .withDescription("Format of the server truststore: `JKS` or `PKCS12`.");
 
+    public static final ConfigOption<String> SERVER_SSL_CERTIFICATE_PATH =
+            key("security.ssl.certificate.path")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "PEM file with the server certificate chain. Set together with "
+                                    + "`security.ssl.key.path`.");
+
+    public static final ConfigOption<String> SERVER_SSL_KEY_PATH =
+            key("security.ssl.key.path")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "PEM file with the private key of `security.ssl.certificate.path`, as "
+                                    + "an unencrypted RSA or EC key in PKCS#8 format "
+                                    + "(`BEGIN PRIVATE KEY`).");
+
+    public static final ConfigOption<String> SERVER_SSL_CA_PATH =
+            key("security.ssl.ca.path")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription("PEM file with the CA certificates the server trusts.");
+
     public static final ConfigOption<String> SERVER_SSL_PRINCIPAL_MAPPING_RULES =
             key("security.ssl.principal.mapping.rules")
                     .stringType()
@@ -747,6 +839,16 @@ public class ConfigOptions {
                             "Rules that map the distinguished name of a client certificate, in "
                                     + "RFC 2253 form, to the principal name of an `mTLS` listener. "
                                     + "`DEFAULT` keeps the full distinguished name.");
+
+    public static final ConfigOption<Duration> SERVER_SSL_RELOAD_INTERVAL =
+            key("security.ssl.reload.interval")
+                    .durationType()
+                    .defaultValue(Duration.ofMinutes(5))
+                    .withDescription(
+                            "The interval to check the key and trust files of the "
+                                    + "server for changes. A changed file is loaded for new "
+                                    + "connections; open connections keep their session. `0 ms` "
+                                    + "disables the periodic check.");
 
     public static final ConfigOption<Integer> TABLET_SERVER_ID =
             key("tablet-server.id")
@@ -761,6 +863,15 @@ public class ConfigOptions {
                     .withDescription(
                             "The rack for the tabletServer. This will be used in rack aware bucket assignment "
                                     + "for fault tolerance. Examples: `RACK1`, `cn-hangzhou-server10`");
+
+    public static final ConfigOption<String> TABLET_SERVER_SOFTWARE_VERSION =
+            key("tablet-server.software-version")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "The software version this tablet server reports in Admin.describeCluster(). "
+                                    + "If unset or blank, the server uses the Implementation-Version "
+                                    + "from its JAR manifest. If neither is available, the version is omitted.");
 
     public static final ConfigOption<Double> TABLET_SERVER_ADVERTISED_RESOURCE_CPU_CORES =
             key("tablet-server.advertised-resource.cpu-cores")
@@ -809,10 +920,10 @@ public class ConfigOptions {
     public static final ConfigOption<Duration> WRITER_ID_EXPIRATION_TIME =
             key("server.writer-id.expiration-time")
                     .durationType()
-                    .defaultValue(Duration.ofDays(7))
+                    .defaultValue(Duration.ofDays(1))
                     .withDescription(
                             "The time that the tablet server will wait without receiving any write request from "
-                                    + "a client before expiring the related status. The default value is 7 days.");
+                                    + "a client before expiring the related status. The default value is 1 day.");
 
     public static final ConfigOption<Duration> WRITER_ID_EXPIRATION_CHECK_INTERVAL =
             key("server.writer-id.expiration-check-interval")
@@ -1278,23 +1389,38 @@ public class ConfigOptions {
                     .intType()
                     .defaultValue(3)
                     .withDescription(
-                            "The number of threads that the server uses for receiving requests "
-                                    + "from the network and sending responses to the network.");
+                            "The number of network threads per listener resource group for receiving "
+                                    + "requests and sending responses. When the server binds both the "
+                                    + "listener selected by internal.listener.name and external listeners, "
+                                    + "the internal listener uses a dedicated group and all external "
+                                    + "listeners share another group. Otherwise, all listeners share "
+                                    + "one group.");
 
     public static final ConfigOption<Integer> NETTY_SERVER_NUM_WORKER_THREADS =
             key("netty.server.num-worker-threads")
                     .intType()
                     .defaultValue(8)
                     .withDescription(
-                            "The number of threads that the server uses for processing requests, "
-                                    + "which may include disk and remote I/O.");
+                            "The number of worker threads per listener resource group for processing "
+                                    + "requests, which may include disk and remote I/O. When the server "
+                                    + "binds both the listener selected by internal.listener.name and "
+                                    + "external listeners, the internal listener uses a dedicated group "
+                                    + "and all external listeners share another group. Otherwise, all "
+                                    + "listeners share one group.");
 
     public static final ConfigOption<Integer> NETTY_SERVER_MAX_QUEUED_REQUESTS =
             key("netty.server.max-queued-requests")
                     .intType()
                     .defaultValue(500)
                     .withDescription(
-                            "The number of queued requests allowed for worker threads, before blocking the I/O threads.");
+                            "The queued-request backpressure threshold per listener resource group, "
+                                    + "divided among its worker threads. When a worker queue reaches its "
+                                    + "threshold, reads are paused on its associated connections. Queues "
+                                    + "are unbounded; this is not a hard limit on queued requests. When "
+                                    + "the server binds both the listener selected by internal.listener.name "
+                                    + "and external listeners, the internal listener uses a dedicated "
+                                    + "group and all external listeners share another group. Otherwise, "
+                                    + "all listeners share one group.");
 
     public static final ConfigOption<Integer> NETTY_SERVER_MAX_QUEUED_HISTORICAL_REQUESTS =
             key("netty.server.max-queued-historical-requests")
@@ -1352,11 +1478,25 @@ public class ConfigOptions {
                                     + "to be able to track the source of requests beyond just ip/port by allowing "
                                     + "a logical application name to be included in server-side request logging.");
 
+    public static final ConfigOption<Boolean> CLIENT_ARROW_USE_DIRECT_MEMORY =
+            key("client.arrow.use-direct-memory")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to allocate client Arrow buffers through Netty direct buffers. "
+                                    + "Applies to Arrow reads and writes. By default, native memory is "
+                                    + "allocated through Unsafe, without JVM or Netty direct-memory "
+                                    + "accounting. Both modes use off-heap memory and reuse chunks. "
+                                    + "When enabled, allocations are subject to the applicable JVM or "
+                                    + "Netty direct-memory limit, including cached chunks.");
+
     public static final ConfigOption<Duration> CLIENT_CONNECT_TIMEOUT =
             key("client.connect-timeout")
                     .durationType()
                     .defaultValue(Duration.ofSeconds(15))
-                    .withDescription("The Netty client connect timeout.");
+                    .withDescription(
+                            "The Netty client connect timeout. With TLS enabled, this option is also used "
+                                    + "for the TLS handshake timeout.");
 
     public static final ConfigOption<List<String>> BOOTSTRAP_SERVERS =
             key("bootstrap.servers")
@@ -1445,6 +1585,50 @@ public class ConfigOptions {
                                     + " worth of rows for a bucket it will be sent immediately regardless of this setting, "
                                     + "however if we have fewer than this many bytes accumulated for this bucket we will delay"
                                     + " for the specified time waiting for more records to show up.");
+
+    public static final ConfigOption<Boolean> CLIENT_WRITER_VARIANT_SHREDDING_ENABLED =
+            key("client.writer.variant.shredding.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Enable writer-local inference of typed top-level fields in VARIANT columns for Arrow log writes. "
+                                    + "Disabled by default; evaluate write and full-value read overhead before enabling. "
+                                    + "Layouts change only for new batches. Requires servers and readers that support shredded Arrow batches.");
+
+    public static final ConfigOption<Double> CLIENT_WRITER_VARIANT_SHREDDING_PRESENCE_THRESHOLD =
+            key("client.writer.variant.shredding.presence-threshold")
+                    .doubleType()
+                    .defaultValue(0.5)
+                    .withDescription(
+                            "Minimum fraction of sampled rows containing a Variant object field, in [0, 1]. "
+                                    + "SQL NULL and non-object rows count in the denominator; JSON null fields count as present.");
+
+    public static final ConfigOption<Double>
+            CLIENT_WRITER_VARIANT_SHREDDING_TYPE_CONSISTENCY_THRESHOLD =
+                    key("client.writer.variant.shredding.type-consistency-threshold")
+                            .doubleType()
+                            .defaultValue(0.9)
+                            .withDescription(
+                                    "Minimum dominant-type fraction among present, non-null values of a Variant object field, in [0, 1]. "
+                                            + "Combined windows are preferred. If their type consistency is below this threshold, "
+                                            + "the latest complete window can supply the type when both its field presence and type consistency meet their thresholds. "
+                                            + "Null-only fields are not selected for shredding.");
+
+    public static final ConfigOption<Integer> CLIENT_WRITER_VARIANT_SHREDDING_MAX_FIELDS =
+            key("client.writer.variant.shredding.max-fields")
+                    .intType()
+                    .defaultValue(100)
+                    .withDescription(
+                            "Maximum number of typed fields selected per Variant column. Must be non-negative; zero disables shredding.");
+
+    public static final ConfigOption<Integer> CLIENT_WRITER_VARIANT_SHREDDING_MIN_SAMPLE_SIZE =
+            key("client.writer.variant.shredding.min-sample-size")
+                    .intType()
+                    .defaultValue(1000)
+                    .withDescription(
+                            "Minimum number of rows from closed batches per table schema to complete a sample window. Must be positive. "
+                                    + "Samples accumulate across closed batches. Layouts for new batches are inferred from the combined counts "
+                                    + "of up to four recent complete windows. An incomplete window retains its samples without changing the layout.");
 
     public static final ConfigOption<NoKeyAssigner> CLIENT_WRITER_BUCKET_NO_KEY_ASSIGNER =
             key("client.writer.bucket.no-key-assigner")
@@ -1628,7 +1812,10 @@ public class ConfigOptions {
                     .stringType()
                     .defaultValue("PLAINTEXT")
                     .withDescription(
-                            "The authentication protocol used to authenticate the client.");
+                            "The authentication protocol used to authenticate the client. "
+                                    + "The built-in protocols are `PLAINTEXT`, `SASL` and `mTLS`. "
+                                    + "`mTLS` authenticates the client with the certificate in `client.security.ssl.keystore.path` "
+                                    + "or `client.security.ssl.certificate.path`, and requires `client.security.ssl.enabled`.");
 
     public static final ConfigOption<Boolean> CLIENT_SECURITY_ENABLE_PLUGIN_DISCOVERY =
             key("client.security.enable-plugin-discovery")
@@ -1652,7 +1839,10 @@ public class ConfigOptions {
                     .defaultValue(false)
                     .withDescription(
                             "Whether the client connects over TLS. Must match the listener it "
-                                    + "connects to (`security.ssl.enabled.listeners`).");
+                                    + "connects to (`security.ssl.enabled.listeners`). In the "
+                                    + "server configuration it controls the connections between "
+                                    + "servers, so it must be true exactly when the internal "
+                                    + "listener (`internal.listener.name`) is TLS-enabled.");
 
     public static final ConfigOption<List<String>> CLIENT_SSL_ENABLED_PROTOCOLS =
             key("client.security.ssl.enabled.protocols")
@@ -1674,7 +1864,8 @@ public class ConfigOptions {
                     .noDefaultValue()
                     .withDescription(
                             "Truststore file holding the certificates the client trusts. If "
-                                    + "unset, the JVM default truststore is used.");
+                                    + "neither this nor `client.security.ssl.ca.path` is set, the "
+                                    + "JVM default truststore is used.");
 
     public static final ConfigOption<String> CLIENT_SSL_TRUSTSTORE_PASSWORD =
             key("client.security.ssl.truststore.password")
@@ -1714,6 +1905,29 @@ public class ConfigOptions {
                             "Password of the client private key. Defaults to "
                                     + "`client.security.ssl.keystore.password`.");
 
+    public static final ConfigOption<String> CLIENT_SSL_CERTIFICATE_PATH =
+            key("client.security.ssl.certificate.path")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "PEM file with the client certificate chain. Set together with "
+                                    + "`client.security.ssl.key.path`.");
+
+    public static final ConfigOption<String> CLIENT_SSL_KEY_PATH =
+            key("client.security.ssl.key.path")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "PEM file with the private key of "
+                                    + "`client.security.ssl.certificate.path`, as an unencrypted "
+                                    + "RSA or EC key in PKCS#8 format (`BEGIN PRIVATE KEY`).");
+
+    public static final ConfigOption<String> CLIENT_SSL_CA_PATH =
+            key("client.security.ssl.ca.path")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription("PEM file with the CA certificates the client trusts.");
+
     public static final ConfigOption<String> CLIENT_SSL_ENDPOINT_IDENTIFICATION_ALGORITHM =
             key("client.security.ssl.endpoint.identification.algorithm")
                     .stringType()
@@ -1722,6 +1936,16 @@ public class ConfigOptions {
                             "Algorithm verifying the server hostname against its certificate: "
                                     + "`https` or `ldaps`. Empty disables the check, which is not "
                                     + "recommended in production.");
+
+    public static final ConfigOption<Duration> CLIENT_SSL_RELOAD_INTERVAL =
+            key("client.security.ssl.reload.interval")
+                    .durationType()
+                    .defaultValue(Duration.ofMinutes(5))
+                    .withDescription(
+                            "The interval to check the key and trust files of the "
+                                    + "client for changes. A changed file is loaded for new "
+                                    + "connections; open connections keep their session. `0 ms` "
+                                    + "disables the periodic check.");
 
     public static final ConfigOption<MemorySize> CLIENT_SCANNER_LOG_FETCH_MAX_BYTES =
             key("client.scanner.log.fetch.max-bytes")
@@ -1784,15 +2008,19 @@ public class ConfigOptions {
                                     + "on the tablet server instead, which avoids downloading snapshot files "
                                     + "and replaying the changelog, but the scan is not resumable and each "
                                     + "bucket is read at the point in time its scanner was opened. "
-                                    + "This option has no effect when a lake snapshot already exists: the "
-                                    + "bounded read then performs the lake + Fluss-log union read. "
+                                    + "A lake-union read uses the lake snapshot and Fluss log without "
+                                    + "consulting this option; Fluss-only reads still follow this option. "
                                     + "Currently only the Flink connector honours this option.");
 
     public static final ConfigOption<Integer> CLIENT_LOOKUP_QUEUE_SIZE =
             key("client.lookup.queue-size")
                     .intType()
                     .defaultValue(25600)
-                    .withDescription("The maximum number of pending lookup operations.");
+                    .withDescription(
+                            "The maximum number of lookup operations in the initial input queue. "
+                                    + "Adding a lookup blocks while this queue is full. Lookups waiting "
+                                    + "for a bucket's leader or for a retry are outside this limit, so the "
+                                    + "total number of pending lookups can grow beyond it.");
 
     public static final ConfigOption<Integer> CLIENT_LOOKUP_MAX_BATCH_SIZE =
             key("client.lookup.max-batch-size")
@@ -1824,6 +2052,26 @@ public class ConfigOptions {
                             "Setting a value greater than zero will cause the client to resend any lookup request "
                                     + "that fails with a potentially transient error.");
 
+    public static final ConfigOption<Duration> CLIENT_LOOKUP_RETRY_BACKOFF =
+            key("client.lookup.retry-backoff")
+                    .durationType()
+                    .defaultValue(Duration.ofMillis(100))
+                    .withDescription(
+                            "The initial delay before retrying a lookup that failed with a retriable error, "
+                                    + "such as NOT_LEADER_OR_FOLLOWER, or whose bucket has no known leader. The "
+                                    + "delay doubles with each attempt and uses 20% jitter, up to "
+                                    + "client.lookup.retry-backoff-max. Attempts made while a bucket has no known "
+                                    + "leader don't count toward client.lookup.max-retries. "
+                                    + "Set to 0 to disable this backoff.");
+
+    public static final ConfigOption<Duration> CLIENT_LOOKUP_RETRY_BACKOFF_MAX =
+            key("client.lookup.retry-backoff-max")
+                    .durationType()
+                    .defaultValue(Duration.ofSeconds(1))
+                    .withDescription(
+                            "The maximum delay before retrying a lookup. "
+                                    + "Must be between the initial backoff and 2147483647ms.");
+
     public static final ConfigOption<Integer> CLIENT_SCANNER_REMOTE_LOG_PREFETCH_NUM =
             key("client.scanner.remote-log.prefetch-num")
                     .intType()
@@ -1849,13 +2097,55 @@ public class ConfigOptions {
                     .withDescription(
                             "The read preference for LogScanner. Supported values are local-first and remote-first.");
 
-    public static final ConfigOption<String> CLIENT_SCANNER_IO_TMP_DIR =
-            key("client.scanner.io.tmpdir")
+    @ConfigOverrideDefault("System.getProperty(\"java.io.tmpdir\") + \"/fluss\"")
+    public static final ConfigOption<String> CLIENT_IO_TMP_DIR =
+            key("client.io.tmpdir")
                     .stringType()
                     .defaultValue(System.getProperty("java.io.tmpdir") + "/fluss")
                     .withDescription(
-                            "Local directory that is used by client for"
-                                    + " storing the data files (like kv snapshot, log segment files) to read temporarily");
+                            "Local directory for temporary client data, including downloaded KV "
+                                    + "snapshots and log segments, full-cache lookups, and BulkLoad "
+                                    + "bucket writers.")
+                    .withDeprecatedKeys("client.scanner.io.tmpdir");
+
+    /**
+     * @deprecated Use {@link #CLIENT_IO_TMP_DIR} instead.
+     */
+    @Deprecated
+    @ConfigOverrideDefault("System.getProperty(\"java.io.tmpdir\") + \"/fluss\"")
+    public static final ConfigOption<String> CLIENT_SCANNER_IO_TMP_DIR =
+            key("client.scanner.io.tmpdir")
+                    .stringType()
+                    .defaultValue(CLIENT_IO_TMP_DIR.defaultValue())
+                    .withDescription("Deprecated. Use client.io.tmpdir instead.");
+
+    public static final ConfigOption<String> CLIENT_CONSUMER_GROUP_ID =
+            key("client.consumer.group.id")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "A unique identifier for the consumer group used to store offsets.");
+
+    public static final ConfigOption<Boolean> CLIENT_CONSUMER_AUTO_COMMIT_ENABLED =
+            key("client.consumer.auto-commit.enabled")
+                    .booleanType()
+                    .defaultValue(true)
+                    .withDescription(
+                            "Whether consumed offsets are committed periodically in the background.");
+
+    public static final ConfigOption<Duration> CLIENT_CONSUMER_AUTO_COMMIT_INTERVAL =
+            key("client.consumer.auto-commit.interval")
+                    .durationType()
+                    .defaultValue(Duration.ofSeconds(5))
+                    .withDescription("The interval between automatic consumer offset commits.");
+
+    public static final ConfigOption<ConsumerOffsetReset> CLIENT_CONSUMER_AUTO_OFFSET_RESET =
+            key("client.consumer.auto-offset-reset")
+                    .enumType(ConsumerOffsetReset.class)
+                    .defaultValue(ConsumerOffsetReset.EARLIEST)
+                    .withDescription(
+                            "Controls the starting position when no committed offset exists. "
+                                    + "Supported values are earliest, latest, and none.");
 
     public static final ConfigOption<Integer> REMOTE_FILE_DOWNLOAD_THREAD_NUM =
             key("client.remote-file.download-thread-num")
@@ -1910,7 +2200,7 @@ public class ConfigOptions {
                     .stringType()
                     .noDefaultValue()
                     .withDescription(
-                            "The password to use for client-side SASL JAAS authentication. "
+                            "The username to use for client-side SASL JAAS authentication. "
                                     + "This is used when the client connects to the Fluss cluster with SASL authentication enabled. "
                                     + "If not provided, the username will be read from the JAAS configuration string specified by `client.security.sasl.jaas.config`.");
 
@@ -1919,9 +2209,18 @@ public class ConfigOptions {
                     .stringType()
                     .noDefaultValue()
                     .withDescription(
-                            "The username to use for client-side SASL JAAS authentication. "
+                            "The password to use for client-side SASL JAAS authentication. "
                                     + "This is used when the client connects to the Fluss cluster with SASL authentication enabled. "
                                     + "If not provided, the password will be read from the JAAS configuration string specified by `client.security.sasl.jaas.config`.");
+
+    public static final ConfigOption<String> CLIENT_SASL_AUTHORIZATION_ID =
+            key("client.security.sasl.authorization-id")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "The user to act as with SASL/PLAIN. If unset or empty, the authenticated "
+                                    + "account is used. A different user requires a server-side grant "
+                                    + "in 'security.sasl.listener.name.<listener>.plain.proxy-users'.");
 
     // ------------------------------------------------------------------------
     //  ConfigOptions for Fluss Table
@@ -1937,6 +2236,18 @@ public class ConfigOptions {
                                     + ". It should be a positive number and not larger than the number of tablet servers in the "
                                     + "Fluss cluster. A value larger than the number of tablet servers in Fluss cluster "
                                     + "will result in an error when the new table is created.");
+
+    public static final ConfigOption<Integer> TABLE_MIN_IN_SYNC_REPLICAS =
+            key("table.min-in-sync-replicas")
+                    .intType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "The minimum number of in-sync replicas, including the leader, required for writes to "
+                                    + "both primary-key and log tables with client.writer.acks set to all (-1). "
+                                    + "If not configured, the table uses the current value of "
+                                    + LOG_REPLICA_MIN_IN_SYNC_REPLICAS_NUMBER.key()
+                                    + ". The value must be positive and not larger than table.replication.factor. "
+                                    + "This option can only be configured when creating a table.");
 
     public static final ConfigOption<LogFormat> TABLE_LOG_FORMAT =
             key("table.log.format")
@@ -1962,6 +2273,20 @@ public class ConfigOptions {
                     .withDescription(
                             "The compression level of ZSTD for the log records if the log format is set to `ARROW` "
                                     + "and the compression type is set to `ZSTD`. The valid range is 1 to 22.");
+
+    @Internal
+    public static final ConfigOption<KvKeyLayout> TABLE_KV_KEY_LAYOUT =
+            key("table.kv.key-layout")
+                    .enumType(KvKeyLayout.class)
+                    .defaultValue(KvKeyLayout.PLAIN)
+                    .withDescription("Fixed internal layout for KV keys and WAL records.");
+
+    @Internal
+    public static final ConfigOption<KvValueEncoding> TABLE_KV_VALUE_ENCODING =
+            key("table.kv.value-encoding")
+                    .enumType(KvValueEncoding.class)
+                    .defaultValue(KvValueEncoding.FULL_ROW)
+                    .withDescription("Fixed internal selection of fields persisted in KV values.");
 
     public static final ConfigOption<KvFormat> TABLE_KV_FORMAT =
             key("table.kv.format")
@@ -2211,16 +2536,24 @@ public class ConfigOptions {
                     .stringType()
                     .noDefaultValue()
                     .withDescription(
-                            "Specifies the database name of the datalake table. This option is currently supported only for Paimon. "
-                                    + "If not set, the Fluss database name is used. The option may be configured before the Paimon table is created and cannot be changed after creation.");
+                            "Specifies the database name of the datalake table. This option is currently supported only for Paimon and Iceberg. "
+                                    + "If not set, the Fluss database name is used. The option may be configured before the lake table is created and cannot be changed after creation.");
 
     public static final ConfigOption<String> TABLE_DATALAKE_TABLE_NAME =
             key("table.datalake.table-name")
                     .stringType()
                     .noDefaultValue()
                     .withDescription(
-                            "Specifies the table name of the datalake table. This option is currently supported only for Paimon. "
-                                    + "If not set, the Fluss table name is used. The option may be configured before the Paimon table is created and cannot be changed after creation.");
+                            "Specifies the table name of the datalake table. This option is currently supported only for Paimon and Iceberg. "
+                                    + "If not set, the Fluss table name is used. The option may be configured before the lake table is created and cannot be changed after creation.");
+
+    public static final ConfigOption<String> TABLE_DATALAKE_BRANCH =
+            key("table.datalake.branch")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Specifies the target branch of the datalake table. Currently only supported for Paimon. "
+                                    + "If unset, the lake storage's default behavior is used.");
 
     public static final ConfigOption<Duration> TABLE_DATALAKE_FRESHNESS =
             key("table.datalake.freshness")
@@ -2498,6 +2831,16 @@ public class ConfigOptions {
                                     + "and requires a TabletServer restart to take effect. "
                                     + "The default value is `false`.");
 
+    public static final ConfigOption<MemorySize> KV_COMPACTION_READAHEAD_SIZE =
+            key("kv.rocksdb.compaction.readahead-size")
+                    .memoryType()
+                    .defaultValue(MemorySize.ofMebiBytes(2))
+                    .withDescription(
+                            "The amount of data to prefetch when reading RocksDB SST files during compaction. "
+                                    + "A value of `0` disables compaction readahead. "
+                                    + "This applies to primary key tables and requires a TabletServer restart to take effect. "
+                                    + "The default value is `2MB`.");
+
     public static final ConfigOption<MemorySize> KV_LOG_MAX_FILE_SIZE =
             key("kv.rocksdb.log.max-file-size")
                     .memoryType()
@@ -2718,8 +3061,20 @@ public class ConfigOptions {
                     .booleanType()
                     .defaultValue(true)
                     .withDescription(
-                            "If true, every newly created SST file will contain a Bloom filter. "
-                                    + "It is enabled by default.");
+                            "Adds whole-key entries to Bloom filters in new SST files. "
+                                    + "This setting is independent of `kv.rocksdb.use-prefix-bloom-filter`.");
+
+    public static final ConfigOption<Boolean> KV_USE_PREFIX_BLOOM_FILTER =
+            key("kv.rocksdb.use-prefix-bloom-filter")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Adds prefix entries to Bloom filters for primary-key KV tables whose bucket keys "
+                                    + "form a supported strict prefix of the physical primary key. "
+                                    + "This setting is independent of `kv.rocksdb.use-bloom-filter`. "
+                                    + "Unsupported key layouts and historical KV state retain their existing behavior, "
+                                    + "with fallback reasons logged at DEBUG. Restart TabletServers to apply to existing KV instances. "
+                                    + "New SST files acquire these filters during flush and compaction. Existing SSTs remain readable.");
 
     public static final ConfigOption<Double> KV_BLOOM_FILTER_BITS_PER_KEY =
             key("kv.rocksdb.bloom-filter.bits-per-key")
@@ -2734,8 +3089,8 @@ public class ConfigOptions {
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "If true, RocksDB will use block-based filter instead of full filter, this only take effect when bloom filter is used. "
-                                    + "The default value is `false`.");
+                            "Legacy option ignored by the bundled RocksDB library. Fluss requires `false` "
+                                    + "when partitioned indexes and whole-key Bloom filtering are both enabled.");
 
     public static final ConfigOption<Boolean> KV_CACHE_INDEX_AND_FILTER_BLOCKS =
             key("kv.rocksdb.block.cache-index-and-filter-blocks")
@@ -2752,8 +3107,8 @@ public class ConfigOptions {
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "Enables partitioned indexes. If `kv.rocksdb.use-bloom-filter` is true, "
-                                    + "Bloom filters are partitioned as well. Requires a positive "
+                            "Enables partitioned indexes and partitions any whole-key or prefix Bloom filters "
+                                    + "enabled for the table. Requires a positive "
                                     + "`kv.rocksdb.block.metadata-blocksize`; when `kv.rocksdb.use-bloom-filter` "
                                     + "is true, `kv.rocksdb.bloom-filter.block-based-mode` must be `false`. "
                                     + "Only newly generated SSTs "
@@ -3039,6 +3394,13 @@ public class ConfigOptions {
                                     + "Multiple directories can be separated by comma or the system path separator. "
                                     + "If not configured and the tiering service runs in a Flink job, Fluss uses "
                                     + "Flink's IO temporary directories with a 'fluss' child directory.");
+
+    public static final ConfigOption<Integer> LAKE_TIERING_COMMIT_THREAD_NUM =
+            key("lake.tiering.commit-thread-num")
+                    .intType()
+                    .defaultValue(2)
+                    .withDescription(
+                            "The number of threads the tiering service uses to commit tables concurrently. Must be positive.");
 
     // ------------------------------------------------------------------------
     //  ConfigOptions for fluss kafka

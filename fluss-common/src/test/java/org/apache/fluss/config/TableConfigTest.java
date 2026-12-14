@@ -29,6 +29,30 @@ import static org.assertj.core.api.Assertions.assertThat;
 class TableConfigTest {
 
     @Test
+    void testDataLakeBranch() {
+        Configuration conf = new Configuration();
+        TableConfig tableConfig = new TableConfig(conf);
+
+        assertThat(tableConfig.getDataLakeBranch()).isEmpty();
+        conf.set(ConfigOptions.TABLE_DATALAKE_BRANCH, "rt");
+        assertThat(tableConfig.getDataLakeBranch()).hasValue("rt");
+        conf.removeConfig(ConfigOptions.TABLE_DATALAKE_BRANCH);
+        assertThat(tableConfig.getDataLakeBranch()).isEmpty();
+    }
+
+    @Test
+    void testMinInSyncReplicas() {
+        Configuration conf = new Configuration();
+        TableConfig tableConfig = new TableConfig(conf);
+
+        assertThat(tableConfig.getMinInSyncReplicas()).isEmpty();
+        conf.setString("table.min-in-sync-replicas", "2");
+        assertThat(tableConfig.getMinInSyncReplicas()).hasValue(2);
+        conf.removeConfig(ConfigOptions.TABLE_MIN_IN_SYNC_REPLICAS);
+        assertThat(tableConfig.getMinInSyncReplicas()).isEmpty();
+    }
+
+    @Test
     void testDeleteBehavior() {
         Configuration conf = new Configuration();
         TableConfig tableConfig = new TableConfig(conf);

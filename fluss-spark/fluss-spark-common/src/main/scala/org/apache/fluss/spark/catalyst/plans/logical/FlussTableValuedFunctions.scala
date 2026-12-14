@@ -149,7 +149,7 @@ object FlussTableValuedFunctions {
       throw new IllegalArgumentException(s"Timestamp arguments of $fnName must not be null.")
     }
     val normalized = evaluable.dataType match {
-      case StringType => value.toString
+      case _: StringType => value.toString
       case ShortType | IntegerType | LongType => value.toString
       case DateType => dateDaysToEpochMillis(value.asInstanceOf[Int]).toString
       case TimestampType => (value.asInstanceOf[Long] / 1000L).toString

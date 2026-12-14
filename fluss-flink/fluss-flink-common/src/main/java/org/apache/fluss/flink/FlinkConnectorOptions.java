@@ -24,6 +24,7 @@ import org.apache.fluss.flink.utils.FlinkConversions;
 import org.apache.flink.configuration.ConfigOption;
 import org.apache.flink.configuration.ConfigOptions;
 import org.apache.flink.configuration.DescribedEnum;
+import org.apache.flink.configuration.MemorySize;
 import org.apache.flink.configuration.description.InlineElement;
 import org.apache.flink.table.catalog.CatalogMaterializedTable;
 
@@ -118,6 +119,46 @@ public class FlinkConnectorOptions {
                                     + "Default is false.");
 
     // --------------------------------------------------------------------------------------------
+    // Full lookup cache options
+    // --------------------------------------------------------------------------------------------
+
+    public static final ConfigOption<MemorySize> LOOKUP_FULL_CACHE_WRITE_BUFFER_SIZE =
+            ConfigOptions.key("lookup.full-cache.rocksdb.write-buffer-size")
+                    .memoryType()
+                    .defaultValue(MemorySize.ofMebiBytes(32))
+                    .withDescription(
+                            "RocksDB memtable size per full-cache instance in the TaskManager.");
+
+    public static final ConfigOption<Integer> LOOKUP_FULL_CACHE_WRITE_BUFFER_COUNT =
+            ConfigOptions.key("lookup.full-cache.rocksdb.write-buffer-count")
+                    .intType()
+                    .defaultValue(2)
+                    .withDescription(
+                            "Maximum number of RocksDB write buffers per full-cache instance; at least two.");
+
+    public static final ConfigOption<MemorySize> LOOKUP_FULL_CACHE_BLOCK_CACHE_SIZE =
+            ConfigOptions.key("lookup.full-cache.rocksdb.block-cache-size")
+                    .memoryType()
+                    .defaultValue(MemorySize.ofMebiBytes(32))
+                    .withDescription(
+                            "RocksDB block cache capacity per full-cache instance, including index and filter blocks. "
+                                    + "Pinned blocks can exceed this capacity; this does not bound total native memory.");
+
+    public static final ConfigOption<Integer> LOOKUP_FULL_CACHE_MAX_BACKGROUND_JOBS =
+            ConfigOptions.key("lookup.full-cache.rocksdb.max-background-jobs")
+                    .intType()
+                    .defaultValue(2)
+                    .withDescription(
+                            "Maximum RocksDB background flush and compaction jobs per full-cache instance.");
+
+    public static final ConfigOption<Integer> LOOKUP_FULL_CACHE_MAX_OPEN_FILES =
+            ConfigOptions.key("lookup.full-cache.rocksdb.max-open-files")
+                    .intType()
+                    .defaultValue(512)
+                    .withDescription(
+                            "Maximum open files per full-cache RocksDB instance; must be positive.");
+
+    // --------------------------------------------------------------------------------------------
     // Scan specific options
     // --------------------------------------------------------------------------------------------
 
@@ -138,6 +179,21 @@ public class FlinkConnectorOptions {
                             "Optional timestamp for Fluss source in case of startup mode is timestamp. "
                                     + "The format is 'timestamp' or 'yyyy-MM-dd HH:mm:ss'. "
                                     + "Like '1678883047356' or '2023-12-09 23:09:12'.");
+
+    public static final ConfigOption<Boolean> SCAN_COMMIT_OFFSET_ON_CHECKPOINT =
+            ConfigOptions.key("scan.commit-offset-on-checkpoint")
+                    .booleanType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Whether to commit consumed offsets to the Fluss consumer group"
+                                    + " on checkpoint completion. Defaults to true when"
+                                    + " 'client.consumer.group.id' is configured, and false"
+                                    + " otherwise. When enabled, the client's periodic auto-commit"
+                                    + " is disabled automatically unless it is configured"
+                                    + " explicitly, and offsets are committed when a checkpoint"
+                                    + " completes. If checkpointing is disabled, no offsets are"
+                                    + " committed. Requires a valid consumer group id"
+                                    + " ('client.consumer.group.id') to be configured.");
 
     public static final ConfigOption<ScanBoundedMode> SCAN_BOUNDED_MODE =
             ConfigOptions.key("scan.bounded.mode")
@@ -187,6 +243,14 @@ public class FlinkConnectorOptions {
                                     + "number of requests to ZooKeeper in server, this option cannot be set too small, "
                                     + "as a small value would cause frequent requests and increase server load. In the future, "
                                     + "once list partitions is optimized, the default value of this parameter can be reduced.");
+
+    public static final ConfigOption<Boolean> SCAN_FILTER_UNCHANGED_ROW_ENABLED =
+            ConfigOptions.key("scan.filter-unchanged-row.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Skip complete update pairs with equal projected values when scanning a subset of "
+                                    + "a primary-key table's columns. Skipped updates do not advance watermarks.");
 
     public static final ConfigOption<Integer> SCAN_SPLIT_ASSIGNMENT_BATCH_SIZE =
             ConfigOptions.key("scan.split.assignment.batch-size")
@@ -370,7 +434,14 @@ public class FlinkConnectorOptions {
                                 + "materializes all changes on the table.")),
         EARLIEST("earliest", text("Start reading logs from the earliest offset.")),
         LATEST("latest", text("Start reading logs from the latest offset.")),
-        TIMESTAMP("timestamp", text("Start reading logs from user-supplied timestamp."));
+        TIMESTAMP("timestamp", text("Start reading logs from user-supplied timestamp.")),
+        GROUP_OFFSETS(
+                "group-offsets",
+                text(
+                        "Start reading logs from the consumer group's last committed offsets."
+                                + " Buckets without a committed offset follow"
+                                + " 'client.consumer.auto-offset-reset'. Requires"
+                                + " 'client.consumer.group.id' to be configured."));
 
         private final String value;
         private final InlineElement description;

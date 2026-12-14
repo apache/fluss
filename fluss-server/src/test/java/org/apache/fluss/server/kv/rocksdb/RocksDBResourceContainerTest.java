@@ -20,6 +20,7 @@ package org.apache.fluss.server.kv.rocksdb;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
+import org.apache.fluss.server.exception.KvBuildingException;
 import org.apache.fluss.server.kv.KvManager;
 
 import io.github.fluss_contrib.rocksdb.BlockBasedTableConfig;
@@ -36,10 +37,12 @@ import io.github.fluss_contrib.rocksdb.IndexType;
 import io.github.fluss_contrib.rocksdb.InfoLogLevel;
 import io.github.fluss_contrib.rocksdb.LRUCache;
 import io.github.fluss_contrib.rocksdb.Options;
+import io.github.fluss_contrib.rocksdb.PrefixLayout;
 import io.github.fluss_contrib.rocksdb.RateLimiter;
 import io.github.fluss_contrib.rocksdb.ReadOptions;
 import io.github.fluss_contrib.rocksdb.RocksDB;
 import io.github.fluss_contrib.rocksdb.RocksIterator;
+import io.github.fluss_contrib.rocksdb.Statistics;
 import io.github.fluss_contrib.rocksdb.WriteBufferManager;
 import io.github.fluss_contrib.rocksdb.WriteOptions;
 import io.github.fluss_contrib.rocksdb.util.SizeUnit;
@@ -50,6 +53,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.File;
 import java.nio.ByteBuffer;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -61,6 +65,45 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests to guard {@link org.apache.fluss.server.kv.rocksdb.RocksDBResourceContainer}. */
 class RocksDBResourceContainerTest {
+
+    @Test
+    void testFailedOpenReleasesSharedStatistics(@TempDir Path directory) throws Exception {
+        File blocker = Files.createFile(directory.resolve("file")).toFile();
+        File dbDirectory = new File(blocker, "db");
+        RocksDBStatisticsRegistry registry = new RocksDBStatisticsRegistry();
+        RocksDBStatisticsRegistry.Lease lease = registry.acquire(1);
+        Statistics statistics = lease.getStatistics();
+        try (RocksDBResourceContainer container =
+                new RocksDBResourceContainer(new Configuration(), dbDirectory, true)) {
+            container.useSharedStatistics(lease);
+            RocksDBKvBuilder builder =
+                    new RocksDBKvBuilder(dbDirectory, container, container.getColumnOptions());
+            assertThatThrownBy(builder::build).isInstanceOf(KvBuildingException.class);
+            assertThat(statistics.isOwningHandle()).isFalse();
+        }
+        try (RocksDBStatisticsRegistry.Lease reopened = registry.acquire(1)) {
+            assertThat(reopened.getStatistics()).isNotSameAs(statistics);
+        }
+    }
+
+    @Test
+    void testStatisticsWithoutInMemoryStatsHistory() throws Exception {
+        try (RocksDBResourceContainer container =
+                new RocksDBResourceContainer(new Configuration(), null, true)) {
+            DBOptions dbOptions = container.getDbOptions();
+            assertThat(dbOptions.statistics()).isNotNull();
+            assertThat(dbOptions.statsPersistPeriodSec()).isZero();
+        }
+
+        RocksDBStatisticsRegistry registry = new RocksDBStatisticsRegistry();
+        try (RocksDBResourceContainer container =
+                new RocksDBResourceContainer(new Configuration(), null, true)) {
+            container.useSharedStatistics(registry.acquire(1));
+            DBOptions dbOptions = container.getDbOptions();
+            assertThat(dbOptions.statistics()).isNotNull();
+            assertThat(dbOptions.statsPersistPeriodSec()).isZero();
+        }
+    }
 
     @Test
     void testPartitioningDefaultsAndOverrides() throws Exception {
@@ -121,18 +164,28 @@ class RocksDBResourceContainerTest {
                 .hasMessageContaining("must be positive");
     }
 
-    @Test
-    void testPartitionedIndexWithoutBloomFilter() throws Exception {
+    @ParameterizedTest
+    @CsvSource({"false, false", "true, false", "false, true", "true, true"})
+    void testPartitionedIndexBloomFilters(boolean wholeKey, boolean prefix) throws Exception {
+        boolean filterEnabled = wholeKey || prefix;
         Configuration conf = new Configuration();
         conf.set(ConfigOptions.KV_PARTITIONED_INDEX_FILTERS, true);
-        conf.set(ConfigOptions.KV_USE_BLOOM_FILTER, false);
-        conf.set(ConfigOptions.KV_BLOOM_FILTER_BLOCK_BASED_MODE, true);
-        try (RocksDBResourceContainer container = new RocksDBResourceContainer(conf, null)) {
+        conf.set(ConfigOptions.KV_USE_BLOOM_FILTER, wholeKey);
+        conf.set(ConfigOptions.KV_BLOOM_FILTER_BLOCK_BASED_MODE, !filterEnabled);
+        PrefixLayout layout = prefix ? PrefixLayout.of(PrefixLayout.fixed(1)) : null;
+        try (RocksDBResourceContainer container =
+                new RocksDBResourceContainer(
+                        conf, null, false, KvManager.getDefaultRateLimiter(), null, null, layout)) {
             BlockBasedTableConfig table =
                     (BlockBasedTableConfig) container.getColumnOptions().tableFormatConfig();
             assertThat(table.indexType()).isEqualTo(IndexType.kTwoLevelIndexSearch);
-            assertThat(table.partitionFilters()).isFalse();
-            assertThat(table.filterPolicy()).isNull();
+            assertThat(table.partitionFilters()).isEqualTo(filterEnabled);
+            if (filterEnabled) {
+                assertThat(table.filterPolicy()).isInstanceOf(BloomFilter.class);
+                assertThat(table.wholeKeyFiltering()).isEqualTo(wholeKey);
+            } else {
+                assertThat(table.filterPolicy()).isNull();
+            }
         }
     }
 
@@ -320,6 +373,22 @@ class RocksDBResourceContainerTest {
             assertThat(container.getDbOptions().dbLogDir()).isEmpty();
         } finally {
             logFile.delete();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource(
+            value = {"default, 2097152", "0b, 0", "4mb, 4194304"},
+            nullValues = "default")
+    void testCompactionReadaheadSize(String configuredSize, long expectedBytes) throws Exception {
+        Configuration configuration = new Configuration();
+        if (configuredSize != null) {
+            configuration.setString(
+                    ConfigOptions.KV_COMPACTION_READAHEAD_SIZE.key(), configuredSize);
+        }
+        try (RocksDBResourceContainer container =
+                new RocksDBResourceContainer(configuration, null)) {
+            assertThat(container.getDbOptions().compactionReadaheadSize()).isEqualTo(expectedBytes);
         }
     }
 

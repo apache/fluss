@@ -17,8 +17,11 @@
 
 package org.apache.fluss.record;
 
+import org.apache.fluss.exception.CorruptMessageException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.memory.MemorySegment;
+import org.apache.fluss.metadata.LogFormat;
+import org.apache.fluss.row.arrow.ArrowReader;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.CloseableIterator;
 import org.apache.fluss.utils.FileUtils;
@@ -37,8 +40,10 @@ import static org.apache.fluss.record.LogRecordBatchFormat.BASE_OFFSET_OFFSET;
 import static org.apache.fluss.record.LogRecordBatchFormat.HEADER_SIZE_UP_TO_MAGIC;
 import static org.apache.fluss.record.LogRecordBatchFormat.LENGTH_OFFSET;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_OVERHEAD;
+import static org.apache.fluss.record.LogRecordBatchFormat.MAGIC_LENGTH;
 import static org.apache.fluss.record.LogRecordBatchFormat.MAGIC_OFFSET;
 import static org.apache.fluss.record.LogRecordBatchFormat.recordBatchHeaderSize;
+import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /* This file is based on source code of Apache Kafka Project (https://kafka.apache.org/), licensed by the Apache
  * Software Foundation (ASF) under the Apache License, Version 2.0. See the NOTICE file distributed with this work for
@@ -64,19 +69,22 @@ public class FileLogInputStream
 
     @Override
     public FileChannelLogRecordBatch nextBatch() throws IOException {
-        FileChannel channel = fileRecords.channel();
-        if (position >= end - HEADER_SIZE_UP_TO_MAGIC) {
+        int remaining = end - position;
+        if (remaining < LOG_OVERHEAD) {
             return null;
         }
 
-        logHeaderBuffer.rewind();
-        FileUtils.readFullyOrFail(channel, logHeaderBuffer, position, "log header");
+        logHeaderBuffer.clear();
+        logHeaderBuffer.limit(Math.min(remaining, HEADER_SIZE_UP_TO_MAGIC));
+        FileUtils.readFullyOrFail(fileRecords.channel(), logHeaderBuffer, position, "log header");
 
-        logHeaderBuffer.rewind();
         long offset = logHeaderBuffer.getLong(BASE_OFFSET_OFFSET);
         int length = logHeaderBuffer.getInt(LENGTH_OFFSET);
 
-        if (position > end - LOG_OVERHEAD - length) {
+        if (length < MAGIC_LENGTH) {
+            throw new CorruptMessageException("Invalid log batch length " + length);
+        }
+        if (length > remaining - LOG_OVERHEAD) {
             return null;
         }
 
@@ -176,7 +184,51 @@ public class FileLogInputStream
 
         @Override
         public CloseableIterator<LogRecord> records(ReadContext context) {
+            // CRC validation is the caller's responsibility and loads fullBatch before iteration.
+            // Reuse that data when available; otherwise avoid reading unselected Arrow buffers.
+            if (fullBatch == null && context.getLogFormat() == LogFormat.ARROW) {
+                checkArgument(
+                        sizeInBytes() >= headerSize(), "Log batch is smaller than its header.");
+                DefaultLogRecordBatch header = loadBatchHeader();
+                if (header.getRecordCount() == 0) {
+                    return header.records(context);
+                }
+                ArrowReadPlan plan = context.getArrowReadPlan(header.schemaId());
+                if (plan.isProjected()) {
+                    return projectedRecords(header, plan);
+                }
+            }
             return loadFullBatch().records(context);
+        }
+
+        private CloseableIterator<LogRecord> projectedRecords(
+                DefaultLogRecordBatch header, ArrowReadPlan plan) {
+            int statisticsLength = header.getStatisticsLength();
+            checkArgument(
+                    statisticsLength >= 0 && statisticsLength <= sizeInBytes() - headerSize(),
+                    "Invalid statistics length: %s.",
+                    statisticsLength);
+            int recordsOffset = headerSize() + statisticsLength;
+            int recordCount = header.getRecordCount();
+            checkArgument(recordCount >= 0, "Invalid record count: %s.", recordCount);
+            ChangeTypeVector changeTypes = null;
+            if (!header.isAppendOnly()) {
+                checkArgument(
+                        recordCount <= sizeInBytes() - recordsOffset,
+                        "Change type vector exceeds batch size.");
+                ByteBuffer buffer =
+                        loadByteBufferWithSize(
+                                recordCount, position + recordsOffset, "change type vector");
+                changeTypes =
+                        new ChangeTypeVector(MemorySegment.wrap(buffer.array()), 0, recordCount);
+                recordsOffset += recordCount;
+            }
+            ArrowReader reader =
+                    plan.load(
+                            fileRecords.channel(),
+                            (long) position + recordsOffset,
+                            sizeInBytes() - recordsOffset);
+            return header.columnRecordIterator(plan, reader, changeTypes);
         }
 
         @Override

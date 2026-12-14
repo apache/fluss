@@ -39,7 +39,7 @@ Download and place the AWS bundle in `iceberg-rest-server/libs/`:
 
 ```bash
 wget -P ${GRAVITINO_HOME}/iceberg-rest-server/libs/ \
-    https://repo1.maven.org/maven2/org/apache/gravitino/iceberg-aws-bundle/1.3.0/iceberg-aws-bundle-1.3.0.jar
+    https://repo1.maven.org/maven2/org/apache/gravitino/gravitino-iceberg-aws-bundle/1.3.0/gravitino-iceberg-aws-bundle-1.3.0.jar
 ```
 
 ### Create Gravitino Catalog with Credential Vending

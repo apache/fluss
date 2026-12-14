@@ -53,9 +53,7 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.predicate.Predicate;
 import org.apache.fluss.shaded.guava32.com.google.common.collect.Lists;
-import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.ExceptionUtils;
-import org.apache.fluss.utils.PartitionUtils;
 
 import org.apache.flink.annotation.Internal;
 import org.apache.flink.annotation.VisibleForTesting;
@@ -87,6 +85,8 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.stream.Collectors;
 
+import static org.apache.fluss.config.ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED;
+import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 import static org.apache.fluss.utils.Preconditions.checkState;
@@ -846,52 +846,31 @@ public class FlinkSourceEnumerator
             return Collections.emptySet();
         }
         try {
-            List<PartitionInfo> partitionInfos = flussAdmin.listPartitionInfos(tablePath).get();
-            partitionInfos = applyPartitionFilter(partitionInfos);
+            boolean includeHistoricalPartition =
+                    streaming
+                            && flussConf
+                                    .getOptional(TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED)
+                                    .orElse(
+                                            tableInfo
+                                                    .getTableConfig()
+                                                    .isHistoricalPartitionEnabled());
+
+            List<PartitionInfo> partitionInfos;
+            if (partitionFilters == null) {
+                partitionInfos =
+                        flussAdmin.listPartitionInfos(tablePath, includeHistoricalPartition).get();
+            } else {
+                partitionInfos =
+                        flussAdmin
+                                .listPartitionInfosByPredicate(
+                                        tableInfo, partitionFilters, includeHistoricalPartition)
+                                .get();
+            }
             return new LinkedHashSet<>(partitionInfos);
         } catch (Exception e) {
             throw new FlinkRuntimeException(
                     String.format("Failed to list partitions for %s", tablePath),
                     ExceptionUtils.stripCompletionException(e));
-        }
-    }
-
-    /** Apply partition filter. */
-    private List<PartitionInfo> applyPartitionFilter(List<PartitionInfo> partitionInfos) {
-        if (partitionFilters == null) {
-            return partitionInfos;
-        } else {
-            int originalSize = partitionInfos.size();
-            RowType partitionRowType = PartitionUtils.partitionRowType(tableInfo);
-            List<PartitionInfo> filteredPartitionInfos =
-                    partitionInfos.stream()
-                            .filter(
-                                    partition ->
-                                            partitionFilters.test(
-                                                    PartitionUtils.toPartitionRow(
-                                                            partition
-                                                                    .getResolvedPartitionSpec()
-                                                                    .getPartitionValues(),
-                                                            partitionRowType)))
-                            .collect(Collectors.toList());
-
-            int filteredSize = filteredPartitionInfos.size();
-            if (originalSize != filteredSize) {
-                LOG.debug(
-                        "Applied partition filter for table {}: {} partitions filtered down to {} "
-                                + "matching partitions with predicate: {}. Matching partitions after filtering: {}",
-                        tablePath,
-                        originalSize,
-                        filteredSize,
-                        partitionFilters,
-                        filteredPartitionInfos);
-            } else {
-                LOG.debug(
-                        "Partition filter applied for table {}, but all {} partitions matched the predicate",
-                        tablePath,
-                        originalSize);
-            }
-            return filteredPartitionInfos;
         }
     }
 
@@ -1077,6 +1056,17 @@ public class FlinkSourceEnumerator
         List<SourceSplitBase> splits = new ArrayList<>();
         for (Partition partition : newPartitions) {
             String partitionName = partition.getPartitionName();
+            if (HISTORICAL_PARTITION_VALUE.equals(partitionName)) {
+                // Historical partitions have no KV snapshot. Without a lake snapshot, consume
+                // their retained changelog using the existing full-mode fallback.
+                splits.addAll(
+                        getLogSplit(
+                                partition.getPartitionId(),
+                                partitionName,
+                                OffsetsInitializer.earliest(),
+                                partition.getBucketCount()));
+                continue;
+            }
             splits.addAll(
                     getSnapshotAndLogSplits(
                             getLatestKvSnapshotsAndRegister(partitionName), partitionName));
@@ -1808,6 +1798,7 @@ public class FlinkSourceEnumerator
     }
 
     // --------------- private class ---------------
+
     /** A container class to hold the newly added partitions and removed partitions. */
     private static class PartitionChange {
         private final Collection<Partition> initialPartitions;

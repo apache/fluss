@@ -72,6 +72,12 @@ pub enum ApiKey {
     GetClusterHealth,           // 1062
     ListRemoteLogManifests,     // 1063
     ListKvSnapshots,            // 1064
+    FindConsumerGroupOwner,     // 1068
+    CommitConsumerOffsets,      // 1069
+    DeleteConsumerOffsets,
+    ListConsumerGroups,
+    DeleteConsumerGroups,
+    GetConsumerOffsets, // 1070
     Unknown(i16),
 }
 
@@ -81,6 +87,12 @@ impl ApiKey {
         match self {
             // Most APIs only support v0.
             ApiKey::ApiVersion
+            | ApiKey::FindConsumerGroupOwner
+            | ApiKey::CommitConsumerOffsets
+            | ApiKey::GetConsumerOffsets
+            | ApiKey::DeleteConsumerOffsets
+            | ApiKey::ListConsumerGroups
+            | ApiKey::DeleteConsumerGroups
             | ApiKey::CreateDatabase
             | ApiKey::DropDatabase
             | ApiKey::ListDatabases
@@ -96,7 +108,6 @@ impl ApiKey {
             | ApiKey::FetchLog
             | ApiKey::ListOffsets
             | ApiKey::GetLatestKvSnapshots
-            | ApiKey::GetKvSnapshotMetadata
             | ApiKey::GetFileSystemSecurityToken
             | ApiKey::InitWriter
             | ApiKey::GetLakeSnapshot
@@ -127,6 +138,11 @@ impl ApiKey {
             | ApiKey::GetClusterHealth
             | ApiKey::ListRemoteLogManifests
             | ApiKey::ListKvSnapshots => Some(ApiVersionRange::new(ApiVersion(0), ApiVersion(0))),
+            // v1 declares that the client can decode tagged persisted KV values.
+            ApiKey::GetKvSnapshotMetadata => Some(ApiVersionRange::new(
+                ApiVersion(0),
+                ApiVersion(if cfg!(feature = "kv-snapshot") { 1 } else { 0 }),
+            )),
             // AlterTable v1 adds modify_bucket_count.
             ApiKey::AlterTable => Some(ApiVersionRange::new(ApiVersion(0), ApiVersion(1))),
             // ProduceLog v1 adds historical partition context to requests and responses.
@@ -201,6 +217,12 @@ impl From<i16> for ApiKey {
             1063 => ApiKey::ListRemoteLogManifests,
             1064 => ApiKey::ListKvSnapshots,
 
+            1068 => ApiKey::FindConsumerGroupOwner,
+            1069 => ApiKey::CommitConsumerOffsets,
+            1070 => ApiKey::GetConsumerOffsets,
+            1071 => ApiKey::DeleteConsumerOffsets,
+            1072 => ApiKey::ListConsumerGroups,
+            1073 => ApiKey::DeleteConsumerGroups,
             _ => Unknown(key),
         }
     }
@@ -261,6 +283,12 @@ impl From<ApiKey> for i16 {
             ApiKey::GetClusterHealth => 1062,
             ApiKey::ListRemoteLogManifests => 1063,
             ApiKey::ListKvSnapshots => 1064,
+            ApiKey::FindConsumerGroupOwner => 1068,
+            ApiKey::CommitConsumerOffsets => 1069,
+            ApiKey::GetConsumerOffsets => 1070,
+            ApiKey::DeleteConsumerOffsets => 1071,
+            ApiKey::ListConsumerGroups => 1072,
+            ApiKey::DeleteConsumerGroups => 1073,
             Unknown(x) => x,
         }
     }
@@ -325,6 +353,9 @@ mod tests {
             (1062, ApiKey::GetClusterHealth),
             (1063, ApiKey::ListRemoteLogManifests),
             (1064, ApiKey::ListKvSnapshots),
+            (1068, ApiKey::FindConsumerGroupOwner),
+            (1069, ApiKey::CommitConsumerOffsets),
+            (1070, ApiKey::GetConsumerOffsets),
         ];
 
         for (raw, key) in cases {

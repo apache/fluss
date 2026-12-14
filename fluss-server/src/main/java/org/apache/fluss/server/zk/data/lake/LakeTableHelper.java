@@ -33,9 +33,11 @@ import javax.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import static org.apache.fluss.metrics.registry.MetricRegistry.LOG;
 
@@ -43,11 +45,9 @@ import static org.apache.fluss.metrics.registry.MetricRegistry.LOG;
 public class LakeTableHelper {
 
     private final ZooKeeperClient zkClient;
-    private final String remoteDataDir;
 
-    public LakeTableHelper(ZooKeeperClient zkClient, String remoteDataDir) {
+    public LakeTableHelper(ZooKeeperClient zkClient) {
         this.zkClient = zkClient;
-        this.remoteDataDir = remoteDataDir;
     }
 
     /**
@@ -118,9 +118,20 @@ public class LakeTableHelper {
             throw e;
         }
 
-        // After successful upsert, discard snapshots
+        if (snapshotsToDiscard.isEmpty()) {
+            return;
+        }
+
+        // Discarded snapshots may share files with any retained snapshot, across both offset types.
+        Set<FsPath> retainedOffsetFilePaths = new HashSet<>();
+        for (LakeTable.LakeSnapshotMetadata metadata : keptSnapshots) {
+            retainedOffsetFilePaths.add(metadata.getTieredOffsetsFilePath());
+            if (metadata.getReadableOffsetsFilePath() != null) {
+                retainedOffsetFilePaths.add(metadata.getReadableOffsetsFilePath());
+            }
+        }
         for (LakeTable.LakeSnapshotMetadata metadata : snapshotsToDiscard) {
-            metadata.discard();
+            metadata.discard(retainedOffsetFilePaths);
         }
     }
 
@@ -181,7 +192,8 @@ public class LakeTableHelper {
     }
 
     public FsPath storeLakeTableOffsetsFile(
-            TablePath tablePath, TableBucketOffsets tableBucketOffsets) throws Exception {
+            String remoteDataDir, TablePath tablePath, TableBucketOffsets tableBucketOffsets)
+            throws Exception {
         // get the remote file path to store the lake table snapshot offset information
         long tableId = tableBucketOffsets.getTableId();
         FsPath remoteLakeTableSnapshotOffsetPath =
