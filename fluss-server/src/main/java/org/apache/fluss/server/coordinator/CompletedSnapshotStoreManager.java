@@ -124,6 +124,11 @@ public class CompletedSnapshotStoreManager {
 
     public CompletedSnapshotStore getOrCreateCompletedSnapshotStore(
             TablePath tablePath, TableBucket tableBucket) {
+        return getOrCreateCompletedSnapshotStore(tablePath, tableBucket, false);
+    }
+
+    CompletedSnapshotStore getOrCreateCompletedSnapshotStore(
+            TablePath tablePath, TableBucket tableBucket, boolean indexTable) {
         return bucketCompletedSnapshotStores.computeIfAbsent(
                 tableBucket,
                 (bucket) -> {
@@ -148,7 +153,7 @@ public class CompletedSnapshotStoreManager {
                             bucketMetricGroup.gauge(
                                     MetricNames.KV_ALL_SNAPSHOT_SIZE,
                                     snapshotStore::getPhysicalStorageRemoteKvSize);
-                        } else {
+                        } else if (!indexTable) {
                             LOG.warn(
                                     "Failed to add bucketMetricGroup for tableBucket {} when creating completed snapshot.",
                                     bucket);

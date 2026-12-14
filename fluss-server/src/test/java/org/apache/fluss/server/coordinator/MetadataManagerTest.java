@@ -23,6 +23,9 @@ import org.apache.fluss.exception.PartitionAlreadyExistsException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.DatabaseDescriptor;
+import org.apache.fluss.metadata.IndexTableInfo;
+import org.apache.fluss.metadata.IndexType;
+import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
@@ -32,10 +35,15 @@ import org.apache.fluss.server.zk.NOPErrorHandler;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.ZooKeeperExtension;
 import org.apache.fluss.server.zk.data.BucketAssignment;
+import org.apache.fluss.server.zk.data.IndexRegistration;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
+import org.apache.fluss.server.zk.data.TableAssignment;
+import org.apache.fluss.server.zk.data.ZkData.IndexZNode;
 import org.apache.fluss.server.zk.data.ZkData.PartitionIdsZNode;
 import org.apache.fluss.server.zk.data.ZkData.PartitionTombstoneZNode;
+import org.apache.fluss.server.zk.data.ZkVersion;
+import org.apache.fluss.shaded.zookeeper3.org.apache.zookeeper.KeeperException;
 import org.apache.fluss.testutils.common.AllCallbackWrapper;
 import org.apache.fluss.testutils.common.CheckedThread;
 import org.apache.fluss.testutils.common.OneShotLatch;
@@ -52,7 +60,9 @@ import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadInfo;
 import java.time.Duration;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
@@ -129,6 +139,172 @@ class MetadataManagerTest {
         assertThat(zookeeperClient.getPartition(TABLE_PATH, "p1")).contains(partition);
         assertThatThrownBy(() -> createPartition(metadataManager, tableId, "p1", false))
                 .isInstanceOf(PartitionAlreadyExistsException.class);
+    }
+
+    @Test
+    void testIndexBucketCountsSurviveMainTableAlter() throws Exception {
+        TablePath path = TablePath.of(TABLE_PATH.getDatabaseName(), "indexed_alter");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("dt", DataTypes.STRING())
+                        .column("a", DataTypes.INT())
+                        .column("b", DataTypes.INT())
+                        .primaryKey("id", "dt")
+                        .index(
+                                "by_a",
+                                IndexType.SECONDARY,
+                                Collections.singletonList("a"),
+                                IndexVisibility.SYNC,
+                                2)
+                        .index("by_b", "b")
+                        .build();
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .partitionedBy("dt")
+                        .distributedBy(4, "id")
+                        .build()
+                        .withReplicationFactor(1);
+        Map<String, TableAssignment> assignments = new HashMap<>();
+        assignments.put(
+                "by_a",
+                TableAssignment.builder()
+                        .add(0, BucketAssignment.of(0))
+                        .add(1, BucketAssignment.of(0))
+                        .build());
+        assignments.put(
+                "by_b",
+                TableAssignment.builder()
+                        .add(0, BucketAssignment.of(0))
+                        .add(1, BucketAssignment.of(0))
+                        .add(2, BucketAssignment.of(0))
+                        .add(3, BucketAssignment.of(0))
+                        .build());
+        metadataManager.createTableWithIndexes(
+                path,
+                remoteDataDir,
+                descriptor,
+                null,
+                assignments,
+                ZkVersion.MATCH_ANY_VERSION.getVersion(),
+                false);
+        metadataManager.alterBucketCount(
+                path, 8, false, null, ZkVersion.MATCH_ANY_VERSION.getVersion());
+        assertThat(metadataManager.getTable(path).getNumBuckets()).isEqualTo(8);
+        Map<String, IndexRegistration> indexes =
+                zookeeperClient.getIndexRegistrations(path, schema);
+        assertThat(
+                        metadataManager
+                                .resolvePhysicalTableInfo(
+                                        path, indexes.get("by_a").getIndexTableId())
+                                .getNumBuckets())
+                .isEqualTo(2);
+        assertThat(
+                        metadataManager
+                                .resolvePhysicalTableInfo(
+                                        path, indexes.get("by_b").getIndexTableId())
+                                .getNumBuckets())
+                .isEqualTo(4);
+    }
+
+    private static TableDescriptor indexedDescriptor() {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("value", DataTypes.STRING())
+                        .primaryKey("id")
+                        .index("idx_value", "value")
+                        .build();
+        return TableDescriptor.builder()
+                .schema(schema)
+                .distributedBy(1)
+                .build()
+                .withReplicationFactor(1);
+    }
+
+    @Test
+    void testIncompleteMainTableAssignmentIsRejected() {
+        TablePath path = TablePath.of(TABLE_PATH.getDatabaseName(), "incomplete_assignment");
+        TableAssignment assignment =
+                TableAssignment.builder().add(0, BucketAssignment.of(0)).build();
+        TableAssignment indexAssignment =
+                TableAssignment.builder()
+                        .add(0, BucketAssignment.of(0))
+                        .add(1, BucketAssignment.of(0))
+                        .add(2, BucketAssignment.of(0))
+                        .build();
+        assertThatThrownBy(
+                        () ->
+                                metadataManager.createTableWithIndexes(
+                                        path,
+                                        remoteDataDir,
+                                        indexedDescriptor().withBucketCount(3),
+                                        assignment,
+                                        Collections.singletonMap("idx_value", indexAssignment),
+                                        ZkVersion.MATCH_ANY_VERSION.getVersion(),
+                                        false))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid bucket assignment for table");
+    }
+
+    @Test
+    void testIgnoreIfExistsDoesNotSkipUninitializedTable() throws Exception {
+        TablePath path = TablePath.of(TABLE_PATH.getDatabaseName(), "uninitialized");
+        TableDescriptor descriptor = indexedDescriptor();
+        zookeeperClient.registerFirstSchema(path, descriptor.getSchema());
+        assertThat(zookeeperClient.tableExist(path)).isFalse();
+        TableAssignment assignment =
+                TableAssignment.builder().add(0, BucketAssignment.of(0)).build();
+        assertThatThrownBy(
+                        () ->
+                                metadataManager.createTableWithIndexes(
+                                        path,
+                                        remoteDataDir,
+                                        descriptor,
+                                        assignment,
+                                        Collections.singletonMap("idx_value", assignment),
+                                        ZkVersion.MATCH_ANY_VERSION.getVersion(),
+                                        true))
+                .isInstanceOf(FlussRuntimeException.class)
+                .hasCauseInstanceOf(KeeperException.NodeExistsException.class);
+    }
+
+    @Test
+    void testResolvePhysicalIndexChecksMainTableGeneration() throws Exception {
+        TablePath path = TablePath.of(TABLE_PATH.getDatabaseName(), "indexed");
+        TableDescriptor descriptor = indexedDescriptor();
+        TableAssignment assignment =
+                TableAssignment.builder().add(0, BucketAssignment.of(0)).build();
+        long mainId =
+                metadataManager.createTableWithIndexes(
+                        path,
+                        remoteDataDir,
+                        descriptor,
+                        assignment,
+                        Collections.singletonMap("idx_value", assignment),
+                        ZkVersion.MATCH_ANY_VERSION.getVersion(),
+                        false);
+        IndexRegistration index =
+                zookeeperClient
+                        .getIndexRegistrations(path, descriptor.getSchema())
+                        .get("idx_value");
+        long indexId = index.getIndexTableId();
+        assertThat(metadataManager.resolvePhysicalTableInfo(path, mainId).isIndexTable()).isFalse();
+        IndexTableInfo indexInfo =
+                (IndexTableInfo) metadataManager.resolvePhysicalTableInfo(path, indexId);
+        assertThat(indexInfo.getMainTableId()).isEqualTo(mainId);
+        assertThat(indexInfo.getIndexName()).isEqualTo("idx_value");
+
+        IndexRegistration stale =
+                new IndexRegistration(
+                        mainId + 100, indexId, 1, index.getProperties(), remoteDataDir);
+        zookeeperClient
+                .getCuratorClient()
+                .setData()
+                .forPath(IndexZNode.path(path, "idx_value"), IndexZNode.encode(stale));
+        assertThatThrownBy(() -> metadataManager.resolvePhysicalTableInfo(path, indexId))
+                .isInstanceOf(TableNotExistException.class);
     }
 
     @ParameterizedTest
@@ -292,9 +468,17 @@ class MetadataManagerTest {
 
     private TableInfo createIndexedTableWithPartition() {
         metadataManager.dropTable(TABLE_PATH, false);
+        TableAssignment indexAssignment =
+                TableAssignment.builder().add(0, BucketAssignment.of(0)).build();
         long indexedTableId =
-                metadataManager.createTable(
-                        TABLE_PATH, remoteDataDir, indexedPartitionedTable("dt"), null, false);
+                metadataManager.createTableWithIndexes(
+                        TABLE_PATH,
+                        remoteDataDir,
+                        indexedPartitionedTable("dt"),
+                        null,
+                        Collections.singletonMap("by_id", indexAssignment),
+                        ZkVersion.MATCH_ANY_VERSION.getVersion(),
+                        false);
         createPartition(metadataManager, indexedTableId, "p1", false);
         return metadataManager.getTable(TABLE_PATH);
     }

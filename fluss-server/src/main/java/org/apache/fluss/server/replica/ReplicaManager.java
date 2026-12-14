@@ -46,7 +46,6 @@ import org.apache.fluss.memory.LazyMemorySegmentPool;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
-import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
@@ -129,7 +128,6 @@ import org.apache.fluss.server.utils.FatalErrorHandler;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
-import org.apache.fluss.server.zk.data.TableRegistration;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocator;
 import org.apache.fluss.utils.ByteArraySlice;
@@ -174,8 +172,7 @@ import java.util.stream.Stream;
 
 import static org.apache.fluss.config.ConfigOptions.KV_FORMAT_VERSION_2;
 import static org.apache.fluss.server.TabletManagerBase.getPartitionRegistration;
-import static org.apache.fluss.server.TabletManagerBase.getSchemaInfo;
-import static org.apache.fluss.server.TabletManagerBase.getTableRegistration;
+import static org.apache.fluss.server.TabletManagerBase.getTableInfo;
 import static org.apache.fluss.utils.ExceptionUtils.firstOrSuppressed;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
@@ -2436,8 +2433,12 @@ public class ReplicaManager implements ServerReconfigurable {
             Replica replicaToDelete = ((OnlineReplica) replica).getReplica();
             if (deleteLocal) {
                 if (allReplicas.remove(tb) != null) {
-                    serverMetricGroup.removeTableBucketMetricGroup(
-                            replicaToDelete.getPhysicalTablePath().getTablePath(), tb);
+                    if (replicaToDelete.getTableInfo().isIndexTable()) {
+                        serverMetricGroup.removeIndexBucketMetricGroup(tb);
+                    } else {
+                        serverMetricGroup.removeTableBucketMetricGroup(
+                                replicaToDelete.getPhysicalTablePath().getTablePath(), tb);
+                    }
                     replicaToDelete.delete();
                     localDiskManager.recordReplicaDelete(
                             replicaToDelete.getLogTablet().getDataDir(),
@@ -2457,6 +2458,7 @@ public class ReplicaManager implements ServerReconfigurable {
             if (deleteRemote && replicaToDelete.isLeader()) {
                 kvManager.deleteRemoteKvSnapshot(
                         replicaToDelete.getRemoteDataDir(),
+                        replicaToDelete.getTableInfo(),
                         replicaToDelete.getPhysicalTablePath(),
                         replicaToDelete.getTableBucket());
             }
@@ -2573,16 +2575,14 @@ public class ReplicaManager implements ServerReconfigurable {
     }
 
     private String getRemoteDataDir(
-            TableBucket tb,
-            PhysicalTablePath physicalTablePath,
-            TableRegistration tableRegistration)
+            TableBucket tb, PhysicalTablePath physicalTablePath, TableInfo tableInfo)
             throws Exception {
         if (tb.getPartitionId() != null) {
             PartitionRegistration partitionRegistration =
                     getPartitionRegistration(zkClient, physicalTablePath);
             return partitionRegistration.getRemoteDataDir();
         } else {
-            return tableRegistration.remoteDataDir;
+            return tableInfo.getRemoteDataDir();
         }
     }
 
@@ -2595,11 +2595,9 @@ public class ReplicaManager implements ServerReconfigurable {
                 PhysicalTablePath physicalTablePath = data.getPhysicalTablePath();
                 TablePath tablePath = physicalTablePath.getTablePath();
 
-                TableRegistration tableRegistration = getTableRegistration(zkClient, tablePath);
-                SchemaInfo schemaInfo = getSchemaInfo(zkClient, tablePath);
-                TableInfo tableInfo = tableRegistration.toTableInfo(tablePath, schemaInfo);
+                TableInfo tableInfo = getTableInfo(zkClient, tablePath, tb.getTableId());
 
-                String remoteDataDir = getRemoteDataDir(tb, physicalTablePath, tableRegistration);
+                String remoteDataDir = getRemoteDataDir(tb, physicalTablePath, tableInfo);
 
                 boolean isKvTable = tableInfo.hasPrimaryKey();
                 Optional<LogTablet> existingLogTabletOpt = logManager.getLog(tb);
@@ -2611,8 +2609,11 @@ public class ReplicaManager implements ServerReconfigurable {
                                                 localDiskManager.selectDataDirForNewBucket(
                                                         isKvTable));
                 BucketMetricGroup bucketMetricGroup =
-                        serverMetricGroup.addTableBucketMetricGroup(
-                                physicalTablePath, tb, isKvTable);
+                        tableInfo.isIndexTable()
+                                ? serverMetricGroup.addIndexBucketMetricGroup(
+                                        physicalTablePath.getTablePath(), tb, isKvTable)
+                                : serverMetricGroup.addTableBucketMetricGroup(
+                                        physicalTablePath, tb, isKvTable);
                 Replica replica =
                         new Replica(
                                 dataDir,

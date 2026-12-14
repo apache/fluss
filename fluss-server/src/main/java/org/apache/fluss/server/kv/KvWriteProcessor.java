@@ -141,8 +141,10 @@ public final class KvWriteProcessor {
             @Nullable RowTtlTimestampProvider rowTtlTimestampProvider,
             Clock clock,
             boolean skipUnchangedUpsert,
-            KvKeyLayout keyLayout) {
-        this.systemCodec = keyLayout == KvKeyLayout.NAMESPACED ? new SystemKvCodec() : null;
+            KvKeyLayout keyLayout,
+            KvValueLayout valueLayout) {
+        this.systemCodec =
+                keyLayout == KvKeyLayout.NAMESPACED ? new SystemKvCodec(valueLayout) : null;
         this.tableBucket = tableBucket;
         this.logTablet = logTablet;
         this.arrowWriterProvider = arrowWriterProvider;

@@ -1526,6 +1526,23 @@ pub struct PbTableMetadata {
     pub deleted_partition_ids_bitmap: ::core::option::Option<
         ::prost::alloc::vec::Vec<u8>,
     >,
+    #[prost(message, repeated, tag = "13")]
+    pub index_metadata: ::prost::alloc::vec::Vec<PbIndexMetadata>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PbIndexMetadata {
+    #[prost(int64, required, tag = "1")]
+    pub index_table_id: i64,
+    #[prost(string, optional, tag = "2")]
+    pub index_name: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(int32, optional, tag = "3")]
+    pub bucket_count: ::core::option::Option<i32>,
+    #[prost(message, repeated, tag = "4")]
+    pub bucket_metadata: ::prost::alloc::vec::Vec<PbBucketMetadata>,
+    /// Like PbTableMetadata.deleted, evicts cached metadata in incremental
+    /// UpdateMetadataRequest broadcasts; this is not soft deletion.
+    #[prost(bool, optional, tag = "5")]
+    pub deleted: ::core::option::Option<bool>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PbPartitionMetadata {

@@ -146,6 +146,7 @@ import org.apache.fluss.rpc.messages.PbGetConsumerOffsetsRequestBucket;
 import org.apache.fluss.rpc.messages.PbGetConsumerOffsetsRequestTable;
 import org.apache.fluss.rpc.messages.PbGetConsumerOffsetsResponseBucket;
 import org.apache.fluss.rpc.messages.PbGetConsumerOffsetsResponseTable;
+import org.apache.fluss.rpc.messages.PbIndexMetadata;
 import org.apache.fluss.rpc.messages.PbKeyValue;
 import org.apache.fluss.rpc.messages.PbKvSnapshot;
 import org.apache.fluss.rpc.messages.PbKvSnapshotLeaseForBucket;
@@ -712,6 +713,21 @@ public class ServerRpcMessageUtils {
                 .setTableName(tablePath.getTableName());
         pbTableMetadata.addAllBucketMetadatas(
                 toPbBucketMetadata(tableMetadata.getBucketMetadataList()));
+        if (internal) {
+            for (TableMetadata.IndexMetadata index : tableMetadata.getIndexMetadataList()) {
+                PbIndexMetadata pbIndexMetadata =
+                        pbTableMetadata.addIndexMetadata().setIndexTableId(index.getIndexTableId());
+                if (index.getIndexName() != null) {
+                    pbIndexMetadata.setIndexName(index.getIndexName());
+                }
+                if (index.getBucketCount() != null) {
+                    pbIndexMetadata.setBucketCount(index.getBucketCount());
+                }
+                pbIndexMetadata
+                        .setDeleted(index.isDeleted())
+                        .addAllBucketMetadatas(toPbBucketMetadata(index.getBucketMetadataList()));
+            }
+        }
         if (tableMetadata.isDeleted() && tableInfo.getTableId() != TableMetadata.DELETED_TABLE_ID) {
             pbTableMetadata.setDeleted(true);
         }
@@ -799,6 +815,22 @@ public class ServerRpcMessageUtils {
             bucketMetadata.add(toBucketMetadata(pbBucketMetadata));
         }
 
+        List<TableMetadata.IndexMetadata> indexes = new ArrayList<>();
+        for (PbIndexMetadata pbIndexMetadata : pbTableMetadata.getIndexMetadatasList()) {
+            List<BucketMetadata> indexBuckets = new ArrayList<>();
+            for (PbBucketMetadata pbBucketMetadata : pbIndexMetadata.getBucketMetadatasList()) {
+                indexBuckets.add(toBucketMetadata(pbBucketMetadata));
+            }
+            indexes.add(
+                    new TableMetadata.IndexMetadata(
+                            pbIndexMetadata.getIndexTableId(),
+                            pbIndexMetadata.hasIndexName() ? pbIndexMetadata.getIndexName() : null,
+                            pbIndexMetadata.hasBucketCount()
+                                    ? pbIndexMetadata.getBucketCount()
+                                    : null,
+                            indexBuckets,
+                            pbIndexMetadata.hasDeleted() && pbIndexMetadata.isDeleted()));
+        }
         return new TableMetadata(
                 tableInfo,
                 bucketMetadata,
@@ -806,7 +838,8 @@ public class ServerRpcMessageUtils {
                 pbTableMetadata.hasDeletedPartitionIdsBitmap()
                         ? PartitionTombstone.fromBitmapBytes(
                                 pbTableMetadata.getDeletedPartitionIdsBitmap())
-                        : null);
+                        : null,
+                indexes);
     }
 
     private static BucketMetadata toBucketMetadata(PbBucketMetadata pbBucketMetadata) {

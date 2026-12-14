@@ -19,6 +19,7 @@ package org.apache.fluss.server.coordinator;
 
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.cluster.rebalance.ServerTag;
+import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
@@ -423,13 +424,19 @@ public class CoordinatorContext {
         return replicasInServer;
     }
 
-    public void putTablePath(long tableId, TablePath tablePath) {
-        this.tablePathById.put(tableId, tablePath);
-        this.tableIdByPath.put(tablePath, tableId);
+    /** Registers a physical table. Only the owner is addressable by name. */
+    public void registerTable(TableInfo tableInfo) {
+        long tableId = tableInfo.getTableId();
+        updateTableInfo(tableInfo);
+        tablePathById.put(tableId, tableInfo.getTablePath());
+        if (!(tableInfo instanceof IndexTableInfo)) {
+            tableIdByPath.put(tableInfo.getTablePath(), tableId);
+        }
     }
 
-    public void putTableInfo(TableInfo tableInfo) {
-        this.tableInfoById.put(tableInfo.getTableId(), tableInfo);
+    /** Updates schema or properties without changing path ownership. */
+    public void updateTableInfo(TableInfo tableInfo) {
+        tableInfoById.put(tableInfo.getTableId(), tableInfo);
     }
 
     public void putPartition(

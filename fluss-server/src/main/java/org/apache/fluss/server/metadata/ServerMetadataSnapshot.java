@@ -70,6 +70,45 @@ public class ServerMetadataSnapshot {
     private final Map<Long, Long> bucketCountEpochByTableId;
 
     private final Map<Long, PartitionTombstone> partitionTombstones;
+    private final Map<Long, IndexMetadataEntry> indexes;
+
+    /** Owning table of a physical index. */
+    static final class IndexMetadataEntry {
+        private final TablePath ownerTablePath;
+        private final long mainTableId;
+
+        @Nullable private final String indexName;
+        @Nullable private final Integer bucketCount;
+
+        IndexMetadataEntry(
+                TablePath ownerTablePath,
+                long mainTableId,
+                @Nullable String indexName,
+                @Nullable Integer bucketCount) {
+            this.ownerTablePath = ownerTablePath;
+            this.mainTableId = mainTableId;
+            this.indexName = indexName;
+            this.bucketCount = bucketCount;
+        }
+
+        @Nullable
+        String getIndexName() {
+            return indexName;
+        }
+
+        @Nullable
+        Integer getBucketCount() {
+            return bucketCount;
+        }
+
+        TablePath getOwnerTablePath() {
+            return ownerTablePath;
+        }
+
+        long getMainTableId() {
+            return mainTableId;
+        }
+    }
 
     public ServerMetadataSnapshot(
             @Nullable ServerInfo coordinatorServer,
@@ -81,7 +120,9 @@ public class ServerMetadataSnapshot {
             Map<Long, Map<Integer, BucketMetadata>> bucketMetadataMapForPartitions,
             Map<TablePartition, Integer> partitionBucketCounts,
             Map<Long, Long> bucketCountEpochByTableId,
-            Map<Long, PartitionTombstone> partitionTombstones) {
+            Map<Long, PartitionTombstone> partitionTombstones,
+            Map<Long, IndexMetadataEntry> indexes) {
+        this.indexes = Collections.unmodifiableMap(indexes);
         this.partitionTombstones = Collections.unmodifiableMap(partitionTombstones);
         this.coordinatorServer = coordinatorServer;
         this.aliveTabletServers = Collections.unmodifiableMap(aliveTabletServers);
@@ -107,6 +148,7 @@ public class ServerMetadataSnapshot {
     public static ServerMetadataSnapshot empty() {
         return new ServerMetadataSnapshot(
                 null,
+                Collections.emptyMap(),
                 Collections.emptyMap(),
                 Collections.emptyMap(),
                 Collections.emptyMap(),
@@ -161,7 +203,15 @@ public class ServerMetadataSnapshot {
     }
 
     public Optional<TablePath> getTablePath(long tableId) {
+        IndexMetadataEntry index = indexes.get(tableId);
+        if (index != null) {
+            return Optional.of(index.getOwnerTablePath());
+        }
         return Optional.ofNullable(pathByTableId.get(tableId));
+    }
+
+    Map<Long, IndexMetadataEntry> getIndexes() {
+        return indexes;
     }
 
     public Map<TablePath, Long> getTableIdByPath() {

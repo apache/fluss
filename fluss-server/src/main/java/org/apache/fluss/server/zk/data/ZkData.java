@@ -226,6 +226,47 @@ public final class ZkData {
         }
     }
 
+    /** Parent znode for a table's index registrations. */
+    public static final class IndexesZNode {
+        /** Returns the path of the index registration directory. */
+        public static String path(TablePath tablePath) {
+            return TableZNode.path(tablePath) + "/indexes";
+        }
+    }
+
+    /** Znode for one declared index's registration. */
+    public static final class IndexZNode {
+        /** Returns the path of one index registration. */
+        public static String path(TablePath tablePath, String indexName) {
+            return IndexesZNode.path(tablePath) + "/" + indexName;
+        }
+
+        /** Returns the table and index name for an exact index registration path, or null. */
+        @Nullable
+        public static Tuple2<TablePath, String> parsePath(String zkPath) {
+            int separator = zkPath.lastIndexOf("/indexes/");
+            if (separator < 0) {
+                return null;
+            }
+            TablePath tablePath = TableZNode.parsePath(zkPath.substring(0, separator));
+            String name = zkPath.substring(separator + "/indexes/".length());
+            return tablePath != null && Schema.Index.isValidIndexName(name)
+                    ? Tuple2.of(tablePath, name)
+                    : null;
+        }
+
+        /** Serializes the registration for storage in ZooKeeper. */
+        public static byte[] encode(IndexRegistration registration) {
+            return JsonSerdeUtils.writeValueAsBytes(
+                    registration, IndexRegistrationJsonSerde.INSTANCE);
+        }
+
+        /** Decodes the registration, failing on invalid data. */
+        public static IndexRegistration decode(byte[] bytes) {
+            return JsonSerdeUtils.readValue(bytes, IndexRegistrationJsonSerde.INSTANCE);
+        }
+    }
+
     /**
      * The znode for a table which stores the partitions information. The znode path is:
      *

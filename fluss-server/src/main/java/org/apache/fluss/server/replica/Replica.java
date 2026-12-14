@@ -36,6 +36,7 @@ import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.exception.TooManyScannersException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.ChangelogImage;
+import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
@@ -54,16 +55,19 @@ import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.record.LogRecords;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.row.encode.KvKeyLayout;
+import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.rpc.util.PredicateMessageUtils;
 import org.apache.fluss.server.SequenceIDCounter;
+import org.apache.fluss.server.TabletManagerBase.TabletType;
 import org.apache.fluss.server.coordinator.CoordinatorContext;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.kv.KvManager;
 import org.apache.fluss.server.kv.KvRecoverHelper;
 import org.apache.fluss.server.kv.KvStateLookupResult;
 import org.apache.fluss.server.kv.KvTablet;
+import org.apache.fluss.server.kv.KvValueTagSpec;
 import org.apache.fluss.server.kv.RemoteLogFetcher;
 import org.apache.fluss.server.kv.autoinc.AutoIncIDRange;
 import org.apache.fluss.server.kv.historical.HistoricalValueLookup;
@@ -96,6 +100,7 @@ import org.apache.fluss.server.log.LogReadInfo;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.log.checkpoint.OffsetCheckpointFile;
 import org.apache.fluss.server.log.remote.RemoteLogManager;
+import org.apache.fluss.server.metadata.FixedSchemaGetter;
 import org.apache.fluss.server.metadata.ServerMetadataCache;
 import org.apache.fluss.server.metadata.TabletServerMetadataCache;
 import org.apache.fluss.server.metrics.group.BucketMetricGroup;
@@ -113,7 +118,6 @@ import org.apache.fluss.server.zk.data.ZkData;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.ByteArraySlice;
 import org.apache.fluss.utils.CloseableRegistry;
-import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.IOUtils;
 import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.function.FunctionWithException;
@@ -149,6 +153,7 @@ import java.util.function.IntSupplier;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
+import static org.apache.fluss.server.TabletManagerBase.remoteTabletDir;
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 import static org.apache.fluss.utils.Preconditions.checkState;
@@ -285,11 +290,13 @@ public final class Replica {
         this.fatalErrorHandler = fatalErrorHandler;
         this.bucketMetricGroup = bucketMetricGroup;
         this.schemaGetter =
-                metadataCache.subscribeWithInitialSchema(
-                        physicalPath.getTablePath(),
-                        tableInfo.getTableId(),
-                        tableInfo.getSchemaId(),
-                        tableInfo.getSchema());
+                tableInfo.isIndexTable()
+                        ? new FixedSchemaGetter(tableInfo.getSchemaId(), tableInfo.getSchema())
+                        : metadataCache.subscribeWithInitialSchema(
+                                physicalPath.getTablePath(),
+                                tableInfo.getTableId(),
+                                tableInfo.getSchemaId(),
+                                tableInfo.getSchema());
         this.tableInfo = tableInfo;
         TableConfig tableConfig = tableInfo.getTableConfig();
         this.tableMinInSyncReplicas = tableConfig.getMinInSyncReplicas().orElse(null);
@@ -492,8 +499,8 @@ public final class Replica {
 
     /** Returns the remote directory assigned to this replica's log tablet. */
     public FsPath getRemoteLogTabletDir() {
-        return FlussPaths.remoteLogTabletDir(
-                FlussPaths.remoteLogDir(getRemoteDataDir()), physicalPath, tableBucket);
+        return remoteTabletDir(
+                TabletType.LOG, getRemoteDataDir(), tableInfo, physicalPath, tableBucket);
     }
 
     boolean requiresLeaderActivation(int requestLeaderEpoch) {
@@ -904,6 +911,15 @@ public final class Replica {
         checkNotNull(kvManager);
         TableInfo recoveryTableInfo = tableInfo;
         TableConfig tableConfig = recoveryTableInfo.getTableConfig();
+        KvValueTagSpec valueTagSpec = null;
+        if (recoveryTableInfo instanceof IndexTableInfo
+                && KvValueLayout.fromTableConfig(tableConfig).hasValueTag()) {
+            IndexTableInfo index = (IndexTableInfo) recoveryTableInfo;
+            valueTagSpec =
+                    KvValueTagSpec.forPartitionedIndex(
+                            index,
+                            () -> metadataCache.getPartitionTombstone(index.getMainTableId()));
+        }
         long startTime = clock.milliseconds();
         LOG.info("Start to init kv tablet for {} of table {}.", tableBucket, physicalPath);
 
@@ -944,7 +960,9 @@ public final class Replica {
                 downloadKvSnapshots(completedSnapshot, tabletDir.toPath());
 
                 // as we have downloaded kv files into the tablet dir, now, we can load it
-                kvTablet = kvManager.loadKv(tabletDir, schemaGetter, this::onKvFlushComplete);
+                kvTablet =
+                        kvManager.loadKv(
+                                tabletDir, schemaGetter, this::onKvFlushComplete, valueTagSpec);
 
                 checkNotNull(kvTablet, "kv tablet should not be null.");
                 restoreStartOffset = completedSnapshot.getLogOffset();
@@ -973,7 +991,8 @@ public final class Replica {
                                 logTablet,
                                 recoveryTableInfo,
                                 schemaGetter,
-                                this::onKvFlushComplete);
+                                this::onKvFlushComplete,
+                                valueTagSpec);
 
                 rowCount =
                         isHistoricalPartition()
@@ -1229,9 +1248,9 @@ public final class Replica {
 
             Supplier<Integer> coordinatorEpochSupplier = () -> coordinatorEpoch;
 
-            FsPath remoteKvDir = FlussPaths.remoteKvDir(remoteDataDir);
             FsPath remoteKvTabletDir =
-                    FlussPaths.remoteKvTabletDir(remoteKvDir, physicalPath, tableBucket);
+                    remoteTabletDir(
+                            TabletType.KV, remoteDataDir, tableInfo, physicalPath, tableBucket);
 
             kvTabletSnapshotTarget =
                     new KvTabletSnapshotTarget(

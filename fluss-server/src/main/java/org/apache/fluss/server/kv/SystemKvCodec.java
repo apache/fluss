@@ -21,6 +21,7 @@ import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.SchemaInfo;
+import org.apache.fluss.record.BinaryValue;
 import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
@@ -28,10 +29,12 @@ import org.apache.fluss.row.compacted.CompactedRow;
 import org.apache.fluss.row.compacted.CompactedRowDeserializer;
 import org.apache.fluss.row.encode.CompactedKeyEncoder;
 import org.apache.fluss.row.encode.CompactedRowEncoder;
+import org.apache.fluss.row.encode.KeyExcludedValueCodec;
 import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.encode.ValueEncoder;
+import org.apache.fluss.server.metadata.FixedSchemaGetter;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
@@ -57,15 +60,23 @@ final class SystemKvCodec {
     private static final int SYS_PAYLOAD_COLUMN_ID = -3;
 
     static final short INDEX_PROGRESS_SCHEMA_ID = 0;
+    static final long NO_PARTITION_ID = -1L;
     // Source bucket's applied exclusive end offset, not a target bucket WAL offset.
     static final Schema INDEX_PROGRESS_SCHEMA =
             Schema.newBuilder()
+                    .column("source_partition_id", DataTypes.BIGINT().copy(false))
                     .column("source_bucket_id", DataTypes.INT().copy(false))
                     .column("source_offset", DataTypes.BIGINT().copy(false))
-                    .primaryKey("source_bucket_id")
+                    .primaryKey("source_partition_id", "source_bucket_id")
                     .build();
 
+    private final KvValueLayout valueLayout;
+
     @Nullable private Encoding indexProgressEncoding;
+
+    SystemKvCodec(KvValueLayout valueLayout) {
+        this.valueLayout = valueLayout;
+    }
 
     List<EncodedSystemRecord> encodeSystemRecords(List<KvSystemRecord> records) {
         List<EncodedSystemRecord> result = new ArrayList<>(records.size());
@@ -73,21 +84,20 @@ final class SystemKvCodec {
             checkArgument(record != null, "System record must not be null");
             Encoding encoding = encoding(record.namespace, INDEX_PROGRESS_SCHEMA_ID);
             validate(encoding, record.row, record.delete);
-            byte[] key =
-                    KvKeyLayout.NAMESPACED.encode(
-                            record.namespace, encoding.keys.encodeKey(record.row));
             encoding.rows.startNewRow();
             for (int i = 0; i < encoding.getters.length; i++) {
                 encoding.rows.encodeField(i, encoding.getters[i].getFieldOrNull(record.row));
             }
-            byte[] payload =
-                    ValueEncoder.encodeValue(INDEX_PROGRESS_SCHEMA_ID, encoding.rows.finishRow());
+            CompactedRow fullRow = encoding.rows.finishRow();
+            byte[] walPayload = ValueEncoder.encodeValue(INDEX_PROGRESS_SCHEMA_ID, fullRow);
             result.add(
-                    new EncodedSystemRecord(
+                    buildRecord(
+                            encoding,
                             record.namespace,
                             record.delete ? ChangeType.DELETE : ChangeType.UPDATE_AFTER,
-                            key,
-                            payload));
+                            INDEX_PROGRESS_SCHEMA_ID,
+                            fullRow,
+                            walPayload));
         }
         return result;
     }
@@ -181,7 +191,7 @@ final class SystemKvCodec {
     static InternalRow toSystemWalRow(int walFieldCount, EncodedSystemRecord record) {
         GenericRow row = new GenericRow(walFieldCount);
         row.setField(walFieldCount - 2, record.namespace.id());
-        row.setField(walFieldCount - 1, record.payload);
+        row.setField(walFieldCount - 1, record.walPayload);
         return row;
     }
 
@@ -196,7 +206,8 @@ final class SystemKvCodec {
                 "Unknown INDEX_PROGRESS schema id: %s",
                 schemaId);
         if (indexProgressEncoding == null) {
-            indexProgressEncoding = new Encoding(INDEX_PROGRESS_SCHEMA);
+            indexProgressEncoding =
+                    new Encoding(INDEX_PROGRESS_SCHEMA_ID, INDEX_PROGRESS_SCHEMA, valueLayout);
         }
         return indexProgressEncoding;
     }
@@ -207,24 +218,47 @@ final class SystemKvCodec {
                 type == ChangeType.UPDATE_AFTER || type == ChangeType.DELETE,
                 "Invalid system change type: %s",
                 type);
-        checkArgument(payload != null && payload.length >= Short.BYTES, "Invalid system payload");
+        int rowOffset = KvValueLayout.PLAIN.rowPayloadOffset();
+        checkArgument(payload != null && payload.length > rowOffset, "Invalid system payload");
         MemorySegment segment = MemorySegment.wrap(payload);
         short schemaId = KvValueLayout.PLAIN.readSchemaId(segment);
         Encoding encoding = encoding(namespace, schemaId);
         CompactedRow row = new CompactedRow(encoding.types.length, encoding.deserializer);
-        row.pointTo(segment, Short.BYTES, payload.length - Short.BYTES);
+        row.pointTo(segment, rowOffset, payload.length - rowOffset);
         validate(encoding, row, type == ChangeType.DELETE);
-        byte[] key = KvKeyLayout.NAMESPACED.encode(namespace, encoding.keys.encodeKey(row));
-        return new EncodedSystemRecord(namespace, type, key, payload);
+        return buildRecord(encoding, namespace, type, schemaId, row, payload);
     }
 
-    private static void validate(Encoding encoding, InternalRow row, boolean delete) {
+    private static EncodedSystemRecord buildRecord(
+            Encoding encoding,
+            KvNamespace namespace,
+            ChangeType type,
+            short schemaId,
+            CompactedRow row,
+            byte[] payload) {
+        byte[] key = KvKeyLayout.NAMESPACED.encode(namespace, encoding.keys.encodeKey(row));
+        return new EncodedSystemRecord(
+                namespace,
+                type,
+                key,
+                payload,
+                type == ChangeType.DELETE
+                        ? null
+                        : encoding.kvValueEncoder.encode(new BinaryValue(schemaId, row)));
+    }
+
+    private void validate(Encoding encoding, InternalRow row, boolean delete) {
         checkArgument(
                 row.getFieldCount() == encoding.types.length,
                 "System row must use the full namespace schema");
         for (int key : encoding.primaryKeys) {
             checkArgument(!row.isNullAt(key), "System primary key must not be null");
         }
+        long partitionId = row.getLong(0);
+        checkArgument(
+                valueLayout.hasValueTag() ? partitionId >= 0 : partitionId == NO_PARTITION_ID,
+                "Invalid INDEX_PROGRESS source partition ID: %s",
+                partitionId);
         if (!delete) {
             for (int i = 0; i < encoding.types.length; i++) {
                 checkArgument(
@@ -246,22 +280,29 @@ final class SystemKvCodec {
         final KvNamespace namespace;
         final ChangeType changeType;
         final byte[] key;
-        final byte[] payload;
+        final byte[] walPayload;
+        @Nullable private final byte[] kvValue;
 
-        EncodedSystemRecord(KvNamespace namespace, ChangeType type, byte[] key, byte[] payload) {
+        EncodedSystemRecord(
+                KvNamespace namespace,
+                ChangeType type,
+                byte[] key,
+                byte[] walPayload,
+                @Nullable byte[] kvValue) {
             this.namespace = namespace;
             this.changeType = type;
             this.key = key;
-            this.payload = payload;
+            this.walPayload = walPayload;
+            this.kvValue = kvValue;
         }
 
         @Nullable
         byte[] kvValue() {
-            return changeType == ChangeType.DELETE ? null : payload;
+            return kvValue;
         }
 
         long stateBytes() {
-            return (long) key.length + (changeType == ChangeType.DELETE ? 0L : payload.length);
+            return (long) key.length + (kvValue == null ? 0L : kvValue.length);
         }
     }
 
@@ -273,7 +314,9 @@ final class SystemKvCodec {
         final CompactedRowEncoder rows;
         final CompactedRowDeserializer deserializer;
 
-        Encoding(Schema schema) {
+        final KeyExcludedValueCodec.Encoder kvValueEncoder;
+
+        Encoding(short schemaId, Schema schema, KvValueLayout valueLayout) {
             types = schema.getRowType().getChildren().toArray(new DataType[0]);
             primaryKeys = schema.getPrimaryKeyIndexes();
             // Keep NOT NULL types for upsert validation; nullable encoding permits key-only DELETE.
@@ -285,6 +328,13 @@ final class SystemKvCodec {
                             schema.getRowType(), schema.getPrimaryKeyColumnNames());
             rows = new CompactedRowEncoder(nullable);
             deserializer = new CompactedRowDeserializer(nullable);
+            kvValueEncoder =
+                    KeyExcludedValueCodec.create(
+                                    new FixedSchemaGetter(schemaId, schema),
+                                    valueLayout,
+                                    schema.getPrimaryKeyColumnNames(),
+                                    KvKeyLayout.NAMESPACED)
+                            .newEncoder(valueLayout.hasValueTag() ? row -> row.getLong(0) : null);
         }
     }
 }
