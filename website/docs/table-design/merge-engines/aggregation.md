@@ -1550,7 +1550,7 @@ Java callers can use `retract(row)` in the default merge mode independently of t
 
 #### Fluss Validation
 
-The Flink SQL sink validates its job options during planning. Field rules are validated when the table is created and stored in its schema; statement hints cannot change them. The writer checks idempotence when it receives a RETRACT. The server checks participating fields against the record's input schema, the writer's target columns and the persisted aggregation rules. An unsupported participating field produces an `InvalidKvMutationException` that identifies the column.
+The Flink SQL sink validates its job options during planning. Field rules are validated when the table is created and stored in its schema; statement hints cannot change them. Writers created with `enableRetract()` (including retract-enabled Flink sinks) check `client.writer.enable-idempotence` when the writer is created, while a default Java writer checks it when `retract()` is called. The server checks participating fields against the record's input schema, the writer's target columns and the persisted aggregation rules. An unsupported participating field produces an `InvalidKvMutationException` that identifies the column.
 
 For example, a table with a SUM field and a MAX field accepts forward contributions to both, even with retract enabled. An actual retract targeting both fields fails for MAX. Targeting only the SUM field, or configuring the MAX field with `ignore-retract=true`, permits the retract while preserving MAX. Ignoring retract does not recompute the maximum after a historical maximum is removed.
 
