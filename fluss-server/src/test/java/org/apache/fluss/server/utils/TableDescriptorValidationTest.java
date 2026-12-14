@@ -328,6 +328,63 @@ class TableDescriptorValidationTest {
                 null);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"true", "false", "FALSE"})
+    void testVersionedUpdateOnEqual(String updateOnEqual) {
+        TableDescriptorValidation.validateTableDescriptor(versionedTable(updateOnEqual), 100, null);
+    }
+
+    @Test
+    void testInvalidVersionedUpdateOnEqual() {
+        assertThatThrownBy(
+                        () ->
+                                TableDescriptorValidation.validateTableDescriptor(
+                                        versionedTable("invalid"), 100, null))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining(
+                        "Invalid value for config 'table.merge-engine.versioned.update-on-equal'");
+    }
+
+    @Test
+    void testUpdateOnEqualRequiresVersionedEngine() {
+        String key = ConfigOptions.TABLE_MERGE_ENGINE_VERSION_UPDATE_ON_EQUAL.key();
+        String engine = ConfigOptions.TABLE_MERGE_ENGINE.key();
+        for (TableDescriptor table :
+                Arrays.asList(
+                        logTableWithProperty(key, "false"),
+                        pkTableWithProperty(key, "true"),
+                        pkTableWithProperties(key, "false", engine, "first_row"),
+                        pkTableWithProperties(key, "false", engine, "aggregation"))) {
+            assertThatThrownBy(
+                            () ->
+                                    TableDescriptorValidation.validateTableDescriptor(
+                                            table, 100, null))
+                    .isInstanceOf(InvalidConfigException.class)
+                    .hasMessageContaining(key)
+                    .hasMessageContaining("only supported for the versioned merge engine");
+        }
+    }
+
+    @Test
+    void testVersionedUpdateOnEqualCannotBeAltered() {
+        TableInfo table =
+                TableInfo.of(
+                        TablePath.of("db", "t"),
+                        1L,
+                        1,
+                        versionedTable("false"),
+                        "file://remote",
+                        1L,
+                        1L);
+        String key = ConfigOptions.TABLE_MERGE_ENGINE_VERSION_UPDATE_ON_EQUAL.key();
+        assertThatThrownBy(
+                        () ->
+                                TableDescriptorValidation.validateAlterTableProperties(
+                                        table, Collections.singleton(key)))
+                .isInstanceOf(InvalidAlterTableException.class)
+                .hasMessageContaining(key);
+    }
+
     @Test
     void testSkipUnchangedUpsertsRequiresPrimaryKey() {
         assertThatThrownBy(
@@ -881,6 +938,15 @@ class TableDescriptorValidationTest {
                 .property(key, value)
                 .build()
                 .withReplicationFactor(3);
+    }
+
+    private TableDescriptor versionedTable(String updateOnEqual) {
+        Map<String, String> properties = new HashMap<>();
+        properties.put(ConfigOptions.TABLE_MERGE_ENGINE.key(), "versioned");
+        properties.put(ConfigOptions.TABLE_MERGE_ENGINE_VERSION_COLUMN.key(), "a");
+        properties.put(
+                ConfigOptions.TABLE_MERGE_ENGINE_VERSION_UPDATE_ON_EQUAL.key(), updateOnEqual);
+        return pkTableWithProperties(properties);
     }
 
     private TableInfo plainTableInfo() {

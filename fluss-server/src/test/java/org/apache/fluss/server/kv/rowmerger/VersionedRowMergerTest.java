@@ -36,6 +36,7 @@ import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 import java.util.stream.Stream;
 
 import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
@@ -126,37 +127,27 @@ class VersionedRowMergerTest {
         Schema schema =
                 Schema.newBuilder().column("a", type).column("b", DataTypes.STRING()).build();
         RowType rowType = schema.getRowType();
-        VersionedRowMerger merger = new VersionedRowMerger("a", DeleteBehavior.DISABLE);
-        merger.configureTargetColumns(null, (short) 1, schema);
-
-        for (TestSpec testSpec : testSpecs) {
-            BinaryValue oldValue = binaryValue(rowType, new Object[] {testSpec.oldValue, "dummy"});
-            BinaryValue newValue = binaryValue(rowType, new Object[] {testSpec.newValue, "dummy"});
-            BinaryValue mergedValue = merger.merge(oldValue, newValue);
-            if (testSpec.expected.equals("old")) {
-                assertThat(mergedValue).isSameAs(oldValue);
-            } else if (testSpec.expected.equals("new")) {
-                assertThat(mergedValue).isSameAs(newValue);
-            } else {
-                throw new IllegalArgumentException("Unknown expected value: " + testSpec.expected);
+        for (boolean updateOnEqual : new boolean[] {true, false}) {
+            VersionedRowMerger merger =
+                    new VersionedRowMerger("a", updateOnEqual, DeleteBehavior.DISABLE);
+            merger.configureTargetColumns(null, (short) 1, schema);
+            BinaryValue first = binaryValue(rowType, new Object[] {null, "first"});
+            BinaryValue second = binaryValue(rowType, new Object[] {null, "second"});
+            assertThat(merger.merge(null, first)).isSameAs(first);
+            assertThat(merger.merge(first, second)).isSameAs(updateOnEqual ? second : first);
+            for (TestSpec spec : testSpecs) {
+                BinaryValue oldValue = binaryValue(rowType, new Object[] {spec.oldValue, "old"});
+                BinaryValue newValue = binaryValue(rowType, new Object[] {spec.newValue, "new"});
+                boolean keepOld =
+                        spec.expected.equals("old")
+                                || (!updateOnEqual && Objects.equals(spec.oldValue, spec.newValue));
+                assertThat(merger.merge(oldValue, newValue))
+                        .as(
+                                "updateOnEqual=%s: %s -> %s",
+                                updateOnEqual, spec.oldValue, spec.newValue)
+                        .isSameAs(keepOld ? oldValue : newValue);
             }
         }
-    }
-
-    @Test
-    void testMergeWithNullOldValueReturnsNewValue() {
-        Schema schema =
-                Schema.newBuilder()
-                        .column("a", DataTypes.INT())
-                        .column("b", DataTypes.STRING())
-                        .build();
-        RowType rowType = schema.getRowType();
-        VersionedRowMerger merger = new VersionedRowMerger("a", DeleteBehavior.DISABLE);
-        merger.configureTargetColumns(null, (short) 1, schema);
-
-        BinaryValue newValue = binaryValue(rowType, new Object[] {42, "first"});
-        BinaryValue result = merger.merge(null, newValue);
-        assertThat(result).isSameAs(newValue);
     }
 
     @Test
@@ -166,7 +157,7 @@ class VersionedRowMergerTest {
                         .column("a", DataTypes.INT())
                         .column("b", DataTypes.STRING())
                         .build();
-        VersionedRowMerger merger = new VersionedRowMerger("a", DeleteBehavior.DISABLE);
+        VersionedRowMerger merger = new VersionedRowMerger("a", true, DeleteBehavior.DISABLE);
         merger.configureTargetColumns(null, (short) 1, schema);
 
         assertThat(merger.deleteBehavior()).isEqualTo(DeleteBehavior.DISABLE);
@@ -181,7 +172,7 @@ class VersionedRowMergerTest {
                         .column("b", DataTypes.STRING())
                         .build();
         RowType rowType = schema.getRowType();
-        VersionedRowMerger merger = new VersionedRowMerger("a", DeleteBehavior.DISABLE);
+        VersionedRowMerger merger = new VersionedRowMerger("a", true, DeleteBehavior.DISABLE);
         merger.configureTargetColumns(null, (short) 1, schema);
         BinaryValue oldValue = binaryValue(rowType, new Object[] {11, "dummy"});
         BinaryValue newValue = binaryValue(rowType, new Object[] {2, "dummy"});
