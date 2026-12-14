@@ -366,8 +366,7 @@ class LakeEnabledPartitionDropManagerTest {
                     false,
                     buckets);
             partitionId = registration().getPartitionId();
-            context.putTablePath(1, path);
-            context.putTableInfo(table);
+            context.registerTable(table);
             context.putPartition(
                     partitionId,
                     PhysicalTablePath.of(path, PARTITION_NAME),

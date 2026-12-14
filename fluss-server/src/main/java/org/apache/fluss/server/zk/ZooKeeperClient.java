@@ -1059,33 +1059,12 @@ public class ZooKeeperClient implements AutoCloseable {
         return getPartitionRegistrations(tablePath, getPartitions(tablePath));
     }
 
-    /**
-     * Freezes a partition only if its registration matches the expected table and partition IDs.
-     */
+    /** Freezes the partition only if both the table and partition IDs match. */
     public Optional<PartitionRegistration> markPartitionFrozen(
             TablePath tablePath, String partitionName, TablePartition expectedPartition)
             throws Exception {
-        VersionedData<PartitionRegistration> partition =
-                getPartitionWithVersion(tablePath, partitionName).orElse(null);
-        if (partition == null || !expectedPartition.equals(partition.data().toTablePartition())) {
-            return Optional.empty();
-        }
-        PartitionRegistration registration = partition.data();
-        if (registration.isFrozen()) {
-            return Optional.of(registration);
-        }
-
-        PartitionRegistration frozenRegistration = registration.withFrozen();
-        try {
-            zkClient.setData()
-                    .withVersion(partition.zkVersion())
-                    .forPath(
-                            PartitionZNode.path(tablePath, partitionName),
-                            PartitionZNode.encode(frozenRegistration));
-            return Optional.of(frozenRegistration);
-        } catch (KeeperException.NoNodeException e) {
-            return Optional.empty();
-        }
+        return ZkPartitionOperations.markPartitionFrozen(
+                this, tablePath, partitionName, expectedPartition);
     }
 
     /** Get the partition name and registrations for the partitions of tables in ZK. */
@@ -1487,26 +1466,8 @@ public class ZooKeeperClient implements AutoCloseable {
             long expectedPartitionId,
             boolean updateTombstone)
             throws Exception {
-        VersionedData<PartitionRegistration> partition =
-                getPartitionWithVersion(tablePath, partitionName).orElse(null);
-        if (partition == null
-                || partition.data().getPartitionId() != expectedPartitionId
-                || !partition.data().isFrozen()) {
-            return false;
-        }
-        if (updateTombstone) {
-            return deletePartitionWithTombstone(
-                    tablePath, partition.data().getTableId(), partitionName, expectedPartitionId);
-        }
-
-        try {
-            zkClient.delete()
-                    .withVersion(partition.zkVersion())
-                    .forPath(PartitionZNode.path(tablePath, partitionName));
-            return true;
-        } catch (KeeperException.NoNodeException e) {
-            return false;
-        }
+        return ZkPartitionOperations.deleteFrozenPartitionIfMatches(
+                this, tablePath, partitionName, expectedPartitionId, updateTombstone);
     }
 
     /** Register partition assignment and metadata in transaction. */
