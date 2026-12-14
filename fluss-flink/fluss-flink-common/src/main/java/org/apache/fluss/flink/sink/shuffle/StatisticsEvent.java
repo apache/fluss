@@ -34,10 +34,10 @@ class StatisticsEvent implements OperatorEvent {
         this.statisticsBytes = statisticsBytes;
     }
 
-    static StatisticsEvent createStatisticsEvent(
+    static <K> StatisticsEvent createStatisticsEvent(
             long checkpointId,
-            DataStatistics statistics,
-            TypeSerializer<DataStatistics> statisticsSerializer) {
+            DataStatistics<K> statistics,
+            TypeSerializer<DataStatistics<K>> statisticsSerializer) {
         return new StatisticsEvent(
                 checkpointId,
                 StatisticsUtil.serializeDataStatistics(statistics, statisticsSerializer));

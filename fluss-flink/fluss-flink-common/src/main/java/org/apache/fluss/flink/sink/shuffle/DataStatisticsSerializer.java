@@ -33,12 +33,12 @@ import java.util.Map;
 
 /** Serializer for {@link DataStatistics}. */
 @Internal
-public class DataStatisticsSerializer extends TypeSerializer<DataStatistics> {
-    private final MapSerializer<String, Long> mapSerializer;
+public class DataStatisticsSerializer<K> extends TypeSerializer<DataStatistics<K>> {
+    private final MapSerializer<K, Long> mapSerializer;
 
-    public DataStatisticsSerializer() {
-        this.mapSerializer =
-                new MapSerializer<>(StringSerializer.INSTANCE, LongSerializer.INSTANCE);
+    /** Creates a serializer for the configured shuffle key type. */
+    public DataStatisticsSerializer(TypeSerializer<K> keySerializer) {
+        this.mapSerializer = new MapSerializer<>(keySerializer, LongSerializer.INSTANCE);
     }
 
     @Override
@@ -47,22 +47,22 @@ public class DataStatisticsSerializer extends TypeSerializer<DataStatistics> {
     }
 
     @Override
-    public TypeSerializer<DataStatistics> duplicate() {
-        return new DataStatisticsSerializer();
+    public TypeSerializer<DataStatistics<K>> duplicate() {
+        return new DataStatisticsSerializer<>(mapSerializer.getKeySerializer().duplicate());
     }
 
     @Override
-    public DataStatistics createInstance() {
-        return new DataStatistics();
+    public DataStatistics<K> createInstance() {
+        return new DataStatistics<>();
     }
 
     @Override
-    public DataStatistics copy(DataStatistics from) {
-        return new DataStatistics(from.result());
+    public DataStatistics<K> copy(DataStatistics<K> from) {
+        return new DataStatistics<>(mapSerializer.copy(from.result()));
     }
 
     @Override
-    public DataStatistics copy(DataStatistics from, DataStatistics reuse) {
+    public DataStatistics<K> copy(DataStatistics<K> from, DataStatistics<K> reuse) {
         // no benefit of reuse
         return copy(from);
     }
@@ -73,18 +73,18 @@ public class DataStatisticsSerializer extends TypeSerializer<DataStatistics> {
     }
 
     @Override
-    public void serialize(DataStatistics record, DataOutputView target) throws IOException {
+    public void serialize(DataStatistics<K> record, DataOutputView target) throws IOException {
         mapSerializer.serialize(record.result(), target);
     }
 
     @Override
-    public DataStatistics deserialize(DataInputView source) throws IOException {
-        Map<String, Long> partitionFrequency = mapSerializer.deserialize(source);
-        return new DataStatistics(partitionFrequency);
+    public DataStatistics<K> deserialize(DataInputView source) throws IOException {
+        Map<K, Long> keyWeights = mapSerializer.deserialize(source);
+        return new DataStatistics<>(keyWeights);
     }
 
     @Override
-    public DataStatistics deserialize(DataStatistics reuse, DataInputView source)
+    public DataStatistics<K> deserialize(DataStatistics<K> reuse, DataInputView source)
             throws IOException {
         // not much benefit to reuse
         return deserialize(source);
@@ -92,27 +92,29 @@ public class DataStatisticsSerializer extends TypeSerializer<DataStatistics> {
 
     @Override
     public void copy(DataInputView source, DataOutputView target) throws IOException {
-        serialize(deserialize(source), target);
+        mapSerializer.copy(source, target);
     }
 
     @Override
     public boolean equals(Object obj) {
-        return obj != null && getClass() == obj.getClass();
+        return obj instanceof DataStatisticsSerializer
+                && mapSerializer.equals(((DataStatisticsSerializer<?>) obj).mapSerializer);
     }
 
     @Override
     public int hashCode() {
-        return -1;
+        return mapSerializer.hashCode();
     }
 
     @Override
-    public TypeSerializerSnapshot<DataStatistics> snapshotConfiguration() {
-        return new DataStatisticsSerializerSnapshot(this);
+    public TypeSerializerSnapshot<DataStatistics<K>> snapshotConfiguration() {
+        return new DataStatisticsSerializerSnapshot<>(this);
     }
 
     /** Snapshot class for the {@link DataStatisticsSerializer}. */
-    public static class DataStatisticsSerializerSnapshot
-            extends CompositeTypeSerializerSnapshot<DataStatistics, DataStatisticsSerializer> {
+    public static class DataStatisticsSerializerSnapshot<K>
+            extends CompositeTypeSerializerSnapshot<
+                    DataStatistics<K>, DataStatisticsSerializer<K>> {
         private static final int CURRENT_VERSION = 1;
 
         /** Constructor for read instantiation. */
@@ -120,7 +122,7 @@ public class DataStatisticsSerializer extends TypeSerializer<DataStatistics> {
         public DataStatisticsSerializerSnapshot() {}
 
         @SuppressWarnings("checkstyle:RedundantModifier")
-        public DataStatisticsSerializerSnapshot(DataStatisticsSerializer serializer) {
+        public DataStatisticsSerializerSnapshot(DataStatisticsSerializer<K> serializer) {
             super(serializer);
         }
 
@@ -131,14 +133,24 @@ public class DataStatisticsSerializer extends TypeSerializer<DataStatistics> {
 
         @Override
         protected TypeSerializer<?>[] getNestedSerializers(
-                DataStatisticsSerializer outerSerializer) {
-            return new TypeSerializer<?>[0];
+                DataStatisticsSerializer<K> outerSerializer) {
+            // Preserve the original snapshot layout for PARTITION_DYNAMIC.
+            TypeSerializer<K> keySerializer = outerSerializer.mapSerializer.getKeySerializer();
+            if (keySerializer.equals(StringSerializer.INSTANCE)) {
+                return new TypeSerializer<?>[0];
+            }
+            return new TypeSerializer<?>[] {keySerializer};
         }
 
         @Override
-        protected DataStatisticsSerializer createOuterSerializerWithNestedSerializers(
+        @SuppressWarnings("unchecked")
+        protected DataStatisticsSerializer<K> createOuterSerializerWithNestedSerializers(
                 TypeSerializer<?>[] nestedSerializers) {
-            return new DataStatisticsSerializer();
+            return new DataStatisticsSerializer<>(
+                    (TypeSerializer<K>)
+                            (nestedSerializers.length == 0
+                                    ? StringSerializer.INSTANCE
+                                    : nestedSerializers[0]));
         }
     }
 }

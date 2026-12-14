@@ -85,5 +85,13 @@ public enum DistributionMode {
      * supported for tables using the aggregation merge engine because Undo Recovery requires each
      * physical bucket to be written by exactly one subtask.
      */
-    BUCKET_BALANCE
+    BUCKET_BALANCE,
+
+    /**
+     * Dynamically distributes log-table records by ordered key traffic weights. Keys consist of
+     * partition columns followed by configured range columns, defaulting to table statistics
+     * columns. Hot keys may span multiple subtasks. Exact statistics require memory proportional to
+     * the number of distinct composite keys.
+     */
+    RANGE_DYNAMIC
 }

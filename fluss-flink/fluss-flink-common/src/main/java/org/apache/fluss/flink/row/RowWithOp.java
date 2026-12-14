@@ -61,9 +61,8 @@ public class RowWithOp {
      *
      * @param row the internal row data (must not be null)
      * @param opType the operation type (must not be null)
-     * @param estimatedSizeInBytes the estimated size in bytes of the row, this is used to collect
-     *     statistics for partitions and dynamically adjust the shuffle routes for better
-     *     performance when {@link DistributionMode#PARTITION_DYNAMIC} is enabled.
+     * @param estimatedSizeInBytes the row weight used by {@link DistributionMode#PARTITION_DYNAMIC}
+     *     and {@link DistributionMode#RANGE_DYNAMIC}, or null to count records instead
      * @throws NullPointerException if {@code row} or {@code opType} is null
      */
     public RowWithOp(InternalRow row, OperationType opType, @Nullable Long estimatedSizeInBytes) {

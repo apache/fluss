@@ -17,6 +17,8 @@
 
 package org.apache.fluss.flink.sink.shuffle;
 
+import org.apache.fluss.flink.row.RowWithOp;
+
 import org.apache.flink.api.common.typeutils.TypeSerializer;
 import org.apache.flink.core.memory.DataInputDeserializer;
 import org.apache.flink.core.memory.DataOutputSerializer;
@@ -24,17 +26,24 @@ import org.apache.flink.core.memory.DataOutputSerializer;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 
-/** Utility class for serializing/deserializing {@link DataStatistics}. */
+/** Shared weighting and serialization for dynamic shuffle statistics. */
 class StatisticsUtil {
 
     private StatisticsUtil() {}
 
-    static DataStatistics createDataStatistics() {
-        return new DataStatistics();
+    static long recordWeight(RowWithOp row) {
+        // Empty strings and all-null rows can have a zero estimate but still use writer capacity.
+        Long size = row.getEstimatedSizeInBytes();
+        return size == null ? 1L : Math.max(1L, size);
     }
 
-    static byte[] serializeDataStatistics(
-            DataStatistics dataStatistics, TypeSerializer<DataStatistics> statisticsSerializer) {
+    static <K> DataStatistics<K> createDataStatistics() {
+        return new DataStatistics<>();
+    }
+
+    static <K> byte[] serializeDataStatistics(
+            DataStatistics<K> dataStatistics,
+            TypeSerializer<DataStatistics<K>> statisticsSerializer) {
         DataOutputSerializer out = new DataOutputSerializer(64);
         try {
             statisticsSerializer.serialize(dataStatistics, out);
@@ -44,8 +53,8 @@ class StatisticsUtil {
         }
     }
 
-    static DataStatistics deserializeDataStatistics(
-            byte[] bytes, TypeSerializer<DataStatistics> statisticsSerializer) {
+    static <K> DataStatistics<K> deserializeDataStatistics(
+            byte[] bytes, TypeSerializer<DataStatistics<K>> statisticsSerializer) {
         DataInputDeserializer input = new DataInputDeserializer(bytes, 0, bytes.length);
         try {
             return statisticsSerializer.deserialize(input);

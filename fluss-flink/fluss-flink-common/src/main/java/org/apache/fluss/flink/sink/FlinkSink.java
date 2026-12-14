@@ -19,10 +19,14 @@ package org.apache.fluss.flink.sink;
 
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.config.StatisticsColumnsConfig;
 import org.apache.fluss.flink.adapter.SinkAdapter;
 import org.apache.fluss.flink.sink.serializer.FlussSerializationSchema;
 import org.apache.fluss.flink.sink.shuffle.DataStatisticsOperatorFactory;
 import org.apache.fluss.flink.sink.shuffle.DistributionMode;
+import org.apache.fluss.flink.sink.shuffle.PartitionShuffleKeyExtractor;
+import org.apache.fluss.flink.sink.shuffle.RangeShuffleKeyExtractor;
+import org.apache.fluss.flink.sink.shuffle.ShuffleKeyExtractor;
 import org.apache.fluss.flink.sink.shuffle.StatisticsOrRecord;
 import org.apache.fluss.flink.sink.shuffle.StatisticsOrRecordChannelComputer;
 import org.apache.fluss.flink.sink.shuffle.StatisticsOrRecordTypeInformation;
@@ -34,15 +38,20 @@ import org.apache.fluss.flink.sink.writer.UpsertSinkWriter;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.TablePath;
 
+import org.apache.flink.api.common.RuntimeExecutionMode;
 import org.apache.flink.api.common.functions.FlatMapFunction;
 import org.apache.flink.api.common.operators.MailboxExecutor;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
 import org.apache.flink.api.connector.sink2.SinkWriter;
+import org.apache.flink.api.connector.source.Boundedness;
+import org.apache.flink.configuration.ExecutionOptions;
 import org.apache.flink.metrics.groups.SinkWriterMetricGroup;
 import org.apache.flink.streaming.api.connector.sink2.SupportsPreWriteTopology;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.datastream.DataStreamSink;
 import org.apache.flink.streaming.api.datastream.SingleOutputStreamOperator;
+import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.streaming.api.transformations.WithBoundedness;
 import org.apache.flink.table.connector.sink.DataStreamSinkProvider;
 import org.apache.flink.table.connector.sink.SinkV2Provider;
 import org.apache.flink.table.types.logical.RowType;
@@ -126,6 +135,7 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
         private final List<String> partitionKeys;
         private final @Nullable DataLakeFormat lakeFormat;
         private final DistributionMode distributionMode;
+        @Nullable private final RangeShuffleKeyExtractor rangeKeyExtractor;
         private final FlussSerializationSchema<InputT> flussSerializationSchema;
 
         public AppendSinkWriterBuilder(
@@ -137,6 +147,8 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
                 List<String> partitionKeys,
                 @Nullable DataLakeFormat lakeFormat,
                 DistributionMode distributionMode,
+                StatisticsColumnsConfig statisticsColumns,
+                @Nullable String rangeDistributionColumns,
                 FlussSerializationSchema<InputT> flussSerializationSchema) {
             this.tablePath = tablePath;
             this.flussConfig = flussConfig;
@@ -146,6 +158,14 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
             this.partitionKeys = partitionKeys;
             this.lakeFormat = lakeFormat;
             this.distributionMode = distributionMode;
+            this.rangeKeyExtractor =
+                    distributionMode == DistributionMode.RANGE_DYNAMIC
+                            ? RangeShuffleKeyExtractor.create(
+                                    toFlussRowType(tableRowType),
+                                    partitionKeys,
+                                    statisticsColumns,
+                                    rangeDistributionColumns)
+                            : null;
             this.flussSerializationSchema = flussSerializationSchema;
         }
 
@@ -186,47 +206,77 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
                                 "PARTITION_DYNAMIC is only supported for partitioned tables");
                     }
 
-                    TypeInformation<StatisticsOrRecord<InputT>> statisticsOrRecordTypeInformation =
-                            new StatisticsOrRecordTypeInformation<>(input.getType());
-                    SingleOutputStreamOperator<StatisticsOrRecord<InputT>> shuffleStream =
-                            input.transform(
-                                            "Collect Statistics",
-                                            statisticsOrRecordTypeInformation,
-                                            new DataStatisticsOperatorFactory<>(
-                                                    toFlussRowType(tableRowType),
-                                                    partitionKeys,
-                                                    flussSerializationSchema))
-                                    // Set the parallelism same as input operator to encourage
-                                    // chaining
-                                    .setParallelism(input.getParallelism());
-
-                    return partition(
-                                    shuffleStream,
-                                    new StatisticsOrRecordChannelComputer<>(
-                                            toFlussRowType(tableRowType),
-                                            bucketKeys,
-                                            partitionKeys,
-                                            numBucket,
-                                            lakeFormat,
-                                            flussSerializationSchema),
-                                    input.getParallelism())
-                            .flatMap(
-                                    (FlatMapFunction<StatisticsOrRecord<InputT>, InputT>)
-                                            (statisticsOrRecord, out) -> {
-                                                if (statisticsOrRecord.isRecord()) {
-                                                    out.collect(statisticsOrRecord.record());
-                                                }
-                                            })
-                            .name("Strip Statistics")
-                            .setParallelism(input.getParallelism())
-                            // we remove the slot sharing group here make all operators can be
-                            // co-located in the same TaskManager slot
-                            .returns(input.getType());
+                    return dynamicShuffle(
+                            input,
+                            new PartitionShuffleKeyExtractor(
+                                    toFlussRowType(tableRowType), partitionKeys));
+                case RANGE_DYNAMIC:
+                    return dynamicShuffle(input, rangeKeyExtractor);
 
                 default:
                     throw new UnsupportedOperationException(
                             "Unsupported distribution mode: " + distributionMode);
             }
+        }
+
+        private <K> DataStream<InputT> dynamicShuffle(
+                DataStream<InputT> input, ShuffleKeyExtractor<K> keyExtractor) {
+            TypeInformation<StatisticsOrRecord<InputT, K>> outputType =
+                    new StatisticsOrRecordTypeInformation<>(
+                            input.getType(), keyExtractor.createSerializer());
+            SingleOutputStreamOperator<StatisticsOrRecord<InputT, K>> shuffleStream;
+            if (keyExtractor.isRange() && !canCollectRangeStatistics(input)) {
+                // Without checkpoints the statistics would never be exchanged or cleared.
+                shuffleStream = input.map(StatisticsOrRecord::fromRecord, outputType);
+            } else {
+                shuffleStream =
+                        input.transform(
+                                "Collect Statistics",
+                                outputType,
+                                new DataStatisticsOperatorFactory<>(
+                                        toFlussRowType(tableRowType),
+                                        keyExtractor,
+                                        flussSerializationSchema));
+            }
+            // Match the input parallelism so the statistics operator can be chained.
+            shuffleStream.setParallelism(input.getParallelism());
+
+            return partition(
+                            shuffleStream,
+                            new StatisticsOrRecordChannelComputer<>(
+                                    toFlussRowType(tableRowType),
+                                    bucketKeys,
+                                    keyExtractor,
+                                    numBucket,
+                                    lakeFormat,
+                                    flussSerializationSchema),
+                            input.getParallelism())
+                    .flatMap(
+                            (FlatMapFunction<StatisticsOrRecord<InputT, K>, InputT>)
+                                    (statisticsOrRecord, out) -> {
+                                        if (statisticsOrRecord.isRecord()) {
+                                            out.collect(statisticsOrRecord.record());
+                                        }
+                                    })
+                    .name("Strip Statistics")
+                    .setParallelism(input.getParallelism())
+                    .returns(input.getType());
+        }
+
+        private static boolean canCollectRangeStatistics(DataStream<?> input) {
+            StreamExecutionEnvironment env = input.getExecutionEnvironment();
+            if (!env.getCheckpointConfig().isCheckpointingEnabled()) {
+                return false;
+            }
+            // Flink disables checkpoints for batch execution even if an interval is configured.
+            RuntimeExecutionMode mode = env.getConfiguration().get(ExecutionOptions.RUNTIME_MODE);
+            if (mode == RuntimeExecutionMode.AUTOMATIC) {
+                return input.getTransformation().getTransitivePredecessors().stream()
+                        .filter(WithBoundedness.class::isInstance)
+                        .map(WithBoundedness.class::cast)
+                        .anyMatch(source -> source.getBoundedness() != Boundedness.BOUNDED);
+            }
+            return mode == RuntimeExecutionMode.STREAMING;
         }
 
         private DataStream<InputT> bucketShuffle(DataStream<InputT> input) {
@@ -376,6 +426,9 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
                                             flussSerializationSchema),
                                     input.getParallelism());
                     break;
+                case RANGE_DYNAMIC:
+                    throw new UnsupportedOperationException(
+                            "RANGE_DYNAMIC is only supported for log tables.");
                 default:
                     throw new UnsupportedOperationException(
                             String.format(

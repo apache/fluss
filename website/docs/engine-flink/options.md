@@ -162,7 +162,8 @@ See more details about [ALTER TABLE ... SET](engine-flink/ddl.md#set-properties)
 | sink.ignore-delete                                  | Boolean    | false             | If set to true, the sink will ignore DELETE and UPDATE_BEFORE changelog events.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | sink.enable-retract | Boolean | false | Enable field retraction for aggregation sinks. Cannot be set to `true` together with `sink.ignore-delete=true`. When enabled, Flink SQL aggregation sinks require `table.exec.sink.upsert-materialize=NONE` and `client.writer.enable-idempotence=true`, and UPDATE_BEFORE / DELETE retract input contributions. See [Aggregation Retraction](../table-design/merge-engines/aggregation.md#flink-changelog). |
 | sink.bucket-shuffle                                 | Boolean    | true              | Whether to shuffle by bucket id before write to sink. Shuffling the data with the same bucket id to be processed by the same task can improve the efficiency of client processing and reduce resource consumption. For Log Table, bucket shuffle will only take effect when the 'bucket.key' is defined. For Primary Key table, it is enabled by default. This option is deprecated. Please use `sink.distribution-mode` instead, which provides more flexible distribution strategies.|
-| sink.distribution-mode                              | Enum       | AUTO              | Defines the distribution mode for shuffling data to the sink. Available options are `AUTO`, `NONE`, `BUCKET`, `BUCKET_BALANCE`, and `PARTITION_DYNAMIC`. See [Distribution Modes](#distribution-modes) for details about each option. |
+| sink.distribution-mode                              | Enum       | AUTO              | Defines the distribution mode for shuffling data to the sink. Available options are `AUTO`, `NONE`, `BUCKET`, `BUCKET_BALANCE`, `PARTITION_DYNAMIC`, and `RANGE_DYNAMIC`. See [Distribution Modes](#distribution-modes) for details about each option. |
+| sink.range-distribution.columns                     | String     | (None)            | Comma-separated columns in key order for [RANGE_DYNAMIC](#range_dynamic). Partition columns always come first. This list overrides the default columns from `table.statistics.columns`. |
 | client.writer.buffer.memory-size                    | MemorySize | 64mb              | The total bytes of memory the writer can use to buffer internal rows.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | client.writer.buffer.page-size                      | MemorySize | 128kb             | Size of every page in memory buffers (`client.writer.buffer.memory-size`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | client.writer.buffer.per-request-memory-size        | MemorySize | 16mb              | The minimum number of bytes that will be allocated by the writer rounded down to the closest multiple of client.writer.buffer.page-size. It must be greater than or equal to client.writer.buffer.page-size. This option allows to allocate memory in batches to have better CPU-cached friendliness due to contiguous segments.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
@@ -223,6 +224,62 @@ Dynamically adjusts shuffle strategy based on partition key traffic patterns. Th
 - Only supported for partitioned Log Tables (not supported for Primary Key tables now)
 - Use this mode when data is highly skewed across partitions or when there are many partitions
 - **Note:** This mode has overhead costs including data statistics collection and additional shuffle operations
+
+#### RANGE_DYNAMIC
+
+Use `RANGE_DYNAMIC` to cluster nearby keys in the same batches on partitioned or non-partitioned **Log Tables**.
+Narrower value ranges can help [filter pushdown](reads.md#filter-pushdown) skip more batches when column statistics are enabled.
+Put frequently filtered columns first. The shuffle preserves physical partition and bucket assignment and does not guarantee record order.
+
+**Enable checkpointing** so the sink can adjust key ranges to changes in traffic.
+At startup and after recovery, records go to writers in round-robin order until the first routing statistics arrive.
+In batch mode or with checkpointing disabled, the sink skips routing statistics and continues round-robin distribution.
+
+```sql title="Flink SQL"
+SET 'execution.checkpointing.interval' = '1 min';
+
+-- The default shuffle key is (dt, region, device_id).
+CREATE TABLE events (
+    dt STRING,
+    region STRING,
+    device_id INT
+) PARTITIONED BY (dt) WITH (
+    'table.statistics.columns' = 'region,device_id',
+    'sink.distribution-mode' = 'RANGE_DYNAMIC'
+);
+
+-- Use (dt, device_id) for this write only.
+INSERT INTO events /*+ OPTIONS('sink.range-distribution.columns' = 'device_id') */
+SELECT dt, region, device_id FROM source_table;
+```
+
+For the [DataStream API](datastream.mdx#datastream-sink), enable checkpointing on the execution environment and call
+`setDistributionMode(DistributionMode.RANGE_DYNAMIC)` on `FlussSink.builder()`.
+Use `setOption("sink.range-distribution.columns", "device_id")` to override the columns from the table metadata.
+
+The key starts with the partition columns, each included once. Without `sink.range-distribution.columns`, the sink uses these defaults.
+
+| Table | `table.statistics.columns` | Shuffle key |
+|-------|----------------------------|-------------|
+| Partitioned by `dt` | `region,device_id` | `(dt, region, device_id)` |
+| Non-partitioned | `region,device_id` | `(region, device_id)` |
+| Partitioned by `dt` | Unset | `(dt)` |
+| Non-partitioned | Unset | Set `sink.range-distribution.columns` explicitly |
+| Either | `*` | Set `sink.range-distribution.columns` explicitly |
+
+Explicit range columns can be used without enabling batch statistics. The list must contain unique, non-empty column names.
+Supported types are BOOLEAN, TINYINT, SMALLINT, INT, BIGINT, FLOAT, DOUBLE, CHAR, STRING, DECIMAL, DATE, TIME, TIMESTAMP, TIMESTAMP_LTZ, BINARY, and BYTES.
+
+At each checkpoint, the sink assigns ranges in ascending lexicographic order with nulls first.
+It balances estimated bytes (or record counts if sizes are unavailable) and can split hot keys across writers, even for tables with bucket keys.
+For new keys, each upstream subtask prefers writers handling adjacent keys in the same partition.
+If there are no such writers or their recent traffic exceeds the local load threshold, the subtask rotates among writers below that threshold.
+
+:::warning High-cardinality keys
+The sink tracks every distinct combination of partition and range columns within a checkpoint interval.
+High cardinality increases network traffic and can exhaust memory on tasks or the coordinator.
+Avoid unique IDs and fine-grained timestamps. Check the number of distinct combinations at your intended checkpoint interval.
+:::
 
 ## Other Options
 

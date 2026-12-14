@@ -23,9 +23,9 @@ import org.apache.flink.api.common.typeutils.TypeSerializer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.HashMap;
+import javax.annotation.Nullable;
+
 import java.util.HashSet;
-import java.util.Map;
 import java.util.NavigableMap;
 import java.util.Set;
 import java.util.TreeMap;
@@ -37,36 +37,38 @@ import java.util.TreeMap;
  * <p>NOTE: This class is inspired from Iceberg project.
  */
 @Internal
-class AggregatedStatisticsTracker {
+class AggregatedStatisticsTracker<K> {
     private static final Logger LOG = LoggerFactory.getLogger(AggregatedStatisticsTracker.class);
 
     private final String operatorName;
     private final int parallelism;
-    private final TypeSerializer<DataStatistics> statisticsSerializer;
-    private final NavigableMap<Long, Aggregation> aggregationsPerCheckpoint;
+    private final TypeSerializer<DataStatistics<K>> statisticsSerializer;
+    private final NavigableMap<Long, Aggregation<K>> aggregationsPerCheckpoint;
 
-    private long completedCheckpointId;
-    private DataStatistics completedStatistics;
+    private long lastClosedCheckpointId = -1;
 
-    AggregatedStatisticsTracker(String operatorName, int parallelism) {
+    AggregatedStatisticsTracker(
+            String operatorName,
+            int parallelism,
+            TypeSerializer<DataStatistics<K>> statisticsSerializer) {
         this.operatorName = operatorName;
         this.parallelism = parallelism;
-        this.statisticsSerializer = new DataStatisticsSerializer();
+        this.statisticsSerializer = statisticsSerializer;
         this.aggregationsPerCheckpoint = new TreeMap<>();
-        this.completedCheckpointId = -1;
+    }
+
+    void abortCheckpoint(long checkpointId) {
+        // Release partial key maps even if subsequent checkpoints also fail.
+        aggregationsPerCheckpoint.remove(checkpointId);
+        lastClosedCheckpointId = Math.max(lastClosedCheckpointId, checkpointId);
     }
 
     /**
-     * Update the aggregated statistics for the given checkpoint id with statistics received from a
-     * subtask.
-     *
-     * <p>This method collects statistics from different subtasks for a specific checkpoint and
-     * tracks when all subtasks have reported their statistics. Once statistics from all subtasks
-     * have been received for a checkpoint, the method returns the complete aggregated statistics.
-     * Otherwise, it returns null to indicate that more statistics are expected or the statistic is
-     * useless.
+     * Returns the merged statistics once all subtasks have reported for this checkpoint. Returns
+     * null for incomplete checkpoints, duplicate reports and superseded checkpoints.
      */
-    DataStatistics updateAndCheckCompletion(int subtask, StatisticsEvent event) {
+    @Nullable
+    DataStatistics<K> updateAndCheckCompletion(int subtask, StatisticsEvent event) {
         long checkpointId = event.getCheckpointId();
         LOG.debug(
                 "Handling statistics event from subtask {} of operator {} for checkpoint {}",
@@ -74,75 +76,40 @@ class AggregatedStatisticsTracker {
                 operatorName,
                 checkpointId);
 
-        if (completedStatistics != null && completedCheckpointId > checkpointId) {
-            LOG.debug(
-                    "Ignore stale statistics event from operator {} subtask {} for older checkpoint {}. "
-                            + "Was expecting data statistics from checkpoint higher than {}",
-                    operatorName,
-                    subtask,
-                    checkpointId,
-                    completedCheckpointId);
+        // An older in-flight checkpoint can still finish after a newer one is aborted.
+        if (checkpointId <= lastClosedCheckpointId
+                && !aggregationsPerCheckpoint.containsKey(checkpointId)) {
             return null;
         }
 
-        Aggregation aggregation =
+        Aggregation<K> aggregation =
                 aggregationsPerCheckpoint.computeIfAbsent(
-                        checkpointId, ignored -> new Aggregation(parallelism));
-        DataStatistics dataStatistics =
-                StatisticsUtil.deserializeDataStatistics(
-                        event.getStatisticsBytes(), statisticsSerializer);
-        if (!aggregation.merge(subtask, dataStatistics)) {
+                        checkpointId, ignored -> new Aggregation<>());
+        if (!aggregation.reportedSubtasks.add(subtask)) {
             LOG.debug(
                     "Ignore duplicate data statistics from operator {} subtask {} for checkpoint {}.",
                     operatorName,
                     subtask,
                     checkpointId);
+            return null;
         }
 
-        if (aggregation.isComplete()) {
-            this.completedStatistics = aggregation.completedStatistics();
-            this.completedCheckpointId = checkpointId;
+        DataStatistics<K> dataStatistics =
+                StatisticsUtil.deserializeDataStatistics(
+                        event.getStatisticsBytes(), statisticsSerializer);
+        dataStatistics.result().forEach(aggregation.statistics::add);
+        if (aggregation.reportedSubtasks.size() == parallelism) {
+            lastClosedCheckpointId = Math.max(lastClosedCheckpointId, checkpointId);
             // clean up aggregations up to the completed checkpoint id
             aggregationsPerCheckpoint.headMap(checkpointId, true).clear();
-            return completedStatistics;
+            return aggregation.statistics;
         }
 
         return null;
     }
 
-    static class Aggregation {
-        private static final Logger LOG = LoggerFactory.getLogger(Aggregation.class);
-        private final int parallelism;
-        private final Set<Integer> subtaskSet;
-        private final Map<String, Long> partitionStatistics;
-
-        Aggregation(int parallelism) {
-            this.parallelism = parallelism;
-            this.subtaskSet = new HashSet<>();
-            this.partitionStatistics = new HashMap<>();
-        }
-
-        private boolean isComplete() {
-            return subtaskSet.size() == parallelism;
-        }
-
-        /**
-         * @return false if duplicate
-         */
-        private boolean merge(int subtask, DataStatistics taskStatistics) {
-            if (subtaskSet.contains(subtask)) {
-                return false;
-            }
-
-            subtaskSet.add(subtask);
-            Map<String, Long> result = taskStatistics.result();
-            result.forEach(
-                    (partition, count) -> partitionStatistics.merge(partition, count, Long::sum));
-            return true;
-        }
-
-        private DataStatistics completedStatistics() {
-            return new DataStatistics(partitionStatistics);
-        }
+    private static class Aggregation<K> {
+        private final Set<Integer> reportedSubtasks = new HashSet<>();
+        private final DataStatistics<K> statistics = new DataStatistics<>();
     }
 }
