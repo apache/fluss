@@ -17,6 +17,8 @@
 
 package org.apache.fluss.server.coordinator.remote;
 
+import org.apache.fluss.exception.ConfigException;
+
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -25,8 +27,10 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link WeightedRoundRobinRemoteDirSelector}. */
 class WeightedRoundRobinRemoteDirSelectorTest {
@@ -43,6 +47,29 @@ class WeightedRoundRobinRemoteDirSelectorTest {
         for (int i = 0; i < 10; i++) {
             assertThat(selector.nextDataDir()).isEqualTo(DEFAULT_DIR);
         }
+    }
+
+    @Test
+    void testConstructorRejectsInvalidWeights() {
+        List<String> dirs = Arrays.asList("/A", "/B");
+        assertThatThrownBy(
+                        () ->
+                                new WeightedRoundRobinRemoteDirSelector(
+                                        DEFAULT_DIR, dirs, Collections.singletonList(1)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("must equal weights size");
+        assertThatThrownBy(
+                        () ->
+                                new WeightedRoundRobinRemoteDirSelector(
+                                        DEFAULT_DIR, dirs, Arrays.asList(-1, 2)))
+                .isInstanceOf(ConfigException.class)
+                .hasMessageContaining("non-negative");
+        assertThatThrownBy(
+                        () ->
+                                new WeightedRoundRobinRemoteDirSelector(
+                                        DEFAULT_DIR, dirs, Arrays.asList(0, 0)))
+                .isInstanceOf(ConfigException.class)
+                .hasMessageContaining("positive");
     }
 
     @Test
@@ -214,6 +241,31 @@ class WeightedRoundRobinRemoteDirSelectorTest {
         // Should follow 100:1 ratio
         assertThat(counts.get(dirs.get(0))).isEqualTo(100);
         assertThat(counts.get(dirs.get(1))).isEqualTo(1);
+    }
+
+    @Test
+    void testCurrentWeightExceedsIntegerRange() {
+        WeightedRoundRobinRemoteDirSelector selector =
+                new WeightedRoundRobinRemoteDirSelector(
+                        DEFAULT_DIR,
+                        Arrays.asList("/A", "/B", "/C"),
+                        Arrays.asList(0, 200_000_000, 1_400_000_000));
+
+        // On the fifth selection, /C reaches 2,200,000,000 before subtracting the total.
+        assertThat(Stream.generate(selector::nextDataDir).limit(8))
+                .containsExactly("/C", "/C", "/C", "/B", "/C", "/C", "/C", "/C");
+    }
+
+    @Test
+    void testTotalWeightExceedsIntegerRange() {
+        WeightedRoundRobinRemoteDirSelector selector =
+                new WeightedRoundRobinRemoteDirSelector(
+                        DEFAULT_DIR,
+                        Arrays.asList("/A", "/B", "/C"),
+                        Arrays.asList(Integer.MAX_VALUE, Integer.MAX_VALUE, 3));
+
+        assertThat(Stream.generate(selector::nextDataDir).limit(4))
+                .containsExactly("/A", "/B", "/A", "/B");
     }
 
     @Test

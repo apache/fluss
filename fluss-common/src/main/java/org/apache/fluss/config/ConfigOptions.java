@@ -160,16 +160,15 @@ public class ConfigOptions {
                     .asList()
                     .defaultValues()
                     .withDescription(
-                            "The weights of the remote data directories. "
-                                    + "This is a list of weights corresponding to the `"
-                                    + REMOTE_DATA_DIRS.key()
-                                    + "` in the same order. When `"
+                            "When `"
                                     + REMOTE_DATA_DIRS_STRATEGY.key()
                                     + "` is set to `"
                                     + RemoteDataDirStrategy.WEIGHTED_ROUND_ROBIN
-                                    + "`, this must be configured, and its size must be equal to `"
+                                    + "`, specify one non-negative integer for each directory in `"
                                     + REMOTE_DATA_DIRS.key()
-                                    + "`; otherwise, it will be ignored.");
+                                    + "`, in the same order. At least one weight must be positive. "
+                                    + "Directories with zero weight receive no new tables or partitions. "
+                                    + "Other strategies ignore this option.");
 
     public static final ConfigOption<MemorySize> REMOTE_FS_WRITE_BUFFER_SIZE =
             key("remote.fs.write-buffer-size")

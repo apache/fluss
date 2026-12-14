@@ -17,6 +17,8 @@
 
 package org.apache.fluss.server.coordinator.remote;
 
+import org.apache.fluss.exception.ConfigException;
+
 import java.util.Collections;
 import java.util.List;
 
@@ -48,10 +50,10 @@ public class WeightedRoundRobinRemoteDirSelector implements RemoteDirSelector {
     private final String remoteDataDir;
     private final List<String> remoteDataDirs;
     private final int[] weights;
-    private final int totalWeight;
+    private final long totalWeight;
 
-    // Current weights for each node, used in smooth weighted round-robin
-    private final int[] currentWeights;
+    // A score can exceed Integer.MAX_VALUE even when the total weight fits in an int.
+    private final long[] currentWeights;
 
     // Lock object for thread safety
     private final Object lock = new Object();
@@ -69,15 +71,21 @@ public class WeightedRoundRobinRemoteDirSelector implements RemoteDirSelector {
 
         // Convert weights list to array for better performance
         this.weights = new int[weights.size()];
-        int sum = 0;
+        long sum = 0;
         for (int i = 0; i < weights.size(); i++) {
             this.weights[i] = weights.get(i);
+            if (this.weights[i] < 0) {
+                throw new ConfigException("Remote directory weights must be non-negative.");
+            }
             sum += this.weights[i];
+        }
+        if (!weights.isEmpty() && sum == 0) {
+            throw new ConfigException("At least one remote directory weight must be positive.");
         }
         this.totalWeight = sum;
 
         // Initialize current weights to 0
-        this.currentWeights = new int[remoteDataDirs.size()];
+        this.currentWeights = new long[remoteDataDirs.size()];
     }
 
     @Override
@@ -88,10 +96,13 @@ public class WeightedRoundRobinRemoteDirSelector implements RemoteDirSelector {
 
         synchronized (lock) {
             int selectedIndex = -1;
-            int maxCurrentWeight = Integer.MIN_VALUE;
+            long maxCurrentWeight = Long.MIN_VALUE;
 
             // Step 1 & 2: Add weight to currentWeight and find the max
             for (int i = 0; i < remoteDataDirs.size(); i++) {
+                if (weights[i] == 0) {
+                    continue;
+                }
                 currentWeights[i] += weights[i];
                 if (currentWeights[i] > maxCurrentWeight) {
                     maxCurrentWeight = currentWeights[i];
