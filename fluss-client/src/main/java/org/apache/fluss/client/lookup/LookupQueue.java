@@ -88,6 +88,7 @@ class LookupQueue {
         try {
             lookupQueue.put(lookup);
         } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             lookup.future().completeExceptionally(e);
         }
     }
@@ -101,6 +102,7 @@ class LookupQueue {
         try {
             reEnqueuedLookupQueue.put(lookup);
         } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             lookup.future().completeExceptionally(e);
         }
     }

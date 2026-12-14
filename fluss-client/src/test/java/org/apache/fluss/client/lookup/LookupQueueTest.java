@@ -36,6 +36,21 @@ import static org.assertj.core.api.Assertions.assertThat;
 class LookupQueueTest {
 
     @Test
+    void testInterruptedAppendPreservesInterrupt() {
+        LookupQueue queue = new LookupQueue(new Configuration());
+        LookupQuery query =
+                new LookupQuery(DATA1_TABLE_PATH_PK, new TableBucket(1, 1), new byte[] {0});
+        Thread.currentThread().interrupt();
+        try {
+            queue.appendLookup(query);
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+            assertThat(query.future()).isCompletedExceptionally();
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
     void testDrainMaxBatchSize() throws Exception {
         Configuration conf = new Configuration();
         conf.set(CLIENT_LOOKUP_MAX_BATCH_SIZE, 10);

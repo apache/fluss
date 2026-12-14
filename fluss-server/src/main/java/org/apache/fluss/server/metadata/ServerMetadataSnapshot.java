@@ -71,21 +71,22 @@ public class ServerMetadataSnapshot {
 
     private final Map<Long, PartitionTombstone> partitionTombstones;
     private final Map<Long, IndexMetadataEntry> indexes;
+    private final Map<Long, Map<Long, IndexMetadataEntry>> indexesByMainTableId;
 
     /** Owning table of a physical index. */
     static final class IndexMetadataEntry {
-        private final TablePath ownerTablePath;
+        private final TablePath mainTablePath;
         private final long mainTableId;
 
         @Nullable private final String indexName;
         @Nullable private final Integer bucketCount;
 
         IndexMetadataEntry(
-                TablePath ownerTablePath,
+                TablePath mainTablePath,
                 long mainTableId,
                 @Nullable String indexName,
                 @Nullable Integer bucketCount) {
-            this.ownerTablePath = ownerTablePath;
+            this.mainTablePath = mainTablePath;
             this.mainTableId = mainTableId;
             this.indexName = indexName;
             this.bucketCount = bucketCount;
@@ -101,8 +102,8 @@ public class ServerMetadataSnapshot {
             return bucketCount;
         }
 
-        TablePath getOwnerTablePath() {
-            return ownerTablePath;
+        TablePath getMainTablePath() {
+            return mainTablePath;
         }
 
         long getMainTableId() {
@@ -123,6 +124,13 @@ public class ServerMetadataSnapshot {
             Map<Long, PartitionTombstone> partitionTombstones,
             Map<Long, IndexMetadataEntry> indexes) {
         this.indexes = Collections.unmodifiableMap(indexes);
+        this.indexesByMainTableId = new HashMap<>();
+        indexes.forEach(
+                (id, entry) ->
+                        indexesByMainTableId
+                                .computeIfAbsent(entry.getMainTableId(), ignored -> new HashMap<>())
+                                .put(id, entry));
+        indexesByMainTableId.replaceAll((id, entries) -> Collections.unmodifiableMap(entries));
         this.partitionTombstones = Collections.unmodifiableMap(partitionTombstones);
         this.coordinatorServer = coordinatorServer;
         this.aliveTabletServers = Collections.unmodifiableMap(aliveTabletServers);
@@ -205,13 +213,17 @@ public class ServerMetadataSnapshot {
     public Optional<TablePath> getTablePath(long tableId) {
         IndexMetadataEntry index = indexes.get(tableId);
         if (index != null) {
-            return Optional.of(index.getOwnerTablePath());
+            return Optional.of(index.getMainTablePath());
         }
         return Optional.ofNullable(pathByTableId.get(tableId));
     }
 
     Map<Long, IndexMetadataEntry> getIndexes() {
         return indexes;
+    }
+
+    Map<Long, IndexMetadataEntry> getIndexes(long mainTableId) {
+        return indexesByMainTableId.getOrDefault(mainTableId, Collections.emptyMap());
     }
 
     public Map<TablePath, Long> getTableIdByPath() {

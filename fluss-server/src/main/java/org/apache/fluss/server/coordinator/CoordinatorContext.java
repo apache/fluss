@@ -99,6 +99,7 @@ public class CoordinatorContext {
     private final Map<Long, TablePath> tablePathById = new HashMap<>();
     private final Map<TablePath, Long> tableIdByPath = new HashMap<>();
     private final Map<Long, TableInfo> tableInfoById = new HashMap<>();
+    private final Map<Long, Set<Long>> indexTableIdsByMainTableId = new HashMap<>();
 
     // A lost multi reply also loses its zxid. Even a role read on reconnect can precede the
     // publication until the server-side version check confirms its outcome.
@@ -429,7 +430,12 @@ public class CoordinatorContext {
         long tableId = tableInfo.getTableId();
         updateTableInfo(tableInfo);
         tablePathById.put(tableId, tableInfo.getTablePath());
-        if (!(tableInfo instanceof IndexTableInfo)) {
+        if (tableInfo instanceof IndexTableInfo) {
+            long mainTableId = ((IndexTableInfo) tableInfo).getMainTableId();
+            indexTableIdsByMainTableId
+                    .computeIfAbsent(mainTableId, ignored -> new HashSet<>())
+                    .add(tableId);
+        } else {
             tableIdByPath.put(tableInfo.getTablePath(), tableId);
         }
     }
@@ -437,6 +443,12 @@ public class CoordinatorContext {
     /** Updates schema or properties without changing path ownership. */
     public void updateTableInfo(TableInfo tableInfo) {
         tableInfoById.put(tableInfo.getTableId(), tableInfo);
+    }
+
+    /** Returns the physical index table IDs for the given main table ID. */
+    public Set<Long> getIndexTableIds(long mainTableId) {
+        return Collections.unmodifiableSet(
+                indexTableIdsByMainTableId.getOrDefault(mainTableId, Collections.emptySet()));
     }
 
     public void putPartition(
@@ -847,7 +859,18 @@ public class CoordinatorContext {
         if (tablePath != null) {
             tableIdByPath.remove(tablePath, tableId);
         }
-        tableInfoById.remove(tableId);
+        TableInfo removed = tableInfoById.remove(tableId);
+        if (removed instanceof IndexTableInfo) {
+            long mainTableId = ((IndexTableInfo) removed).getMainTableId();
+            indexTableIdsByMainTableId.computeIfPresent(
+                    mainTableId,
+                    (id, ids) -> {
+                        ids.remove(tableId);
+                        return ids.isEmpty() ? null : ids;
+                    });
+        } else {
+            indexTableIdsByMainTableId.remove(tableId);
+        }
     }
 
     public void removePartition(TablePartition tablePartition) {
@@ -913,6 +936,7 @@ public class CoordinatorContext {
         tablePathById.clear();
         tableIdByPath.clear();
         tableInfoById.clear();
+        indexTableIdsByMainTableId.clear();
         pathByPartitionId.clear();
         partitionIdByPath.clear();
         kvBuckets.clear();

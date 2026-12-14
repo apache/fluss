@@ -17,22 +17,27 @@
 
 package org.apache.fluss.server.metadata;
 
+import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.StaleMetadataException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.PhysicalTablePath;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.zk.ZooKeeperClient;
+import org.apache.fluss.server.zk.data.IndexRegistration;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
 import org.apache.fluss.server.zk.data.TableRegistration;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
@@ -55,26 +60,77 @@ public abstract class ZkBasedMetadataProvider implements MetadataProvider {
     public List<TableMetadata> getTablesMetadataFromZK(Collection<TablePath> tablePaths) {
         try {
             Map<TablePath, TableInfo> path2Info = metadataManager.getTables(tablePaths);
-            Map<Long, TableInfo> id2Info =
+            for (TablePath path : tablePaths) {
+                if (!path2Info.containsKey(path)) {
+                    throw new TableNotExistException("Table '" + path + "' does not exist.");
+                }
+            }
+            Set<Long> tableIdsToFetch =
                     path2Info.values().stream()
-                            .collect(Collectors.toMap(TableInfo::getTableId, info -> info));
-            // Fetch all table metadata from ZooKeeper
+                            .map(TableInfo::getTableId)
+                            .collect(Collectors.toSet());
+            Map<TablePath, Schema> indexedSchemas =
+                    path2Info.values().stream()
+                            .filter(info -> !info.getSchema().getIndexes().isEmpty())
+                            .collect(
+                                    Collectors.toMap(
+                                            TableInfo::getTablePath, TableInfo::getSchema));
+            Map<TablePath, Map<String, IndexRegistration>> registrations =
+                    indexedSchemas.isEmpty()
+                            ? Collections.emptyMap()
+                            : zkClient.getIndexRegistrationsForTables(indexedSchemas);
+            for (TablePath path : indexedSchemas.keySet()) {
+                TableInfo info = path2Info.get(path);
+                for (Schema.Index index : info.getSchema().getIndexes()) {
+                    IndexRegistration registration =
+                            registrations
+                                    .getOrDefault(path, Collections.emptyMap())
+                                    .get(index.getIndexName());
+                    if (registration == null
+                            || registration.getMainTableId() != info.getTableId()) {
+                        throw new LeaderNotAvailableException(
+                                "Missing or stale index registration for "
+                                        + path
+                                        + ": "
+                                        + index.getIndexName());
+                    }
+                    tableIdsToFetch.add(registration.getIndexTableId());
+                }
+            }
             Map<Long, List<BucketMetadata>> metadataForTables =
-                    zkClient.getBucketMetadataForTables(id2Info.keySet());
+                    zkClient.getBucketMetadataForTables(tableIdsToFetch);
             // we should iterate on the input tablePaths to guarantee the result contains all tables
             List<TableMetadata> result = new ArrayList<>();
             for (TablePath path : tablePaths) {
                 TableInfo tableInfo = path2Info.get(path);
-                if (tableInfo == null) {
-                    throw new TableNotExistException("Table '" + path + "' does not exist.");
-                }
                 // the metadata maybe null when the table assignment not generated yet.
                 List<BucketMetadata> metadata = metadataForTables.get(tableInfo.getTableId());
                 if (!tableInfo.isPartitioned()) {
                     validateAssignment(metadata, tableInfo.getNumBuckets(), path.toString());
                 }
-                TableMetadata tableMetadata = new TableMetadata(tableInfo, metadata);
-                result.add(tableMetadata);
+                if (tableInfo.getSchema().getIndexes().isEmpty()) {
+                    result.add(new TableMetadata(tableInfo, metadata));
+                    continue;
+                }
+                List<TableMetadata.IndexMetadata> indexes = new ArrayList<>();
+                for (Schema.Index index : tableInfo.getSchema().getIndexes()) {
+                    IndexRegistration registration =
+                            registrations.get(path).get(index.getIndexName());
+                    List<BucketMetadata> indexBuckets =
+                            metadataForTables.get(registration.getIndexTableId());
+                    validateAssignment(
+                            indexBuckets,
+                            registration.getBucketCount(),
+                            "index " + registration.getIndexTableId());
+                    indexes.add(
+                            new TableMetadata.IndexMetadata(
+                                    registration.getIndexTableId(),
+                                    index.getIndexName(),
+                                    registration.getBucketCount(),
+                                    indexBuckets,
+                                    false));
+                }
+                result.add(new TableMetadata(tableInfo, metadata, false, null, indexes));
             }
             return result;
         } catch (Exception e) {

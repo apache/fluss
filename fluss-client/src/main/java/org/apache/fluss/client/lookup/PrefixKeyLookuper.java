@@ -26,7 +26,6 @@ import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
-import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.CompactedKeyEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
@@ -73,15 +72,14 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
 
     private final InternalRow.FieldGetter[] clientFilterResultGetters;
 
-    public PrefixKeyLookuper(
+    PrefixKeyLookuper(
             TableInfo tableInfo,
             SchemaGetter schemaGetter,
             MetadataUpdater metadataUpdater,
             LookupClient lookupClient,
-            List<String> lookupColumnNames) {
+            List<String> lookupColumnNames,
+            List<String> prefixKeys) {
         super(tableInfo, metadataUpdater, lookupClient, schemaGetter);
-        // sanity check
-        List<String> prefixKeys = validateAndGetPrefixKeys(tableInfo, lookupColumnNames);
         this.numBuckets = tableInfo.getNumBuckets();
         // the row type of the input lookup row
         RowType lookupRowType = tableInfo.getRowType().project(lookupColumnNames);
@@ -128,10 +126,27 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
                         : null;
     }
 
-    /** Validates the lookup columns and returns them without the partition fields. */
-    private List<String> validateAndGetPrefixKeys(TableInfo tableInfo, List<String> lookupColumns) {
+    private static boolean isPrefix(List<String> prefix, List<String> keys) {
+        return prefix.size() <= keys.size() && keys.subList(0, prefix.size()).equals(prefix);
+    }
+
+    @Nullable
+    static List<String> tryResolvePrefixKeys(TableInfo tableInfo, List<String> lookupColumns) {
+        return resolvePrefixKeys(tableInfo, lookupColumns, false);
+    }
+
+    static List<String> validateAndGetPrefixKeys(TableInfo tableInfo, List<String> lookupColumns) {
+        return resolvePrefixKeys(tableInfo, lookupColumns, true);
+    }
+
+    @Nullable
+    private static List<String> resolvePrefixKeys(
+            TableInfo tableInfo, List<String> lookupColumns, boolean failOnMismatch) {
         // verify is primary key table
         if (!tableInfo.hasPrimaryKey()) {
+            if (!failOnMismatch) {
+                return null;
+            }
             throw new IllegalArgumentException(
                     String.format(
                             "Log table %s doesn't support prefix lookup",
@@ -141,15 +156,16 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
         // verify the bucket keys are the prefix subset of physical primary keys
         List<String> physicalPrimaryKeys = tableInfo.getPhysicalPrimaryKeys();
         List<String> bucketKeys = tableInfo.getBucketKeys();
-        for (int i = 0; i < bucketKeys.size(); i++) {
-            if (!bucketKeys.get(i).equals(physicalPrimaryKeys.get(i))) {
-                throw new IllegalArgumentException(
-                        String.format(
-                                "Can not perform prefix lookup on table '%s', "
-                                        + "because the bucket keys %s is not a prefix subset of the "
-                                        + "physical primary keys %s (excluded partition fields if present).",
-                                tableInfo.getTablePath(), bucketKeys, physicalPrimaryKeys));
+        if (!isPrefix(bucketKeys, physicalPrimaryKeys)) {
+            if (!failOnMismatch) {
+                return null;
             }
+            throw new IllegalArgumentException(
+                    String.format(
+                            "Can not perform prefix lookup on table '%s', "
+                                    + "because the bucket keys %s is not a prefix subset of the "
+                                    + "physical primary keys %s (excluded partition fields if present).",
+                            tableInfo.getTablePath(), bucketKeys, physicalPrimaryKeys));
         }
 
         // verify the lookup columns must contain all partition fields if this is partitioned table
@@ -157,6 +173,9 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
             List<String> partitionKeys = tableInfo.getPartitionKeys();
             Set<String> lookupColumnsSet = new HashSet<>(lookupColumns);
             if (!lookupColumnsSet.containsAll(partitionKeys)) {
+                if (!failOnMismatch) {
+                    return null;
+                }
                 throw new IllegalArgumentException(
                         String.format(
                                 "Can not perform prefix lookup on table '%s', "
@@ -169,11 +188,13 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
         // keys
         List<String> physicalLookupColumns = new ArrayList<>(lookupColumns);
         physicalLookupColumns.removeAll(tableInfo.getPartitionKeys());
-        if (physicalLookupColumns.size() < bucketKeys.size()
-                || physicalLookupColumns.size() > physicalPrimaryKeys.size()
-                || !physicalPrimaryKeys
-                        .subList(0, physicalLookupColumns.size())
-                        .equals(physicalLookupColumns)) {
+        if (physicalLookupColumns.size() + tableInfo.getPartitionKeys().size()
+                        != lookupColumns.size()
+                || physicalLookupColumns.size() < bucketKeys.size()
+                || !isPrefix(physicalLookupColumns, physicalPrimaryKeys)) {
+            if (!failOnMismatch) {
+                return null;
+            }
             // all primary keys would be a primary key lookup
             List<String> extensionKeys =
                     bucketKeys.size() < physicalPrimaryKeys.size() - 1
@@ -195,6 +216,9 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
         }
 
         if (physicalLookupColumns.size() == physicalPrimaryKeys.size()) {
+            if (!failOnMismatch) {
+                return null;
+            }
             throw new IllegalArgumentException(
                     String.format(
                             "Can not perform prefix lookup on table '%s', "
@@ -212,10 +236,7 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
             return result;
         }
         // copied: the caller may reuse the row's buffers before the lookup completes
-        Object[] expected = new Object[clientFilterKeyGetters.length];
-        for (int i = 0; i < expected.length; i++) {
-            expected[i] = copyIfMutable(clientFilterKeyGetters[i].getFieldOrNull(prefixKey));
-        }
+        Object[] expected = snapshotLookupKey(prefixKey, clientFilterKeyGetters);
         return result.thenApply(
                 lookupResult -> {
                     List<InternalRow> rows = new ArrayList<>();
@@ -286,25 +307,5 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
                             }
                         });
         return lookupFuture;
-    }
-
-    /** Copies the key values that can be backed by mutable memory: strings and binaries. */
-    private static Object copyIfMutable(@Nullable Object value) {
-        if (value instanceof BinaryString) {
-            return ((BinaryString) value).copy();
-        } else if (value instanceof byte[]) {
-            return ((byte[]) value).clone();
-        }
-        return value;
-    }
-
-    private static InternalRow.FieldGetter[] createFieldGetters(
-            RowType rowType, List<String> columns) {
-        InternalRow.FieldGetter[] getters = new InternalRow.FieldGetter[columns.size()];
-        for (int i = 0; i < getters.length; i++) {
-            int index = rowType.getFieldIndex(columns.get(i));
-            getters[i] = InternalRow.createFieldGetter(rowType.getTypeAt(index), index);
-        }
-        return getters;
     }
 }

@@ -20,6 +20,7 @@ package org.apache.fluss.client.lookup;
 import org.apache.fluss.bucketing.BucketingFunction;
 import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.metadata.TestingMetadataUpdater;
+import org.apache.fluss.cluster.IndexMetadata;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.metadata.KvFormat;
@@ -43,6 +44,8 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -136,6 +139,48 @@ class LookupClientTest {
             lastKey = key;
             return CompletableFuture.completedFuture(Collections.emptyList());
         }
+    }
+
+    @Test
+    void testInvalidIndexLimit() {
+        TestingMetadataUpdater updater = new TestingMetadataUpdater(Collections.emptyMap());
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.CLIENT_LOOKUP_SECONDARY_INDEX_MAX_CANDIDATES, 0);
+        assertThatThrownBy(() -> new LookupClient(conf, updater))
+                .isInstanceOf(IllegalArgumentException.class);
+        LookupClient client = new LookupClient(new Configuration(), updater);
+        try {
+            IndexMetadata index = new IndexMetadata(2, 1, TablePath.of("db", "t"), "idx", 1);
+            assertThatThrownBy(() -> client.indexPrefixLookup(index, 0, new byte[0], 0))
+                    .isInstanceOf(IllegalArgumentException.class);
+        } finally {
+            client.close(Duration.ofSeconds(5));
+        }
+    }
+
+    @Test
+    void testContinuationShutdown() throws Exception {
+        LookupClient client =
+                new LookupClient(
+                        new Configuration(), new TestingMetadataUpdater(Collections.emptyMap()));
+        CompletableFuture<Void> blocker = new CompletableFuture<>();
+        CountDownLatch running = new CountDownLatch(1);
+        client.executeContinuation(
+                () -> {
+                    running.countDown();
+                    return CompletableFuture.completedFuture(blocker.join());
+                });
+        CompletableFuture<Void> queued;
+        try {
+            assertThat(running.await(5, TimeUnit.SECONDS)).isTrue();
+            queued = client.executeContinuation(() -> blocker);
+            client.close(Duration.ZERO);
+        } finally {
+            blocker.complete(null);
+        }
+        CompletableFuture<Void> rejected = client.executeContinuation(() -> blocker);
+        assertThatThrownBy(queued::join).hasCauseInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(rejected::join).hasCauseInstanceOf(IllegalStateException.class);
     }
 
     @Test

@@ -18,6 +18,9 @@
 package org.apache.fluss.client.lookup;
 
 import org.apache.fluss.client.metadata.MetadataUpdater;
+import org.apache.fluss.cluster.IndexMetadata;
+import org.apache.fluss.metadata.IndexType;
+import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableInfo;
@@ -26,6 +29,7 @@ import javax.annotation.Nullable;
 
 import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 /** API for configuring and creating {@link Lookuper}. */
@@ -138,13 +142,7 @@ public class TableLookup implements Lookup {
                     insertIfNotExists,
                     historicalPartitionFallbackEnabled);
         } else {
-            // throw exception if the insertIfNotExists is enabled for prefix key lookup, as
-            // currently we only support insertIfNotExists for primary key lookup.
-            if (insertIfNotExists) {
-                throw new IllegalArgumentException(
-                        "insertIfNotExists cannot be enabled for prefix key lookup, as currently we only support insertIfNotExists for primary key lookup.");
-            }
-            if (lookupKeysArePrimaryKeys()) {
+            if (tableInfo.hasPrimaryKey() && lookupKeysArePrimaryKeys()) {
                 throw new IllegalArgumentException(
                         "Can not perform prefix lookup on table '"
                                 + tableInfo.getTablePath()
@@ -154,9 +152,70 @@ public class TableLookup implements Lookup {
                                 + tableInfo.getPrimaryKeys()
                                 + ". Please use primary key lookup (Lookuper without lookupBy) instead.");
             }
+            List<String> prefixKeys =
+                    PrefixKeyLookuper.tryResolvePrefixKeys(tableInfo, lookupColumnNames);
+            Schema.Index index = prefixKeys == null ? findCoveringIndex(lookupColumnNames) : null;
+            if (index != null) {
+                if (insertIfNotExists) {
+                    throw new IllegalArgumentException(
+                            "insertIfNotExists cannot be enabled for secondary index lookup.");
+                }
+                IndexMetadata metadata =
+                        metadataUpdater.resolveIndexMetadata(
+                                tableInfo.getTablePath(),
+                                tableInfo.getTableId(),
+                                index.getIndexName());
+                // Global secondary indexes cover active Fluss partitions only, not historical lake
+                // partitions.
+                Lookuper pointLookup =
+                        new PrimaryKeyLookuper(
+                                tableInfo,
+                                schemaGetter,
+                                metadataUpdater,
+                                lookupClient,
+                                false,
+                                false);
+                return SecondaryIndexLookuper.create(
+                        tableInfo, index, lookupColumnNames, metadata, pointLookup, lookupClient);
+            }
+            if (prefixKeys == null) {
+                prefixKeys =
+                        PrefixKeyLookuper.validateAndGetPrefixKeys(tableInfo, lookupColumnNames);
+            }
+            if (insertIfNotExists) {
+                throw new IllegalArgumentException(
+                        "insertIfNotExists cannot be enabled for prefix key lookup, as currently we only support insertIfNotExists for primary key lookup.");
+            }
             return new PrefixKeyLookuper(
-                    tableInfo, schemaGetter, metadataUpdater, lookupClient, lookupColumnNames);
+                    tableInfo,
+                    schemaGetter,
+                    metadataUpdater,
+                    lookupClient,
+                    lookupColumnNames,
+                    prefixKeys);
         }
+    }
+
+    @Nullable
+    private Schema.Index findCoveringIndex(List<String> columns) {
+        Set<String> requested = new HashSet<>(columns);
+        if (requested.size() != columns.size()) {
+            return null;
+        }
+        Schema.Index async = null;
+        for (Schema.Index index : tableInfo.getSchema().getIndexes()) {
+            if (index.getIndexType() == IndexType.SECONDARY
+                    && index.getColumnNames().size() == requested.size()
+                    && requested.containsAll(index.getColumnNames())) {
+                if (index.getVisibility() == IndexVisibility.SYNC) {
+                    return index;
+                }
+                if (async == null) {
+                    async = index;
+                }
+            }
+        }
+        return async;
     }
 
     private boolean lookupKeysArePrimaryKeys() {

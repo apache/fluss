@@ -2072,6 +2072,14 @@ public class ConfigOptions {
                             "The maximum delay before retrying a lookup. "
                                     + "Must be between the initial backoff and 2147483647ms.");
 
+    public static final ConfigOption<Integer> CLIENT_LOOKUP_SECONDARY_INDEX_MAX_CANDIDATES =
+            key("client.lookup.secondary-index.max-candidates")
+                    .intType()
+                    .defaultValue(1024)
+                    .withDescription(
+                            "Maximum first-hop candidates per secondary index lookup before deduplication and main-table validation. "
+                                    + "Exceeding this limit fails the lookup with LookupLimitExceededException without partial results. Must be positive.");
+
     public static final ConfigOption<Integer> CLIENT_SCANNER_REMOTE_LOG_PREFETCH_NUM =
             key("client.scanner.remote-log.prefetch-num")
                     .intType()

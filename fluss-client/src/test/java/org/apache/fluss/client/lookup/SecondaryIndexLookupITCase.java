@@ -1,0 +1,229 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.fluss.client.lookup;
+
+import org.apache.fluss.bucketing.FlussBucketingFunction;
+import org.apache.fluss.client.Connection;
+import org.apache.fluss.client.ConnectionFactory;
+import org.apache.fluss.client.table.Table;
+import org.apache.fluss.client.table.writer.UpsertWriter;
+import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.LookupLimitExceededException;
+import org.apache.fluss.exception.TableNotExistException;
+import org.apache.fluss.metadata.DatabaseDescriptor;
+import org.apache.fluss.metadata.PartitionSpec;
+import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.record.KvRecordTestUtils.KvRecordBatchFactory;
+import org.apache.fluss.record.KvRecordTestUtils.KvRecordFactory;
+import org.apache.fluss.row.GenericRow;
+import org.apache.fluss.row.encode.KeyEncoder;
+import org.apache.fluss.server.log.LogOffsetMetadata;
+import org.apache.fluss.server.replica.Replica;
+import org.apache.fluss.server.testutils.FlussClusterExtension;
+import org.apache.fluss.server.zk.data.BucketAssignment;
+import org.apache.fluss.server.zk.data.TableAssignment;
+import org.apache.fluss.server.zk.data.ZkVersion;
+import org.apache.fluss.testutils.TestTableNames;
+import org.apache.fluss.types.DataTypes;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
+
+import java.time.Duration;
+import java.util.Arrays;
+import java.util.Collections;
+
+import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
+import static org.apache.fluss.server.testutils.RpcMessageTestUtils.createPartition;
+import static org.apache.fluss.testutils.DataTestUtils.row;
+import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/** End-to-end global index lookups. */
+class SecondaryIndexLookupITCase {
+    @RegisterExtension
+    static final FlussClusterExtension CLUSTER = FlussClusterExtension.builder().build();
+
+    public static class IndexKey {
+        public Integer n = 8;
+        public Integer v = 7;
+    }
+
+    private final TablePath path = new TestTableNames().tablePath("test_db", "orders");
+    private final GenericRow key = row(8, 7);
+    private long tableId;
+    private Replica replica;
+
+    private void createTable(boolean partitioned) throws Exception {
+        Schema.Builder builder =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("v", DataTypes.INT().copy(false))
+                        .column("n", DataTypes.INT());
+        TableDescriptor.Builder descriptor = TableDescriptor.builder().distributedBy(2);
+        if (partitioned) {
+            builder.column("pt", DataTypes.STRING()).primaryKey("id", "pt");
+            descriptor.partitionedBy("pt");
+        } else {
+            builder.primaryKey("id");
+        }
+        Schema schema = builder.index("idx", "v", "n").build();
+        BucketAssignment leader = BucketAssignment.of(0);
+        TableAssignment buckets = TableAssignment.builder().add(0, leader).add(1, leader).build();
+        CLUSTER.getMetadataManager()
+                .createDatabase(path.getDatabaseName(), DatabaseDescriptor.EMPTY, true);
+        tableId =
+                CLUSTER.getMetadataManager()
+                        .createTableWithIndexes(
+                                path,
+                                CLUSTER.getRemoteDataDir(),
+                                descriptor.schema(schema).build().withReplicationFactor(1),
+                                partitioned ? null : buckets,
+                                Collections.singletonMap("idx", buckets),
+                                ZkVersion.MATCH_ANY_VERSION.getVersion(),
+                                false);
+        long index =
+                CLUSTER.getZooKeeperClient()
+                        .getIndexRegistrations(path, schema)
+                        .get("idx")
+                        .getIndexTableId();
+        if (!partitioned) {
+            CLUSTER.waitUntilTableReady(path);
+        }
+        byte[] prefix =
+                KeyEncoder.ofIndexKeyEncoder(schema.getRowType(), Arrays.asList("v", "n"))
+                        .encodeKey(row(1, 7, 8));
+        replica =
+                CLUSTER.waitAndGetLeaderReplica(
+                        new TableBucket(index, FlussBucketingFunction.bucketForRowKey(prefix, 2)));
+    }
+
+    @Test
+    void testRevalidationAndTableDrop() throws Exception {
+        createTable(false);
+        try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
+                Table table = connection.getTable(path)) {
+            UpsertWriter writer = table.newUpsert().createWriter();
+            for (int id : new int[] {1, 2}) {
+                writer.upsert(row(id, 7, 8)).get();
+                seed(7, 8, id);
+            }
+            Lookup lookup = table.newLookup().lookupBy("n", "v");
+            Lookuper reader = lookup.createLookuper();
+            assertThat(reader.lookup(key).get().getRowList())
+                    .extracting(r -> r.getInt(0))
+                    .containsExactlyInAnyOrder(1, 2);
+            assertThat(reader.lookup(row(8, null)).get().getRowList()).isEmpty();
+            writer.upsert(row(1, 9, 8)).get();
+            TypedLookuper<IndexKey> typed = lookup.createTypedLookuper(IndexKey.class);
+            assertThat(typed.lookup(new IndexKey()).get().getSingletonRow().getInt(0)).isEqualTo(2);
+            writer.delete(row(2, 7, 8)).get();
+            assertThat(reader.lookup(key).get().getRowList()).isEmpty();
+            connection.getAdmin().dropTable(path, false).get();
+            retry(Duration.ofSeconds(30), () -> assertRetired(reader));
+            assertRetired(reader);
+        }
+    }
+
+    private void assertRetired(Lookuper reader) {
+        assertThatThrownBy(() -> reader.lookup(key).get())
+                .hasCauseInstanceOf(TableNotExistException.class)
+                .hasMessageContaining("Replan");
+    }
+
+    @Test
+    void testGlobalLookupAcrossPartitionRecreation() throws Exception {
+        createTable(true);
+        addPartition("p");
+        addPartition("q");
+        try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
+                Table table = connection.getTable(path)) {
+            Lookuper reader = table.newLookup().lookupBy("n", "v").createLookuper();
+            assertThat(reader.lookup(key).get().getRowList())
+                    .extracting(r -> r.getString(3).toString())
+                    .containsExactlyInAnyOrder("p", "q");
+            for (String pt : Arrays.asList("p", "q")) {
+                connection.getAdmin().dropPartition(path, spec(pt), false).get();
+            }
+            retry(
+                    Duration.ofSeconds(30),
+                    () -> assertThat(reader.lookup(key).get().getRowList()).isEmpty());
+            addPartition("p");
+            retry(
+                    Duration.ofSeconds(30),
+                    () ->
+                            assertThat(reader.lookup(key).get().getRowList())
+                                    .extracting(r -> r.getString(3).toString())
+                                    .containsExactly("p"));
+        }
+    }
+
+    private static PartitionSpec spec(String pt) {
+        return new PartitionSpec(Collections.singletonMap("pt", pt));
+    }
+
+    private void addPartition(String pt) throws Exception {
+        long partition = createPartition(CLUSTER, path, spec(pt), false);
+        CLUSTER.waitUntilTablePartitionReady(tableId, partition);
+        try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
+                Table table = connection.getTable(path)) {
+            table.newUpsert().createWriter().upsert(row(1, 7, 8, pt)).get();
+            seed(7, 8, partition, 1, pt);
+        }
+    }
+
+    @Test
+    void testCandidateLimitBeforeValidation() throws Exception {
+        createTable(false);
+        for (int id = 1; id <= 3; id++) {
+            seed(7, 8, id);
+        }
+        Configuration conf =
+                CLUSTER.getClientConfig()
+                        .set(ConfigOptions.CLIENT_LOOKUP_SECONDARY_INDEX_MAX_CANDIDATES, 2);
+        try (Connection connection = ConnectionFactory.createConnection(conf);
+                Table table = connection.getTable(path)) {
+            Lookuper reader = table.newLookup().lookupBy("n", "v").createLookuper();
+            assertThatThrownBy(() -> reader.lookup(key).get())
+                    .hasCauseInstanceOf(LookupLimitExceededException.class);
+        }
+    }
+
+    private void seed(Object... fields) throws Exception {
+        TableInfo info = replica.getTableInfo();
+        byte[] key =
+                KeyEncoder.ofIndexKeyEncoder(info.getRowType(), info.getPhysicalPrimaryKeys())
+                        .encodeKey(row(fields));
+        replica.getKvTablet()
+                .putAsLeader(
+                        KvRecordBatchFactory.of((short) info.getSchemaId())
+                                .ofRecords(
+                                        KvRecordFactory.of(info.getRowType())
+                                                .ofRecord(key, fields)),
+                        null);
+        long end = replica.getLogTablet().localLogEndOffset();
+        replica.getLogTablet().maybeIncrementHighWatermark(new LogOffsetMetadata(end));
+        flushAndWait(replica.getKvTablet(), end);
+    }
+}

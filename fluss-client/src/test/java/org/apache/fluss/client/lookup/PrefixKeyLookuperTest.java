@@ -20,9 +20,12 @@ package org.apache.fluss.client.lookup;
 import org.apache.fluss.client.metadata.TestingMetadataUpdater;
 import org.apache.fluss.cluster.BucketLocation;
 import org.apache.fluss.cluster.Cluster;
+import org.apache.fluss.cluster.IndexMetadata;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.metadata.DataLakeFormat;
+import org.apache.fluss.metadata.IndexType;
+import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
@@ -39,6 +42,7 @@ import org.apache.fluss.rpc.messages.PbValueList;
 import org.apache.fluss.rpc.messages.PrefixLookupRequest;
 import org.apache.fluss.rpc.messages.PrefixLookupResponse;
 import org.apache.fluss.server.tablet.TestTabletServerGateway;
+import org.apache.fluss.shaded.guava32.com.google.common.collect.ImmutableMap;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
 
@@ -57,8 +61,11 @@ import java.util.function.Function;
 
 import static org.apache.fluss.client.metadata.TestingMetadataUpdater.COORDINATOR;
 import static org.apache.fluss.client.metadata.TestingMetadataUpdater.NODE1;
+import static org.apache.fluss.record.TestData.DATA1_TABLE_INFO;
+import static org.apache.fluss.record.TestData.TEST_SCHEMA_GETTER;
 import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link PrefixKeyLookuper}. */
 class PrefixKeyLookuperTest {
@@ -67,6 +74,80 @@ class PrefixKeyLookuperTest {
     private static final long TABLE_ID = 1L;
     private static final byte[] FIRST = "abcdefghij".getBytes(StandardCharsets.UTF_8);
     private static final byte[] SECOND = "klmnopqrst".getBytes(StandardCharsets.UTF_8);
+
+    @Test
+    void testLogTableRejectsEmptyLookupColumns() {
+        Lookup lookup = new TableLookup(DATA1_TABLE_INFO, TEST_SCHEMA_GETTER, null, null);
+        assertThatThrownBy(() -> lookup.lookupBy(Collections.emptyList()).createLookuper())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage(
+                        "Log table %s doesn't support prefix lookup",
+                        DATA1_TABLE_INFO.getTablePath());
+    }
+
+    @Test
+    void testLookupPlanning() {
+        List<String> columns = Collections.singletonList("v");
+        List<String> keys = Collections.singletonList("k");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("k", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .column("a", DataTypes.INT())
+                        .column("b", DataTypes.INT())
+                        .primaryKey("id", "k")
+                        .index("composite", "a", "b")
+                        .index("full", "id", "k")
+                        .index("pk", "id")
+                        .index("slow", IndexType.SECONDARY, columns, IndexVisibility.ASYNC, null)
+                        .index("fast", "v")
+                        .index("async", IndexType.SECONDARY, keys, IndexVisibility.ASYNC, null)
+                        .build();
+        TableDescriptor descriptor =
+                TableDescriptor.builder().schema(schema).distributedBy(1, "id").build();
+        TableInfo info =
+                TableInfo.of(
+                        TABLE_PATH, TABLE_ID, 1, descriptor.withReplicationFactor(1), null, 0, 0);
+        TestingMetadataUpdater updater =
+                new TestingMetadataUpdater(Collections.singletonMap(TABLE_PATH, info)) {
+                    @Override
+                    public IndexMetadata resolveIndexMetadata(
+                            TablePath path, long id, String name) {
+                        assertThat(name).isIn("fast", "async", "composite");
+                        return super.resolveIndexMetadata(path, id, name);
+                    }
+                };
+        updater.updateCluster(cluster());
+        LookupClient client = new LookupClient(new Configuration(), updater);
+        try {
+            Lookup lookup =
+                    new TableLookup(info, new TestingSchemaGetter(1, schema), updater, client);
+            assertThat(lookup.lookupBy("id").createLookuper())
+                    .isInstanceOf(PrefixKeyLookuper.class);
+            Lookup byValue = lookup.lookupBy(columns);
+            assertThat(lookup.lookupBy(keys).createLookuper())
+                    .isInstanceOf(SecondaryIndexLookuper.class);
+            assertThat(byValue.createLookuper())
+                    .as("SYNC fast takes precedence over ASYNC slow")
+                    .isInstanceOf(SecondaryIndexLookuper.class);
+            assertThat(lookup.lookupBy("b", "a").createLookuper())
+                    .isInstanceOf(SecondaryIndexLookuper.class);
+            assertThatThrownBy(() -> lookup.lookupBy("id", "k").createLookuper())
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Please use primary key lookup");
+            for (Lookup invalid :
+                    Arrays.asList(
+                            lookup.lookupBy("v", "v"),
+                            lookup.lookupBy("unknown"),
+                            byValue.enableInsertIfNotExists())) {
+                assertThatThrownBy(invalid::createLookuper)
+                        .isInstanceOf(IllegalArgumentException.class);
+            }
+        } finally {
+            client.close(Duration.ofSeconds(5));
+        }
+    }
 
     @Test
     void testClientFilterKeepsStringKeyWhenRowIsReused() throws Exception {
@@ -101,6 +182,7 @@ class PrefixKeyLookuperTest {
                             new TestingSchemaGetter(tableInfo.getSchemaId(), tableInfo.getSchema()),
                             metadataUpdater,
                             lookupClient,
+                            Arrays.asList("a", "b"),
                             Arrays.asList("a", "b"));
             byte[] buffer = FIRST.clone();
             CompletableFuture<LookupResult> result =
@@ -156,6 +238,14 @@ class PrefixKeyLookuperTest {
                 Collections.singletonMap(TABLE_PATH, TABLE_ID),
                 Collections.emptyMap(),
                 Collections.emptyMap(),
+                Collections.emptyMap(),
+                ImmutableMap.of(
+                        2L,
+                        new IndexMetadata(2, TABLE_ID, TABLE_PATH, "fast", 1),
+                        3L,
+                        new IndexMetadata(3, TABLE_ID, TABLE_PATH, "async", 1),
+                        4L,
+                        new IndexMetadata(4, TABLE_ID, TABLE_PATH, "composite", 1)),
                 Collections.emptyMap());
     }
 
