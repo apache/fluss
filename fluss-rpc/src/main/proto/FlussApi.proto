@@ -53,11 +53,14 @@ message ApiVersionsResponse {
 message GetTableSchemaRequest {
   required PbTablePath table_path = 1;
   optional int32 schema_id = 2;
+  // Requires GET_TABLE_SCHEMA v1; the schema must belong to this table instance.
+  optional int64 expected_table_id = 3;
 }
 
 message GetTableSchemaResponse {
   required int32 schema_id = 1;
   required bytes schema_json = 2;
+  optional int64 table_id = 3;
 }
 
 // create database request and response

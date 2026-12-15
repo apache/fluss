@@ -77,9 +77,10 @@ class LookupClientTest {
                     TestingMetadataUpdater.builder(Collections.singletonMap(path, info)).build();
             RecordingLookupClient client = new RecordingLookupClient(metadataUpdater);
             try {
+                TestingSchemaGetter schemaGetter = new TestingSchemaGetter(1, schema);
                 TableLookup lookup =
                         new TableLookup(
-                                info, new TestingSchemaGetter(1, schema), metadataUpdater, client);
+                                info, schemaGetter, metadataUpdater, client, () -> schemaGetter);
                 Lookuper lookuper =
                         prefix
                                 ? lookup.lookupBy(buckets).createLookuper()
@@ -95,12 +96,19 @@ class LookupClientTest {
                                             .put(logical)
                                             .array();
                     byte[] bucketKey = composite ? logical : new byte[] {leading};
-                    int bucket = BucketingFunction.of(null).bucketing(bucketKey, 3);
+                    TableBucket bucket =
+                            new TableBucket(1L, BucketingFunction.of(null).bucketing(bucketKey, 3));
                     GenericRow query =
                             single ? GenericRow.of(leading) : GenericRow.of(leading, (byte) 21);
                     lookuper.lookup(query).get();
-                    assertThat(client.lastBucket).isEqualTo(new TableBucket(1L, bucket));
+                    assertThat(client.lastBucket).isEqualTo(bucket);
                     assertThat(client.lastKey).containsExactly(physical);
+
+                    if (!prefix) {
+                        lookup.createLookuper(bucket).lookup(query).get();
+                        assertThat(client.lastBucket).isEqualTo(bucket);
+                        assertThat(client.lastKey).containsExactly(physical);
+                    }
                 }
             } finally {
                 client.close(Duration.ofSeconds(5));
