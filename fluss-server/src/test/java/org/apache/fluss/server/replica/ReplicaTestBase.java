@@ -695,7 +695,8 @@ public class ReplicaTestBase {
                 remoteDataDir,
                 manualClock,
                 remoteLogManager,
-                scannerManager);
+                scannerManager,
+                null);
     }
 
     private void initRemoteLogEnv() throws Exception {

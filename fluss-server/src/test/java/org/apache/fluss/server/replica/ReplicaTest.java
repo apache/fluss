@@ -896,8 +896,29 @@ final class ReplicaTest extends ReplicaTestBase {
         boolean sync = visibility == IndexVisibility.SYNC;
         assertThat(replica.getLogTablet().getMinRetainOffset()).isEqualTo(sync ? 0L : 1L);
         replica.updateAllIndexAckedOffset(3L);
+        assertThat(replica.getSyncIndexAckedOffset()).isEqualTo(sync ? 2L : -1L);
         assertThat(replica.getAllIndexAckedOffset()).isEqualTo(2L);
         assertThat(replica.getLogTablet().getMinRetainOffset()).isEqualTo(sync ? 0L : 2L);
+    }
+
+    @Test
+    void testSyncOnlyAdvanceDoesNotReleaseWalOrSurviveDemotion(@TempDir File dir) throws Exception {
+        Replica replica =
+                indexedReplica(new TestSnapshotContext(dir.getPath()), IndexVisibility.SYNC, false);
+        makeKvReplicaAsLeader(replica, 0);
+        putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k1", new Object[] {1, "a"})));
+        putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k2", new Object[] {2, "b"})));
+        replica.updateAllIndexAckedOffset(1L);
+        replica.updateIndexProgress(3L, 1L);
+        assertThat(replica.getSyncIndexAckedOffset()).isEqualTo(2L);
+        assertThat(replica.getAllIndexAckedOffset()).isEqualTo(1L);
+        assertThat(replica.getLogTablet().getMinRetainOffset()).isZero();
+
+        makeKvReplicaAsFollower(replica, 1);
+        replica.updateIndexProgress(2L, 2L);
+        assertThat(replica.getSyncIndexAckedOffset()).isEqualTo(-1L);
+        makeKvReplicaAsLeader(replica, 2);
+        assertThat(replica.getSyncIndexAckedOffset()).isEqualTo(1L);
     }
 
     @Test

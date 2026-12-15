@@ -448,6 +448,14 @@ public class TabletServer extends ServerBase {
             Throwable exception = null;
 
             try {
+                if (replicaManager != null) {
+                    replicaManager.shutdownIndexReplication();
+                }
+            } catch (Throwable t) {
+                exception = ExceptionUtils.firstOrSuppressed(t, exception);
+            }
+
+            try {
                 if (tabletServerMetricGroup != null) {
                     tabletServerMetricGroup.close();
                 }

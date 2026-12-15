@@ -93,6 +93,8 @@ import org.apache.fluss.server.entity.PutKvDataForBucket;
 import org.apache.fluss.server.entity.StopReplicaData;
 import org.apache.fluss.server.entity.StopReplicaResultForBucket;
 import org.apache.fluss.server.entity.UserContext;
+import org.apache.fluss.server.index.IndexReplicationManager;
+import org.apache.fluss.server.index.IndexReplicationManager.MetadataLookup;
 import org.apache.fluss.server.kv.KvManager;
 import org.apache.fluss.server.kv.KvSnapshotResource;
 import org.apache.fluss.server.kv.scan.ScannerManager;
@@ -246,6 +248,7 @@ public class ReplicaManager implements ServerReconfigurable {
 
     // for metrics
     private final TabletServerMetricGroup serverMetricGroup;
+    private final IndexReplicationManager indexReplicationManager;
     private final UserMetrics userMetrics;
     private final String internalListenerName;
 
@@ -385,11 +388,32 @@ public class ReplicaManager implements ServerReconfigurable {
                         dataDirVolumeBytes,
                         scheduler);
 
+        indexReplicationManager =
+                new IndexReplicationManager(
+                        conf,
+                        metadataCache,
+                        zkClient,
+                        rpcClient,
+                        remoteLogManager,
+                        ioExecutor,
+                        serverMetricGroup,
+                        scheduler,
+                        clock,
+                        fatalErrorHandler,
+                        task -> inLock(replicaStateChangeLock, task::run),
+                        this::retryIndexInitialization);
+        serverMetricGroup.registerIndexReplicationGauges(
+                indexReplicationManager::bufferUsageRatio, this::maxSyncIndexLagOffsets);
         registerMetrics();
     }
 
     public void startup() {
         historicalPartitionManager.startup(scheduler);
+        scheduler.schedule(
+                "index-replication-stalls",
+                () -> getOnlineReplicaList().forEach(Replica::logIfIndexReplicationStalled),
+                60000L,
+                60000L);
 
         // start up ISR expiration thread.
         // A follower can log behind leader for up tp configOptions#LOG_REPLICA_MAX_LAG_TIME x 1.5
@@ -1564,6 +1588,7 @@ public class ReplicaManager implements ServerReconfigurable {
                         .map(NotifyLeaderAndIsrData::getTableBucket)
                         .collect(Collectors.toSet()));
 
+        MetadataLookup metadata = new MetadataLookup();
         for (NotifyLeaderAndIsrData data : replicasToBeLeader) {
             TableBucket tb = data.getTableBucket();
             try {
@@ -1592,7 +1617,7 @@ public class ReplicaManager implements ServerReconfigurable {
                                     + " is not yet visible for "
                                     + tb);
                 }
-                replica.makeLeader(data);
+                replica.makeLeader(data, metadata);
 
                 // start the remote log tiering tasks for leaders
                 remoteLogManager.startLogTiering(replica);
@@ -2497,6 +2522,7 @@ public class ReplicaManager implements ServerReconfigurable {
         HostedReplica replica = getReplica(tb);
         if (replica instanceof OnlineReplica) {
             Replica replicaToDelete = ((OnlineReplica) replica).getReplica();
+            replicaToDelete.stopIndexReplication();
             if (deleteLocal) {
                 if (allReplicas.remove(tb) != null) {
                     if (replicaToDelete.getTableInfo().isIndexTable()) {
@@ -2710,7 +2736,8 @@ public class ReplicaManager implements ServerReconfigurable {
                                 remoteDataDir,
                                 clock,
                                 remoteLogManager,
-                                scannerManager);
+                                scannerManager,
+                                indexReplicationManager);
                 // Initialize the routing state before the replica becomes visible, so a
                 // ready leader always has its routing bucket count ready.
                 replica.updateRoutingState(data);
@@ -2860,7 +2887,39 @@ public class ReplicaManager implements ServerReconfigurable {
     /** This TabletServer hosts the {@link Replica}, but it is in an offline log directory. */
     public static final class OfflineReplica implements HostedReplica {}
 
+    private boolean retryIndexInitialization(MetadataLookup retry) {
+        boolean pending = false;
+        for (Replica replica : getOnlineReplicaList()) {
+            pending |= replica.retryDeferredIndexReplication(retry);
+        }
+        return pending;
+    }
+
+    long maxSyncIndexLagOffsets() {
+        long maximum = 0L;
+        for (Replica replica : getOnlineReplicaList()) {
+            long offset = replica.getSyncIndexAckedOffset();
+            if (offset >= 0) {
+                maximum = Math.max(maximum, replica.getLogHighWatermark() - offset);
+            }
+        }
+        return maximum;
+    }
+
+    /** Detaches active leaders and stops index senders before RPC teardown. */
+    public void shutdownIndexReplication() {
+        inLock(
+                replicaStateChangeLock,
+                () -> {
+                    if (!indexReplicationManager.isClosed()) {
+                        getOnlineReplicaList().forEach(Replica::stopIndexReplication);
+                        indexReplicationManager.close();
+                    }
+                });
+    }
+
     public void shutdown() throws InterruptedException {
+        shutdownIndexReplication();
         // Close the resources for snapshot kv
         kvSnapshotResource.close();
         historicalPartitionManager.close();

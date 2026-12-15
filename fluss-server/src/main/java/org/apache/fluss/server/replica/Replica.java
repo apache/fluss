@@ -64,6 +64,9 @@ import org.apache.fluss.server.TabletManagerBase.TabletType;
 import org.apache.fluss.server.coordinator.CoordinatorContext;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.entity.PutIndexDataForBucket;
+import org.apache.fluss.server.index.IndexReplicationManager;
+import org.apache.fluss.server.index.IndexReplicationManager.MetadataLookup;
+import org.apache.fluss.server.index.IndexReplicationSupervisor;
 import org.apache.fluss.server.kv.IndexReplicationApplier;
 import org.apache.fluss.server.kv.KvManager;
 import org.apache.fluss.server.kv.KvRecoverHelper;
@@ -183,6 +186,7 @@ public final class Replica {
     private final LogManager logManager;
     private final LogTablet logTablet;
     @Nullable private final KvReplicaWatermarks kvWatermarks;
+    @Nullable private final IndexReplicationSupervisor indexReplicationSupervisor;
 
     private final long replicaMaxLagTime;
     /** A closeable registry to register all registered {@link Closeable}s. */
@@ -279,7 +283,8 @@ public final class Replica {
             String remoteDataDir,
             Clock clock,
             RemoteLogManager remoteLogManager,
-            ScannerManager scannerManager)
+            ScannerManager scannerManager,
+            @Nullable IndexReplicationManager indexReplicationManager)
             throws Exception {
         this.physicalPath = physicalPath;
         this.tableBucket = tableBucket;
@@ -326,6 +331,14 @@ public final class Replica {
         this.kvWatermarks =
                 isKvTable()
                         ? new KvReplicaWatermarks(logTablet, tableInfo.getSchema(), watermarkReader)
+                        : null;
+        indexReplicationSupervisor =
+                hasIndexes() && indexReplicationManager != null
+                        ? indexReplicationManager.createSupervisor(
+                                logTablet,
+                                schemaGetter,
+                                this::updateIndexProgress,
+                                bucketMetricGroup.getTableMetricGroup())
                         : null;
         this.remoteDataDir = remoteDataDir;
         this.clock = clock;
@@ -409,8 +422,41 @@ public final class Replica {
     /** Advances index progress without releasing WAL still required for snapshot recovery. */
     @VisibleForTesting
     public void updateAllIndexAckedOffset(long acknowledgedOffset) {
+        updateIndexProgress(acknowledgedOffset, acknowledgedOffset);
+    }
+
+    void updateIndexProgress(long syncAckedOffset, long allAckedOffset) {
         checkState(hasIndexes(), "Replica %s has no secondary indexes.", tableBucket);
-        kvWatermarks.onIndexAcked(acknowledgedOffset);
+        kvWatermarks.onIndexAcked(syncAckedOffset, allAckedOffset);
+    }
+
+    /** Returns the synchronous leader boundary, or -1 when not applicable. */
+    public long getSyncIndexAckedOffset() {
+        long offset = kvWatermarks == null ? -1L : kvWatermarks.syncIndexAckedOffset();
+        return offset >= 0 && isLeader() ? Math.min(logTablet.getHighWatermark(), offset) : -1L;
+    }
+
+    boolean retryDeferredIndexReplication(MetadataLookup metadata) {
+        if (indexReplicationSupervisor == null
+                || !indexReplicationSupervisor.isInitializationPending()
+                || !isLeader()) {
+            return false;
+        }
+        indexReplicationSupervisor.retryInitialization(
+                tableInfo, getAllIndexAckedOffset(), metadata);
+        return indexReplicationSupervisor.isInitializationPending();
+    }
+
+    void logIfIndexReplicationStalled() {
+        if (indexReplicationSupervisor != null) {
+            indexReplicationSupervisor.logIfStalled();
+        }
+    }
+
+    void stopIndexReplication() {
+        if (indexReplicationSupervisor != null) {
+            indexReplicationSupervisor.stop();
+        }
     }
 
     public ArrowCompressionInfo getArrowCompressionInfo() {
@@ -558,7 +604,12 @@ public final class Replica {
                         && leaderReplicaIdOpt.get() == null);
     }
 
+    @VisibleForTesting
     public void makeLeader(NotifyLeaderAndIsrData data) throws IOException {
+        makeLeader(data, new MetadataLookup());
+    }
+
+    void makeLeader(NotifyLeaderAndIsrData data, MetadataLookup metadata) throws IOException {
         boolean leaderHWIncremented =
                 inWriteLock(
                         leaderIsrUpdateLock,
@@ -592,7 +643,7 @@ public final class Replica {
                                     leaderReplicaIdOpt.set(null);
                                 }
                                 leaderEpoch = requestLeaderEpoch;
-                                onBecomeNewLeader(recovery);
+                                onBecomeNewLeader(recovery, metadata);
                                 leaderReplicaIdOpt.set(localTabletServerId);
                                 // onBecomeNewLeader may recover a KV snapshot, so start the ISR lag
                                 // grace period after it completes.
@@ -728,7 +779,7 @@ public final class Replica {
 
     // -------------------------------------------------------------------------------------------
 
-    private void onBecomeNewLeader(@Nullable KvRecovery recovery) {
+    private void onBecomeNewLeader(@Nullable KvRecovery recovery, MetadataLookup metadata) {
         // Clear standby flag — a leader is never a standby replica.
         isStandbyReplica = false;
 
@@ -742,7 +793,7 @@ public final class Replica {
             // if exist. Otherwise, it'll use still the old kv tablet which will cause data loss
             dropKv();
             // now, we can create a new kv tablet
-            createKv(checkNotNull(recovery));
+            createKv(checkNotNull(recovery), metadata);
         }
 
         updateLeaderEndOffsetSnapshot();
@@ -846,7 +897,7 @@ public final class Replica {
         }
     }
 
-    private void createKv(KvRecovery recovery) {
+    private void createKv(KvRecovery recovery, MetadataLookup metadata) {
         try {
             // create a closeable registry for the closable related to kv
             closeableRegistryForKv = new CloseableRegistry();
@@ -898,6 +949,9 @@ public final class Replica {
         }
         try {
             kvWatermarks.onLeaderActivated(restoreStartOffset);
+            if (indexReplicationSupervisor != null) {
+                indexReplicationSupervisor.start(tableInfo, getAllIndexAckedOffset(), metadata);
+            }
         } catch (RuntimeException e) {
             cleanupFailedKvInitialization(e);
             throw e;
@@ -916,6 +970,7 @@ public final class Replica {
     }
 
     private void dropKv() {
+        stopIndexReplication();
         kvWatermarks.onDemoted();
         // Release scanner leases first; otherwise resourceGuard.close() inside kvTablet.close()
         // blocks waiting for them. Runs under leaderIsrUpdateLock(W), so no concurrent register.
@@ -1728,6 +1783,9 @@ public final class Replica {
         Optional<LogOffsetMetadata> oldWatermark =
                 leaderLog.maybeIncrementHighWatermark(newHighWatermark);
         if (oldWatermark.isPresent()) {
+            if (indexReplicationSupervisor != null) {
+                indexReplicationSupervisor.onHighWatermarkAdvanced();
+            }
             LOG.debug(
                     "High watermark update from {} to {} for bucket {}.",
                     oldWatermark.get(),

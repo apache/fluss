@@ -1,0 +1,668 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.fluss.server.index;
+
+import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.exception.RecordTooLargeException;
+import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.record.LogRecordReadContext;
+import org.apache.fluss.server.index.IndexSendBuffer.BufferFullException;
+import org.apache.fluss.server.index.IndexSourceReader.ReadResult;
+import org.apache.fluss.server.metrics.group.IndexReplicationMetricGroup;
+import org.apache.fluss.shaded.guava32.com.google.common.collect.ImmutableList;
+import org.apache.fluss.utils.ExceptionUtils;
+import org.apache.fluss.utils.ExponentialBackoff;
+import org.apache.fluss.utils.clock.Clock;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import javax.annotation.Nullable;
+import javax.annotation.concurrent.ThreadSafe;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+
+import static org.apache.fluss.utils.Preconditions.checkArgument;
+
+/**
+ * One leader run. The reader owns selection and decoding; sender callbacks share its progress
+ * fence.
+ */
+@Internal
+@ThreadSafe
+final class IndexReplicator implements AutoCloseable {
+    private static final Logger LOG = LoggerFactory.getLogger(IndexReplicator.class);
+    private static final long PAYLOAD_RETENTION_TARGET_NS = TimeUnit.SECONDS.toNanos(10);
+    static final long REQUEST_TIMEOUT_MS = 30000L;
+    private final IndexSourceReader sourceReader;
+    private final IndexSendBuffer sendBuffer;
+    private final LogRecordReadContext readContext;
+    private final int sourceReadTargetBytes;
+    private final long maxTransportRequestBytes;
+    private final IndexReplicationSupervisor.IndexProgressListener progressListener;
+    private final IndexReplicationScheduler scheduler;
+    private final Runnable wakeup;
+    private final Runnable onRetry;
+    private final Object lifecycleLock = new Object();
+    final List<IndexReplicationState> indexes = new ArrayList<>();
+    final IndexReplicationRetryState sourceRetry;
+    private long sourceFailureOffset = -1L;
+
+    private boolean asyncTurnOwed;
+    // A waiting source may be granted a slot before its next poll.
+    private boolean readRequested;
+    private volatile boolean closed;
+
+    @Nullable private volatile PendingRead pendingRead;
+
+    IndexReplicator(
+            IndexSourceReader reader,
+            List<IndexReplicationEncoder> encoders,
+            Map<String, IndexReplicationMetricGroup.Source> metrics,
+            IndexSendBuffer buffer,
+            LogRecordReadContext context,
+            long start,
+            int readTargetBytes,
+            IndexReplicationSupervisor.IndexProgressListener listener,
+            IndexReplicationScheduler scheduler,
+            Runnable wakeup,
+            ExponentialBackoff backoff,
+            Clock clock,
+            Runnable onRetry,
+            long maxTransportRequestBytes) {
+        sourceReader = reader;
+        sendBuffer = buffer;
+        readContext = context;
+        sourceReadTargetBytes = readTargetBytes;
+        progressListener = listener;
+        this.scheduler = scheduler;
+        this.wakeup = wakeup;
+        this.onRetry = onRetry;
+        this.maxTransportRequestBytes = maxTransportRequestBytes;
+        sourceRetry = new IndexReplicationRetryState(backoff, clock);
+        for (IndexReplicationEncoder encoder : encoders) {
+            indexes.add(
+                    new IndexReplicationState(
+                            encoder,
+                            start,
+                            new IndexReplicationRetryState(backoff, clock),
+                            metrics.get(encoder.indexTable.getIndexName())));
+        }
+    }
+
+    /** Fences callbacks before retiring the run's queued and in-flight payloads. */
+    @Override
+    public void close() {
+        synchronized (lifecycleLock) {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            scheduler.removeSourceWaits(this);
+            releaseRead();
+            List<IndexReplicationWindow> retiring = new ArrayList<>();
+            for (IndexReplicationState state : indexes) {
+                if (state.inFlightWindow != null) {
+                    retiring.add(state.inFlightWindow);
+                    state.inFlightWindow = null;
+                }
+            }
+            sendBuffer.retireWindows(retiring);
+            try {
+                sourceReader.close();
+            } finally {
+                readContext.close();
+            }
+        }
+    }
+
+    TableBucket sourceBucket() {
+        return sourceReader.tableBucket();
+    }
+
+    boolean requestCapacityWakeupIfInsufficient(long bytes) {
+        return sendBuffer.requestCapacityWakeupIfInsufficient(bytes);
+    }
+
+    void wakeup() {
+        wakeup.run();
+    }
+
+    long getSyncIndexAckedOffset() {
+        return minimumOffset(true);
+    }
+
+    long getAllIndexAckedOffset() {
+        return minimumOffset(false);
+    }
+
+    boolean isClosed() {
+        return closed;
+    }
+
+    boolean hasReadyRead(IndexReplicationState index, long start) {
+        PendingRead pending = pendingRead;
+        return !closed
+                && pending != null
+                && pending.group.startOffset == start
+                && pending.group.states.contains(index)
+                && pending.future.isDone()
+                && !pending.future.isCompletedExceptionally()
+                && index.ackedOffset == start
+                && index.canRead(pending.group.endOffset)
+                && sourceRetry.remainingDelayNanos() == 0;
+    }
+
+    enum PollResult {
+        IDLE,
+        DEFERRED,
+        HEALTHY,
+        HEALTHY_WITH_DEFERRED,
+        PROBE,
+        CONTINUED_PROBE
+    }
+
+    PollResult poll(boolean allowRetryProbe) {
+        synchronized (lifecycleLock) {
+            if (closed) {
+                return PollResult.IDLE;
+            }
+            boolean released = releaseStalledWindows();
+            PendingRead pending = pendingRead;
+            if (pending != null && pending.future.isCompletedExceptionally()) {
+                consumePendingRead(pending);
+                return PollResult.IDLE;
+            }
+            if (released || sourceRetry.remainingDelayNanos() > 0) {
+                return PollResult.IDLE;
+            }
+            if (pending != null) {
+                if (!consumePendingRead(pending)) {
+                    return PollResult.IDLE;
+                }
+                // Charge a probe when its read starts, never again on completion or capacity retry.
+                return pending.group.probe ? PollResult.CONTINUED_PROBE : PollResult.HEALTHY;
+            }
+            if (sendBuffer.requestCapacityWakeupIfInsufficient(1)) {
+                return PollResult.IDLE;
+            }
+            long highWatermark = sourceReader.highWatermark();
+            ReadGroup group = selectReadGroup(highWatermark, allowRetryProbe);
+            if (group == null && allowRetryProbe) {
+                group = selectReadGroup(highWatermark, false);
+            }
+            boolean deferred =
+                    !allowRetryProbe
+                            && (group == null || group.states.size() < indexes.size())
+                            && hasFailure()
+                            && selectReadGroup(highWatermark, true) != null;
+            if (group == null) {
+                if (readRequested && !deferred) {
+                    releaseRead();
+                }
+                return deferred ? PollResult.DEFERRED : PollResult.IDLE;
+            }
+            readRequested = true;
+            if (!scheduler.tryAcquireReadSlot(this)) {
+                return deferred ? PollResult.DEFERRED : PollResult.IDLE;
+            }
+            startGroupRead(group);
+            if (group.probe) {
+                return PollResult.PROBE;
+            }
+            return deferred ? PollResult.HEALTHY_WITH_DEFERRED : PollResult.HEALTHY;
+        }
+    }
+
+    private boolean alignedSyncGroup(ReadGroup group) {
+        if (group.probe) {
+            return false;
+        }
+        for (IndexReplicationState index : group.states) {
+            if (!index.encoder.isSync()) {
+                return false;
+            }
+        }
+        int syncCount = 0;
+        for (IndexReplicationState index : indexes) {
+            if (index.encoder.isSync()) {
+                syncCount++;
+            }
+        }
+        return syncCount == group.states.size();
+    }
+
+    @Nullable
+    private ReadGroup selectReadGroup(long highWatermark, boolean probe) {
+        // Healthy in-flight windows extend coverage without advancing ACKs. The slowest SYNC
+        // indexes bound where SYNC reads start. All SYNC indexes bound where ASYNC reads end.
+        long syncStartLimit = syncStartLimit();
+        long asyncEndLimit = asyncEndLimit(highWatermark);
+
+        long syncStart = Long.MAX_VALUE;
+        long asyncStart = Long.MAX_VALUE;
+        for (IndexReplicationState index : indexes) {
+            if (!eligible(index, highWatermark, probe)) {
+                continue;
+            }
+            if (index.encoder.isSync()) {
+                if (index.ackedOffset <= syncStartLimit) {
+                    syncStart = Math.min(syncStart, index.ackedOffset);
+                }
+            } else if (index.ackedOffset < asyncEndLimit) {
+                asyncStart = Math.min(asyncStart, index.ackedOffset);
+            }
+        }
+        long start =
+                asyncStart != Long.MAX_VALUE && (asyncTurnOwed || syncStart == Long.MAX_VALUE)
+                        ? asyncStart
+                        : syncStart;
+        if (start == Long.MAX_VALUE) {
+            return null;
+        }
+        long end = highWatermark;
+        List<IndexReplicationState> group = new ArrayList<>();
+        for (IndexReplicationState index : indexes) {
+            if (index.ackedOffset != start || !eligible(index, highWatermark, probe)) {
+                continue;
+            }
+            if (index.encoder.isSync()) {
+                if (start > syncStartLimit) {
+                    continue;
+                }
+            } else {
+                if (start >= asyncEndLimit) {
+                    continue;
+                }
+                end = Math.min(end, asyncEndLimit);
+            }
+            end = Math.min(end, index.retryWindowEndOffset);
+            group.add(index);
+        }
+        return end > start ? new ReadGroup(start, end, group, probe) : null;
+    }
+
+    private long syncStartLimit() {
+        long minimum = getSyncIndexAckedOffset();
+        long covered = Long.MAX_VALUE;
+        for (IndexReplicationState index : indexes) {
+            if (index.encoder.isSync() && index.ackedOffset == minimum) {
+                long windowEnd = index.healthyWindowEnd();
+                if (windowEnd < 0) {
+                    return minimum;
+                }
+                covered = Math.min(covered, windowEnd);
+            }
+        }
+        return covered;
+    }
+
+    private long asyncEndLimit(long highWatermark) {
+        long limit = highWatermark;
+        for (IndexReplicationState index : indexes) {
+            if (index.encoder.isSync()) {
+                long windowEnd = index.healthyWindowEnd();
+                limit = Math.min(limit, windowEnd >= 0 ? windowEnd : index.ackedOffset);
+            }
+        }
+        return limit;
+    }
+
+    private boolean eligible(IndexReplicationState index, long highWatermark, boolean probe) {
+        return index.canRead(highWatermark)
+                && (sourceRetry.hasFailure() || index.retry.hasFailure()) == probe;
+    }
+
+    private boolean hasFailure() {
+        if (sourceRetry.hasFailure()) {
+            return true;
+        }
+        for (IndexReplicationState index : indexes) {
+            if (index.retry.hasFailure()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Selects optional ASYNC work only after the original SYNC group has been published. */
+    private List<IndexReplicationState> selectAlignedAsyncIndexes(
+            ReadGroup syncGroup, ReadResult result) {
+        if (scheduler.isCapacityContended() || !alignedSyncGroup(syncGroup)) {
+            return Collections.emptyList();
+        }
+        List<IndexReplicationState> selected = new ArrayList<>();
+        for (IndexReplicationState index : indexes) {
+            if (!index.encoder.isSync()
+                    && !index.retry.hasFailure()
+                    && index.ackedOffset == syncGroup.startOffset
+                    && index.canRead(result.nextOffset())
+                    && index.canReuse(result)) {
+                selected.add(index);
+            }
+        }
+        return selected;
+    }
+
+    private void startGroupRead(ReadGroup group) {
+        int readTargetBytes = sourceReadTargetBytes;
+        for (IndexReplicationState state : group.states) {
+            readTargetBytes = Math.min(readTargetBytes, state.adaptiveReadTargetBytes);
+        }
+        CompletableFuture<ReadResult> future =
+                sourceReader.read(group.startOffset, group.endOffset, readTargetBytes);
+        pendingRead = new PendingRead(group, future, readTargetBytes);
+        if (!future.isDone()) {
+            future.whenComplete((ignored, failure) -> wakeup());
+        }
+        consumePendingRead(pendingRead);
+    }
+
+    private boolean consumePendingRead(PendingRead pending) {
+        if (!pending.future.isDone()) {
+            return false;
+        }
+        try {
+            ReadResult result = pending.future.join();
+            List<IndexReplicationState> selected =
+                    scheduler.trySelectIndexesForBuild(this, pending.group.states);
+            if (selected == null) {
+                return false;
+            }
+            buildIndexWindows(selected, result, pending);
+            if (coversRead(pending.group, result.nextOffset())) {
+                List<IndexReplicationState> alignedAsyncIndexes =
+                        selectAlignedAsyncIndexes(pending.group, result);
+                if (!alignedAsyncIndexes.isEmpty()) {
+                    buildIndexWindows(alignedAsyncIndexes, result, null);
+                }
+            }
+            if (pending.group.startOffset <= sourceFailureOffset
+                    && result.nextOffset() > sourceFailureOffset) {
+                sourceFailureOffset = -1L;
+                sourceRetry.reset();
+            }
+            if (pending.remainingIndexes == 0) {
+                releaseRead();
+            }
+            return true;
+        } catch (RuntimeException failure) {
+            failSource(pending.group.startOffset, failure);
+            ExceptionUtils.rethrowIfFatalErrorOrOOM(ExceptionUtils.stripFutureException(failure));
+            return false;
+        }
+    }
+
+    private boolean coversRead(ReadGroup group, long endOffset) {
+        for (IndexReplicationState index : group.states) {
+            if (index.ackedOffset < endOffset && index.healthyWindowEnd() < endOffset) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean releaseStalledWindows() {
+        boolean released = false;
+        for (IndexReplicationState state : indexes) {
+            IndexReplicationWindow window = state.inFlightWindow;
+            if (window != null
+                    && window.hasWindowFailure()
+                    && state.retry.shouldYieldPayload(PAYLOAD_RETENTION_TARGET_NS)
+                    && window.tryRetire()) {
+                LOG.warn(
+                        "Yielding stalled index {} window for {} at [{}, {}) after sustained failures",
+                        state.encoder.indexTable.getIndexName(),
+                        sourceBucket(),
+                        state.ackedOffset,
+                        window.windowEndOffset);
+                state.retryWindowEndOffset = window.windowEndOffset;
+                state.inFlightWindow = null;
+                state.retry.deferRetryAfterYield();
+                sendBuffer.retireWindows(Collections.singletonList(window));
+                released = true;
+            }
+        }
+        return released;
+    }
+
+    private long minimumOffset(boolean syncOnly) {
+        long minimum = Long.MAX_VALUE;
+        for (IndexReplicationState state : indexes) {
+            if (!syncOnly || state.encoder.isSync()) {
+                minimum = Math.min(minimum, state.ackedOffset);
+            }
+        }
+        return minimum == Long.MAX_VALUE ? -1L : minimum;
+    }
+
+    private void failSource(long start, RuntimeException failure) {
+        sourceFailureOffset = Math.max(start, sourceFailureOffset);
+        sourceRetry.onFailure();
+        scheduler.removeSourceWaits(this);
+        onRetry.run();
+        releaseRead();
+        LOG.warn("Failed to read or decode {} at offset {}", sourceBucket(), start, failure);
+    }
+
+    private void releaseRead() {
+        pendingRead = null;
+        readRequested = false;
+        scheduler.releaseReadSlot(this);
+    }
+
+    /**
+     * A null primaryRead denotes opportunistic ASYNC reuse. These windows neither wait for capacity
+     * nor count toward completion of the primary read.
+     */
+    private void buildIndexWindows(
+            List<IndexReplicationState> selected,
+            ReadResult input,
+            @Nullable PendingRead primaryRead) {
+        Map<IndexReplicationState, IndexWindowBuilder> builders = new LinkedHashMap<>();
+        for (IndexReplicationState state : selected) {
+            IndexReplicationWindow window =
+                    new IndexReplicationWindow(
+                            sourceBucket(),
+                            input.nextOffset(),
+                            state.retry,
+                            state.metrics.group(),
+                            (owner, bytes) -> onWindowComplete(state, owner, bytes));
+            builders.put(
+                    state,
+                    new IndexWindowBuilder(
+                            state.encoder,
+                            window,
+                            sendBuffer,
+                            IndexSendBuffer.PAGE_SIZE,
+                            maxTransportRequestBytes));
+        }
+        IndexWindowBuilder.build(
+                sourceBucket(), readContext, input, builders.values(), REQUEST_TIMEOUT_MS);
+        try {
+            for (Map.Entry<IndexReplicationState, IndexWindowBuilder> entry : builders.entrySet()) {
+                IndexReplicationState state = entry.getKey();
+                IndexWindowBuilder result = entry.getValue();
+                if (result.failure instanceof BufferFullException) {
+                    if (primaryRead != null) {
+                        long required = ((BufferFullException) result.failure).requiredFreeBytes;
+                        scheduler.onCapacityBlocked(this, state, required);
+                        requestCapacityWakeupIfInsufficient(required);
+                    }
+                    continue;
+                }
+                if (primaryRead != null) {
+                    primaryRead.remainingIndexes--;
+                }
+                scheduler.releaseCapacityWait(this, state);
+                if (result.failure != null) {
+                    onBuildFailure(state, input, result.failure);
+                    continue;
+                }
+                if (primaryRead != null
+                        && (input.isByteLimited() || input.hasMoreInRange())
+                        && state.adaptiveReadTargetBytes == primaryRead.readTargetBytes
+                        && result.largestFrameBytes <= maxTransportRequestBytes / 2
+                        && result.retainedBytes <= sendBuffer.capacityBytes() / 2) {
+                    state.adaptiveReadTargetBytes =
+                            (int) Math.min(sourceReadTargetBytes, 2L * primaryRead.readTargetBytes);
+                }
+                publish(state, result);
+            }
+        } finally {
+            builders.values().forEach(IndexWindowBuilder::close);
+        }
+    }
+
+    private void publish(IndexReplicationState state, IndexWindowBuilder result) {
+        if (!result.batches.isEmpty()) {
+            sendBuffer.publishWindow(result.batches, result.reservation);
+        }
+        state.inFlightWindow = result.window;
+        if (result.batches.isEmpty()) {
+            onWindowComplete(state, result.window, 0L);
+        }
+    }
+
+    private void onBuildFailure(IndexReplicationState state, ReadResult input, Throwable failure) {
+        if (failure instanceof RecordTooLargeException) {
+            int smaller = input.smallerReadBytes();
+            if (smaller > 0) {
+                state.adaptiveReadTargetBytes = smaller;
+                return;
+            }
+            LOG.error(
+                    "Single WAL batch for {} index {} at {} exceeds hard limit",
+                    sourceBucket(),
+                    state.encoder.indexTable.getIndexName(),
+                    state.ackedOffset,
+                    failure);
+        } else {
+            LOG.warn(
+                    "Failed to encode {} index {} at {}",
+                    sourceBucket(),
+                    state.encoder.indexTable.getIndexName(),
+                    state.ackedOffset,
+                    failure);
+        }
+        state.retryWindowEndOffset = input.nextOffset();
+        state.retry.onFailure();
+        onRetry.run();
+    }
+
+    private void onWindowComplete(
+            IndexReplicationState state, IndexReplicationWindow window, long bytes) {
+        synchronized (lifecycleLock) {
+            if (closed || state.inFlightWindow != window) {
+                return;
+            }
+            state.ackedOffset = window.windowEndOffset;
+            state.inFlightWindow = null;
+            if (state.ackedOffset >= state.retryWindowEndOffset) {
+                state.retryWindowEndOffset = Long.MAX_VALUE;
+            }
+            state.retry.reset();
+            asyncTurnOwed = state.encoder.isSync();
+            state.metrics.onProgress(bytes);
+            progressListener.onProgress(getSyncIndexAckedOffset(), getAllIndexAckedOffset());
+            wakeup();
+        }
+    }
+
+    final class IndexReplicationState {
+        final IndexReplicationEncoder encoder;
+        final IndexReplicationRetryState retry;
+        volatile long ackedOffset;
+        long retryWindowEndOffset = Long.MAX_VALUE;
+        int adaptiveReadTargetBytes = sourceReadTargetBytes;
+        @Nullable volatile IndexReplicationWindow inFlightWindow;
+        final IndexReplicationMetricGroup.Source metrics;
+
+        private IndexReplicationState(
+                IndexReplicationEncoder encoder,
+                long start,
+                IndexReplicationRetryState retry,
+                IndexReplicationMetricGroup.Source metrics) {
+            this.encoder = encoder;
+            ackedOffset = start;
+            this.retry = retry;
+            this.metrics = metrics;
+            metrics.observeProgress(() -> ackedOffset);
+        }
+
+        boolean canReuse(ReadResult input) {
+            return input.nextOffset() <= retryWindowEndOffset
+                    && (input.bytes() <= adaptiveReadTargetBytes
+                            || (input.batches().size() == 1
+                                    && adaptiveReadTargetBytes == sourceReadTargetBytes));
+        }
+
+        boolean canRead(long highWatermark) {
+            return inFlightWindow == null
+                    && retry.remainingDelayNanos() == 0
+                    && ackedOffset < highWatermark
+                    && ackedOffset < retryWindowEndOffset;
+        }
+
+        long healthyWindowEnd() {
+            IndexReplicationWindow window = inFlightWindow;
+            return window != null && !window.hasWindowFailure() ? window.windowEndOffset : -1L;
+        }
+    }
+
+    private static final class ReadGroup {
+        final long startOffset;
+        final long endOffset;
+        final List<IndexReplicationState> states;
+        final boolean probe;
+
+        ReadGroup(
+                long startOffset,
+                long endOffset,
+                List<IndexReplicationState> states,
+                boolean probe) {
+            this.probe = probe;
+            checkArgument(!states.isEmpty(), "read group must contain an index");
+            this.startOffset = startOffset;
+            this.endOffset = endOffset;
+            this.states = ImmutableList.copyOf(states);
+        }
+    }
+
+    private static final class PendingRead {
+        private final ReadGroup group;
+        private final CompletableFuture<ReadResult> future;
+        private final int readTargetBytes;
+        // Keep the same WAL input while a capacity waiter retries a single index.
+        private int remainingIndexes;
+
+        private PendingRead(
+                ReadGroup group, CompletableFuture<ReadResult> future, int readTargetBytes) {
+            this.group = group;
+            this.future = future;
+            this.readTargetBytes = readTargetBytes;
+            this.remainingIndexes = group.states.size();
+        }
+    }
+}
