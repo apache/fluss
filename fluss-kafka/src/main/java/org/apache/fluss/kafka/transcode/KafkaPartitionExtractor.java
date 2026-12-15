@@ -161,26 +161,27 @@ final class KafkaPartitionExtractor {
             case BINARY:
             case BYTES:
                 checkArgument(value.length() % 2 == 0, "Expected an even number of hex digits.");
-                for (int i = 0; i < value.length(); i++) {
-                    checkArgument(Character.digit(value.charAt(i), 16) >= 0, "Invalid hex digit.");
+                byte[] bytes = new byte[value.length() / 2];
+                for (int i = 0; i < bytes.length; i++) {
+                    int high = Character.digit(value.charAt(2 * i), 16);
+                    int low = Character.digit(value.charAt(2 * i + 1), 16);
+                    checkArgument(high >= 0 && low >= 0, "Invalid hex digit.");
+                    bytes[i] = (byte) ((high << 4) | low);
                 }
-                break;
+                return bytes;
             case DATE:
                 int[] date = temporalFields(value, 3, 3);
-                Math.toIntExact(LocalDate.of(date[0], date[1], date[2]).toEpochDay());
-                break;
+                return Math.toIntExact(LocalDate.of(date[0], date[1], date[2]).toEpochDay());
             case TIME_WITHOUT_TIME_ZONE:
                 String[] parts = value.split("_", -1);
                 checkArgument(parts.length == 2, "Expected HH-MM-SS_mmm.");
                 int[] time = temporalFields(parts[0], 3, 3);
-                LocalTime.of(time[0], time[1], time[2]);
                 int millis = parseDigits(parts[1]);
                 checkArgument(millis >= 0 && millis < 1000, "Invalid millisecond of second.");
-                break;
+                return LocalTime.of(time[0], time[1], time[2]).toSecondOfDay() * 1000 + millis;
             case TIMESTAMP_WITHOUT_TIME_ZONE:
             case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
-                validateTimestamp(value);
-                break;
+                return parseTimestamp(value, root);
             default:
                 break;
         }
@@ -197,24 +198,25 @@ final class KafkaPartitionExtractor {
         return parsed;
     }
 
-    private static void validateTimestamp(String value) {
+    private static Object parseTimestamp(String value, DataTypeRoot root) {
         String[] parts = value.split("_", -1);
         checkArgument(parts.length <= 2, "Expected at most one fractional part.");
         int[] fields = temporalFields(parts[0], 3, 6);
         LocalDateTime dateTime =
                 LocalDateTime.of(fields[0], fields[1], fields[2], fields[3], fields[4], fields[5]);
         int nanoOfSecond = 0;
-        if (parts.length == 2) {
+        if (parts.length == 2 && !parts[1].isEmpty()) {
             String fraction = parts[1];
-            checkArgument(
-                    fraction.length() >= 1 && fraction.length() <= 9,
-                    "Expected one to nine fractional digits.");
+            checkArgument(fraction.length() <= 9, "Expected at most nine fractional digits.");
             nanoOfSecond = parseDigits(fraction);
             for (int i = fraction.length(); i < 9; i++) {
                 nanoOfSecond *= 10;
             }
         }
-        dateTime.withNano(nanoOfSecond).toInstant(ZoneOffset.UTC).toEpochMilli();
+        long epochMillis = dateTime.withNano(nanoOfSecond).toInstant(ZoneOffset.UTC).toEpochMilli();
+        return root == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE
+                ? TimestampNtz.fromMillis(epochMillis, nanoOfSecond % 1_000_000)
+                : TimestampLtz.fromEpochMillis(epochMillis, nanoOfSecond % 1_000_000);
     }
 
     private static int[] temporalFields(String value, int minFields, int maxFields) {

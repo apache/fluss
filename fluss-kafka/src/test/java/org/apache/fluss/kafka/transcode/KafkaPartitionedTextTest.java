@@ -28,6 +28,7 @@ import org.apache.fluss.row.TimestampNtz;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.utils.PartitionNameConverters;
 
 import org.apache.kafka.common.protocol.Errors;
 import org.junit.jupiter.api.Test;
@@ -64,12 +65,21 @@ class KafkaPartitionedTextTest {
                 Arguments.of(DataTypes.TIME(3), "01-02-03_004_"),
                 Arguments.of(DataTypes.TIME(3), "01-02-03_1000"),
                 Arguments.of(DataTypes.TIMESTAMP(), "2024-01-01-00-00-00-00"),
-                Arguments.of(DataTypes.TIMESTAMP(), "2024-01-01_"),
+                Arguments.of(DataTypes.TIMESTAMP(), "2024-01-01__"),
                 Arguments.of(DataTypes.TIMESTAMP(), "2024-01-01_+1"),
                 Arguments.of(DataTypes.TIMESTAMP_LTZ(), "2024-01-01_1234567890"),
                 Arguments.of(DataTypes.TIMESTAMP_LTZ(3), "292278994-08-17-07-12-55_808"),
                 Arguments.of(DataTypes.FLOAT(), "1e50"),
                 Arguments.of(DataTypes.DOUBLE(), "Infinity"));
+    }
+
+    @Test
+    void testWholeSecondTimestampRoundTrip() {
+        String value = "2026-12-14-12-30-00_";
+        TimestampNtz ntz = (TimestampNtz) extract(DataTypes.TIMESTAMP(), value);
+        TimestampLtz ltz = (TimestampLtz) extract(DataTypes.TIMESTAMP_LTZ(), value);
+        assertThat(PartitionNameConverters.timestampToString(ntz)).isEqualTo(value);
+        assertThat(PartitionNameConverters.timestampToString(ltz)).isEqualTo(value);
     }
 
     @Test
