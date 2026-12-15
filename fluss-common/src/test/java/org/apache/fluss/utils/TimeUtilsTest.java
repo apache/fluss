@@ -164,4 +164,15 @@ public class TimeUtilsTest {
         assertThat(TimeUtils.getStringInMillis(Duration.of(4567L, ChronoUnit.MICROS)))
                 .isEqualTo("4ms");
     }
+
+    @Test
+    public void testFormatWithHighestUnit() {
+        assertThat(TimeUtils.formatWithHighestUnit(Duration.ofMillis(60000))).isEqualTo("1 min");
+        assertThat(TimeUtils.formatWithHighestUnit(Duration.ofHours(1).plusSeconds(1)))
+                .isEqualTo("3601 s");
+        // Does not fit in a long number of nanoseconds. Flink option conversion formats every
+        // duration default, including client.lookup.close-timeout.
+        assertThat(TimeUtils.formatWithHighestUnit(Duration.ofMillis(Long.MAX_VALUE)))
+                .isEqualTo(Long.MAX_VALUE + " ms");
+    }
 }
