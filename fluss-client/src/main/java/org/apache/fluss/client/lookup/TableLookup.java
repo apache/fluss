@@ -17,10 +17,8 @@
 
 package org.apache.fluss.client.lookup;
 
+import org.apache.fluss.client.FlussConnection;
 import org.apache.fluss.client.metadata.MetadataUpdater;
-import org.apache.fluss.cluster.IndexMetadata;
-import org.apache.fluss.metadata.IndexType;
-import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableInfo;
@@ -29,11 +27,7 @@ import javax.annotation.Nullable;
 
 import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
-import java.util.function.Supplier;
 import java.util.stream.Collectors;
-
-import static org.apache.fluss.utils.Preconditions.checkState;
 
 /** API for configuring and creating {@link Lookuper}. */
 public class TableLookup implements Lookup {
@@ -42,7 +36,7 @@ public class TableLookup implements Lookup {
     private final SchemaGetter schemaGetter;
     private final MetadataUpdater metadataUpdater;
     private final LookupClient lookupClient;
-    @Nullable private final Supplier<SecondaryIndexLookup> indexLookup;
+    @Nullable private final FlussConnection connection;
 
     @Nullable private final List<String> lookupColumnNames;
 
@@ -54,21 +48,16 @@ public class TableLookup implements Lookup {
             SchemaGetter schemaGetter,
             MetadataUpdater metadataUpdater,
             LookupClient lookupClient) {
-        this(tableInfo, schemaGetter, metadataUpdater, lookupClient, null);
+        this(tableInfo, schemaGetter, metadataUpdater, lookupClient, null, null, false, true);
     }
 
-    public TableLookup(
-            TableInfo tableInfo,
-            SchemaGetter schemaGetter,
-            MetadataUpdater metadataUpdater,
-            LookupClient lookupClient,
-            @Nullable Supplier<SecondaryIndexLookup> indexLookup) {
+    public TableLookup(TableInfo tableInfo, SchemaGetter schemaGetter, FlussConnection connection) {
         this(
                 tableInfo,
                 schemaGetter,
-                metadataUpdater,
-                lookupClient,
-                indexLookup,
+                connection.getMetadataUpdater(),
+                connection.getOrCreateLookupClient(),
+                connection,
                 null,
                 false,
                 true);
@@ -79,7 +68,7 @@ public class TableLookup implements Lookup {
             SchemaGetter schemaGetter,
             MetadataUpdater metadataUpdater,
             LookupClient lookupClient,
-            @Nullable Supplier<SecondaryIndexLookup> indexLookup,
+            @Nullable FlussConnection connection,
             @Nullable List<String> lookupColumnNames,
             boolean insertIfNotExists,
             boolean historicalPartitionFallbackEnabled) {
@@ -87,7 +76,7 @@ public class TableLookup implements Lookup {
         this.schemaGetter = schemaGetter;
         this.metadataUpdater = metadataUpdater;
         this.lookupClient = lookupClient;
-        this.indexLookup = indexLookup;
+        this.connection = connection;
         this.lookupColumnNames = lookupColumnNames;
         this.insertIfNotExists = insertIfNotExists;
         this.historicalPartitionFallbackEnabled = historicalPartitionFallbackEnabled;
@@ -100,7 +89,7 @@ public class TableLookup implements Lookup {
                 schemaGetter,
                 metadataUpdater,
                 lookupClient,
-                indexLookup,
+                connection,
                 lookupColumnNames,
                 true,
                 historicalPartitionFallbackEnabled);
@@ -113,7 +102,7 @@ public class TableLookup implements Lookup {
                 schemaGetter,
                 metadataUpdater,
                 lookupClient,
-                indexLookup,
+                connection,
                 lookupColumnNames,
                 insertIfNotExists,
                 false);
@@ -126,7 +115,7 @@ public class TableLookup implements Lookup {
                 schemaGetter,
                 metadataUpdater,
                 lookupClient,
-                indexLookup,
+                connection,
                 lookupColumnNames,
                 insertIfNotExists,
                 historicalPartitionFallbackEnabled);
@@ -168,7 +157,13 @@ public class TableLookup implements Lookup {
                     insertIfNotExists,
                     historicalPartitionFallbackEnabled);
         } else {
-            if (tableInfo.hasPrimaryKey() && lookupKeysArePrimaryKeys()) {
+            // throw exception if the insertIfNotExists is enabled for prefix key lookup, as
+            // currently we only support insertIfNotExists for primary key lookup.
+            if (insertIfNotExists) {
+                throw new IllegalArgumentException(
+                        "insertIfNotExists cannot be enabled for prefix key lookup, as currently we only support insertIfNotExists for primary key lookup.");
+            }
+            if (lookupKeysArePrimaryKeys()) {
                 throw new IllegalArgumentException(
                         "Can not perform prefix lookup on table '"
                                 + tableInfo.getTablePath()
@@ -178,81 +173,20 @@ public class TableLookup implements Lookup {
                                 + tableInfo.getPrimaryKeys()
                                 + ". Please use primary key lookup (Lookuper without lookupBy) instead.");
             }
-            List<String> prefixKeys =
-                    PrefixKeyLookuper.tryResolvePrefixKeys(tableInfo, lookupColumnNames);
-            Schema.Index index =
-                    prefixKeys == null ? findMatchingSecondaryIndex(lookupColumnNames) : null;
-            if (index != null) {
-                if (insertIfNotExists) {
-                    throw new IllegalArgumentException(
-                            "insertIfNotExists cannot be enabled for secondary index lookup.");
+            try {
+                return new PrefixKeyLookuper(
+                        tableInfo, schemaGetter, metadataUpdater, lookupClient, lookupColumnNames);
+            } catch (IllegalArgumentException noPrefixPath) {
+                Schema.Index index =
+                        SecondaryIndexLookuper.findMatchingIndex(
+                                tableInfo.getSchema(), lookupColumnNames);
+                if (connection == null || index == null) {
+                    throw noPrefixPath;
                 }
-                checkState(
-                        indexLookup != null,
-                        "Secondary index lookup requires a connection. Use Table.newLookup().");
-                SecondaryIndexLookup execution = indexLookup.get();
-                IndexMetadata metadata =
-                        metadataUpdater.resolveIndexMetadata(
-                                tableInfo.getTablePath(),
-                                tableInfo.getTableId(),
-                                index.getIndexName());
-                // Global secondary indexes cover active Fluss partitions only, not historical lake
-                // partitions.
-                Lookuper pointLookup =
-                        new PrimaryKeyLookuper(
-                                tableInfo,
-                                schemaGetter,
-                                metadataUpdater,
-                                lookupClient,
-                                false,
-                                false);
-                return new SecondaryIndexLookuper(
-                        tableInfo,
-                        index,
-                        lookupColumnNames,
-                        metadata,
-                        pointLookup,
-                        lookupClient,
-                        execution);
-            }
-            if (prefixKeys == null) {
-                prefixKeys =
-                        PrefixKeyLookuper.validateAndGetPrefixKeys(tableInfo, lookupColumnNames);
-            }
-            if (insertIfNotExists) {
-                throw new IllegalArgumentException(
-                        "insertIfNotExists cannot be enabled for prefix key lookup, as currently we only support insertIfNotExists for primary key lookup.");
-            }
-            return new PrefixKeyLookuper(
-                    tableInfo,
-                    schemaGetter,
-                    metadataUpdater,
-                    lookupClient,
-                    lookupColumnNames,
-                    prefixKeys);
-        }
-    }
-
-    @Nullable
-    private Schema.Index findMatchingSecondaryIndex(List<String> columns) {
-        Set<String> requested = new HashSet<>(columns);
-        if (requested.size() != columns.size()) {
-            return null;
-        }
-        Schema.Index asyncIndex = null;
-        for (Schema.Index index : tableInfo.getSchema().getIndexes()) {
-            if (index.getIndexType() == IndexType.SECONDARY
-                    && index.getColumnNames().size() == requested.size()
-                    && requested.containsAll(index.getColumnNames())) {
-                if (index.getVisibility() == IndexVisibility.SYNC) {
-                    return index;
-                }
-                if (asyncIndex == null) {
-                    asyncIndex = index;
-                }
+                return SecondaryIndexLookuper.create(
+                        tableInfo, schemaGetter, index, lookupColumnNames, connection);
             }
         }
-        return asyncIndex;
     }
 
     private boolean lookupKeysArePrimaryKeys() {

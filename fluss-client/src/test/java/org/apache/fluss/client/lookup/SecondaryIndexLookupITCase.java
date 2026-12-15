@@ -211,6 +211,26 @@ class SecondaryIndexLookupITCase {
         }
     }
 
+    @Test
+    void testInvalidIndexLimitDoesNotBlockPrimaryKeyLookup() throws Exception {
+        createTable(false);
+        Configuration conf =
+                CLUSTER.getClientConfig()
+                        .set(ConfigOptions.CLIENT_LOOKUP_SECONDARY_INDEX_MAX_CANDIDATES, 0);
+        try (Connection connection = ConnectionFactory.createConnection(conf);
+                Table table = connection.getTable(path)) {
+            assertThat(table.newLookup().createLookuper()).isInstanceOf(PrimaryKeyLookuper.class);
+            Lookup byIndex = table.newLookup().lookupBy("n", "v");
+            assertThatThrownBy(byIndex::createLookuper)
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining(
+                            ConfigOptions.CLIENT_LOOKUP_SECONDARY_INDEX_MAX_CANDIDATES.key());
+            assertThatThrownBy(() -> byIndex.enableInsertIfNotExists().createLookuper())
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("insertIfNotExists");
+        }
+    }
+
     private void seed(Object... fields) throws Exception {
         TableInfo info = replica.getTableInfo();
         byte[] key =

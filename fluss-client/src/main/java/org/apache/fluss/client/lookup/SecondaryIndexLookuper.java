@@ -18,14 +18,20 @@
 package org.apache.fluss.client.lookup;
 
 import org.apache.fluss.bucketing.BucketingFunction;
+import org.apache.fluss.client.FlussConnection;
 import org.apache.fluss.cluster.IndexMetadata;
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.IndexTableInfo;
+import org.apache.fluss.metadata.IndexType;
+import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.decode.FixedSchemaDecoder;
@@ -36,20 +42,22 @@ import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.concurrent.FutureUtils;
 
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.Executor;
+import java.util.function.Supplier;
 
-import static org.apache.fluss.client.lookup.AbstractLookuper.copyIfMutable;
-import static org.apache.fluss.client.lookup.AbstractLookuper.createFieldGetters;
-import static org.apache.fluss.client.lookup.AbstractLookuper.matches;
 import static org.apache.fluss.utils.ExceptionUtils.stripCompletionException;
+import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkState;
 
 /**
@@ -64,12 +72,70 @@ final class SecondaryIndexLookuper implements Lookuper {
     private final InternalRow.FieldGetter[] indexColumnGettersInMainRow;
     private final InternalRow.FieldGetter[] primaryKeyGetters;
     private final LookupClient client;
-    private final SecondaryIndexLookup indexLookup;
+    private final Executor worker;
+    private final int maxCandidates;
     private final Lookuper mainTableLookuper;
     private final IndexMetadata indexMetadata;
     private final KeyEncoder encoder;
     private final BucketingFunction bucketing = BucketingFunction.of(null);
     private final FixedSchemaDecoder decoder;
+
+    @Nullable
+    static Schema.Index findMatchingIndex(Schema schema, List<String> columns) {
+        Set<String> requested = new HashSet<>(columns);
+        if (requested.size() != columns.size()) {
+            return null;
+        }
+        Schema.Index asyncIndex = null;
+        for (Schema.Index index : schema.getIndexes()) {
+            if (index.getIndexType() == IndexType.SECONDARY
+                    && index.getColumnNames().size() == requested.size()
+                    && requested.containsAll(index.getColumnNames())) {
+                if (index.getVisibility() == IndexVisibility.SYNC) {
+                    return index;
+                }
+                if (asyncIndex == null) {
+                    asyncIndex = index;
+                }
+            }
+        }
+        return asyncIndex;
+    }
+
+    static SecondaryIndexLookuper create(
+            TableInfo table,
+            SchemaGetter schemaGetter,
+            Schema.Index index,
+            List<String> columns,
+            FlussConnection connection) {
+        int maxCandidates =
+                connection
+                        .getConfiguration()
+                        .get(ConfigOptions.CLIENT_LOOKUP_SECONDARY_INDEX_MAX_CANDIDATES);
+        checkArgument(
+                maxCandidates > 0,
+                "%s must be positive.",
+                ConfigOptions.CLIENT_LOOKUP_SECONDARY_INDEX_MAX_CANDIDATES.key());
+        IndexMetadata metadata =
+                connection
+                        .getMetadataUpdater()
+                        .resolveIndexMetadata(
+                                table.getTablePath(), table.getTableId(), index.getIndexName());
+        LookupClient client = connection.getOrCreateLookupClient();
+        // Global indexes only cover active Fluss partitions.
+        Lookuper mainTable =
+                new PrimaryKeyLookuper(
+                        table, schemaGetter, connection.getMetadataUpdater(), client, false, false);
+        return new SecondaryIndexLookuper(
+                table,
+                index,
+                columns,
+                metadata,
+                mainTable,
+                client,
+                maxCandidates,
+                connection.getOrCreateIndexLookupExecutor());
+    }
 
     SecondaryIndexLookuper(
             TableInfo mainTableInfo,
@@ -78,7 +144,8 @@ final class SecondaryIndexLookuper implements Lookuper {
             IndexMetadata indexMetadata,
             Lookuper mainTableLookuper,
             LookupClient client,
-            SecondaryIndexLookup indexLookup) {
+            int maxCandidates,
+            Executor worker) {
         IndexTableInfo indexTableInfo =
                 IndexTableInfo.derive(
                         mainTableInfo,
@@ -92,12 +159,13 @@ final class SecondaryIndexLookuper implements Lookuper {
         this.encoder = KeyEncoder.ofIndexKeyEncoder(indexKeyRowType, indexColumns);
         this.decoder = new FixedSchemaDecoder(KvFormat.COMPACTED, indexTableInfo.getSchema());
         this.client = client;
-        this.indexLookup = indexLookup;
+        this.maxCandidates = maxCandidates;
+        this.worker = worker;
         this.indexMetadata = indexMetadata;
         this.mainTableLookuper = mainTableLookuper;
         RowType mainType = mainTableInfo.getRowType();
         this.indexColumnGettersInLookupKey =
-                createNullableFieldGetters(mainType.project(lookupColumns), indexColumns);
+                createFieldGetters(mainType.project(lookupColumns), indexColumns);
         this.indexColumnGettersInMainRow = createFieldGetters(mainType, indexColumns);
         this.primaryKeyGetters =
                 createFieldGetters(
@@ -113,7 +181,13 @@ final class SecondaryIndexLookuper implements Lookuper {
             if (value == null) {
                 return CompletableFuture.completedFuture(new LookupResult(Collections.emptyList()));
             }
-            indexKey.setField(i, copyIfMutable(value));
+            // The caller may reuse key buffers before either RPC completes.
+            if (value instanceof BinaryString) {
+                value = ((BinaryString) value).copy();
+            } else if (value instanceof byte[]) {
+                value = ((byte[]) value).clone();
+            }
+            indexKey.setField(i, value);
         }
         byte[] prefix = encoder.encodeKey(indexKey);
         int bucket = bucketing.bucketing(prefix, indexMetadata.getBucketCount());
@@ -123,20 +197,51 @@ final class SecondaryIndexLookuper implements Lookuper {
                         new TableBucket(indexMetadata.getIndexTableId(), bucket),
                         KvKeyLayout.NAMESPACED.encode(KvNamespace.DATA, prefix),
                         indexMetadata.getBucketCount(),
-                        indexLookup.maxCandidates);
-        return indexLookup.track(
-                response.exceptionally(this::handleIndexFailure)
-                        .thenCompose(
-                                values -> {
-                                    if (values.isEmpty()) {
-                                        return CompletableFuture.completedFuture(
-                                                new LookupResult(Collections.emptyList()));
-                                    }
-                                    return CompletableFuture.supplyAsync(
-                                                    () -> lookupMainTableRows(values, indexKey),
-                                                    indexLookup.worker)
-                                            .thenCompose(future -> future);
-                                }));
+                        maxCandidates);
+        return response.exceptionally(this::handleIndexFailure)
+                .thenCompose(
+                        values ->
+                                values.isEmpty()
+                                        ? CompletableFuture.completedFuture(
+                                                new LookupResult(Collections.emptyList()))
+                                        : submit(() -> lookupMainTableRows(values, indexKey)));
+    }
+
+    private CompletableFuture<LookupResult> submit(
+            Supplier<CompletableFuture<LookupResult>> action) {
+        LookupContinuation task = new LookupContinuation(action);
+        worker.execute(task);
+        return task;
+    }
+
+    // The queued task is also the future, so shutdownNow can cancel work that never ran.
+    private static final class LookupContinuation extends CompletableFuture<LookupResult>
+            implements Runnable {
+        private Supplier<CompletableFuture<LookupResult>> action;
+
+        private LookupContinuation(Supplier<CompletableFuture<LookupResult>> action) {
+            this.action = action;
+        }
+
+        @Override
+        public void run() {
+            // Release the captured candidates while the point lookups are in flight.
+            Supplier<CompletableFuture<LookupResult>> task = action;
+            action = null;
+            try {
+                task.get()
+                        .whenComplete(
+                                (rows, error) ->
+                                        FutureUtils.doForward(
+                                                rows,
+                                                error == null
+                                                        ? null
+                                                        : stripCompletionException(error),
+                                                this));
+            } catch (Throwable failure) {
+                completeExceptionally(stripCompletionException(failure));
+            }
+        }
     }
 
     private List<byte[]> handleIndexFailure(Throwable error) {
@@ -180,15 +285,20 @@ final class SecondaryIndexLookuper implements Lookuper {
             }
         }
         return CompletableFuture.allOf(lookups.toArray(new CompletableFuture<?>[0]))
-                .thenApplyAsync(ignored -> filterMatches(lookups, indexKey), indexLookup.worker);
+                .thenCompose(
+                        ignored ->
+                                submit(
+                                        () ->
+                                                CompletableFuture.completedFuture(
+                                                        recheckIndexHits(lookups, indexKey))));
     }
 
-    private LookupResult filterMatches(
+    private LookupResult recheckIndexHits(
             List<CompletableFuture<LookupResult>> lookups, GenericRow indexKey) {
         List<InternalRow> result = new ArrayList<>(lookups.size());
         for (CompletableFuture<LookupResult> lookup : lookups) {
             for (InternalRow row : lookup.join().getRowList()) {
-                if (matches(row, indexColumnGettersInMainRow, indexKey)) {
+                if (matchesIndexKey(row, indexKey)) {
                     result.add(row);
                 }
             }
@@ -196,7 +306,17 @@ final class SecondaryIndexLookuper implements Lookuper {
         return new LookupResult(result);
     }
 
-    private static InternalRow.FieldGetter[] createNullableFieldGetters(
+    private boolean matchesIndexKey(InternalRow row, GenericRow indexKey) {
+        for (int i = 0; i < indexColumnGettersInMainRow.length; i++) {
+            if (!Objects.deepEquals(
+                    indexColumnGettersInMainRow[i].getFieldOrNull(row), indexKey.getField(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static InternalRow.FieldGetter[] createFieldGetters(
             RowType rowType, List<String> columns) {
         InternalRow.FieldGetter[] getters = new InternalRow.FieldGetter[columns.size()];
         for (int i = 0; i < getters.length; i++) {

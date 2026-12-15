@@ -19,10 +19,11 @@ package org.apache.fluss.client.lookup;
 
 import org.apache.fluss.client.metadata.TestingMetadataUpdater;
 import org.apache.fluss.cluster.IndexMetadata;
-import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.IndexTableInfo;
+import org.apache.fluss.metadata.IndexType;
+import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
@@ -42,8 +43,13 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -98,22 +104,18 @@ class SecondaryIndexLookuperTest {
                     return response;
                 }
             };
-    private final SecondaryIndexLookup indexLookup = new SecondaryIndexLookup(new Configuration());
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final GenericRow key = row("x", new byte[] {7});
 
     @AfterEach
     void close() {
-        closeLookup(Duration.ofSeconds(5));
-    }
-
-    private void closeLookup(Duration timeout) {
-        client.close(timeout);
-        indexLookup.close(timeout);
+        client.close(Duration.ofSeconds(5));
+        worker.shutdownNow();
     }
 
     private Lookuper reader(Lookuper mainTable) {
         return new SecondaryIndexLookuper(
-                table, index, Arrays.asList("s", "v"), metadata, mainTable, client, indexLookup);
+                table, index, Arrays.asList("s", "v"), metadata, mainTable, client, 1024, worker);
     }
 
     private byte[] candidate(int id) {
@@ -125,17 +127,54 @@ class SecondaryIndexLookuperTest {
     }
 
     @Test
-    void testInvalidIndexLimit() {
-        Configuration conf = new Configuration();
-        conf.set(ConfigOptions.CLIENT_LOOKUP_SECONDARY_INDEX_MAX_CANDIDATES, 0);
-        LookupClient transport =
-                new LookupClient(conf, new TestingMetadataUpdater(Collections.emptyMap()));
-        try {
-            assertThatThrownBy(() -> new SecondaryIndexLookup(conf))
-                    .isInstanceOf(IllegalArgumentException.class);
-        } finally {
-            transport.close(Duration.ZERO);
-        }
+    void testLookupPlanning() {
+        List<String> columns = Collections.singletonList("v");
+        List<String> keys = Collections.singletonList("k");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("k", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .column("a", DataTypes.INT())
+                        .column("b", DataTypes.INT())
+                        .primaryKey("id", "k")
+                        .index("composite", "a", "b")
+                        .index("full", "id", "k")
+                        .index("pk", "id")
+                        .index("slow", IndexType.SECONDARY, columns, IndexVisibility.ASYNC, null)
+                        .index("fast", "v")
+                        .index("async", IndexType.SECONDARY, keys, IndexVisibility.ASYNC, null)
+                        .build();
+        TableDescriptor descriptor =
+                TableDescriptor.builder().schema(schema).distributedBy(1, "id").build();
+        TableInfo info =
+                TableInfo.of(
+                        table.getTablePath(),
+                        1L,
+                        1,
+                        descriptor.withReplicationFactor(1),
+                        null,
+                        0,
+                        0);
+        Lookup lookup = new TableLookup(info, null, updater, client);
+        assertThat(lookup.lookupBy("id").createLookuper()).isInstanceOf(PrefixKeyLookuper.class);
+        assertThatThrownBy(() -> lookup.lookupBy("id", "k").createLookuper())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Please use primary key lookup");
+        assertThat(SecondaryIndexLookuper.findMatchingIndex(schema, columns).getIndexName())
+                .isEqualTo("fast");
+        assertThat(SecondaryIndexLookuper.findMatchingIndex(schema, keys).getIndexName())
+                .isEqualTo("async");
+        assertThat(
+                        SecondaryIndexLookuper.findMatchingIndex(schema, Arrays.asList("b", "a"))
+                                .getIndexName())
+                .isEqualTo("composite");
+        assertThat(SecondaryIndexLookuper.findMatchingIndex(schema, Arrays.asList("v", "v")))
+                .isNull();
+        assertThat(
+                        SecondaryIndexLookuper.findMatchingIndex(
+                                schema, Collections.singletonList("unknown")))
+                .isNull();
     }
 
     @Test
@@ -216,7 +255,7 @@ class SecondaryIndexLookuperTest {
         assertThat(worker).isNotSameAs(Thread.currentThread());
         assertThat(secondSubmitted.get(5, TimeUnit.SECONDS)).isSameAs(worker);
         // Drain the submission task before completing the point responses on another thread.
-        CompletableFuture.runAsync(() -> {}, indexLookup.worker).get(5, TimeUnit.SECONDS);
+        CompletableFuture.runAsync(() -> {}, this.worker).get(5, TimeUnit.SECONDS);
         PaddingRow one = currentRow(1, worker);
         PaddingRow two = currentRow(2, worker);
         second.complete(new LookupResult(two));
@@ -235,50 +274,35 @@ class SecondaryIndexLookuperTest {
     }
 
     @Test
-    void testCloseFromCompletionCallback() throws Exception {
-        Lookuper reader =
-                reader(
-                        k ->
-                                CompletableFuture.completedFuture(
-                                        new LookupResult(Collections.emptyList())));
-        CompletableFuture<Void> closed =
-                reader.lookup(key).thenRun(() -> closeLookup(Duration.ofMillis(Long.MAX_VALUE)));
-        response.complete(Collections.singletonList(candidate(1)));
-        closed.get(5, TimeUnit.SECONDS);
-    }
-
-    @Test
-    void testForcedShutdownFailsRunningQueuedAndRejectedLookups() throws Exception {
-        CompletableFuture<Void> submitted = new CompletableFuture<>();
-        CompletableFuture<LookupResult> blocked = new CompletableFuture<>();
-        Lookuper reader =
-                reader(
-                        k -> {
-                            submitted.complete(null);
-                            return CompletableFuture.completedFuture(blocked.join());
-                        });
-        response.complete(Collections.singletonList(candidate(1)));
-        CompletableFuture<LookupResult> running = reader.lookup(key);
+    void testQueuedAndLateIndexResponsesOnShutdown() throws Exception {
+        CompletableFuture<Void> started = new CompletableFuture<>();
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        worker.execute(
+                () -> {
+                    started.complete(null);
+                    release.join();
+                });
         try {
-            submitted.get(5, TimeUnit.SECONDS);
+            started.get(5, TimeUnit.SECONDS);
+            Lookuper reader =
+                    reader(
+                            pk -> {
+                                throw new AssertionError();
+                            });
+            response.complete(Collections.singletonList(candidate(1)));
             CompletableFuture<LookupResult> queued = reader.lookup(key);
             response = new CompletableFuture<>();
-            AtomicInteger lateSubmissions = new AtomicInteger();
-            CompletableFuture<LookupResult> pending =
-                    reader(
-                                    k -> {
-                                        lateSubmissions.incrementAndGet();
-                                        return blocked;
-                                    })
-                            .lookup(key);
-            closeLookup(Duration.ZERO);
+            CompletableFuture<LookupResult> late = reader.lookup(key);
+            List<Runnable> tasks = worker.shutdownNow();
+            assertThat(tasks).hasSize(1);
+            ((Future<?>) tasks.get(0)).cancel(false);
+            assertThatThrownBy(() -> queued.get(5, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(CancellationException.class);
             response.complete(Collections.singletonList(candidate(2)));
-            assertThat(pending).isCompletedExceptionally();
-            assertThat(lateSubmissions.get()).isZero();
-            assertThat(running).isCompletedExceptionally();
-            assertThat(queued).isCompletedExceptionally();
+            assertThatThrownBy(() -> late.get(5, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(RejectedExecutionException.class);
         } finally {
-            blocked.complete(new LookupResult(Collections.emptyList()));
+            release.complete(null);
         }
     }
 
