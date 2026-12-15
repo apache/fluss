@@ -41,6 +41,7 @@ impl GetLatestLakeSnapshotRequest {
             },
             snapshot_id: None,
             readable: None,
+            include_index_history: None,
         };
 
         Self { inner_request }

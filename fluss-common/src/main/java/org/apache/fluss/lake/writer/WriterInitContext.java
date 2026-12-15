@@ -18,6 +18,7 @@
 package org.apache.fluss.lake.writer;
 
 import org.apache.fluss.annotation.PublicEvolving;
+import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
@@ -113,4 +114,35 @@ public interface WriterInitContext {
      * schema-level bucket setting.
      */
     int bucketCount();
+
+    /**
+     * Returns the lake snapshot the writer's deletes and compaction are relative to, or -1 if none.
+     *
+     * @return the base snapshot id, or -1
+     */
+    default long baseSnapshotId() {
+        return -1L;
+    }
+
+    /**
+     * Returns the remote directory of the table's position index, or null if the table has no
+     * deletion vectors.
+     *
+     * @return the position index directory, or null
+     */
+    @Nullable
+    default FsPath positionIndexDir() {
+        return null;
+    }
+
+    /**
+     * Returns the memory the lake writers of the tiering task share, or null if the lake writer
+     * should use its own.
+     *
+     * @return the shared writer memory, or null
+     */
+    @Nullable
+    default WriterMemoryPool writerMemoryPool() {
+        return null;
+    }
 }

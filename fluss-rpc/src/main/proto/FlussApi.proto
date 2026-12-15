@@ -635,12 +635,16 @@ message GetLakeSnapshotRequest {
   required PbTablePath table_path = 1;
   optional int64 snapshot_id = 2; // If not set, returns the latest snapshot
   optional bool readable = 3; // If true, returns the latest readable snapshot
+  // If true, also returns the position index registrations of a table with deletion vectors.
+  optional bool include_index_history = 4;
 }
 
 message GetLakeSnapshotResponse {
   required int64 table_id = 1;
   required int64 snapshotId = 2;
   repeated PbLakeSnapshotForBucket bucket_snapshots = 3;
+  // The position index registrations, oldest first, if include_index_history is set.
+  repeated PbLakeIndexRegistration index_history = 4;
 }
 
 message GetFileSystemSecurityTokenRequest {
@@ -857,6 +861,8 @@ message LakeTieringHeartbeatRequest {
   // These table IDs must also appear in finished_tables. The coordinator uses this field to
   // distinguish between normally finished tables and force finished tables.
   repeated int64 force_finished_tables = 5;
+  // The capabilities of the tiering service, e.g. "deletion-vectors".
+  repeated string tiering_capabilities = 7;
 }
 
 message LakeTieringHeartbeatResponse {
@@ -1087,6 +1093,27 @@ message ListInProgressBulkLoadsRequest {
 
 message ListInProgressBulkLoadsResponse {
   repeated PbBulkLoadStatus transactions = 1;
+}
+
+// get deletion vector snapshot request and response
+message GetDvSnapshotRequest {
+  required int64 table_id = 1;
+  required int32 bucket_id = 2;
+  // -1 for the empty lake; if unset, the leader picks the snapshot.
+  optional int64 requested_snapshot_id = 3;
+  optional int64 partition_id = 4;
+}
+
+message GetDvSnapshotResponse {
+  repeated PbLakeDvEntry lake_dv_entries = 1;
+  // Serialized Roaring64Bitmap of the masked log offsets; unset if none.
+  optional bytes log_dv_bitmap = 2;
+  // Exclusive end offset of the masked log range.
+  required int64 log_end_offset = 3;
+  // Start offset of the masked log range.
+  required int64 log_start_offset = 4;
+  // -1 for the empty lake.
+  required int64 readable_snapshot_id = 5;
 }
 
 // --------------- Inner classes ----------------
@@ -1642,6 +1669,18 @@ message PbLakeTableSnapshotMetadata {
   // 1. If set, the system will keep all snapshots in the range [earliest_snapshot_id_to_keep, current_snapshot_id].
   // 2. If not set, the system defaults to a "Single Snapshot Retention" policy, keeping only the snapshot specified in this request.
   optional int64 earliest_snapshot_id_to_keep = 5;
+  // The position index recovery manifest of a table with deletion vectors.
+  optional string index_manifest = 6;
+}
+
+message PbLakeIndexRegistration {
+  required int64 snapshot_id = 1;
+  // -1 for the empty lake.
+  required int64 base_snapshot_id = 2;
+  // The path of the change's recovery manifest.
+  required string manifest = 3;
+  // -1 for none.
+  required int64 max_file_id = 4;
 }
 
 message PbLakeTableSnapshotInfo {
@@ -1953,4 +1992,10 @@ message PbUnionReadLogRange {
   optional int64 earliest_offset = 8;
   // Required for baseline kind 2; absent for other kinds. Scoped to this bucket.
   optional int64 kv_snapshot_id = 9;
+}
+
+message PbLakeDvEntry {
+  required string file_path = 1;
+  // Serialized Roaring64Bitmap of the masked row positions.
+  required bytes deleted_positions_bitmap = 2;
 }

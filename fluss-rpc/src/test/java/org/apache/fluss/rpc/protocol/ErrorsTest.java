@@ -17,8 +17,13 @@
 
 package org.apache.fluss.rpc.protocol;
 
+import org.apache.fluss.exception.ApiException;
+import org.apache.fluss.exception.DeletionVectorsNotReadyException;
+import org.apache.fluss.exception.DeletionVectorsTooLargeException;
 import org.apache.fluss.exception.InvalidKvMutationException;
 import org.apache.fluss.exception.InvalidRecordException;
+import org.apache.fluss.exception.RetriableException;
+import org.apache.fluss.exception.StaleSnapshotException;
 
 import org.junit.jupiter.api.Test;
 
@@ -46,5 +51,22 @@ class ErrorsTest {
         int[] codes = Arrays.stream(Errors.values()).mapToInt(Errors::code).sorted().toArray();
         // Include UNKNOWN_SERVER_ERROR (-1) and NONE (0).
         assertThat(codes).containsExactly(IntStream.range(-1, -1 + codes.length).toArray());
+    }
+
+    @Test
+    void testDeletionVectorErrorsCrossTheRpc() {
+        assertCrossesTheRpc(new DeletionVectorsNotReadyException("not ready"), 89, true);
+        assertCrossesTheRpc(new StaleSnapshotException("stale"), 90, false);
+        assertCrossesTheRpc(new DeletionVectorsTooLargeException("too large"), 91, false);
+    }
+
+    private static void assertCrossesTheRpc(ApiException error, int code, boolean retriable) {
+        Errors errors = Errors.forException(error);
+        assertThat(errors.code()).isEqualTo(code);
+        ApiException received =
+                ApiError.fromErrorMessage(ApiError.fromThrowable(error).toErrorResponse())
+                        .exception();
+        assertThat(received).isInstanceOf(error.getClass()).hasMessage(error.getMessage());
+        assertThat(received instanceof RetriableException).isEqualTo(retriable);
     }
 }

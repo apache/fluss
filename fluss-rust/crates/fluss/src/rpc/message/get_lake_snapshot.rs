@@ -40,6 +40,7 @@ impl GetLakeSnapshotRequest {
                 table_path: to_table_path(table_path),
                 snapshot_id,
                 readable,
+                include_index_history: None,
             },
         }
     }

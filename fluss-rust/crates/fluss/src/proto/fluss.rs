@@ -825,6 +825,9 @@ pub struct GetLakeSnapshotRequest {
     /// If true, returns the latest readable snapshot
     #[prost(bool, optional, tag = "3")]
     pub readable: ::core::option::Option<bool>,
+    /// If true, also returns the position index registrations of a table with deletion vectors.
+    #[prost(bool, optional, tag = "4")]
+    pub include_index_history: ::core::option::Option<bool>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetLakeSnapshotResponse {
@@ -834,6 +837,9 @@ pub struct GetLakeSnapshotResponse {
     pub snapshot_id: i64,
     #[prost(message, repeated, tag = "3")]
     pub bucket_snapshots: ::prost::alloc::vec::Vec<PbLakeSnapshotForBucket>,
+    /// The position index registrations, oldest first, if include_index_history is set.
+    #[prost(message, repeated, tag = "4")]
+    pub index_history: ::prost::alloc::vec::Vec<PbLakeIndexRegistration>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetFileSystemSecurityTokenRequest {}
@@ -1132,6 +1138,9 @@ pub struct LakeTieringHeartbeatRequest {
     /// distinguish between normally finished tables and force finished tables.
     #[prost(int64, repeated, packed = "false", tag = "5")]
     pub force_finished_tables: ::prost::alloc::vec::Vec<i64>,
+    /// The capabilities of the tiering service, e.g. "deletion-vectors".
+    #[prost(string, repeated, tag = "7")]
+    pub tiering_capabilities: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct LakeTieringHeartbeatResponse {
@@ -1440,6 +1449,36 @@ pub struct ListInProgressBulkLoadsRequest {
 pub struct ListInProgressBulkLoadsResponse {
     #[prost(message, repeated, tag = "1")]
     pub transactions: ::prost::alloc::vec::Vec<PbBulkLoadStatus>,
+}
+/// get deletion vector snapshot request and response
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct GetDvSnapshotRequest {
+    #[prost(int64, required, tag = "1")]
+    pub table_id: i64,
+    #[prost(int32, required, tag = "2")]
+    pub bucket_id: i32,
+    /// -1 for the empty lake; if unset, the leader picks the snapshot.
+    #[prost(int64, optional, tag = "3")]
+    pub requested_snapshot_id: ::core::option::Option<i64>,
+    #[prost(int64, optional, tag = "4")]
+    pub partition_id: ::core::option::Option<i64>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetDvSnapshotResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub lake_dv_entries: ::prost::alloc::vec::Vec<PbLakeDvEntry>,
+    /// Serialized Roaring64Bitmap of the masked log offsets; unset if none.
+    #[prost(bytes = "vec", optional, tag = "2")]
+    pub log_dv_bitmap: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+    /// Exclusive end offset of the masked log range.
+    #[prost(int64, required, tag = "3")]
+    pub log_end_offset: i64,
+    /// Start offset of the masked log range.
+    #[prost(int64, required, tag = "4")]
+    pub log_start_offset: i64,
+    /// -1 for the empty lake.
+    #[prost(int64, required, tag = "5")]
+    pub readable_snapshot_id: i64,
 }
 /// --------------- Inner classes ----------------
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -2280,6 +2319,23 @@ pub struct PbLakeTableSnapshotMetadata {
     /// 2. If not set, the system defaults to a "Single Snapshot Retention" policy, keeping only the snapshot specified in this request.
     #[prost(int64, optional, tag = "5")]
     pub earliest_snapshot_id_to_keep: ::core::option::Option<i64>,
+    /// The position index recovery manifest of a table with deletion vectors.
+    #[prost(string, optional, tag = "6")]
+    pub index_manifest: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PbLakeIndexRegistration {
+    #[prost(int64, required, tag = "1")]
+    pub snapshot_id: i64,
+    /// -1 for the empty lake.
+    #[prost(int64, required, tag = "2")]
+    pub base_snapshot_id: i64,
+    /// The path of the change's recovery manifest.
+    #[prost(string, required, tag = "3")]
+    pub manifest: ::prost::alloc::string::String,
+    /// -1 for none.
+    #[prost(int64, required, tag = "4")]
+    pub max_file_id: i64,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PbLakeTableSnapshotInfo {
@@ -2671,4 +2727,12 @@ pub struct PbUnionReadLogRange {
     /// Required for baseline kind 2; absent for other kinds. Scoped to this bucket.
     #[prost(int64, optional, tag = "9")]
     pub kv_snapshot_id: ::core::option::Option<i64>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PbLakeDvEntry {
+    #[prost(string, required, tag = "1")]
+    pub file_path: ::prost::alloc::string::String,
+    /// Serialized Roaring64Bitmap of the masked row positions.
+    #[prost(bytes = "vec", required, tag = "2")]
+    pub deleted_positions_bitmap: ::prost::alloc::vec::Vec<u8>,
 }

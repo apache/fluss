@@ -59,6 +59,8 @@ import org.apache.fluss.rpc.messages.GetClusterHealthRequest;
 import org.apache.fluss.rpc.messages.GetClusterHealthResponse;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsResponse;
+import org.apache.fluss.rpc.messages.GetDvSnapshotRequest;
+import org.apache.fluss.rpc.messages.GetDvSnapshotResponse;
 import org.apache.fluss.rpc.messages.GetTableStatsRequest;
 import org.apache.fluss.rpc.messages.GetTableStatsResponse;
 import org.apache.fluss.rpc.messages.InitWriterRequest;
@@ -1003,6 +1005,14 @@ public final class TabletService extends RpcServiceBase
         return groupManager
                 .handleDeleteConsumerGroups(offsetsReplicasByGroup)
                 .thenApply(ServerRpcMessageUtils::makeDeleteConsumerGroupsResponse);
+    }
+
+    @Override
+    public CompletableFuture<GetDvSnapshotResponse> getDvSnapshot(GetDvSnapshotRequest request) {
+        CompletableFuture<GetDvSnapshotResponse> response = new CompletableFuture<>();
+        response.completeExceptionally(
+                new UnsupportedOperationException("getDvSnapshot is not supported yet"));
+        return response;
     }
 
     @Override

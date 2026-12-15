@@ -18,10 +18,12 @@
 package org.apache.fluss.lake.writer;
 
 import org.apache.fluss.annotation.PublicEvolving;
+import org.apache.fluss.exception.LakeTableTieringStoppedException;
 import org.apache.fluss.record.LogRecord;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.util.PrimitiveIterator;
 
 /**
  * The LakeWriter interface for writing records to a lake. It extends the Closeable interface to
@@ -39,6 +41,24 @@ public interface LakeWriter<WriteResult> extends Closeable {
      * @throws IOException if an I/O error occurs
      */
     void write(LogRecord record) throws IOException;
+
+    /**
+     * Writes the positions of deleted rows of a data file of the base snapshot ({@link
+     * WriterInitContext#baseSnapshotId()}); {@link #complete()} returns the resulting delete files.
+     *
+     * <p>Called only for tables with deletion vectors that have a base snapshot, on the thread that
+     * calls {@link #write}, before {@link #complete()}. A data file may come several times. The
+     * writer consumes the positions before it returns. A data file the base snapshot does not have
+     * fails with {@link LakeTableTieringStoppedException}, here or in {@link #complete()}.
+     *
+     * @param dataFile the name of a data file of the base snapshot
+     * @param positions the zero-based positions of the deleted rows
+     * @throws IOException if an I/O error occurs
+     */
+    default void writePositionDeletes(String dataFile, PrimitiveIterator.OfLong positions)
+            throws IOException {
+        throw new UnsupportedOperationException("Position deletes are not supported.");
+    }
 
     /**
      * Completes the writing process and returns the write result.
