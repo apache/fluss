@@ -262,7 +262,7 @@ class LogScannerImplTest {
                 resultForBucketMap.put(
                         entry.getKey(),
                         FetchLogResultForBucket.records(
-                                entry.getKey(), records, highWatermark, -1L, null));
+                                entry.getKey(), records, highWatermark, -1L));
             }
             return CompletableFuture.completedFuture(makeFetchLogResponse(resultForBucketMap));
         }

@@ -184,7 +184,8 @@ import static org.apache.fluss.utils.concurrent.LockUtils.inLock;
 public class ReplicaManager implements ServerReconfigurable {
     private static final Logger LOG = LoggerFactory.getLogger(ReplicaManager.class);
 
-    public static final String HIGH_WATERMARK_CHECKPOINT_FILE_NAME = "high-watermark-checkpoint";
+    public static final String HIGH_WATERMARK_CHECKPOINT_FILE_NAME =
+            ReplicaWatermarkCheckpoints.HIGH_WATERMARK_CHECKPOINT_FILE_NAME;
 
     /**
      * The first PUT_KV API version whose clients understand the {@link
@@ -202,7 +203,6 @@ public class ReplicaManager implements ServerReconfigurable {
     protected final int serverId;
     private final AtomicBoolean highWatermarkCheckPointThreadStarted = new AtomicBoolean(false);
     private final Map<File, ReplicaWatermarkCheckpoints> watermarkCheckpoints;
-    private final Object watermarkCheckpointLock = new Object();
     private final LocalDiskManager localDiskManager;
 
     @GuardedBy("replicaStateChangeLock")
@@ -2052,7 +2052,7 @@ public class ReplicaManager implements ServerReconfigurable {
                     fetchLogFromRemote(replica, normalizedFetchOffset);
             if (remoteLogFetchInfo != null) {
                 return FetchLogResultForBucket.remote(
-                        tb, remoteLogFetchInfo, replica.getLogHighWatermark(), null);
+                        tb, remoteLogFetchInfo, replica.getLogHighWatermark());
             }
             // Remote log is expected to cover the offset, but segments/manifest may not be ready
             // yet.
@@ -2183,44 +2183,30 @@ public class ReplicaManager implements ServerReconfigurable {
     /** Checkpoints high watermarks and replaces index progress in every data directory. */
     @VisibleForTesting
     void checkpointHighWatermarks() {
-        synchronized (watermarkCheckpointLock) {
-            // Read per-directory loaded flags before listing replicas so a concurrent indexed
-            // replica load cannot enable empty-overwrite without appearing in onlineReplicas.
-            Map<File, Boolean> allowEmptyIndexOverwriteByDir = new HashMap<>();
-            for (Map.Entry<File, ReplicaWatermarkCheckpoints> entry :
-                    watermarkCheckpoints.entrySet()) {
-                allowEmptyIndexOverwriteByDir.put(
-                        entry.getKey(), entry.getValue().hasLoadedIndexedReplica());
-            }
-            List<Replica> onlineReplicas = getOnlineReplicaList();
-            Map<File, Map<TableBucket, Long>> highWatermarksByDir = new HashMap<>();
-            Map<File, Map<TableBucket, Long>> allIndexWatermarksByDir = new HashMap<>();
-            for (Replica replica : onlineReplicas) {
-                LogTablet logTablet = replica.getLogTablet();
-                long highWatermark = logTablet.getHighWatermark();
-                highWatermarksByDir
+        Map<File, Map<TableBucket, Long>> highWatermarksByDir = new HashMap<>();
+        Map<File, Map<TableBucket, Long>> allIndexWatermarksByDir = new HashMap<>();
+        for (Replica replica : getOnlineReplicaList()) {
+            LogTablet logTablet = replica.getLogTablet();
+            long highWatermark = logTablet.getHighWatermark();
+            highWatermarksByDir
+                    .computeIfAbsent(logTablet.getDataDir(), ignored -> new HashMap<>())
+                    .put(logTablet.getTableBucket(), highWatermark);
+            if (replica.hasIndexes()) {
+                allIndexWatermarksByDir
                         .computeIfAbsent(logTablet.getDataDir(), ignored -> new HashMap<>())
-                        .put(logTablet.getTableBucket(), highWatermark);
-                if (replica.hasIndexes()) {
-                    allIndexWatermarksByDir
-                            .computeIfAbsent(logTablet.getDataDir(), ignored -> new HashMap<>())
-                            .put(
-                                    logTablet.getTableBucket(),
-                                    Math.min(replica.getAllIndexAckedOffset(), highWatermark));
-                }
-            }
-
-            for (Map.Entry<File, ReplicaWatermarkCheckpoints> entry :
-                    watermarkCheckpoints.entrySet()) {
-                File dataDir = entry.getKey();
-                entry.getValue()
-                        .write(
-                                highWatermarksByDir.getOrDefault(dataDir, Collections.emptyMap()),
-                                allIndexWatermarksByDir.getOrDefault(
-                                        dataDir, Collections.emptyMap()),
-                                allowEmptyIndexOverwriteByDir.getOrDefault(dataDir, false));
+                        .put(
+                                logTablet.getTableBucket(),
+                                Math.min(replica.getAllIndexAckedOffset(), highWatermark));
             }
         }
+
+        // A failed index write must not prevent another disk's high watermark checkpoint.
+        highWatermarksByDir.forEach(
+                (dir, offsets) -> watermarkCheckpoints.get(dir).writeHighWatermarks(offsets));
+        watermarkCheckpoints.forEach(
+                (dir, checkpoints) ->
+                        checkpoints.writeIndexOffsets(
+                                allIndexWatermarksByDir.getOrDefault(dir, Collections.emptyMap())));
     }
 
     /**
@@ -2730,9 +2716,6 @@ public class ReplicaManager implements ServerReconfigurable {
                     localDiskManager.recordReplicaLoad(dataDir, isKvTable);
                 }
                 allReplicas.put(tb, new OnlineReplica(replica));
-                if (replica.hasIndexes()) {
-                    watermarkCheckpoints.get(dataDir).markIndexedReplicaLoaded();
-                }
                 replicaOpt = Optional.of(replica);
             } else if (hostedReplica instanceof OnlineReplica) {
                 replicaOpt = Optional.of(((OnlineReplica) hostedReplica).getReplica());

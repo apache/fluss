@@ -109,6 +109,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -888,11 +889,8 @@ final class ReplicaTest extends ReplicaTestBase {
         TestSnapshotContext context = new TestSnapshotContext(dir.getPath());
         Replica replica = indexedReplica(context, visibility, false);
         makeKvReplicaAsLeader(replica);
-        putRecordsToLeader(
-                replica,
-                genKvRecordBatch(
-                        Tuple2.of("k1", new Object[] {1, "a"}),
-                        Tuple2.of("k2", new Object[] {2, "b"})));
+        putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k1", new Object[] {1, "a"})));
+        putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k2", new Object[] {2, "b"})));
         replica.updateAllIndexAckedOffset(1L);
         assertThat(replica.getLogTablet().getMinRetainOffset()).isZero();
         context.scheduledExecutorService.triggerAllNonPeriodicTasks();
@@ -911,7 +909,7 @@ final class ReplicaTest extends ReplicaTestBase {
     @Test
     void testDemotionFencesPendingSnapshotCommit(@TempDir File dir) throws Exception {
         CompletableFuture<Void> committing = new CompletableFuture<>();
-        CompletableFuture<Void> release = new CompletableFuture<>();
+        CyclicBarrier release = new CyclicBarrier(2);
         TestingCompletedKvSnapshotCommitter committer =
                 new TestingCompletedKvSnapshotCommitter() {
                     @Override
@@ -920,9 +918,13 @@ final class ReplicaTest extends ReplicaTestBase {
                             int coordinatorEpoch,
                             int leaderEpoch,
                             Long previous) {
-                        committing.complete(null);
-                        release.join();
                         super.commitKvSnapshot(snapshot, coordinatorEpoch, leaderEpoch, previous);
+                        committing.complete(null);
+                        try {
+                            release.await(10, TimeUnit.SECONDS);
+                        } catch (Exception e) {
+                            throw new AssertionError("Failed to await replica demotion", e);
+                        }
                     }
                 };
         ExecutorService worker = java.util.concurrent.Executors.newSingleThreadExecutor();
@@ -937,22 +939,18 @@ final class ReplicaTest extends ReplicaTestBase {
             Replica replica = indexedReplica(context, IndexVisibility.ASYNC, false);
             makeKvReplicaAsLeader(replica, 0);
             putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k1", new Object[] {1, "a"})));
+            putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k2", new Object[] {2, "b"})));
+            replica.updateAllIndexAckedOffset(1L);
+            assertThat(replica.getAllIndexAckedOffset()).isEqualTo(1L);
             context.scheduledExecutorService.triggerAllNonPeriodicTasks();
             committing.get(10, TimeUnit.SECONDS);
             makeKvReplicaAsFollower(replica, 1);
-            release.complete(null);
+            replica.updateAllIndexAckedOffset(2L);
+            assertThat(replica.getAllIndexAckedOffset()).isEqualTo(1L);
+            release.await(10, TimeUnit.SECONDS);
             worker.submit(() -> {}).get(10, TimeUnit.SECONDS);
-            assertThat(
-                            committer
-                                    .getLatestCompletedSnapshot(replica.getTableBucket())
-                                    .getLogOffset())
-                    .isEqualTo(1L);
-            assertThat(replica.getSnapshotMinRetainOffset()).isZero();
-            replica.updateAllIndexAckedOffset(1L);
-            assertThat(replica.getAllIndexAckedOffset()).isZero();
             assertThat(replica.getLogTablet().getMinRetainOffset()).isZero();
         } finally {
-            release.complete(null);
             worker.shutdownNow();
         }
     }
@@ -991,7 +989,7 @@ final class ReplicaTest extends ReplicaTestBase {
         assertThat(replica.getAllIndexAckedOffset()).isEqualTo(1L);
         makeKvReplicaAsLeader(replica, 2);
         assertThat(replica.getAllIndexAckedOffset()).isEqualTo(1L);
-        assertThat(replica.getSnapshotMinRetainOffset()).isZero();
+        assertThat(replica.getLogTablet().getMinRetainOffset()).isZero();
     }
 
     @Test
@@ -1001,18 +999,26 @@ final class ReplicaTest extends ReplicaTestBase {
         Replica replica = indexedReplica(context, IndexVisibility.ASYNC, false);
         makeKvReplicaAsLeader(replica, 0);
         putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k1", new Object[] {1, "a"})));
-        replica.updateAllIndexAckedOffset(2L);
-        assertThat(replica.getAllIndexAckedOffset()).isEqualTo(1L);
+        putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k2", new Object[] {2, "b"})));
+        putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k3", new Object[] {3, "c"})));
+        replica.updateAllIndexAckedOffset(1L);
         context.scheduledExecutorService.triggerAllNonPeriodicTasks();
-        context.testKvSnapshotStore.waitUntilSnapshotComplete(replica.getTableBucket(), 0);
+        CompletedSnapshot snapshot =
+                context.testKvSnapshotStore.waitUntilSnapshotComplete(replica.getTableBucket(), 0);
+        assertThat(snapshot.getLogOffset()).isEqualTo(3L);
         context.scheduledExecutorService.triggerNextNonPeriodicScheduledTask(
                 Duration.ofSeconds(10));
-        assertThat(replica.getSnapshotMinRetainOffset()).isEqualTo(1L);
+        putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k4", new Object[] {4, "d"})));
 
-        context.testKvSnapshotStore.removeSnapshot(replica.getTableBucket(), 0);
         makeKvReplicaAsLeader(replica, 1);
+        LogTablet log = replica.getLogTablet();
         assertThat(replica.getAllIndexAckedOffset()).isEqualTo(1L);
-        assertThat(replica.getSnapshotMinRetainOffset()).isZero();
+        assertThat(log.getMinRetainOffset()).isEqualTo(1L);
+        replica.updateAllIndexAckedOffset(2L);
+        assertThat(log.getMinRetainOffset()).isEqualTo(2L);
+        replica.updateAllIndexAckedOffset(4L);
+        assertThat(replica.getAllIndexAckedOffset()).isEqualTo(4L);
+        assertThat(log.getMinRetainOffset()).isEqualTo(3L);
     }
 
     @Test
@@ -1036,7 +1042,7 @@ final class ReplicaTest extends ReplicaTestBase {
     }
 
     @Test
-    void testIndexedRecoveryRejectsWalGap(@TempDir File dir) throws Exception {
+    void testIndexedRecoveryRejectsWalStartAboveHighWatermark(@TempDir File dir) throws Exception {
         Replica replica =
                 indexedReplica(new TestSnapshotContext(dir.getPath()), IndexVisibility.ASYNC, true);
         replica.getLogTablet().updateLakeLogStartOffset(0L);
@@ -1788,21 +1794,24 @@ final class ReplicaTest extends ReplicaTestBase {
     }
 
     private void makeKvReplicaAsFollower(Replica replica, int leaderEpoch) {
+        int newLeaderId = TABLET_SERVER_ID + 1;
+        List<Integer> replicas = Arrays.asList(TABLET_SERVER_ID, newLeaderId);
         replica.makeFollower(
                 new NotifyLeaderAndIsrData(
                         PhysicalTablePath.of(DATA1_TABLE_PATH_PK),
                         new TableBucket(DATA1_TABLE_ID_PK, 1),
-                        Collections.singletonList(TABLET_SERVER_ID),
+                        replicas,
                         new LeaderAndIsr(
-                                TABLET_SERVER_ID,
+                                newLeaderId,
                                 leaderEpoch,
-                                Collections.singletonList(TABLET_SERVER_ID),
+                                replicas,
                                 Collections.emptyList(),
                                 INITIAL_COORDINATOR_EPOCH,
                                 // we also use the leader epoch as bucket epoch
                                 leaderEpoch),
                         3,
                         0L));
+        assertThat(replica.isLeader()).isFalse();
     }
 
     private void makeLeaderReplica(

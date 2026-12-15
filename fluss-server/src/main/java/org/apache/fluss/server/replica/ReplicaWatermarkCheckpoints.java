@@ -32,17 +32,16 @@ import java.util.Collections;
 import java.util.Map;
 import java.util.Optional;
 
-import static org.apache.fluss.server.replica.ReplicaManager.HIGH_WATERMARK_CHECKPOINT_FILE_NAME;
-
 /** Replica watermark files shared by all buckets in one data directory. */
 final class ReplicaWatermarkCheckpoints {
     private static final Logger LOG = LoggerFactory.getLogger(ReplicaWatermarkCheckpoints.class);
+    static final String HIGH_WATERMARK_CHECKPOINT_FILE_NAME = "high-watermark-checkpoint";
     static final String ALL_INDEX_WATERMARK_CHECKPOINT_FILE_NAME = "all-index-watermark-checkpoint";
 
     private final OffsetCheckpointFile highWatermarkCheckpoint;
     private final File allIndexWatermarkFile;
     @Nullable private OffsetCheckpointFile allIndexWatermarkCheckpoint;
-    private volatile boolean indexedReplicaLoaded;
+    private boolean hasWrittenIndexOffsets;
 
     ReplicaWatermarkCheckpoints(File dataDir) throws IOException {
         highWatermarkCheckpoint =
@@ -50,51 +49,30 @@ final class ReplicaWatermarkCheckpoints {
         allIndexWatermarkFile = new File(dataDir, ALL_INDEX_WATERMARK_CHECKPOINT_FILE_NAME);
     }
 
-    OffsetCheckpointFile highWatermarkCheckpoint() {
-        return highWatermarkCheckpoint;
-    }
-
     Reader newReader() {
         return new Reader();
     }
 
-    void markIndexedReplicaLoaded() {
-        indexedReplicaLoaded = true;
+    void writeHighWatermarks(Map<TableBucket, Long> highWatermarks) {
+        highWatermarkCheckpoint.write(highWatermarks);
     }
 
-    boolean hasLoadedIndexedReplica() {
-        return indexedReplicaLoaded;
-    }
-
-    synchronized void write(
-            Map<TableBucket, Long> highWatermarks, Map<TableBucket, Long> allIndexAckedOffsets) {
-        write(highWatermarks, allIndexAckedOffsets, true);
-    }
-
-    synchronized void write(
-            Map<TableBucket, Long> highWatermarks,
-            Map<TableBucket, Long> allIndexAckedOffsets,
-            boolean allowEmptyIndexOverwrite) {
-        try {
-            if (!highWatermarks.isEmpty()) {
-                highWatermarkCheckpoint.write(highWatermarks);
-            }
-            if (!allIndexAckedOffsets.isEmpty()
-                    || (allowEmptyIndexOverwrite && allIndexWatermarkFile.exists())) {
-                allIndexWatermarkCheckpoint().write(allIndexAckedOffsets);
-            }
-        } catch (IOException e) {
-            throw new LogStorageException("Error while writing to watermark checkpoint file", e);
+    void writeIndexOffsets(Map<TableBucket, Long> offsets) {
+        // Preserve the previous run's checkpoint until this manager has written index progress.
+        // Once the last indexed replica leaves, clear its entries just once.
+        if (!offsets.isEmpty() || hasWrittenIndexOffsets) {
+            allIndexWatermarkCheckpoint().write(offsets);
+            hasWrittenIndexOffsets = !offsets.isEmpty();
         }
     }
 
-    private synchronized Map<TableBucket, Long> readIndexOffsets() {
+    private Map<TableBucket, Long> readIndexOffsets() {
         if (!allIndexWatermarkFile.exists()) {
             return Collections.emptyMap();
         }
         try {
             return allIndexWatermarkCheckpoint().read();
-        } catch (IOException | LogStorageException e) {
+        } catch (LogStorageException e) {
             LOG.warn(
                     "Failed to read {}, falling back to 0 for conservative index replay.",
                     allIndexWatermarkFile,
@@ -103,9 +81,13 @@ final class ReplicaWatermarkCheckpoints {
         }
     }
 
-    private OffsetCheckpointFile allIndexWatermarkCheckpoint() throws IOException {
+    private synchronized OffsetCheckpointFile allIndexWatermarkCheckpoint() {
         if (allIndexWatermarkCheckpoint == null) {
-            allIndexWatermarkCheckpoint = new OffsetCheckpointFile(allIndexWatermarkFile);
+            try {
+                allIndexWatermarkCheckpoint = new OffsetCheckpointFile(allIndexWatermarkFile);
+            } catch (IOException e) {
+                throw new LogStorageException("Error opening " + allIndexWatermarkFile, e);
+            }
         }
         return allIndexWatermarkCheckpoint;
     }

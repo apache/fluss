@@ -529,8 +529,7 @@ class ServerRpcMessageUtilsTest {
                                                     physicalPath.getPartitionName(),
                                                     Collections.singletonList(segment),
                                                     0),
-                                            10L,
-                                            null)));
+                                            10L)));
             RemoteLogFetchInfo decoded =
                     CommonRpcMessageUtils.getFetchLogResultForBucket(
                                     bucket,
@@ -629,7 +628,7 @@ class ServerRpcMessageUtilsTest {
                 Arrays.asList(
                         FollowerFetchOffsets.of(10L, 0L),
                         FollowerFetchOffsets.of(20L, 15L),
-                        FollowerFetchOffsets.of(10L),
+                        FollowerFetchOffsets.of(10L, -1L),
                         null)) {
             assertFetchRoundTrip(
                     FetchLogResultForBucket.records(

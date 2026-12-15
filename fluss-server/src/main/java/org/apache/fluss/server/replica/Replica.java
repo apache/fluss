@@ -184,7 +184,7 @@ public final class Replica {
 
     private final LogManager logManager;
     private final LogTablet logTablet;
-    private final ReplicaIndexWatermarks indexWatermarks;
+    @Nullable private final ReplicaIndexWatermarks indexWatermarks;
 
     private final long replicaMaxLagTime;
     /** A closeable registry to register all registered {@link Closeable}s. */
@@ -326,15 +326,10 @@ public final class Replica {
 
         this.logTablet = createLog(dataDir, watermarkReader);
         this.indexWatermarks =
-                new ReplicaIndexWatermarks(
-                        hasIndexes()
-                                ? Math.min(
-                                        Math.max(
-                                                0L,
-                                                watermarkReader.readAllIndexAckedOffset(
-                                                        tableBucket)),
-                                        logTablet.getHighWatermark())
-                                : -1L);
+                tableInfo.getSchema().getIndexes().isEmpty()
+                        ? null
+                        : new ReplicaIndexWatermarks(
+                                logTablet, watermarkReader.readAllIndexAckedOffset(tableBucket));
         this.remoteDataDir = remoteDataDir;
         this.clock = clock;
         this.remoteLogManager = remoteLogManager;
@@ -393,26 +388,22 @@ public final class Replica {
 
     /** Returns whether this replica belongs to a main table with secondary indexes. */
     public boolean hasIndexes() {
-        return !tableInfo.getSchema().getIndexes().isEmpty();
+        return indexWatermarks != null;
     }
 
-    private boolean hasSyncIndexes() {
+    private long snapshotRetentionBoundary(long snapshotOffset) {
+        // Without a SYNC recovery snapshot, readers may still need the WAL from offset zero.
         for (Schema.Index index : tableInfo.getSchema().getIndexes()) {
             if (index.getVisibility() == IndexVisibility.SYNC) {
-                return true;
+                return 0L;
             }
         }
-        return false;
+        return snapshotOffset;
     }
 
     /** Returns the exclusive offset acknowledged by all indexes, or -1 for unindexed tables. */
     public long getAllIndexAckedOffset() {
-        return indexWatermarks.allIndexAckedOffset();
-    }
-
-    @VisibleForTesting
-    long getSnapshotMinRetainOffset() {
-        return indexWatermarks.snapshotMinRetainOffset();
+        return indexWatermarks == null ? -1L : indexWatermarks.allIndexAckedOffset();
     }
 
     @Nullable
@@ -430,25 +421,19 @@ public final class Replica {
         if (offsets == null || !isKvTable()) {
             return;
         }
-        if (!hasIndexes()) {
+        if (indexWatermarks == null) {
             logTablet.updateMinRetainOffset(offsets.getMinRetainOffset());
-            return;
+        } else if (offsets.hasAllIndexAckedOffset()) {
+            indexWatermarks.onFollowerFetch(
+                    offsets.getMinRetainOffset(), offsets.getAllIndexAckedOffset());
         }
-        applyIndexRetention(indexWatermarks.onFollowerFetch(offsets, logTablet.getHighWatermark()));
     }
 
     /** Advances index progress without releasing WAL still required for snapshot recovery. */
     @VisibleForTesting
     public void updateAllIndexAckedOffset(long acknowledgedOffset) {
-        checkState(hasIndexes(), "Replica %s has no secondary indexes.", tableBucket);
-        applyIndexRetention(
-                indexWatermarks.onIndexAcked(acknowledgedOffset, logTablet.getHighWatermark()));
-    }
-
-    private void applyIndexRetention(long effective) {
-        if (effective >= 0) {
-            logTablet.updateMinRetainOffset(effective);
-        }
+        checkState(indexWatermarks != null, "Replica %s has no secondary indexes.", tableBucket);
+        indexWatermarks.onIndexAcked(acknowledgedOffset);
     }
 
     public ArrowCompressionInfo getArrowCompressionInfo() {
@@ -928,47 +913,40 @@ public final class Replica {
             }
         }
         if (lastError != null) {
-            try {
-                dropKv();
-            } catch (Exception cleanupError) {
-                lastError.addSuppressed(cleanupError);
-            }
+            cleanupFailedKvInitialization(lastError);
             throw new KvStorageException(
                     String.format(
                             "Failed to create KV tablet for bucket %s after %s attempts.",
                             tableBucket, INIT_KV_TABLET_MAX_RETRY_TIMES),
                     lastError);
         }
-        if (hasIndexes()) {
+        CompletedSnapshot snapshot = snapshotUsed.orElse(null);
+        if (indexWatermarks != null) {
             try {
-                initializeIndexWatermarks(snapshotUsed.orElse(null));
+                indexWatermarks.onLeaderActivated(
+                        snapshotRetentionBoundary(snapshot == null ? 0L : snapshot.getLogOffset()));
             } catch (RuntimeException e) {
-                try {
-                    dropKv();
-                } catch (Exception cleanupError) {
-                    e.addSuppressed(cleanupError);
-                }
+                cleanupFailedKvInitialization(e);
                 throw e;
             }
         }
         if (!isHistoricalPartition()) {
-            startPeriodicKvSnapshot(snapshotUsed.orElse(null));
+            startPeriodicKvSnapshot(snapshot);
         }
     }
 
-    private void initializeIndexWatermarks(@Nullable CompletedSnapshot snapshot) {
-        applyIndexRetention(
-                indexWatermarks.onLeaderActivated(
-                        tableBucket,
-                        leaderEpoch,
-                        logTablet.walStartOffset(),
-                        logTablet.getHighWatermark(),
-                        snapshot == null ? 0L : snapshot.getLogOffset(),
-                        hasSyncIndexes()));
+    private void cleanupFailedKvInitialization(Exception error) {
+        try {
+            dropKv();
+        } catch (Exception cleanupError) {
+            error.addSuppressed(cleanupError);
+        }
     }
 
     private void dropKv() {
-        indexWatermarks.onDemoted();
+        if (indexWatermarks != null) {
+            indexWatermarks.onDemoted();
+        }
         // Release scanner leases first; otherwise resourceGuard.close() inside kvTablet.close()
         // blocks waiting for them. Runs under leaderIsrUpdateLock(W), so no concurrent register.
         scannerManager.closeScannersForBucket(tableBucket);
@@ -1322,15 +1300,8 @@ public final class Replica {
         return recoveryStartOffset;
     }
 
-    private void onSnapshotCommitted(int snapshotLeaderEpoch, long snapshotOffset) {
-        applyIndexRetention(
-                indexWatermarks.onSnapshotCommitted(
-                        snapshotLeaderEpoch, snapshotOffset, hasSyncIndexes()));
-    }
-
     private void startPeriodicKvSnapshot(@Nullable CompletedSnapshot completedSnapshot) {
         checkNotNull(kvTablet);
-        final int snapshotLeaderEpoch = leaderEpoch;
         KvTabletSnapshotTarget kvTabletSnapshotTarget;
         try {
             // get the snapshot reporter to report the completed snapshot
@@ -1383,10 +1354,12 @@ public final class Replica {
                             closeableRegistryForKv,
                             snapshotIDCounter,
                             kvTablet::getTabletState,
-                            hasIndexes()
-                                    ? offset -> onSnapshotCommitted(snapshotLeaderEpoch, offset)
-                                    : logTablet::updateMinRetainOffset,
-                            snapshotLeaderEpoch,
+                            indexWatermarks == null
+                                    ? logTablet::updateMinRetainOffset
+                                    : offset ->
+                                            indexWatermarks.onSnapshotCommitted(
+                                                    snapshotRetentionBoundary(offset)),
+                            leaderEpoch,
                             coordinatorEpochSupplier,
                             lastCompletedSnapshotLogOffset,
                             snapshotSize);
@@ -2268,8 +2241,8 @@ public final class Replica {
                 leaderIsrUpdateLock,
                 () -> {
                     logManager.truncateTo(tableBucket, offset);
-                    if (hasIndexes()) {
-                        indexWatermarks.onLogTruncated(logTablet.getHighWatermark());
+                    if (indexWatermarks != null) {
+                        indexWatermarks.onLogTruncated();
                     }
                 });
     }
@@ -2280,8 +2253,8 @@ public final class Replica {
                 leaderIsrUpdateLock,
                 () -> {
                     logManager.truncateFullyAndStartAt(tableBucket, newOffset);
-                    if (hasIndexes()) {
-                        indexWatermarks.onLogTruncated(logTablet.getHighWatermark());
+                    if (indexWatermarks != null) {
+                        indexWatermarks.onLogTruncated();
                     }
                 });
     }

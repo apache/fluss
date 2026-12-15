@@ -54,6 +54,15 @@ public class FetchLogResultForBucket extends ResultForBucket {
         this.followerOffsets = followerOffsets;
     }
 
+    /** Creates a local fetch result without follower offsets. */
+    public static FetchLogResultForBucket records(
+            TableBucket tableBucket,
+            LogRecords records,
+            long highWatermark,
+            long filteredEndOffset) {
+        return records(tableBucket, records, highWatermark, filteredEndOffset, null);
+    }
+
     /** Creates a successful local fetch result. */
     public static FetchLogResultForBucket records(
             TableBucket tableBucket,
@@ -69,6 +78,12 @@ public class FetchLogResultForBucket extends ResultForBucket {
                 filteredEndOffset,
                 followerOffsets,
                 ApiError.NONE);
+    }
+
+    /** Creates a remote fetch result without follower offsets. */
+    public static FetchLogResultForBucket remote(
+            TableBucket tableBucket, RemoteLogFetchInfo remoteLogFetchInfo, long highWatermark) {
+        return remote(tableBucket, remoteLogFetchInfo, highWatermark, null);
     }
 
     /** Creates a remote fetch result with optional KV follower offsets. */

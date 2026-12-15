@@ -158,7 +158,7 @@ class DefaultCompletedFetchBufferLifecycleTest {
                 tableBucket,
                 DATA1_TABLE_PATH,
                 FetchLogResultForBucket.records(
-                        tableBucket, genMemoryLogRecordsByObject(DATA1), 10L, -1L, null),
+                        tableBucket, genMemoryLogRecordsByObject(DATA1), 10L, -1L),
                 readContext,
                 logScannerStatus,
                 true,

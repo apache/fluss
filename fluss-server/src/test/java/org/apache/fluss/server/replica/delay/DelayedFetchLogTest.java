@@ -93,7 +93,7 @@ public class DelayedFetchLogTest extends ReplicaTestBase {
         makeLogTableAsLeader(tb.getBucket());
 
         FetchLogResultForBucket preFetchResultForBucket =
-                FetchLogResultForBucket.records(tb, MemoryLogRecords.EMPTY, 0L, -1L, null);
+                FetchLogResultForBucket.records(tb, MemoryLogRecords.EMPTY, 0L, -1L);
         CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> delayedResponse =
                 new CompletableFuture<>();
         DelayedFetchLog delayedFetchLog =
@@ -329,7 +329,7 @@ public class DelayedFetchLogTest extends ReplicaTestBase {
         makeLogTableAsLeader(tb.getBucket());
 
         FetchLogResultForBucket preFetchResultForBucket =
-                FetchLogResultForBucket.records(tb, MemoryLogRecords.EMPTY, 0L, -1L, null);
+                FetchLogResultForBucket.records(tb, MemoryLogRecords.EMPTY, 0L, -1L);
         CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> delayedResponse =
                 new CompletableFuture<>();
         DelayedFetchLog delayedFetchLog =
@@ -434,7 +434,7 @@ public class DelayedFetchLogTest extends ReplicaTestBase {
     private CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> watchDelayedFetch(
             TableBucket tableBucket) {
         FetchLogResultForBucket previousResult =
-                FetchLogResultForBucket.records(tableBucket, MemoryLogRecords.EMPTY, 0L, -1L, null);
+                FetchLogResultForBucket.records(tableBucket, MemoryLogRecords.EMPTY, 0L, -1L);
         CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> response =
                 new CompletableFuture<>();
         DelayedFetchLog delayedFetchLog =

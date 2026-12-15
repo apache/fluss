@@ -17,9 +17,7 @@
 
 package org.apache.fluss.server.replica;
 
-import org.apache.fluss.annotation.VisibleForTesting;
-import org.apache.fluss.metadata.TableBucket;
-import org.apache.fluss.rpc.entity.FollowerFetchOffsets;
+import org.apache.fluss.server.log.LogTablet;
 
 import javax.annotation.concurrent.GuardedBy;
 import javax.annotation.concurrent.ThreadSafe;
@@ -27,112 +25,94 @@ import javax.annotation.concurrent.ThreadSafe;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkState;
 
-/** Tracks index progress across roles and fences snapshot callbacks by leader epoch. */
+/** Publishes WAL retention bounded by index progress and the recovery snapshot. */
 @ThreadSafe
 final class ReplicaIndexWatermarks {
-    private final Object lock = new Object();
+    private final LogTablet logTablet;
     private volatile long allIndexAckedOffset;
 
-    @GuardedBy("lock")
-    private long snapshotMinRetainOffset;
+    /** Only an active leader has a snapshot retention boundary. */
+    @GuardedBy("this")
+    private long snapshotRetainOffset = -1L;
 
-    @GuardedBy("lock")
-    private int activeLeaderEpoch = -1;
-
-    ReplicaIndexWatermarks(long initialAllIndexAckedOffset) {
-        allIndexAckedOffset = initialAllIndexAckedOffset;
+    ReplicaIndexWatermarks(LogTablet logTablet, long checkpointOffset) {
+        this.logTablet = logTablet;
+        allIndexAckedOffset =
+                Math.min(Math.max(0L, checkpointOffset), logTablet.getHighWatermark());
     }
 
     long allIndexAckedOffset() {
         return allIndexAckedOffset;
     }
 
-    @VisibleForTesting
-    long snapshotMinRetainOffset() {
-        synchronized (lock) {
-            return snapshotMinRetainOffset;
-        }
-    }
-
-    long onLeaderActivated(
-            TableBucket tableBucket,
-            int leaderEpoch,
-            long walStartOffset,
-            long highWatermark,
-            long snapshotOffset,
-            boolean hasSyncIndexes) {
+    void onLeaderActivated(long snapshotRetainOffset) {
+        long walStartOffset = logTablet.walStartOffset();
+        long highWatermark = logTablet.getHighWatermark();
         checkState(
                 walStartOffset <= highWatermark,
                 "WAL start offset %s exceeds high watermark %s for %s.",
                 walStartOffset,
                 highWatermark,
-                tableBucket);
-        synchronized (lock) {
+                logTablet.getTableBucket());
+        long minRetainOffset;
+        synchronized (this) {
             allIndexAckedOffset =
                     Math.max(walStartOffset, Math.min(allIndexAckedOffset, highWatermark));
-            snapshotMinRetainOffset = hasSyncIndexes ? 0L : snapshotOffset;
-            activeLeaderEpoch = leaderEpoch;
-            return Math.min(snapshotMinRetainOffset, allIndexAckedOffset);
+            this.snapshotRetainOffset = snapshotRetainOffset;
+            minRetainOffset = leaderMinRetainOffset();
         }
+        logTablet.updateMinRetainOffset(minRetainOffset);
     }
 
-    void onDemoted() {
-        synchronized (lock) {
-            activeLeaderEpoch = -1;
-            snapshotMinRetainOffset = 0L;
-        }
+    synchronized void onDemoted() {
+        snapshotRetainOffset = -1L;
     }
 
-    long onSnapshotCommitted(int snapshotLeaderEpoch, long snapshotOffset, boolean hasSyncIndexes) {
-        synchronized (lock) {
-            if (activeLeaderEpoch != snapshotLeaderEpoch) {
-                return -1L;
+    void onSnapshotCommitted(long committedOffset) {
+        long minRetainOffset;
+        synchronized (this) {
+            if (snapshotRetainOffset < 0 || committedOffset <= snapshotRetainOffset) {
+                return;
             }
-            if (hasSyncIndexes) {
-                snapshotMinRetainOffset = 0L;
-            } else if (snapshotOffset > snapshotMinRetainOffset) {
-                snapshotMinRetainOffset = snapshotOffset;
-            }
-            return Math.min(snapshotMinRetainOffset, allIndexAckedOffset);
+            snapshotRetainOffset = committedOffset;
+            minRetainOffset = leaderMinRetainOffset();
         }
+        logTablet.updateMinRetainOffset(minRetainOffset);
     }
 
-    long onIndexAcked(long acknowledgedOffset, long highWatermark) {
+    void onIndexAcked(long acknowledgedOffset) {
         checkArgument(
                 acknowledgedOffset >= 0,
                 "Acknowledged offset must be non-negative: %s",
                 acknowledgedOffset);
-        synchronized (lock) {
-            if (activeLeaderEpoch < 0) {
-                return -1L;
+        long minRetainOffset;
+        synchronized (this) {
+            long ackedOffset = Math.min(acknowledgedOffset, logTablet.getHighWatermark());
+            if (snapshotRetainOffset < 0 || ackedOffset <= allIndexAckedOffset) {
+                return;
             }
-            long bounded = Math.min(acknowledgedOffset, highWatermark);
-            if (bounded <= allIndexAckedOffset) {
-                return -1L;
-            }
-            allIndexAckedOffset = bounded;
-            return Math.min(snapshotMinRetainOffset, allIndexAckedOffset);
+            allIndexAckedOffset = ackedOffset;
+            minRetainOffset = leaderMinRetainOffset();
         }
+        logTablet.updateMinRetainOffset(minRetainOffset);
     }
 
-    long onFollowerFetch(FollowerFetchOffsets offsets, long highWatermark) {
-        if (!offsets.hasAllIndexAckedOffset()) {
-            return -1L;
+    void onFollowerFetch(long leaderMinRetainOffset, long leaderAckedOffset) {
+        long minRetainOffset;
+        synchronized (this) {
+            long ackedOffset = Math.min(leaderAckedOffset, logTablet.getHighWatermark());
+            allIndexAckedOffset = Math.max(allIndexAckedOffset, ackedOffset);
+            minRetainOffset = Math.min(leaderMinRetainOffset, allIndexAckedOffset);
         }
-        synchronized (lock) {
-            long bounded = Math.min(offsets.getAllIndexAckedOffset(), highWatermark);
-            if (bounded > allIndexAckedOffset) {
-                allIndexAckedOffset = bounded;
-            }
-            return Math.min(offsets.getMinRetainOffset(), allIndexAckedOffset);
-        }
+        logTablet.updateMinRetainOffset(minRetainOffset);
     }
 
-    void onLogTruncated(long highWatermark) {
-        synchronized (lock) {
-            if (allIndexAckedOffset > highWatermark) {
-                allIndexAckedOffset = highWatermark;
-            }
-        }
+    synchronized void onLogTruncated() {
+        allIndexAckedOffset = Math.min(allIndexAckedOffset, logTablet.getHighWatermark());
+    }
+
+    @GuardedBy("this")
+    private long leaderMinRetainOffset() {
+        return Math.min(snapshotRetainOffset, allIndexAckedOffset);
     }
 }

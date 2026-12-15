@@ -200,7 +200,7 @@ public class TestTabletServerGateway implements TabletServerGateway {
                 (tableBucket, fetchData) -> {
                     FetchLogResultForBucket fetchLogResultForBucket =
                             FetchLogResultForBucket.records(
-                                    tableBucket, MemoryLogRecords.EMPTY, 0L, -1L, null);
+                                    tableBucket, MemoryLogRecords.EMPTY, 0L, -1L);
                     resultForBucketMap.put(tableBucket, fetchLogResultForBucket);
                 });
         return CompletableFuture.completedFuture(makeFetchLogResponse(resultForBucketMap));

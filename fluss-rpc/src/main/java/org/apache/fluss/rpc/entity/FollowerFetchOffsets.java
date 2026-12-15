@@ -34,11 +34,6 @@ public final class FollowerFetchOffsets {
         this.allIndexAckedOffset = allIndexAckedOffset;
     }
 
-    /** Creates a retention boundary without index progress. */
-    public static FollowerFetchOffsets of(long minRetainOffset) {
-        return of(minRetainOffset, -1L);
-    }
-
     /** Creates follower offsets, using -1 for absent index progress. */
     public static FollowerFetchOffsets of(long minRetainOffset, long allIndexAckedOffset) {
         checkArgument(
