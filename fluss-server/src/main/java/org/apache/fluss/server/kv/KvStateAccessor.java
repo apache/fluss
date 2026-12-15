@@ -91,6 +91,17 @@ public final class KvStateAccessor {
         return encodeKey(BytesUtils.toArray(primaryKey), originalPartitionName);
     }
 
+    boolean containsKey(Key key) throws IOException {
+        if (historicalPartition) {
+            // Historical tombstones can only be distinguished by reading the value.
+            return lookupLocal(key).isPresent();
+        }
+        KvStateLookupResult buffered = lookupPreWriteBuffer(key);
+        return buffered.status() == KvStateLookupResult.Status.NOT_FOUND
+                ? rocksDBKv.containsKey(key.get())
+                : buffered.isPresent();
+    }
+
     /** Looks up local state, preserving the distinction between missing keys and deletes. */
     public KvStateLookupResult lookupLocal(Key key) throws IOException {
         KvStateLookupResult preWriteResult = lookupPreWriteBuffer(key);
@@ -135,8 +146,12 @@ public final class KvStateAccessor {
 
     /** Adds an insert mutation to the prewrite buffer. */
     public void insert(Key key, byte[] value, long logOffset) {
+        insert(key, KvPreWriteBuffer.Value.of(value), logOffset);
+    }
+
+    void insert(Key key, KvPreWriteBuffer.Value value, long logOffset) {
         if (historicalPartition) {
-            checkArgument(value.length > 0, "Historical KV insert value must not be empty");
+            checkArgument(value.get().length > 0, "Historical KV insert value must not be empty");
         }
         preWriteBuffer.insert(key, value, logOffset);
     }

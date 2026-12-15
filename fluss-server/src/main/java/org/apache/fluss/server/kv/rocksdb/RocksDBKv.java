@@ -26,6 +26,7 @@ import org.apache.fluss.rocksdb.RocksDBOperationUtils;
 import org.apache.fluss.rocksdb.RocksIteratorWrapper;
 import org.apache.fluss.server.kv.KvCloseMode;
 import org.apache.fluss.server.utils.ResourceGuard;
+import org.apache.fluss.utils.ArrayUtils;
 import org.apache.fluss.utils.IOUtils;
 
 import io.github.fluss_contrib.rocksdb.Cache;
@@ -203,6 +204,16 @@ public class RocksDBKv implements AutoCloseable {
     public @Nullable byte[] get(byte[] key) throws IOException {
         try {
             return db.get(key);
+        } catch (RocksDBException e) {
+            throw new IOException("Fail to get key.", e);
+        }
+    }
+
+    /** Checks for an exact match without copying the value into Java memory. */
+    public boolean containsKey(byte[] key) throws IOException {
+        try {
+            // Get returns the full value length even when the destination is empty.
+            return db.get(key, ArrayUtils.EMPTY_BYTE_ARRAY) != RocksDB.NOT_FOUND;
         } catch (RocksDBException e) {
             throw new IOException("Fail to get key.", e);
         }

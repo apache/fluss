@@ -27,13 +27,14 @@ import org.apache.fluss.utils.MurmurHashUtils;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.Iterator;
-import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -67,24 +68,9 @@ import static org.apache.fluss.utils.UnsafeUtils.BYTE_ARRAY_BASE_OFFSET;
  *       kv storage.
  * </ol>
  *
- * <p>In implementation, to achieve the above two purposes, it maintains a map kvEntryMap for
- * put/get a key and a linked list kvEntryList to iterate the kv entries to be flushed.
- *
- * <p>The kvEntryMap is a map from key to the corresponding KvEntry. Each KvEntry wraps a key-value
- * pair and a log sequence number corresponding to the offset of the WAL, with which, we can find
- * the key-value pair to be flush when a perice of WAL was persisted.
- *
- * <p>When put a key-value pair, it will always create a new KvEntry wrapping the key-value and put
- * it into the map.
- *
- * <p>Then it will append the new KvEntry to the tail of the kvEntryList. So, the kvEntryList
- * maintains the key-value pair in putting order. When flushing, it will iterate the list to flush
- * all the entries whose log sequence number is less or equal than the given log sequence number.
- *
- * <p>Note: The key-value pairs to be put into the buffer must be with non-decreasing log sequence
- * number. Otherwise, the flushing will not work as expected since once it found any kv entry whose
- * log sequence number is greater or equal than the given log sequence number whiling iterating from
- * head to tail, it will stop flush.
+ * <p>{@link #kvEntryMap} indexes the latest entry for each key. {@link #allKvEntries} retains every
+ * version in non-decreasing log sequence number order. Flush removes a prefix below the exclusive
+ * offset, while rollback removes a suffix and restores the previous entries in the map.
  */
 @NotThreadSafe
 public class KvPreWriteBuffer {
@@ -92,8 +78,7 @@ public class KvPreWriteBuffer {
     // a mapping from the key to the kv-entry
     private final Map<Key, KvEntry> kvEntryMap = new HashMap<>();
 
-    // a linked list for all kv entries
-    private final LinkedList<KvEntry> allKvEntries = new LinkedList<>();
+    private final Deque<KvEntry> allKvEntries = new ArrayDeque<>();
 
     // metrics related.
     private final Counter truncateAsDuplicatedCount;
@@ -142,7 +127,12 @@ public class KvPreWriteBuffer {
      * @param logSequenceNumber the log sequence number for the put operation
      */
     public void insert(Key key, byte[] value, long logSequenceNumber) {
-        doPut(ChangeType.INSERT, key, Value.of(value), logSequenceNumber);
+        insert(key, Value.of(value), logSequenceNumber);
+    }
+
+    /** Inserts a value that can be shared by multiple entries. */
+    public void insert(Key key, Value value, long logSequenceNumber) {
+        doPut(ChangeType.INSERT, key, value, logSequenceNumber);
     }
 
     /**
@@ -185,7 +175,6 @@ public class KvPreWriteBuffer {
         if (kvEntry.previousEntry != null) {
             kvEntry.previousEntry.nextEntry = kvEntry;
         }
-        // append the entry to the tail of the list for all kv entries
         allKvEntries.addLast(kvEntry);
         // update the max lsn
         maxLogSequenceNumber = lsn;
@@ -348,8 +337,8 @@ public class KvPreWriteBuffer {
      * Returns the given entry if it is still in the buffer, or null if it has been flushed.
      *
      * <p>No walk along the {@code previousEntry} chain is needed: entries are flushed strictly in
-     * list-prefix order ({@link #completeFlush}), and a previous entry of the same key always
-     * precedes this entry in the list, so once an entry is FLUSHED its whole previous chain is
+     * insertion order ({@link #completeFlush}), and a previous entry of the same key always
+     * precedes this entry in the deque, so once an entry is FLUSHED its whole previous chain is
      * FLUSHED as well.
      */
     private static @Nullable KvEntry previousEntryInBuffer(@Nullable KvEntry entry) {
@@ -362,7 +351,7 @@ public class KvPreWriteBuffer {
     }
 
     @VisibleForTesting
-    public LinkedList<KvEntry> getAllKvEntries() {
+    public Deque<KvEntry> getAllKvEntries() {
         return allKvEntries;
     }
 

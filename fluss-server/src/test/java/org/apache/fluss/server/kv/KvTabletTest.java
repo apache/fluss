@@ -1182,7 +1182,8 @@ class KvTabletTest {
         for (KvEntry kvEntry : expectedEntries) {
             expectedMap.put(kvEntry.getKey(), kvEntry);
         }
-        assertThat(kvTablet.getKvPreWriteBuffer().getAllKvEntries()).isEqualTo(expectedEntries);
+        assertThat(kvTablet.getKvPreWriteBuffer().getAllKvEntries())
+                .containsExactlyElementsOf(expectedEntries);
         assertThat(kvTablet.getKvPreWriteBuffer().getKvEntryMap()).isEqualTo(expectedMap);
         assertThat(kvTablet.getKvPreWriteBuffer().getMaxLSN()).isEqualTo(3);
 
@@ -1192,7 +1193,8 @@ class KvTabletTest {
                 .hasMessageContaining(
                         "Out of order batch sequence for writer 100 at offset 8 in table-bucket "
                                 + "TableBucket{tableId=0, bucket=587113} : 3 (incoming batch seq.), 0 (current batch seq.)");
-        assertThat(kvTablet.getKvPreWriteBuffer().getAllKvEntries()).isEqualTo(expectedEntries);
+        assertThat(kvTablet.getKvPreWriteBuffer().getAllKvEntries())
+                .containsExactlyElementsOf(expectedEntries);
         assertThat(kvTablet.getKvPreWriteBuffer().getKvEntryMap()).isEqualTo(expectedMap);
         assertThat(kvTablet.getKvPreWriteBuffer().getMaxLSN()).isEqualTo(3);
     }
