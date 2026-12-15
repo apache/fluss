@@ -264,6 +264,60 @@ public class LookupSenderTest {
     }
 
     @Test
+    void testCloseFromPointCallbackWithIndexLookupInSameBatch() throws Exception {
+        LookupClient client = new LookupClient(new Configuration(), metadataUpdater);
+        CompletableFuture<Void> senderBusy = new CompletableFuture<>();
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        CompletableFuture<LookupRequest> batch = new CompletableFuture<>();
+        CompletableFuture<LookupResponse> response = new CompletableFuture<>();
+        gateway.setLookupHandler(
+                request -> {
+                    if (senderBusy.complete(null)) {
+                        release.join();
+                        return createSuccessResponse(request, bytes("warmup"));
+                    }
+                    batch.complete(request);
+                    return response;
+                });
+        try {
+            client.lookup(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("warmup"), false, null, 0);
+            senderBusy.get(5, TimeUnit.SECONDS);
+            CompletableFuture<Thread> closed =
+                    client.lookup(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("first"), false, null, 0)
+                            .thenApply(
+                                    ignored -> {
+                                        client.close(Duration.ofSeconds(10));
+                                        return Thread.currentThread();
+                                    });
+            CompletableFuture<LookupResult> index =
+                    client.trackIndexLookup(
+                            client.lookup(
+                                            DATA1_TABLE_PATH_PK,
+                                            TABLE_BUCKET,
+                                            bytes("second"),
+                                            false,
+                                            null,
+                                            0)
+                                    .thenApply(value -> new LookupResult(Collections.emptyList())));
+            release.complete(null);
+            LookupRequest request = batch.get(5, TimeUnit.SECONDS);
+            assertThat(request.getBucketsReqAt(0).getKeysCount()).isEqualTo(2);
+            LookupResponse values = createSuccessResponse(request, bytes("value")).join();
+            waitUntil(
+                    () -> response.getNumberOfDependents() > 0,
+                    Duration.ofSeconds(5),
+                    "Sender did not register the response handler");
+            Thread rpc = new Thread(() -> response.complete(values));
+            rpc.start();
+            assertThat(closed.get(5, TimeUnit.SECONDS)).isSameAs(rpc);
+            assertThat(index).isCompletedExceptionally();
+        } finally {
+            release.complete(null);
+            client.close(Duration.ZERO);
+        }
+    }
+
+    @Test
     void testNormalLookupsKeepExistingBatching() throws Exception {
         List<LookupRequest> receivedRequests = Collections.synchronizedList(new ArrayList<>());
         gateway.setLookupHandler(

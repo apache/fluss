@@ -26,6 +26,7 @@ import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.row.BinaryString;
+import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.decode.FixedSchemaDecoder;
 import org.apache.fluss.row.encode.KvKeyLayout;
@@ -42,6 +43,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 
@@ -86,12 +88,14 @@ abstract class AbstractLookuper implements Lookuper {
                         tableInfo.getTableConfig().getKvFormat(), tableInfo.getSchema()));
     }
 
-    static Object[] snapshotLookupKey(InternalRow keyRow, InternalRow.FieldGetter[] getters) {
-        Object[] values = new Object[getters.length];
-        for (int i = 0; i < values.length; i++) {
-            values[i] = copyIfMutable(getters[i].getFieldOrNull(keyRow));
+    static boolean matches(
+            InternalRow row, InternalRow.FieldGetter[] getters, GenericRow expected) {
+        for (int i = 0; i < getters.length; i++) {
+            if (!Objects.deepEquals(getters[i].getFieldOrNull(row), expected.getField(i))) {
+                return false;
+            }
         }
-        return values;
+        return true;
     }
 
     @Nullable

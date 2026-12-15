@@ -64,6 +64,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 import static org.apache.fluss.client.utils.ClientRpcMessageUtils.makeLookupRequest;
@@ -78,6 +79,8 @@ class LookupSender implements Runnable {
     private static final Logger LOG = LoggerFactory.getLogger(LookupSender.class);
 
     private volatile boolean running;
+    private final AtomicBoolean draining = new AtomicBoolean();
+    private final ThreadLocal<Boolean> handlingResponse = new ThreadLocal<>();
 
     /** true when the caller wants to ignore all unsent/inflight messages and force close. */
     private volatile boolean forceClose;
@@ -184,7 +187,7 @@ class LookupSender implements Runnable {
         } else {
             // Before draining, so that the released lookups can be drained in this pass.
             releaseLookupsWaitingForLeader();
-            sendLookups(lookupQueue.drain(), false);
+            sendLookups(lookupQueue.drain(), isDraining());
         }
     }
 
@@ -229,9 +232,10 @@ class LookupSender implements Runnable {
                 lookupsByBucket.entrySet()) {
             TableBucket tb = entry.getKey();
             List<AbstractLookupQuery<?>> bucketLookups = entry.getValue();
-            IndexMetadata index = indexMetadataOf(bucketLookups);
+            IndexMetadata index = indexMetadataOf(bucketLookups.get(0));
             LeaderlessBucket leaderlessBucket = leaderlessBuckets.get(tb);
-            if (leaderlessBucket != null
+            if (!closing
+                    && leaderlessBucket != null
                     && clock.milliseconds() < leaderlessBucket.nextLeaderLookupTimeMs
                     && !hasLeaderOrRetiredIndex(tb, index)) {
                 // Lookups that arrive while the bucket backs off wait for it as well, instead of
@@ -284,7 +288,7 @@ class LookupSender implements Runnable {
                             leaderLookupError.toString());
                     failLookups(bucketLookups, leaderLookupError);
                 } else {
-                    backOffLeaderlessBucket(tb, bucketLookups, leaderLookupError);
+                    backOffLeaderlessBucket(tb, bucketLookups, index, leaderLookupError);
                 }
                 continue;
             }
@@ -319,7 +323,9 @@ class LookupSender implements Runnable {
             Map.Entry<TableBucket, LeaderlessBucket> entry = iterator.next();
             LeaderlessBucket leaderlessBucket = entry.getValue();
             boolean readyToRelease =
-                    hasLeaderOrRetiredIndex(entry.getKey(), leaderlessBucket.indexMetadata);
+                    isDraining()
+                            || hasLeaderOrRetiredIndex(
+                                    entry.getKey(), leaderlessBucket.indexMetadata);
             if (readyToRelease || nowMs >= leaderlessBucket.nextLeaderLookupTimeMs) {
                 if (!reEnqueueWaitingLookups(leaderlessBucket)) {
                     // The queue got closed. The sender closes next and sends what's left.
@@ -333,8 +339,7 @@ class LookupSender implements Runnable {
     }
 
     @Nullable
-    private static IndexMetadata indexMetadataOf(List<? extends AbstractLookupQuery<?>> lookups) {
-        AbstractLookupQuery<?> first = lookups.get(0);
+    private static IndexMetadata indexMetadataOf(AbstractLookupQuery<?> first) {
         return first instanceof PrefixLookupQuery
                 ? ((PrefixLookupQuery) first).indexMetadata()
                 : null;
@@ -407,10 +412,12 @@ class LookupSender implements Runnable {
     }
 
     private void backOffLeaderlessBucket(
-            TableBucket tableBucket, List<AbstractLookupQuery<?>> lookups, Exception exception) {
+            TableBucket tableBucket,
+            List<AbstractLookupQuery<?>> lookups,
+            @Nullable IndexMetadata index,
+            Exception exception) {
         LeaderlessBucket leaderlessBucket =
-                leaderlessBuckets.computeIfAbsent(
-                        tableBucket, k -> new LeaderlessBucket(indexMetadataOf(lookups)));
+                leaderlessBuckets.computeIfAbsent(tableBucket, k -> new LeaderlessBucket(index));
         // Not counted toward max retries: a bucket can be leaderless for a while during a routine
         // rolling restart, and lookups should not fail because of that.
         long retryDelayMs = retryBackoff.backoff(leaderlessBucket.failedLeaderLookups++);
@@ -601,20 +608,24 @@ class LookupSender implements Runnable {
         gateway.lookup(lookupRequest)
                 .thenAccept(
                         lookupResponse -> {
+                            handlingResponse.set(true);
                             try {
                                 handleLookupResponse(
                                         tableId, destination, lookupResponse, lookupsByBatchKey);
                             } finally {
+                                handlingResponse.remove();
                                 maxInFlightReuqestsSemaphore.release();
                             }
                         })
                 .exceptionally(
                         e -> {
+                            handlingResponse.set(true);
                             try {
                                 handleLookupRequestException(
                                         e, destination, lookupsByBatchKey.values());
                                 return null;
                             } finally {
+                                handlingResponse.remove();
                                 maxInFlightReuqestsSemaphore.release();
                             }
                         });
@@ -635,6 +646,7 @@ class LookupSender implements Runnable {
         gateway.prefixLookup(prefixLookupRequest)
                 .thenAccept(
                         prefixLookupResponse -> {
+                            handlingResponse.set(true);
                             try {
                                 handlePrefixLookupResponse(
                                         tableId,
@@ -642,15 +654,18 @@ class LookupSender implements Runnable {
                                         prefixLookupResponse,
                                         lookupsByBucket);
                             } finally {
+                                handlingResponse.remove();
                                 maxInFlightReuqestsSemaphore.release();
                             }
                         })
                 .exceptionally(
                         e -> {
+                            handlingResponse.set(true);
                             try {
                                 handlePrefixLookupException(e, destination, lookupsByBucket);
                                 return null;
                             } finally {
+                                handlingResponse.remove();
                                 maxInFlightReuqestsSemaphore.release();
                             }
                         });
@@ -798,7 +813,7 @@ class LookupSender implements Runnable {
             List<? extends AbstractLookupQuery<?>> lookups,
             String lookupType) {
         ApiException exception = error.exception();
-        IndexMetadata index = indexMetadataOf(lookups);
+        IndexMetadata index = indexMetadataOf(lookups.get(0));
         boolean invalidRoute =
                 exception instanceof InvalidMetadataException
                         || exception instanceof InvalidBucketRoutingException;
@@ -879,6 +894,19 @@ class LookupSender implements Runnable {
                     failed,
                     error.formatErrMsg());
         }
+    }
+
+    // Stop indefinite leader backoff while keeping the queue open for accepted second hops.
+    boolean beginDraining() {
+        return draining.compareAndSet(false, true);
+    }
+
+    boolean isDraining() {
+        return draining.get();
+    }
+
+    boolean isHandlingResponse() {
+        return handlingResponse.get() != null;
     }
 
     void forceClose() {

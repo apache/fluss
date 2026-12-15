@@ -422,6 +422,9 @@ public class MetadataUtils {
         }
 
         private void mergeIndexes(Cluster originCluster) {
+            if (originCluster.getIndexMetadataById().isEmpty()) {
+                return;
+            }
             Set<Long> replaced = new HashSet<>(tablePathToTableId.values());
             for (TablePath tablePath : tablePathToTableId.keySet()) {
                 originCluster.getTableId(tablePath).ifPresent(replaced::add);
@@ -451,6 +454,9 @@ public class MetadataUtils {
                 PbTableMetadata tableMetadata,
                 TablePath tablePath,
                 @Nullable Cluster originCluster) {
+            if (tableMetadata.getIndexMetadatasCount() == 0) {
+                return;
+            }
             Set<String> names = new HashSet<>();
             for (PbIndexMetadata index : tableMetadata.getIndexMetadatasList()) {
                 if (index.hasDeleted() && index.isDeleted()) {

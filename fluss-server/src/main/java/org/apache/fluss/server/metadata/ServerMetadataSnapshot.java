@@ -123,14 +123,20 @@ public class ServerMetadataSnapshot {
             Map<Long, Long> bucketCountEpochByTableId,
             Map<Long, PartitionTombstone> partitionTombstones,
             Map<Long, IndexMetadataEntry> indexes) {
-        this.indexes = Collections.unmodifiableMap(indexes);
-        this.indexesByMainTableId = new HashMap<>();
-        indexes.forEach(
-                (id, entry) ->
-                        indexesByMainTableId
-                                .computeIfAbsent(entry.getMainTableId(), ignored -> new HashMap<>())
-                                .put(id, entry));
-        indexesByMainTableId.replaceAll((id, entries) -> Collections.unmodifiableMap(entries));
+        if (indexes.isEmpty()) {
+            this.indexes = Collections.emptyMap();
+            this.indexesByMainTableId = Collections.emptyMap();
+        } else {
+            this.indexes = Collections.unmodifiableMap(indexes);
+            this.indexesByMainTableId = new HashMap<>();
+            indexes.forEach(
+                    (id, entry) ->
+                            indexesByMainTableId
+                                    .computeIfAbsent(
+                                            entry.getMainTableId(), ignored -> new HashMap<>())
+                                    .put(id, entry));
+            indexesByMainTableId.replaceAll((id, entries) -> Collections.unmodifiableMap(entries));
+        }
         this.partitionTombstones = Collections.unmodifiableMap(partitionTombstones);
         this.coordinatorServer = coordinatorServer;
         this.aliveTabletServers = Collections.unmodifiableMap(aliveTabletServers);

@@ -26,6 +26,7 @@ import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.CompactedKeyEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
@@ -39,7 +40,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 
@@ -236,27 +236,21 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
             return result;
         }
         // copied: the caller may reuse the row's buffers before the lookup completes
-        Object[] expected = snapshotLookupKey(prefixKey, clientFilterKeyGetters);
+        GenericRow expected = new GenericRow(clientFilterKeyGetters.length);
+        for (int i = 0; i < clientFilterKeyGetters.length; i++) {
+            expected.setField(
+                    i, copyIfMutable(clientFilterKeyGetters[i].getFieldOrNull(prefixKey)));
+        }
         return result.thenApply(
                 lookupResult -> {
                     List<InternalRow> rows = new ArrayList<>();
                     for (InternalRow row : lookupResult.getRowList()) {
-                        if (matches(row, expected)) {
+                        if (matches(row, clientFilterResultGetters, expected)) {
                             rows.add(row);
                         }
                     }
                     return new LookupResult(rows);
                 });
-    }
-
-    private boolean matches(InternalRow row, Object[] expected) {
-        for (int i = 0; i < expected.length; i++) {
-            if (!Objects.deepEquals(
-                    clientFilterResultGetters[i].getFieldOrNull(row), expected[i])) {
-                return false;
-            }
-        }
-        return true;
     }
 
     private CompletableFuture<LookupResult> lookupPrefix(InternalRow prefixKey) {

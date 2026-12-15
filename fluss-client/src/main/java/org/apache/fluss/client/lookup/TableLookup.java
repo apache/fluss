@@ -154,7 +154,8 @@ public class TableLookup implements Lookup {
             }
             List<String> prefixKeys =
                     PrefixKeyLookuper.tryResolvePrefixKeys(tableInfo, lookupColumnNames);
-            Schema.Index index = prefixKeys == null ? findCoveringIndex(lookupColumnNames) : null;
+            Schema.Index index =
+                    prefixKeys == null ? findMatchingSecondaryIndex(lookupColumnNames) : null;
             if (index != null) {
                 if (insertIfNotExists) {
                     throw new IllegalArgumentException(
@@ -175,7 +176,7 @@ public class TableLookup implements Lookup {
                                 lookupClient,
                                 false,
                                 false);
-                return SecondaryIndexLookuper.create(
+                return new SecondaryIndexLookuper(
                         tableInfo, index, lookupColumnNames, metadata, pointLookup, lookupClient);
             }
             if (prefixKeys == null) {
@@ -197,12 +198,12 @@ public class TableLookup implements Lookup {
     }
 
     @Nullable
-    private Schema.Index findCoveringIndex(List<String> columns) {
+    private Schema.Index findMatchingSecondaryIndex(List<String> columns) {
         Set<String> requested = new HashSet<>(columns);
         if (requested.size() != columns.size()) {
             return null;
         }
-        Schema.Index async = null;
+        Schema.Index asyncIndex = null;
         for (Schema.Index index : tableInfo.getSchema().getIndexes()) {
             if (index.getIndexType() == IndexType.SECONDARY
                     && index.getColumnNames().size() == requested.size()
@@ -210,12 +211,12 @@ public class TableLookup implements Lookup {
                 if (index.getVisibility() == IndexVisibility.SYNC) {
                     return index;
                 }
-                if (async == null) {
-                    async = index;
+                if (asyncIndex == null) {
+                    asyncIndex = index;
                 }
             }
         }
-        return async;
+        return asyncIndex;
     }
 
     private boolean lookupKeysArePrimaryKeys() {

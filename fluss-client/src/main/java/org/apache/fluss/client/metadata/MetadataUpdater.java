@@ -280,7 +280,10 @@ public class MetadataUpdater {
         checkNotNull(indexName, "indexName must not be null");
         checkArgument(!indexName.isEmpty(), "indexName must not be empty");
         Cluster snapshot = cluster.get();
-        Optional<IndexMetadata> cached = findIndex(snapshot, mainTablePath, mainTableId, indexName);
+        Optional<IndexMetadata> cached =
+                snapshot.getTableId(mainTablePath)
+                        .filter(id -> id == mainTableId)
+                        .flatMap(id -> snapshot.getIndexMetadata(id, indexName));
         if (cached.isPresent()) {
             return cached.get();
         }
@@ -399,19 +402,14 @@ public class MetadataUpdater {
         return leader;
     }
 
-    private static Optional<IndexMetadata> findIndex(
-            Cluster snapshot, TablePath mainTablePath, long mainTableId, String indexName) {
-        return snapshot.getTableId(mainTablePath)
-                .filter(id -> id == mainTableId)
-                .flatMap(id -> snapshot.getIndexMetadata(id, indexName));
-    }
-
     private static IndexMetadata requireIndex(
             Cluster snapshot, TablePath mainTablePath, long mainTableId, String indexName) {
-        if (snapshot.getTableId(mainTablePath).filter(id -> id < mainTableId).isPresent()) {
+        Optional<Long> tableId = snapshot.getTableId(mainTablePath);
+        if (tableId.isPresent() && tableId.get() < mainTableId) {
             throw new StaleMetadataException("Received older table metadata for " + mainTablePath);
         }
-        return findIndex(snapshot, mainTablePath, mainTableId, indexName)
+        return tableId.filter(id -> id == mainTableId)
+                .flatMap(id -> snapshot.getIndexMetadata(id, indexName))
                 .orElseThrow(
                         () ->
                                 new TableNotExistException(

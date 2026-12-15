@@ -35,6 +35,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -60,21 +61,18 @@ public abstract class ZkBasedMetadataProvider implements MetadataProvider {
     public List<TableMetadata> getTablesMetadataFromZK(Collection<TablePath> tablePaths) {
         try {
             Map<TablePath, TableInfo> path2Info = metadataManager.getTables(tablePaths);
+            Set<Long> tableIdsToFetch = new HashSet<>();
+            Map<TablePath, Schema> indexedSchemas = new HashMap<>();
             for (TablePath path : tablePaths) {
-                if (!path2Info.containsKey(path)) {
+                TableInfo info = path2Info.get(path);
+                if (info == null) {
                     throw new TableNotExistException("Table '" + path + "' does not exist.");
                 }
+                tableIdsToFetch.add(info.getTableId());
+                if (!info.getSchema().getIndexes().isEmpty()) {
+                    indexedSchemas.put(path, info.getSchema());
+                }
             }
-            Set<Long> tableIdsToFetch =
-                    path2Info.values().stream()
-                            .map(TableInfo::getTableId)
-                            .collect(Collectors.toSet());
-            Map<TablePath, Schema> indexedSchemas =
-                    path2Info.values().stream()
-                            .filter(info -> !info.getSchema().getIndexes().isEmpty())
-                            .collect(
-                                    Collectors.toMap(
-                                            TableInfo::getTablePath, TableInfo::getSchema));
             Map<TablePath, Map<String, IndexRegistration>> registrations =
                     indexedSchemas.isEmpty()
                             ? Collections.emptyMap()

@@ -637,19 +637,26 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                     }
                     bucketMetadataMapForTables.put(
                             tableId, Collections.unmodifiableMap(tableBucketMetadata));
-                    for (Map.Entry<Long, ServerMetadataSnapshot.IndexMetadataEntry> cached :
-                            cachedIndexes.entrySet()) {
-                        long id = cached.getKey();
-                        String name = cached.getValue().getIndexName();
-                        if (tableMetadata.getIndexMetadataList().stream()
-                                .noneMatch(
-                                        index ->
-                                                index.getIndexTableId() == id
-                                                        || (index.getIndexTableId() < id
-                                                                && name != null
-                                                                && name.equals(
-                                                                        index.getIndexName())))) {
-                            retireIndex(id, indexes, bucketMetadataMapForTables);
+                    if (!cachedIndexes.isEmpty()) {
+                        Set<Long> receivedIds = new HashSet<>();
+                        Map<String, Long> oldestByName = new HashMap<>();
+                        for (TableMetadata.IndexMetadata index :
+                                tableMetadata.getIndexMetadataList()) {
+                            receivedIds.add(index.getIndexTableId());
+                            oldestByName.merge(
+                                    index.getIndexName(), index.getIndexTableId(), Math::min);
+                        }
+                        for (Map.Entry<Long, ServerMetadataSnapshot.IndexMetadataEntry> cached :
+                                cachedIndexes.entrySet()) {
+                            long id = cached.getKey();
+                            String name = cached.getValue().getIndexName();
+                            // A stale refill must not retire a newer generation with the same name.
+                            if (!receivedIds.contains(id)
+                                    && (name == null
+                                            || oldestByName.getOrDefault(name, Long.MAX_VALUE)
+                                                    >= id)) {
+                                retireIndex(id, indexes, bucketMetadataMapForTables);
+                            }
                         }
                     }
                     applyIndexMetadataUpdates(tableMetadata, indexes, bucketMetadataMapForTables);
@@ -820,7 +827,7 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
             }
             ServerMetadataSnapshot.IndexMetadataEntry previous = indexes.get(indexId);
             String name = indexMetadata.getIndexName();
-            if (name != null) {
+            if (name != null && (previous == null || !name.equals(previous.getIndexName()))) {
                 Long existingId = null;
                 for (Map.Entry<Long, ServerMetadataSnapshot.IndexMetadataEntry> entry :
                         indexes.entrySet()) {

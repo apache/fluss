@@ -70,13 +70,17 @@ class LookupQueue {
         this.closed = false;
     }
 
+    boolean isDrainingThread() {
+        return Thread.currentThread() == drainingThread;
+    }
+
     void appendLookup(AbstractLookupQuery<?> lookup) {
         if (closed) {
             throw new IllegalStateException(
                     "Can not append lookup operation since the LookupQueue is closed.");
         }
 
-        if (Thread.currentThread() == drainingThread) {
+        if (isDrainingThread()) {
             // A completion callback on the sender thread, e.g. a lookuper rerouting a lookup of a
             // dropped partition, must not wait for space in the queue, as only this thread drains
             // it.

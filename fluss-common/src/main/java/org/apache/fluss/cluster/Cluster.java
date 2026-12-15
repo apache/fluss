@@ -270,9 +270,8 @@ public final class Cluster {
 
     /** Removes the identity and routes of the given physical index table. */
     public Cluster removeIndexMetadata(long indexTableId) {
-        if (!indexMetadataById.containsKey(indexTableId)
-                && !availableIndexLocationsById.containsKey(indexTableId)) {
-            return this;
+        if (!indexMetadataById.containsKey(indexTableId)) {
+            return invalidateIndexRoutes(indexTableId);
         }
         Map<Long, IndexMetadata> indexes = new HashMap<>(indexMetadataById);
         Map<Long, List<BucketLocation>> routes = new HashMap<>(availableIndexLocationsById);
