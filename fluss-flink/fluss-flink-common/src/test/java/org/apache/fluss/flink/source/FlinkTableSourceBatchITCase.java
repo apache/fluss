@@ -573,6 +573,35 @@ abstract class FlinkTableSourceBatchITCase extends FlinkTestBase {
     }
 
     @Test
+    void testCountRespectsLogScanTimestamps() throws Exception {
+        String tableName = prepareLogTable();
+        String count = "SELECT COUNT(*) FROM " + tableName;
+        // All five records were committed after this timestamp.
+        String before =
+                count
+                        + " /*+ OPTIONS('scan.bounded.mode' = 'timestamp', 'scan.bounded.timestamp' = '1000') */";
+        String after =
+                count
+                        + " /*+ OPTIONS('scan.startup.mode' = 'timestamp', 'scan.startup.timestamp' = '1000') */";
+
+        assertThat(collectRowsUntilEndWithTimeout(tEnv.executeSql(before).collect()))
+                .containsExactly("+I[0]");
+        assertThat(collectRowsUntilEndWithTimeout(tEnv.executeSql(after).collect()))
+                .containsExactly("+I[5]");
+    }
+
+    @Test
+    void testLimitRespectsLatestLogScanStart() throws Exception {
+        String tableName = prepareLogTable();
+        String query =
+                "SELECT * FROM "
+                        + tableName
+                        + " /*+ OPTIONS('scan.startup.mode' = 'latest') */ LIMIT 1";
+
+        assertThat(collectRowsUntilEndWithTimeout(tEnv.executeSql(query).collect())).isEmpty();
+    }
+
+    @Test
     void testLimitLogTableScanWithComplexTypes() throws Exception {
         String tableName = prepareLogTableWithComplexTypes();
 

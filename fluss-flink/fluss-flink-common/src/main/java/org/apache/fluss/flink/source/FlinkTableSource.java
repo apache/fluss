@@ -24,6 +24,8 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.flink.FlinkConnectorOptions;
+import org.apache.fluss.flink.FlinkConnectorOptions.ScanBoundedMode;
+import org.apache.fluss.flink.FlinkConnectorOptions.ScanStartupMode;
 import org.apache.fluss.flink.adapter.SupportsExpressionPushDownAdapter;
 import org.apache.fluss.flink.adapter.SupportsLookupCustomShuffleAdapter;
 import org.apache.fluss.flink.row.FlinkAsFlussRow;
@@ -356,8 +358,9 @@ public class FlinkTableSource
 
     @Override
     public ScanRuntimeProvider getScanRuntimeProvider(ScanContext scanContext) {
-        // BatchScanner cannot extract Variant fields. Flink still enforces LIMIT after the scan.
-        boolean pushDownLimit = limit > 0 && variantProjections == null;
+        // BatchScanner cannot extract Variant fields.
+        // Flink still enforces LIMIT after the scan when pushdown is unavailable.
+        boolean pushDownLimit = limit > 0 && canPushDownCountOrLimit();
         if (singleRowFilter != null || pushDownLimit || selectRowCount) {
             Collection<RowData> results;
             if (singleRowFilter != null) {
@@ -941,14 +944,32 @@ public class FlinkTableSource
         this.limit = limit;
     }
 
+    private boolean canPushDownCountOrLimit() {
+        // Table statistics and BatchScanner ignore scan offsets and cannot project Variant fields.
+        if (streaming || variantProjections != null) {
+            return false;
+        }
+        ScanStartupMode start = startupOptions.startupMode;
+        ScanBoundedMode stop = boundedOptions.getBoundedMode();
+        // A Fluss-only batch scanner cannot see partitions retained only in the lake.
+        if (lakeUnionReadEnabled && start == ScanStartupMode.FULL) {
+            return false;
+        }
+        if (hasPrimaryKey()) {
+            return start == ScanStartupMode.FULL && stop == ScanBoundedMode.UNBOUNDED;
+        }
+        // For log tables both FULL and EARLIEST start at the first retained offset.
+        return (start == ScanStartupMode.FULL || start == ScanStartupMode.EARLIEST)
+                && (stop == ScanBoundedMode.UNBOUNDED || stop == ScanBoundedMode.LATEST_OFFSET);
+    }
+
     @Override
     public boolean applyAggregates(
             List<int[]> groupingSets,
             List<AggregateExpression> aggregateExpressions,
             DataType dataType) {
         // Only supports global count when an exact row count is available.
-        if (streaming
-                || variantProjections != null
+        if (!canPushDownCountOrLimit()
                 || aggregateExpressions.size() != 1
                 || groupingSets.size() > 1
                 || (groupingSets.size() == 1 && groupingSets.get(0).length > 0)
