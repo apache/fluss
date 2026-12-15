@@ -61,6 +61,7 @@ import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.rpc.util.PredicateMessageUtils;
 import org.apache.fluss.server.SequenceIDCounter;
+import org.apache.fluss.server.TabletManagerBase;
 import org.apache.fluss.server.TabletManagerBase.TabletType;
 import org.apache.fluss.server.coordinator.CoordinatorContext;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
@@ -622,7 +623,8 @@ public final class Replica {
                                 throw new LeaderNotAvailableException(
                                         "Missing index registrations for " + tableBucket);
                             }
-                            // Resolve recovery metadata before changing role state or dropping KV.
+                            // Select the recovery snapshot before changing role state or dropping
+                            // KV.
                             KvRecovery recovery =
                                     activate && isKvTable() ? prepareKvRecovery() : null;
 
@@ -1012,6 +1014,35 @@ public final class Replica {
         }
     }
 
+    private TableInfo loadRecoveryTableInfo() throws Exception {
+        ZooKeeperClient client = snapshotContext.getZooKeeperClient();
+        TableInfo owner = TabletManagerBase.getTableInfo(client, getTablePath());
+        if (owner.getTableId() == tableBucket.getTableId()) {
+            return owner;
+        }
+        checkState(tableInfo.isIndexTable(), "Stale table for %s", tableBucket);
+        IndexTableInfo index = (IndexTableInfo) tableInfo;
+        String name = index.getIndexName();
+        checkState(owner.getTableId() == index.getMainTableId(), "Stale owner for %s", tableBucket);
+        IndexTableInfo current =
+                client.getIndexRegistration(getTablePath(), name)
+                        .flatMap(registration -> registration.toIndexTableInfo(owner, name))
+                        .orElseThrow(
+                                () ->
+                                        new IllegalStateException(
+                                                "Missing or stale registration for "
+                                                        + name
+                                                        + " of "
+                                                        + getTablePath()));
+        checkState(
+                current.getTableId() == tableBucket.getTableId()
+                        && current.getSchema().equals(index.getSchema()),
+                "Stale index %s for %s",
+                name,
+                tableBucket);
+        return current;
+    }
+
     /**
      * Initializes the KV tablet from the available snapshot and WAL.
      *
@@ -1019,60 +1050,40 @@ public final class Replica {
      */
     private long initKvTablet(KvRecovery recovery) {
         checkNotNull(kvManager);
-        TableInfo recoveryTableInfo = tableInfo;
-        TableConfig tableConfig = recoveryTableInfo.getTableConfig();
-        KvValueTagSpec valueTagSpec = null;
-        if (recoveryTableInfo instanceof IndexTableInfo
-                && KvValueLayout.fromTableConfig(tableConfig).hasValueTag()) {
-            IndexTableInfo index = (IndexTableInfo) recoveryTableInfo;
-            valueTagSpec =
-                    KvValueTagSpec.forPartitionedIndex(
-                            index,
-                            () -> metadataCache.getPartitionTombstone(index.getMainTableId()));
-        }
         long startTime = clock.milliseconds();
         LOG.info("Start to init kv tablet for {} of table {}.", tableBucket, physicalPath);
-
-        // todo: we may need to handle the following cases:
-        // case1: no kv files in local, restore from remote snapshot; and apply
-        // the log;
-        // case2: kv files in local
-        //       - if no remote snapshot, restore from local and apply the log known to the local
-        // files.
-        //       - have snapshot, if the known offset to the local files is much less than(maybe
-        // some value configured)
-        //         the remote snapshot; restore from remote snapshot;
-
-        // currently for simplicity, we'll always download the snapshot files and restore from
-        // the snapshots as kv files won't exist in our current implementation for
-        // when replica become follower, we'll always delete the kv files.
-
-        // get the offset from which, we should restore from. default is 0
         long restoreStartOffset = isHistoricalPartition() ? historicalRecoveryStartOffset() : 0;
-        // Lake is the durable base for local historical KV state. Historical replicas therefore
-        // never restore a normal KV snapshot, even if one exists from older code.
-        Optional<CompletedSnapshot> optCompletedSnapshot = recovery.snapshot;
         try {
+            File tabletDir =
+                    kvManager.createTabletDir(logTablet.getDataDir(), physicalPath, tableBucket);
+            if (recovery.snapshot.isPresent()) {
+                downloadKvSnapshots(recovery.snapshot.get(), tabletDir.toPath());
+            }
+
+            // A registration may have changed during the download or since the previous attempt.
+            TableInfo recoveryTableInfo = loadRecoveryTableInfo();
+            TableConfig tableConfig = recoveryTableInfo.getTableConfig();
+            KvValueTagSpec valueTagSpec = null;
+            if (recoveryTableInfo instanceof IndexTableInfo
+                    && KvValueLayout.fromTableConfig(tableConfig).hasValueTag()) {
+                IndexTableInfo index = (IndexTableInfo) recoveryTableInfo;
+                valueTagSpec =
+                        KvValueTagSpec.forPartitionedIndex(
+                                index,
+                                () -> metadataCache.getPartitionTombstone(index.getMainTableId()));
+            }
+
             Long rowCount;
             AutoIncIDRange autoIncIDRange;
-            if (optCompletedSnapshot.isPresent()) {
-                LOG.info(
-                        "Use snapshot {} to restore kv tablet for {} of table {}.",
-                        optCompletedSnapshot.get(),
-                        tableBucket,
-                        physicalPath);
-                CompletedSnapshot completedSnapshot = optCompletedSnapshot.get();
-                // always create a new dir for the kv tablet
-                File tabletDir =
-                        kvManager.createTabletDir(
-                                logTablet.getDataDir(), physicalPath, tableBucket);
-                // down the snapshot to target tablet dir
-                downloadKvSnapshots(completedSnapshot, tabletDir.toPath());
-
-                // as we have downloaded kv files into the tablet dir, now, we can load it
+            if (recovery.snapshot.isPresent()) {
+                CompletedSnapshot completedSnapshot = recovery.snapshot.get();
                 kvTablet =
                         kvManager.loadKv(
-                                tabletDir, schemaGetter, this::onKvFlushComplete, valueTagSpec);
+                                tabletDir,
+                                recoveryTableInfo,
+                                schemaGetter,
+                                this::onKvFlushComplete,
+                                valueTagSpec);
 
                 checkNotNull(kvTablet, "kv tablet should not be null.");
                 restoreStartOffset = completedSnapshot.getLogOffset();
@@ -1089,11 +1100,6 @@ public final class Replica {
                         tableBucket,
                         physicalPath);
 
-                // Rebuild state in a fresh directory, as with snapshot recovery.
-                // Recovery retries can reuse the tablet opened by the first attempt.
-                if (kvTablet == null) {
-                    kvManager.createTabletDir(logTablet.getDataDir(), physicalPath, tableBucket);
-                }
                 kvTablet =
                         kvManager.getOrCreateKv(
                                 physicalPath,
@@ -1123,7 +1129,7 @@ public final class Replica {
                 checkNotNull(kvTablet, "kv tablet should not be null.")
                         .advanceHistoricalCleanupOffset(restoreStartOffset);
             }
-            recoverKvTablet(restoreStartOffset, rowCount, autoIncIDRange);
+            recoverKvTablet(recoveryTableInfo, restoreStartOffset, rowCount, autoIncIDRange);
         } catch (Exception e) {
             throw new KvStorageException(
                     String.format(
@@ -1245,19 +1251,13 @@ public final class Replica {
     }
 
     private void recoverKvTablet(
+            TableInfo recoveryTableInfo,
             long startRecoverLogOffset,
             @Nullable Long rowCount,
             @Nullable AutoIncIDRange autoIncIDRange) {
-        TableConfig tableConfig = getTableConfig();
         long start = clock.milliseconds();
         checkNotNull(kvTablet, "kv tablet should not be null.");
         try {
-            KvRecoverHelper.KvRecoverContext recoverContext =
-                    new KvRecoverHelper.KvRecoverContext(
-                            getTablePath(),
-                            snapshotContext.getZooKeeperClient(),
-                            snapshotContext.maxFetchLogSizeInRecoverKv());
-
             // Temp directory is created lazily on first fetch().
             RemoteLogFetcher remoteLogFetcher =
                     new RemoteLogFetcher(
@@ -1275,8 +1275,8 @@ public final class Replica {
                                 startRecoverLogOffset,
                                 rowCount,
                                 autoIncIDRange,
-                                recoverContext,
-                                tableConfig,
+                                snapshotContext.maxFetchLogSizeInRecoverKv(),
+                                recoveryTableInfo,
                                 schemaGetter,
                                 remoteLogFetcher,
                                 isHistoricalPartition());

@@ -156,7 +156,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.tuple;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 /** Test for {@link Replica}. */
 final class ReplicaTest extends ReplicaTestBase {
@@ -1285,9 +1287,15 @@ final class ReplicaTest extends ReplicaTestBase {
                         snapshot.getAutoIncIDRanges());
         makeKvReplicaAsFollower(producer, 1);
         producer.truncateFullyAndStartAt(0L);
+        ZooKeeperClient recoveryClient = spy(zkClient);
         AtomicBoolean failDownload = new AtomicBoolean(true);
         TestSnapshotContext context =
                 new TestSnapshotContext(snapshotDir.getPath()) {
+                    @Override
+                    public ZooKeeperClient getZooKeeperClient() {
+                        return recoveryClient;
+                    }
+
                     @Override
                     public FunctionWithException<TableBucket, CompletedSnapshot, Exception>
                             getLatestCompletedSnapshotProvider() {
@@ -1315,8 +1323,10 @@ final class ReplicaTest extends ReplicaTestBase {
         assertThat(replica.isLeader()).isFalse();
         assertThat(replica.getLocalLogEndOffset()).isZero();
         assertThat(replica.getLogHighWatermark()).isZero();
+        verify(recoveryClient, never()).getTable(DATA1_TABLE_PATH_PK);
         failDownload.set(false);
         makeKvReplicaAsLeader(replica, 3);
+        verify(recoveryClient).getTable(DATA1_TABLE_PATH_PK);
         assertThat(replica.getLocalLogEndOffset()).isEqualTo(10_017L);
         assertThat(replica.getLogHighWatermark()).isEqualTo(10_017L);
         assertThat(replica.getLeaderEndOffsetSnapshot()).isEqualTo(10_017L);

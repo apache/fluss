@@ -336,7 +336,9 @@ final class KvManagerTest {
         kvManager.shutdown();
         conf.set(ConfigOptions.KV_USE_PREFIX_BLOOM_FILTER, enabledOnRecovery);
         kvManager = createKvManager();
-        KvTablet recovered = kvManager.loadKv(tabletDir, getter, null, null);
+        KvTablet recovered =
+                kvManager.loadKv(
+                        tabletDir, KvManager.getTableInfo(zkClient, path), getter, null, null);
         assertPrefixBloomOptions(tabletDir, enabledOnRecovery && supportsPrefixBloom);
         assertStoredKeysReadable(recovered.getRocksDBKv(), keys, prefix, prefixMatches);
     }
@@ -788,6 +790,7 @@ final class KvManagerTest {
         KvTablet loadedKv =
                 kvManager.loadKv(
                         secondKvDir,
+                        KvManager.getTableInfo(zkClient, tablePath2),
                         new TestingSchemaGetter(new SchemaInfo(DATA1_SCHEMA_PK, schemaId)),
                         null,
                         null);

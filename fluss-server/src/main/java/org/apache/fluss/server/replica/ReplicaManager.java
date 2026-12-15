@@ -128,7 +128,6 @@ import org.apache.fluss.server.storage.DiskUsageMonitor;
 import org.apache.fluss.server.storage.LocalDiskManager;
 import org.apache.fluss.server.utils.FatalErrorHandler;
 import org.apache.fluss.server.zk.ZooKeeperClient;
-import org.apache.fluss.server.zk.data.IndexRegistration;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
@@ -139,7 +138,6 @@ import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.concurrent.FutureUtils;
 import org.apache.fluss.utils.concurrent.Scheduler;
-import org.apache.fluss.utils.types.Tuple2;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -176,7 +174,6 @@ import java.util.stream.Stream;
 
 import static org.apache.fluss.config.ConfigOptions.KV_FORMAT_VERSION_2;
 import static org.apache.fluss.server.TabletManagerBase.getPartitionRegistration;
-import static org.apache.fluss.server.TabletManagerBase.getTableInfo;
 import static org.apache.fluss.utils.ExceptionUtils.firstOrSuppressed;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
@@ -634,6 +631,7 @@ public class ReplicaManager implements ServerReconfigurable {
                     List<NotifyLeaderAndIsrData> replicasToBeFollower = new ArrayList<>();
                     Map<File, ReplicaWatermarkCheckpoints.Reader> watermarkReaders =
                             new HashMap<>();
+                    ReplicaTableInfoLoader creationTables = new ReplicaTableInfoLoader(zkClient);
                     for (NotifyLeaderAndIsrData data : notifyLeaderAndIsrDataList) {
                         LOG.info(
                                 "Try to become leaderAndFollower for {} with isr {}, replicas: {}",
@@ -643,7 +641,8 @@ public class ReplicaManager implements ServerReconfigurable {
                         TableBucket tb = data.getTableBucket();
                         try {
                             boolean becomeLeader =
-                                    validateAndGetIsBecomeLeader(data, watermarkReaders);
+                                    validateAndGetIsBecomeLeader(
+                                            data, watermarkReaders, creationTables);
                             if (becomeLeader) {
                                 replicasToBeLeader.add(data);
                             } else {
@@ -1586,8 +1585,7 @@ public class ReplicaManager implements ServerReconfigurable {
                         .map(NotifyLeaderAndIsrData::getTableBucket)
                         .collect(Collectors.toSet()));
 
-        Map<Tuple2<Long, Integer>, Map<String, IndexTableInfo>> indexTablesBySchema =
-                new HashMap<>();
+        ReplicaTableInfoLoader activationTables = new ReplicaTableInfoLoader(zkClient);
         for (NotifyLeaderAndIsrData data : replicasToBeLeader) {
             TableBucket tb = data.getTableBucket();
             try {
@@ -1616,17 +1614,12 @@ public class ReplicaManager implements ServerReconfigurable {
                                     + " is not yet visible for "
                                     + tb);
                 }
-                Map<String, IndexTableInfo> indexTables = Collections.emptyMap();
+                Map<String, IndexTableInfo> indexes = Collections.emptyMap();
                 if (replica.hasIndexes()
                         && replica.requiresLeaderActivation(data.getLeaderEpoch())) {
-                    TableInfo table = replica.getTableInfo();
-                    indexTables =
-                            indexTablesBySchema.computeIfAbsent(
-                                    Tuple2.of(table.getTableId(), table.getSchemaId()),
-                                    ignored -> resolveIndexTables(table));
+                    indexes = activationTables.loadSourceIndexes(replica.getTableInfo());
                 }
-                replica.makeLeader(data, indexTables);
-
+                replica.makeLeader(data, indexes);
                 // start the remote log tiering tasks for leaders
                 remoteLogManager.startLogTiering(replica);
                 result.put(tb, new NotifyLeaderAndIsrResultForBucket(tb));
@@ -1635,32 +1628,6 @@ public class ReplicaManager implements ServerReconfigurable {
                 result.put(
                         tb, new NotifyLeaderAndIsrResultForBucket(tb, ApiError.fromThrowable(e)));
             }
-        }
-    }
-
-    private Map<String, IndexTableInfo> resolveIndexTables(TableInfo table) {
-        try {
-            Map<String, IndexRegistration> registrations =
-                    zkClient.getIndexRegistrations(table.getTablePath(), table.getSchema());
-            Map<String, IndexTableInfo> indexes = new HashMap<>();
-            for (Schema.Index index : table.getSchema().getIndexes()) {
-                String name = index.getIndexName();
-                IndexRegistration registration = registrations.get(name);
-                checkState(registration != null, "Missing registration for index %s", name);
-                Optional<IndexTableInfo> info = registration.toIndexTableInfo(table, name);
-                checkState(info.isPresent(), "Stale registration for index %s", name);
-                indexes.put(name, info.get());
-            }
-            return indexes;
-        } catch (Exception e) {
-            // Share failures across this batch too. Each replica must still fence its old leader.
-            LOG.error(
-                    "Failed to resolve indexes for {} (table {}, schema {})",
-                    table.getTablePath(),
-                    table.getTableId(),
-                    table.getSchemaId(),
-                    e);
-            return Collections.emptyMap();
         }
     }
 
@@ -2440,10 +2407,11 @@ public class ReplicaManager implements ServerReconfigurable {
      */
     private boolean validateAndGetIsBecomeLeader(
             NotifyLeaderAndIsrData data,
-            Map<File, ReplicaWatermarkCheckpoints.Reader> watermarkReaders) {
+            Map<File, ReplicaWatermarkCheckpoints.Reader> watermarkReaders,
+            ReplicaTableInfoLoader creationTables) {
         TableBucket tb = data.getTableBucket();
         Replica replica =
-                maybeCreateReplica(data, watermarkReaders)
+                maybeCreateReplica(data, watermarkReaders, creationTables)
                         .orElseThrow(
                                 () ->
                                         new StorageException(
@@ -2714,12 +2682,13 @@ public class ReplicaManager implements ServerReconfigurable {
 
     /** Loads a single replica outside an assignment batch. */
     protected Optional<Replica> maybeCreateReplica(NotifyLeaderAndIsrData data) {
-        return maybeCreateReplica(data, new HashMap<>());
+        return maybeCreateReplica(data, new HashMap<>(), new ReplicaTableInfoLoader(zkClient));
     }
 
     private Optional<Replica> maybeCreateReplica(
             NotifyLeaderAndIsrData data,
-            Map<File, ReplicaWatermarkCheckpoints.Reader> watermarkReaders) {
+            Map<File, ReplicaWatermarkCheckpoints.Reader> watermarkReaders,
+            ReplicaTableInfoLoader creationTables) {
         Optional<Replica> replicaOpt = Optional.empty();
         try {
             TableBucket tb = data.getTableBucket();
@@ -2728,7 +2697,7 @@ public class ReplicaManager implements ServerReconfigurable {
                 PhysicalTablePath physicalTablePath = data.getPhysicalTablePath();
                 TablePath tablePath = physicalTablePath.getTablePath();
 
-                TableInfo tableInfo = getTableInfo(zkClient, tablePath, tb.getTableId());
+                TableInfo tableInfo = creationTables.loadPhysicalTable(tablePath, tb.getTableId());
 
                 String remoteDataDir = getRemoteDataDir(tb, physicalTablePath, tableInfo);
 

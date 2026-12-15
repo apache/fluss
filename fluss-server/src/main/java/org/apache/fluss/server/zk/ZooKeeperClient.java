@@ -887,6 +887,12 @@ public class ZooKeeperClient implements AutoCloseable {
                 indexes);
     }
 
+    /** Reads one registration when the physical index name is already known. */
+    public Optional<IndexRegistration> getIndexRegistration(TablePath path, String name)
+            throws Exception {
+        return getOrEmpty(ZkData.IndexZNode.path(path, name)).map(ZkData.IndexZNode::decode);
+    }
+
     /** Reads existing registrations for the indexes declared in the schema. */
     public Map<String, IndexRegistration> getIndexRegistrations(TablePath tablePath, Schema schema)
             throws Exception {

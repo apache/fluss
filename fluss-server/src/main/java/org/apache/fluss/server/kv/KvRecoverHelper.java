@@ -23,7 +23,6 @@ import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableInfo;
-import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.BinaryValue;
 import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.record.LogRecord;
@@ -44,7 +43,6 @@ import org.apache.fluss.server.kv.historical.HistoricalKvKeyEncoder;
 import org.apache.fluss.server.kv.historical.HistoricalKvTombstone;
 import org.apache.fluss.server.log.FetchIsolation;
 import org.apache.fluss.server.log.LogTablet;
-import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypeRoot;
 import org.apache.fluss.types.RowType;
@@ -58,7 +56,6 @@ import javax.annotation.Nullable;
 
 import java.util.List;
 
-import static org.apache.fluss.server.TabletManagerBase.getTableInfo;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
@@ -71,7 +68,8 @@ public class KvRecoverHelper {
     private final long recoverPointOffset;
     @Nullable private final Long recoverPointRowCount;
     @Nullable private final AutoIncIDRange autoIncRange;
-    private final KvRecoverContext recoverContext;
+    private final TableInfo tableInfo;
+    private final int maxFetchLogSizeInRecoverKv;
     private final KvFormat kvFormat;
     private final LogFormat logFormat;
     private final RemoteLogFetcher remoteLogFetcher;
@@ -98,8 +96,8 @@ public class KvRecoverHelper {
             long recoverPointOffset,
             @Nullable Long recoverPointRowCount,
             @Nullable AutoIncIDRange autoIncRange,
-            KvRecoverContext recoverContext,
-            TableConfig tableConfig,
+            int maxFetchLogSizeInRecoverKv,
+            TableInfo tableInfo,
             SchemaGetter schemaGetter,
             RemoteLogFetcher remoteLogFetcher,
             boolean historicalPartition) {
@@ -108,7 +106,9 @@ public class KvRecoverHelper {
         this.recoverPointOffset = recoverPointOffset;
         this.recoverPointRowCount = recoverPointRowCount;
         this.autoIncRange = autoIncRange;
-        this.recoverContext = recoverContext;
+        this.maxFetchLogSizeInRecoverKv = maxFetchLogSizeInRecoverKv;
+        this.tableInfo = tableInfo;
+        TableConfig tableConfig = tableInfo.getTableConfig();
         this.kvFormat = tableConfig.getKvFormat();
         this.logFormat = tableConfig.getLogFormat();
         this.keyLayout = tableConfig.getKvKeyLayout();
@@ -244,7 +244,7 @@ public class KvRecoverHelper {
                             logTablet
                                     .read(
                                             nextFetchOffset,
-                                            recoverContext.maxFetchLogSizeInRecoverKv,
+                                            maxFetchLogSizeInRecoverKv,
                                             fetchIsolation,
                                             true,
                                             null,
@@ -389,13 +389,6 @@ public class KvRecoverHelper {
     }
 
     private void initSchema(int schemaId) throws Exception {
-        // todo, may need a cache,
-        // but now, we get the schema from zk
-        TableInfo tableInfo =
-                getTableInfo(
-                        recoverContext.zkClient,
-                        recoverContext.tablePath,
-                        kvTablet.getTableBucket().getTableId());
         currentRowType = schemaGetter.getSchema(schemaId).getRowType();
         DataType[] dataTypes = currentRowType.getChildren().toArray(new DataType[0]);
         currentSchemaId = schemaId;
@@ -443,22 +436,6 @@ public class KvRecoverHelper {
             this.key = key;
             this.value = value;
             this.logOffset = logOffset;
-        }
-    }
-
-    /** A context to provide necessary objects for kv recovering. */
-    public static class KvRecoverContext {
-
-        private final TablePath tablePath;
-
-        private final ZooKeeperClient zkClient;
-        private final int maxFetchLogSizeInRecoverKv;
-
-        public KvRecoverContext(
-                TablePath tablePath, ZooKeeperClient zkClient, int maxFetchLogSizeInRecoverKv) {
-            this.tablePath = tablePath;
-            this.zkClient = zkClient;
-            this.maxFetchLogSizeInRecoverKv = maxFetchLogSizeInRecoverKv;
         }
     }
 
