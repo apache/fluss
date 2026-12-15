@@ -18,13 +18,13 @@
 package org.apache.fluss.server.kv;
 
 import org.apache.fluss.bucketing.BucketingFunction;
+import org.apache.fluss.bucketing.FlussBucketingFunction;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.SchemaNotExistException;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
-import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.record.ChangeTypeVector;
 import org.apache.fluss.record.DefaultLogRecordBatch;
 import org.apache.fluss.record.LogRecord;
@@ -48,11 +48,8 @@ import org.apache.fluss.utils.clock.Clock;
 
 import javax.annotation.Nullable;
 
-import java.util.Arrays;
-import java.util.HashSet;
 import java.util.Iterator;
 import java.util.Objects;
-import java.util.Set;
 import java.util.function.LongConsumer;
 
 /** Stages deduplication keys at their original Arrow WAL offsets under the tablet write lock. */
@@ -163,7 +160,8 @@ final class KvDedupWriteProcessor implements AutoCloseable {
         byte[] marker = encodePresenceMarker(kvValueLayout, commitTimestamp);
         int recordCount = batch.getRecordCount();
         KvPreWriteBuffer.Key[] uniqueKeys = new KvPreWriteBuffer.Key[recordCount];
-        Set<KvPreWriteBuffer.Key> seenInBatch = new HashSet<>();
+        // Store one-based row indexes so empty slots need no initialization.
+        int[] slots = new int[Integer.highestOneBit(recordCount + recordCount / 2) << 1];
         byte[] changeTypes = null;
         long estimatedStateBytes = 0L;
         try (CloseableIterator<LogRecord> rows = batch.records(readContext)) {
@@ -174,14 +172,25 @@ final class KvDedupWriteProcessor implements AutoCloseable {
                     throw new InvalidTableException("ProduceLog row does not match its partition.");
                 }
                 byte[] bucketKey = encodeKey(bucketKeyEncoder, row);
-                if (bucketingFunction.bucketing(bucketKey, bucketCount)
-                        != tableBucket.getBucket()) {
-                    throw new InvalidTableException("ProduceLog row does not match its bucket.");
-                }
                 byte[] keyBytes =
                         bucketKeyEncoder == keyEncoder ? bucketKey : encodeKey(keyEncoder, row);
                 KvPreWriteBuffer.Key key = stateAccessor.encodeKey(keyBytes, null);
-                if (seenInBatch.add(key)) {
+                int bucket =
+                        key.get() == bucketKey
+                                        && bucketKey.length != 0
+                                        && bucketingFunction instanceof FlussBucketingFunction
+                                ? FlussBucketingFunction.bucketForKeyHash(
+                                        key.hashCode(), bucketCount)
+                                : bucketingFunction.bucketing(bucketKey, bucketCount);
+                if (bucket != tableBucket.getBucket()) {
+                    throw new InvalidTableException("ProduceLog row does not match its bucket.");
+                }
+                int slot = key.hashCode() & (slots.length - 1);
+                while (slots[slot] != 0 && !key.equals(uniqueKeys[slots[slot] - 1])) {
+                    slot = (slot + 1) & (slots.length - 1);
+                }
+                if (slots[slot] == 0) {
+                    slots[slot] = index + 1;
                     uniqueKeys[index] = key;
                     estimatedStateBytes += key.get().length + (long) marker.length;
                 } else {
@@ -202,19 +211,11 @@ final class KvDedupWriteProcessor implements AutoCloseable {
                     changeTypes = markSkipped(changeTypes, recordCount, index);
                 } else {
                     stateAccessor.insert(key, marker, startOffset + index);
-                    if (changeTypes != null) {
-                        changeTypes[index] = ChangeType.APPEND_ONLY.toByteValue();
-                    }
                     retained++;
                 }
             }
             LogAppendInfo appendInfo =
-                    changeTypes == null
-                            ? logTablet.appendAsLeader(records)
-                            : retained == 0
-                                    ? logTablet.appendAsLeader(batch.toEmptyRecordBatch())
-                                    : logTablet.appendAsLeader(
-                                            batch.withChangeTypeVector(changeTypes));
+                    logTablet.appendDedupAsLeader(records, batch, changeTypes, retained);
             if (appendInfo.duplicated()) {
                 stateAccessor.truncateTo(startOffset, TruncateReason.DUPLICATED);
             }
@@ -227,8 +228,8 @@ final class KvDedupWriteProcessor implements AutoCloseable {
 
     private static byte[] markSkipped(@Nullable byte[] changeTypes, int recordCount, int index) {
         if (changeTypes == null) {
+            // APPEND_ONLY is zero, so only skipped rows need to be written.
             changeTypes = new byte[recordCount];
-            Arrays.fill(changeTypes, 0, index, ChangeType.APPEND_ONLY.toByteValue());
         }
         changeTypes[index] = ChangeTypeVector.SKIPPED_BYTE;
         return changeTypes;

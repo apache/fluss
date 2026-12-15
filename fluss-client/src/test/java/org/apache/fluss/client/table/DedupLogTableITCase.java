@@ -192,13 +192,16 @@ class DedupLogTableITCase extends ClientToServerITCaseBase {
                 Table table = batchConn.getTable(path)) {
             AppendWriter oldWriter = table.newAppend().createWriter();
             flushRows(oldWriter, row(2, "seed"));
+            // These distinct compacted INT keys have the same MurmurHash.
+            int firstId = 1_283_865_235;
+            int lastId = 1_728_804_447;
             flushRows(
                     oldWriter,
                     row(2, "leading"),
-                    row(1, "first"),
+                    row(firstId, "first"),
                     row(2, "middle"),
-                    row(3, "last"),
-                    row(2, "trailing"));
+                    row(lastId, "last"),
+                    row(lastId, "trailing"));
             flushRows(oldWriter, row(2, "filtered"));
 
             try (LogScanner scanner = table.newScan().createLogScanner()) {
