@@ -27,6 +27,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.StaleMetadataException;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TableOrPartition;
@@ -41,6 +42,7 @@ import org.apache.fluss.rpc.messages.PbTableMetadata;
 import org.apache.fluss.rpc.metrics.TestingClientMetricGroup;
 import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.server.coordinator.TestCoordinatorGateway;
+import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -430,6 +432,25 @@ public class MetadataUpdaterTest {
         assertThatThrownBy(() -> cluster.getBucketCountOrFallback(stale, null))
                 .isInstanceOf(org.apache.fluss.exception.InvalidBucketRoutingException.class);
         assertThat(cluster.getBucketCountEpoch(1)).hasValue(1);
+    }
+
+    @Test
+    void testUpdateMetadataPropagatesTableNotExist() {
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.BOOTSTRAP_SERVERS, Collections.singletonList("localhost:8080"));
+        TableNotExistException missing = new TableNotExistException("Table db.table was dropped");
+        TestingRpcClient client =
+                new TestingRpcClient(
+                        (node, key) -> {
+                            if (node.id() >= 0) {
+                                return FutureUtils.completedExceptionally(missing);
+                            }
+                            return CompletableFuture.completedFuture(routingResponse(3, 1, true));
+                        });
+        MetadataUpdater updater = new MetadataUpdater(conf, client);
+        TablePath path = TablePath.of("db", "table");
+        assertThatThrownBy(() -> updater.updateMetadata(Collections.singleton(path), null, null))
+                .isSameAs(missing);
     }
 
     @Test

@@ -29,6 +29,7 @@ import org.apache.fluss.exception.InvalidMetadataException;
 import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.RetriableException;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePartition;
@@ -247,10 +248,10 @@ class LookupSender implements Runnable {
                 leader = metadataUpdater.getCluster().leaderFor(tb);
             }
             if (leader == null) {
-                if (leaderLookupError instanceof PartitionNotExistException) {
-                    // Metadata refresh confirmed that the queued lookups carry a deleted partition
-                    // id. Complete them instead of repeatedly enqueueing the stale TableBucket; a
-                    // primary key lookuper can then reroute by partition name.
+                if (leaderLookupError instanceof PartitionNotExistException
+                        || leaderLookupError instanceof TableNotExistException) {
+                    // A deleted table or partition cannot regain a leader for this bucket.
+                    // For a missing partition, the primary key lookuper can reroute by name.
                     failLookups(bucketLookups, leaderLookupError);
                     // Completing a lookup runs its callbacks on this thread, e.g. that reroute.
                     // So the bucket's waiting lookups, however many, go back to the queue and fail

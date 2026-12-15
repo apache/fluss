@@ -53,6 +53,8 @@ import org.apache.fluss.utils.clock.SystemClock;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import javax.annotation.Nullable;
 
@@ -75,6 +77,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntFunction;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import static org.apache.fluss.record.TestData.DATA1_TABLE_ID_PK;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_INFO_PK;
@@ -794,8 +797,16 @@ public class LookupSenderTest {
         assertThat(query.retries()).isZero();
     }
 
-    @Test
-    void testPartitionNotExistCompletesAllLookupsForBucket() throws Exception {
+    private static Stream<RuntimeException> missingTableOrPartition() {
+        return Stream.of(
+                new PartitionNotExistException("partition dropped"),
+                new TableNotExistException("table dropped"));
+    }
+
+    @ParameterizedTest
+    @MethodSource("missingTableOrPartition")
+    void testMissingTableOrPartitionCompletesAllLookupsForBucket(RuntimeException failure)
+            throws Exception {
         ManualClock clock = new ManualClock(1_000);
         restartLookupSenderWithoutThread(new ExponentialBackoff(100, 2, 10_000, 0), clock);
         metadataUpdater.failLeaderLookups(TABLE_BUCKET, 1, null);
@@ -805,25 +816,24 @@ public class LookupSenderTest {
         assertThat(lookupSender.getLookupsWaitingForLeader(TABLE_BUCKET))
                 .containsExactly(waitingQuery);
 
-        // The refresh after the backoff finds that the partition was dropped.
+        // The refresh after the backoff finds that the table or partition was dropped.
         clock.advanceTime(100, TimeUnit.MILLISECONDS);
-        metadataUpdater.failLeaderLookups(
-                TABLE_BUCKET,
-                Integer.MAX_VALUE,
-                new PartitionNotExistException("partition dropped"));
+        metadataUpdater.failLeaderLookups(TABLE_BUCKET, Integer.MAX_VALUE, failure);
         LookupQuery query1 = new LookupQuery(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("key1"));
         LookupQuery query2 = new LookupQuery(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("key2"));
         lookupSender.sendLookups(Arrays.asList(query1, query2));
         assertThat(metadataUpdater.failedLeaderLookups()).isEqualTo(2);
         assertThat(lookupSender.getNextLeaderLookupTimeMs(TABLE_BUCKET)).isNull();
-        assertFailedWithPartitionNotExist(Arrays.asList(query1, query2));
+        assertThat(query1.future()).hasFailedWithThrowableThat().isSameAs(failure);
+        assertThat(query2.future()).hasFailedWithThrowableThat().isSameAs(failure);
         // The waiting lookup goes back to the queue and fails in the next batch.
         assertThat(waitingQuery.future()).isNotDone();
         assertThat(lookupQueue.getReEnqueuedLookupQueue()).containsExactly(waitingQuery);
 
         lookupSender.runOnce(false);
         assertThat(metadataUpdater.failedLeaderLookups()).isEqualTo(3);
-        assertFailedWithPartitionNotExist(Collections.singletonList(waitingQuery));
+        assertThat(waitingQuery.future()).hasFailedWithThrowableThat().isSameAs(failure);
+        assertThat(lookupSender.getNextLeaderLookupTimeMs(TABLE_BUCKET)).isNull();
         assertThat(lookupQueue.hasUnDrained()).isFalse();
     }
 
