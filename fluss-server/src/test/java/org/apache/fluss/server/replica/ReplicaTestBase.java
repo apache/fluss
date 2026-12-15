@@ -381,6 +381,11 @@ public class ReplicaTestBase {
 
     protected ReplicaManager buildReplicaManager(CoordinatorGateway coordinatorGateway)
             throws Exception {
+        return buildReplicaManager(coordinatorGateway, zkClient);
+    }
+
+    protected ReplicaManager buildReplicaManager(
+            CoordinatorGateway coordinatorGateway, ZooKeeperClient client) throws Exception {
         if (scannerManager == null) {
             scannerManager = new ScannerManager(conf, scheduler);
         }
@@ -389,7 +394,7 @@ public class ReplicaTestBase {
                 scheduler,
                 logManager,
                 kvManager,
-                zkClient,
+                client,
                 TABLET_SERVER_ID,
                 serverMetadataCache,
                 rpcClient,
@@ -497,7 +502,20 @@ public class ReplicaTestBase {
 
     /** Creates a main replica with a separately addressable physical index. */
     protected Replica makeIndexedLeader() throws Exception {
-        Schema schema = indexedSchema(IndexVisibility.ASYNC);
+        registerIndexedTable(IndexVisibility.ASYNC);
+        TableBucket bucket = new TableBucket(INDEXED_ID, 0);
+        makeKvTableAsLeader(
+                bucket,
+                INDEXED_PATH,
+                Arrays.asList(TABLET_SERVER_ID, 2),
+                Collections.singletonList(TABLET_SERVER_ID),
+                INITIAL_LEADER_EPOCH,
+                false);
+        return replicaManager.getReplicaOrException(bucket);
+    }
+
+    protected void registerIndexedTable(IndexVisibility visibility) throws Exception {
+        Schema schema = indexedSchema(visibility);
         TableDescriptor descriptor =
                 TableDescriptor.builder()
                         .schema(schema)
@@ -519,15 +537,6 @@ public class ReplicaTestBase {
                 TableRegistration.newTable(INDEXED_ID, dir, descriptor),
                 assignment,
                 Collections.singletonMap("by_b", Tuple2.of(index, assignment)));
-        TableBucket bucket = new TableBucket(INDEXED_ID, 0);
-        makeKvTableAsLeader(
-                bucket,
-                INDEXED_PATH,
-                Arrays.asList(TABLET_SERVER_ID, 2),
-                Collections.singletonList(TABLET_SERVER_ID),
-                INITIAL_LEADER_EPOCH,
-                false);
-        return replicaManager.getReplicaOrException(bucket);
     }
 
     /** Adds a secondary index to the standard KV schema. */

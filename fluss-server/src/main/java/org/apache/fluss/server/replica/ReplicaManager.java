@@ -42,6 +42,7 @@ import org.apache.fluss.exception.StorageException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
 import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.memory.LazyMemorySegmentPool;
+import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
@@ -94,7 +95,6 @@ import org.apache.fluss.server.entity.StopReplicaData;
 import org.apache.fluss.server.entity.StopReplicaResultForBucket;
 import org.apache.fluss.server.entity.UserContext;
 import org.apache.fluss.server.index.IndexReplicationManager;
-import org.apache.fluss.server.index.IndexReplicationManager.MetadataLookup;
 import org.apache.fluss.server.kv.KvManager;
 import org.apache.fluss.server.kv.KvSnapshotResource;
 import org.apache.fluss.server.kv.scan.ScannerManager;
@@ -128,6 +128,7 @@ import org.apache.fluss.server.storage.DiskUsageMonitor;
 import org.apache.fluss.server.storage.LocalDiskManager;
 import org.apache.fluss.server.utils.FatalErrorHandler;
 import org.apache.fluss.server.zk.ZooKeeperClient;
+import org.apache.fluss.server.zk.data.IndexRegistration;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
@@ -138,6 +139,7 @@ import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.concurrent.FutureUtils;
 import org.apache.fluss.utils.concurrent.Scheduler;
+import org.apache.fluss.utils.types.Tuple2;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -392,16 +394,12 @@ public class ReplicaManager implements ServerReconfigurable {
                 new IndexReplicationManager(
                         conf,
                         metadataCache,
-                        zkClient,
                         rpcClient,
                         remoteLogManager,
                         ioExecutor,
                         serverMetricGroup,
-                        scheduler,
                         clock,
-                        fatalErrorHandler,
-                        task -> inLock(replicaStateChangeLock, task::run),
-                        this::retryIndexInitialization);
+                        fatalErrorHandler);
         serverMetricGroup.registerIndexReplicationGauges(
                 indexReplicationManager::bufferUsageRatio, this::maxSyncIndexLagOffsets);
         registerMetrics();
@@ -1588,7 +1586,8 @@ public class ReplicaManager implements ServerReconfigurable {
                         .map(NotifyLeaderAndIsrData::getTableBucket)
                         .collect(Collectors.toSet()));
 
-        MetadataLookup metadata = new MetadataLookup();
+        Map<Tuple2<Long, Integer>, Map<String, IndexTableInfo>> indexTablesBySchema =
+                new HashMap<>();
         for (NotifyLeaderAndIsrData data : replicasToBeLeader) {
             TableBucket tb = data.getTableBucket();
             try {
@@ -1617,7 +1616,16 @@ public class ReplicaManager implements ServerReconfigurable {
                                     + " is not yet visible for "
                                     + tb);
                 }
-                replica.makeLeader(data, metadata);
+                Map<String, IndexTableInfo> indexTables = Collections.emptyMap();
+                if (replica.hasIndexes()
+                        && replica.requiresLeaderActivation(data.getLeaderEpoch())) {
+                    TableInfo table = replica.getTableInfo();
+                    indexTables =
+                            indexTablesBySchema.computeIfAbsent(
+                                    Tuple2.of(table.getTableId(), table.getSchemaId()),
+                                    ignored -> resolveIndexTables(table));
+                }
+                replica.makeLeader(data, indexTables);
 
                 // start the remote log tiering tasks for leaders
                 remoteLogManager.startLogTiering(replica);
@@ -1627,6 +1635,32 @@ public class ReplicaManager implements ServerReconfigurable {
                 result.put(
                         tb, new NotifyLeaderAndIsrResultForBucket(tb, ApiError.fromThrowable(e)));
             }
+        }
+    }
+
+    private Map<String, IndexTableInfo> resolveIndexTables(TableInfo table) {
+        try {
+            Map<String, IndexRegistration> registrations =
+                    zkClient.getIndexRegistrations(table.getTablePath(), table.getSchema());
+            Map<String, IndexTableInfo> indexes = new HashMap<>();
+            for (Schema.Index index : table.getSchema().getIndexes()) {
+                String name = index.getIndexName();
+                IndexRegistration registration = registrations.get(name);
+                checkState(registration != null, "Missing registration for index %s", name);
+                Optional<IndexTableInfo> info = registration.toIndexTableInfo(table, name);
+                checkState(info.isPresent(), "Stale registration for index %s", name);
+                indexes.put(name, info.get());
+            }
+            return indexes;
+        } catch (Exception e) {
+            // Share failures across this batch too. Each replica must still fence its old leader.
+            LOG.error(
+                    "Failed to resolve indexes for {} (table {}, schema {})",
+                    table.getTablePath(),
+                    table.getTableId(),
+                    table.getSchemaId(),
+                    e);
+            return Collections.emptyMap();
         }
     }
 
@@ -2886,14 +2920,6 @@ public class ReplicaManager implements ServerReconfigurable {
 
     /** This TabletServer hosts the {@link Replica}, but it is in an offline log directory. */
     public static final class OfflineReplica implements HostedReplica {}
-
-    private boolean retryIndexInitialization(MetadataLookup retry) {
-        boolean pending = false;
-        for (Replica replica : getOnlineReplicaList()) {
-            pending |= replica.retryDeferredIndexReplication(retry);
-        }
-        return pending;
-    }
 
     long maxSyncIndexLagOffsets() {
         long maximum = 0L;

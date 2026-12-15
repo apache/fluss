@@ -20,10 +20,8 @@ package org.apache.fluss.server.index;
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
-import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableBucket;
-import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.rpc.RpcClient;
 import org.apache.fluss.server.log.LogTablet;
@@ -33,34 +31,26 @@ import org.apache.fluss.server.metrics.group.IndexReplicationMetricGroup;
 import org.apache.fluss.server.metrics.group.TableMetricGroup;
 import org.apache.fluss.server.metrics.group.TabletServerMetricGroup;
 import org.apache.fluss.server.utils.FatalErrorHandler;
-import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.utils.ExponentialBackoff;
 import org.apache.fluss.utils.clock.Clock;
-import org.apache.fluss.utils.concurrent.Scheduler;
 import org.apache.fluss.utils.concurrent.ShutdownableThread;
-import org.apache.fluss.utils.types.Tuple2;
 
 import javax.annotation.concurrent.ThreadSafe;
 
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
-import java.util.function.Consumer;
-import java.util.function.Predicate;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
-/** Owns node-wide routing, worker pools, payload admission and deferred initialization. */
+/** Owns node-wide routing, worker pools and payload admission. */
 @Internal
 @ThreadSafe
 public final class IndexReplicationManager implements AutoCloseable {
     private static final long IDLE_MS = 50L;
     private final Clock clock;
-    private final ZooKeeperClient zkClient;
     private final TabletServerMetricGroup metrics;
     private final RemoteLogManager remoteLogManager;
     private final Executor ioExecutor;
@@ -72,35 +62,22 @@ public final class IndexReplicationManager implements AutoCloseable {
     private final int sourceReadTargetBytes;
     private final long maxTransportRequestBytes;
     private final ExponentialBackoff backoff;
-    private final Scheduler timer;
-    private final Consumer<Runnable> dispatcher;
-    private final Predicate<MetadataLookup> retryDeferredSources;
-    private long metadataRetryAttempts;
     private volatile boolean closed;
-    private boolean retryScheduled;
 
-    /** Starts replication using the replica state-change dispatcher for metadata retries. */
+    /** Starts the index replication readers and senders. */
     public IndexReplicationManager(
             Configuration conf,
             TabletServerMetadataCache cache,
-            ZooKeeperClient zkClient,
             RpcClient rpcClient,
             RemoteLogManager remoteLogManager,
             Executor ioExecutor,
             TabletServerMetricGroup metrics,
-            Scheduler timer,
             Clock clock,
-            FatalErrorHandler fatalErrorHandler,
-            Consumer<Runnable> dispatcher,
-            Predicate<MetadataLookup> retryDeferredSources) {
+            FatalErrorHandler fatalErrorHandler) {
         this.clock = clock;
-        this.zkClient = zkClient;
         this.metrics = metrics;
         this.remoteLogManager = remoteLogManager;
         this.ioExecutor = ioExecutor;
-        this.timer = timer;
-        this.dispatcher = dispatcher;
-        this.retryDeferredSources = retryDeferredSources;
         int readers = conf.get(ConfigOptions.INDEX_REPLICATION_READER_THREADS);
         int senders = conf.get(ConfigOptions.INDEX_REPLICATION_SENDER_THREADS);
         long sourceBytes = conf.get(ConfigOptions.INDEX_REPLICATION_SOURCE_MAX_BYTES).getBytes();
@@ -161,56 +138,13 @@ public final class IndexReplicationManager implements AutoCloseable {
         }
     }
 
-    /** Schedules one retry chain for all deferred sources under the state-change lock. */
-    void scheduleInitializationRetry() {
-        if (closed || retryScheduled) {
-            return;
-        }
-        retryScheduled = true;
-        timer.scheduleOnce(
-                "index-metadata-retry",
-                () -> dispatcher.accept(this::retryRound),
-                backoff.backoff(metadataRetryAttempts++));
-    }
-
-    private void retryRound() {
-        retryScheduled = false;
-        if (!closed && retryDeferredSources.test(new MetadataLookup())) {
-            scheduleInitializationRetry();
-        } else {
-            metadataRetryAttempts = 0;
-        }
-    }
-
-    /**
-     * Shares one metadata lookup per table schema within a leader activation batch or retry round.
-     */
-    public static final class MetadataLookup {
-        private final Map<Tuple2<Long, Integer>, Optional<Map<String, IndexTableInfo>>> resolved =
-                new HashMap<>();
-
-        Optional<Map<String, IndexTableInfo>> resolve(
-                IndexReplicationSupervisor source, TableInfo table) {
-            return resolved.computeIfAbsent(
-                    Tuple2.of(table.getTableId(), table.getSchemaId()),
-                    ignored -> source.resolveIndexTables(table));
-        }
-    }
-
     /** Creates a replica-scoped leader lifecycle owner. */
     public IndexReplicationSupervisor createSupervisor(
             LogTablet log,
             SchemaGetter schemas,
             IndexReplicationSupervisor.IndexProgressListener listener,
             TableMetricGroup tableMetrics) {
-        return new IndexReplicationSupervisor(
-                this,
-                log,
-                schemas,
-                listener,
-                tableMetrics,
-                table -> zkClient.getIndexRegistrations(table.getTablePath(), table.getSchema()),
-                clock);
+        return new IndexReplicationSupervisor(this, log, schemas, listener, tableMetrics, clock);
     }
 
     IndexReplicator createReplicator(
@@ -249,8 +183,7 @@ public final class IndexReplicationManager implements AutoCloseable {
         scheduler.unregister(worker(source.sourceBucket()).workerId, source);
     }
 
-    /** Counts each deferred source, read, index build or requeued target batch. */
-    void onRetry() {
+    private void onRetry() {
         metrics.indexReplicationRetries().inc();
     }
 

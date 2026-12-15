@@ -28,7 +28,6 @@ import org.apache.fluss.record.LogRecordReadContext.SchemaResolution;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.metrics.group.IndexReplicationMetricGroup;
 import org.apache.fluss.server.metrics.group.TableMetricGroup;
-import org.apache.fluss.server.zk.data.IndexRegistration;
 import org.apache.fluss.utils.clock.Clock;
 
 import org.slf4j.Logger;
@@ -37,13 +36,11 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
 
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
-/** Resolves one source leader's destinations and owns its metric and worker registrations. */
+/** Owns the replicator and metrics for one source leader. */
 @Internal
 @ThreadSafe
 public final class IndexReplicationSupervisor {
@@ -61,12 +58,10 @@ public final class IndexReplicationSupervisor {
     private final IndexProgressListener listener;
     private final TableBucket bucket;
     private final TableMetricGroup tableMetrics;
-    private final RegistrationLookup lookup;
     private final Clock clock;
     private final Map<String, IndexReplicationMetricGroup.Source> metrics =
             new ConcurrentHashMap<>();
     @Nullable private volatile IndexReplicator replicator;
-    private volatile boolean initializationPending;
 
     IndexReplicationSupervisor(
             IndexReplicationManager manager,
@@ -74,7 +69,6 @@ public final class IndexReplicationSupervisor {
             SchemaGetter schemas,
             IndexProgressListener listener,
             TableMetricGroup tableMetrics,
-            RegistrationLookup lookup,
             Clock clock) {
         this.manager = manager;
         this.log = log;
@@ -82,107 +76,36 @@ public final class IndexReplicationSupervisor {
         this.listener = listener;
         this.bucket = log.getTableBucket();
         this.tableMetrics = tableMetrics;
-        this.lookup = lookup;
         this.clock = clock;
     }
 
-    /** Returns whether this leader still needs to initialize index replication. */
-    public boolean isInitializationPending() {
-        return initializationPending;
-    }
-
-    /**
-     * Begins replay, observing lag from the recovery floor even before registration is complete.
-     */
+    /** Starts replay from the recovered all-index acknowledgement boundary. */
     public synchronized void start(
-            TableInfo table, long start, IndexReplicationManager.MetadataLookup metadata) {
+            TableInfo table, long start, Map<String, IndexTableInfo> indexTables) {
         if (manager.isClosed()) {
             return;
         }
         stop();
-        for (Schema.Index index : table.getSchema().getIndexes()) {
-            metrics.put(
-                    index.getIndexName(),
-                    tableMetrics.addIndexReplicationSource(
-                            index, clock, log::getHighWatermark, start));
-        }
-        initialize(table, start, metadata);
-        if (initializationPending) {
-            manager.scheduleInitializationRetry();
-        }
-    }
-
-    /** Isolates initialization failures so other leaders in the same round can proceed. */
-    public synchronized void retryInitialization(
-            TableInfo table, long start, IndexReplicationManager.MetadataLookup metadata) {
-        if (!initializationPending || manager.isClosed()) {
-            return;
-        }
-        try {
-            initialize(table, start, metadata);
-        } catch (RuntimeException failure) {
-            LOG.warn("Failed to initialize index replication for {}", bucket, failure);
-            manager.onRetry();
-        }
-    }
-
-    private void initialize(
-            TableInfo table, long start, IndexReplicationManager.MetadataLookup metadata) {
-        Optional<Map<String, IndexTableInfo>> resolved = metadata.resolve(this, table);
-        if (!resolved.isPresent()) {
-            initializationPending = true;
-            manager.onRetry();
-            return;
-        }
         List<IndexReplicationEncoder> encoders =
-                IndexReplicationEncoder.createAll(table, bucket, resolved.get());
+                IndexReplicationEncoder.createAll(table, bucket, indexTables);
         LogRecordReadContext context =
                 LogRecordReadContext.createReadContext(
                         table, false, SchemaResolution.DYNAMIC, null, schemas, null);
-        IndexReplicator source;
         try {
-            source = manager.createReplicator(log, encoders, metrics, context, start, listener);
-        } catch (RuntimeException | Error failure) {
-            context.close();
-            throw failure;
-        }
-        try {
-            manager.register(source);
-        } catch (RuntimeException | Error failure) {
-            source.close();
-            throw failure;
-        }
-        replicator = source;
-        initializationPending = false;
-    }
-
-    @FunctionalInterface
-    interface RegistrationLookup {
-        Map<String, IndexRegistration> get(TableInfo table) throws Exception;
-    }
-
-    Optional<Map<String, IndexTableInfo>> resolveIndexTables(TableInfo table) {
-        try {
-            Map<String, IndexRegistration> registrations = lookup.get(table);
-            Map<String, IndexTableInfo> tables = new HashMap<>();
             for (Schema.Index index : table.getSchema().getIndexes()) {
-                String name = index.getIndexName();
-                Optional<IndexTableInfo> info =
-                        Optional.ofNullable(registrations.get(name))
-                                .flatMap(
-                                        registration -> registration.toIndexTableInfo(table, name));
-                if (!info.isPresent()) {
-                    return Optional.empty();
-                }
-                tables.put(name, info.get());
+                metrics.put(
+                        index.getIndexName(),
+                        tableMetrics.addIndexReplicationSource(
+                                index, clock, log::getHighWatermark, start));
             }
-            return Optional.of(tables);
-        } catch (Exception failure) {
-            LOG.warn(
-                    "Deferring index replication for {} until registrations are available",
-                    bucket,
-                    failure);
-            return Optional.empty();
+            replicator = manager.createReplicator(log, encoders, metrics, context, start, listener);
+            manager.register(replicator);
+        } catch (RuntimeException | Error failure) {
+            if (replicator == null) {
+                context.close();
+            }
+            stop();
+            throw failure;
         }
     }
 
@@ -214,7 +137,6 @@ public final class IndexReplicationSupervisor {
 
     /** Stops scheduling and retires outstanding windows before removing metric sources. */
     public synchronized void stop() {
-        initializationPending = false;
         IndexReplicator source = replicator;
         replicator = null;
         if (source != null) {
