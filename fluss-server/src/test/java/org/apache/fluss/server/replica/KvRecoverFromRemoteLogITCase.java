@@ -43,6 +43,7 @@ import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.utils.BytesUtils;
 import org.apache.fluss.utils.ExceptionUtils;
+import org.apache.fluss.utils.clock.ManualClock;
 import org.apache.fluss.utils.types.Tuple2;
 
 import org.junit.jupiter.api.Test;
@@ -100,11 +101,13 @@ class KvRecoverFromRemoteLogITCase {
                     .primaryKey("a")
                     .build();
     private static final LocalDateTime EVENT_TIME = LocalDateTime.of(2099, 1, 1, 0, 0);
+    private static final ManualClock MANUAL_CLOCK = new ManualClock(System.currentTimeMillis());
 
     @RegisterExtension
     public static final FlussClusterExtension FLUSS_CLUSTER_EXTENSION =
             FlussClusterExtension.builder()
                     .setNumOfTabletServers(3)
+                    .setClock(MANUAL_CLOCK)
                     .setClusterConf(initConfig())
                     .build();
 
@@ -118,6 +121,7 @@ class KvRecoverFromRemoteLogITCase {
                 TableDescriptor.builder()
                         .schema(EVENT_TIME_SCHEMA)
                         .distributedBy(1, "a")
+                        .property(ConfigOptions.TABLE_LOG_TTL, Duration.ofHours(1))
                         .property(ConfigOptions.TABLE_KV_TTL.key(), "1 h")
                         .property(ConfigOptions.TABLE_KV_TTL_TIME_COLUMN.key(), "event_time")
                         .build();
@@ -254,6 +258,15 @@ class KvRecoverFromRemoteLogITCase {
                                 + "localLogStartOffset (%d) to trigger remote log recovery",
                         snapshotLogOffset, followerLocalLogStart)
                 .isLessThan(followerLocalLogStart);
+
+        // Expire the remote segments covered by S1 before the follower needs to replay the rest.
+        assertThat(leaderLogTablet.canFetchFromRemoteLog(0L)).isTrue();
+        MANUAL_CLOCK.advanceTime(Duration.ofMinutes(90));
+        waitUntil(
+                () -> !leaderLogTablet.canFetchFromRemoteLog(0L),
+                Duration.ofMinutes(2),
+                "Timed out waiting for remote log cleanup before the snapshot offset");
+        assertThat(leaderLogTablet.canFetchFromRemoteLog(snapshotLogOffset)).isTrue();
 
         // =====================================================================
         // Step 5: Promote follower to new leader

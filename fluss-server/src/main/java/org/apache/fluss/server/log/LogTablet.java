@@ -125,8 +125,8 @@ public final class LogTablet {
     /** The leader end offset snapshot when become leader. */
     private volatile long leaderEndOffsetSnapshot = -1L;
 
-    // The minimum offset needed for KV recovery: the KV snapshot offset for ordinary partitions,
-    // or the lake log end offset for historical partitions.
+    // The earliest WAL offset needed for KV recovery and secondary index replay.
+    // Historical partitions use the lake log end offset.
     private final AtomicLong minRetainOffset;
     // tracking the log start offset in remote storage
     private volatile long remoteLogStartOffset = Long.MAX_VALUE;
@@ -220,9 +220,22 @@ public final class LogTablet {
         return remoteLogStartOffset <= fetchOffset && fetchOffset < remoteLogEndOffset;
     }
 
-    /** The available start offset of the log tablet, maybe on local log or remote log. */
+    /** Returns the earliest start offset across local log, remote log, and lake storage. */
     public long logStartOffset() {
         return Math.min(Math.min(localLogStartOffset(), remoteLogStartOffset), lakeLogStartOffset);
+    }
+
+    /**
+     * Returns the earliest start offset across local and remote logs, excluding lake storage. If
+     * the local log is empty and a remote log is available, returns the remote start offset.
+     */
+    public long logStartOffsetExcludingLake() {
+        long localStart = localLogStartOffset();
+        long remoteStart = remoteLogStartOffset;
+        if (remoteStart != Long.MAX_VALUE && localStart == localLogEndOffset()) {
+            return remoteStart;
+        }
+        return Math.min(localStart, remoteStart);
     }
 
     public long localLogStartOffset() {
@@ -1686,7 +1699,7 @@ public final class LogTablet {
         return localLog.getSegments().values();
     }
 
-    @VisibleForTesting
+    /** Returns the minimum log offset that local and remote cleanup must retain. */
     public long getMinRetainOffset() {
         return minRetainOffset.get();
     }

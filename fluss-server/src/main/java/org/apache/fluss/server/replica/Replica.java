@@ -100,7 +100,6 @@ import org.apache.fluss.server.log.LogOffsetMetadata;
 import org.apache.fluss.server.log.LogOffsetSnapshot;
 import org.apache.fluss.server.log.LogReadInfo;
 import org.apache.fluss.server.log.LogTablet;
-import org.apache.fluss.server.log.checkpoint.OffsetCheckpointFile;
 import org.apache.fluss.server.log.remote.RemoteLogManager;
 import org.apache.fluss.server.metadata.FixedSchemaGetter;
 import org.apache.fluss.server.metadata.ServerMetadataCache;
@@ -183,6 +182,8 @@ public final class Replica {
 
     private final LogManager logManager;
     private final LogTablet logTablet;
+    @Nullable private final KvReplicaWatermarks kvWatermarks;
+
     private final long replicaMaxLagTime;
     /** A closeable registry to register all registered {@link Closeable}s. */
     private final CloseableRegistry closeableRegistry;
@@ -256,7 +257,8 @@ public final class Replica {
 
     private MetricGroup lakeTieringMetricGroup;
 
-    public Replica(
+    /** Creates a replica and restores its watermarks from the data directory. */
+    Replica(
             File dataDir,
             PhysicalTablePath physicalPath,
             TableBucket tableBucket,
@@ -265,7 +267,7 @@ public final class Replica {
             long replicaMaxLagTime,
             IntSupplier minInSyncReplicasSupplier,
             int localTabletServerId,
-            OffsetCheckpointFile.LazyOffsetCheckpoints lazyHighWatermarkCheckpoint,
+            ReplicaWatermarkCheckpoints.Reader watermarkReader,
             DelayedOperationManager<DelayedWrite<?>> delayedWriteManager,
             DelayedOperationManager<DelayedFetchLog> delayedFetchLogManager,
             AdjustIsrManager adjustIsrManager,
@@ -320,7 +322,11 @@ public final class Replica {
         // create a closeable registry for the replica
         this.closeableRegistry = new CloseableRegistry();
 
-        this.logTablet = createLog(dataDir, lazyHighWatermarkCheckpoint);
+        this.logTablet = createLog(dataDir, watermarkReader);
+        this.kvWatermarks =
+                isKvTable()
+                        ? new KvReplicaWatermarks(logTablet, tableInfo.getSchema(), watermarkReader)
+                        : null;
         this.remoteDataDir = remoteDataDir;
         this.clock = clock;
         this.remoteLogManager = remoteLogManager;
@@ -375,6 +381,36 @@ public final class Replica {
 
     public boolean isKvTable() {
         return kvManager != null;
+    }
+
+    /** Returns whether this replica belongs to a main table with secondary indexes. */
+    public boolean hasIndexes() {
+        return !tableInfo.getSchema().getIndexes().isEmpty();
+    }
+
+    /**
+     * Returns the exclusive end of the source prefix acknowledged by every secondary index,
+     * including ASYNC indexes, or -1 for unindexed tables.
+     */
+    public long getAllIndexAckedOffset() {
+        return kvWatermarks == null ? -1L : kvWatermarks.allIndexAckedOffset();
+    }
+
+    /**
+     * Applies fetch or snapshot notification watermarks. Indexed tables ignore snapshot-only
+     * boundaries when the all-index acknowledgement is absent (-1).
+     */
+    public void updateFollowerWatermarks(long minRetainOffset, long allIndexAckedOffset) {
+        if (kvWatermarks != null && minRetainOffset >= 0) {
+            kvWatermarks.onFollowerWatermarks(minRetainOffset, allIndexAckedOffset);
+        }
+    }
+
+    /** Advances index progress without releasing WAL still required for snapshot recovery. */
+    @VisibleForTesting
+    public void updateAllIndexAckedOffset(long acknowledgedOffset) {
+        checkState(hasIndexes(), "Replica %s has no secondary indexes.", tableBucket);
+        kvWatermarks.onIndexAcked(acknowledgedOffset);
     }
 
     public ArrowCompressionInfo getArrowCompressionInfo() {
@@ -823,15 +859,14 @@ public final class Replica {
                     e);
         }
 
-        // init kv tablet and get the snapshot it uses to init if have any
-        Optional<CompletedSnapshot> snapshotUsed = Optional.empty();
+        long restoreStartOffset = 0L;
         Exception lastError = null;
         for (int i = 1; i <= INIT_KV_TABLET_MAX_RETRY_TIMES; i++) {
             try {
                 if (i > 1) {
                     recovery = prepareKvRecovery();
                 }
-                snapshotUsed = initKvTablet(recovery);
+                restoreStartOffset = initKvTablet(recovery);
                 lastError = null;
                 break;
             } catch (Exception e) {
@@ -854,23 +889,34 @@ public final class Replica {
             }
         }
         if (lastError != null) {
-            try {
-                dropKv();
-            } catch (Exception cleanupError) {
-                lastError.addSuppressed(cleanupError);
-            }
+            cleanupFailedKvInitialization(lastError);
             throw new KvStorageException(
                     String.format(
                             "Failed to create KV tablet for bucket %s after %s attempts.",
                             tableBucket, INIT_KV_TABLET_MAX_RETRY_TIMES),
                     lastError);
         }
+        try {
+            kvWatermarks.onLeaderActivated(restoreStartOffset);
+        } catch (RuntimeException e) {
+            cleanupFailedKvInitialization(e);
+            throw e;
+        }
         if (!isHistoricalPartition()) {
-            startPeriodicKvSnapshot(snapshotUsed.orElse(null));
+            startPeriodicKvSnapshot(recovery.snapshot.orElse(null));
+        }
+    }
+
+    private void cleanupFailedKvInitialization(Exception error) {
+        try {
+            dropKv();
+        } catch (Exception cleanupError) {
+            error.addSuppressed(cleanupError);
         }
     }
 
     private void dropKv() {
+        kvWatermarks.onDemoted();
         // Release scanner leases first; otherwise resourceGuard.close() inside kvTablet.close()
         // blocks waiting for them. Runs under leaderIsrUpdateLock(W), so no concurrent register.
         scannerManager.closeScannersForBucket(tableBucket);
@@ -915,11 +961,11 @@ public final class Replica {
     }
 
     /**
-     * Init kv tablet from snapshot if any or just from log.
+     * Initializes the KV tablet from the available snapshot and WAL.
      *
-     * @return the snapshot used to init kv tablet, empty if no any snapshot.
+     * @return the offset from which WAL replay started
      */
-    private Optional<CompletedSnapshot> initKvTablet(KvRecovery recovery) {
+    private long initKvTablet(KvRecovery recovery) {
         checkNotNull(kvManager);
         TableInfo recoveryTableInfo = tableInfo;
         TableConfig tableConfig = recoveryTableInfo.getTableConfig();
@@ -1020,7 +1066,7 @@ public final class Replica {
                 autoIncIDRange = null;
             }
 
-            logTablet.updateMinRetainOffset(restoreStartOffset);
+            kvWatermarks.publishRecoveryBoundary(restoreStartOffset);
             if (isHistoricalPartition()) {
                 checkNotNull(kvTablet, "kv tablet should not be null.")
                         .advanceHistoricalCleanupOffset(restoreStartOffset);
@@ -1047,7 +1093,7 @@ public final class Replica {
             }
         }
 
-        return optCompletedSnapshot;
+        return restoreStartOffset;
     }
 
     private void downloadKvSnapshots(CompletedSnapshot completedSnapshot, Path kvTabletDir)
@@ -1276,7 +1322,7 @@ public final class Replica {
                             closeableRegistryForKv,
                             snapshotIDCounter,
                             kvTablet::getTabletState,
-                            logTablet::updateMinRetainOffset,
+                            kvWatermarks::onSnapshotCommitted,
                             leaderEpoch,
                             coordinatorEpochSupplier,
                             lastCompletedSnapshotLogOffset,
@@ -2155,14 +2201,26 @@ public final class Replica {
      * @param offset offset to be used for truncation.
      */
     public void truncateTo(long offset) throws LogStorageException {
-        inReadLock(leaderIsrUpdateLock, () -> logManager.truncateTo(tableBucket, offset));
+        inReadLock(
+                leaderIsrUpdateLock,
+                () -> {
+                    logManager.truncateTo(tableBucket, offset);
+                    if (kvWatermarks != null) {
+                        kvWatermarks.onLogTruncated();
+                    }
+                });
     }
 
     /** Delete all data in the local log of this bucket and start the log at the new offset. */
     public void truncateFullyAndStartAt(long newOffset) {
         inReadLock(
                 leaderIsrUpdateLock,
-                () -> logManager.truncateFullyAndStartAt(tableBucket, newOffset));
+                () -> {
+                    logManager.truncateFullyAndStartAt(tableBucket, newOffset);
+                    if (kvWatermarks != null) {
+                        kvWatermarks.onLogTruncated();
+                    }
+                });
     }
 
     private LogReadInfo readRecords(FetchParams fetchParams, LogTablet logTablet)
@@ -2171,8 +2229,9 @@ public final class Replica {
         // the fetch do not prevent a follower from coming into sync.
         long initialHighWatermark = logTablet.getHighWatermark();
         long initialLogEndOffset = logTablet.localLogEndOffset();
-        long initialMinRetainOffset =
-                fetchParams.isFromFollower() && isKvTable() ? logTablet.getMinRetainOffset() : -1L;
+        boolean kvFollowerFetch = fetchParams.isFromFollower() && isKvTable();
+        long initialMinRetainOffset = kvFollowerFetch ? logTablet.getMinRetainOffset() : -1L;
+        long initialAllIndexAckedOffset = kvFollowerFetch ? getAllIndexAckedOffset() : -1L;
         long readOffset =
                 fetchParams.fetchOffset() == FetchParams.FETCH_FROM_EARLIEST_OFFSET
                         ? logTablet.logStartOffset()
@@ -2200,7 +2259,11 @@ public final class Replica {
             }
         }
         return new LogReadInfo(
-                fetchDataInfo, initialHighWatermark, initialLogEndOffset, initialMinRetainOffset);
+                fetchDataInfo,
+                initialHighWatermark,
+                initialLogEndOffset,
+                initialMinRetainOffset,
+                initialAllIndexAckedOffset);
     }
 
     /**
@@ -2711,8 +2774,7 @@ public final class Replica {
         return leaderReplicaId != null && leaderReplicaId.equals(localTabletServerId);
     }
 
-    private LogTablet createLog(
-            File dataDir, OffsetCheckpointFile.LazyOffsetCheckpoints lazyHighWatermarkCheckpoint)
+    private LogTablet createLog(File dataDir, ReplicaWatermarkCheckpoints.Reader watermarkReader)
             throws Exception {
         TableConfig tableConfig = getTableConfig();
         LogTablet log =
@@ -2720,7 +2782,7 @@ public final class Replica {
                         dataDir, physicalPath, tableBucket, tableConfig, isKvTable());
         log.applyTableConfig(tableConfig);
         // update high watermark.
-        Optional<Long> watermarkOpt = lazyHighWatermarkCheckpoint.fetch(tableBucket);
+        Optional<Long> watermarkOpt = watermarkReader.readHighWatermark(tableBucket);
         long watermark =
                 watermarkOpt.orElseGet(
                         () -> {

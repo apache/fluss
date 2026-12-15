@@ -197,6 +197,12 @@ public class CommonRpcMessageUtils {
             fetchLogResultForBucket =
                     FetchLogResultForBucket.error(tb, ApiError.fromErrorMessage(respForBucket));
         } else {
+            long minRetainOffset =
+                    respForBucket.hasMinRetainOffset() ? respForBucket.getMinRetainOffset() : -1L;
+            long allIndexAckedOffset =
+                    respForBucket.hasAllIndexAckedOffset()
+                            ? respForBucket.getAllIndexAckedOffset()
+                            : -1L;
             if (respForBucket.hasRemoteLogFetchInfo()) {
                 PbRemoteLogFetchInfo pbRlfInfo = respForBucket.getRemoteLogFetchInfo();
                 String partitionName =
@@ -231,7 +237,11 @@ public class CommonRpcMessageUtils {
                                 pbRlfInfo.getFirstStartPos());
                 fetchLogResultForBucket =
                         FetchLogResultForBucket.remote(
-                                tb, rlFetchInfo, respForBucket.getHighWatermark());
+                                tb,
+                                rlFetchInfo,
+                                respForBucket.getHighWatermark(),
+                                minRetainOffset,
+                                allIndexAckedOffset);
             } else {
                 ByteBuffer recordsBuffer = toByteBuffer(respForBucket.getRecordsSlice());
                 LogRecords records =
@@ -247,9 +257,8 @@ public class CommonRpcMessageUtils {
                                 records,
                                 respForBucket.getHighWatermark(),
                                 hasFilteredEndOffset ? respForBucket.getFilteredEndOffset() : -1L,
-                                respForBucket.hasMinRetainOffset()
-                                        ? respForBucket.getMinRetainOffset()
-                                        : -1L);
+                                minRetainOffset,
+                                allIndexAckedOffset);
             }
         }
 

@@ -1241,6 +1241,9 @@ public class ServerRpcMessageUtils {
             if (bucketResult.hasMinRetainOffset()) {
                 fetchLogRespForBucket.setMinRetainOffset(bucketResult.getMinRetainOffset());
             }
+            if (bucketResult.hasAllIndexAckedOffset()) {
+                fetchLogRespForBucket.setAllIndexAckedOffset(bucketResult.getAllIndexAckedOffset());
+            }
             if (tb.getPartitionId() != null) {
                 fetchLogRespForBucket.setPartitionId(tb.getPartitionId());
             }

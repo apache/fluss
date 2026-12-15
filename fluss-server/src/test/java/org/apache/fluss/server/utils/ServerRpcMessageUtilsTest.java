@@ -621,46 +621,46 @@ class ServerRpcMessageUtilsTest {
     }
 
     @Test
-    void testFetchLogResponseContainsMinRetainOffset() {
-        TableBucket tableBucket = new TableBucket(1L, 0);
-        FetchLogResultForBucket result =
-                FetchLogResultForBucket.records(tableBucket, MemoryLogRecords.EMPTY, 10L, -1L, 8L);
+    void testFetchLogResponsePreservesFollowerOffsets() {
+        TableBucket bucket = new TableBucket(1L, 0);
+        assertFetchRoundTrip(
+                FetchLogResultForBucket.records(bucket, MemoryLogRecords.EMPTY, 30L, -1L, -1L),
+                -1L,
+                -1L);
+        assertFetchRoundTrip(
+                FetchLogResultForBucket.records(bucket, MemoryLogRecords.EMPTY, 30L, -1L, 10L),
+                10L,
+                -1L);
+        assertFetchRoundTrip(
+                FetchLogResultForBucket.records(bucket, MemoryLogRecords.EMPTY, 30L, -1L, 0L, 0L),
+                0L,
+                0L);
+        assertFetchRoundTrip(
+                FetchLogResultForBucket.records(bucket, MemoryLogRecords.EMPTY, 30L, -1L, 10L, 15L),
+                10L,
+                15L);
+        RemoteLogFetchInfo remote =
+                new RemoteLogFetchInfo("file:/tmp/log", null, Collections.emptyList(), 0);
+        assertFetchRoundTrip(FetchLogResultForBucket.remote(bucket, remote, 30L), -1L, -1L);
+        assertFetchRoundTrip(FetchLogResultForBucket.remote(bucket, remote, 30L, 8L, 12L), 8L, 12L);
+    }
 
+    private static void assertFetchRoundTrip(
+            FetchLogResultForBucket result, long expectedRetain, long expectedAck) {
+        TableBucket bucket = result.getTableBucket();
         FetchLogResponse response =
                 ServerRpcMessageUtils.makeFetchLogResponse(
-                        Collections.singletonMap(tableBucket, result));
-
-        PbFetchLogRespForBucket bucketResponse =
+                        Collections.singletonMap(bucket, result));
+        PbFetchLogRespForBucket wire =
                 response.getTablesRespsList().get(0).getBucketsRespsList().get(0);
-        assertThat(bucketResponse.hasMinRetainOffset()).isTrue();
-        assertThat(bucketResponse.getMinRetainOffset()).isEqualTo(8L);
-
-        FetchLogResultForBucket decodedResult =
+        assertThat(wire.hasMinRetainOffset()).isEqualTo(expectedRetain >= 0);
+        assertThat(wire.hasAllIndexAckedOffset()).isEqualTo(expectedAck >= 0);
+        FetchLogResultForBucket decoded =
                 CommonRpcMessageUtils.getFetchLogResultForBucket(
-                        tableBucket, TablePath.of("db", "table"), bucketResponse);
-        assertThat(decodedResult.hasMinRetainOffset()).isTrue();
-        assertThat(decodedResult.getMinRetainOffset()).isEqualTo(8L);
-
-        FetchLogResponse responseWithoutMinRetainOffset =
-                ServerRpcMessageUtils.makeFetchLogResponse(
-                        Collections.singletonMap(
-                                tableBucket,
-                                FetchLogResultForBucket.records(
-                                        tableBucket, MemoryLogRecords.EMPTY, 10L, -1L, -1L)));
-        PbFetchLogRespForBucket bucketResponseWithoutMinRetainOffset =
-                responseWithoutMinRetainOffset
-                        .getTablesRespsList()
-                        .get(0)
-                        .getBucketsRespsList()
-                        .get(0);
-        assertThat(bucketResponseWithoutMinRetainOffset.hasMinRetainOffset()).isFalse();
-        assertThat(
-                        CommonRpcMessageUtils.getFetchLogResultForBucket(
-                                        tableBucket,
-                                        TablePath.of("db", "table"),
-                                        bucketResponseWithoutMinRetainOffset)
-                                .hasMinRetainOffset())
-                .isFalse();
+                        bucket, TablePath.of("db", "table"), wire);
+        assertThat(decoded.fetchFromRemote()).isEqualTo(result.fetchFromRemote());
+        assertThat(decoded.getMinRetainOffset()).isEqualTo(expectedRetain);
+        assertThat(decoded.getAllIndexAckedOffset()).isEqualTo(expectedAck);
     }
 
     @Test

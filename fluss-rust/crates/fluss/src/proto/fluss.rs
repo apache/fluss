@@ -1720,10 +1720,12 @@ pub struct PbFetchLogRespForBucket {
     /// its next fetch from the later of this offset and the end of the records it received.
     #[prost(int64, optional, tag = "9")]
     pub filtered_end_offset: ::core::option::Option<i64>,
-    /// The safe local log retention boundary confirmed by a committed KV snapshot. This is only
-    /// returned for KV follower fetches and is distinct from the physical log_start_offset.
+    /// The leader-computed WAL retention boundary for KV follower fetches. Distinct from physical log_start_offset.
     #[prost(int64, optional, tag = "10")]
     pub min_retain_offset: ::core::option::Option<i64>,
+    /// The exclusive offset acknowledged by all secondary indexes. Only returned to followers of indexed main tables.
+    #[prost(int64, optional, tag = "11")]
+    pub all_index_acked_offset: ::core::option::Option<i64>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PbPutKvReqForBucket {

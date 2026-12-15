@@ -34,7 +34,6 @@ import org.apache.fluss.exception.InvalidRequiredAcksException;
 import org.apache.fluss.exception.KvStorageException;
 import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.LogOffsetOutOfRangeException;
-import org.apache.fluss.exception.LogStorageException;
 import org.apache.fluss.exception.LookupLimitExceededException;
 import org.apache.fluss.exception.NonPrimaryKeyTableException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
@@ -107,7 +106,6 @@ import org.apache.fluss.server.log.LogManager;
 import org.apache.fluss.server.log.LogOffsetMetadata;
 import org.apache.fluss.server.log.LogReadInfo;
 import org.apache.fluss.server.log.LogTablet;
-import org.apache.fluss.server.log.checkpoint.OffsetCheckpointFile;
 import org.apache.fluss.server.log.remote.RemoteLogManager;
 import org.apache.fluss.server.metadata.ClusterMetadata;
 import org.apache.fluss.server.metadata.TableMetadata;
@@ -185,7 +183,8 @@ import static org.apache.fluss.utils.concurrent.LockUtils.inLock;
 public class ReplicaManager implements ServerReconfigurable {
     private static final Logger LOG = LoggerFactory.getLogger(ReplicaManager.class);
 
-    public static final String HIGH_WATERMARK_CHECKPOINT_FILE_NAME = "high-watermark-checkpoint";
+    public static final String HIGH_WATERMARK_CHECKPOINT_FILE_NAME =
+            ReplicaWatermarkCheckpoints.HIGH_WATERMARK_CHECKPOINT_FILE_NAME;
 
     /**
      * The first PUT_KV API version whose clients understand the {@link
@@ -202,7 +201,7 @@ public class ReplicaManager implements ServerReconfigurable {
     private final ZooKeeperClient zkClient;
     protected final int serverId;
     private final AtomicBoolean highWatermarkCheckPointThreadStarted = new AtomicBoolean(false);
-    private final Map<File, OffsetCheckpointFile> highWatermarkCheckpoints;
+    private final Map<File, ReplicaWatermarkCheckpoints> watermarkCheckpoints;
     private final LocalDiskManager localDiskManager;
 
     @GuardedBy("replicaStateChangeLock")
@@ -336,12 +335,9 @@ public class ReplicaManager implements ServerReconfigurable {
         this.serverId = serverId;
         this.metadataCache = metadataCache;
 
-        this.highWatermarkCheckpoints = new HashMap<>();
+        this.watermarkCheckpoints = new HashMap<>();
         for (File dataDir : localDiskManager.dataDirs()) {
-            highWatermarkCheckpoints.put(
-                    dataDir,
-                    new OffsetCheckpointFile(
-                            new File(dataDir, HIGH_WATERMARK_CHECKPOINT_FILE_NAME)));
+            watermarkCheckpoints.put(dataDir, new ReplicaWatermarkCheckpoints(dataDir));
         }
         this.delayedWriteManager =
                 new DelayedOperationManager<>(
@@ -614,6 +610,8 @@ public class ReplicaManager implements ServerReconfigurable {
 
                     List<NotifyLeaderAndIsrData> replicasToBeLeader = new ArrayList<>();
                     List<NotifyLeaderAndIsrData> replicasToBeFollower = new ArrayList<>();
+                    Map<File, ReplicaWatermarkCheckpoints.Reader> watermarkReaders =
+                            new HashMap<>();
                     for (NotifyLeaderAndIsrData data : notifyLeaderAndIsrDataList) {
                         LOG.info(
                                 "Try to become leaderAndFollower for {} with isr {}, replicas: {}",
@@ -622,7 +620,8 @@ public class ReplicaManager implements ServerReconfigurable {
                                 data.getReplicas());
                         TableBucket tb = data.getTableBucket();
                         try {
-                            boolean becomeLeader = validateAndGetIsBecomeLeader(data);
+                            boolean becomeLeader =
+                                    validateAndGetIsBecomeLeader(data, watermarkReaders);
                             if (becomeLeader) {
                                 replicasToBeLeader.add(data);
                             } else {
@@ -1483,9 +1482,9 @@ public class ReplicaManager implements ServerReconfigurable {
                             "notifyKvSnapshotOffset");
                     // update the snapshot offset.
                     TableBucket tb = notifyKvSnapshotOffsetData.getTableBucket();
-                    LogTablet logTablet = getReplicaOrException(tb).getLogTablet();
-                    logTablet.updateMinRetainOffset(
-                            notifyKvSnapshotOffsetData.getMinRetainOffset());
+                    Replica replica = getReplicaOrException(tb);
+                    replica.updateFollowerWatermarks(
+                            notifyKvSnapshotOffsetData.getMinRetainOffset(), -1L);
                     responseCallback.accept(new NotifyKvSnapshotOffsetResponse());
                 });
     }
@@ -1990,9 +1989,8 @@ public class ReplicaManager implements ServerReconfigurable {
                                 fetchedData.hasFilteredEndOffset()
                                         ? fetchedData.getFilteredEndOffset()
                                         : -1L,
-                                readInfo.hasMinRetainOffset()
-                                        ? readInfo.getMinRetainOffset()
-                                        : -1L);
+                                readInfo.getMinRetainOffset(),
+                                readInfo.getAllIndexAckedOffset());
                 logReadResult.put(
                         tb,
                         new LogReadResult(fetchLogResult, fetchedData.getFetchOffsetMetadata()));
@@ -2017,7 +2015,7 @@ public class ReplicaManager implements ServerReconfigurable {
 
                 FetchLogResultForBucket result;
                 if (replica != null && e instanceof LogOffsetOutOfRangeException) {
-                    result = handleFetchOutOfRangeException(replica, fetchOffset, e);
+                    result = handleFetchOutOfRangeException(replica, fetchParams, e);
                 } else {
                     result = FetchLogResultForBucket.error(tb, ApiError.fromThrowable(e));
                 }
@@ -2069,8 +2067,9 @@ public class ReplicaManager implements ServerReconfigurable {
     }
 
     private FetchLogResultForBucket handleFetchOutOfRangeException(
-            Replica replica, long fetchOffset, Exception e) {
+            Replica replica, FetchParams fetchParams, Exception e) {
         TableBucket tb = replica.getTableBucket();
+        long fetchOffset = fetchParams.fetchOffset();
         if (fetchOffset == FetchParams.FETCH_FROM_EARLIEST_OFFSET) {
             fetchOffset = replica.getLogStartOffset();
         }
@@ -2090,8 +2089,13 @@ public class ReplicaManager implements ServerReconfigurable {
             try {
                 RemoteLogFetchInfo remoteLogFetchInfo = fetchLogFromRemote(replica, fetchOffset);
                 if (remoteLogFetchInfo != null) {
+                    boolean kvFollower = fetchParams.isFromFollower() && replica.isKvTable();
                     return FetchLogResultForBucket.remote(
-                            tb, remoteLogFetchInfo, replica.getLogHighWatermark());
+                            tb,
+                            remoteLogFetchInfo,
+                            replica.getLogHighWatermark(),
+                            kvFollower ? replica.getLogTablet().getMinRetainOffset() : -1L,
+                            kvFollower ? replica.getAllIndexAckedOffset() : -1L);
                 }
             } catch (Exception ex) {
                 return FetchLogResultForBucket.error(tb, ApiError.fromThrowable(ex));
@@ -2171,31 +2175,33 @@ public class ReplicaManager implements ServerReconfigurable {
         }
     }
 
-    /** Flushes the high watermark value for all buckets to the high watermark checkpoint file. */
+    /** Checkpoints high watermarks and replaces index progress in every data directory. */
     @VisibleForTesting
     void checkpointHighWatermarks() {
-        List<Replica> onlineReplicasList = getOnlineReplicaList();
-        if (onlineReplicasList.isEmpty()) {
-            return;
-        }
-
         Map<File, Map<TableBucket, Long>> highWatermarksByDir = new HashMap<>();
-        for (Replica replica : onlineReplicasList) {
+        Map<File, Map<TableBucket, Long>> allIndexWatermarksByDir = new HashMap<>();
+        for (Replica replica : getOnlineReplicaList()) {
             LogTablet logTablet = replica.getLogTablet();
+            long highWatermark = logTablet.getHighWatermark();
             highWatermarksByDir
                     .computeIfAbsent(logTablet.getDataDir(), ignored -> new HashMap<>())
-                    .put(logTablet.getTableBucket(), logTablet.getHighWatermark());
-        }
-
-        for (Map.Entry<File, Map<TableBucket, Long>> entry : highWatermarksByDir.entrySet()) {
-            if (!entry.getValue().isEmpty()) {
-                try {
-                    highWatermarkCheckpoints.get(entry.getKey()).write(entry.getValue());
-                } catch (Exception e) {
-                    throw new LogStorageException("Error while writing to high watermark file", e);
-                }
+                    .put(logTablet.getTableBucket(), highWatermark);
+            if (replica.hasIndexes()) {
+                allIndexWatermarksByDir
+                        .computeIfAbsent(logTablet.getDataDir(), ignored -> new HashMap<>())
+                        .put(
+                                logTablet.getTableBucket(),
+                                Math.min(replica.getAllIndexAckedOffset(), highWatermark));
             }
         }
+
+        // A failed index write must not prevent another disk's high watermark checkpoint.
+        highWatermarksByDir.forEach(
+                (dir, offsets) -> watermarkCheckpoints.get(dir).writeHighWatermarks(offsets));
+        watermarkCheckpoints.forEach(
+                (dir, checkpoints) ->
+                        checkpoints.writeIndexOffsets(
+                                allIndexWatermarksByDir.getOrDefault(dir, Collections.emptyMap())));
     }
 
     /**
@@ -2370,10 +2376,12 @@ public class ReplicaManager implements ServerReconfigurable {
      * validate notify leader and isr data, if the data is invalid, throw exception. otherwise,
      * return the data is to become leader or not.
      */
-    protected boolean validateAndGetIsBecomeLeader(NotifyLeaderAndIsrData data) {
+    private boolean validateAndGetIsBecomeLeader(
+            NotifyLeaderAndIsrData data,
+            Map<File, ReplicaWatermarkCheckpoints.Reader> watermarkReaders) {
         TableBucket tb = data.getTableBucket();
         Replica replica =
-                maybeCreateReplica(data)
+                maybeCreateReplica(data, watermarkReaders)
                         .orElseThrow(
                                 () ->
                                         new StorageException(
@@ -2641,7 +2649,14 @@ public class ReplicaManager implements ServerReconfigurable {
         }
     }
 
+    /** Loads a single replica outside an assignment batch. */
     protected Optional<Replica> maybeCreateReplica(NotifyLeaderAndIsrData data) {
+        return maybeCreateReplica(data, new HashMap<>());
+    }
+
+    private Optional<Replica> maybeCreateReplica(
+            NotifyLeaderAndIsrData data,
+            Map<File, ReplicaWatermarkCheckpoints.Reader> watermarkReaders) {
         Optional<Replica> replicaOpt = Optional.empty();
         try {
             TableBucket tb = data.getTableBucket();
@@ -2679,8 +2694,8 @@ public class ReplicaManager implements ServerReconfigurable {
                                 conf.get(ConfigOptions.LOG_REPLICA_MAX_LAG_TIME).toMillis(),
                                 this::getMinInSyncReplicas,
                                 serverId,
-                                new OffsetCheckpointFile.LazyOffsetCheckpoints(
-                                        highWatermarkCheckpoints.get(dataDir)),
+                                watermarkReaders.computeIfAbsent(
+                                        dataDir, dir -> watermarkCheckpoints.get(dir).newReader()),
                                 delayedWriteManager,
                                 delayedFetchLogManager,
                                 adjustIsrManager,

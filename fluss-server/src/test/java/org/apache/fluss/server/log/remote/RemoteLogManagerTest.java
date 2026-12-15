@@ -64,6 +64,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -71,6 +72,7 @@ import static org.apache.fluss.record.TestData.DATA1_PHYSICAL_TABLE_PATH;
 import static org.apache.fluss.record.TestData.DATA1_PHYSICAL_TABLE_PATH_PA_2024;
 import static org.apache.fluss.record.TestData.DATA1_SCHEMA;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_ID;
+import static org.apache.fluss.record.TestData.DATA1_TABLE_ID_PK;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH_PK;
 import static org.apache.fluss.server.coordinator.CoordinatorContext.INITIAL_COORDINATOR_EPOCH;
@@ -83,6 +85,63 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link RemoteLogManager}. */
 class RemoteLogManagerTest extends RemoteLogTestBase {
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "true,false", "false,true", "true,true"})
+    void testKvRemoteCleanupRespectsBothBounds(boolean indexed, boolean lake) throws Exception {
+        Replica replica;
+        if (indexed) {
+            replica = makeIndexedLeader();
+        } else {
+            makeKvTableAsLeader(DATA1_TABLE_ID_PK, DATA1_TABLE_PATH_PK, 0);
+            replica = replicaManager.getReplicaOrException(new TableBucket(DATA1_TABLE_ID_PK, 0));
+        }
+        LogTablet log = replica.getLogTablet();
+        if (lake) {
+            updateTableConfig(replica, ConfigOptions.TABLE_DATALAKE_ENABLED, "true");
+            log.updateLakeLogEndOffset(10L);
+        }
+        addMultiSegmentsToLogTablet(log, 5, false);
+        if (indexed) {
+            replica.updateAllIndexAckedOffset(40L);
+        }
+        remoteLogTaskScheduler.triggerPeriodicScheduledTasks();
+        RemoteLogTablet remote = remoteLogManager.remoteLogTablet(replica.getTableBucket());
+        assertThat(remote.allRemoteLogSegments()).hasSize(4);
+        manualClock.advanceTime(Duration.ofDays(8));
+        log.updateMinRetainOffset(20L);
+        remoteLogTaskScheduler.triggerPeriodicScheduledTasks();
+        assertThat(remote.getRemoteLogStartOffset()).isEqualTo(lake ? 10L : 20L);
+        if (lake) {
+            log.updateLakeLogEndOffset(40L);
+            remoteLogTaskScheduler.triggerPeriodicScheduledTasks();
+            assertThat(remote.getRemoteLogStartOffset()).isEqualTo(20L);
+        }
+        log.updateMinRetainOffset(40L);
+        remoteLogTaskScheduler.triggerPeriodicScheduledTasks();
+        assertThat(remote.allRemoteLogSegments()).isEmpty();
+    }
+
+    @Test
+    void testIndexedFetchOffsetsOnlyReturnedToFollowers() throws Exception {
+        Replica replica = makeIndexedLeader();
+        LogTablet log = replica.getLogTablet();
+        addMultiSegmentsToLogTablet(log, 5);
+        replica.updateAllIndexAckedOffset(45L);
+        log.updateMinRetainOffset(40L);
+        remoteLogTaskScheduler.triggerPeriodicScheduledTasks();
+        log.updateRemoteLogOffsets(0L, 40L, 40L);
+        assertThat(log.localLogStartOffset()).isPositive();
+        for (long offset : new long[] {0L, 50L}) {
+            for (int reader : new int[] {-1, 2}) {
+                FetchLogResultForBucket result = fetch(replica.getTableBucket(), offset, reader);
+                assertThat(result.getError()).isEqualTo(ApiError.NONE);
+                assertThat(result.fetchFromRemote()).isEqualTo(offset == 0L);
+                assertThat(result.getMinRetainOffset()).isEqualTo(reader == -1 ? -1L : 40L);
+                assertThat(result.getAllIndexAckedOffset()).isEqualTo(reader == -1 ? -1L : 45L);
+            }
+        }
+    }
 
     @BeforeEach
     public void setup() throws Exception {
@@ -378,7 +437,7 @@ class RemoteLogManagerTest extends RemoteLogTestBase {
         logTablet.updateRemoteLogOffsets(0L, 20L, 40L);
         assertThat(logTablet.localLogStartOffset()).isEqualTo(20L);
 
-        FetchLogResultForBucket localResult = fetch(tableBucket, 25L);
+        FetchLogResultForBucket localResult = fetch(tableBucket, 25L, -1);
         assertThat(localResult.getError()).isEqualTo(ApiError.NONE);
         assertThat(localResult.fetchFromRemote()).isFalse();
 
@@ -389,7 +448,7 @@ class RemoteLogManagerTest extends RemoteLogTestBase {
         assertThat(logTablet.localLogStartOffset()).isEqualTo(30L);
         assertThat(logTablet.canFetchFromRemoteLog(25L)).isTrue();
 
-        FetchLogResultForBucket remoteResult = fetch(tableBucket, 25L);
+        FetchLogResultForBucket remoteResult = fetch(tableBucket, 25L, -1);
         assertThat(remoteResult.getError()).isEqualTo(ApiError.NONE);
         assertThat(remoteResult.fetchFromRemote()).isTrue();
     }
@@ -999,18 +1058,18 @@ class RemoteLogManagerTest extends RemoteLogTestBase {
         assertThat(remoteLogTablet.allRemoteLogSegments().size()).isGreaterThan(4);
     }
 
-    private FetchLogResultForBucket fetch(TableBucket tableBucket, long fetchOffset)
+    private FetchLogResultForBucket fetch(TableBucket tableBucket, long fetchOffset, int reader)
             throws Exception {
         CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> future =
                 new CompletableFuture<>();
         replicaManager.fetchLogRecords(
-                new FetchParams(-1, Integer.MAX_VALUE),
+                new FetchParams(reader, Integer.MAX_VALUE),
                 Collections.singletonMap(
                         tableBucket,
                         new FetchReqInfo(tableBucket.getTableId(), fetchOffset, 1024 * 1024)),
                 null,
                 future::complete);
-        return future.get().get(tableBucket);
+        return future.get(10, TimeUnit.SECONDS).get(tableBucket);
     }
 
     private static Stream<Arguments> stopArgs() {
