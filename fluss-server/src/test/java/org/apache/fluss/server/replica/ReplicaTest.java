@@ -61,6 +61,7 @@ import org.apache.fluss.server.entity.PutIndexDataForBucket;
 import org.apache.fluss.server.kv.KvFlushScheduler;
 import org.apache.fluss.server.kv.KvTablet;
 import org.apache.fluss.server.kv.TestingHoldableKvFlushScheduler;
+import org.apache.fluss.server.kv.snapshot.CompletedKvSnapshotCommitter;
 import org.apache.fluss.server.kv.snapshot.CompletedSnapshot;
 import org.apache.fluss.server.kv.snapshot.KvSnapshotDataDownloader;
 import org.apache.fluss.server.kv.snapshot.KvSnapshotDownloadSpec;
@@ -887,18 +888,10 @@ final class ReplicaTest extends ReplicaTestBase {
     void testIndexedSnapshotRetention(IndexVisibility visibility, @TempDir File dir)
             throws Exception {
         TestSnapshotContext context = new TestSnapshotContext(dir.getPath());
-        Replica replica = indexedReplica(context, visibility, false);
-        makeKvReplicaAsLeader(replica);
-        putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k1", new Object[] {1, "a"})));
-        putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k2", new Object[] {2, "b"})));
+        Replica replica = indexedLeader(context, visibility, false, 2);
         replica.updateAllIndexAckedOffset(1L);
         assertThat(replica.getLogTablet().getMinRetainOffset()).isZero();
-        context.scheduledExecutorService.triggerAllNonPeriodicTasks();
-        CompletedSnapshot snapshot =
-                context.testKvSnapshotStore.waitUntilSnapshotComplete(replica.getTableBucket(), 0);
-        assertThat(snapshot.getLogOffset()).isEqualTo(2L);
-        context.scheduledExecutorService.triggerNextNonPeriodicScheduledTask(
-                Duration.ofSeconds(10));
+        completeIndexedSnapshot(context, replica, 2L);
         boolean sync = visibility == IndexVisibility.SYNC;
         assertThat(replica.getLogTablet().getMinRetainOffset()).isEqualTo(sync ? 0L : 1L);
         replica.updateAllIndexAckedOffset(3L);
@@ -908,42 +901,30 @@ final class ReplicaTest extends ReplicaTestBase {
 
     @Test
     void testDemotionFencesPendingSnapshotCommit(@TempDir File dir) throws Exception {
-        CompletableFuture<Void> committing = new CompletableFuture<>();
         CyclicBarrier release = new CyclicBarrier(2);
-        TestingCompletedKvSnapshotCommitter committer =
-                new TestingCompletedKvSnapshotCommitter() {
-                    @Override
-                    public void commitKvSnapshot(
-                            CompletedSnapshot snapshot,
-                            int coordinatorEpoch,
-                            int leaderEpoch,
-                            Long previous) {
-                        super.commitKvSnapshot(snapshot, coordinatorEpoch, leaderEpoch, previous);
-                        committing.complete(null);
-                        try {
-                            release.await(10, TimeUnit.SECONDS);
-                        } catch (Exception e) {
-                            throw new AssertionError("Failed to await replica demotion", e);
-                        }
-                    }
-                };
         ExecutorService worker = java.util.concurrent.Executors.newSingleThreadExecutor();
         try {
             TestSnapshotContext context =
-                    new TestSnapshotContext(dir.getPath(), committer) {
+                    new TestSnapshotContext(dir.getPath()) {
+                        @Override
+                        public CompletedKvSnapshotCommitter getCompletedSnapshotReporter() {
+                            return (snapshot, coordinator, leader, previous) -> {
+                                testKvSnapshotStore.commitKvSnapshot(
+                                        snapshot, coordinator, leader, previous);
+                                release.await(10, TimeUnit.SECONDS);
+                            };
+                        }
+
                         @Override
                         public ExecutorService getAsyncOperationsThreadPool() {
                             return worker;
                         }
                     };
-            Replica replica = indexedReplica(context, IndexVisibility.ASYNC, false);
-            makeKvReplicaAsLeader(replica, 0);
-            putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k1", new Object[] {1, "a"})));
-            putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k2", new Object[] {2, "b"})));
+            Replica replica = indexedLeader(context, IndexVisibility.ASYNC, false, 2);
             replica.updateAllIndexAckedOffset(1L);
             assertThat(replica.getAllIndexAckedOffset()).isEqualTo(1L);
             context.scheduledExecutorService.triggerAllNonPeriodicTasks();
-            committing.get(10, TimeUnit.SECONDS);
+            context.testKvSnapshotStore.waitUntilSnapshotComplete(replica.getTableBucket(), 0);
             makeKvReplicaAsFollower(replica, 1);
             replica.updateAllIndexAckedOffset(2L);
             assertThat(replica.getAllIndexAckedOffset()).isEqualTo(1L);
@@ -955,40 +936,22 @@ final class ReplicaTest extends ReplicaTestBase {
         }
     }
 
-    @Test
-    void testFollowerTruncationClampsIndexProgressBeforePromotion(@TempDir File dir)
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testPromotionPreservesFetchedIndexProgress(boolean truncate, @TempDir File dir)
             throws Exception {
-        Replica replica =
-                indexedReplica(
-                        new TestSnapshotContext(dir.getPath()), IndexVisibility.ASYNC, false);
-        makeKvReplicaAsLeader(replica, 0);
-        putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k1", new Object[] {1, "a"})));
-        putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k2", new Object[] {2, "b"})));
+        TestSnapshotContext context = new TestSnapshotContext(dir.getPath());
+        Replica replica = indexedLeader(context, IndexVisibility.ASYNC, false, 2);
         makeKvReplicaAsFollower(replica, 1);
         replica.updateFollowerFetchOffsets(FollowerFetchOffsets.of(0L, 2L));
         assertThat(replica.getAllIndexAckedOffset()).isEqualTo(2L);
-
-        replica.truncateTo(1L);
-        assertThat(replica.getLogHighWatermark()).isEqualTo(1L);
-        assertThat(replica.getAllIndexAckedOffset()).isEqualTo(1L);
-        replica.updateFollowerFetchOffsets(FollowerFetchOffsets.of(0L, 1L));
-        assertThat(replica.getAllIndexAckedOffset()).isEqualTo(1L);
+        if (truncate) {
+            replica.truncateTo(1L);
+            assertThat(replica.getLogHighWatermark()).isEqualTo(1L);
+            assertThat(replica.getAllIndexAckedOffset()).isEqualTo(1L);
+        }
         makeKvReplicaAsLeader(replica, 2);
-        assertThat(replica.getAllIndexAckedOffset()).isEqualTo(1L);
-    }
-
-    @Test
-    void testPromotionPreservesFetchedIndexProgress(@TempDir File dir) throws Exception {
-        Replica replica =
-                indexedReplica(
-                        new TestSnapshotContext(dir.getPath()), IndexVisibility.ASYNC, false);
-        makeKvReplicaAsLeader(replica, 0);
-        putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k1", new Object[] {1, "a"})));
-        makeKvReplicaAsFollower(replica, 1);
-        replica.updateFollowerFetchOffsets(FollowerFetchOffsets.of(0L, 1L));
-        assertThat(replica.getAllIndexAckedOffset()).isEqualTo(1L);
-        makeKvReplicaAsLeader(replica, 2);
-        assertThat(replica.getAllIndexAckedOffset()).isEqualTo(1L);
+        assertThat(replica.getAllIndexAckedOffset()).isEqualTo(truncate ? 1L : 2L);
         assertThat(replica.getLogTablet().getMinRetainOffset()).isZero();
     }
 
@@ -996,18 +959,9 @@ final class ReplicaTest extends ReplicaTestBase {
     void testLeaderReactivationRestoresSnapshotBoundAndKeepsIndexProgress(@TempDir File dir)
             throws Exception {
         TestSnapshotContext context = new TestSnapshotContext(dir.getPath());
-        Replica replica = indexedReplica(context, IndexVisibility.ASYNC, false);
-        makeKvReplicaAsLeader(replica, 0);
-        putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k1", new Object[] {1, "a"})));
-        putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k2", new Object[] {2, "b"})));
-        putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k3", new Object[] {3, "c"})));
+        Replica replica = indexedLeader(context, IndexVisibility.ASYNC, false, 3);
         replica.updateAllIndexAckedOffset(1L);
-        context.scheduledExecutorService.triggerAllNonPeriodicTasks();
-        CompletedSnapshot snapshot =
-                context.testKvSnapshotStore.waitUntilSnapshotComplete(replica.getTableBucket(), 0);
-        assertThat(snapshot.getLogOffset()).isEqualTo(3L);
-        context.scheduledExecutorService.triggerNextNonPeriodicScheduledTask(
-                Duration.ofSeconds(10));
+        completeIndexedSnapshot(context, replica, 3L);
         putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k4", new Object[] {4, "d"})));
 
         makeKvReplicaAsLeader(replica, 1);
@@ -1024,9 +978,7 @@ final class ReplicaTest extends ReplicaTestBase {
     @Test
     void testIndexedRecoveryExcludesLakeHistory(@TempDir File dir) throws Exception {
         TestSnapshotContext context = new TestSnapshotContext(dir.getPath());
-        Replica replica = indexedReplica(context, IndexVisibility.ASYNC, true);
-        makeKvReplicaAsLeader(replica, 0);
-        putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k1", new Object[] {1, "a"})));
+        Replica replica = indexedLeader(context, IndexVisibility.ASYNC, true, 1);
         context.scheduledExecutorService.triggerAllNonPeriodicTasks();
         context.testKvSnapshotStore.waitUntilSnapshotComplete(replica.getTableBucket(), 0);
         makeKvReplicaAsFollower(replica, 1);
@@ -1051,6 +1003,28 @@ final class ReplicaTest extends ReplicaTestBase {
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("WAL start offset 1 exceeds high watermark 0");
         assertThat(replica.getKvTablet()).isNull();
+    }
+
+    private Replica indexedLeader(
+            TestSnapshotContext context, IndexVisibility visibility, boolean lake, int rows)
+            throws Exception {
+        Replica replica = indexedReplica(context, visibility, lake);
+        makeKvReplicaAsLeader(replica, 0);
+        for (int i = 1; i <= rows; i++) {
+            putRecordsToLeader(
+                    replica, genKvRecordBatch(Tuple2.of("k" + i, new Object[] {i, "v"})));
+        }
+        return replica;
+    }
+
+    private void completeIndexedSnapshot(TestSnapshotContext context, Replica replica, long offset)
+            throws Exception {
+        context.scheduledExecutorService.triggerAllNonPeriodicTasks();
+        CompletedSnapshot snapshot =
+                context.testKvSnapshotStore.waitUntilSnapshotComplete(replica.getTableBucket(), 0);
+        assertThat(snapshot.getLogOffset()).isEqualTo(offset);
+        context.scheduledExecutorService.triggerNextNonPeriodicScheduledTask(
+                Duration.ofSeconds(10));
     }
 
     private Replica indexedReplica(

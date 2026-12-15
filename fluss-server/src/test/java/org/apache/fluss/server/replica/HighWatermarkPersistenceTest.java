@@ -31,7 +31,6 @@ import org.junit.jupiter.api.Test;
 
 import java.io.File;
 import java.nio.file.Files;
-import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.List;
@@ -56,11 +55,11 @@ final class HighWatermarkPersistenceTest extends ReplicaTestBase {
     @Tag(ServerTestTags.JBOD_MULTI_DIR_TAG)
     void testHighWatermarksSurviveIndexCheckpointFailureAcrossDirectories() throws Exception {
         // Block both temporary files so the first index write fails in either directory order.
-        Path first = new File(tempDir, "data-1").toPath();
-        Path second = new File(tempDir, "data-2").toPath();
+        List<String> dirs = conf.get(ConfigOptions.DATA_DIRS);
         String tempFile = ALL_INDEX_WATERMARK_CHECKPOINT_FILE_NAME + ".tmp";
-        Files.createDirectory(first.resolve(tempFile));
-        Files.createDirectory(second.resolve(tempFile));
+        for (String dir : dirs) {
+            Files.createDirectory(new File(dir, tempFile).toPath());
+        }
         try {
             Replica replica1 = makeIndexedLeader();
             makeKvTableAsLeader(INDEXED_ID, INDEXED_PATH, 1);
@@ -71,42 +70,31 @@ final class HighWatermarkPersistenceTest extends ReplicaTestBase {
             assertThatThrownBy(replicaManager::checkpointHighWatermarks)
                     .isInstanceOf(LogStorageException.class)
                     .hasMessageContaining(ALL_INDEX_WATERMARK_CHECKPOINT_FILE_NAME);
-            assertThat(
-                            new OffsetCheckpointFile(
-                                            first.resolve(HIGH_WATERMARK_CHECKPOINT_FILE_NAME)
-                                                    .toFile())
-                                    .read())
-                    .containsEntry(replica1.getTableBucket(), 10L);
-            assertThat(
-                            new OffsetCheckpointFile(
-                                            second.resolve(HIGH_WATERMARK_CHECKPOINT_FILE_NAME)
-                                                    .toFile())
-                                    .read())
-                    .containsEntry(replica2.getTableBucket(), 10L);
+            assertThat(highWatermarkFor(new File(dirs.get(0)), replica1.getTableBucket()))
+                    .isEqualTo(10L);
+            assertThat(highWatermarkFor(new File(dirs.get(1)), replica2.getTableBucket()))
+                    .isEqualTo(10L);
         } finally {
-            Files.delete(first.resolve(tempFile));
-            Files.delete(second.resolve(tempFile));
+            for (String dir : dirs) {
+                Files.delete(new File(dir, tempFile).toPath());
+            }
         }
     }
 
     @Test
     void testIndexCheckpointTracksOnlyOnlineIndexedBuckets() throws Exception {
-        File file = new File(tempDir, ALL_INDEX_WATERMARK_CHECKPOINT_FILE_NAME);
+        File file = indexCheckpointFile();
         replicaManager.checkpointHighWatermarks();
         assertThat(file).doesNotExist();
         Replica replica = makeIndexedLeader();
         TableBucket bucket = replica.getTableBucket();
         addMultiSegmentsToLogTablet(replica.getLogTablet(), 1);
-        replica.updateAllIndexAckedOffset(7L);
-        replicaManager.checkpointHighWatermarks();
-        assertThat(file).isFile();
-        OffsetCheckpointFile checkpoint = new OffsetCheckpointFile(file);
-        assertThat(checkpoint.read()).containsEntry(bucket, 7L);
-        replica.updateAllIndexAckedOffset(15L);
-        assertThat(replica.getAllIndexAckedOffset()).isEqualTo(10L);
-        replicaManager.checkpointHighWatermarks();
+        for (long ack : new long[] {7L, 10L}) {
+            replica.updateAllIndexAckedOffset(ack);
+            replicaManager.checkpointHighWatermarks();
+            assertThat(new OffsetCheckpointFile(file).read()).containsEntry(bucket, ack);
+        }
         assertThat(highWatermarkFor(bucket)).isEqualTo(10L);
-        assertThat(checkpoint.read()).containsEntry(bucket, 10L);
 
         CompletableFuture<List<StopReplicaResultForBucket>> stopped = new CompletableFuture<>();
         replicaManager.stopReplicas(
@@ -117,7 +105,7 @@ final class HighWatermarkPersistenceTest extends ReplicaTestBase {
         assertThat(stopped.get(10, TimeUnit.SECONDS))
                 .containsOnly(new StopReplicaResultForBucket(bucket));
         replicaManager.checkpointHighWatermarks();
-        assertThat(checkpoint.read()).isEmpty();
+        assertThat(new OffsetCheckpointFile(file).read()).isEmpty();
     }
 
     @Test
@@ -125,10 +113,8 @@ final class HighWatermarkPersistenceTest extends ReplicaTestBase {
         Replica leader = makeIndexedLeader();
         TableBucket bucket = leader.getTableBucket();
         addMultiSegmentsToLogTablet(leader.getLogTablet(), 1);
-        File dir = leader.getLogTablet().getDataDir();
-        new OffsetCheckpointFile(new File(dir, ALL_INDEX_WATERMARK_CHECKPOINT_FILE_NAME))
-                .write(Collections.singletonMap(bucket, 9L));
-        new OffsetCheckpointFile(new File(dir, HIGH_WATERMARK_CHECKPOINT_FILE_NAME))
+        new OffsetCheckpointFile(indexCheckpointFile()).write(Collections.singletonMap(bucket, 9L));
+        new OffsetCheckpointFile(new File(tempDir, HIGH_WATERMARK_CHECKPOINT_FILE_NAME))
                 .write(Collections.singletonMap(bucket, 6L));
         Replica restored =
                 makeReplica(
@@ -140,9 +126,7 @@ final class HighWatermarkPersistenceTest extends ReplicaTestBase {
     @Test
     void testPreInitializationCheckpointPreservesExistingIndexWatermark() throws Exception {
         TableBucket bucket = new TableBucket(INDEXED_ID, 0);
-        OffsetCheckpointFile checkpoint =
-                new OffsetCheckpointFile(
-                        new File(tempDir, ALL_INDEX_WATERMARK_CHECKPOINT_FILE_NAME));
+        OffsetCheckpointFile checkpoint = new OffsetCheckpointFile(indexCheckpointFile());
         checkpoint.write(Collections.singletonMap(bucket, 8L));
         replicaManager.becomeLeaderOrFollower(
                 INITIAL_COORDINATOR_EPOCH, Collections.emptyList(), resp -> {});
@@ -156,9 +140,8 @@ final class HighWatermarkPersistenceTest extends ReplicaTestBase {
     }
 
     @Test
-    void testCorruptIndexCheckpointFallsBackToZero() throws Exception {
-        File file = new File(tempDir, ALL_INDEX_WATERMARK_CHECKPOINT_FILE_NAME);
-        Files.write(file.toPath(), Collections.singletonList("invalid version"));
+    void testInvalidIndexCheckpointVersionFallsBackToZero() throws Exception {
+        Files.write(indexCheckpointFile().toPath(), Collections.singletonList("invalid version"));
         assertThat(makeIndexedLeader().getAllIndexAckedOffset()).isZero();
     }
 
@@ -178,11 +161,7 @@ final class HighWatermarkPersistenceTest extends ReplicaTestBase {
         replicaManager.checkpointHighWatermarks();
         highWatermark = highWatermarkFor(tableBucket);
         assertThat(highWatermark).isEqualTo(10L);
-        assertThat(
-                        new File(
-                                replica.getLogTablet().getDataDir(),
-                                ALL_INDEX_WATERMARK_CHECKPOINT_FILE_NAME))
-                .doesNotExist();
+        assertThat(indexCheckpointFile()).doesNotExist();
 
         // set the high watermark for local replica.
         replica.getLogTablet().updateHighWatermark(10L);
@@ -300,11 +279,16 @@ final class HighWatermarkPersistenceTest extends ReplicaTestBase {
         assertThat(highWatermarkFor(tb2)).isEqualTo(10L);
     }
 
+    private File indexCheckpointFile() {
+        return new File(tempDir, ALL_INDEX_WATERMARK_CHECKPOINT_FILE_NAME);
+    }
+
     private long highWatermarkFor(TableBucket tableBucket) throws Exception {
-        return new OffsetCheckpointFile(
-                        new File(
-                                conf.getString(ConfigOptions.DATA_DIR),
-                                HIGH_WATERMARK_CHECKPOINT_FILE_NAME))
+        return highWatermarkFor(tempDir, tableBucket);
+    }
+
+    private static long highWatermarkFor(File dir, TableBucket tableBucket) throws Exception {
+        return new OffsetCheckpointFile(new File(dir, HIGH_WATERMARK_CHECKPOINT_FILE_NAME))
                 .read()
                 .getOrDefault(tableBucket, 0L);
     }

@@ -124,17 +124,8 @@ class RemoteLogManagerTest extends RemoteLogTestBase {
         log.updateRemoteLogOffsets(0L, 40L, 40L);
         assertThat(log.localLogStartOffset()).isPositive();
         for (long offset : new long[] {0L, 50L}) {
-            TableBucket bucket = replica.getTableBucket();
             for (int reader : new int[] {-1, 2}) {
-                CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> fetched =
-                        new CompletableFuture<>();
-                replicaManager.fetchLogRecords(
-                        new FetchParams(reader, Integer.MAX_VALUE),
-                        Collections.singletonMap(
-                                bucket, new FetchReqInfo(INDEXED_ID, offset, 1024)),
-                        null,
-                        fetched::complete);
-                FetchLogResultForBucket result = fetched.get(10, TimeUnit.SECONDS).get(bucket);
+                FetchLogResultForBucket result = fetch(replica.getTableBucket(), offset, reader);
                 assertThat(result.getError()).isEqualTo(ApiError.NONE);
                 assertThat(result.fetchFromRemote()).isEqualTo(offset == 0L);
                 assertThat(result.getFollowerOffsets())
@@ -437,7 +428,7 @@ class RemoteLogManagerTest extends RemoteLogTestBase {
         logTablet.updateRemoteLogOffsets(0L, 20L, 40L);
         assertThat(logTablet.localLogStartOffset()).isEqualTo(20L);
 
-        FetchLogResultForBucket localResult = fetch(tableBucket, 25L);
+        FetchLogResultForBucket localResult = fetch(tableBucket, 25L, -1);
         assertThat(localResult.getError()).isEqualTo(ApiError.NONE);
         assertThat(localResult.fetchFromRemote()).isFalse();
 
@@ -448,7 +439,7 @@ class RemoteLogManagerTest extends RemoteLogTestBase {
         assertThat(logTablet.localLogStartOffset()).isEqualTo(30L);
         assertThat(logTablet.canFetchFromRemoteLog(25L)).isTrue();
 
-        FetchLogResultForBucket remoteResult = fetch(tableBucket, 25L);
+        FetchLogResultForBucket remoteResult = fetch(tableBucket, 25L, -1);
         assertThat(remoteResult.getError()).isEqualTo(ApiError.NONE);
         assertThat(remoteResult.fetchFromRemote()).isTrue();
     }
@@ -1058,18 +1049,18 @@ class RemoteLogManagerTest extends RemoteLogTestBase {
         assertThat(remoteLogTablet.allRemoteLogSegments().size()).isGreaterThan(4);
     }
 
-    private FetchLogResultForBucket fetch(TableBucket tableBucket, long fetchOffset)
+    private FetchLogResultForBucket fetch(TableBucket tableBucket, long fetchOffset, int reader)
             throws Exception {
         CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> future =
                 new CompletableFuture<>();
         replicaManager.fetchLogRecords(
-                new FetchParams(-1, Integer.MAX_VALUE),
+                new FetchParams(reader, Integer.MAX_VALUE),
                 Collections.singletonMap(
                         tableBucket,
                         new FetchReqInfo(tableBucket.getTableId(), fetchOffset, 1024 * 1024)),
                 null,
                 future::complete);
-        return future.get().get(tableBucket);
+        return future.get(10, TimeUnit.SECONDS).get(tableBucket);
     }
 
     private static Stream<Arguments> stopArgs() {
