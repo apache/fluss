@@ -55,7 +55,6 @@ import java.util.function.Supplier;
 
 import static org.apache.fluss.utils.ExceptionUtils.stripCompletionException;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
-import static org.apache.fluss.utils.Preconditions.checkState;
 
 /**
  * Resolves global index candidates and validates them against current main table rows.
@@ -245,10 +244,9 @@ final class SecondaryIndexLookuper implements Lookuper {
             }
             MemorySegment segment = MemorySegment.wrap(value);
             short schemaId = KvValueLayout.PLAIN.readSchemaId(segment);
-            checkState(
-                    schemaId == IndexTableInfo.INDEX_SCHEMA_ID,
-                    "Unexpected index schema ID: %s",
-                    schemaId);
+            if (schemaId != IndexTableInfo.INDEX_SCHEMA_ID) {
+                throw new IllegalStateException("Unexpected index schema ID: " + schemaId);
+            }
             InternalRow indexRow = decoder.decode(segment);
             // Each RPC value owns its bytes, so string views remain stable across decodes.
             GenericRow primaryKey = new GenericRow(primaryKeyGetters.length);

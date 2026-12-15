@@ -204,8 +204,17 @@ public final class Cluster {
         }
         // resolve the invalid table or partition keys so the bucket count map can be filtered
         Set<TableOrPartition> invalidTableOrPartitions = new HashSet<>();
+        Map<Long, List<BucketLocation>> indexRoutes = availableIndexLocationsById;
         for (PhysicalTablePath path : physicalTablesToInvalid) {
-            if (path.getPartitionName() == null) {
+            if (path instanceof PhysicalTablePath.IndexPath) {
+                long indexId = ((PhysicalTablePath.IndexPath) path).getIndexTableId();
+                if (indexRoutes.containsKey(indexId)) {
+                    if (indexRoutes == availableIndexLocationsById) {
+                        indexRoutes = new HashMap<>(indexRoutes);
+                    }
+                    indexRoutes.remove(indexId);
+                }
+            } else if (path.getPartitionName() == null) {
                 Long tableId = tableIdByPath.get(path.getTablePath());
                 if (tableId != null) {
                     invalidTableOrPartitions.add(TableOrPartition.ofTable(tableId));
@@ -222,16 +231,6 @@ public final class Cluster {
                 bucketCountByTableOrPartition.entrySet()) {
             if (!invalidTableOrPartitions.contains(entry.getKey())) {
                 newBucketCountByTableOrPartition.put(entry.getKey(), entry.getValue());
-            }
-        }
-        Map<Long, List<BucketLocation>> indexRoutes = availableIndexLocationsById;
-        if (!indexRoutes.isEmpty()) {
-            indexRoutes = new HashMap<>(indexRoutes);
-            for (IndexMetadata index : indexMetadataById.values()) {
-                if (physicalTablesToInvalid.contains(
-                        PhysicalTablePath.of(index.getMainTablePath()))) {
-                    indexRoutes.remove(index.getIndexTableId());
-                }
             }
         }
         return new Cluster(

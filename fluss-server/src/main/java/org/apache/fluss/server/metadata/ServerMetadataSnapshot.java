@@ -75,18 +75,18 @@ public class ServerMetadataSnapshot {
 
     /** Owning table of a physical index. */
     static final class IndexMetadataEntry {
-        private final TablePath mainTablePath;
+        private final TablePath ownerTablePath;
         private final long mainTableId;
 
         @Nullable private final String indexName;
         @Nullable private final Integer bucketCount;
 
         IndexMetadataEntry(
-                TablePath mainTablePath,
+                TablePath ownerTablePath,
                 long mainTableId,
                 @Nullable String indexName,
                 @Nullable Integer bucketCount) {
-            this.mainTablePath = mainTablePath;
+            this.ownerTablePath = ownerTablePath;
             this.mainTableId = mainTableId;
             this.indexName = indexName;
             this.bucketCount = bucketCount;
@@ -102,8 +102,8 @@ public class ServerMetadataSnapshot {
             return bucketCount;
         }
 
-        TablePath getMainTablePath() {
-            return mainTablePath;
+        TablePath getOwnerTablePath() {
+            return ownerTablePath;
         }
 
         long getMainTableId() {
@@ -219,7 +219,7 @@ public class ServerMetadataSnapshot {
     public Optional<TablePath> getTablePath(long tableId) {
         IndexMetadataEntry index = indexes.get(tableId);
         if (index != null) {
-            return Optional.of(index.getMainTablePath());
+            return Optional.of(index.getOwnerTablePath());
         }
         return Optional.ofNullable(pathByTableId.get(tableId));
     }

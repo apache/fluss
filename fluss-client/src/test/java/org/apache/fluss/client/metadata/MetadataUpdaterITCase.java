@@ -45,6 +45,7 @@ import org.apache.fluss.server.metadata.TableMetadata;
 import org.apache.fluss.server.tablet.TabletServer;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.server.zk.data.BucketAssignment;
+import org.apache.fluss.server.zk.data.IndexRegistration;
 import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.server.zk.data.ZkVersion;
 import org.apache.fluss.testutils.TestTableNames;
@@ -95,9 +96,12 @@ class MetadataUpdaterITCase {
         } else {
             schemaBuilder.primaryKey("id");
         }
-        Schema schema = schemaBuilder.index("by_v", "v").build();
+        Schema schema = schemaBuilder.index("by_v", "v").index("by_id", "id").build();
         TableAssignment assignment =
                 TableAssignment.builder().add(0, BucketAssignment.of(0)).build();
+        Map<String, TableAssignment> assignments = new HashMap<>();
+        assignments.put("by_v", assignment);
+        assignments.put("by_id", assignment);
         long owner =
                 cluster.getMetadataManager()
                         .createTableWithIndexes(
@@ -109,14 +113,14 @@ class MetadataUpdaterITCase {
                                         .build()
                                         .withReplicationFactor(1),
                                 partitioned ? null : assignment,
-                                Collections.singletonMap("by_v", assignment),
+                                assignments,
                                 ZkVersion.MATCH_ANY_VERSION.getVersion(),
                                 false);
-        long index =
-                cluster.getZooKeeperClient()
-                        .getIndexRegistrations(path, schema)
-                        .get("by_v")
-                        .getIndexTableId();
+        Map<String, IndexRegistration> registrations =
+                cluster.getZooKeeperClient().getIndexRegistrations(path, schema);
+        long index = registrations.get("by_v").getIndexTableId();
+        TableBucket sibling = new TableBucket(registrations.get("by_id").getIndexTableId(), 0);
+        cluster.waitAndGetLeaderReplica(sibling);
         if (!partitioned) {
             cluster.waitAndGetLeaderReplica(new TableBucket(owner, 0));
         }
@@ -126,10 +130,18 @@ class MetadataUpdaterITCase {
         IndexMetadata metadata = updater.resolveIndexMetadata(path, owner, "by_v");
         assertThat(metadata.getIndexTableId()).isEqualTo(index);
         TableBucket bucket = new TableBucket(index, 0);
-        assertThat(updater.getCluster().leaderFor(bucket)).isZero();
+        Cluster before = updater.getCluster();
+        assertThat(before.leaderFor(bucket)).isZero();
         updater.invalidPhysicalTableBucketMeta(
                 updater.getPhysicalTablePathByIds(Collections.singleton(index), null));
-        assertThat(updater.getCluster().leaderFor(bucket)).isNull();
+        Cluster after = updater.getCluster();
+        assertThat(after.leaderFor(bucket)).isNull();
+        assertThat(after.leaderFor(sibling)).isZero();
+        assertThat(after.getBucketCount(TableOrPartition.ofTable(owner))).hasValue(1);
+        if (!partitioned) {
+            assertThat(after.leaderFor(new TableBucket(owner, 0))).isZero();
+        }
+        assertThat(before.leaderFor(bucket)).isZero();
         assertThat(updater.leaderFor(path, bucket)).isZero();
     }
 

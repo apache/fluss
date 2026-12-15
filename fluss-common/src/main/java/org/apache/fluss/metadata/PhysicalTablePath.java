@@ -17,6 +17,7 @@
 
 package org.apache.fluss.metadata;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 
 import javax.annotation.Nullable;
@@ -131,5 +132,32 @@ public class PhysicalTablePath implements Serializable {
         return partitionName == null
                 ? tablePath.toString()
                 : tablePath + "(p=" + partitionName + ")";
+    }
+
+    /** Identifies an index for route invalidation only. It has no separate catalog path. */
+    @Internal
+    public static final class IndexPath extends PhysicalTablePath {
+        private static final long serialVersionUID = 1L;
+
+        private final long indexTableId;
+
+        public IndexPath(TablePath ownerTablePath, long indexTableId) {
+            super(ownerTablePath, null);
+            this.indexTableId = indexTableId;
+        }
+
+        public long getIndexTableId() {
+            return indexTableId;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return super.equals(other) && indexTableId == ((IndexPath) other).indexTableId;
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * super.hashCode() + Long.hashCode(indexTableId);
+        }
     }
 }

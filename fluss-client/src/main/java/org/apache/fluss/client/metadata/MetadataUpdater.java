@@ -518,8 +518,7 @@ public class MetadataUpdater {
                         .map(PhysicalTablePath::of)
                         .ifPresent(physicalTablePaths::add);
                 snapshot.getIndexMetadata(id)
-                        .map(IndexMetadata::getMainTablePath)
-                        .map(PhysicalTablePath::of)
+                        .map(index -> new PhysicalTablePath.IndexPath(index.getMainTablePath(), id))
                         .ifPresent(physicalTablePaths::add);
             }
         }

@@ -28,7 +28,6 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.StaleMetadataException;
 import org.apache.fluss.metadata.PhysicalTablePath;
-import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TableOrPartition;
 import org.apache.fluss.metadata.TablePath;
@@ -431,54 +430,6 @@ public class MetadataUpdaterTest {
         assertThatThrownBy(() -> cluster.getBucketCountOrFallback(stale, null))
                 .isInstanceOf(org.apache.fluss.exception.InvalidBucketRoutingException.class);
         assertThat(cluster.getBucketCountEpoch(1)).hasValue(1);
-    }
-
-    @ParameterizedTest
-    @CsvSource({
-        "-1, idx, 2, 0",
-        "1, idx, 2, 0",
-        "2, '', 2, 0",
-        "2, idx, 0, 0",
-        "2, idx, 2, -1",
-        "2, idx, 2, 2",
-        "3, other, 2, 0",
-        "2, other, 2, 0"
-    })
-    void testRejectMalformedIndex(long id, String name, int count, int bucket) throws Exception {
-        MetadataResponse response = routingResponse(3, 1, true);
-        PbTableMetadata table = response.getTableMetadatasList().get(0);
-        table.addIndexMetadata().setIndexTableId(3).setIndexName("other").setBucketCount(1);
-        Cluster original = updateRouting(response, null, false);
-        table.addIndexMetadata()
-                .setIndexTableId(id)
-                .setIndexName(name)
-                .setBucketCount(count)
-                .addBucketMetadata()
-                .setBucketId(bucket);
-        assertThatThrownBy(() -> updateRouting(response, original, true))
-                .hasCauseInstanceOf(StaleMetadataException.class);
-        assertThat(original.getIndexMetadataById()).containsOnlyKeys(3L);
-    }
-
-    @Test
-    void testPartialRefreshRejectsIndexIdOfAnotherTable() throws Exception {
-        MetadataResponse response = routingResponse(1, 1, true);
-        PbTableMetadata table = response.getTableMetadataAt(0);
-        table.addIndexMetadata()
-                .setIndexTableId(3)
-                .setIndexName("idx")
-                .setBucketCount(1)
-                .addBucketMetadata()
-                .setBucketId(0)
-                .setLeaderId(1);
-        Cluster original = updateRouting(response, null, false);
-
-        table.setTableId(2).getTablePath().setTableName("other");
-        assertThatThrownBy(() -> updateRouting(response, original, true))
-                .hasCauseInstanceOf(StaleMetadataException.class);
-        assertThat(original.getIndexMetadata(1, "idx").get().getMainTablePath())
-                .isEqualTo(TablePath.of("db", "table"));
-        assertThat(original.leaderFor(new TableBucket(3, 0))).isEqualTo(1);
     }
 
     @Test

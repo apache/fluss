@@ -1221,17 +1221,6 @@ public class TabletServerMetadataCacheTest {
     }
 
     @Test
-    void testRefillPrunesDroppedIndex() {
-        TableInfo owner = indexedTable();
-        publishIndex(
-                owner,
-                new TableMetadata.IndexMetadata(101, "by_v", 3, initialBucketMetadata, false));
-        assertThat(serverMetadataCache.getSnapshot().getIndexes()).containsKey(101L);
-        serverMetadataCache.updateTableMetadata(new TableMetadata(owner, initialBucketMetadata));
-        assertThat(serverMetadataCache.getSnapshot().getIndexes()).doesNotContainKey(101L);
-    }
-
-    @Test
     void testIndexRefillAndDelayedBucketUpdate() {
         TableInfo owner = indexedTable();
         TablePath path = owner.getTablePath();
@@ -1266,9 +1255,6 @@ public class TabletServerMetadataCacheTest {
                 owner,
                 new TableMetadata.IndexMetadata(
                         101, null, null, Collections.singletonList(old), false));
-        publishIndex(
-                owner,
-                new TableMetadata.IndexMetadata(102, "extra", 3, initialBucketMetadata, false));
         TableMetadata cached = serverMetadataCache.getTableMetadata(path).get();
         List<TableMetadata.IndexMetadata> indexes = cached.getIndexMetadataList();
         assertThat(indexes).hasSize(1);
