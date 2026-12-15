@@ -22,6 +22,7 @@ import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.flink.FlinkConnectorOptions;
 import org.apache.fluss.flink.adapter.RuntimeContextAdapter;
 import org.apache.fluss.flink.sink.state.WriterState;
 import org.apache.fluss.flink.sink.state.WriterStateSerializer;
@@ -30,6 +31,7 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.utils.concurrent.ExecutorThreadFactory;
 
 import org.apache.flink.api.common.state.ListState;
 import org.apache.flink.api.common.state.ListStateDescriptor;
@@ -47,11 +49,16 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.nio.file.Paths;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 import static org.apache.fluss.config.ConfigOptions.CLIENT_IO_TMP_DIR;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -74,6 +81,7 @@ import static org.apache.fluss.utils.Preconditions.checkState;
  *       offsets)
  *   <li>Executes undo recovery during {@code initializeState()} using {@link UndoRecoveryManager}
  *   <li>Receives offset reports from downstream Writer via {@link ProducerOffsetReporter}
+ *   <li>Refreshes idle buckets from committed high watermarks between checkpoints
  *   <li>Snapshots state during checkpoints
  *   <li>Cleans up producer offsets after first checkpoint (Task0 only)
  *   <li>Passes through input elements unchanged
@@ -159,16 +167,16 @@ public class UndoRecoveryOperator<IN> extends AbstractStreamOperator<IN>
     @Nullable private transient Long resolvedTableId;
 
     /**
-     * Map from TableBucket to the latest written offset.
-     *
-     * <p>This map is updated by the downstream SinkWriter via {@link #reportOffset(TableBucket,
-     * long)} and is used to create WriterState during checkpoint snapshotting.
-     *
-     * <p>Uses ConcurrentHashMap for thread-safe updates from async write callbacks. The
-     * ConcurrentHashMap's native thread-safety is sufficient since {@code merge()} is atomic and
-     * {@code snapshotState()} runs on the mailbox thread (single-threaded context).
+     * Per-bucket baseline for the next checkpoint. Write callbacks and idle refreshes both use
+     * {@link #reportOffset(TableBucket, long)} to merge progress atomically. Each snapshot copies
+     * the map before this subtask can submit post-barrier writes.
      */
     private transient ConcurrentHashMap<TableBucket, Long> bucketOffsets;
+
+    @Nullable private transient ScheduledExecutorService refreshExecutor;
+
+    // Confined to the refresh worker. The first observation only starts the idle interval.
+    private transient Map<TableBucket, Long> previousOffsets;
 
     /** Flag indicating whether the producer offsets have been deleted after first checkpoint. */
     private transient boolean producerOffsetsDeleted;
@@ -320,16 +328,7 @@ public class UndoRecoveryOperator<IN> extends AbstractStreamOperator<IN>
         }
 
         TableInfo tableInfo = table.getTableInfo();
-        RecoveryOffsetManager offsetManager =
-                new RecoveryOffsetManager(
-                        connection.getAdmin(),
-                        resolvedProducerId,
-                        subtaskIndex,
-                        parallelism,
-                        producerOffsetsPollIntervalMs,
-                        maxPollTimeoutMs,
-                        tablePath,
-                        tableInfo);
+        RecoveryOffsetManager offsetManager = createOffsetManager(connection, tableInfo);
 
         RecoveryOffsetManager.RecoveryDecision decision =
                 offsetManager.determineRecoveryStrategy(recoveredState);
@@ -369,6 +368,67 @@ public class UndoRecoveryOperator<IN> extends AbstractStreamOperator<IN>
                 "UndoRecoveryOperator initialized for subtask {} with {} bucket offsets",
                 subtaskIndex,
                 bucketOffsets.size());
+    }
+
+    private RecoveryOffsetManager createOffsetManager(Connection client, TableInfo info) {
+        return new RecoveryOffsetManager(
+                client.getAdmin(),
+                resolvedProducerId,
+                subtaskIndex,
+                parallelism,
+                producerOffsetsPollIntervalMs,
+                maxPollTimeoutMs,
+                tablePath,
+                info);
+    }
+
+    @Override
+    public void open() throws Exception {
+        super.open();
+        Duration interval =
+                org.apache.flink.configuration.Configuration.fromMap(flussConfig.toMap())
+                        .get(FlinkConnectorOptions.SINK_UNDO_OFFSET_REFRESH_INTERVAL);
+        if (interval.isZero()) {
+            return;
+        }
+        long delayMs = interval.toMillis();
+        checkArgument(delayMs > 0, "Undo offset refresh interval must be zero or at least 1 ms");
+        previousOffsets = Collections.emptyMap();
+        refreshExecutor =
+                Executors.newSingleThreadScheduledExecutor(
+                        new ExecutorThreadFactory("fluss-undo-offset-refresh"));
+        refreshExecutor.scheduleWithFixedDelay(
+                this::refreshIdleOffsets,
+                delayMs / parallelism * subtaskIndex,
+                delayMs,
+                TimeUnit.MILLISECONDS);
+    }
+
+    private void refreshIdleOffsets() {
+        // Admin calls can block and the operator's Admin also handles producer offset cleanup.
+        try (Connection client = ConnectionFactory.createConnection(flussConfig)) {
+            TableInfo info = client.getAdmin().getTableInfo(tablePath).get();
+            if (info.getTableId() != resolvedTableId) {
+                LOG.warn("Skipping idle offset refresh for recreated table {}", tablePath);
+                return;
+            }
+            // As with write callbacks, merge into this attempt's map only. A snapshot owns its
+            // copy, and the task cannot process post-barrier input while making that copy.
+            previousOffsets =
+                    createOffsetManager(client, info)
+                            .refreshIdleOffsets(previousOffsets, bucketOffsets, this);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Exception e) {
+            LOG.warn("Failed to refresh idle offsets for {}", tablePath, e);
+        }
+    }
+
+    private void stopRefreshing() {
+        if (refreshExecutor != null) {
+            refreshExecutor.shutdownNow();
+            refreshExecutor = null;
+        }
     }
 
     /**
@@ -562,22 +622,23 @@ public class UndoRecoveryOperator<IN> extends AbstractStreamOperator<IN>
      */
     @Override
     public void endInput() throws Exception {
+        stopRefreshing();
         deleteProducerOffsetsIfNeeded();
     }
 
     // ==================== ProducerOffsetReporter Methods ====================
 
     /**
-     * Reports a written offset for a bucket.
+     * Reports a write offset or a committed high watermark for an idle bucket.
      *
-     * <p>This method is called from async write callbacks on multiple threads. Thread-safety is
-     * provided by the ConcurrentHashMap's atomic {@code merge()} operation.
+     * <p>Write callbacks and the refresh worker can report concurrently. Thread-safety is provided
+     * by the ConcurrentHashMap's atomic {@code merge()} operation.
      *
      * <p>The method updates the offset only if the new offset is greater than the existing one,
      * ensuring monotonically increasing offsets for each bucket.
      *
-     * @param bucket the bucket that was written to
-     * @param offset the offset of the written record
+     * @param bucket the bucket whose baseline may advance
+     * @param offset the exclusive offset to merge
      */
     @Override
     public void reportOffset(TableBucket bucket, long offset) {
@@ -614,6 +675,7 @@ public class UndoRecoveryOperator<IN> extends AbstractStreamOperator<IN>
      */
     @Override
     public void close() throws Exception {
+        stopRefreshing();
         // Remove this operator from the static DELEGATE_REGISTRY to prevent memory leaks.
         // Each runtime subtask registers one entry, and without this cleanup entries accumulate
         // indefinitely in long-running clusters.

@@ -552,6 +552,11 @@ public class RecoveryOffsetManager {
             shardingBucketCount = partitionInfo.getBucketCount();
         }
 
+        return ownsBucket(partitionName, shardingBucketCount, bucket.getBucket());
+    }
+
+    private boolean ownsBucket(
+            @Nullable String partitionName, int shardingBucketCount, int bucketId) {
         // Use shared logic to determine sharding strategy and compute channel
         int channel;
         if (ChannelComputer.shouldCombinePartitionInSharding(
@@ -559,11 +564,85 @@ public class RecoveryOffsetManager {
             // When shouldCombinePartitionInSharding is true, partitionName is guaranteed non-null
             // because: 1) isPartitioned=true means bucket has partitionId
             //          2) deleted partitions already returned false above
-            channel = ChannelComputer.select(partitionName, bucket.getBucket(), parallelism);
+            channel = ChannelComputer.select(partitionName, bucketId, parallelism);
         } else {
-            channel = ChannelComputer.select(bucket.getBucket(), parallelism);
+            channel = ChannelComputer.select(bucketId, parallelism);
         }
         return channel == subtaskIndex;
+    }
+
+    /**
+     * Observe live buckets owned by this subtask, including implicit zeros in sparse state. Only
+     * the background worker owns the previous observations. They are never checkpointed.
+     */
+    Map<TableBucket, Long> refreshIdleOffsets(
+            Map<TableBucket, Long> previous,
+            Map<TableBucket, Long> offsets,
+            ProducerOffsetReporter reporter)
+            throws Exception {
+        Map<TableBucket, Long> observed = new HashMap<>();
+        if (isPartitioned) {
+            // The recovery-time partition cache is only valid during initialization.
+            for (PartitionInfo partition : admin.listPartitionInfos(tablePath).get()) {
+                refreshPartition(partition, previous, offsets, observed, reporter);
+            }
+        } else {
+            refreshPartition(null, previous, offsets, observed, reporter);
+        }
+        return observed;
+    }
+
+    private void refreshPartition(
+            @Nullable PartitionInfo partition,
+            Map<TableBucket, Long> previous,
+            Map<TableBucket, Long> offsets,
+            Map<TableBucket, Long> observed,
+            ProducerOffsetReporter reporter)
+            throws InterruptedException {
+        String name = partition == null ? null : partition.getPartitionName();
+        int count = partition == null ? numBuckets : partition.getBucketCount();
+        Map<Integer, TableBucket> idle = new HashMap<>();
+        for (int i = 0; i < count; i++) {
+            if (!ownsBucket(name, count, i)) {
+                continue;
+            }
+            TableBucket bucket =
+                    partition == null
+                            ? new TableBucket(tableId, i)
+                            : new TableBucket(tableId, partition.getPartitionId(), i);
+            Long current = offsets.getOrDefault(bucket, 0L);
+            observed.put(bucket, current);
+            if (current.equals(previous.get(bucket))) {
+                idle.put(i, bucket);
+            }
+        }
+        if (idle.isEmpty()) {
+            return;
+        }
+        if (Thread.currentThread().isInterrupted()) {
+            throw new InterruptedException();
+        }
+        ListOffsetsResult result;
+        try {
+            result = listOffsets(name, new ArrayList<>(idle.keySet()));
+        } catch (InterruptedException e) {
+            throw e;
+        } catch (Exception e) {
+            LOG.warn("Failed to refresh idle offsets for {} partition {}", tablePath, name, e);
+            return;
+        }
+        for (TableBucket bucket : idle.values()) {
+            try {
+                long highWatermark = getOffset(result, bucket.getBucket());
+                if (highWatermark > 0) {
+                    reporter.reportOffset(bucket, highWatermark);
+                }
+            } catch (InterruptedException e) {
+                throw e;
+            } catch (Exception e) {
+                LOG.warn("Failed to refresh idle offset for {}", bucket, e);
+            }
+        }
     }
 
     // ==================== Step 4: Fetch Current Offsets ====================

@@ -46,6 +46,7 @@ import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import org.apache.flink.streaming.util.OneInputStreamOperatorTestHarness;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -54,6 +55,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.fluss.testutils.DataTestUtils.row;
+import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Integration tests for checkpoint state maintained by {@link UndoRecoveryOperator}. */
@@ -68,6 +70,86 @@ public class UndoRecoveryOperatorStateTest extends FlinkTestBase {
                     .column("value", DataTypes.BIGINT(), AggFunctions.SUM())
                     .primaryKey("id")
                     .build();
+
+    @Test
+    void testIdleCheckpointAdvancesAcrossDisjointWrites() throws Exception {
+        TablePath path = tableNames.tablePath(DEFAULT_DB, "idle_partial");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("a", DataTypes.BIGINT(), AggFunctions.SUM())
+                        .column("b", DataTypes.BIGINT(), AggFunctions.SUM())
+                        .primaryKey("id")
+                        .build();
+        long id =
+                createTable(
+                        path,
+                        TableDescriptor.builder()
+                                .schema(schema)
+                                .distributedBy(1, "id")
+                                .property(
+                                        ConfigOptions.TABLE_MERGE_ENGINE,
+                                        MergeEngineType.AGGREGATION)
+                                .build());
+        FLUSS_CLUSTER_EXTENSION.waitUntilTableReady(id);
+        Configuration config = new Configuration(clientConf);
+        config.setString("sink.undo-recovery.offset-refresh-interval", "200 ms");
+        int[] columns = {0, 1};
+        UndoRecoveryOperatorFactory<InternalRow> factory =
+                new UndoRecoveryOperatorFactory<>(
+                        path,
+                        config,
+                        schema.getRowType(),
+                        columns,
+                        1,
+                        false,
+                        uniqueProducerId("idle"));
+        try (Table table = conn.getTable(path)) {
+            UpsertWriter a = table.newUpsert().partialUpdate(columns).createWriter();
+            UpsertWriter b = table.newUpsert().partialUpdate(new int[] {0, 2}).createWriter();
+            OperatorSubtaskState checkpoint;
+            try (UndoOperatorHarness running = createHarness(factory)) {
+                running.open();
+                CompletableFuture<UpsertResult> first = a.upsert(row(1, 10L, null));
+                a.flush();
+                TableBucket bucket = first.get().getBucket();
+                factory.createProducerOffsetReporter(0)
+                        .reportOffset(bucket, first.get().getLogEndOffset());
+                b.upsert(row(1, null, 42L));
+                b.flush();
+                long watermark = latestOffset(path, bucket);
+                assertThat(watermark).isGreaterThan(first.get().getLogEndOffset());
+                retry(
+                        Duration.ofSeconds(10),
+                        () ->
+                                assertThat(running.getBucketOffsets())
+                                        .containsEntry(bucket, watermark));
+                checkpoint = running.snapshot(1L, 1L);
+                CompletableFuture<UpsertResult> later = a.upsert(row(1, 7L, null));
+                a.flush();
+                factory.createProducerOffsetReporter(0)
+                        .reportOffset(bucket, later.get().getLogEndOffset());
+                StateInspectOperator inspector = new StateInspectOperator();
+                try (StateOperatorHarness inspect = new StateOperatorHarness(inspector)) {
+                    inspect.initializeState(checkpoint);
+                    inspect.open();
+                    assertThat(inspector.getRestoredStates().get(0).getBucketOffsets())
+                            .containsEntry(bucket, watermark);
+                }
+            }
+            try (UndoOperatorHarness restored = createHarness(factory)) {
+                restored.initializeState(checkpoint);
+                restored.open();
+                Lookuper lookup = table.newLookup().createLookuper();
+                InternalRow recovered = lookup.lookup(row(1)).get().getSingletonRow();
+                assertThat(recovered.getLong(1)).isEqualTo(10L);
+                assertThat(recovered.getLong(2)).isEqualTo(42L);
+                a.upsert(row(1, 7L, null));
+                a.flush();
+                assertThat(lookup.lookup(row(1)).get().getSingletonRow().getLong(1)).isEqualTo(17L);
+            }
+        }
+    }
 
     @Test
     void testV1StateMigratesToV2OnNextCheckpoint() throws Exception {

@@ -267,6 +267,14 @@ public class FlinkConnectorOptions {
                     .defaultValue(false)
                     .withDescription("Whether to ignore retract（-U/-D) record.");
 
+    public static final ConfigOption<Duration> SINK_UNDO_OFFSET_REFRESH_INTERVAL =
+            ConfigOptions.key("sink.undo-recovery.offset-refresh-interval")
+                    .durationType()
+                    .defaultValue(Duration.ofHours(1))
+                    .withDescription(
+                            "Interval between observations of aggregation sink offsets. Only buckets "
+                                    + "unchanged for a full interval are queried. Set to zero to disable refreshing.");
+
     public static final ConfigOption<String> SINK_PRODUCER_ID =
             ConfigOptions.key("sink.producer-id")
                     .stringType()
