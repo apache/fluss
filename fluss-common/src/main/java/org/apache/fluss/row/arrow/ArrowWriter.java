@@ -171,6 +171,15 @@ public class ArrowWriter implements AutoCloseable {
         return recordsCount;
     }
 
+    /**
+     * Returns a view of the rows written so far. The reader and its rows are valid only until the
+     * writer is modified or recycled.
+     */
+    public ArrowReader createReader() {
+        root.setRowCount(recordsCount);
+        return ArrowUtils.createArrowReader(root, schema);
+    }
+
     public int getWriteLimitInBytes() {
         return writeLimitInBytes;
     }

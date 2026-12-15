@@ -1091,16 +1091,24 @@ public final class RecordAccumulator {
                             schemaId,
                             isHistoricalPartition);
 
-            if (!batch.tryAppend(writeRecord, callback)) {
-                batch.abortRecordAppends();
-                throw new FlussRuntimeException(
-                        String.format(
-                                "Newly created write batch rejected its first record for bucket %s of table %s; "
-                                        + "pre-allocated capacity (%d bytes) is smaller than the record (%d bytes).",
-                                bucketId,
-                                physicalTablePath,
-                                outputView.getPreAllocatedSize(),
-                                writeRecord.getEstimatedSizeInBytes()));
+            boolean appended = false;
+            try {
+                appended = batch.tryAppend(writeRecord, callback);
+                if (!appended) {
+                    throw new FlussRuntimeException(
+                            String.format(
+                                    "Newly created write batch rejected its first record for bucket %s of table %s; "
+                                            + "pre-allocated capacity (%d bytes) is smaller than the record (%d bytes).",
+                                    bucketId,
+                                    physicalTablePath,
+                                    outputView.getPreAllocatedSize(),
+                                    writeRecord.getEstimatedSizeInBytes()));
+                }
+            } finally {
+                // Until the first append succeeds, the batch is not tracked for cleanup.
+                if (!appended) {
+                    batch.abortRecordAppends();
+                }
             }
             deque.addLast(batch);
             incomplete.add(batch);

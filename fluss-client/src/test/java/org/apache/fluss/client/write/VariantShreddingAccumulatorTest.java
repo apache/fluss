@@ -43,6 +43,7 @@ import org.apache.fluss.types.variant.Variant;
 import org.apache.fluss.utils.CloseableIterator;
 import org.apache.fluss.utils.clock.ManualClock;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
@@ -54,6 +55,7 @@ import java.util.stream.Collectors;
 
 import static org.apache.fluss.utils.BytesUtils.toArray;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Exercises automatic layout selection through the actual accumulator and pooled Arrow writers. */
 class VariantShreddingAccumulatorTest {
@@ -61,8 +63,56 @@ class VariantShreddingAccumulatorTest {
     private static final PhysicalTablePath PHYSICAL_PATH = PhysicalTablePath.of(PATH);
     private static final Variant TEXT = Variant.fromJson("{\"x\":\"text\"}");
     private static final Variant BOOLEAN = Variant.fromJson("{\"y\":true}");
+    private static final Variant MISSING_DICTIONARY =
+            new Variant(Variant.emptyMetadata(), TEXT.value());
     private static final ServerNode NODE =
             new ServerNode(1, "localhost", 90, ServerType.TABLET_SERVER);
+
+    @ParameterizedTest
+    @EnumSource(ArrowCompressionType.class)
+    void testFailedSamplingDoesNotAppendOrCountRow(ArrowCompressionType compression)
+            throws Exception {
+        TableInfo table = tableInfo(compression);
+        Cluster cluster = cluster(table);
+        RecordAccumulator accumulator = accumulator(3, 64 * 1024, true);
+        try {
+            append(accumulator, cluster, table, 1, TEXT);
+            assertThatThrownBy(() -> append(accumulator, cluster, table, 2, MISSING_DICTIONARY))
+                    .isInstanceOf(IndexOutOfBoundsException.class);
+            append(accumulator, cluster, table, 3, BOOLEAN);
+            drainAndAssert(accumulator, cluster, table, null, TEXT, BOOLEAN);
+
+            // Only the third successful append should complete the sampling window.
+            append(accumulator, cluster, table, 4, TEXT);
+            drainAndAssert(accumulator, cluster, table, null, TEXT);
+
+            // A batch with a physical layout must also remain usable after a failed append.
+            append(accumulator, cluster, table, 5, TEXT);
+            assertThatThrownBy(() -> append(accumulator, cluster, table, 6, MISSING_DICTIONARY))
+                    .isInstanceOf(IndexOutOfBoundsException.class);
+            append(accumulator, cluster, table, 7, BOOLEAN);
+            drainAndAssert(accumulator, cluster, table, "x", TEXT, BOOLEAN);
+        } finally {
+            close(accumulator);
+        }
+    }
+
+    @Test
+    void testFailedFirstAppendReleasesArrowWriter() throws Exception {
+        TableInfo table = tableInfo(ArrowCompressionType.NONE);
+        Cluster cluster = cluster(table);
+        RecordAccumulator accumulator = accumulator(1, 64 * 1024, true);
+        try {
+            assertThatThrownBy(() -> append(accumulator, cluster, table, 1, MISSING_DICTIONARY))
+                    .isInstanceOf(IndexOutOfBoundsException.class);
+            assertThat(accumulator.hasIncomplete()).isFalse();
+            append(accumulator, cluster, table, 2, TEXT);
+            drainAndAssert(accumulator, cluster, table, null, TEXT);
+        } finally {
+            // Closing the root allocator fails if the rejected batch still owns Arrow buffers.
+            close(accumulator);
+        }
+    }
 
     @ParameterizedTest
     @EnumSource(ArrowCompressionType.class)
@@ -336,6 +386,21 @@ class VariantShreddingAccumulatorTest {
         accumulator.destroyResources();
     }
 
+    private static void drainAndAssert(
+            RecordAccumulator accumulator,
+            Cluster cluster,
+            TableInfo table,
+            String selectedField,
+            Variant... expected)
+            throws Exception {
+        ReadyWriteBatch batch = drain(accumulator, cluster);
+        try {
+            assertBatch(batch, table, selectedField, expected);
+        } finally {
+            complete(accumulator, batch);
+        }
+    }
+
     private static void assertBatch(
             ReadyWriteBatch ready, TableInfo table, String selectedField, Variant... expected)
             throws Exception {
@@ -344,6 +409,8 @@ class VariantShreddingAccumulatorTest {
                         .batches()
                         .iterator()
                         .next();
+        assertThat(ready.writeBatch().getRecordCount()).isEqualTo(expected.length);
+        assertThat(batch.getRecordCount()).isEqualTo(expected.length);
         try (LogRecordReadContext context =
                 LogRecordReadContext.createArrowReadContext(
                         table.getRowType(),

@@ -27,6 +27,7 @@ import org.apache.fluss.record.LogRecordBatchStatisticsCollector;
 import org.apache.fluss.record.MemoryLogRecordsArrowBuilder;
 import org.apache.fluss.record.bytesview.BytesView;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.row.arrow.ArrowReader;
 import org.apache.fluss.row.arrow.ArrowWriter;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
 
@@ -49,9 +50,11 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
 @Internal
 public class ArrowLogWriteBatch extends WriteBatch {
     private final MemoryLogRecordsArrowBuilder recordsBuilder;
+    private final ArrowWriter arrowWriter;
     private final AbstractPagedOutputView outputView;
     private final @Nullable VariantShreddingManager.TableState shreddingState;
     private @Nullable VariantShreddingManager.BatchStatistics shreddingStatistics;
+    private boolean rebuildShreddingStatistics;
 
     ArrowLogWriteBatch(
             long tableId,
@@ -75,6 +78,7 @@ public class ArrowLogWriteBatch extends WriteBatch {
                 isHistoricalPartition,
                 createdMs);
         this.outputView = outputView;
+        this.arrowWriter = arrowWriter;
         this.shreddingState = shreddingState;
         this.shreddingStatistics =
                 shreddingState == null ? null : shreddingState.newBatchStatistics();
@@ -95,19 +99,26 @@ public class ArrowLogWriteBatch extends WriteBatch {
                 writeRecord.getTargetColumns() == null,
                 "target columns must be null for log record");
         checkArgument(writeRecord.getKey() == null, "key must be null for log record");
-        checkNotNull(row != null, "row must not be null for log record");
+        checkNotNull(row, "row must not be null for log record");
         checkNotNull(callback, "write callback must be not null");
         if (recordsBuilder.isClosed() || recordsBuilder.isFull()) {
             return false;
-        } else {
-            recordsBuilder.append(ChangeType.APPEND_ONLY, row);
+        }
+        try {
+            // Sampling may reject malformed Variant data. Arrow cannot roll back an appended row.
             if (shreddingStatistics != null) {
                 shreddingStatistics.observe(row);
             }
-            recordCount++;
-            callbacks.add(callback);
-            return true;
+            recordsBuilder.append(ChangeType.APPEND_ONLY, row);
+        } catch (Exception e) {
+            // The failed row may have updated some collectors. Rebuild once at close instead
+            // of copying statistics for every append or replaying the batch on every failure.
+            rebuildShreddingStatistics = shreddingStatistics != null;
+            throw e;
         }
+        recordCount++;
+        callbacks.add(callback);
+        return true;
     }
 
     @Override
@@ -122,6 +133,14 @@ public class ArrowLogWriteBatch extends WriteBatch {
     @Override
     public void close() throws Exception {
         boolean alreadyClosed = recordsBuilder.isClosed();
+        if (!alreadyClosed && rebuildShreddingStatistics && shreddingStatistics != null) {
+            // Closing the builder recycles the Arrow vectors.
+            shreddingStatistics = shreddingState.newBatchStatistics();
+            ArrowReader reader = arrowWriter.createReader();
+            for (int i = 0; i < recordCount; i++) {
+                shreddingStatistics.observe(reader.read(i));
+            }
+        }
         recordsBuilder.close();
         reopened = false;
         if (!alreadyClosed && shreddingStatistics != null) {
