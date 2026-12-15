@@ -310,6 +310,49 @@ public class FlinkConversionsTest {
     }
 
     @Test
+    void testSecondaryIndexConversion() {
+        Map<String, String> options = new HashMap<>();
+        String key = "secondary-index.idx.columns";
+        options.put(key, "region");
+        options.put("secondary-index.idx.bucket.num", "8");
+        ResolvedSchema schema =
+                new ResolvedSchema(
+                        Arrays.asList(
+                                Column.physical(
+                                        "id", org.apache.flink.table.api.DataTypes.INT().notNull()),
+                                Column.physical(
+                                        "region", org.apache.flink.table.api.DataTypes.STRING())),
+                        Collections.emptyList(),
+                        UniqueConstraint.primaryKey("pk", Collections.singletonList("id")));
+        CatalogTable table =
+                CatalogTable.of(
+                        Schema.newBuilder().fromResolvedSchema(schema).build(),
+                        "orders",
+                        Collections.emptyList(),
+                        options);
+        TableDescriptor descriptor =
+                FlinkConversions.toFlussTable(new ResolvedCatalogTable(table, schema));
+        assertThat(descriptor.getProperties()).doesNotContainKey(key);
+        assertThat(descriptor.getCustomProperties()).doesNotContainKey(key);
+        assertThat(descriptor.getSchema().getIndexes()).hasSize(1);
+        assertThat(table.getOptions()).containsEntry(key, "region");
+
+        TableInfo info =
+                TableInfo.of(
+                        TablePath.of("db", "orders"),
+                        1L,
+                        1,
+                        descriptor.withBucketCount(1),
+                        DEFAULT_REMOTE_DATA_DIR,
+                        1L,
+                        1L);
+        assertThat(FlinkConversions.toFlinkTable(info).getOptions())
+                .containsEntry(key, "region")
+                .containsEntry("secondary-index.idx.visibility", "sync")
+                .containsEntry("secondary-index.idx.bucket.num", "8");
+    }
+
+    @Test
     void testTableConversionWithOptions() {
         Map<String, String> options = new HashMap<>();
         // forward table option & enum type

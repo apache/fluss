@@ -137,6 +137,7 @@ public class FlinkConversions {
         }
 
         Schema schema = tableInfo.getSchema();
+        SecondaryIndexOptions.write(schema, newOptions);
 
         // convert aggregation functions to flink options
         for (Schema.Column column : schema.getColumns()) {
@@ -195,7 +196,10 @@ public class FlinkConversions {
 
     /** Convert Flink's table to Fluss's table. */
     public static TableDescriptor toFlussTable(ResolvedCatalogBaseTable<?> catalogBaseTable) {
-        Configuration flinkTableConf = Configuration.fromMap(catalogBaseTable.getOptions());
+        Map<String, String> options = new HashMap<>(catalogBaseTable.getOptions());
+        Schema.Builder schemBuilder = Schema.newBuilder();
+        SecondaryIndexOptions.extract(options, schemBuilder);
+        Configuration flinkTableConf = Configuration.fromMap(options);
         String connector = flinkTableConf.get(CONNECTOR);
         if (!StringUtils.isNullOrWhitespaceOnly(connector)
                 && !FlinkCatalogFactory.IDENTIFIER.equals(connector)) {
@@ -209,8 +213,6 @@ public class FlinkConversions {
 
         ResolvedSchema resolvedSchema = catalogBaseTable.getResolvedSchema();
 
-        // now, build Fluss's table
-        Schema.Builder schemBuilder = Schema.newBuilder();
         if (resolvedSchema.getPrimaryKey().isPresent()) {
             schemBuilder.primaryKey(resolvedSchema.getPrimaryKey().get().getColumns());
         }
@@ -533,6 +535,7 @@ public class FlinkConversions {
 
     private static TableChange convertSetOption(
             org.apache.flink.table.catalog.TableChange.SetOption flinkSetOption) {
+        SecondaryIndexOptions.checkAlterOption(flinkSetOption.getKey());
         if (BUCKET_NUMBER.key().equals(flinkSetOption.getKey())) {
             return TableChange.modifyBucketCount(Integer.parseInt(flinkSetOption.getValue()));
         }
@@ -541,6 +544,7 @@ public class FlinkConversions {
 
     private static TableChange.ResetOption convertResetOption(
             org.apache.flink.table.catalog.TableChange.ResetOption flinkResetOption) {
+        SecondaryIndexOptions.checkAlterOption(flinkResetOption.getKey());
         return TableChange.reset(flinkResetOption.getKey());
     }
 
