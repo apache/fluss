@@ -27,6 +27,7 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.BucketRescaleException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.InvalidBucketRoutingException;
+import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.memory.LazyMemorySegmentPool;
 import org.apache.fluss.memory.MemorySegment;
@@ -1449,12 +1450,14 @@ public final class RecordAccumulator {
             final WriteBatch batch;
             List<WriteBatch> staleBatches = null;
             long oldStaleTableId = -1L;
+            TableBucket staleSequenceBucket = null;
             synchronized (deque) {
                 WriteBatch first = deque.peekFirst();
                 if (first == null) {
                     continue;
                 }
 
+                TableBucket sequencedBucket = first.sequencedBucket();
                 if (tableBucket.getTableId() != first.tableId()) {
                     // Table has been dropped and re-created with a new table id. Drain ALL
                     // consecutive head batches that belong to the old table instance in one
@@ -1469,6 +1472,13 @@ public final class RecordAccumulator {
                         first = deque.peekFirst();
                     }
                     batch = null;
+                } else if (sequencedBucket != null
+                        && first.hasBatchSequence()
+                        && !sequencedBucket.equals(tableBucket)) {
+                    // A retry or replay for a re-created partition must not consume request space
+                    // or wait behind the new bucket's in-flight batches.
+                    staleSequenceBucket = sequencedBucket;
+                    batch = deque.pollFirst();
                 } else {
                     // TODO retry back off check.
 
@@ -1510,8 +1520,13 @@ public final class RecordAccumulator {
                 continue;
             }
 
-            // the rest of the work by processing outside the lock close() is particularly expensive
             checkNotNull(batch, "batch should not be null");
+            if (staleSequenceBucket != null) {
+                failBatchSequencedForAnotherBucket(batch, staleSequenceBucket, tableBucket);
+                continue;
+            }
+
+            // Keep the potentially expensive close() outside the deque lock.
             batch.close();
             int currentBatchSize = batch.estimatedSizeInBytes();
             size += currentBatchSize;
@@ -1522,6 +1537,32 @@ public final class RecordAccumulator {
             batch.drained(System.currentTimeMillis());
         } while (start != drainIndex);
         return ready;
+    }
+
+    /**
+     * Sending the old bucket's sequence would leave the new bucket's counter unchanged. The server
+     * could then acknowledge the next distinct write as a duplicate without appending it.
+     */
+    private void failBatchSequencedForAnotherBucket(
+            WriteBatch batch, TableBucket sequencedBucket, TableBucket targetBucket) {
+        PartitionNotExistException exception =
+                new PartitionNotExistException(
+                        String.format(
+                                "Cannot send the batch for %s to %s because its writer ID %d and "
+                                        + "sequence %d were assigned for %s, which is no longer "
+                                        + "the write target. The partition may have been "
+                                        + "re-created with a new ID.",
+                                batch.writeTargetPath(),
+                                targetBucket,
+                                batch.writerId(),
+                                batch.batchSequence(),
+                                sequencedBucket));
+        LOG.warn(exception.getMessage());
+        // Only the old bucket owns this sequence. No RPC was sent to the new bucket.
+        idempotenceManager.removeInFlightBatch(new ReadyWriteBatch(sequencedBucket, batch));
+        if (batch.completeExceptionally(exception)) {
+            deallocate(batch);
+        }
     }
 
     private boolean shouldSkipBucket(WriteBatch first, TableBucket tableBucket) {

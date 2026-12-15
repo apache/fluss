@@ -404,11 +404,18 @@ class MultiTableWriterITCase extends ClientToServerITCaseBase {
                     writer.write(MultiTableWriteRecord.forUpsert(path, row(7, "v2"), schemaId));
             writer.flush();
             assertThat(update).isCompleted();
-            assertThat(
-                            lookupRow(table.newLookup().createLookuper(), row(7))
-                                    .getString(1)
-                                    .toString())
-                    .isEqualTo("v2");
+            Lookuper lookuper = table.newLookup().createLookuper();
+            assertThat(lookupRow(lookuper, row(7)).getString(1).toString()).isEqualTo("v2");
+
+            // A fresh key on the same writer and bucket catches a sequence that failed to advance
+            // after the replay: the server would acknowledge it as a duplicate without storing it.
+            CompletableFuture<?> next =
+                    writer.write(MultiTableWriteRecord.forUpsert(path, row(8, "v3"), schemaId));
+            writer.flush();
+            assertThat(next).isCompleted();
+            InternalRow fresh = lookupRow(lookuper, row(8));
+            assertThat(fresh).isNotNull();
+            assertThat(fresh.getString(1).toString()).isEqualTo("v3");
         }
     }
 

@@ -72,7 +72,15 @@ public class IdempotenceManager {
 
     private volatile long writerId;
     @Nullable private volatile ApiException recoveryCause;
-    private volatile boolean hasUnresolvedRequest;
+
+    /**
+     * Whether switching to a new writer ID is no longer safe for this manager.
+     *
+     * <p>Once set, this flag stays set for the lifetime of this manager. An acknowledged retry does
+     * not rule out a late arrival of the original RPC, which could then be applied after writes
+     * sent under a new writer ID. Do not clear it when a retry succeeds.
+     */
+    private volatile boolean writerIdRecoveryBlocked;
 
     public IdempotenceManager(
             boolean idempotenceEnabled,
@@ -109,14 +117,20 @@ public class IdempotenceManager {
         }
     }
 
+    /** Permanently blocks writer ID recovery, see {@link #writerIdRecoveryBlocked}. */
     void preventWriterIdRecovery() {
-        hasUnresolvedRequest = true;
+        writerIdRecoveryBlocked = true;
+    }
+
+    @Nullable
+    ApiException recoveryCause() {
+        return recoveryCause;
     }
 
     synchronized boolean requestWriterIdRecovery(ReadyWriteBatch ready, ApiException cause) {
         WriteBatch batch = ready.writeBatch();
         if (!recoveryEnabled()
-                || hasUnresolvedRequest
+                || writerIdRecoveryBlocked
                 || !hasWriterId(batch.writerId())
                 || batch.batchSequence() <= 0
                 || !isNextSequence(ready.tableBucket(), batch.batchSequence())
@@ -132,7 +146,7 @@ public class IdempotenceManager {
     /** The sender must wait for all in-flight write callbacks before resetting sequences. */
     void recoverWriterId(Set<PhysicalTablePath> tables) throws Throwable {
         synchronized (this) {
-            if (hasUnresolvedRequest || !idempotenceBucketMap.canRecoverWriterId()) {
+            if (writerIdRecoveryBlocked || !idempotenceBucketMap.canRecoverWriterId()) {
                 throw recoveryCause;
             }
         }
@@ -212,6 +226,7 @@ public class IdempotenceManager {
         maybeUpdateWriterId(tableBucket);
         IdempotenceBucketEntry entry = idempotenceBucketMap.get(tableBucket);
         batch.setWriterState(writerId, entry.nextSequence());
+        batch.setSequencedBucket(tableBucket);
         entry.incrementSequence();
         entry.addInflightBatch(batch);
         LOG.debug(

@@ -30,6 +30,7 @@ import org.apache.fluss.exception.OutOfOrderSequenceException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.RetriableException;
 import org.apache.fluss.exception.StorageBackpressureException;
+import org.apache.fluss.exception.TimeoutException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
@@ -43,6 +44,7 @@ import org.apache.fluss.rpc.messages.PutKvResponse;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.utils.ExceptionUtils;
+import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import org.slf4j.Logger;
@@ -87,12 +89,7 @@ public class Sender implements Runnable {
     /** Time after which an unanswered bucket layout check is replaced, as RPCs have no timeout. */
     private static final long BUCKET_LAYOUT_CHECK_TIMEOUT_MS = 30_000L;
 
-    private enum WriteFailureSource {
-        BEFORE_SEND,
-        REQUEST,
-        POSSIBLE_PARTIAL_APPEND,
-        BUCKET
-    }
+    private static final long NO_RECOVERY_DEADLINE = -1L;
 
     /** the record accumulator that batches records. */
     private final RecordAccumulator accumulator;
@@ -140,6 +137,14 @@ public class Sender implements Runnable {
 
     private final WriterMetricGroup writerMetricGroup;
 
+    private final Clock clock;
+
+    /**
+     * The time by which in-flight writes must complete before the writer ID can be recovered, or
+     * {@link #NO_RECOVERY_DEADLINE} if no recovery is waiting. Only accessed by the sender thread.
+     */
+    private long recoveryDeadlineMs = NO_RECOVERY_DEADLINE;
+
     public Sender(
             RecordAccumulator accumulator,
             int maxRequestTimeoutMs,
@@ -148,7 +153,8 @@ public class Sender implements Runnable {
             int retries,
             MetadataUpdater metadataUpdater,
             IdempotenceManager idempotenceManager,
-            WriterMetricGroup writerMetricGroup) {
+            WriterMetricGroup writerMetricGroup,
+            Clock clock) {
         this.accumulator = accumulator;
         this.maxRequestSize = maxRequestSize;
         this.maxRequestTimeoutMs = maxRequestTimeoutMs;
@@ -162,6 +168,7 @@ public class Sender implements Runnable {
 
         this.idempotenceManager = idempotenceManager;
         this.writerMetricGroup = writerMetricGroup;
+        this.clock = clock;
 
         // TODO add retry logic while send failed. See FLUSS-56364375
     }
@@ -239,10 +246,11 @@ public class Sender implements Runnable {
             try {
                 if (idempotenceManager.isRecoveringWriterId()) {
                     if (hasOutstandingWriteAttempts()) {
-                        awaitNextReadyCheck(maxRequestTimeoutMs);
+                        awaitInFlightWritesBeforeRecovery();
                         return;
                     }
                     idempotenceManager.recoverWriterId(targetTables);
+                    recoveryDeadlineMs = NO_RECOVERY_DEADLINE;
                 } else {
                     idempotenceManager.maybeWaitForWriterId(targetTables);
                 }
@@ -283,6 +291,37 @@ public class Sender implements Runnable {
         synchronized (inFlightBatchesLock) {
             return !inFlightBatches.isEmpty();
         }
+    }
+
+    /**
+     * Waits for in-flight writes before switching writer IDs, bounded by a single deadline for the
+     * whole recovery attempt rather than a fresh timeout per sender iteration.
+     *
+     * <p>Recovery stops draining, so the outstanding RPCs were all sent around the time recovery
+     * started and should complete within the request timeout. A response that cannot be matched to
+     * its batch would otherwise keep that batch in flight forever and stall every bucket. When the
+     * deadline expires, the writer and all pending writes fail without switching writer IDs: an
+     * unresolved request could still be applied after writes sent under a new writer ID.
+     */
+    private void awaitInFlightWritesBeforeRecovery() throws InterruptedException {
+        long nowMs = clock.milliseconds();
+        if (recoveryDeadlineMs == NO_RECOVERY_DEADLINE) {
+            recoveryDeadlineMs = nowMs + maxRequestTimeoutMs;
+        }
+        long remainingMs = recoveryDeadlineMs - nowMs;
+        if (remainingMs > 0) {
+            awaitNextReadyCheck(remainingMs);
+            return;
+        }
+        TimeoutException timeout =
+                new TimeoutException(
+                        String.format(
+                                "Timed out after %d ms waiting for in-flight writes to complete "
+                                        + "before recovering the writer ID.",
+                                maxRequestTimeoutMs),
+                        idempotenceManager.recoveryCause());
+        recordFatalError(timeout);
+        maybeAbortBatches(timeout);
     }
 
     private void addToInflightBatches(Map<Integer, List<ReadyWriteBatch>> batches) {
@@ -519,7 +558,7 @@ public class Sender implements Runnable {
                     new LeaderNotAvailableException(
                             "Server " + destination + " is not found in metadata cache."),
                     batches,
-                    WriteFailureSource.BEFORE_SEND);
+                    FailedAttempt.notSent());
         } else {
             writeBatchByTable.forEach(
                     (tableId, writeBatches) ->
@@ -580,7 +619,7 @@ public class Sender implements Runnable {
             }
         } catch (Exception e) {
             // A synchronous failure belongs only to the batches in this individual RPC.
-            handleWriteRequestException(e, writeBatches, WriteFailureSource.REQUEST);
+            handleWriteRequestException(e, writeBatches);
         }
     }
 
@@ -628,8 +667,7 @@ public class Sender implements Runnable {
                             writerMetricGroup.setSendLatencyInMs(
                                     System.currentTimeMillis() - startTime);
                             if (e != null) {
-                                handleWriteRequestException(
-                                        e, writeBatches, WriteFailureSource.REQUEST);
+                                handleWriteRequestException(e, writeBatches);
                             } else {
                                 handleProduceLogResponse(
                                         produceLogResponse, tableId, writeBatchesByKey);
@@ -650,8 +688,7 @@ public class Sender implements Runnable {
                             writerMetricGroup.setSendLatencyInMs(
                                     System.currentTimeMillis() - startTime);
                             if (e != null) {
-                                handleWriteRequestException(
-                                        e, writeBatches, WriteFailureSource.REQUEST);
+                                handleWriteRequestException(e, writeBatches);
                             } else {
                                 handlePutKvResponse(putKvResponse, tableId, writeBatchesByKey);
                             }
@@ -680,10 +717,11 @@ public class Sender implements Runnable {
                                             ? logRespForBucket.getOriginalPartitionName()
                                             : null));
             if (logRespForBucket.hasErrorCode()) {
+                ApiError error = ApiError.fromErrorMessage(logRespForBucket);
                 handleWriteBatchException(
                         writeBatch,
-                        ApiError.fromErrorMessage(logRespForBucket),
-                        WriteFailureSource.BUCKET,
+                        error,
+                        FailedAttempt.bucketError(error.error()),
                         invalidMetadataTablesSet,
                         batchesToRetry);
             } else {
@@ -723,10 +761,11 @@ public class Sender implements Runnable {
                 continue;
             }
             if (respForBucket.hasErrorCode()) {
+                ApiError error = ApiError.fromErrorMessage(respForBucket);
                 handleWriteBatchException(
                         writeBatch,
-                        ApiError.fromErrorMessage(respForBucket),
-                        WriteFailureSource.BUCKET,
+                        error,
+                        FailedAttempt.bucketError(error.error()),
                         invalidMetadataTablesSet,
                         batchesToRetry);
             } else {
@@ -745,8 +784,15 @@ public class Sender implements Runnable {
         }
     }
 
+    private void handleWriteRequestException(Throwable t, List<ReadyWriteBatch> writeBatches) {
+        handleWriteRequestException(
+                t,
+                writeBatches,
+                FailedAttempt.requestError(ApiError.fromThrowable(t).error(), writeBatches));
+    }
+
     private void handleWriteRequestException(
-            Throwable t, List<ReadyWriteBatch> writeBatches, WriteFailureSource source) {
+            Throwable t, List<ReadyWriteBatch> writeBatches, FailedAttempt attempt) {
         Throwable cause = Errors.maybeUnwrapException(t);
         if (cause instanceof Error) {
             recordFatalError(cause);
@@ -754,14 +800,6 @@ public class Sender implements Runnable {
         }
 
         ApiError error = ApiError.fromThrowable(t);
-        if (source == WriteFailureSource.REQUEST
-                && error.error() == Errors.DISK_WRITE_LOCKED
-                && writeBatches.size() > 1
-                && isLogBatches(writeBatches)
-                && writeBatches.get(0).writeBatch().isHistoricalPartition()) {
-            // Historical log appends check the disk lock per batch. Earlier batches may be written.
-            source = WriteFailureSource.POSSIBLE_PARTIAL_APPEND;
-        }
 
         // if batch failed because of retrievable exception, we need to retry send all those
         // batches.
@@ -769,7 +807,7 @@ public class Sender implements Runnable {
         List<ReadyWriteBatch> batchesToRetry = new ArrayList<>();
         for (ReadyWriteBatch batch : writeBatches) {
             handleWriteBatchException(
-                    batch, error, source, invalidMetadataTablesSet, batchesToRetry);
+                    batch, error, attempt, invalidMetadataTablesSet, batchesToRetry);
         }
 
         invalidateMetadataAndRetry(invalidMetadataTablesSet, batchesToRetry);
@@ -804,7 +842,7 @@ public class Sender implements Runnable {
     private void handleWriteBatchException(
             ReadyWriteBatch readyWriteBatch,
             ApiError error,
-            WriteFailureSource source,
+            FailedAttempt attempt,
             Set<PhysicalTablePath> invalidMetadataTables,
             List<ReadyWriteBatch> batchesToRetry) {
         WriteBatch writeBatch = readyWriteBatch.writeBatch();
@@ -812,12 +850,6 @@ public class Sender implements Runnable {
             return;
         }
         boolean outOfOrder = error.error() == Errors.OUT_OF_ORDER_SEQUENCE_EXCEPTION;
-        boolean sequenceRejected = source == WriteFailureSource.BUCKET && outOfOrder;
-        boolean rejectedBeforeWrite =
-                source == WriteFailureSource.BEFORE_SEND
-                        || (error.error() == Errors.DISK_WRITE_LOCKED
-                                && source != WriteFailureSource.POSSIBLE_PARTIAL_APPEND)
-                        || error.error() == Errors.HISTORICAL_PARTITION_THROTTLED;
         // Historical queues use the original path as their accumulator key, so capture the actual
         // RPC target before any retry handling.
         PhysicalTablePath writeTargetPath = writeBatch.writeTargetPath();
@@ -887,11 +919,9 @@ public class Sender implements Runnable {
                         "Retrying batch to table-bucket {}, Batch sequence : {}",
                         readyWriteBatch.tableBucket(),
                         writeBatch.batchSequence());
-                if (idempotenceManager.recoveryEnabled()
-                        && !sequenceRejected
-                        && !rejectedBeforeWrite) {
+                if (idempotenceManager.recoveryEnabled() && attempt.mayHaveBeenAppended) {
                     idempotenceManager.recordUncertainAttempt(
-                            writeBatch, source == WriteFailureSource.REQUEST);
+                            writeBatch, attempt.requestMayStillArrive);
                 }
                 prepareWriteRetry(readyWriteBatch, error);
                 batchesToRetry.add(readyWriteBatch);
@@ -904,7 +934,7 @@ public class Sender implements Runnable {
                                         writeBatch.writerId(), idempotenceManager.writerId()));
                 failBatch(readyWriteBatch, exception, false);
             }
-        } else if (sequenceRejected
+        } else if (attempt.sequenceRejected
                 && writeBatch.attempts() < retries
                 && idempotenceManager.requestWriterIdRecovery(readyWriteBatch, error.exception())) {
             batchesToRetry.add(readyWriteBatch);
@@ -913,7 +943,7 @@ public class Sender implements Runnable {
                     "Get error write response on table bucket {}, fail. Error: {}",
                     readyWriteBatch.tableBucket(),
                     error.formatErrMsg());
-            if (rejectedBeforeWrite
+            if (attempt.rejectedWithoutAppend()
                     && idempotenceManager.recoveryEnabled()
                     && idempotenceManager.tryReclaimRejectedSequence(readyWriteBatch)) {
                 if (writeBatch.completeExceptionally(error.exception())) {
@@ -922,10 +952,10 @@ public class Sender implements Runnable {
                 return;
             }
             if (idempotenceManager.recoveryEnabled()
-                    && (source == WriteFailureSource.REQUEST
+                    && (attempt.requestMayStillArrive
                             || writeBatch.hasUncertainDelivery()
                             || error.exception() instanceof RetriableException
-                            || sequenceRejected)) {
+                            || attempt.sequenceRejected)) {
                 // Recovery on another bucket could otherwise overtake this write.
                 recordFatalError(error.exception());
             }
@@ -1230,6 +1260,91 @@ public class Sender implements Runnable {
      */
     void destroyResources() {
         accumulator.destroyResources();
+    }
+
+    /**
+     * What a failed write attempt may have done on the server. The factory methods hold all
+     * delivery rules for failed attempts.
+     *
+     * <p>Two questions are kept separate: whether this attempt could have appended the batch, and
+     * whether its RPC can still reach the server. They differ for a multi-batch historical log
+     * request rejected at the disk lock: the RPC has completed, but the server checks the lock per
+     * batch, so earlier batches may already be appended. Such a batch is uncertain, yet writer ID
+     * recovery stays possible once its retries are acknowledged, because no copy of the original
+     * request can arrive later.
+     */
+    private static final class FailedAttempt {
+        private static final FailedAttempt REJECTED_BEFORE_APPEND =
+                new FailedAttempt(false, false, false);
+        private static final FailedAttempt SEQUENCE_REJECTED =
+                new FailedAttempt(false, false, true);
+        private static final FailedAttempt MAY_HAVE_BEEN_APPENDED =
+                new FailedAttempt(true, false, false);
+        private static final FailedAttempt OUTCOME_UNKNOWN = new FailedAttempt(true, true, false);
+
+        /** Whether the server may have appended the batch during this attempt. */
+        private final boolean mayHaveBeenAppended;
+
+        /** Whether this attempt's RPC may still reach the server after its failure is handled. */
+        private final boolean requestMayStillArrive;
+
+        /** Whether the server rejected the batch because of its sequence. */
+        private final boolean sequenceRejected;
+
+        private FailedAttempt(
+                boolean mayHaveBeenAppended,
+                boolean requestMayStillArrive,
+                boolean sequenceRejected) {
+            this.mayHaveBeenAppended = mayHaveBeenAppended;
+            this.requestMayStillArrive = requestMayStillArrive;
+            this.sequenceRejected = sequenceRejected;
+        }
+
+        /** The request was never handed to a server. */
+        static FailedAttempt notSent() {
+            return REJECTED_BEFORE_APPEND;
+        }
+
+        /** The RPC completed and the server reported {@code error} for this bucket. */
+        static FailedAttempt bucketError(Errors error) {
+            if (error == Errors.OUT_OF_ORDER_SEQUENCE_EXCEPTION) {
+                return SEQUENCE_REJECTED;
+            }
+            return isRejectedBeforeAppend(error) ? REJECTED_BEFORE_APPEND : MAY_HAVE_BEEN_APPENDED;
+        }
+
+        /**
+         * The whole RPC failed with {@code error}, either with a request-level server error or
+         * without any response, e.g. after a timeout or disconnect.
+         */
+        static FailedAttempt requestError(Errors error, List<ReadyWriteBatch> requestBatches) {
+            if (error == Errors.DISK_WRITE_LOCKED && checksDiskLockPerBatch(requestBatches)) {
+                return MAY_HAVE_BEEN_APPENDED;
+            }
+            if (isRejectedBeforeAppend(error)) {
+                return REJECTED_BEFORE_APPEND;
+            }
+            // Without a bucket result the client cannot tell whether the request reached the
+            // server, and a transport failure does not stop it from arriving later.
+            return OUTCOME_UNKNOWN;
+        }
+
+        /** Whether every batch of this attempt was rejected before it could be appended. */
+        boolean rejectedWithoutAppend() {
+            return !mayHaveBeenAppended && !sequenceRejected;
+        }
+
+        /** Errors the server only returns before appending any batch of the request. */
+        private static boolean isRejectedBeforeAppend(Errors error) {
+            return error == Errors.DISK_WRITE_LOCKED
+                    || error == Errors.HISTORICAL_PARTITION_THROTTLED;
+        }
+
+        /** Historical log appends check the disk lock per batch, after appending earlier ones. */
+        private static boolean checksDiskLockPerBatch(List<ReadyWriteBatch> requestBatches) {
+            WriteBatch first = requestBatches.get(0).writeBatch();
+            return requestBatches.size() > 1 && first.isLogBatch() && first.isHistoricalPartition();
+        }
     }
 
     private static final class WriteBatchKey {

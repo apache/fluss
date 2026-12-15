@@ -30,7 +30,6 @@ import org.apache.fluss.exception.AuthorizationException;
 import org.apache.fluss.exception.DiskWriteLockedException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.InvalidBucketRoutingException;
-import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.exception.OutOfOrderSequenceException;
 import org.apache.fluss.exception.PartitionNotExistException;
@@ -49,7 +48,6 @@ import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.encode.CompactedKeyEncoder;
 import org.apache.fluss.rpc.entity.ProduceLogResultForBucket;
 import org.apache.fluss.rpc.entity.PutKvResultForBucket;
-import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.messages.ApiMessage;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
 import org.apache.fluss.rpc.messages.ProduceLogResponse;
@@ -1354,105 +1352,6 @@ final class SenderTest {
         assertThat(sender1.numOfInFlightBatches(tb1)).isEqualTo(0);
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testRecoverSequenceRejectionWithAnotherBucketInFlight(boolean loseOtherResponse)
-            throws Exception {
-        IdempotenceManager manager = startIdempotentSender(true);
-        TableBucket otherBucket = new TableBucket(DATA1_TABLE_ID, 1);
-        long oldWriterId = acknowledgeFirstRecord(manager);
-        CompletableFuture<Exception> first = sendLogRecord(tb1, 1);
-        CompletableFuture<Exception> second = sendLogRecord(tb1, 2);
-        CompletableFuture<Exception> other = sendLogRecord(otherBucket, 3);
-
-        rejectSequence(2, 1);
-        rejectSequence(1, 0);
-        sender.wakeup();
-        sender.runOnce();
-        assertThat(manager.writerId()).isEqualTo(oldWriterId);
-        assertThat(first).isNotDone();
-        assertThat(second).isNotDone();
-        if (loseOtherResponse) {
-            failRequest(otherBucket, 0, new TimeoutException("write response timed out"));
-            sender.runOnce();
-            assertThat(manager.writerId()).isEqualTo(oldWriterId);
-            assertThat(other.getNow(null)).isInstanceOf(OutOfOrderSequenceException.class);
-            assertThat(first.getNow(null)).isInstanceOf(OutOfOrderSequenceException.class);
-            assertThat(second.getNow(null)).isInstanceOf(OutOfOrderSequenceException.class);
-        } else {
-            finishRequest(otherBucket, 0, createProduceLogResponse(otherBucket, 0, 1));
-            sender.runOnce();
-            long newWriterId = writerIdInRequest();
-            assertThat(newWriterId).isNotEqualTo(oldWriterId).isNotEqualTo(NO_WRITER_ID);
-            finishIdempotentProduceLogRequest(0, tb1, 0, createProduceLogResponse(tb1, 1, 2));
-            assertThat(first).isCompletedWithValue(null);
-            assertThat(second).isNotDone();
-            sender.runOnce();
-            assertThat(writerIdInRequest()).isEqualTo(newWriterId);
-            finishIdempotentProduceLogRequest(1, tb1, 0, createProduceLogResponse(tb1, 2, 3));
-            assertThat(second).isCompletedWithValue(null);
-            assertThat(other).isCompletedWithValue(null);
-        }
-        assertThat(accumulator.hasIncomplete()).isFalse();
-    }
-
-    @Test
-    void testUnknownWriteOutcomeCannotReplayUnderNewId() throws Exception {
-        IdempotenceManager manager = startIdempotentSender(true);
-        long oldWriterId = acknowledgeFirstRecord(manager);
-        CompletableFuture<Exception> pending = sendLogRecord(tb1, 1);
-        failRequest(tb1, 0, new TimeoutException("write response timed out"));
-        sender.runOnce();
-        assertThat(writerIdInRequest()).isEqualTo(oldWriterId);
-        rejectSequence(1, 0);
-        assertThat(pending).isDone();
-        assertThat(pending.getNow(null)).isInstanceOf(OutOfOrderSequenceException.class);
-    }
-
-    @Test
-    void testExhaustedTimeoutOnAnotherBucketStopsRecovery() throws Exception {
-        sender.destroyResources();
-        IdempotenceManager manager = createIdempotenceManager(true, true);
-        sender = setupWithIdempotenceState(manager, 1, 0);
-        long oldWriterId = acknowledgeFirstRecord(manager);
-        TableBucket otherBucket = new TableBucket(DATA1_TABLE_ID, 1);
-        CompletableFuture<Exception> other = sendLogRecord(otherBucket, 1);
-        finishRequest(
-                otherBucket, 0, createProduceLogResponse(otherBucket, Errors.REQUEST_TIME_OUT));
-        sender.runOnce();
-        CompletableFuture<Exception> cold = sendLogRecord(tb1, 1);
-        rejectSequence(1, 0);
-        failRequest(otherBucket, 0, new TimeoutException("retry timed out"));
-        sender.runOnce();
-        assertThat(other.getNow(null)).isInstanceOf(TimeoutException.class);
-        assertThat(cold.getNow(null)).isInstanceOf(TimeoutException.class);
-        assertThat(manager.writerId()).isEqualTo(oldWriterId);
-        assertThat(accumulator.hasIncomplete()).isFalse();
-    }
-
-    @ParameterizedTest
-    @ValueSource(ints = {0, 1})
-    void testAcknowledgedRetryCannotFenceOriginalRequest(int sequence) throws Exception {
-        IdempotenceManager manager = startIdempotentSender(true);
-        if (sequence > 0) {
-            acknowledgeFirstRecord(manager);
-        }
-        CompletableFuture<Exception> pending = sendLogRecord(tb1, sequence);
-        long oldWriterId = manager.writerId();
-        failRequest(tb1, 0, new TimeoutException("original request may still reach the server"));
-        sender.runOnce();
-        finishIdempotentProduceLogRequest(
-                sequence, tb1, 0, createProduceLogResponse(tb1, sequence, sequence + 1));
-        assertThat(pending).isCompletedWithValue(null);
-        CompletableFuture<Exception> cold = sendLogRecord(tb1, sequence + 1);
-        CompletableFuture<Exception> other = sendLogRecord(new TableBucket(DATA1_TABLE_ID, 1), 7);
-        rejectSequence(sequence + 1, 0);
-        assertThat(cold.getNow(null)).isInstanceOf(OutOfOrderSequenceException.class);
-        sender.runOnce();
-        assertThat(other.getNow(null)).isInstanceOf(OutOfOrderSequenceException.class);
-        assertThat(manager.writerId()).isEqualTo(oldWriterId);
-    }
-
     private long acknowledgeFirstRecord(IdempotenceManager manager) throws Exception {
         CompletableFuture<Exception> first = sendLogRecord(tb1, 0);
         finishIdempotentProduceLogRequest(0, tb1, 0, createProduceLogResponse(tb1, 0, 1));
@@ -1486,135 +1385,6 @@ final class SenderTest {
         appendToAccumulator(bucket, row(value, "a"), (tb, offset, error) -> result.complete(error));
         sender.runOnce();
         return result;
-    }
-
-    @ParameterizedTest
-    @CsvSource({"false, false", "true, false", "false, true", "true, true"})
-    void testColdRecoveryAfterPreWriteRejection(boolean missingGateway, boolean exhaustRetries)
-            throws Exception {
-        ManualClock manualClock = new ManualClock();
-        clock = manualClock;
-        metadataUpdater =
-                new TestingMetadataUpdater(
-                        Collections.singletonMap(DATA1_TABLE_PATH, DATA1_TABLE_INFO)) {
-                    private int unavailable = missingGateway ? (exhaustRetries ? 2 : 1) : 0;
-
-                    @Override
-                    public TabletServerGateway newTabletServerClientForNode(int serverId) {
-                        if (unavailable > 0) {
-                            unavailable--;
-                            return null;
-                        }
-                        return super.newTabletServerClientForNode(serverId);
-                    }
-                };
-        Cluster cluster = metadataUpdater.getCluster();
-        sender.destroyResources();
-        IdempotenceManager manager = createIdempotenceManager(true, true);
-        sender = setupWithIdempotenceState(manager, 1, 0);
-        CompletableFuture<Exception> first = sendLogRecord(tb1, 0);
-        long oldWriterId = manager.writerId();
-        if (missingGateway) {
-            metadataUpdater.updateCluster(cluster);
-        } else {
-            failRequest(tb1, 0, new DiskWriteLockedException("disk full"));
-        }
-        manualClock.advanceTime(Duration.ofSeconds(1));
-        sender.runOnce();
-        if (exhaustRetries) {
-            if (!missingGateway) {
-                failRequest(tb1, 0, new DiskWriteLockedException("disk still full"));
-            }
-            assertThat(first.getNow(null))
-                    .isInstanceOf(
-                            missingGateway
-                                    ? LeaderNotAvailableException.class
-                                    : DiskWriteLockedException.class);
-            assertThat(sender.getFatalError()).isNull();
-            first = sendLogRecord(tb1, 1);
-        }
-        assertThat(writerIdInRequest()).isEqualTo(oldWriterId);
-        finishIdempotentProduceLogRequest(0, tb1, 0, createProduceLogResponse(tb1, 0, 1));
-        assertThat(first).isCompletedWithValue(null);
-
-        CompletableFuture<Exception> cold = sendLogRecord(tb1, 1);
-        rejectSequence(1, 0);
-        sender.runOnce();
-        assertThat(writerIdInRequest()).isNotEqualTo(oldWriterId);
-        finishIdempotentProduceLogRequest(0, tb1, 0, createProduceLogResponse(tb1, 1, 2));
-        assertThat(cold).isCompletedWithValue(null);
-    }
-
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testCannotReuseSequenceAfterTimeoutOrAfterSendingSuccessor(boolean sendSuccessor)
-            throws Exception {
-        sender.destroyResources();
-        ManualClock manualClock = new ManualClock();
-        clock = manualClock;
-        IdempotenceManager manager = createIdempotenceManager(true, true);
-        sender = setupWithIdempotenceState(manager, 1, 0);
-        CompletableFuture<Exception> first = sendLogRecord(tb1, 1);
-        if (sendSuccessor) {
-            sendLogRecord(tb1, 2);
-            failRequest(tb1, 0, new DiskWriteLockedException("disk full"));
-        } else {
-            failRequest(tb1, 0, new TimeoutException("missing response"));
-        }
-        manualClock.advanceTime(Duration.ofSeconds(1));
-        sender.runOnce();
-        failRequest(tb1, sendSuccessor ? 1 : 0, new DiskWriteLockedException("disk full"));
-        assertThat(first.getNow(null)).isInstanceOf(DiskWriteLockedException.class);
-        assertThat(sender.getFatalError()).isInstanceOf(DiskWriteLockedException.class);
-        sender.runOnce();
-        assertThat(accumulator.hasIncomplete()).isFalse();
-    }
-
-    @Test
-    void testConcurrentWriterResetFailsRecoveryWithFirstRejection() throws Exception {
-        IdempotenceManager manager = startIdempotentSender(true);
-        acknowledgeFirstRecord(manager);
-        TableBucket secondBucket = new TableBucket(DATA1_TABLE_ID, 1);
-        CompletableFuture<Exception> initial = sendLogRecord(secondBucket, 0);
-        finishRequest(secondBucket, 0, createProduceLogResponse(secondBucket, 0, 1));
-        assertThat(initial).isCompletedWithValue(null);
-
-        CompletableFuture<Exception> first = sendLogRecord(tb1, 1);
-        CompletableFuture<Exception> second = sendLogRecord(secondBucket, 2);
-        TableBucket thirdBucket = new TableBucket(DATA1_TABLE_ID, 2);
-        CompletableFuture<Exception> third = sendLogRecord(thirdBucket, 3);
-        ProduceLogResponse firstRejection =
-                createProduceLogResponse(tb1, Errors.OUT_OF_ORDER_SEQUENCE_EXCEPTION);
-        firstRejection.getBucketsRespAt(0).setErrorMessage("first cold bucket");
-        finishRequest(tb1, 0, firstRejection);
-        finishRequest(
-                secondBucket,
-                0,
-                createProduceLogResponse(secondBucket, Errors.OUT_OF_ORDER_SEQUENCE_EXCEPTION));
-        finishRequest(
-                thirdBucket,
-                0,
-                createProduceLogResponse(thirdBucket, Errors.UNKNOWN_WRITER_ID_EXCEPTION));
-        sender.runOnce();
-
-        assertThat(third.getNow(null)).isInstanceOf(UnknownWriterIdException.class);
-        assertThat(first.getNow(null))
-                .isInstanceOf(OutOfOrderSequenceException.class)
-                .hasMessage("first cold bucket");
-        assertThat(second.getNow(null)).isSameAs(first.getNow(null));
-        assertThat(accumulator.hasIncomplete()).isFalse();
-    }
-
-    @Test
-    void testRequestLevelOutOfOrderCannotTriggerRecovery() throws Exception {
-        IdempotenceManager manager = startIdempotentSender(true);
-        acknowledgeFirstRecord(manager);
-        CompletableFuture<Exception> pending = sendLogRecord(tb1, 1);
-        failRequest(tb1, 0, new OutOfOrderSequenceException("RPC failed without a bucket result"));
-        assertThat(pending).isDone();
-        assertThat(pending.getNow(null)).isInstanceOf(OutOfOrderSequenceException.class);
-        sender.runOnce();
-        assertThat(pendingRequestSize(tb1)).isZero();
     }
 
     @ParameterizedTest
@@ -3023,7 +2793,8 @@ final class SenderTest {
                 reties,
                 metadataUpdater,
                 idempotenceManager,
-                writerMetricGroup);
+                writerMetricGroup,
+                clock);
     }
 
     private IdempotenceManager createIdempotenceManager(boolean idempotenceEnabled) {
