@@ -246,6 +246,39 @@ Performs prefix (bucket-key) lookups, returning all rows whose primary key start
 | `Poll(int64_t timeout_ms, ScanRecords& out) -> Result`                                               | Poll individual records                   |
 | `PollRecordBatch(int64_t timeout_ms, ArrowRecordBatches& out) -> Result`                             | Poll Arrow RecordBatches                  |
 
+### Automatic commits and offset management
+
+The existing single-table factory uses manual commits. To enable periodic commits:
+
+```cpp
+fluss::ConsumerGroupOptions group{"billing"};
+fluss::ConsumerOffsetOptions options;
+options.auto_commit_enabled = true;
+options.auto_commit_interval_ms = 1000;  // Default when enabled: 5000 ms.
+fluss::LogScanner scanner;
+Check(table.NewScan().CreateLogScanner(group, options, scanner));
+Check(scanner.SubscribeFromCommitted({bucket}));
+```
+
+When the interval expires, the next `Poll` enqueues the current positions without waiting for the
+server. It does not commit while the application is processing. If workers process records in
+parallel, keep automatic commits disabled and explicitly commit processed offsets. `Close` drains
+pending commits and submits a periodic commit only if due. Use `CommitSync` to confirm the final positions.
+
+The group's `timeout_ms` bounds commits, committed-position recovery, and each latest lookup (default 30000). For Admin offset operations, use `connection.GetAdmin(request_timeout_ms, admin)` to set a separate deadline for that handle.
+
+For buckets with no saved position, `options.auto_offset_reset` accepts `"earliest"` (default),
+`"latest"`, or `"none"` to return an error. These values are case-insensitive. A lookup or authorization failure does not trigger this fallback.
+
+| Admin method | Use |
+| --- | --- |
+| `ListConsumerGroups` / `ListConsumerGroupOffsets` | List visible groups or all visible saved positions for one group. |
+| `GetConsumerOffsets` | Query selected buckets. A missing position has no value. |
+| `AlterConsumerGroupOffsets` / `DeleteConsumerGroupOffsets` | Reset or remove selected positions. Check `OffsetCommitResult::Ok()` and inspect failed buckets. |
+| `DeleteConsumerGroups` | Delete groups and their offsets. The return status fails if any group fails; inspect the output for each group. |
+
+Stop writers to the group's offsets before resetting or deleting positions. A later commit can recreate them.
+
 ## `BatchScanner`
 
 One-shot bounded scan of a single bucket. Obtained from `TableScan::CreateBucketBatchScanner()`. The scan runs on the first call below, yields its single batch once, then is spent.

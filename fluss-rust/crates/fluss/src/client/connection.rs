@@ -156,6 +156,22 @@ impl FlussConnection {
         Ok(admin)
     }
 
+    /// Creates an Admin handle with a deadline for consumer offset and group management calls.
+    /// Other Admin handles and operations keep their configured behavior.
+    pub fn get_admin_with_request_timeout(
+        &self,
+        request_timeout: Duration,
+    ) -> Result<Arc<FlussAdmin>> {
+        if request_timeout.is_zero() {
+            return Err(Error::IllegalArgument {
+                message: "Offset request timeout must be positive".into(),
+            });
+        }
+        let mut admin = FlussAdmin::new(self.network_connects.clone(), self.metadata.clone());
+        admin.offset_request_timeout = request_timeout;
+        Ok(Arc::new(admin))
+    }
+
     pub fn get_or_create_writer_client(&self) -> Result<Arc<WriterClient>> {
         // 1. Fast path: Attempt to acquire a read lock to check if the client already exists.
         if let Some(client) = self.writer_client.read().as_ref() {

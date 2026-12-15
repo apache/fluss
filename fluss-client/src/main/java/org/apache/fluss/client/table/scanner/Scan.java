@@ -27,6 +27,7 @@ import org.apache.fluss.predicate.Predicate;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.List;
 
 /**
@@ -50,9 +51,37 @@ public interface Scan {
     /**
      * Returns a new scan from this that will read the given data columns.
      *
-     * @param projectedColumnNames the selected column names
+     * <p>Java log scans also accept {@code column:field} to select a top-level field of a VARIANT
+     * column and {@code column:field::TYPE} for a lenient scalar cast. Missing fields and failed
+     * casts yield SQL NULL. Raw projections preserve JSON null as a Variant value. Literal table
+     * column names take precedence over this syntax. The field segment must be non-empty and cannot
+     * contain {@code .}, {@code [} or {@code ]}, which are reserved for future nested paths; {@code
+     * ::} is reserved for the cast suffix.
+     *
+     * @param projectedColumnNames the selected column names or Variant field expressions
      */
     Scan project(List<String> projectedColumnNames);
+
+    /**
+     * Returns a scan with the column names or Variant field expressions described by {@link
+     * #project(List)}.
+     */
+    default Scan project(String... projectedColumnNames) {
+        return project(Arrays.asList(projectedColumnNames));
+    }
+
+    /**
+     * Returns a new Java row-based log scan with explicit column and Variant field selections.
+     * Unlike string expressions, these selections remain unambiguous when similarly named columns
+     * are added. Returned fields retain the requested order and duplicates.
+     *
+     * @param projections the complete column or top-level Variant field selections
+     * @throws UnsupportedOperationException if this implementation does not support explicit
+     *     selections
+     */
+    default Scan projectFields(ScanProjection... projections) {
+        throw new UnsupportedOperationException("Explicit scan projections are not supported.");
+    }
 
     /**
      * Returns a new scan from this that will read the given limited row number.

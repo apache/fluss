@@ -1840,6 +1840,7 @@ class FlinkSourceEnumeratorTest extends FlinkTestBase {
                 DEFAULT_LOG_TABLE_SCHEMA.getRowType(),
                 null,
                 null,
+                null,
                 startingOffsets,
                 new NoStoppingOffsetsInitializer(),
                 Boundedness.CONTINUOUS_UNBOUNDED,

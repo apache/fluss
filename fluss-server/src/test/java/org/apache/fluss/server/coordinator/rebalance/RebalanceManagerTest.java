@@ -845,7 +845,7 @@ public class RebalanceManagerTest {
     private static void putBucketForPlanning(
             CoordinatorContext context, TableBucket bucket, List<Integer> assignment) {
         TableDescriptor descriptor = DATA1_TABLE_DESCRIPTOR.withReplicationFactor(3);
-        context.putTableInfo(
+        context.registerTable(
                 TableInfo.of(
                         TablePath.of("db", "table"),
                         bucket.getTableId(),

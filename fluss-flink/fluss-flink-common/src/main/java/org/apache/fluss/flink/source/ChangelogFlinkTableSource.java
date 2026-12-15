@@ -247,6 +247,7 @@ public class ChangelogFlinkTableSource
                         isPartitioned(),
                         flussRowType,
                         dataProjection,
+                        null,
                         logRecordBatchFilter,
                         offsetsInitializer,
                         stoppingOffsetsInitializer,

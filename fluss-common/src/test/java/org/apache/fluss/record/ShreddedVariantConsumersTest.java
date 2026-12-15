@@ -101,7 +101,7 @@ class ShreddedVariantConsumersTest {
             file.flush();
             FileLogProjection projection = new FileLogProjection(new ProjectionPushdownCache());
             for (int[] fields : new int[][] {{2}, {1}, {1, 2}, {0, 2}, {0, 1, 2}}) {
-                projection.setCurrentProjection(1, getter, info, fields);
+                projection.setCurrentProjection(1, getter, info, fields, Collections.emptyMap());
                 FileLogInputStream.FileChannelLogRecordBatch first =
                         (FileLogInputStream.FileChannelLogRecordBatch)
                                 file.batches().iterator().next();
@@ -239,7 +239,11 @@ class ShreddedVariantConsumersTest {
                 Projection requested = Projection.of(fields);
                 for (boolean remote : new boolean[] {false, true}) {
                     projection.setCurrentProjection(
-                            1, getter, info, requested.getProjectionInOrder());
+                            1,
+                            getter,
+                            info,
+                            requested.getProjectionInOrder(),
+                            Collections.emptyMap());
                     LogRecords records =
                             remote
                                     ? file

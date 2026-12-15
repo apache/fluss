@@ -28,9 +28,15 @@
 namespace fluss {
 namespace utils {
 
-inline ffi::FfiConsumerGroupOptions to_ffi_group_options(const ConsumerGroupOptions* group) {
+inline ffi::FfiConsumerGroupOptions to_ffi_group_options(const ConsumerGroupOptions* group,
+                                                         const ConsumerOffsetOptions& options) {
     if (!group) return {};
-    return {true, rust::String(group->group_id), group->timeout_ms};
+    return {true,
+            rust::String(group->group_id),
+            group->timeout_ms,
+            options.auto_commit_enabled,
+            options.auto_commit_interval_ms,
+            rust::String(options.auto_offset_reset)};
 }
 
 /// Flattened view of an `ARRAY<ARRAY<...<scalar>>>` element type, used by the

@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.coordinator;
 
+import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
@@ -45,6 +46,7 @@ import org.apache.fluss.server.entity.DeleteReplicaResultForBucket;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.metadata.BucketMetadata;
 import org.apache.fluss.server.metadata.PartitionMetadata;
+import org.apache.fluss.server.metadata.PartitionTombstone;
 import org.apache.fluss.server.metadata.TableMetadata;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
@@ -62,6 +64,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -102,6 +105,8 @@ public class CoordinatorRequestBatch {
     // a map from tableId to (a map from partitionId to bucket metadata) to update.
     private final Map<Long, Map<Long, List<BucketMetadata>>> updateMetadataRequestPartitionMap =
             new HashMap<>();
+
+    private final Map<Long, PartitionTombstone> updateMetadataRequestTombstones = new HashMap<>();
 
     // a map from tablet server to notify remote log offsets request.
     private final Map<Integer, NotifyRemoteLogOffsetsRequest> notifyRemoteLogOffsetsRequestMap =
@@ -151,6 +156,7 @@ public class CoordinatorRequestBatch {
                                     + "a new one. Some UpdateMetadata request in %s might be lost.",
                             updateMetadataRequestTabletServerSet));
         }
+        checkState(updateMetadataRequestTombstones.isEmpty(), "Unsent partition tombstones.");
 
         if (!notifyRemoteLogOffsetsRequestMap.isEmpty()) {
             throw new IllegalStateException(
@@ -625,7 +631,20 @@ public class CoordinatorRequestBatch {
     }
 
     public void sendUpdateMetadataRequest() {
-        // Build updateMetadataRequest.
+        sendUpdateMetadataRequest(null);
+    }
+
+    void addPartitionTombstones(Set<Integer> recipients, Map<Long, PartitionTombstone> tombstones) {
+        updateMetadataRequestTabletServerSet.addAll(recipients);
+        updateMetadataRequestTombstones.putAll(tombstones);
+        for (long id : tombstones.keySet()) {
+            updateMetadataRequestBucketMap.putIfAbsent(id, Collections.emptyList());
+        }
+    }
+
+    void sendUpdateMetadataRequest(@Nullable BiConsumer<Integer, Set<Long>> onTombstoneFailure) {
+        Set<Long> tombstoneTableIds = new HashSet<>(updateMetadataRequestTombstones.keySet());
+        boolean reportTombstoneFailure = !tombstoneTableIds.isEmpty() && onTombstoneFailure != null;
         UpdateMetadataRequest updateMetadataRequest = buildUpdateMetadataRequest();
         for (Integer serverId : updateMetadataRequestTabletServerSet) {
             coordinatorChannelManager.sendUpdateMetadataRequest(
@@ -634,6 +653,9 @@ public class CoordinatorRequestBatch {
                     (response, throwable) -> {
                         if (throwable != null) {
                             LOG.debug("Failed to send update metadata request.", throwable);
+                            if (reportTombstoneFailure) {
+                                onTombstoneFailure.accept(serverId, tombstoneTableIds);
+                            }
                         } else {
                             LOG.debug("Update metadata for server {} success.", serverId);
                         }
@@ -642,6 +664,7 @@ public class CoordinatorRequestBatch {
         updateMetadataRequestTabletServerSet.clear();
         updateMetadataRequestBucketMap.clear();
         updateMetadataRequestPartitionMap.clear();
+        updateMetadataRequestTombstones.clear();
     }
 
     public void sendNotifyRemoteLogOffsetsRequest(int coordinatorEpoch) {
@@ -715,8 +738,29 @@ public class CoordinatorRequestBatch {
 
     private UpdateMetadataRequest buildUpdateMetadataRequest() {
         List<TableMetadata> tableMetadataList = new ArrayList<>();
+        Map<Long, List<TableMetadata.IndexMetadata>> indexUpdates = new HashMap<>();
+        Set<Long> owners = new HashSet<>();
         updateMetadataRequestBucketMap.forEach(
-                (tableId, buckets) -> addTableMetadata(tableMetadataList, tableId, buckets));
+                (tableId, buckets) -> {
+                    TableInfo table = coordinatorContext.getTableInfoById(tableId);
+                    if (table instanceof IndexTableInfo) {
+                        IndexTableInfo index = (IndexTableInfo) table;
+                        owners.add(index.getMainTableId());
+                        indexUpdates
+                                .computeIfAbsent(
+                                        index.getMainTableId(), ignored -> new ArrayList<>())
+                                .add(
+                                        new TableMetadata.IndexMetadata(
+                                                tableId,
+                                                index.getIndexName(),
+                                                table.getNumBuckets(),
+                                                buckets,
+                                                coordinatorContext.isTableQueuedForDeletion(
+                                                        tableId)));
+                    } else {
+                        owners.add(tableId);
+                    }
+                });
 
         List<PartitionMetadata> partitionMetadataList = new ArrayList<>();
         updateMetadataRequestPartitionMap.forEach(
@@ -748,9 +792,17 @@ public class CoordinatorRequestBatch {
                     // An ID-only partition deletion needs no parent metadata. Re-sending it
                     // could restore an old table if the deletion arrives after recreation.
                     if (includeTable) {
-                        addTableMetadata(tableMetadataList, tableId, Collections.emptyList());
+                        owners.add(tableId);
                     }
                 });
+
+        for (long owner : owners) {
+            addTableMetadata(
+                    tableMetadataList,
+                    owner,
+                    updateMetadataRequestBucketMap.getOrDefault(owner, Collections.emptyList()),
+                    indexUpdates.getOrDefault(owner, Collections.emptyList()));
+        }
 
         // TODO Todo Distinguish which tablet servers need to be updated instead of sending all live
         // tablet servers.
@@ -763,7 +815,10 @@ public class CoordinatorRequestBatch {
     }
 
     private void addTableMetadata(
-            List<TableMetadata> result, long tableId, List<BucketMetadata> buckets) {
+            List<TableMetadata> result,
+            long tableId,
+            List<BucketMetadata> buckets,
+            List<TableMetadata.IndexMetadata> indexes) {
         TableInfo tableInfo = coordinatorContext.getTableInfoById(tableId);
         if (coordinatorContext.isTableQueuedForDeletion(tableId)) {
             TableInfo tombstone =
@@ -775,9 +830,15 @@ public class CoordinatorRequestBatch {
                             EMPTY_REMOTE_DATA_DIR,
                             -1L,
                             -1L);
-            result.add(new TableMetadata(tombstone, buckets, true));
+            result.add(new TableMetadata(tombstone, buckets, true, null, indexes));
         } else if (tableInfo != null) {
-            result.add(new TableMetadata(tableInfo, buckets));
+            result.add(
+                    new TableMetadata(
+                            tableInfo,
+                            buckets,
+                            false,
+                            updateMetadataRequestTombstones.get(tableId),
+                            indexes));
         }
     }
 }

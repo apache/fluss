@@ -121,6 +121,9 @@ mod ffi {
         enabled: bool,
         group_id: String,
         timeout_ms: u64,
+        auto_commit_enabled: bool,
+        auto_commit_ms: u64,
+        auto_offset_reset: String,
     }
     struct FfiConsumerOffset {
         table_id: i64,
@@ -135,6 +138,15 @@ mod ffi {
         unknown: bool,
     }
 
+    struct FfiConsumerGroupResult {
+        group_id: String,
+        result: FfiResult,
+        unknown: bool,
+    }
+    struct FfiConsumerGroupsResult {
+        result: FfiResult,
+        groups: Vec<FfiConsumerGroupResult>,
+    }
     struct FfiConsumerOffsetsResult {
         result: FfiResult,
         unknown: bool,
@@ -484,7 +496,7 @@ mod ffi {
         // Connection
         fn new_connection(config: &FfiConfig) -> FfiPtrResult;
         unsafe fn delete_connection(conn: *mut Connection);
-        fn get_admin(self: &Connection) -> FfiPtrResult;
+        fn get_admin(self: &Connection, request_timeout_ms: u64) -> FfiPtrResult;
         fn get_table(self: &Connection, table_path: &FfiTablePath) -> FfiPtrResult;
 
         // Admin
@@ -905,6 +917,19 @@ mod ffi {
             self: &LogScanner,
             buckets: Vec<FfiConsumerOffset>,
         ) -> FfiResult;
+        fn list_consumer_group_offsets(self: &Admin, group_id: &str) -> FfiConsumerOffsetsResult;
+        fn alter_consumer_group_offsets(
+            self: &Admin,
+            group_id: &str,
+            offsets: Vec<FfiConsumerOffset>,
+        ) -> FfiConsumerOffsetsResult;
+        fn delete_consumer_group_offsets(
+            self: &Admin,
+            group_id: &str,
+            buckets: Vec<FfiConsumerOffset>,
+        ) -> FfiConsumerOffsetsResult;
+        fn list_consumer_groups(self: &Admin) -> FfiConsumerGroupsResult;
+        fn delete_consumer_groups(self: &Admin, groups: Vec<String>) -> FfiConsumerGroupsResult;
         fn get_consumer_offsets(
             self: &Admin,
             group_id: &str,
@@ -1354,8 +1379,15 @@ unsafe fn delete_connection(conn: *mut Connection) {
 }
 
 impl Connection {
-    fn get_admin(&self) -> ffi::FfiPtrResult {
-        let admin_result = self.inner.get_admin();
+    fn get_admin(&self, request_timeout_ms: u64) -> ffi::FfiPtrResult {
+        let admin_result = if request_timeout_ms == 0 {
+            self.inner.get_admin()
+        } else {
+            self.inner
+                .get_admin_with_request_timeout(std::time::Duration::from_millis(
+                    request_timeout_ms,
+                ))
+        };
 
         match admin_result {
             Ok(admin) => {
@@ -2119,10 +2151,10 @@ impl Table {
             let fluss_table = self.fluss_table();
             let scan = fluss_table.new_scan();
             let scan = if group.enabled {
-                match scan.with_consumer_group(fcore::client::ConsumerGroupOptions {
-                    group_id: group.group_id,
-                    timeout: Duration::from_millis(group.timeout_ms),
-                }) {
+                match group
+                    .core_options()
+                    .and_then(|options| scan.with_consumer_group(options))
+                {
                     Ok(scan) => scan,
                     Err(error) => return err_ptr_from_core(&error),
                 }

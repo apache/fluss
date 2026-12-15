@@ -58,12 +58,21 @@ Result Connection::Create(const Configuration& config, Connection& out) {
 
 bool Connection::Available() const { return conn_ != nullptr; }
 
-Result Connection::GetAdmin(Admin& out) {
+Result Connection::GetAdmin(Admin& out) { return GetAdminImpl(0, out); }
+
+Result Connection::GetAdmin(uint64_t request_timeout_ms, Admin& out) {
+    if (request_timeout_ms == 0) {
+        return utils::make_client_error("Offset request timeout must be positive");
+    }
+    return GetAdminImpl(request_timeout_ms, out);
+}
+
+Result Connection::GetAdminImpl(uint64_t request_timeout_ms, Admin& out) {
     if (!Available()) {
         return utils::make_client_error("Connection not available");
     }
 
-    auto ffi_result = conn_->get_admin();
+    auto ffi_result = conn_->get_admin(request_timeout_ms);
     auto result = utils::from_ffi_result(ffi_result.result);
     if (result.Ok()) {
         out.admin_ = utils::ptr_from_ffi<ffi::Admin>(ffi_result);

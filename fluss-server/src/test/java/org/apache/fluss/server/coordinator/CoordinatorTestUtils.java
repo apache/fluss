@@ -19,13 +19,16 @@ package org.apache.fluss.server.coordinator;
 
 import org.apache.fluss.cluster.Endpoint;
 import org.apache.fluss.cluster.ServerType;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.server.metadata.ServerInfo;
 import org.apache.fluss.server.tablet.TestTabletServerGateway;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
+import org.apache.fluss.types.DataTypes;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -38,6 +41,23 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** Utils related to coordinator for test purpose. */
 public class CoordinatorTestUtils {
+
+    /** Descriptor for tests that seed internal indexed table metadata. */
+    public static TableDescriptor indexedPartitionedTable(String partitionKey) {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column(partitionKey, DataTypes.STRING())
+                        .primaryKey("id", partitionKey)
+                        .index("by_id", "id")
+                        .build();
+        return TableDescriptor.builder()
+                .schema(schema)
+                .partitionedBy(partitionKey)
+                .distributedBy(1, "id")
+                .build()
+                .withReplicationFactor(1);
+    }
 
     public static void makeSendLeaderAndStopRequestAlwaysSuccess(
             CoordinatorContext coordinatorContext,

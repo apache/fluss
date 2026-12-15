@@ -40,6 +40,7 @@ import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.row.encode.KvValueEncoding;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypeRoot;
@@ -150,6 +151,7 @@ public class TableDescriptorValidation {
         checkKvTTL(tableConf, schema, hasPrimaryKey);
         checkKvFormatVersion(tableConf);
         checkKvValueLayout(tableConf, hasPrimaryKey);
+        checkKvValueEncoding(tableConf, hasPrimaryKey);
         checkPartition(tableConf, tableDescriptor.getPartitionKeys(), schema.getRowType());
         checkSystemColumns(schema.getRowType());
         validateStatisticsConfig(tableDescriptor);
@@ -483,6 +485,19 @@ public class TableDescriptorValidation {
                             ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION.key(),
                             layout.version(),
                             ConfigOptions.TABLE_KV_TTL.key()));
+        }
+    }
+
+    private static void checkKvValueEncoding(Configuration tableConf, boolean hasPrimaryKey) {
+        if (tableConf.get(ConfigOptions.TABLE_KV_VALUE_ENCODING) != KvValueEncoding.KEY_EXCLUDED) {
+            return;
+        }
+        if (!hasPrimaryKey
+                || tableConf.get(ConfigOptions.TABLE_KV_FORMAT) != KvFormat.COMPACTED
+                || tableConf.getOptional(ConfigOptions.TABLE_DATALAKE_FORMAT).isPresent()
+                || tableConf.get(ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED)) {
+            throw new InvalidConfigException(
+                    "KEY_EXCLUDED requires a non-lake COMPACTED primary key table.");
         }
     }
 

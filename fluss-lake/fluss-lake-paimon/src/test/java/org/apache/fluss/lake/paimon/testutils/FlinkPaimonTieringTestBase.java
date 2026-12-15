@@ -45,6 +45,7 @@ import org.apache.fluss.types.DataTypes;
 import org.apache.flink.api.common.RuntimeExecutionMode;
 import org.apache.flink.core.execution.JobClient;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.table.types.logical.LogicalTypeRoot;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
@@ -300,6 +301,12 @@ public abstract class FlinkPaimonTieringTestBase {
         return createTable(tablePath, tableBuilder.build());
     }
 
+    /** Whether this Flink runtime exposes native VARIANT values. */
+    protected static boolean nativeVariantAvailable() {
+        return Arrays.stream(LogicalTypeRoot.values())
+                .anyMatch(type -> type.name().equals("VARIANT"));
+    }
+
     protected long createFullTypeLogTable(TablePath tablePath, int bucketNum, boolean isPartitioned)
             throws Exception {
         return createFullTypeLogTable(tablePath, bucketNum, isPartitioned, true);
@@ -340,6 +347,9 @@ public abstract class FlinkPaimonTieringTestBase {
             tableBuilder.partitionedBy("p");
             tableBuilder.property(
                     ConfigOptions.TABLE_AUTO_PARTITION_TIME_UNIT, AutoPartitionTimeUnit.YEAR);
+        }
+        if (nativeVariantAvailable()) {
+            schemaBuilder.column("f_variant", DataTypes.VARIANT());
         }
         tableBuilder.schema(schemaBuilder.build());
         return createTable(tablePath, tableBuilder.build());

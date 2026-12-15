@@ -20,6 +20,7 @@ package org.apache.fluss.server.coordinator;
 import org.apache.fluss.cluster.Endpoint;
 import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
@@ -101,9 +102,9 @@ class CoordinatorContextTest {
         CoordinatorContext context = new CoordinatorContext(ZkEpoch.INITIAL_EPOCH);
         TablePath table = TablePath.of("db1", "table1");
         PhysicalTablePath partition = PhysicalTablePath.of(table, "2026");
-        context.putTablePath(1L, table);
+        context.registerTable(createTableInfo(1L, table, false));
         context.putPartition(100L, partition, createPartitionInfo(100L, "2026"));
-        context.putTablePath(2L, table);
+        context.registerTable(createTableInfo(2L, table, false));
         context.putPartition(101L, partition, createPartitionInfo(101L, "2026"));
 
         context.removePartition(new TablePartition(1L, 100L));
@@ -150,6 +151,43 @@ class CoordinatorContextTest {
     }
 
     @Test
+    void testIndexRegistrationPreservesOwnerPath() {
+        CoordinatorContext context = new CoordinatorContext(ZkEpoch.INITIAL_EPOCH);
+        TablePath path = TablePath.of("db", "orders");
+        long mainTableId = 1L;
+        long indexId = 2L;
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("value", DataTypes.INT())
+                        .primaryKey("id")
+                        .index("by_value", "value")
+                        .build();
+        TableInfo main =
+                TableInfo.of(
+                        path,
+                        mainTableId,
+                        1,
+                        TableDescriptor.builder()
+                                .schema(schema)
+                                .distributedBy(1)
+                                .build()
+                                .withReplicationFactor(1),
+                        DEFAULT_REMOTE_DATA_DIR,
+                        0L,
+                        0L);
+        context.registerTable(main);
+        TableInfo index =
+                IndexTableInfo.derive(
+                        main, schema.getIndexes().get(0), indexId, 1, Collections.emptyMap(), null);
+
+        context.registerTable(index);
+
+        assertThat(context.getTableIdByPath(path)).isEqualTo(mainTableId);
+        assertThat(context.getTablePathById(indexId)).isEqualTo(path);
+    }
+
+    @Test
     void testGetLakeTableCount() {
         CoordinatorContext context = new CoordinatorContext(ZkEpoch.INITIAL_EPOCH);
 
@@ -159,24 +197,21 @@ class CoordinatorContextTest {
 
         // Add a non-lake table
         TableInfo nonLakeTable = createTableInfo(1L, TablePath.of("db1", "table1"), false);
-        context.putTablePath(1L, nonLakeTable.getTablePath());
-        context.putTableInfo(nonLakeTable);
+        context.registerTable(nonLakeTable);
 
         assertThat(context.allTables()).hasSize(1);
         assertThat(context.getLakeTableCount()).isEqualTo(0);
 
         // Add a lake table
         TableInfo lakeTable = createTableInfo(2L, TablePath.of("db1", "table2"), true);
-        context.putTablePath(2L, lakeTable.getTablePath());
-        context.putTableInfo(lakeTable);
+        context.registerTable(lakeTable);
 
         assertThat(context.allTables()).hasSize(2);
         assertThat(context.getLakeTableCount()).isEqualTo(1);
 
         // Add another lake table
         TableInfo lakeTable2 = createTableInfo(3L, TablePath.of("db2", "table3"), true);
-        context.putTablePath(3L, lakeTable2.getTablePath());
-        context.putTableInfo(lakeTable2);
+        context.registerTable(lakeTable2);
 
         assertThat(context.allTables()).hasSize(3);
         assertThat(context.getLakeTableCount()).isEqualTo(2);

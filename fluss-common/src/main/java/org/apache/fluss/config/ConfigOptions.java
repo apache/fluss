@@ -28,6 +28,8 @@ import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.LakeLookupMode;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.MergeEngineType;
+import org.apache.fluss.row.encode.KvKeyLayout;
+import org.apache.fluss.row.encode.KvValueEncoding;
 import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
 import org.apache.fluss.utils.ArrayUtils;
 
@@ -160,16 +162,15 @@ public class ConfigOptions {
                     .asList()
                     .defaultValues()
                     .withDescription(
-                            "The weights of the remote data directories. "
-                                    + "This is a list of weights corresponding to the `"
-                                    + REMOTE_DATA_DIRS.key()
-                                    + "` in the same order. When `"
+                            "When `"
                                     + REMOTE_DATA_DIRS_STRATEGY.key()
                                     + "` is set to `"
                                     + RemoteDataDirStrategy.WEIGHTED_ROUND_ROBIN
-                                    + "`, this must be configured, and its size must be equal to `"
+                                    + "`, specify one non-negative integer for each directory in `"
                                     + REMOTE_DATA_DIRS.key()
-                                    + "`; otherwise, it will be ignored.");
+                                    + "`, in the same order. At least one weight must be positive. "
+                                    + "Directories with zero weight receive no new tables or partitions. "
+                                    + "Other strategies ignore this option.");
 
     public static final ConfigOption<MemorySize> REMOTE_FS_WRITE_BUFFER_SIZE =
             key("remote.fs.write-buffer-size")
@@ -2271,6 +2272,20 @@ public class ConfigOptions {
                     .withDescription(
                             "The compression level of ZSTD for the log records if the log format is set to `ARROW` "
                                     + "and the compression type is set to `ZSTD`. The valid range is 1 to 22.");
+
+    @Internal
+    public static final ConfigOption<KvKeyLayout> TABLE_KV_KEY_LAYOUT =
+            key("table.kv.key-layout")
+                    .enumType(KvKeyLayout.class)
+                    .defaultValue(KvKeyLayout.PLAIN)
+                    .withDescription("Fixed internal layout for KV keys and WAL records.");
+
+    @Internal
+    public static final ConfigOption<KvValueEncoding> TABLE_KV_VALUE_ENCODING =
+            key("table.kv.value-encoding")
+                    .enumType(KvValueEncoding.class)
+                    .defaultValue(KvValueEncoding.FULL_ROW)
+                    .withDescription("Fixed internal selection of fields persisted in KV values.");
 
     public static final ConfigOption<KvFormat> TABLE_KV_FORMAT =
             key("table.kv.format")

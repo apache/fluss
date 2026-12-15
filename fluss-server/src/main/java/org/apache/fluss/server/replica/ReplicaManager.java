@@ -29,23 +29,23 @@ import org.apache.fluss.exception.InvalidBucketRoutingException;
 import org.apache.fluss.exception.InvalidColumnProjectionException;
 import org.apache.fluss.exception.InvalidCoordinatorException;
 import org.apache.fluss.exception.InvalidPartitionException;
+import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.exception.InvalidRequiredAcksException;
 import org.apache.fluss.exception.KvStorageException;
 import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.LogOffsetOutOfRangeException;
 import org.apache.fluss.exception.LogStorageException;
+import org.apache.fluss.exception.LookupLimitExceededException;
 import org.apache.fluss.exception.NonPrimaryKeyTableException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.exception.StorageBackpressureException;
 import org.apache.fluss.exception.StorageException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
 import org.apache.fluss.exception.UnsupportedVersionException;
-import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.memory.LazyMemorySegmentPool;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
-import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
@@ -59,6 +59,7 @@ import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.record.ProjectionPushdownCache;
 import org.apache.fluss.remote.RemoteLogFetchInfo;
 import org.apache.fluss.remote.RemoteLogSegment;
+import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.rpc.RpcClient;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
 import org.apache.fluss.rpc.entity.LimitScanResultForBucket;
@@ -66,6 +67,7 @@ import org.apache.fluss.rpc.entity.ListOffsetsResultForBucket;
 import org.apache.fluss.rpc.entity.LookupResultForBucket;
 import org.apache.fluss.rpc.entity.PrefixLookupResultForBucket;
 import org.apache.fluss.rpc.entity.ProduceLogResultForBucket;
+import org.apache.fluss.rpc.entity.PutIndexResultForBucket;
 import org.apache.fluss.rpc.entity.PutKvResultForBucket;
 import org.apache.fluss.rpc.entity.TableStatsResultForBucket;
 import org.apache.fluss.rpc.entity.WriteResultForBucket;
@@ -87,6 +89,7 @@ import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrResultForBucket;
 import org.apache.fluss.server.entity.NotifyRemoteLogOffsetsData;
 import org.apache.fluss.server.entity.ProduceLogDataForBucket;
+import org.apache.fluss.server.entity.PutIndexDataForBucket;
 import org.apache.fluss.server.entity.PutKvDataForBucket;
 import org.apache.fluss.server.entity.StopReplicaData;
 import org.apache.fluss.server.entity.StopReplicaResultForBucket;
@@ -127,7 +130,6 @@ import org.apache.fluss.server.utils.FatalErrorHandler;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
-import org.apache.fluss.server.zk.data.TableRegistration;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocator;
 import org.apache.fluss.utils.ByteArraySlice;
@@ -172,8 +174,7 @@ import java.util.stream.Stream;
 
 import static org.apache.fluss.config.ConfigOptions.KV_FORMAT_VERSION_2;
 import static org.apache.fluss.server.TabletManagerBase.getPartitionRegistration;
-import static org.apache.fluss.server.TabletManagerBase.getSchemaInfo;
-import static org.apache.fluss.server.TabletManagerBase.getTableRegistration;
+import static org.apache.fluss.server.TabletManagerBase.getTableInfo;
 import static org.apache.fluss.utils.ExceptionUtils.firstOrSuppressed;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
@@ -884,6 +885,58 @@ public class ReplicaManager implements ServerReconfigurable {
                                         }));
     }
 
+    /** Applies index batches locally and waits for replication of newly appended windows. */
+    public void putIndexRecords(
+            int timeoutMs,
+            List<PutIndexDataForBucket> entriesPerBucket,
+            Consumer<List<PutIndexResultForBucket>> responseCallback) {
+        localDiskManager.ensureWritable();
+        List<PutIndexResultForBucket> immediatePutResults = new ArrayList<>();
+        Map<TableBucket, PutIndexResultForBucket> pendingPutResults = new HashMap<>();
+        for (PutIndexDataForBucket putIndexData : entriesPerBucket) {
+            TableBucket tableBucket = putIndexData.tableBucket();
+            try {
+                LOG.trace("Put index records to local kv tablet for table bucket {}", tableBucket);
+                LogAppendInfo appendInfo =
+                        getReplicaOrException(tableBucket).putIndexRecordsToLeader(putIndexData);
+                if (appendInfo == null) {
+                    immediatePutResults.add(PutIndexResultForBucket.skipped(tableBucket));
+                } else {
+                    LOG.trace(
+                            "Wrote index records to {} from offset {} to {}",
+                            tableBucket,
+                            appendInfo.firstOffset(),
+                            appendInfo.lastOffset());
+                    pendingPutResults.put(
+                            tableBucket,
+                            new PutIndexResultForBucket(tableBucket, appendInfo.lastOffset() + 1));
+                }
+            } catch (Exception e) {
+                if (e instanceof LeaderNotAvailableException) {
+                    LOG.debug("Failed to apply index batch to {}", tableBucket, e);
+                } else if (isUnexpectedException(e)) {
+                    LOG.error("Failed to apply index batch to {}", tableBucket, e);
+                }
+                immediatePutResults.add(
+                        new PutIndexResultForBucket(tableBucket, ApiError.fromThrowable(e)));
+            }
+        }
+        if (pendingPutResults.isEmpty()) {
+            responseCallback.accept(immediatePutResults);
+            return;
+        }
+        maybeAddDelayedWrite(
+                timeoutMs,
+                -1, // all replicas
+                pendingPutResults.size(),
+                pendingPutResults,
+                delayedPutResults -> {
+                    immediatePutResults.addAll(delayedPutResults);
+                    responseCallback.accept(immediatePutResults);
+                });
+        completeDelayedFetches(pendingPutResults);
+    }
+
     private CompletableFuture<PutKvResultForBucket> historicalPutKv(
             PutKvDataForBucket putData,
             @Nullable int[] targetColumns,
@@ -985,7 +1038,15 @@ public class ReplicaManager implements ServerReconfigurable {
             if (!missingKeys.isEmpty()) {
                 TableInfo tableInfo = getReplicaOrException(tb).getTableInfo();
                 missingKeysContextMap.put(tb, new MissingKeysContext(missingIndexes, missingKeys));
-                kvRecordBatchMap.put(tb, KeyRecordBatch.create(missingKeys, tableInfo));
+                List<byte[]> logicalKeys = missingKeys;
+                KvKeyLayout layout = tableInfo.getTableConfig().getKvKeyLayout();
+                if (layout == KvKeyLayout.NAMESPACED) {
+                    logicalKeys = new ArrayList<>(missingKeys.size());
+                    for (byte[] key : missingKeys) {
+                        logicalKeys.add(layout.decodeDataKey(key));
+                    }
+                }
+                kvRecordBatchMap.put(tb, KeyRecordBatch.create(logicalKeys, tableInfo));
                 schema = tableInfo.getSchema();
             }
         }
@@ -1221,8 +1282,18 @@ public class ReplicaManager implements ServerReconfigurable {
      *
      * @param apiVersion the client API version for backward compatibility validation
      */
+    @VisibleForTesting
     public void prefixLookups(
             Map<TableBucket, List<byte[]>> entriesPerBucket,
+            short apiVersion,
+            Consumer<Map<TableBucket, PrefixLookupResultForBucket>> responseCallback) {
+        prefixLookups(entriesPerBucket, 0, apiVersion, responseCallback);
+    }
+
+    /** Looks up prefixes with a per-prefix candidate limit and bucket-scoped errors. */
+    public void prefixLookups(
+            Map<TableBucket, List<byte[]>> entriesPerBucket,
+            int maxCandidates,
             short apiVersion,
             Consumer<Map<TableBucket, PrefixLookupResultForBucket>> responseCallback) {
         TableMetricGroup tableMetrics = null;
@@ -1236,7 +1307,8 @@ public class ReplicaManager implements ServerReconfigurable {
                 tableMetrics = replica.tableMetrics();
                 tableMetrics.totalPrefixLookupRequests().inc();
                 for (byte[] prefixKey : entry.getValue()) {
-                    List<ByteArraySlice> resultForPerKey = replica.prefixLookup(prefixKey);
+                    List<ByteArraySlice> resultForPerKey =
+                            replica.prefixLookup(prefixKey, maxCandidates);
                     resultForBucket.add(resultForPerKey);
                 }
                 result.put(tb, new PrefixLookupResultForBucket(tb, resultForBucket));
@@ -1854,6 +1926,12 @@ public class ReplicaManager implements ServerReconfigurable {
             int adjustedMaxBytes = Math.min(limitBytes, fetchReqInfo.getMaxBytes());
             try {
                 replica = getReplicaOrException(tb);
+                if (!isFromFollower
+                        && replica.getTableInfo().getTableConfig().getKvKeyLayout()
+                                == KvKeyLayout.NAMESPACED) {
+                    throw new InvalidRequestException(
+                            "Client log fetch is not supported for namespaced KV tables.");
+                }
                 tableMetrics = replica.tableMetrics();
                 tableMetrics.totalFetchLogRequests().inc();
                 LOG.trace(
@@ -1876,7 +1954,8 @@ public class ReplicaManager implements ServerReconfigurable {
                         replica.getSchemaGetter(),
                         replica.getArrowCompressionInfo(),
                         fetchReqInfo.getProjectFields(),
-                        projectionsCache);
+                        projectionsCache,
+                        fetchReqInfo.getVariantFields());
 
                 // If the client prefers remote reads and the offset is covered, return remote fetch
                 // info.
@@ -2046,12 +2125,8 @@ public class ReplicaManager implements ServerReconfigurable {
                     remoteLogManager.lookupPositionForOffset(
                             remoteLogSegmentList.get(0), fetchOffset);
             PhysicalTablePath physicalTablePath = replica.getPhysicalTablePath();
-            FsPath remoteLogDir = FlussPaths.remoteLogDir(replica.getRemoteDataDir());
-            FsPath remoteLogTabletDir =
-                    FlussPaths.remoteLogTabletDir(
-                            remoteLogDir, physicalTablePath, replica.getTableBucket());
             return new RemoteLogFetchInfo(
-                    remoteLogTabletDir.toString(),
+                    replica.getRemoteLogTabletDir().toString(),
                     physicalTablePath.getPartitionName(),
                     remoteLogSegmentList,
                     firstStartPos);
@@ -2070,6 +2145,7 @@ public class ReplicaManager implements ServerReconfigurable {
         return !(e instanceof UnknownTableOrBucketException
                 || e instanceof NotLeaderOrFollowerException
                 || e instanceof LogOffsetOutOfRangeException
+                || e instanceof LookupLimitExceededException
                 || e instanceof StorageBackpressureException);
     }
 
@@ -2266,7 +2342,8 @@ public class ReplicaManager implements ServerReconfigurable {
                 || error == Errors.UNKNOWN_TABLE_OR_BUCKET_EXCEPTION;
     }
 
-    private void completeDelayedFetches(Map<TableBucket, ProduceLogResultForBucket> appendResults) {
+    private void completeDelayedFetches(
+            Map<TableBucket, ? extends WriteResultForBucket> appendResults) {
         appendResults.forEach(
                 (tableBucket, appendResult) -> {
                     if (appendResult.succeeded()) {
@@ -2411,8 +2488,12 @@ public class ReplicaManager implements ServerReconfigurable {
             Replica replicaToDelete = ((OnlineReplica) replica).getReplica();
             if (deleteLocal) {
                 if (allReplicas.remove(tb) != null) {
-                    serverMetricGroup.removeTableBucketMetricGroup(
-                            replicaToDelete.getPhysicalTablePath().getTablePath(), tb);
+                    if (replicaToDelete.getTableInfo().isIndexTable()) {
+                        serverMetricGroup.removeIndexBucketMetricGroup(tb);
+                    } else {
+                        serverMetricGroup.removeTableBucketMetricGroup(
+                                replicaToDelete.getPhysicalTablePath().getTablePath(), tb);
+                    }
                     replicaToDelete.delete();
                     localDiskManager.recordReplicaDelete(
                             replicaToDelete.getLogTablet().getDataDir(),
@@ -2432,6 +2513,7 @@ public class ReplicaManager implements ServerReconfigurable {
             if (deleteRemote && replicaToDelete.isLeader()) {
                 kvManager.deleteRemoteKvSnapshot(
                         replicaToDelete.getRemoteDataDir(),
+                        replicaToDelete.getTableInfo(),
                         replicaToDelete.getPhysicalTablePath(),
                         replicaToDelete.getTableBucket());
             }
@@ -2548,16 +2630,14 @@ public class ReplicaManager implements ServerReconfigurable {
     }
 
     private String getRemoteDataDir(
-            TableBucket tb,
-            PhysicalTablePath physicalTablePath,
-            TableRegistration tableRegistration)
+            TableBucket tb, PhysicalTablePath physicalTablePath, TableInfo tableInfo)
             throws Exception {
         if (tb.getPartitionId() != null) {
             PartitionRegistration partitionRegistration =
                     getPartitionRegistration(zkClient, physicalTablePath);
             return partitionRegistration.getRemoteDataDir();
         } else {
-            return tableRegistration.remoteDataDir;
+            return tableInfo.getRemoteDataDir();
         }
     }
 
@@ -2570,11 +2650,9 @@ public class ReplicaManager implements ServerReconfigurable {
                 PhysicalTablePath physicalTablePath = data.getPhysicalTablePath();
                 TablePath tablePath = physicalTablePath.getTablePath();
 
-                TableRegistration tableRegistration = getTableRegistration(zkClient, tablePath);
-                SchemaInfo schemaInfo = getSchemaInfo(zkClient, tablePath);
-                TableInfo tableInfo = tableRegistration.toTableInfo(tablePath, schemaInfo);
+                TableInfo tableInfo = getTableInfo(zkClient, tablePath, tb.getTableId());
 
-                String remoteDataDir = getRemoteDataDir(tb, physicalTablePath, tableRegistration);
+                String remoteDataDir = getRemoteDataDir(tb, physicalTablePath, tableInfo);
 
                 boolean isKvTable = tableInfo.hasPrimaryKey();
                 Optional<LogTablet> existingLogTabletOpt = logManager.getLog(tb);
@@ -2586,8 +2664,11 @@ public class ReplicaManager implements ServerReconfigurable {
                                                 localDiskManager.selectDataDirForNewBucket(
                                                         isKvTable));
                 BucketMetricGroup bucketMetricGroup =
-                        serverMetricGroup.addTableBucketMetricGroup(
-                                physicalTablePath, tb, isKvTable);
+                        tableInfo.isIndexTable()
+                                ? serverMetricGroup.addIndexBucketMetricGroup(
+                                        physicalTablePath.getTablePath(), tb, isKvTable)
+                                : serverMetricGroup.addTableBucketMetricGroup(
+                                        physicalTablePath, tb, isKvTable);
                 Replica replica =
                         new Replica(
                                 dataDir,

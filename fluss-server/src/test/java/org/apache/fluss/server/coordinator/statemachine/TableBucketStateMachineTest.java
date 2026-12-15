@@ -182,9 +182,7 @@ class TableBucketStateMachineTest {
         TableBucket t1b1 = new TableBucket(t1Id, 1);
         long t2Id = 2;
         TableBucket t2b0 = new TableBucket(t2Id, 0);
-        coordinatorContext.putTablePath(t1Id, TablePath.of("db1", "t1"));
-        coordinatorContext.putTablePath(t2Id, TablePath.of("db1", "t2"));
-        coordinatorContext.putTableInfo(
+        coordinatorContext.registerTable(
                 TableInfo.of(
                         TablePath.of("db1", "t1"),
                         t1Id,
@@ -193,7 +191,7 @@ class TableBucketStateMachineTest {
                         DEFAULT_REMOTE_DATA_DIR,
                         System.currentTimeMillis(),
                         System.currentTimeMillis()));
-        coordinatorContext.putTableInfo(
+        coordinatorContext.registerTable(
                 TableInfo.of(
                         TablePath.of("db1", "t2"),
                         t2Id,
@@ -271,7 +269,7 @@ class TableBucketStateMachineTest {
         // init a table bucket assignment to coordinator context
         long tableId = 4;
         TableBucket tableBucket = new TableBucket(tableId, 0);
-        coordinatorContext.putTableInfo(
+        coordinatorContext.registerTable(
                 TableInfo.of(
                         fakeTablePath,
                         tableId,
@@ -280,7 +278,6 @@ class TableBucketStateMachineTest {
                         DEFAULT_REMOTE_DATA_DIR,
                         System.currentTimeMillis(),
                         System.currentTimeMillis()));
-        coordinatorContext.putTablePath(tableId, fakeTablePath);
         coordinatorContext.updateBucketReplicaAssignment(tableBucket, Arrays.asList(0, 1, 2));
         coordinatorContext.putBucketState(tableBucket, NewBucket);
         // case1: init a new leader for NewBucket to OnlineBucket
@@ -371,8 +368,7 @@ class TableBucketStateMachineTest {
         // init a table bucket assignment to coordinator context
         tableId = 5;
         final TableBucket tableBucket1 = new TableBucket(tableId, 0);
-        coordinatorContext.putTablePath(tableId, fakeTablePath);
-        coordinatorContext.putTableInfo(
+        coordinatorContext.registerTable(
                 TableInfo.of(
                         fakeTablePath,
                         tableId,
@@ -381,7 +377,6 @@ class TableBucketStateMachineTest {
                         DEFAULT_REMOTE_DATA_DIR,
                         System.currentTimeMillis(),
                         System.currentTimeMillis()));
-        coordinatorContext.putTablePath(tableId, fakeTablePath);
         coordinatorContext.updateBucketReplicaAssignment(tableBucket1, Arrays.asList(0, 1, 2));
         coordinatorContext.putBucketState(tableBucket1, NewBucket);
         tableBucketStateMachine.handleStateChange(
@@ -439,7 +434,7 @@ class TableBucketStateMachineTest {
                         new TableBucket(tableId, 2));
 
         // init coordinator context.
-        coordinatorContext.putTableInfo(
+        coordinatorContext.registerTable(
                 TableInfo.of(
                         fakeTablePath,
                         tableId,
@@ -448,7 +443,6 @@ class TableBucketStateMachineTest {
                         DEFAULT_REMOTE_DATA_DIR,
                         System.currentTimeMillis(),
                         System.currentTimeMillis()));
-        coordinatorContext.putTablePath(tableId, fakeTablePath);
         tableBuckets.forEach(
                 tableBucket -> {
                     coordinatorContext.updateBucketReplicaAssignment(
@@ -549,7 +543,7 @@ class TableBucketStateMachineTest {
                         coordinatorContext.getCoordinatorEpoch(),
                         0);
 
-        coordinatorContext.putTableInfo(
+        coordinatorContext.registerTable(
                 TableInfo.of(
                         tablePath,
                         tableId,
@@ -558,7 +552,6 @@ class TableBucketStateMachineTest {
                         DEFAULT_REMOTE_DATA_DIR,
                         System.currentTimeMillis(),
                         System.currentTimeMillis()));
-        coordinatorContext.putTablePath(tableId, tablePath);
         tableBuckets.forEach(
                 tableBucket ->
                         coordinatorContext.updateBucketReplicaAssignment(
@@ -612,7 +605,7 @@ class TableBucketStateMachineTest {
                         coordinatorContext.getCoordinatorEpoch(),
                         0);
 
-        coordinatorContext.putTableInfo(
+        coordinatorContext.registerTable(
                 TableInfo.of(
                         tablePath,
                         tableId,
@@ -621,7 +614,6 @@ class TableBucketStateMachineTest {
                         DEFAULT_REMOTE_DATA_DIR,
                         System.currentTimeMillis(),
                         System.currentTimeMillis()));
-        coordinatorContext.putTablePath(tableId, tablePath);
         coordinatorContext.updateBucketReplicaAssignment(tableBucket, aliveServers);
         coordinatorContext.putBucketLeaderAndIsr(tableBucket, originalLeaderAndIsr);
         coordinatorContext.putBucketState(tableBucket, OnlineBucket);
@@ -682,7 +674,7 @@ class TableBucketStateMachineTest {
                 originalLeaderAndIsr.newLeaderAndIsr(
                         1, Arrays.asList(1, 2), Collections.emptyList());
 
-        coordinatorContext.putTableInfo(
+        coordinatorContext.registerTable(
                 TableInfo.of(
                         tablePath,
                         tableId,
@@ -691,7 +683,6 @@ class TableBucketStateMachineTest {
                         DEFAULT_REMOTE_DATA_DIR,
                         System.currentTimeMillis(),
                         System.currentTimeMillis()));
-        coordinatorContext.putTablePath(tableId, tablePath);
         tableBuckets.forEach(
                 tableBucket -> {
                     coordinatorContext.updateBucketReplicaAssignment(tableBucket, aliveServers);

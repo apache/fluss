@@ -45,7 +45,8 @@ public enum ApiKeys {
     UPDATE_METADATA(1013, 0, 1, PRIVATE),
     // Version 1: Supports original_partition_name in requests and responses for historical writes.
     PRODUCE_LOG(1014, 0, 1, PUBLIC),
-    FETCH_LOG(1015, 0, 0, PUBLIC),
+    // Version 1: Supports Variant field projection hints in fetch requests.
+    FETCH_LOG(1015, 0, 1, PUBLIC),
 
     // Version 0: Uses lake's encoder for primary key encoding (legacy behavior).
     // Version 1: Uses CompactedKeyEncoder for primary key encoding when bucket key differs from
@@ -82,7 +83,8 @@ public enum ApiKeys {
     // Version 0: Uses lake's encoder for prefix key encoding (legacy behavior).
     // Version 1: Uses CompactedKeyEncoder for prefix key encoding when bucket key differs from
     //            primary key, ensuring encoded bucket key bytes are a prefix of primary key bytes.
-    PREFIX_LOOKUP(1034, 0, 1, PUBLIC),
+    // Version 2: Supports an optional per-prefix max_candidates limit.
+    PREFIX_LOOKUP(1034, 0, 2, PUBLIC),
 
     GET_DATABASE_INFO(1035, 0, 0, PUBLIC),
     CREATE_PARTITION(1036, 0, 0, PUBLIC),
@@ -138,7 +140,8 @@ public enum ApiKeys {
     COMMIT_BULK_LOAD(1079, 0, 0, PUBLIC),
     ABORT_BULK_LOAD(1080, 0, 0, PUBLIC),
     GET_BULK_LOAD_INFO(1081, 0, 0, PUBLIC),
-    LIST_IN_PROGRESS_BULK_LOADS(1082, 0, 0, PUBLIC);
+    LIST_IN_PROGRESS_BULK_LOADS(1082, 0, 0, PUBLIC),
+    PUT_INDEX(1083, 0, 0, PRIVATE);
 
     private static final Map<Integer, ApiKeys> ID_TO_TYPE =
             Arrays.stream(ApiKeys.values())

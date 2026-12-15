@@ -18,10 +18,13 @@
 package org.apache.fluss.server.log;
 
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.LogTestBase;
 import org.apache.fluss.record.MemoryLogRecords;
@@ -34,7 +37,10 @@ import org.apache.fluss.server.zk.NOPErrorHandler;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.ZooKeeperExtension;
 import org.apache.fluss.server.zk.data.TableRegistration;
+import org.apache.fluss.server.zk.data.ZkData.IndexZNode;
 import org.apache.fluss.testutils.common.AllCallbackWrapper;
+import org.apache.fluss.types.DataTypes;
+import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.clock.SystemClock;
 import org.apache.fluss.utils.concurrent.FlussScheduler;
 
@@ -44,8 +50,11 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
+import java.nio.file.Files;
 
 import static org.apache.fluss.record.TestData.DATA1;
 import static org.apache.fluss.record.TestData.DATA1_SCHEMA;
@@ -55,6 +64,7 @@ import static org.apache.fluss.record.TestData.DATA1_TABLE_ID;
 import static org.apache.fluss.record.TestData.DEFAULT_REMOTE_DATA_DIR;
 import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsByObject;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for handling recovery from residual data of already dropped tables. */
 final class DroppedTableRecoveryTest extends LogTestBase {
@@ -131,6 +141,59 @@ final class DroppedTableRecoveryTest extends LogTestBase {
         if (localDiskManager != null) {
             localDiskManager.close();
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testUnreadableIndexRegistrationPreservesLocalTablets(boolean missing) throws Exception {
+        tablePath = TablePath.of(tablePath.getDatabaseName(), "indexed");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("value", DataTypes.STRING())
+                        .primaryKey("id")
+                        .index("by_value", "value")
+                        .build();
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .distributedBy(1)
+                        .build()
+                        .withReplicationFactor(1);
+        zkClient.registerTable(
+                tablePath,
+                TableRegistration.newTable(DATA1_TABLE_ID, DEFAULT_REMOTE_DATA_DIR, descriptor));
+        zkClient.registerFirstSchema(tablePath, schema);
+        PhysicalTablePath path = PhysicalTablePath.of(tablePath);
+        TableBucket index = new TableBucket(DATA1_TABLE_ID + 1, 0);
+        File logDir =
+                logManager
+                        .getOrCreateLog(tempDir, path, index, LogFormat.ARROW, 1, false)
+                        .getLogDir();
+        File kvDir = FlussPaths.kvTabletDir(tempDir, path, index);
+        Files.createDirectories(kvDir.toPath());
+        kvManager.shutdown();
+        kvManager = null;
+        logManager.shutdown();
+        if (!missing) {
+            zkClient.getCuratorClient()
+                    .create()
+                    .creatingParentsIfNeeded()
+                    .forPath(IndexZNode.path(tablePath, "by_value"), new byte[] {'{'});
+        }
+        logManager =
+                LogManager.create(
+                        conf,
+                        zkClient,
+                        new FlussScheduler(1),
+                        SystemClock.getInstance(),
+                        TestingMetricGroups.TABLET_SERVER_METRICS,
+                        localDiskManager);
+        assertThatThrownBy(logManager::startup)
+                .isInstanceOf(FlussRuntimeException.class)
+                .hasMessageContaining("Failed to recover logs");
+        assertThat(logDir).isDirectory();
+        assertThat(kvDir).isDirectory();
     }
 
     @Test
@@ -279,6 +342,7 @@ final class DroppedTableRecoveryTest extends LogTestBase {
                         log1,
                         KvManager.getTableInfo(zkClient, tablePath),
                         new TestingSchemaGetter(new SchemaInfo(DATA1_SCHEMA_PK, 0)),
+                        null,
                         null);
         KvTablet kvTablet2 =
                 kvManager.getOrCreateKv(
@@ -287,6 +351,7 @@ final class DroppedTableRecoveryTest extends LogTestBase {
                         log2,
                         KvManager.getTableInfo(zkClient, tablePath),
                         new TestingSchemaGetter(new SchemaInfo(DATA1_SCHEMA_PK, 0)),
+                        null,
                         null);
 
         // Get directories before shutdown
@@ -365,6 +430,7 @@ final class DroppedTableRecoveryTest extends LogTestBase {
                         log,
                         KvManager.getTableInfo(zkClient, partitionedTablePath.getTablePath()),
                         new TestingSchemaGetter(new SchemaInfo(DATA1_SCHEMA, 0)),
+                        null,
                         null);
 
         String kvDir = kvTablet.getKvTabletDir().getAbsolutePath();

@@ -47,6 +47,8 @@ import org.apache.fluss.types.VariantType;
 import org.apache.fluss.utils.ArrowUtils;
 import org.apache.fluss.utils.types.Tuple2;
 
+import javax.annotation.Nullable;
+
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
@@ -57,7 +59,9 @@ import java.nio.channels.FileChannel;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 import static org.apache.fluss.record.DefaultLogRecordBatch.APPEND_ONLY_FLAG_MASK;
 import static org.apache.fluss.record.LogRecordBatchFormat.LENGTH_OFFSET;
@@ -109,6 +113,7 @@ public class FileLogProjection {
     private long tableId;
     private ArrowCompressionInfo compressionInfo;
     private int[] selectedFieldPositions;
+    private Map<Integer, List<String>> variantFields;
 
     public FileLogProjection(ProjectionPushdownCache projectionsCache) {
         this.projectionsCache = projectionsCache;
@@ -124,7 +129,8 @@ public class FileLogProjection {
             long tableId,
             SchemaGetter schemaGetter,
             ArrowCompressionInfo compressionInfo,
-            int[] selectedFieldPositions) {
+            int[] selectedFieldPositions,
+            Map<Integer, List<String>> variantFields) {
         // Reject empty user projections, but allow a nonempty projection to select no stored
         // columns from a historical batch. Such a batch still carries its row count and offsets.
         if (selectedFieldPositions != null && selectedFieldPositions.length == 0) {
@@ -139,6 +145,23 @@ public class FileLogProjection {
         this.schemaGetter = schemaGetter;
         this.compressionInfo = compressionInfo;
         this.selectedFieldPositions = selectedFieldPositions;
+        this.variantFields = variantFields;
+        if (!variantFields.isEmpty()) {
+            RowType latestType = schemaGetter.getLatestSchemaInfo().getSchema().getRowType();
+            for (int column : variantFields.keySet()) {
+                if (column >= latestType.getFieldCount()) {
+                    latestType = schemaGetter.refreshLatestSchemaInfo().getSchema().getRowType();
+                }
+                if (column < 0
+                        || column >= latestType.getFieldCount()
+                        || !(latestType.getTypeAt(column) instanceof VariantType)
+                        || Arrays.stream(selectedFieldPositions)
+                                .noneMatch(index -> index == column)) {
+                    throw new InvalidColumnProjectionException(
+                            "Variant field hints require a projected VARIANT column: " + column);
+                }
+            }
+        }
     }
 
     /**
@@ -303,12 +326,9 @@ public class FileLogProjection {
                 // The shared cache is keyed by logical schema ID, but physical layouts can
                 // change within that ID. Compute this batch's selection without caching it.
                 currentProjection =
-                        createProjectionInfo(rowType, batchSchema.schema, existingFields);
-                List<Field> projectedFields = new ArrayList<>();
-                for (int field : existingFields) {
-                    projectedFields.add(batchSchema.schema.getFields().get(field));
-                }
-                Schema projectedSchema = new Schema(projectedFields);
+                        createProjectionInfo(
+                                rowType, batchSchema.schema, existingFields, variantFields);
+                Schema projectedSchema = currentProjection.projectedSchema;
                 if (!projectedSchema.equals(
                         ArrowUtils.toArrowSchema(rowType.project(existingFields)))) {
                     outputStream.reset();
@@ -463,18 +483,32 @@ public class FileLogProjection {
         }
     }
 
-    /** Flatten fields by a pre-order depth-first traversal of the fields in the schema. */
-    private void flattenFields(
-            List<Field> arrowFields,
-            BitSet selectedFields,
+    /** Collects nodes in original IPC order while constructing the matching projected schema. */
+    private static Field projectField(
+            Field field,
+            boolean selected,
+            @Nullable List<String> variantFields,
+            int depth,
             List<Tuple2<Field, Boolean>> flattenedFields) {
-        for (int i = 0; i < arrowFields.size(); i++) {
-            Field field = arrowFields.get(i);
-            boolean selected = selectedFields.get(i);
-            flattenedFields.add(Tuple2.of(field, selected));
-            List<Field> children = field.getChildren();
-            flattenFields(children, fillBitSet(children.size(), selected), flattenedFields);
+        flattenedFields.add(Tuple2.of(field, selected));
+        List<Field> children = new ArrayList<>();
+        for (Field child : field.getChildren()) {
+            // Keep metadata, the complete residual and each requested field's binary fallback.
+            // Only siblings under the top-level Variant's typed_value struct may be omitted.
+            boolean keep =
+                    selected
+                            && (variantFields == null
+                                    || depth != 1
+                                    || !field.getName().equals("typed_value")
+                                    || variantFields.contains(child.getName()));
+            Field projected = projectField(child, keep, variantFields, depth + 1, flattenedFields);
+            if (keep) {
+                children.add(projected);
+            }
         }
+        return !selected || children.equals(field.getChildren())
+                ? field
+                : new Field(field.getName(), field.getFieldType(), children);
     }
 
     private static BitSet toBitSet(int length, int[] selectedIndexes) {
@@ -499,16 +533,6 @@ public class FileLogProjection {
             }
             bitset.set(i);
             prev = i;
-        }
-        return bitset;
-    }
-
-    private static BitSet fillBitSet(int length, boolean value) {
-        BitSet bitset = new BitSet(length);
-        if (value) {
-            bitset.set(0, length);
-        } else {
-            bitset.clear();
         }
         return bitset;
     }
@@ -588,14 +612,30 @@ public class FileLogProjection {
         toBitSet(validationFieldCount, selectedFieldPositions);
         int[] existingFields =
                 Arrays.stream(selectedFieldPositions).filter(p -> p < fieldCount).toArray();
-        return createProjectionInfo(rowType, ArrowUtils.toArrowSchema(rowType), existingFields);
+        return createProjectionInfo(
+                rowType, ArrowUtils.toArrowSchema(rowType), existingFields, Collections.emptyMap());
     }
 
     private ProjectionInfo createProjectionInfo(
-            RowType rowType, Schema arrowSchema, int[] existingFields) {
+            RowType rowType,
+            Schema arrowSchema,
+            int[] existingFields,
+            Map<Integer, List<String>> variantFields) {
         BitSet selection = toBitSet(arrowSchema.getFields().size(), existingFields);
         List<Tuple2<Field, Boolean>> flattenedFields = new ArrayList<>();
-        flattenFields(arrowSchema.getFields(), selection, flattenedFields);
+        List<Field> projectedFields = new ArrayList<>();
+        for (int i = 0; i < arrowSchema.getFields().size(); i++) {
+            Field projected =
+                    projectField(
+                            arrowSchema.getFields().get(i),
+                            selection.get(i),
+                            variantFields.get(i),
+                            0,
+                            flattenedFields);
+            if (selection.get(i)) {
+                projectedFields.add(projected);
+            }
+        }
         int totalFieldNodes = flattenedFields.size();
         int[] bufferLayoutCount = new int[totalFieldNodes];
         BitSet nodesProjection = new BitSet(totalFieldNodes);
@@ -624,7 +664,8 @@ public class FileLogProjection {
                 bufferIndex,
                 bodyCompression,
                 existingFields,
-                rowType);
+                rowType,
+                new Schema(projectedFields));
     }
 
     /** Projection pushdown information for a specific schema and selected fields. */
@@ -636,6 +677,7 @@ public class FileLogProjection {
         final int[] existingFieldPositions;
         final RowType rowType;
         final boolean hasVariant;
+        final Schema projectedSchema;
 
         private ProjectionInfo(
                 BitSet nodesProjection,
@@ -643,13 +685,15 @@ public class FileLogProjection {
                 int bufferCount,
                 ArrowBodyCompression bodyCompression,
                 int[] existingFieldPositions,
-                RowType rowType) {
+                RowType rowType,
+                Schema projectedSchema) {
             this.nodesProjection = nodesProjection;
             this.buffersProjection = buffersProjection;
             this.bufferCount = bufferCount;
             this.bodyCompression = bodyCompression;
             this.existingFieldPositions = existingFieldPositions;
             this.rowType = rowType;
+            this.projectedSchema = projectedSchema;
             this.hasVariant =
                     rowType.getFields().stream()
                             .anyMatch(field -> field.getType() instanceof VariantType);

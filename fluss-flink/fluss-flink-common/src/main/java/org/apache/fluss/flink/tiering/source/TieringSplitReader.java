@@ -47,6 +47,8 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.ArrowBatchData;
+import org.apache.fluss.types.DataType;
+import org.apache.fluss.types.DataTypeRoot;
 import org.apache.fluss.utils.CloseableIterator;
 import org.apache.fluss.utils.IOUtils;
 import org.apache.fluss.utils.function.SupplierWithException;
@@ -428,9 +430,9 @@ public class TieringSplitReader<WriteResult>
     }
 
     /**
-     * Determines whether the current table should use the Arrow record batch path for tiering. The
-     * batch path is used when the table is an ARROW format append-only (log) table and the lake
-     * writer supports batch writing.
+     * Uses Arrow batches for append-only Paimon tables unless the schema contains VARIANT. The
+     * Fluss row reader reconstructs shredded values and handles nested VARIANT fields before
+     * passing them to Paimon.
      */
     private boolean useRecordBatchPath() {
         if (currentTableUseRecordBatchPath != null) {
@@ -443,8 +445,14 @@ public class TieringSplitReader<WriteResult>
                         && !tableInfo.hasPrimaryKey()
                         && tableInfo.getTableConfig().getLogFormat() == LogFormat.ARROW
                         && tableInfo.getTableConfig().getDataLakeFormat().orElse(null)
-                                == DataLakeFormat.PAIMON;
+                                == DataLakeFormat.PAIMON
+                        && !containsVariant(tableInfo.getRowType());
         return currentTableUseRecordBatchPath;
+    }
+
+    private static boolean containsVariant(DataType type) {
+        return type.is(DataTypeRoot.VARIANT)
+                || type.getChildren().stream().anyMatch(TieringSplitReader::containsVariant);
     }
 
     /**

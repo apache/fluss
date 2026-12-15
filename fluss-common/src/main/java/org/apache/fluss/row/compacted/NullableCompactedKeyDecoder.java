@@ -45,8 +45,13 @@ public final class NullableCompactedKeyDecoder implements KeyDecoder {
 
     @Override
     public InternalRow decodeKey(byte[] keyBytes) {
+        return decodeKey(MemorySegment.wrap(keyBytes), 0, keyBytes.length);
+    }
+
+    /** Decodes key fields directly from the given segment slice. */
+    public InternalRow decodeKey(MemorySegment segment, int offset, int sizeInBytes) {
         CompactedRowReader reader = new CompactedRowReader(0);
-        reader.pointTo(MemorySegment.wrap(keyBytes), 0, keyBytes.length);
+        reader.pointTo(segment, offset, sizeInBytes);
         GenericRow key = new GenericRow(fieldReaders.length);
         for (int i = 0; i < fieldReaders.length; i++) {
             key.setField(i, fieldReaders[i].readField(reader, i));

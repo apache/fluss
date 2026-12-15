@@ -55,8 +55,7 @@ class CoordinatorMetadataProviderTest {
                         0);
         long tableId = tableInfo.getTableId();
         PhysicalTablePath path = PhysicalTablePath.of(tableInfo.getTablePath(), "p");
-        context.putTableInfo(tableInfo);
-        context.putTablePath(tableId, path.getTablePath());
+        context.registerTable(tableInfo);
         context.putPartition(
                 12,
                 path,

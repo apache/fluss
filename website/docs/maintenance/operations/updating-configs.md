@@ -28,6 +28,12 @@ Currently, the supported dynamically updatable server configurations include:
 - `server.historical-partition.thread-pool.max-size`: Change the maximum number of threads used for historical partition operations.
 - `netty.server.max-queued-historical-requests`: Change the maximum number of in-flight historical partition operations, including lookups and writes, before throttling new operations.
 - `coordinator.rebalance.max-inflight-tasks`: Control the maximum number of bucket-level rebalance tasks that can run concurrently. The value must be at least `1`.
+- `remote.data.dirs`: Keep all existing directories and leave the default directory first. When
+  migrating from `remote.data.dir`, put its value first. You can add directories or reorder the
+  remaining entries. If `remote.data.dirs.strategy` is `WEIGHTED_ROUND_ROBIN`, update
+  `remote.data.dirs.weights` in the same operation to match the new directory order.
+  Keep the same first entry in `server.yaml` when restarting servers because legacy tables
+  and partitions without an explicit directory use it to locate their data.
 
 
 You can update the configuration of a cluster with [Java client](#using-java-client) or [Flink SQL](#using-flink-sql).

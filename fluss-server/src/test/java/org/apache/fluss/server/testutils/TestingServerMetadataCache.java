@@ -19,6 +19,7 @@ package org.apache.fluss.server.testutils;
 
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.TabletServerInfo;
+import org.apache.fluss.server.metadata.PartitionTombstone;
 import org.apache.fluss.server.metadata.ServerMetadataCache;
 
 import java.util.Collections;
@@ -47,6 +48,11 @@ public class TestingServerMetadataCache implements ServerMetadataCache {
     @Override
     public boolean isAliveTabletServer(int serverId) {
         return false;
+    }
+
+    @Override
+    public Optional<PartitionTombstone> getPartitionTombstone(long tableId) {
+        return Optional.empty();
     }
 
     @Override

@@ -132,6 +132,22 @@ class PaimonTableToFlussTableDescriptorTest {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testConvertVariantColumn(boolean nullable) throws Exception {
+        TableDescriptor descriptor =
+                convert(
+                        "variant_table",
+                        Schema.newBuilder()
+                                .column("payload", DataTypes.VARIANT().copy(nullable))
+                                .option(CoreOptions.BUCKET.key(), "-1")
+                                .build());
+
+        assertThat(descriptor.getSchema().getColumnNames()).containsExactly("payload");
+        assertThat(descriptor.getSchema().getColumns().get(0).getDataType())
+                .isEqualTo(org.apache.fluss.types.DataTypes.VARIANT().copy(nullable));
+    }
+
+    @ParameterizedTest
     @MethodSource({"unsupportedAppendOnlySchemas", "unsupportedPrimaryKeySchemas"})
     void testRejectUnsupportedTableDefinitions(
             String tableName, Schema schema, String expectedMessage) throws Exception {
@@ -154,13 +170,6 @@ class PaimonTableToFlussTableDescriptorTest {
                                 .option(CoreOptions.BUCKET_FUNCTION_TYPE.key(), "mod")
                                 .build(),
                         "bucket function"),
-                Arguments.of(
-                        "unsupported_type_table",
-                        Schema.newBuilder()
-                                .column("payload", org.apache.paimon.types.DataTypes.VARIANT())
-                                .option(CoreOptions.BUCKET.key(), "-1")
-                                .build(),
-                        "column 'payload' uses unsupported type"),
                 Arguments.of(
                         "rowkind_field_table",
                         Schema.newBuilder()

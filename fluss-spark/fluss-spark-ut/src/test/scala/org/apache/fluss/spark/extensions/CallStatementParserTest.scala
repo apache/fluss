@@ -18,19 +18,24 @@
 package org.apache.fluss.spark.extensions
 
 import org.apache.fluss.spark.FlussSparkSessionExtensions
+import org.apache.fluss.spark.catalog.SupportsProcedures
 import org.apache.fluss.spark.catalyst.plans.logical.{FlussCallArgument, FlussCallStatement, FlussNamedArgument, FlussPositionalArgument}
+import org.apache.fluss.spark.procedure.Procedure
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.Literal
 import org.apache.spark.sql.catalyst.parser.ParserInterface
+import org.apache.spark.sql.connector.catalog.{CatalogPlugin, Identifier}
 import org.apache.spark.sql.types.DataTypes
-import org.scalatest.{BeforeAndAfterEach, FunSuite}
+import org.apache.spark.sql.util.CaseInsensitiveStringMap
+import org.scalatest.BeforeAndAfterEach
+import org.scalatest.funsuite.AnyFunSuite
 
 import java.math.BigDecimal
 import java.sql.Timestamp
 import java.time.Instant
 
-class CallStatementParserTest extends FunSuite with BeforeAndAfterEach {
+class CallStatementParserTest extends AnyFunSuite with BeforeAndAfterEach {
 
   private var spark: SparkSession = _
   private var parser: ParserInterface = _
@@ -45,6 +50,9 @@ class CallStatementParserTest extends FunSuite with BeforeAndAfterEach {
       .builder()
       .master("local[2]")
       .config("spark.sql.extensions", classOf[FlussSparkSessionExtensions].getName)
+      .config("spark.sql.catalog.cat", classOf[CallParserTestCatalog].getName)
+      .config("spark.sql.catalog.catalog", classOf[CallParserTestCatalog].getName)
+      .config("spark.sql.catalog.system", classOf[CallParserTestCatalog].getName)
       .getOrCreate()
 
     parser = spark.sessionState.sqlParser
@@ -61,15 +69,14 @@ class CallStatementParserTest extends FunSuite with BeforeAndAfterEach {
 
   test("testCallWithBackticks") {
     val call =
-      parser.parsePlan("CALL cat.`system`.`no_args_func`()").asInstanceOf[FlussCallStatement]
+      parseCall("CALL cat.`system`.`no_args_func`()")
     assert(call.name.toList == List("cat", "system", "no_args_func"))
     assert(call.args.size == 0)
   }
 
   test("testCallWithNamedArguments") {
-    val callStatement = parser
-      .parsePlan("CALL catalog.system.named_args_func(arg1 => 1, arg2 => 'test', arg3 => true)")
-      .asInstanceOf[FlussCallStatement]
+    val callStatement =
+      parseCall("CALL catalog.system.named_args_func(arg1 => 1, arg2 => 'test', arg3 => true)")
 
     assert(callStatement.name.toList == List("catalog", "system", "named_args_func"))
     assert(callStatement.args.size == 3)
@@ -79,10 +86,8 @@ class CallStatementParserTest extends FunSuite with BeforeAndAfterEach {
   }
 
   test("testCallWithPositionalArguments") {
-    val callStatement = parser
-      .parsePlan(
-        "CALL catalog.system.positional_args_func(1, '${spark.sql.extensions}', 2L, true, 3.0D, 4.0e1, 500e-1BD, TIMESTAMP '2017-02-03T10:37:30.00Z')")
-      .asInstanceOf[FlussCallStatement]
+    val callStatement = parseCall(
+      "CALL catalog.system.positional_args_func(1, '${spark.sql.extensions}', 2L, true, 3.0D, 4.0e1, 500e-1BD, TIMESTAMP '2017-02-03T10:37:30.00Z')")
 
     assert(callStatement.name.toList == List("catalog", "system", "positional_args_func"))
     assert(callStatement.args.size == 8)
@@ -112,9 +117,7 @@ class CallStatementParserTest extends FunSuite with BeforeAndAfterEach {
   }
 
   test("testCallWithMixedArguments") {
-    val callStatement = parser
-      .parsePlan("CALL catalog.system.mixed_args_func(arg1 => 1, 'test')")
-      .asInstanceOf[FlussCallStatement]
+    val callStatement = parseCall("CALL catalog.system.mixed_args_func(arg1 => 1, 'test')")
 
     assert(callStatement.name.toList == List("catalog", "system", "mixed_args_func"))
     assert(callStatement.args.size == 2)
@@ -123,13 +126,21 @@ class CallStatementParserTest extends FunSuite with BeforeAndAfterEach {
   }
 
   test("testCallSimpleProcedure") {
-    val callStatement = parser
-      .parsePlan("CALL system.simple_procedure(table => 'db.table')")
-      .asInstanceOf[FlussCallStatement]
+    val callStatement = parseCall("CALL system.simple_procedure(table => 'db.table')")
 
     assert(callStatement.name.toList == List("system", "simple_procedure"))
     assert(callStatement.args.size == 1)
     assertArgument(callStatement, 0, Some("table"), "db.table", DataTypes.StringType)
+  }
+
+  private def parseCall(sql: String): FlussCallStatement = {
+    val parsed = parser.parsePlan(sql)
+    // Spark 3 produces the statement in the parser, Spark 4 in a resolution rule.
+    // Inspect it before the next rule loads the procedure and coerces its arguments.
+    spark.sessionState.analyzer.extendedResolutionRules.iterator
+      .scanLeft(parsed)((plan, rule) => rule(plan))
+      .collectFirst { case call: FlussCallStatement => call }
+      .getOrElse(fail(s"Expected a Fluss procedure call for $sql"))
   }
 
   private def assertArgument(
@@ -151,4 +162,15 @@ class CallStatementParserTest extends FunSuite with BeforeAndAfterEach {
 
     assert(callStatement.args(index).expr == Literal.create(expectedValue, expectedType))
   }
+}
+
+/** Parser tests need a Fluss procedure catalog without opening a client connection. */
+class CallParserTestCatalog extends CatalogPlugin with SupportsProcedures {
+  private var catalogName: String = _
+  override def initialize(name: String, options: CaseInsensitiveStringMap): Unit = {
+    catalogName = name
+  }
+  override def name(): String = catalogName
+  override def loadProcedure(identifier: Identifier): Procedure =
+    throw new UnsupportedOperationException("Parser tests do not load procedures")
 }

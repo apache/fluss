@@ -114,6 +114,7 @@ class LogScannerImplTest {
                                         DATA1_TABLE_INFO.getSchemaInfo(),
                                         metadataUpdater,
                                         conf),
+                                null,
                                 null)) {
             scanner.subscribe(tb.getBucket(), 0L);
             if (pollMode == PollMode.FILTERED_ROWS) {

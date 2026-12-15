@@ -23,6 +23,7 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.security.acl.Resource;
 import org.apache.fluss.security.acl.ResourceType;
+import org.apache.fluss.server.metadata.PartitionTombstone;
 import org.apache.fluss.server.zk.data.bulkload.BulkLoadBucket;
 import org.apache.fluss.server.zk.data.bulkload.BulkLoadBucketJsonSerde;
 import org.apache.fluss.server.zk.data.bulkload.BulkLoadTarget;
@@ -41,7 +42,10 @@ import org.apache.fluss.utils.types.Tuple2;
 import javax.annotation.Nullable;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 import java.util.Map;
+
+import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /** The data and path stored in ZooKeeper nodes (znodes). */
 public final class ZkData {
@@ -89,6 +93,34 @@ public final class ZkData {
     public static final class TablesZNode {
         public static String path(String databaseName) {
             return DatabaseZNode.path(databaseName) + "/tables";
+        }
+    }
+
+    /** Deleted-partition bitmap for one table generation; removed with the table directory. */
+    public static final class PartitionTombstoneZNode {
+        public static String path(TablePath tablePath, long tableId) {
+            return TableZNode.path(tablePath) + "/partition_tombstone-" + tableId;
+        }
+
+        public static byte[] encode(PartitionTombstone tombstone) {
+            return JsonSerdeUtils.writeValueAsBytes(
+                    tombstone,
+                    (value, out) -> {
+                        out.writeStartObject();
+                        out.writeBinaryField("deletedPartitionIdsBitmap", value.toBitmapBytes());
+                        out.writeEndObject();
+                    });
+        }
+
+        public static PartitionTombstone decode(byte[] json) {
+            return JsonSerdeUtils.readValue(
+                    json,
+                    node -> {
+                        String bitmap = node.path("deletedPartitionIdsBitmap").textValue();
+                        checkArgument(bitmap != null, "Invalid deletedPartitionIdsBitmap.");
+                        return PartitionTombstone.fromBitmapBytes(
+                                Base64.getDecoder().decode(bitmap));
+                    });
         }
     }
 
@@ -191,6 +223,47 @@ public final class ZkData {
 
         public static Schema decode(byte[] json) {
             return Schema.fromJsonBytes(json);
+        }
+    }
+
+    /** Parent znode for a table's index registrations. */
+    public static final class IndexesZNode {
+        /** Returns the path of the index registration directory. */
+        public static String path(TablePath tablePath) {
+            return TableZNode.path(tablePath) + "/indexes";
+        }
+    }
+
+    /** Znode for one declared index's registration. */
+    public static final class IndexZNode {
+        /** Returns the path of one index registration. */
+        public static String path(TablePath tablePath, String indexName) {
+            return IndexesZNode.path(tablePath) + "/" + indexName;
+        }
+
+        /** Returns the table and index name for an exact index registration path, or null. */
+        @Nullable
+        public static Tuple2<TablePath, String> parsePath(String zkPath) {
+            int separator = zkPath.lastIndexOf("/indexes/");
+            if (separator < 0) {
+                return null;
+            }
+            TablePath tablePath = TableZNode.parsePath(zkPath.substring(0, separator));
+            String name = zkPath.substring(separator + "/indexes/".length());
+            return tablePath != null && Schema.Index.isValidIndexName(name)
+                    ? Tuple2.of(tablePath, name)
+                    : null;
+        }
+
+        /** Serializes the registration for storage in ZooKeeper. */
+        public static byte[] encode(IndexRegistration registration) {
+            return JsonSerdeUtils.writeValueAsBytes(
+                    registration, IndexRegistrationJsonSerde.INSTANCE);
+        }
+
+        /** Decodes the registration, failing on invalid data. */
+        public static IndexRegistration decode(byte[] bytes) {
+            return JsonSerdeUtils.readValue(bytes, IndexRegistrationJsonSerde.INSTANCE);
         }
     }
 

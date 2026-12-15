@@ -59,7 +59,7 @@ jobs:
           distribution: 'temurin'
       - name: Build
         run: |
-          mvn -T 1C -B clean install -DskipTests -Pjava8
+          mvn -T 1C -B clean install -DskipTests -Pjava8,spark3.4,spark3.5
 
   build-on-jdk11:
     name: "Java 11"

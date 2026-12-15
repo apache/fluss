@@ -45,6 +45,7 @@ import org.apache.fluss.server.authorizer.DefaultAuthorizer.VersionedAcls;
 import org.apache.fluss.server.coordinator.CoordinatorContext;
 import org.apache.fluss.server.entity.RegisterTableBucketLeadAndIsrInfo;
 import org.apache.fluss.server.metadata.BucketMetadata;
+import org.apache.fluss.server.metadata.PartitionTombstone;
 import org.apache.fluss.server.zk.ZkAsyncRequest.ZkCheckExistsRequest;
 import org.apache.fluss.server.zk.ZkAsyncRequest.ZkGetChildrenRequest;
 import org.apache.fluss.server.zk.ZkAsyncRequest.ZkGetDataRequest;
@@ -55,6 +56,7 @@ import org.apache.fluss.server.zk.data.BucketAssignment;
 import org.apache.fluss.server.zk.data.BucketSnapshot;
 import org.apache.fluss.server.zk.data.CoordinatorAddress;
 import org.apache.fluss.server.zk.data.DatabaseRegistration;
+import org.apache.fluss.server.zk.data.IndexRegistration;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
@@ -83,6 +85,7 @@ import org.apache.fluss.server.zk.data.ZkData.LakeTableZNode;
 import org.apache.fluss.server.zk.data.ZkData.LeaderAndIsrZNode;
 import org.apache.fluss.server.zk.data.ZkData.PartitionIdZNode;
 import org.apache.fluss.server.zk.data.ZkData.PartitionSequenceIdZNode;
+import org.apache.fluss.server.zk.data.ZkData.PartitionTombstoneZNode;
 import org.apache.fluss.server.zk.data.ZkData.PartitionZNode;
 import org.apache.fluss.server.zk.data.ZkData.PartitionsZNode;
 import org.apache.fluss.server.zk.data.ZkData.ProducerIdZNode;
@@ -197,6 +200,7 @@ public class ZooKeeperClient implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(ZooKeeperClient.class);
     public static final int UNKNOWN_VERSION = -2;
     private static final int MAX_BATCH_SIZE = 1024;
+    private static final int MAX_PARTITION_TOMBSTONE_DELETE_ATTEMPTS = 3;
     private static final int DEFAULT_SCHEMA_ID = 1;
 
     private final CuratorFrameworkWithUnhandledErrorListener curatorFrameworkWrapper;
@@ -726,6 +730,12 @@ public class ZooKeeperClient implements AutoCloseable {
         return bytes.map(DatabaseZNode::decode);
     }
 
+    /** Reads a database registration and its ZooKeeper version in one operation. */
+    public Optional<VersionedData<DatabaseRegistration>> getDatabaseWithVersion(String databaseName)
+            throws Exception {
+        return getVersionedData(DatabaseZNode.path(databaseName), DatabaseZNode::decode);
+    }
+
     public void deleteDatabase(String database) throws Exception {
         String path = DatabaseZNode.path(database);
         zkClient.delete().deletingChildrenIfNeeded().forPath(path);
@@ -839,6 +849,55 @@ public class ZooKeeperClient implements AutoCloseable {
                 "Registered table {} for database {}",
                 tablePath.getTableName(),
                 tablePath.getDatabaseName());
+    }
+
+    /** Publishes the table registration and its empty baseline atomically. */
+    public void registerTableWithPartitionTombstone(
+            TablePath tablePath, TableRegistration tableRegistration) throws Exception {
+        zkClient.transaction()
+                .forOperations(
+                        zkOp.updateOp(
+                                TableZNode.path(tablePath), TableZNode.encode(tableRegistration)),
+                        zkOp.createOp(
+                                PartitionTombstoneZNode.path(tablePath, tableRegistration.tableId),
+                                PartitionTombstoneZNode.encode(PartitionTombstone.EMPTY),
+                                CreateMode.PERSISTENT));
+    }
+
+    /** Publishes the main table, schema, indexes and assignments in one fenced transaction. */
+    public void registerTableWithIndexes(
+            TablePath tablePath,
+            int expectedDbVersion,
+            int coordinatorEpochVersion,
+            Schema firstSchema,
+            TableRegistration mainTableRegistration,
+            @Nullable TableAssignment mainTableAssignment,
+            Map<String, Tuple2<IndexRegistration, TableAssignment>> indexes)
+            throws Exception {
+        ZkIndexOperations.registerTableWithIndexes(
+                this,
+                zkOp,
+                DEFAULT_SCHEMA_ID,
+                tablePath,
+                expectedDbVersion,
+                coordinatorEpochVersion,
+                firstSchema,
+                mainTableRegistration,
+                mainTableAssignment,
+                indexes);
+    }
+
+    /** Reads existing registrations for the indexes declared in the schema. */
+    public Map<String, IndexRegistration> getIndexRegistrations(TablePath tablePath, Schema schema)
+            throws Exception {
+        return getIndexRegistrationsForTables(Collections.singletonMap(tablePath, schema))
+                .get(tablePath);
+    }
+
+    /** Reads index registrations keyed by the requested table paths. */
+    public Map<TablePath, Map<String, IndexRegistration>> getIndexRegistrationsForTables(
+            Map<TablePath, Schema> schemas) throws Exception {
+        return ZkIndexOperations.getIndexRegistrationsForTables(this, schemas);
     }
 
     /** Get the table in ZK. */
@@ -1315,6 +1374,81 @@ public class ZooKeeperClient implements AutoCloseable {
     public void deletePartition(TablePath tablePath, String partitionName) throws Exception {
         String path = PartitionZNode.path(tablePath, partitionName);
         zkClient.delete().forPath(path);
+    }
+
+    /** Reads baselines in a single pipeline. Failed reads are omitted from the result. */
+    public Map<Long, PartitionTombstone> getPartitionTombstones(Map<Long, TablePath> tables) {
+        Map<String, Long> idsByPath = new HashMap<>();
+        tables.forEach((id, path) -> idsByPath.put(PartitionTombstoneZNode.path(path, id), id));
+        Map<Long, PartitionTombstone> result = new HashMap<>();
+        try {
+            for (ZkGetDataResponse response : getDataInBackground(idsByPath.keySet())) {
+                try {
+                    response.maybeThrow();
+                    PartitionTombstone baseline =
+                            PartitionTombstoneZNode.decode(response.getData());
+                    result.put(idsByPath.get(response.getPath()), baseline);
+                } catch (KeeperException | RuntimeException e) {
+                    LOG.warn("Failed to read partition tombstone {}.", response.getPath(), e);
+                }
+            }
+        } catch (Exception e) {
+            LOG.warn("Failed to read partition tombstones.", e);
+        }
+        return result;
+    }
+
+    VersionedData<PartitionTombstone> readTombstone(String path) throws Exception {
+        Stat stat = new Stat();
+        byte[] data = zkClient.getData().storingStatIn(stat).forPath(path);
+        return new VersionedData<>(PartitionTombstoneZNode.decode(data), stat.getVersion());
+    }
+
+    /** Updates the tombstone and deletes the partition atomically. False means it was absent. */
+    public boolean deletePartitionWithTombstone(
+            TablePath tablePath, long tableId, String partitionName, long partitionId)
+            throws Exception {
+        String tombstonePath = PartitionTombstoneZNode.path(tablePath, tableId);
+        String partitionPath = PartitionZNode.path(tablePath, partitionName);
+        for (int attempt = 1; ; attempt++) {
+            VersionedData<PartitionRegistration> partition =
+                    getPartitionWithVersion(tablePath, partitionName).orElse(null);
+            if (partition == null) {
+                return false;
+            }
+            checkState(
+                    partition.data().getTableId() == tableId
+                            && partition.data().getPartitionId() == partitionId,
+                    "Table or partition identity changed during deletion.");
+            VersionedData<PartitionTombstone> tombstone = readTombstone(tombstonePath);
+            // A completed deletion must not remove a new partition that reuses the path.
+            if (tombstone.data().isTombstoned(partitionId)) {
+                return true;
+            }
+            CuratorOp updateTombstone =
+                    zkOp.updateOp(
+                            tombstonePath,
+                            PartitionTombstoneZNode.encode(
+                                    tombstone.data().withDeletedPartition(partitionId)),
+                            tombstone.zkVersion());
+            try {
+                CuratorOp deletePartition =
+                        zkClient.transactionOp()
+                                .delete()
+                                .withVersion(partition.zkVersion())
+                                .forPath(partitionPath);
+                zkClient.transaction().forOperations(updateTombstone, deletePartition);
+                return true;
+            } catch (KeeperException e) {
+                if (e.code() == KeeperException.Code.NONODE && failedMultiOperation(e, 1)) {
+                    return false;
+                }
+                if (e.code() != KeeperException.Code.BADVERSION
+                        || attempt == MAX_PARTITION_TOMBSTONE_DELETE_ATTEMPTS) {
+                    throw e;
+                }
+            }
+        }
     }
 
     /** Register partition assignment and metadata in transaction. */
@@ -2492,8 +2626,7 @@ public class ZooKeeperClient implements AutoCloseable {
      * @return list of async responses for each path
      * @throws Exception if there is an error during the operation
      */
-    private List<ZkGetChildrenResponse> getChildrenInBackground(Collection<String> paths)
-            throws Exception {
+    List<ZkGetChildrenResponse> getChildrenInBackground(Collection<String> paths) throws Exception {
         List<ZkGetChildrenRequest> requests =
                 paths.stream().map(ZkGetChildrenRequest::new).collect(Collectors.toList());
         return handleRequestInBackground(requests, ZkGetChildrenResponse::create);

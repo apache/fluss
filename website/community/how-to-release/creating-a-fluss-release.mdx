@@ -497,7 +497,7 @@ tools/target/fluss $ svn commit -m "Add fluss-${RELEASE_VERSION}-rc${RC_NUM}"
 ### 6. Stage maven artifacts
 
 
-Next, we stage the maven artifacts:
+Set `JAVA17_HOME` to the JDK 17 installation used to stage the Spark 4 connector. Then stage the Maven artifacts:
 
 ```bash
 tools $ releasing/deploy_staging_jars.sh

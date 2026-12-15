@@ -31,6 +31,7 @@ import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePartition;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.row.encode.KvValueEncoding;
 import org.apache.fluss.rpc.messages.BeginBulkLoadResponse;
 import org.apache.fluss.rpc.messages.GetBulkLoadInfoResponse;
 import org.apache.fluss.rpc.messages.ListInProgressBulkLoadsResponse;
@@ -128,6 +129,9 @@ public final class BulkLoadManager {
 
         if (!table.hasPrimaryKey()) {
             throw new InvalidRequestException("BulkLoad requires a primary key table.");
+        }
+        if (table.getTableConfig().getKvValueEncoding() == KvValueEncoding.KEY_EXCLUDED) {
+            throw new InvalidRequestException("BulkLoad does not support KEY_EXCLUDED KV values.");
         }
         if (!table.getSchema().getAutoIncrementColumnNames().isEmpty()) {
             throw new InvalidRequestException("BulkLoad does not support auto-increment columns.");

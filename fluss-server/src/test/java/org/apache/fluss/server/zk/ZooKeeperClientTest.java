@@ -24,6 +24,10 @@ import org.apache.fluss.cluster.rebalance.RebalancePlanForBucket;
 import org.apache.fluss.cluster.rebalance.ServerTag;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.CoordinatorEpochFencedException;
+import org.apache.fluss.exception.DatabaseNotExistException;
+import org.apache.fluss.exception.InvalidUpdateVersionException;
+import org.apache.fluss.exception.TableAlreadyExistException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.DatabaseSummary;
@@ -49,11 +53,15 @@ import org.apache.fluss.server.coordinator.LakeCatalogDynamicLoader;
 import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.entity.RegisterTableBucketLeadAndIsrInfo;
 import org.apache.fluss.server.metadata.BucketMetadata;
+import org.apache.fluss.server.metadata.PartitionTombstone;
 import org.apache.fluss.server.metadata.TabletServerResource;
 import org.apache.fluss.server.zk.ZkAsyncResponse.ZkGetDataResponse;
+import org.apache.fluss.server.zk.ZooKeeperClient.VersionedData;
 import org.apache.fluss.server.zk.data.BucketAssignment;
 import org.apache.fluss.server.zk.data.BucketSnapshot;
 import org.apache.fluss.server.zk.data.CoordinatorAddress;
+import org.apache.fluss.server.zk.data.DatabaseRegistration;
+import org.apache.fluss.server.zk.data.IndexRegistration;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
@@ -68,6 +76,7 @@ import org.apache.fluss.server.zk.data.ZkData.BucketSnapshotIdZNode;
 import org.apache.fluss.server.zk.data.ZkData.LeaderAndIsrZNode;
 import org.apache.fluss.server.zk.data.ZkData.PartitionIdZNode;
 import org.apache.fluss.server.zk.data.ZkData.TableIdZNode;
+import org.apache.fluss.server.zk.data.ZkData.TableZNode;
 import org.apache.fluss.server.zk.data.lease.KvSnapshotLeaseMetadata;
 import org.apache.fluss.shaded.curator5.org.apache.curator.CuratorZookeeperClient;
 import org.apache.fluss.shaded.curator5.org.apache.curator.framework.CuratorFramework;
@@ -78,6 +87,7 @@ import org.apache.fluss.shaded.zookeeper3.org.apache.zookeeper.ZooKeeper;
 import org.apache.fluss.shaded.zookeeper3.org.apache.zookeeper.client.ZKClientConfig;
 import org.apache.fluss.testutils.common.AllCallbackWrapper;
 import org.apache.fluss.types.DataTypes;
+import org.apache.fluss.utils.function.RunnableWithException;
 import org.apache.fluss.utils.types.Tuple2;
 
 import org.junit.jupiter.api.AfterAll;
@@ -120,6 +130,91 @@ import static org.mockito.Mockito.verify;
 /** Test for {@link ZooKeeperClient}. */
 class ZooKeeperClientTest {
 
+    @Test
+    void testRegisterTableWithIndexesIsAtomicAndFenced() throws Exception {
+        TablePath path = TablePath.of("db", "indexed");
+        DatabaseRegistration database = DatabaseRegistration.of(DatabaseDescriptor.EMPTY);
+        zookeeperClient.registerDatabase("db", database);
+        int staleDbVersion = zookeeperClient.getDatabaseWithVersion("db").get().zkVersion();
+        zookeeperClient.updateDatabase("db", database);
+        int dbVersion = zookeeperClient.getDatabaseWithVersion("db").get().zkVersion();
+        int staleEpoch = zkEpoch.getCoordinatorEpochZkVersion();
+        int epoch =
+                zookeeperClient.fenceBecomeCoordinatorLeader("next").getCoordinatorEpochZkVersion();
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("p", DataTypes.STRING())
+                        .column("value", DataTypes.STRING())
+                        .primaryKey("id", "p")
+                        .index("idx_value", "value")
+                        .build();
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .partitionedBy("p")
+                        .distributedBy(1, "id")
+                        .build();
+        TableRegistration main = TableRegistration.newTable(42, remoteDataDir, descriptor);
+        IndexRegistration index =
+                new IndexRegistration(42, 43, 1, Collections.emptyMap(), remoteDataDir);
+        TableAssignment assignment =
+                TableAssignment.builder().add(0, BucketAssignment.of(0)).build();
+        Map<String, Tuple2<IndexRegistration, TableAssignment>> indexes =
+                Collections.singletonMap("idx_value", Tuple2.of(index, assignment));
+        RegisterIndexedTable register =
+                (databaseVersion, coordinatorEpoch) ->
+                        zookeeperClient.registerTableWithIndexes(
+                                path,
+                                databaseVersion,
+                                coordinatorEpoch,
+                                schema,
+                                main,
+                                null,
+                                indexes);
+        CuratorFramework curator = zookeeperClient.getCuratorClient();
+        String tableZNode = TableZNode.path(path);
+
+        assertThatThrownBy(() -> register.run(staleDbVersion, epoch))
+                .isInstanceOf(InvalidUpdateVersionException.class);
+        assertThatThrownBy(
+                        () ->
+                                zookeeperClient.registerTableWithIndexes(
+                                        TablePath.of("missing_db", "indexed"),
+                                        dbVersion,
+                                        epoch,
+                                        schema,
+                                        main,
+                                        null,
+                                        indexes))
+                .isInstanceOf(DatabaseNotExistException.class);
+        assertThatThrownBy(() -> register.run(dbVersion, staleEpoch))
+                .isInstanceOf(CoordinatorEpochFencedException.class);
+        assertThat(curator.checkExists().forPath(tableZNode)).isNull();
+        assertThat(zookeeperClient.getTableAssignment(43)).isEmpty();
+
+        zookeeperClient.registerTableAssignment(43, assignment);
+        assertThatThrownBy(() -> register.run(dbVersion, epoch))
+                .isInstanceOf(KeeperException.NodeExistsException.class);
+        assertThat(curator.checkExists().forPath(tableZNode)).isNull();
+        curator.delete().forPath(TableIdZNode.path(43));
+
+        register.run(dbVersion, epoch);
+        assertThat(zookeeperClient.getSchemaById(path, 1)).isPresent();
+        assertThat(zookeeperClient.getIndexRegistrations(path, schema))
+                .containsEntry("idx_value", index);
+        assertThat(zookeeperClient.getTableAssignment(43)).contains(assignment);
+        assertThat(zookeeperClient.getPartitionTombstones(Collections.singletonMap(42L, path)))
+                .containsEntry(42L, PartitionTombstone.EMPTY);
+        assertThatThrownBy(() -> register.run(dbVersion, epoch))
+                .isInstanceOf(TableAlreadyExistException.class);
+    }
+
+    @FunctionalInterface
+    private interface RegisterIndexedTable {
+        void run(int databaseVersion, int coordinatorEpoch) throws Exception;
+    }
+
     @RegisterExtension
     public static final AllCallbackWrapper<ZooKeeperExtension> ZOO_KEEPER_EXTENSION_WRAPPER =
             new AllCallbackWrapper<>(new ZooKeeperExtension());
@@ -151,6 +246,104 @@ class ZooKeeperClientTest {
     @AfterAll
     static void afterAll() {
         zookeeperClient.close();
+    }
+
+    @Test
+    void testPartitionTombstoneCasConflictAndMissingZnode() throws Exception {
+        TablePath path = TablePath.of("db", "cas");
+        registerTombstoneTable(path, 42);
+        registerTombstonePartition(path, "p1", 11);
+        registerTombstonePartition(path, "p2", 12);
+        ZooKeeperClient delayed =
+                interleavingClient(
+                        true,
+                        () -> zookeeperClient.deletePartitionWithTombstone(path, 42, "p2", 12));
+        assertThat(delayed.deletePartitionWithTombstone(path, 42, "p1", 11)).isTrue();
+        assertThat(zookeeperClient.getPartitions(path)).isEmpty();
+        assertThat(tombstone(path, 42))
+                .isEqualTo(
+                        PartitionTombstone.EMPTY.withDeletedPartition(11).withDeletedPartition(12));
+
+        registerTombstonePartition(path, "p3", 13);
+        String zkPath = ZkData.PartitionTombstoneZNode.path(path, 42);
+        ZooKeeperClient missing =
+                interleavingClient(
+                        true, () -> zookeeperClient.getCuratorClient().delete().forPath(zkPath));
+        assertThatThrownBy(() -> missing.deletePartitionWithTombstone(path, 42, "p3", 13))
+                .isInstanceOf(KeeperException.NoNodeException.class);
+        assertThat(zookeeperClient.getPartition(path, "p3")).isPresent();
+    }
+
+    @Test
+    void testCompletedPartitionDeletionPreservesSameNameReplacement() throws Exception {
+        TablePath path = TablePath.of("db", "replacement");
+        registerTombstoneTable(path, 42);
+        registerTombstonePartition(path, "p1", 11);
+        ZooKeeperClient delayed =
+                interleavingClient(
+                        false,
+                        () -> {
+                            zookeeperClient.deletePartitionWithTombstone(path, 42, "p1", 11);
+                            registerTombstonePartition(path, "p1", 12);
+                        });
+        assertThat(delayed.deletePartitionWithTombstone(path, 42, "p1", 11)).isTrue();
+        assertThatThrownBy(() -> zookeeperClient.deletePartitionWithTombstone(path, 42, "p1", 11))
+                .isInstanceOf(IllegalStateException.class);
+        VersionedData<PartitionRegistration> replacement =
+                zookeeperClient.getPartitionWithVersion(path, "p1").get();
+        assertThat(replacement.zkVersion()).isZero();
+        assertThat(replacement.data().getPartitionId()).isEqualTo(12);
+        assertThat(tombstone(path, 42))
+                .isEqualTo(PartitionTombstone.EMPTY.withDeletedPartition(11));
+    }
+
+    private PartitionTombstone tombstone(TablePath path, long id) throws Exception {
+        return zookeeperClient.getPartitionTombstones(Collections.singletonMap(id, path)).get(id);
+    }
+
+    private void registerTombstoneTable(TablePath path, long tableId) throws Exception {
+        TableDescriptor descriptor = TestData.DATA1_PARTITIONED_TABLE_DESCRIPTOR;
+        zookeeperClient.registerFirstSchema(path, descriptor.getSchema());
+        zookeeperClient.registerTableWithPartitionTombstone(
+                path, TableRegistration.newTable(tableId, remoteDataDir, descriptor));
+    }
+
+    private void registerTombstonePartition(TablePath path, String name, long id) throws Exception {
+        PartitionAssignment assignment =
+                new PartitionAssignment(42, Collections.singletonMap(0, BucketAssignment.of(0)));
+        zookeeperClient.registerPartitionAssignmentAndMetadata(
+                id, name, assignment, remoteDataDir, path, 42, 1);
+    }
+
+    private ZooKeeperClient interleavingClient(
+            boolean afterTombstone, RunnableWithException action) {
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.REMOTE_DATA_DIR, remoteDataDir);
+        return new ZooKeeperClient(zookeeperClient.getCuratorFrameworkWrapper(), conf) {
+            private boolean advanced;
+
+            @Override
+            VersionedData<PartitionTombstone> readTombstone(String path) throws Exception {
+                VersionedData<PartitionTombstone> captured = super.readTombstone(path);
+                return afterTombstone ? advance(captured) : captured;
+            }
+
+            @Override
+            public Optional<VersionedData<PartitionRegistration>> getPartitionWithVersion(
+                    TablePath path, String name) throws Exception {
+                Optional<VersionedData<PartitionRegistration>> captured =
+                        super.getPartitionWithVersion(path, name);
+                return afterTombstone ? captured : advance(captured);
+            }
+
+            private <T> T advance(T captured) throws Exception {
+                if (!advanced) {
+                    advanced = true;
+                    action.run();
+                }
+                return captured;
+            }
+        };
     }
 
     @Test

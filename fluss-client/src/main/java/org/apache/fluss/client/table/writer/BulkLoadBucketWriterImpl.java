@@ -35,6 +35,7 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.row.BinaryRow.BinaryRowFormat;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.KeyEncoder;
+import org.apache.fluss.row.encode.KvValueEncoding;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.encode.ValueEncoder;
 import org.apache.fluss.row.serializer.RowSerializer;
@@ -121,6 +122,9 @@ final class BulkLoadBucketWriterImpl implements BulkLoadBucketWriter {
 
         TableInfo table = target.getTableInfo();
         TableConfig tableConfig = table.getTableConfig();
+        checkArgument(
+                tableConfig.getKvValueEncoding() == KvValueEncoding.FULL_ROW,
+                "BulkLoad bucket writers do not support KEY_EXCLUDED values.");
         checkArgument(
                 !KvValueLayout.fromTableConfig(tableConfig).hasValueTag()
                         && !tableConfig.getKvTTL().isPresent(),

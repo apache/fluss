@@ -654,19 +654,20 @@ public class ReplicaFetcherThreadTest {
                         .remoteLogStartOffset(0L)
                         .remoteLogEndOffset(nextFetchOffset)
                         .build();
-        FsPath remoteLogDir = FlussPaths.remoteLogDir(remoteDataDir);
+        FsPath remoteLogTabletDir = new FsPath(new File(tempDir, "custom/nested/dir/0").toURI());
         RemoteLogFetchInfo fetchInfo =
                 new RemoteLogFetchInfo(
-                        FlussPaths.remoteLogTabletDir(remoteLogDir, physicalTablePath, bucket)
-                                .toString(),
+                        remoteLogTabletDir.toString(),
                         partitionName,
                         Collections.singletonList(segment),
                         0);
+        FsPath segmentDir =
+                FlussPaths.remoteLogSegmentDir(remoteLogTabletDir, segment.remoteLogSegmentId());
         Path remoteSnapshot =
                 Paths.get(
-                        FlussPaths.remoteWriterSnapshotFile(
-                                        remoteLogDir,
-                                        segment,
+                        FlussPaths.remoteLogIndexFile(
+                                        segmentDir,
+                                        nextFetchOffset,
                                         IndexType.getFileSuffix(IndexType.WRITER_ID_SNAPSHOT))
                                 .toUri());
         Files.createDirectories(remoteSnapshot.getParent());

@@ -30,8 +30,10 @@ import org.apache.fluss.exception.FetchException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.PhysicalTablePath;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.predicate.Predicate;
@@ -54,6 +56,7 @@ import org.apache.fluss.rpc.util.PredicateMessageUtils;
 import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.tablet.TestTabletServerGateway;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.UnpooledByteBufAllocator;
+import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.IOUtils;
 import org.apache.fluss.utils.Projection;
@@ -135,7 +138,7 @@ public class LogFetcherTest {
                         remoteFileDownloader,
                         LogRecordReadContext.SchemaResolution.TARGET);
         fetcher.registerTable(
-                new TableScanSpec(DATA1_TABLE_INFO, null, null),
+                new TableScanSpec(DATA1_TABLE_INFO, null, null, Collections.emptyMap()),
                 new TestingClientSchemaGetter(
                         DATA1_TABLE_PATH, new SchemaInfo(DATA1_SCHEMA, 0), updater, conf));
         return fetcher;
@@ -173,7 +176,8 @@ public class LogFetcherTest {
         logFetcher = createLogFetcher(new Configuration());
         Predicate filter = new PredicateBuilder(otherTable.getRowType()).greaterThan(0, 5);
         logFetcher.registerTable(
-                new TableScanSpec(otherTable, Projection.of(new int[] {1}), filter),
+                new TableScanSpec(
+                        otherTable, Projection.of(new int[] {1}), filter, Collections.emptyMap()),
                 new TestingClientSchemaGetter(
                         otherPath,
                         otherTable.getSchemaInfo(),
@@ -218,6 +222,61 @@ public class LogFetcherTest {
         assertThat(requests.get(2).getTablesReqsList().get(0).getBucketsReqsList())
                 .extracting(PbFetchLogReqForBucket::getBucketId)
                 .containsExactly(2);
+    }
+
+    @Test
+    void testVariantHintsUseTableIndexesAfterColumnReordering() {
+        TablePath path = TablePath.of("test_db", "variant_projection");
+        long tableId = DATA1_TABLE_ID + 1;
+        TableInfo table =
+                TableInfo.of(
+                        path,
+                        tableId,
+                        1,
+                        TableDescriptor.builder()
+                                .schema(
+                                        Schema.newBuilder()
+                                                .column("id", DataTypes.INT())
+                                                .column("unused", DataTypes.VARIANT())
+                                                .column("v", DataTypes.VARIANT())
+                                                .build())
+                                .distributedBy(3)
+                                .build(),
+                        DATA1_TABLE_INFO.getRemoteDataDir(),
+                        0,
+                        0);
+        Map<TablePath, TableInfo> tables = new HashMap<>();
+        tables.put(DATA1_TABLE_PATH, DATA1_TABLE_INFO);
+        tables.put(path, table);
+        IOUtils.closeQuietly(logFetcher);
+        metadataUpdater =
+                new TestingMetadataUpdater(
+                        TestingMetadataUpdater.COORDINATOR,
+                        Arrays.asList(NODE1, NODE1, NODE2),
+                        tables,
+                        null,
+                        new Configuration());
+        logFetcher = createLogFetcher(new Configuration());
+        logFetcher.registerTable(
+                new TableScanSpec(
+                        table,
+                        Projection.of(new int[] {2, 0}),
+                        null,
+                        Collections.singletonMap(2, Arrays.asList("x", "y"))),
+                new TestingClientSchemaGetter(
+                        path, table.getSchemaInfo(), metadataUpdater, new Configuration()));
+        TableBucket bucket = new TableBucket(tableId, 0);
+        logFetcher.getLogScannerStatus().assignScanBuckets(Collections.singletonMap(bucket, 0L));
+        PbFetchLogReqForTable request =
+                logFetcher
+                        .prepareFetchLogRequests(Collections.singletonList(bucket))
+                        .get(1)
+                        .getTablesReqAt(0);
+        assertThat(request.getProjectedFields()).containsExactly(0, 2);
+        assertThat(request.getVariantFieldProjectionsCount()).isEqualTo(1);
+        assertThat(request.getVariantFieldProjectionAt(0).getColumnIndex()).isEqualTo(2);
+        assertThat(request.getVariantFieldProjectionAt(0).getFieldNamesList())
+                .containsExactly("x", "y");
     }
 
     @Test
@@ -385,7 +444,8 @@ public class LogFetcherTest {
         logFetcher.getLogScannerStatus().unassignScanBuckets(Collections.singletonList(tb1));
         logFetcher.unregisterTable(DATA1_TABLE_ID);
         logFetcher.registerTable(
-                new TableScanSpec(DATA1_TABLE_INFO, null, null), createSchemaGetter(conf));
+                new TableScanSpec(DATA1_TABLE_INFO, null, null, Collections.emptyMap()),
+                createSchemaGetter(conf));
         logFetcher.getLogScannerStatus().assignScanBuckets(Collections.singletonMap(tb1, 0L));
 
         delayedGateway.completeResponse();

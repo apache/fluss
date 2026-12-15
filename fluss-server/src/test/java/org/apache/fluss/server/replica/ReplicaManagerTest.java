@@ -1152,6 +1152,8 @@ class ReplicaManagerTest extends ReplicaTestBase {
         assertThat(row1.getLong(2)).isEqualTo(1L);
         assertThat(row2.getLong(2)).isEqualTo(2L);
 
+        waitUntilHighWatermark(tb, 2);
+
         // Lookup existing keys - should return same values without modification
         List<byte[]> existing =
                 lookupValuesAsByteArrays(lookupWithInsert(tb, Arrays.asList(key1, key2)));
@@ -2507,8 +2509,8 @@ class ReplicaManagerTest extends ReplicaTestBase {
                                         "rack2",
                                         Endpoint.fromListenersString("CLIENT://localhost:92"),
                                         ServerType.TABLET_SERVER)));
-        TablePath tablePath = TablePath.of("test_db_1", "test_get_replica_or_exception");
-        long tableId = 150004L;
+        TablePath tablePath = DATA1_TABLE_PATH;
+        long tableId = DATA1_TABLE_ID;
         TableInfo tableInfo =
                 TableInfo.of(
                         tablePath,
@@ -2518,7 +2520,7 @@ class ReplicaManagerTest extends ReplicaTestBase {
                         DEFAULT_REMOTE_DATA_DIR,
                         System.currentTimeMillis(),
                         System.currentTimeMillis());
-        TableBucket tableBucket1 = new TableBucket(tableId, 1);
+        TableBucket tableBucket1 = new TableBucket(tableId, 2);
         TableMetadata tableMetadata1 =
                 new TableMetadata(
                         tableInfo,

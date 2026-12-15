@@ -23,6 +23,7 @@ import org.apache.fluss.row.TimestampLtz;
 import org.apache.fluss.row.TimestampNtz;
 import org.apache.fluss.row.encode.CompactedKeyEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
+import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.types.DataType;
 
 import io.github.fluss_contrib.rocksdb.PrefixLayout;
@@ -47,6 +48,13 @@ public final class RocksDBPrefixBloomUtils {
      */
     @Nullable
     public static PrefixLayout createPrefixLayout(TableInfo table) {
+        if (table.getTableConfig().getKvKeyLayout() == KvKeyLayout.NAMESPACED) {
+            LOG.debug(
+                    "Prefix Bloom filters disabled for table {} (id={}): unsupported namespaced key layout.",
+                    table.getTablePath(),
+                    table.getTableId());
+            return null;
+        }
         List<String> primaryKeys = table.getPhysicalPrimaryKeys();
         List<String> bucketKeys = table.getBucketKeys();
         if (primaryKeys.isEmpty() || bucketKeys.isEmpty()) {

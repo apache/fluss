@@ -291,7 +291,7 @@ public class MultiTableLogScannerImpl extends AbstractLogScanner<MultiTableRecor
             return;
         }
 
-        TableScanSpec spec = new TableScanSpec(tableInfo, null, null);
+        TableScanSpec spec = new TableScanSpec(tableInfo, null, null, Collections.emptyMap());
         SchemaGetter schemaGetter =
                 new ClientSchemaGetter(tablePath, tableInfo.getSchemaInfo(), admin);
         logFetcher.registerTable(spec, schemaGetter);

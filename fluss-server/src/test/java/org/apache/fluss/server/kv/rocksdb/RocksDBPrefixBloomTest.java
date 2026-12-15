@@ -71,6 +71,17 @@ class RocksDBPrefixBloomTest {
     }
 
     @Test
+    void testNamespacedKeyLayoutIsSkipped() {
+        assertThat(
+                        resolve(
+                                table().property(
+                                                ConfigOptions.TABLE_KV_KEY_LAYOUT.key(),
+                                                "NAMESPACED")
+                                        .build()))
+                .isNull();
+    }
+
+    @Test
     void testNonLeadingBucketKeysAreSkipped() {
         TableDescriptor table = table().distributedBy(1, "id").build();
         assertThat(resolve(table)).isNull();

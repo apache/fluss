@@ -19,11 +19,13 @@ package org.apache.fluss.server.kv.rocksdb;
 
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.LookupLimitExceededException;
 import org.apache.fluss.metrics.Counter;
 import org.apache.fluss.metrics.Histogram;
 import org.apache.fluss.rocksdb.RocksDBOperationUtils;
 import org.apache.fluss.rocksdb.RocksIteratorWrapper;
 import org.apache.fluss.server.kv.KvCloseMode;
+import org.apache.fluss.server.kv.KvVisibilityFilter;
 import org.apache.fluss.server.utils.ResourceGuard;
 import org.apache.fluss.utils.IOUtils;
 
@@ -51,6 +53,9 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
+
+import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /** A wrapper for the operation of {@link io.github.fluss_contrib.rocksdb.RocksDB}. */
 public class RocksDBKv implements AutoCloseable {
@@ -350,15 +355,85 @@ public class RocksDBKv implements AutoCloseable {
 
         /** Seeks and collects values from the view fixed when this lookup was opened. */
         public List<byte[]> readAll() throws IOException {
+            return readAll(0);
+        }
+
+        /**
+         * Seeks and collects values from the view fixed when this lookup was opened.
+         *
+         * @param maxCandidates maximum values per prefix, or 0 for an unbounded lookup
+         * @throws IllegalArgumentException if maxCandidates is negative
+         * @throws LookupLimitExceededException if another candidate exists beyond the limit
+         */
+        public List<byte[]> readAll(int maxCandidates) throws IOException {
+            List<byte[]> values = new ArrayList<>();
+            forEach(maxCandidates, (key, value) -> values.add(value));
+            return values;
+        }
+
+        /** Visits every matching entry, failing if a nonzero candidate limit is exceeded. */
+        public void forEach(int maxCandidates, EntryConsumer consumer) throws IOException {
+            forEach(maxCandidates, consumer, null);
+        }
+
+        /** Visits matching values accepted by the filter, subject to the candidate limit. */
+        public void forEach(
+                int maxCandidates,
+                EntryConsumer consumer,
+                @Nullable KvVisibilityFilter visibilityFilter)
+                throws IOException {
+            checkArgument(maxCandidates >= 0, "maxCandidates must be nonnegative.");
+            iterate(null, maxCandidates, consumer, visibilityFilter);
+        }
+
+        /** Visits at most the requested number of entries without advancing past them. */
+        public void forEachUpTo(int limit, EntryConsumer consumer) throws IOException {
+            forEachUpTo(limit, consumer, null);
+        }
+
+        /** Visits at most the requested number of values accepted by the filter. */
+        public void forEachUpTo(
+                int limit, EntryConsumer consumer, @Nullable KvVisibilityFilter visibilityFilter)
+                throws IOException {
+            iterate(limit, 0, consumer, visibilityFilter);
+        }
+
+        private void iterate(
+                @Nullable Integer limit,
+                int maxCandidates,
+                EntryConsumer consumer,
+                @Nullable KvVisibilityFilter visibilityFilter)
+                throws IOException {
             if (closed) {
                 throw new IOException("Prefix lookup is closed.");
             }
-            List<byte[]> values = new ArrayList<>();
+            if (limit != null && limit <= 0) {
+                return;
+            }
             try {
                 iterator.seek(prefixKey);
-                while (iterator.isValid()) {
-                    values.add(iterator.value());
-                    iterator.next();
+                int count = 0;
+                Supplier<byte[]> keySupplier = iterator::key;
+                while (iterator.isValid() && (limit == null || count < limit)) {
+                    byte[] value = null;
+                    if (visibilityFilter != null) {
+                        value = iterator.value();
+                        if (!visibilityFilter.isVisible(value)) {
+                            iterator.next();
+                            continue;
+                        }
+                    }
+                    if (maxCandidates > 0 && count == maxCandidates) {
+                        throw new LookupLimitExceededException(
+                                "The lookup candidate limit of "
+                                        + maxCandidates
+                                        + " was exceeded.");
+                    }
+                    consumer.accept(keySupplier, value == null ? iterator.value() : value);
+                    count++;
+                    if (limit == null || count < limit) {
+                        iterator.next();
+                    }
                 }
             } catch (RuntimeException e) {
                 if (e.getCause() instanceof RocksDBException) {
@@ -366,7 +441,13 @@ public class RocksDBKv implements AutoCloseable {
                 }
                 throw e;
             }
-            return values;
+        }
+
+        /** Consumes a stored key and value pair during a prefix lookup. */
+        @FunctionalInterface
+        public interface EntryConsumer {
+            /** Processes the current value; its key supplier is valid only during this callback. */
+            void accept(Supplier<byte[]> keySupplier, byte[] value) throws IOException;
         }
 
         @Override
@@ -379,27 +460,6 @@ public class RocksDBKv implements AutoCloseable {
                 lease.close();
             }
         }
-    }
-
-    public List<byte[]> limitScan(Integer limit) {
-        List<byte[]> pkList = new ArrayList<>();
-        ReadOptions readOptions = new ReadOptions();
-        RocksIterator iterator = db.newIterator(defaultColumnFamilyHandle, readOptions);
-
-        int count = 0;
-        try {
-            iterator.seekToFirst();
-            while (iterator.isValid() && count < limit) {
-                pkList.add(iterator.value());
-                iterator.next();
-                count++;
-            }
-        } finally {
-            readOptions.close();
-            iterator.close();
-        }
-
-        return pkList;
     }
 
     public void put(byte[] key, byte[] value) throws IOException {
