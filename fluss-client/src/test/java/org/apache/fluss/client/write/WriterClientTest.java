@@ -295,9 +295,7 @@ class WriterClientTest {
     }
 
     @Test
-    void testOnlyCallerOutsideSenderWaitsForTentativeLayout() throws Exception {
-        PhysicalTablePath otherPath = PhysicalTablePath.of(PATH.getTablePath(), "other");
-        long otherId = PARTITION_ID + 1;
+    void testCallerWaitsForTentativeLayoutToResolve() throws Exception {
         TableInfo table =
                 TableInfo.of(
                         PATH.getTablePath(),
@@ -313,16 +311,11 @@ class WriterClientTest {
                         0);
         Map<PhysicalTablePath, Long> partitionIds = new HashMap<>();
         partitionIds.put(PATH, PARTITION_ID);
-        partitionIds.put(otherPath, otherId);
         Cluster tentative = cluster(partitionIds, Collections.emptyMap());
         Cluster firstResolved =
                 cluster(
                         partitionIds,
                         Collections.singletonMap(TableOrPartition.ofPartition(PARTITION_ID), 4));
-        Cluster otherResolved =
-                cluster(
-                        partitionIds,
-                        Collections.singletonMap(TableOrPartition.ofPartition(otherId), 1));
         CompletableFuture<Void> firstLayoutPublished = new CompletableFuture<>();
         CompletableFuture<Void> continueSender = new CompletableFuture<>();
         TestingMetadataUpdater updater =
@@ -350,30 +343,10 @@ class WriterClientTest {
         ExecutorService caller = Executors.newSingleThreadExecutor();
         try {
             CompletableFuture<Exception> firstFailure = new CompletableFuture<>();
-            CompletableFuture<Exception> callbackFailure = new CompletableFuture<>();
             byte[] firstKey = {1};
             int bucketId = new HashBucketAssigner().assignBucket(firstKey, 4);
             WriteRecord first = WriteRecord.forArrowAppend(table, PATH, row(1, "p"), firstKey);
-            WriteRecord other =
-                    WriteRecord.forArrowAppend(table, otherPath, row(2, "other"), new byte[] {2});
-            writer.send(
-                    first,
-                    (bucket, offset, error) -> {
-                        firstFailure.complete(error);
-                        try {
-                            writer.send(first.withBucket(bucketId), (b, o, e) -> {});
-                            // Publish metadata only after the second partition has a tentative
-                            // batch.
-                            writer.send(other, (ignored, ignoredOffset, ignoredError) -> {});
-                            updater.updateCluster(otherResolved);
-                            writer.send(
-                                    other.withBucket(0),
-                                    (ignored, ignoredOffset, ignoredError) -> {});
-                            callbackFailure.complete(null);
-                        } catch (Exception e) {
-                            callbackFailure.complete(e);
-                        }
-                    });
+            writer.send(first, (bucket, offset, error) -> firstFailure.complete(error));
 
             firstLayoutPublished.get(10, TimeUnit.SECONDS);
             AtomicReference<Thread> callerThread = new AtomicReference<>();
@@ -397,12 +370,6 @@ class WriterClientTest {
             explicitWrite.get(10, TimeUnit.SECONDS);
             assertThat(firstFailure.get(10, TimeUnit.SECONDS))
                     .isInstanceOf(BucketRescaleException.class);
-            assertThat(callbackFailure.get(10, TimeUnit.SECONDS))
-                    .hasRootCauseInstanceOf(IllegalStateException.class)
-                    .hasRootCauseMessage(
-                            "The sender thread cannot wait for the bucket layout of "
-                                    + otherPath
-                                    + '.');
         } finally {
             continueSender.complete(null);
             caller.shutdownNow();

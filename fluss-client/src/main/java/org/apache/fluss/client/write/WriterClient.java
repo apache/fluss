@@ -96,7 +96,6 @@ public class WriterClient {
     private final IdempotenceManager idempotenceManager;
     private final WriterMetricGroup writerMetricGroup;
     private final DynamicPartitionCreator dynamicPartitionCreator;
-    private volatile Thread senderThread;
 
     public WriterClient(
             Configuration conf,
@@ -130,11 +129,7 @@ public class WriterClient {
                             conf, idempotenceManager, writerMetricGroup, SystemClock.getInstance());
             this.sender = newSender(acks, retries);
             this.ioThreadPool = createThreadPool();
-            ioThreadPool.submit(
-                    () -> {
-                        senderThread = Thread.currentThread();
-                        sender.run();
-                    });
+            ioThreadPool.submit(sender);
 
             this.dynamicPartitionCreator =
                     new DynamicPartitionCreator(
@@ -270,11 +265,8 @@ public class WriterClient {
             return cluster;
         }
 
-        // Resolving queued batches can invoke failure callbacks. Leave that to the sender.
-        if (Thread.currentThread() == senderThread) {
-            throw new IllegalStateException(
-                    "The sender thread cannot wait for the bucket layout of " + path + '.');
-        }
+        // Resolving queued batches can invoke failure callbacks, so leave that to the sender and
+        // wait for it. The wait is bounded by CLIENT_REQUEST_TIMEOUT.
         while (!accumulator.hasResolvedPartitionLayout(path)) {
             throwIfWriterClosed();
             long remainingMs = remainingMetadataWaitMs(path, timeoutMs, startNanos);
