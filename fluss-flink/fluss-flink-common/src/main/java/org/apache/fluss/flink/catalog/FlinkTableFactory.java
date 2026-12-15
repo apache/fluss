@@ -292,6 +292,7 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
                                 FlinkConnectorOptions.SINK_BUCKET_SHUFFLE,
                                 FlinkConnectorOptions.SINK_DISTRIBUTION_MODE,
                                 FlinkConnectorOptions.SINK_PRODUCER_ID,
+                                FlinkConnectorOptions.SINK_UNDO_OFFSET_REFRESH_INTERVAL,
                                 LookupOptions.MAX_RETRIES,
                                 LookupOptions.CACHE_TYPE,
                                 LookupOptions.PARTIAL_CACHE_EXPIRE_AFTER_ACCESS,
@@ -331,6 +332,8 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
         tableOptions.forEach(
                 (key, value) -> {
                     if (key.startsWith(CLIENT_PREFIX)
+                            || key.equals(
+                                    FlinkConnectorOptions.SINK_UNDO_OFFSET_REFRESH_INTERVAL.key())
                             || key.equals(
                                     FlinkConnectorOptions.SCAN_FILTER_UNCHANGED_ROW_ENABLED
                                             .key())) {
