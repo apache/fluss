@@ -21,6 +21,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.config.TableConfig;
+import org.apache.fluss.exception.CorruptMessageException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.KvStorageException;
@@ -288,13 +289,13 @@ final class KvManagerTest {
                         Arrays.asList(skippedRow, row),
                         LogFormat.ARROW,
                         true);
-        log.appendAsLeader(
-                ((DefaultLogRecordBatch) batch.batchIterator().next())
-                        .withChangeTypeVector(
-                                new byte[] {
-                                    ChangeTypeVector.SKIPPED_BYTE,
-                                    ChangeType.APPEND_ONLY.toByteValue()
-                                }));
+        DefaultLogRecordBatch input = (DefaultLogRecordBatch) batch.batchIterator().next();
+        input.ensureValid();
+        log.appendDedupAsLeader(
+                batch,
+                input,
+                new byte[] {ChangeTypeVector.SKIPPED_BYTE, ChangeType.APPEND_ONLY.toByteValue()},
+                1);
         log.updateHighWatermark(2L);
         KvTablet tablet = kvManager.getOrCreateKv(physicalPath, bucket, log, table, getter, null);
         try (RemoteLogFetcher remoteFetcher =
@@ -372,6 +373,12 @@ final class KvManagerTest {
         byte[] bytes = new byte[records.sizeInBytes()];
         records.getMemorySegment().get(records.getPosition(), bytes);
         MemorySegment segment = MemorySegment.wrap(bytes);
+        segment.putInt(crcOffset(magic), ~segment.getInt(crcOffset(magic)));
+        assertThatThrownBy(
+                        () -> tablet.appendDedupLog(MemoryLogRecords.pointToBytes(bytes), table, 1))
+                .isInstanceOf(CorruptMessageException.class);
+        assertThat(log.localLogEndOffset()).isZero();
+
         segment.putInt(lastOffsetDeltaOffset(magic), 0);
         int crcStart = schemaIdOffset(magic);
         segment.putInt(

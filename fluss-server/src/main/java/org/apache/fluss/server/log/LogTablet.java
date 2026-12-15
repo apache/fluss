@@ -28,7 +28,6 @@ import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.InvalidTimestampException;
 import org.apache.fluss.exception.LogOffsetOutOfRangeException;
 import org.apache.fluss.exception.LogStorageException;
-import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
@@ -41,7 +40,6 @@ import org.apache.fluss.record.FileLogRecords;
 import org.apache.fluss.record.LogRecordBatch;
 import org.apache.fluss.record.LogRecords;
 import org.apache.fluss.record.MemoryLogRecords;
-import org.apache.fluss.record.bytesview.BytesView;
 import org.apache.fluss.record.bytesview.MemorySegmentBytesView;
 import org.apache.fluss.record.bytesview.MultiBytesView;
 import org.apache.fluss.server.log.LocalLog.SegmentDeletionReason;
@@ -50,7 +48,6 @@ import org.apache.fluss.server.metrics.group.TabletServerMetricGroup;
 import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.concurrent.Scheduler;
-import org.apache.fluss.utils.crc.Crc32C;
 import org.apache.fluss.utils.function.ThrowingRunnable;
 import org.apache.fluss.utils.types.Either;
 
@@ -75,10 +72,6 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
-import static org.apache.fluss.record.LogRecordBatchFormat.HEADER_SIZE_UP_TO_MAGIC;
-import static org.apache.fluss.record.LogRecordBatchFormat.MAGIC_OFFSET;
-import static org.apache.fluss.record.LogRecordBatchFormat.recordBatchHeaderSize;
-import static org.apache.fluss.record.LogRecordBatchFormat.schemaIdOffset;
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
@@ -514,32 +507,49 @@ public final class LogTablet {
     }
 
     /**
-     * Appends a single complete batch backed by memory segments. The first segment must contain the
-     * entire writable header. The caller must keep all borrowed segments valid until this
-     * synchronous call returns.
+     * Appends the single batch validated by the dedup writer. The original records must remain
+     * unchanged since validation. Rewritten batches compute their CRC while building the header.
      */
-    public LogAppendInfo appendAsLeader(MultiBytesView bytesView) throws Exception {
-        DefaultLogRecordBatch headerBatch = validateSingleBatchBytesView(bytesView);
-        LogAppendInfo appendInfo =
-                new LogAppendInfo(
-                        headerBatch.baseLogOffset(),
-                        headerBatch.lastLogOffset(),
-                        headerBatch.commitTimestamp(),
-                        headerBatch.baseLogOffset(),
-                        1,
-                        bytesView.getBytesLength(),
-                        true);
+    public LogAppendInfo appendDedupAsLeader(
+            MemoryLogRecords records,
+            DefaultLogRecordBatch batch,
+            @Nullable byte[] changeTypes,
+            int retained)
+            throws Exception {
+        if (retained == 0) {
+            MemoryLogRecords empty = batch.toEmptyRecordBatch();
+            return appendValidated(singleBatchInfo(empty.batchIterator().next()), empty, true);
+        }
+        if (changeTypes == null) {
+            return appendValidated(singleBatchInfo(batch), records, true);
+        }
+        MultiBytesView view = batch.withChangeTypeVector(changeTypes);
+        MemorySegmentBytesView prefix = (MemorySegmentBytesView) view.getBytesView(0);
+        DefaultLogRecordBatch header = new DefaultLogRecordBatch();
+        header.pointTo(prefix.getMemorySegment(), prefix.getPosition());
+        LogAppendInfo appendInfo = singleBatchInfo(header);
         return appendValidated(
                 appendInfo,
-                Collections.singletonList(headerBatch),
-                bytesView.getBytesLength(),
+                Collections.singletonList(header),
+                view.getBytesLength(),
                 true,
                 () ->
                         localLog.append(
                                 appendInfo.lastOffset(),
                                 appendInfo.maxTimestamp(),
                                 appendInfo.startOffsetOfMaxTimestamp(),
-                                bytesView));
+                                view));
+    }
+
+    private static LogAppendInfo singleBatchInfo(LogRecordBatch headerBatch) {
+        return new LogAppendInfo(
+                headerBatch.baseLogOffset(),
+                headerBatch.lastLogOffset(),
+                headerBatch.commitTimestamp(),
+                headerBatch.baseLogOffset(),
+                1,
+                headerBatch.sizeInBytes(),
+                true);
     }
 
     /** Append this message set to the active segment of the local log without assigning offsets. */
@@ -953,59 +963,6 @@ public final class LogTablet {
         return localLog.convertToOffsetMetadataOrThrow(offset);
     }
 
-    private DefaultLogRecordBatch validateSingleBatchBytesView(MultiBytesView bytesView) {
-        BytesView[] views = checkNotNull(bytesView, "bytesView").getBytesViews();
-        if (views.length == 0) {
-            throw new CorruptRecordException("Empty record batch");
-        }
-        List<MemorySegmentBytesView> segments = new ArrayList<>(views.length);
-        long totalSize = 0L;
-        for (BytesView view : views) {
-            if (!(view instanceof MemorySegmentBytesView)) {
-                throw new CorruptRecordException("Expected a memory-backed record batch");
-            }
-            MemorySegmentBytesView part = (MemorySegmentBytesView) view;
-            MemorySegment segment = part.getMemorySegment();
-            int pos = part.getPosition();
-            int len = part.getBytesLength();
-            if (pos < 0 || len < 0 || pos > segment.size() - len) {
-                throw new CorruptRecordException("Invalid record batch segment range");
-            }
-            segments.add(part);
-            totalSize += len;
-        }
-        if (totalSize <= 0
-                || totalSize > Integer.MAX_VALUE
-                || totalSize != bytesView.getBytesLength()) {
-            throw new CorruptRecordException("Invalid record batch size: " + totalSize);
-        }
-        MemorySegmentBytesView first = segments.get(0);
-        if (first.getBytesLength() < HEADER_SIZE_UP_TO_MAGIC) {
-            throw new CorruptRecordException("Missing record batch magic");
-        }
-        byte magic = first.getMemorySegment().get(first.getPosition() + MAGIC_OFFSET);
-        int headerSize;
-        try {
-            headerSize = recordBatchHeaderSize(magic);
-        } catch (IllegalArgumentException e) {
-            throw new CorruptRecordException("Invalid record batch magic: " + magic, e);
-        }
-        if (first.getBytesLength() < headerSize) {
-            throw new CorruptRecordException("Truncated record batch header");
-        }
-        // Like FileLogInputStream#loadBatchHeader(), use this batch only for fixed-header
-        // metadata. Validation, iteration, equality, hashing and toString require contiguous data.
-        DefaultLogRecordBatch headerBatch = new DefaultLogRecordBatch();
-        headerBatch.pointTo(first.getMemorySegment(), first.getPosition());
-        if (headerBatch.sizeInBytes() != (int) totalSize) {
-            throw new CorruptRecordException("Record batch length does not match view size");
-        }
-        if (headerBatch.checksum() != Crc32C.compute(segments, schemaIdOffset(magic))) {
-            throw new CorruptRecordException("Invalid record batch checksum");
-        }
-        return headerBatch;
-    }
-
     /**
      * Append this message set to the active segment of the local log, rolling over to a fresh
      * segment if necessary.
@@ -1024,7 +981,12 @@ public final class LogTablet {
         }
 
         // trim any invalid bytes or partial messages before appending it to the on-disk log.
-        MemoryLogRecords validRecords = trimInvalidBytes(records, appendInfo);
+        return appendValidated(appendInfo, trimInvalidBytes(records, appendInfo), appendAsLeader);
+    }
+
+    private LogAppendInfo appendValidated(
+            LogAppendInfo appendInfo, MemoryLogRecords validRecords, boolean appendAsLeader)
+            throws Exception {
         return appendValidated(
                 appendInfo,
                 validRecords.batches(),
