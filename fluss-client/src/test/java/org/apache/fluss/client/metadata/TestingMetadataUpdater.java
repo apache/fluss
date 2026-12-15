@@ -89,9 +89,7 @@ public class TestingMetadataUpdater extends MetadataUpdater {
 
     public void updateTableInfos(Map<TablePath, TableInfo> tableInfos) {
         initializeCluster(
-                getCluster().getCoordinatorServer(),
-                getCluster().getAliveTabletServerList(),
-                tableInfos);
+                cluster.getCoordinatorServer(), cluster.getAliveTabletServerList(), tableInfos);
     }
 
     /**
@@ -141,14 +139,14 @@ public class TestingMetadataUpdater extends MetadataUpdater {
     }
 
     public void updateCluster(Cluster cluster) {
-        setCluster(cluster);
+        this.cluster = cluster;
     }
 
     @Override
     public void checkAndUpdateTableMetadata(Set<TablePath> tablePaths) {
         Set<TablePath> needUpdateTablePaths =
                 tablePaths.stream()
-                        .filter(tablePath -> !getCluster().getTableId(tablePath).isPresent())
+                        .filter(tablePath -> !cluster.getTableId(tablePath).isPresent())
                         .collect(Collectors.toSet());
         if (!needUpdateTablePaths.isEmpty()) {
             throw new IllegalStateException(
@@ -170,7 +168,7 @@ public class TestingMetadataUpdater extends MetadataUpdater {
 
     @Override
     public TabletServerGateway newTabletServerClientForNode(int serverId) {
-        if (getCluster().getTabletServer(serverId) == null) {
+        if (cluster.getTabletServer(serverId) == null) {
             return null;
         } else {
             return tabletServerGatewayMap.get(serverId);
@@ -228,7 +226,7 @@ public class TestingMetadataUpdater extends MetadataUpdater {
                                             replicas)));
                     tableIdByPath.put(tablePath, tableId);
                 });
-        setCluster(
+        cluster =
                 new Cluster(
                         tabletServerMap,
                         coordinatorServer,
@@ -236,6 +234,6 @@ public class TestingMetadataUpdater extends MetadataUpdater {
                         tableIdByPath,
                         Collections.emptyMap(),
                         Collections.emptyMap(),
-                        Collections.emptyMap()));
+                        Collections.emptyMap());
     }
 }

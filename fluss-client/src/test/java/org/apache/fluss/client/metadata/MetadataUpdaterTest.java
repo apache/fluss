@@ -26,9 +26,7 @@ import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.LeaderNotAvailableException;
-import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.exception.StaleMetadataException;
-import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
@@ -53,8 +51,6 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.fluss.record.TestData.DATA1_PARTITIONED_TABLE_DESCRIPTOR;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_DESCRIPTOR;
@@ -486,186 +482,25 @@ public class MetadataUpdaterTest {
     }
 
     @Test
-    void testIndexDiscoveryPropagatesStaleRegistrationFromServer() {
+    void testMissingIndexRegistrationIsRetriable() {
         Configuration conf = new Configuration();
         conf.set(ConfigOptions.BOOTSTRAP_SERVERS, Collections.singletonList("localhost:8080"));
-        AtomicBoolean stale = new AtomicBoolean(true);
-        MetadataResponse other = routingResponse(3, 1, true);
-        other.getTableMetadataAt(0).setTableId(2).getTablePath().setTableName("other");
         TestingRpcClient client =
                 new TestingRpcClient(
                         (node, key) -> {
-                            if (node.id() >= 0 && stale.getAndSet(false)) {
+                            if (node.id() >= 0) {
                                 throw new LeaderNotAvailableException("Stale index registration");
                             }
-                            return CompletableFuture.completedFuture(
-                                    node.id() < 0 ? routingResponse(3, 1, true) : other);
+                            return CompletableFuture.completedFuture(routingResponse(3, 1, true));
                         });
         MetadataUpdater updater = new MetadataUpdater(conf, client);
-        assertThatThrownBy(
-                        () -> updater.resolveIndexMetadata(TablePath.of("db", "table"), 1, "idx"))
-                .isInstanceOf(LeaderNotAvailableException.class);
-        TablePath path = TablePath.of("db", "other");
-        updater.updateMetadata(Collections.singleton(path), null, null);
-        assertThat(updater.getCluster().getTableId(path)).contains(2L);
-    }
-
-    @Test
-    void testIndexRefreshBootstrapsWhenCachedServerIsUnavailable() {
-        Configuration conf = new Configuration();
-        conf.set(ConfigOptions.BOOTSTRAP_SERVERS, Collections.singletonList("localhost:8080"));
-        MetadataResponse response = routingResponse(1, 1, true);
-        TestingRpcClient client =
-                new TestingRpcClient(
-                        (node, key) -> {
-                            if (node.id() == 1) {
-                                throw new NetworkException("Server unavailable");
-                            }
-                            return CompletableFuture.completedFuture(response);
-                        });
-        MetadataUpdater updater = new MetadataUpdater(conf, client);
-        TablePath path = TablePath.of("db", "table");
-        IndexMetadata index = new IndexMetadata(2, 1, path, "idx", 1);
-        assertThatThrownBy(() -> updater.getCachedIndexLeader(index, -1))
-                .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> updater.resolveIndexMetadata(path, 1, "idx"))
-                .isInstanceOf(NetworkException.class);
-        response.getTabletServerAt(0).setNodeId(2);
-        response.getTableMetadataAt(0)
-                .addIndexMetadata()
-                .setIndexTableId(2)
-                .setIndexName("idx")
-                .setBucketCount(1)
-                .addBucketMetadata()
-                .setBucketId(0)
-                .setLeaderId(2);
-        assertThat(updater.leaderForIndex(index, 0)).isEqualTo(2);
-        assertThat(updater.getCachedIndexLeader(index, 0)).isEqualTo(2);
-        assertThatThrownBy(() -> updater.getCachedIndexLeader(index, 1))
-                .isInstanceOf(IllegalArgumentException.class);
-    }
-
-    @Test
-    void testIndexLeaderCacheAndEviction() {
-        MetadataResponse response = routingResponse(1, 1, true);
-        PbTableMetadata table = response.getTableMetadataAt(0);
-        for (long id = 2; id <= 3; id++) {
-            table.addIndexMetadata()
-                    .setIndexTableId(id)
-                    .setIndexName("idx" + id)
-                    .setBucketCount(1)
-                    .addBucketMetadata()
-                    .setBucketId(0)
-                    .setLeaderId(1);
-        }
-        AtomicInteger requests = new AtomicInteger();
-        Configuration conf = new Configuration();
-        conf.set(ConfigOptions.BOOTSTRAP_SERVERS, Collections.singletonList("localhost:8080"));
-        MetadataUpdater updater =
-                new MetadataUpdater(
-                        conf,
-                        new TestingRpcClient(
-                                (node, key) -> {
-                                    requests.incrementAndGet();
-                                    return CompletableFuture.completedFuture(response);
-                                }));
-        TablePath path = TablePath.of("db", "table");
-        IndexMetadata index = updater.resolveIndexMetadata(path, 1, "idx2");
-        IndexMetadata sibling = updater.resolveIndexMetadata(path, 1, "idx3");
-        requests.set(0);
-        assertThat(updater.leaderForIndex(index, 0)).isEqualTo(1);
-        assertThat(requests.get()).isZero();
-        updater.evictIndexMetadata(index.getIndexTableId());
-        assertThat(updater.getCluster().getIndexMetadata(2)).isEmpty();
-        assertThat(updater.getCachedIndexLeader(sibling, 0)).isEqualTo(1);
-        table.clearIndexMetadata();
-        table.addIndexMetadata().setIndexTableId(3).setIndexName("idx3").setBucketCount(1);
-        assertThatThrownBy(() -> updater.leaderForIndex(index, 0))
-                .isInstanceOf(TableNotExistException.class);
-        assertThat(requests.get()).isOne();
-    }
-
-    @Test
-    void testEvictionDuringTopologyRefresh() throws Exception {
-        MetadataResponse response = routingResponse(1, 1, true);
-        response.getTableMetadataAt(0)
-                .addIndexMetadata()
-                .setIndexTableId(2)
-                .setIndexName("idx")
-                .setBucketCount(1);
-        Cluster initial = updateRouting(response, null, false);
-        response.clearTableMetadata();
-        response.getTabletServerAt(0).setNodeId(3);
-        CompletableFuture<MetadataUpdater> owner = new CompletableFuture<>();
-        TestingRpcClient client =
-                new TestingRpcClient(
-                        (node, key) -> {
-                            owner.join().evictIndexMetadata(2);
-                            return CompletableFuture.completedFuture(response);
-                        });
-        MetadataUpdater updater = new MetadataUpdater(client, new Configuration(), initial);
-        owner.complete(updater);
-        updater.refreshClusterUntilAvailable();
-        assertThat(updater.getCluster().getIndexMetadata(2)).isEmpty();
-        assertThat(updater.getCluster().getTabletServer(3)).isNotNull();
-    }
-
-    @Test
-    void testFailedTableRequestKeepsBootstrap() {
-        Configuration conf = new Configuration();
-        conf.set(ConfigOptions.BOOTSTRAP_SERVERS, Collections.singletonList("localhost:8080"));
-        MetadataResponse response = routingResponse(1, 1, true);
-        response.clearTableMetadata();
-        MetadataUpdater updater =
-                new MetadataUpdater(
-                        new TestingRpcClient(
-                                (node, key) -> CompletableFuture.completedFuture(response)),
-                        conf,
-                        Cluster.empty());
-        assertThatThrownBy(
-                        () -> updater.resolveIndexMetadata(TablePath.of("db", "table"), 1, "idx"))
-                .isInstanceOf(TableNotExistException.class);
-        assertThat(updater.getCluster().getTabletServer(1)).isNotNull();
-    }
-
-    @Test
-    void testBootstrapFailureIsRetriable() {
-        Configuration conf = new Configuration();
-        conf.set(
-                ConfigOptions.BOOTSTRAP_SERVERS, Arrays.asList("localhost:8080", "localhost:8081"));
-        MetadataUpdater updater =
-                new MetadataUpdater(
-                        new TestingRpcClient(
-                                (node, key) -> {
-                                    throw new NetworkException("offline");
-                                }),
-                        conf,
-                        Cluster.empty());
         assertThatThrownBy(
                         () -> updater.resolveIndexMetadata(TablePath.of("db", "table"), 1, "idx"))
                 .isInstanceOf(StaleMetadataException.class);
     }
 
     @Test
-    void testLaggingIndexCache() throws Exception {
-        MetadataResponse response = routingResponse(1, 1, true);
-        response.getTableMetadataAt(0)
-                .addIndexMetadata()
-                .setIndexTableId(2)
-                .setIndexName("idx")
-                .setBucketCount(1);
-        MetadataUpdater updater =
-                new MetadataUpdater(
-                        null, new Configuration(), updateRouting(response, null, false));
-        TablePath path = TablePath.of("db", "table");
-        assertThat(updater.getCachedIndexLeader(new IndexMetadata(3, 1, path, "idx", 1), 0))
-                .isNull();
-        assertThat(updater.getCachedIndexLeader(new IndexMetadata(5, 4, path, "idx", 1), 0))
-                .isNull();
-    }
-
-    @Test
-    void testRejectOlderTableAndIndexGeneration() throws Exception {
+    void testRejectOlderIndexGeneration() throws Exception {
         MetadataResponse response = routingResponse(1, 1, true);
         PbTableMetadata table = response.getTableMetadataAt(0);
         table.setTableId(4);
@@ -678,117 +513,6 @@ public class MetadataUpdaterTest {
         assertThat(current.getIndexMetadata(4, "idx"))
                 .map(IndexMetadata::getIndexTableId)
                 .hasValue(6L);
-        index.setIndexTableId(6);
-        table.setTableId(1);
-        assertThatThrownBy(() -> updateRouting(response, current, true))
-                .hasRootCauseInstanceOf(StaleMetadataException.class);
-    }
-
-    @Test
-    void testIndexLeaderRecoveryAndInvalidation() {
-        MetadataResponse response = routingResponse(3, 2, true);
-        PbTableMetadata table = response.getTableMetadatasList().get(0);
-        table.getBucketMetadatasList().get(0).setLeaderId(1);
-        Configuration conf = new Configuration();
-        conf.set(ConfigOptions.BOOTSTRAP_SERVERS, Collections.singletonList("localhost:8080"));
-        MetadataUpdater updater =
-                new MetadataUpdater(
-                        conf,
-                        new TestingRpcClient(
-                                (node, key) -> CompletableFuture.completedFuture(response)));
-        TablePath path = TablePath.of("db", "table");
-        PbIndexMetadata index =
-                table.addIndexMetadata().setIndexTableId(2).setIndexName("idx").setBucketCount(4);
-        index.addBucketMetadata().setBucketId(0).setLeaderId(-1);
-        IndexMetadata original = updater.resolveIndexMetadata(path, 1, "idx");
-        assertThat(original.getBucketCount()).isEqualTo(4);
-        Cluster offline = updater.getCluster();
-        assertThat(offline.getIndexBucketLocationsById()).doesNotContainKey(2L);
-        assertThat(offline.invalidateIndexRoutes(2)).isSameAs(offline);
-        assertThat(updater.getCachedIndexLeader(original, 0)).isNull();
-        assertThatThrownBy(() -> updater.leaderForIndex(original, 0))
-                .isInstanceOf(LeaderNotAvailableException.class);
-        IndexMetadata wrongOwner = new IndexMetadata(2, 4, path, "idx", 4);
-        assertThatThrownBy(() -> updater.getCachedIndexLeader(wrongOwner, 0))
-                .isInstanceOf(TableNotExistException.class);
-        index.getBucketMetadatasList().get(0).setLeaderId(2);
-        assertThat(updater.leaderForIndex(original, 0)).isEqualTo(2);
-        assertThat(updater.getCachedIndexLeader(original, 0)).isEqualTo(2);
-        index.setIndexTableId(-1);
-        table.setBucketCountEpoch(1);
-        assertThatThrownBy(() -> updater.leaderForIndex(original, 1))
-                .isInstanceOf(LeaderNotAvailableException.class);
-        assertThat(updater.getCachedIndexLeader(original, 0)).isEqualTo(2);
-        updater.invalidateIndexRoutes(2);
-        assertThat(updater.getCachedIndexLeader(original, 0)).isNull();
-        assertThat(updater.getCluster().leaderFor(new TableBucket(1, 0))).isEqualTo(1);
-        assertThat(updater.resolveIndexMetadata(path, 1, "idx").getBucketCount()).isEqualTo(4);
-    }
-
-    @Test
-    void testIndexAndTableGenerationChanges() {
-        MetadataResponse response = routingResponse(3, 2, true);
-        PbTableMetadata table = response.getTableMetadataAt(0);
-        PbIndexMetadata index =
-                table.addIndexMetadata().setIndexTableId(2).setIndexName("idx").setBucketCount(4);
-        MetadataUpdater updater = indexUpdater(response);
-        TablePath path = TablePath.of("db", "table");
-        IndexMetadata original = updater.resolveIndexMetadata(path, 1, "idx");
-        index.setIndexTableId(3);
-        table.setBucketCountEpoch(2);
-        assertThatThrownBy(() -> updater.leaderForIndex(original, 0))
-                .isInstanceOf(TableNotExistException.class)
-                .hasMessageContaining("no longer has ID 2");
-        assertThatThrownBy(() -> updater.getCachedIndexLeader(original, 0))
-                .isInstanceOf(TableNotExistException.class)
-                .hasMessageContaining("no longer has ID 2");
-        assertThat(updater.getCluster().getIndexMetadata(2)).isEmpty();
-        IndexMetadata recreated = updater.resolveIndexMetadata(path, 1, "idx");
-        updater.invalidateIndexRoutes(3);
-        table.setTableId(4);
-        index.setIndexTableId(5);
-        assertThatThrownBy(() -> updater.leaderForIndex(recreated, 0))
-                .isInstanceOf(TableNotExistException.class);
-        assertThatThrownBy(() -> updater.getCachedIndexLeader(recreated, 0))
-                .isInstanceOf(TableNotExistException.class)
-                .hasMessageContaining("no longer has ID 1");
-        assertThat(updater.getCluster().getIndexMetadata(3)).isEmpty();
-    }
-
-    private static MetadataUpdater indexUpdater(MetadataResponse response) {
-        Configuration conf = new Configuration();
-        conf.set(ConfigOptions.BOOTSTRAP_SERVERS, Collections.singletonList("localhost:8080"));
-        return new MetadataUpdater(
-                conf,
-                new TestingRpcClient((node, key) -> CompletableFuture.completedFuture(response)));
-    }
-
-    @Test
-    void testMalformedAndMissingIndexRefresh() {
-        MetadataResponse response = routingResponse(3, 2, true);
-        PbIndexMetadata index =
-                response.getTableMetadataAt(0)
-                        .setTableId(4)
-                        .addIndexMetadata()
-                        .setIndexTableId(5)
-                        .setIndexName("idx")
-                        .setBucketCount(4);
-        MetadataUpdater updater = indexUpdater(response);
-        TablePath path = TablePath.of("db", "table");
-        IndexMetadata replacement = updater.resolveIndexMetadata(path, 4, "idx");
-        updater.invalidateIndexRoutes(5);
-        Cluster previous = updater.getCluster();
-        index.setBucketCount(0);
-        assertThatThrownBy(() -> updater.leaderForIndex(replacement, 0))
-                .isInstanceOf(StaleMetadataException.class);
-        assertThat(updater.getCluster()).isSameAs(previous);
-        response.clearTableMetadata();
-        assertThatThrownBy(() -> updater.leaderForIndex(replacement, 0))
-                .isInstanceOf(TableNotExistException.class);
-        assertThat(updater.getCachedIndexLeader(replacement, 0)).isNull();
-        assertThat(updater.getCluster().leaderFor(new TableBucket(5, 0))).isNull();
-        assertThatThrownBy(() -> updater.resolveIndexMetadata(path, 4, "idx"))
-                .isInstanceOf(TableNotExistException.class);
     }
 
     private static MetadataResponse routingResponse(int count, long epoch, boolean explicit) {

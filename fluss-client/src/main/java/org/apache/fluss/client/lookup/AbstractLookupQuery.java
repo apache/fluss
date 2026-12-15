@@ -18,7 +18,6 @@
 package org.apache.fluss.client.lookup;
 
 import org.apache.fluss.annotation.Internal;
-import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 
@@ -94,19 +93,6 @@ public abstract class AbstractLookupQuery<T> {
 
     public void setNextRetryTimeMs(long nextRetryTimeMs) {
         this.nextRetryTimeMs = nextRetryTimeMs;
-    }
-
-    boolean isRetired(MetadataUpdater metadata) {
-        return false;
-    }
-
-    int leaderFor(MetadataUpdater metadata) {
-        return metadata.leaderFor(tablePath, tableBucket);
-    }
-
-    /** Returns true if this query handled the error instead of catalog route invalidation. */
-    boolean handleRoutingError(MetadataUpdater metadata, Exception error) {
-        return false;
     }
 
     public abstract LookupType lookupType();

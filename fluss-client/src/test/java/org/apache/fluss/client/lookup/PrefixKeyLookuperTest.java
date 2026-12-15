@@ -120,7 +120,7 @@ class PrefixKeyLookuperTest {
                 };
         updater.updateCluster(cluster());
         LookupClient client = new LookupClient(new Configuration(), updater);
-        SecondaryIndexLookup indexLookup = new SecondaryIndexLookup(new Configuration(), client);
+        SecondaryIndexLookup indexLookup = new SecondaryIndexLookup(new Configuration());
         try {
             Lookup lookup =
                     new TableLookup(
@@ -151,7 +151,8 @@ class PrefixKeyLookuperTest {
                         .isInstanceOf(IllegalArgumentException.class);
             }
         } finally {
-            client.close(indexLookup.drain(Duration.ofSeconds(5)));
+            client.close(Duration.ofSeconds(5));
+            indexLookup.close(Duration.ofSeconds(5));
         }
     }
 

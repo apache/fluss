@@ -168,27 +168,10 @@ public class LookupClient {
             byte[] keyBytes,
             int bucketCount,
             int maxCandidates) {
-        return prefixLookup(
-                new PrefixLookupQuery(
-                        tablePath, tableBucket, keyBytes, bucketCount, maxCandidates));
-    }
-
-    CompletableFuture<List<byte[]>> prefixLookup(PrefixLookupQuery prefixLookup) {
+        PrefixLookupQuery prefixLookup =
+                new PrefixLookupQuery(tablePath, tableBucket, keyBytes, bucketCount, maxCandidates);
         lookupQueue.appendLookup(prefixLookup);
         return prefixLookup.future();
-    }
-
-    void beginDraining() {
-        lookupSender.beginDraining();
-    }
-
-    boolean isDraining() {
-        return lookupSender.isDraining();
-    }
-
-    boolean canAwaitClose(boolean hasPendingLookups) {
-        return !lookupQueue.isDrainingThread()
-                && !(hasPendingLookups && lookupSender.isHandlingResponse());
     }
 
     public void close(Duration timeout) {

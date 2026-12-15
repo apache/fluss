@@ -40,8 +40,6 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 
-import static org.apache.fluss.utils.Preconditions.checkNotNull;
-
 /**
  * An immutable representation of a subset of the server nodes, tables, and buckets and schemas in
  * the fluss cluster.
@@ -226,6 +224,16 @@ public final class Cluster {
                 newBucketCountByTableOrPartition.put(entry.getKey(), entry.getValue());
             }
         }
+        Map<Long, List<BucketLocation>> indexRoutes = availableIndexLocationsById;
+        if (!indexRoutes.isEmpty()) {
+            indexRoutes = new HashMap<>(indexRoutes);
+            for (IndexMetadata index : indexMetadataById.values()) {
+                if (physicalTablesToInvalid.contains(
+                        PhysicalTablePath.of(index.getMainTablePath()))) {
+                    indexRoutes.remove(index.getIndexTableId());
+                }
+            }
+        }
         return new Cluster(
                 new HashMap<>(aliveTabletServersById),
                 coordinatorServer,
@@ -235,7 +243,7 @@ public final class Cluster {
                 newBucketCountByTableOrPartition,
                 new HashMap<>(bucketCountEpochByTableId),
                 indexMetadataById,
-                availableIndexLocationsById);
+                indexRoutes);
     }
 
     /** Invalidates bucket metadata and partition ID mappings for the given physical table paths. */
@@ -255,58 +263,7 @@ public final class Cluster {
                 new HashMap<>(cluster.bucketCountByTableOrPartition),
                 new HashMap<>(bucketCountEpochByTableId),
                 indexMetadataById,
-                availableIndexLocationsById);
-    }
-
-    /** Discards only the routes, retaining the index generation and bucket count. */
-    public Cluster invalidateIndexRoutes(long indexTableId) {
-        if (!availableIndexLocationsById.containsKey(indexTableId)) {
-            return this;
-        }
-        Map<Long, List<BucketLocation>> routes = new HashMap<>(availableIndexLocationsById);
-        routes.remove(indexTableId);
-        return withIndexes(indexMetadataById, routes);
-    }
-
-    /** Removes the identity and routes of the given physical index table. */
-    public Cluster removeIndexMetadata(long indexTableId) {
-        if (!indexMetadataById.containsKey(indexTableId)) {
-            return invalidateIndexRoutes(indexTableId);
-        }
-        Map<Long, IndexMetadata> indexes = new HashMap<>(indexMetadataById);
-        Map<Long, List<BucketLocation>> routes = new HashMap<>(availableIndexLocationsById);
-        indexes.remove(indexTableId);
-        routes.remove(indexTableId);
-        return withIndexes(indexes, routes);
-    }
-
-    /** Removes all index identities and routes for the given main table path. */
-    public Cluster removeIndexMetadata(TablePath mainTablePath) {
-        checkNotNull(mainTablePath, "mainTablePath must not be null");
-        if (indexMetadataById.isEmpty()) {
-            return this;
-        }
-        Map<Long, IndexMetadata> indexes = new HashMap<>(indexMetadataById);
-        if (!indexes.values().removeIf(index -> index.getMainTablePath().equals(mainTablePath))) {
-            return this;
-        }
-        Map<Long, List<BucketLocation>> routes = new HashMap<>(availableIndexLocationsById);
-        routes.keySet().retainAll(indexes.keySet());
-        return withIndexes(indexes, routes);
-    }
-
-    private Cluster withIndexes(
-            Map<Long, IndexMetadata> indexes, Map<Long, List<BucketLocation>> routes) {
-        return new Cluster(
-                new HashMap<>(aliveTabletServersById),
-                coordinatorServer,
-                availableLocationsByPath,
-                new HashMap<>(tableIdByPath),
-                new HashMap<>(partitionsIdByPath),
-                new HashMap<>(bucketCountByTableOrPartition),
-                new HashMap<>(bucketCountEpochByTableId),
-                indexes,
-                routes);
+                cluster.availableIndexLocationsById);
     }
 
     /** Finds an index by physical ID. */

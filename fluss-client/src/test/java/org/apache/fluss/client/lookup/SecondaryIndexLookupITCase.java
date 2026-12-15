@@ -52,6 +52,7 @@ import org.junit.jupiter.api.extension.RegisterExtension;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.concurrent.TimeUnit;
 
 import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
 import static org.apache.fluss.server.testutils.RpcMessageTestUtils.createPartition;
@@ -147,7 +148,7 @@ class SecondaryIndexLookupITCase {
     }
 
     private void assertRetired(Lookuper reader) {
-        assertThatThrownBy(() -> reader.lookup(key).get())
+        assertThatThrownBy(() -> reader.lookup(key).get(5, TimeUnit.SECONDS))
                 .hasCauseInstanceOf(TableNotExistException.class)
                 .hasMessageContaining("Replan");
     }

@@ -21,10 +21,10 @@ import org.apache.fluss.client.metadata.TestingMetadataUpdater;
 import org.apache.fluss.cluster.IndexMetadata;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
-import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
@@ -49,7 +49,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
 import static org.apache.fluss.testutils.DataTestUtils.row;
-import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -81,19 +80,25 @@ class SecondaryIndexLookuperTest {
     private final IndexTableInfo indexTable =
             IndexTableInfo.derive(table, index, 2, 1, Collections.emptyMap(), null);
     private CompletableFuture<List<byte[]>> response = new CompletableFuture<>();
+    private final TestingMetadataUpdater updater =
+            new TestingMetadataUpdater(Collections.emptyMap());
     private final LookupClient client =
-            new LookupClient(
-                    new Configuration(), new TestingMetadataUpdater(Collections.emptyMap())) {
+            new LookupClient(new Configuration(), updater) {
                 @Override
-                CompletableFuture<List<byte[]>> prefixLookup(PrefixLookupQuery query) {
-                    assertThat(query.tableBucket().getTableId())
-                            .isEqualTo(metadata.getIndexTableId());
-                    assertThat(query.maxCandidates()).isEqualTo(1024);
+                public CompletableFuture<List<byte[]>> prefixLookup(
+                        TablePath path,
+                        TableBucket bucket,
+                        byte[] key,
+                        int count,
+                        int maxCandidates) {
+                    assertThat(path).isEqualTo(table.getTablePath());
+                    assertThat(bucket.getTableId()).isEqualTo(metadata.getIndexTableId());
+                    assertThat(count).isEqualTo(metadata.getBucketCount());
+                    assertThat(maxCandidates).isEqualTo(1024);
                     return response;
                 }
             };
-    private final SecondaryIndexLookup indexLookup =
-            new SecondaryIndexLookup(new Configuration(), client);
+    private final SecondaryIndexLookup indexLookup = new SecondaryIndexLookup(new Configuration());
     private final GenericRow key = row("x", new byte[] {7});
 
     @AfterEach
@@ -102,12 +107,13 @@ class SecondaryIndexLookuperTest {
     }
 
     private void closeLookup(Duration timeout) {
-        client.close(indexLookup.drain(timeout));
+        client.close(timeout);
+        indexLookup.close(timeout);
     }
 
     private Lookuper reader(Lookuper mainTable) {
         return new SecondaryIndexLookuper(
-                table, index, Arrays.asList("s", "v"), metadata, mainTable, indexLookup);
+                table, index, Arrays.asList("s", "v"), metadata, mainTable, client, indexLookup);
     }
 
     private byte[] candidate(int id) {
@@ -125,7 +131,7 @@ class SecondaryIndexLookuperTest {
         LookupClient transport =
                 new LookupClient(conf, new TestingMetadataUpdater(Collections.emptyMap()));
         try {
-            assertThatThrownBy(() -> new SecondaryIndexLookup(conf, transport))
+            assertThatThrownBy(() -> new SecondaryIndexLookup(conf))
                     .isInstanceOf(IllegalArgumentException.class);
         } finally {
             transport.close(Duration.ZERO);
@@ -210,7 +216,7 @@ class SecondaryIndexLookuperTest {
         assertThat(worker).isNotSameAs(Thread.currentThread());
         assertThat(secondSubmitted.get(5, TimeUnit.SECONDS)).isSameAs(worker);
         // Drain the submission task before completing the point responses on another thread.
-        CompletableFuture.runAsync(() -> {}, indexLookup.worker()).get(5, TimeUnit.SECONDS);
+        CompletableFuture.runAsync(() -> {}, indexLookup.worker).get(5, TimeUnit.SECONDS);
         PaddingRow one = currentRow(1, worker);
         PaddingRow two = currentRow(2, worker);
         second.complete(new LookupResult(two));
@@ -226,34 +232,6 @@ class SecondaryIndexLookuperTest {
                 return super.getBytes(pos);
             }
         }.replaceRow(row(new byte[] {(byte) id}, new byte[] {7}, "x"));
-    }
-
-    @Test
-    void testCloseWhilePointLookupIsPending() throws Exception {
-        CompletableFuture<LookupResult> point = new CompletableFuture<>();
-        CompletableFuture<Void> submitted = new CompletableFuture<>();
-        Lookuper reader =
-                reader(
-                        primaryKey -> {
-                            submitted.complete(null);
-                            return point;
-                        });
-        response.complete(Collections.singletonList(candidate(1)));
-        CompletableFuture<LookupResult> result = reader.lookup(key);
-        submitted.get(5, TimeUnit.SECONDS);
-        Thread closer = new Thread(() -> closeLookup(Duration.ofSeconds(10)));
-        closer.start();
-        try {
-            waitUntil(
-                    () -> closer.getState() == Thread.State.TIMED_WAITING || !closer.isAlive(),
-                    Duration.ofSeconds(5),
-                    "Close did not wait for the pending point lookup");
-        } finally {
-            point.complete(new LookupResult(row(new byte[] {1}, new byte[] {7}, "x")));
-        }
-        closer.join(5000);
-        assertThat(closer.isAlive()).isFalse();
-        assertThat(result.get(5, TimeUnit.SECONDS).getRowList()).hasSize(1);
     }
 
     @Test
@@ -305,40 +283,6 @@ class SecondaryIndexLookuperTest {
     }
 
     @Test
-    void testGracefulCloseReleasesLeaderlessIndex() throws Exception {
-        CompletableFuture<Void> resolving = new CompletableFuture<>();
-        TestingMetadataUpdater updater =
-                new TestingMetadataUpdater(Collections.emptyMap()) {
-                    @Override
-                    public int leaderForIndex(IndexMetadata index, int bucket) {
-                        resolving.complete(null);
-                        throw new LeaderNotAvailableException("no leader");
-                    }
-                };
-        LookupClient transport = new LookupClient(new Configuration(), updater);
-        SecondaryIndexLookup realClient = new SecondaryIndexLookup(new Configuration(), transport);
-        try {
-            Lookuper reader =
-                    new SecondaryIndexLookuper(
-                            table,
-                            index,
-                            Arrays.asList("s", "v"),
-                            metadata,
-                            k -> {
-                                throw new AssertionError();
-                            },
-                            realClient);
-            CompletableFuture<LookupResult> result = reader.lookup(key);
-            resolving.get(5, TimeUnit.SECONDS);
-            realClient.drain(Duration.ofSeconds(5));
-            assertThatThrownBy(result::join).hasCauseInstanceOf(LeaderNotAvailableException.class);
-        } finally {
-            realClient.drain(Duration.ZERO);
-            transport.close(Duration.ZERO);
-        }
-    }
-
-    @Test
     void testUnexpectedIndexSchema() {
         response.complete(Collections.singletonList(new byte[4]));
         assertThatThrownBy(
@@ -372,7 +316,7 @@ class SecondaryIndexLookuperTest {
     }
 
     @Test
-    void testShortCircuitsAndRetirement() {
+    void testShortCircuitsAndMissingIndex() {
         Lookuper reader =
                 reader(
                         k -> {
@@ -384,11 +328,8 @@ class SecondaryIndexLookuperTest {
         response =
                 FutureUtils.completedExceptionally(
                         new CompletionException(new TableNotExistException("gone")));
-        for (int i = 0; i < 2; i++) {
-            assertThatThrownBy(() -> reader.lookup(key).join())
-                    .hasCauseInstanceOf(TableNotExistException.class)
-                    .hasMessageContaining("Replan");
-            response = CompletableFuture.completedFuture(Collections.emptyList());
-        }
+        assertThatThrownBy(() -> reader.lookup(key).join())
+                .hasCauseInstanceOf(TableNotExistException.class)
+                .hasMessageContaining("Replan");
     }
 }

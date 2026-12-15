@@ -207,7 +207,13 @@ public class TableLookup implements Lookup {
                                 false,
                                 false);
                 return new SecondaryIndexLookuper(
-                        tableInfo, index, lookupColumnNames, metadata, pointLookup, execution);
+                        tableInfo,
+                        index,
+                        lookupColumnNames,
+                        metadata,
+                        pointLookup,
+                        lookupClient,
+                        execution);
             }
             if (prefixKeys == null) {
                 prefixKeys =

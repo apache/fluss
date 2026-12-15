@@ -29,7 +29,6 @@ import org.apache.fluss.exception.InvalidMetadataException;
 import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.RetriableException;
-import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePartition;
@@ -62,7 +61,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Semaphore;
 import java.util.stream.Collectors;
 
@@ -78,8 +76,6 @@ class LookupSender implements Runnable {
     private static final Logger LOG = LoggerFactory.getLogger(LookupSender.class);
 
     private volatile boolean running;
-    private volatile boolean draining;
-    private final ThreadLocal<Boolean> handlingResponse = new ThreadLocal<>();
 
     /** true when the caller wants to ignore all unsent/inflight messages and force close. */
     private volatile boolean forceClose;
@@ -107,9 +103,6 @@ class LookupSender implements Runnable {
      * sender thread.
      */
     private final Map<TableBucket, LeaderlessBucket> leaderlessBuckets = new HashMap<>();
-
-    private final ConcurrentLinkedQueue<Runnable> pendingRetirements =
-            new ConcurrentLinkedQueue<>();
 
     LookupSender(
             MetadataUpdater metadataUpdater,
@@ -172,10 +165,6 @@ class LookupSender implements Runnable {
      */
     @VisibleForTesting
     void runOnce(boolean drainAll) throws Exception {
-        Runnable retirement;
-        while ((retirement = pendingRetirements.poll()) != null) {
-            retirement.run();
-        }
         if (drainAll) {
             List<AbstractLookupQuery<?>> lookups = lookupQueue.drainAll();
             for (LeaderlessBucket leaderlessBucket : leaderlessBuckets.values()) {
@@ -186,7 +175,7 @@ class LookupSender implements Runnable {
         } else {
             // Before draining, so that the released lookups can be drained in this pass.
             releaseLookupsWaitingForLeader();
-            sendLookups(lookupQueue.drain(), draining);
+            sendLookups(lookupQueue.drain(), false);
         }
     }
 
@@ -231,13 +220,10 @@ class LookupSender implements Runnable {
                 lookupsByBucket.entrySet()) {
             TableBucket tb = entry.getKey();
             List<AbstractLookupQuery<?>> bucketLookups = entry.getValue();
-            AbstractLookupQuery<?> first = bucketLookups.get(0);
             LeaderlessBucket leaderlessBucket = leaderlessBuckets.get(tb);
-            if (!closing
-                    && leaderlessBucket != null
+            if (leaderlessBucket != null
                     && clock.milliseconds() < leaderlessBucket.nextLeaderLookupTimeMs
-                    && metadataUpdater.getCluster().leaderFor(tb) == null
-                    && !first.isRetired(metadataUpdater)) {
+                    && metadataUpdater.getCluster().leaderFor(tb) == null) {
                 // Lookups that arrive while the bucket backs off wait for it as well, instead of
                 // blocking the sender thread on another metadata request.
                 leaderlessBucket.waitingLookups.addAll(bucketLookups);
@@ -251,7 +237,7 @@ class LookupSender implements Runnable {
                     // TODO Metadata requests are being sent too frequently here. consider first
                     // collecting the tables that need to be updated and then sending them together
                     // in one request.
-                    leader = first.leaderFor(metadataUpdater);
+                    leader = metadataUpdater.leaderFor(bucketLookups.get(0).tablePath(), tb);
                 } catch (Exception e) {
                     leader = null;
                     leaderLookupError = e;
@@ -261,11 +247,7 @@ class LookupSender implements Runnable {
                 leader = metadataUpdater.getCluster().leaderFor(tb);
             }
             if (leader == null) {
-                if (leaderLookupError instanceof TableNotExistException
-                        && first.handleRoutingError(metadataUpdater, leaderLookupError)) {
-                    failLookups(bucketLookups, leaderLookupError);
-                    failWaitingLookups(tb.getTableId(), leaderLookupError);
-                } else if (leaderLookupError instanceof PartitionNotExistException) {
+                if (leaderLookupError instanceof PartitionNotExistException) {
                     // Metadata refresh confirmed that the queued lookups carry a deleted partition
                     // id. Complete them instead of repeatedly enqueueing the stale TableBucket; a
                     // primary key lookuper can then reroute by partition name.
@@ -322,36 +304,20 @@ class LookupSender implements Runnable {
         while (iterator.hasNext()) {
             Map.Entry<TableBucket, LeaderlessBucket> entry = iterator.next();
             LeaderlessBucket leaderlessBucket = entry.getValue();
-            AbstractLookupQuery<?> waiting = leaderlessBucket.waitingLookups.peek();
-            boolean readyToRelease =
-                    draining
-                            || cluster.leaderFor(entry.getKey()) != null
-                            || (waiting != null && waiting.isRetired(metadataUpdater));
-            if (readyToRelease || nowMs >= leaderlessBucket.nextLeaderLookupTimeMs) {
+            boolean leaderCached = cluster.leaderFor(entry.getKey()) != null;
+            if (leaderCached || nowMs >= leaderlessBucket.nextLeaderLookupTimeMs) {
                 if (!reEnqueueWaitingLookups(leaderlessBucket)) {
                     // The queue got closed. The sender closes next and sends what's left.
                     return;
                 }
             }
-            if (readyToRelease) {
+            if (leaderCached) {
                 iterator.remove();
             }
         }
     }
 
-    private void failWaitingLookups(long tableId, Exception error) {
-        Iterator<Map.Entry<TableBucket, LeaderlessBucket>> iterator =
-                leaderlessBuckets.entrySet().iterator();
-        while (iterator.hasNext()) {
-            Map.Entry<TableBucket, LeaderlessBucket> entry = iterator.next();
-            if (entry.getKey().getTableId() == tableId) {
-                iterator.remove();
-                failLookups(entry.getValue().waitingLookups, error);
-            }
-        }
-    }
-
-    private static void failLookups(Iterable<AbstractLookupQuery<?>> lookups, Exception exception) {
+    private static void failLookups(List<AbstractLookupQuery<?>> lookups, Exception exception) {
         for (AbstractLookupQuery<?> lookup : lookups) {
             lookup.future().completeExceptionally(exception);
         }
@@ -577,24 +543,20 @@ class LookupSender implements Runnable {
         gateway.lookup(lookupRequest)
                 .thenAccept(
                         lookupResponse -> {
-                            handlingResponse.set(true);
                             try {
                                 handleLookupResponse(
                                         tableId, destination, lookupResponse, lookupsByBatchKey);
                             } finally {
-                                handlingResponse.remove();
                                 maxInFlightReuqestsSemaphore.release();
                             }
                         })
                 .exceptionally(
                         e -> {
-                            handlingResponse.set(true);
                             try {
                                 handleLookupRequestException(
                                         e, destination, lookupsByBatchKey.values());
                                 return null;
                             } finally {
-                                handlingResponse.remove();
                                 maxInFlightReuqestsSemaphore.release();
                             }
                         });
@@ -615,7 +577,6 @@ class LookupSender implements Runnable {
         gateway.prefixLookup(prefixLookupRequest)
                 .thenAccept(
                         prefixLookupResponse -> {
-                            handlingResponse.set(true);
                             try {
                                 handlePrefixLookupResponse(
                                         tableId,
@@ -623,18 +584,15 @@ class LookupSender implements Runnable {
                                         prefixLookupResponse,
                                         lookupsByBucket);
                             } finally {
-                                handlingResponse.remove();
                                 maxInFlightReuqestsSemaphore.release();
                             }
                         })
                 .exceptionally(
                         e -> {
-                            handlingResponse.set(true);
                             try {
                                 handlePrefixLookupException(e, destination, lookupsByBucket);
                                 return null;
                             } finally {
-                                handlingResponse.remove();
                                 maxInFlightReuqestsSemaphore.release();
                             }
                         });
@@ -782,12 +740,7 @@ class LookupSender implements Runnable {
             List<? extends AbstractLookupQuery<?>> lookups,
             String lookupType) {
         ApiException exception = error.exception();
-        if (lookups.get(0).handleRoutingError(metadataUpdater, exception)) {
-            if (exception instanceof TableNotExistException) {
-                long tableId = tableBucket.getTableId();
-                pendingRetirements.add(() -> failWaitingLookups(tableId, exception));
-            }
-        } else if (exception instanceof InvalidMetadataException
+        if (exception instanceof InvalidMetadataException
                 || exception instanceof InvalidBucketRoutingException) {
             LOG.debug(
                     "Metadata or bucket routing error in {} request for bucket {}. Going to "
@@ -853,19 +806,6 @@ class LookupSender implements Runnable {
                     failed,
                     error.formatErrMsg());
         }
-    }
-
-    // Stop indefinite leader backoff while keeping the queue open for accepted second hops.
-    void beginDraining() {
-        draining = true;
-    }
-
-    boolean isDraining() {
-        return draining;
-    }
-
-    boolean isHandlingResponse() {
-        return handlingResponse.get() != null;
     }
 
     void forceClose() {
