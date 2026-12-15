@@ -2144,8 +2144,9 @@ public class ServerRpcMessageUtils {
             long tableId,
             @Nullable Long partitionId,
             Map<Integer, Optional<BucketSnapshot>> latestSnapshots,
-            int numBuckets) {
-        List<PbKvSnapshot> pbSnapshots = makePbKvSnapshots(latestSnapshots, numBuckets);
+            int numBuckets,
+            boolean sync) {
+        List<PbKvSnapshot> pbSnapshots = makePbKvSnapshots(latestSnapshots, numBuckets, sync);
         GetLatestKvSnapshotsResponse response =
                 new GetLatestKvSnapshotsResponse()
                         .setTableId(tableId)
@@ -2157,7 +2158,7 @@ public class ServerRpcMessageUtils {
     }
 
     private static List<PbKvSnapshot> makePbKvSnapshots(
-            Map<Integer, Optional<BucketSnapshot>> snapshots, int numBuckets) {
+            Map<Integer, Optional<BucketSnapshot>> snapshots, int numBuckets, boolean sync) {
         List<PbKvSnapshot> result = new ArrayList<>();
         for (int bucket = 0; bucket < numBuckets; bucket++) {
             Optional<BucketSnapshot> snapshot = snapshots.get(bucket);
@@ -2166,6 +2167,8 @@ public class ServerRpcMessageUtils {
                 pbKvSnapshot
                         .setSnapshotId(snapshot.get().getSnapshotId())
                         .setLogOffset(snapshot.get().getLogOffset());
+            } else if (sync) {
+                pbKvSnapshot.setLogOffset(0L);
             }
             result.add(pbKvSnapshot);
         }

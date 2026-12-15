@@ -260,8 +260,14 @@ class KvSnapshotConcurrencyTest {
             target =
                     new KvTabletSnapshotTarget(
                             log.getTableBucket(),
-                            (snapshot, coordinatorEpoch, leaderEpoch, recoverySnapshotId) ->
-                                    committed.complete(snapshot),
+                            (snapshot,
+                                    coordinatorEpoch,
+                                    leaderEpoch,
+                                    recoverySnapshotId,
+                                    syncOffset) -> {
+                                committed.complete(snapshot);
+                                return snapshot.getLogOffset();
+                            },
                             null,
                             incremental,
                             remotePath,
@@ -271,6 +277,7 @@ class KvSnapshotConcurrencyTest {
                             new TestingSequenceIDCounter(new AtomicLong(1)),
                             tablet::getTabletState,
                             ignored -> {},
+                            () -> -1L,
                             1,
                             () -> 1,
                             0,

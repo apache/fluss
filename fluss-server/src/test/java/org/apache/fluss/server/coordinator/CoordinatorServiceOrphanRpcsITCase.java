@@ -38,6 +38,8 @@ import org.apache.fluss.server.kv.snapshot.SharedKvFileRegistry;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.server.testutils.RpcMessageTestUtils;
 import org.apache.fluss.server.zk.ZooKeeperClient;
+import org.apache.fluss.server.zk.ZooKeeperClient.VersionedData;
+import org.apache.fluss.server.zk.data.RecoverySnapshot;
 import org.apache.fluss.server.zk.data.RemoteLogManifestHandle;
 import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
@@ -235,7 +237,8 @@ class CoordinatorServiceOrphanRpcsITCase {
     private static class NoOpSnapshotHandleStore implements CompletedSnapshotHandleStore {
 
         @Override
-        public Optional<CompletedSnapshotHandle> getRecoverySnapshot(TableBucket bucket) {
+        public Optional<VersionedData<RecoverySnapshot>> getRecoverySnapshotSelection(
+                TableBucket bucket) {
             return Optional.empty();
         }
 
@@ -246,6 +249,17 @@ class CoordinatorServiceOrphanRpcsITCase {
                 CompletedSnapshotHandle completedSnapshotHandle) {}
 
         @Override
+        public int commitSyncSnapshot(
+                TableBucket bucket,
+                CompletedSnapshotHandle handle,
+                Long syncId,
+                Long previousId,
+                int leaderEpoch)
+                throws Exception {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
         public void updateRecoverySnapshot(
                 TableBucket bucket,
                 long snapshotId,
@@ -254,6 +268,9 @@ class CoordinatorServiceOrphanRpcsITCase {
 
         @Override
         public void remove(TableBucket tableBucket, long snapshotId) {}
+
+        @Override
+        public void remove(TableBucket tableBucket, long snapshotId, int selectionVersion) {}
 
         @Override
         public Optional<CompletedSnapshotHandle> get(TableBucket tableBucket, long snapshotId) {

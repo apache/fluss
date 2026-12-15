@@ -66,6 +66,7 @@ import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
 import org.apache.fluss.server.zk.data.RebalanceTask;
+import org.apache.fluss.server.zk.data.RecoverySnapshot;
 import org.apache.fluss.server.zk.data.ServerTags;
 import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.server.zk.data.TableRegistration;
@@ -1198,9 +1199,9 @@ class ZooKeeperClientTest {
                                 zookeeperClient.getCuratorClient(), (message, error) -> {}),
                         configuration) {
                     @Override
-                    public Optional<VersionedData<Long>> getRecoverySnapshotSelection(
+                    public Optional<VersionedData<RecoverySnapshot>> getRecoverySnapshotSelection(
                             TableBucket requested) throws Exception {
-                        Optional<VersionedData<Long>> captured =
+                        Optional<VersionedData<RecoverySnapshot>> captured =
                                 super.getRecoverySnapshotSelection(requested);
                         zookeeperClient.updateRecoverySnapshot(bucket, 6L, 5L, 0);
                         return captured;
@@ -1230,7 +1231,7 @@ class ZooKeeperClientTest {
                                 zookeeperClient.getCuratorClient(), (message, error) -> {}),
                         configuration) {
                     @Override
-                    public Optional<VersionedData<Long>> getRecoverySnapshotSelection(
+                    public Optional<VersionedData<RecoverySnapshot>> getRecoverySnapshotSelection(
                             TableBucket requested) throws Exception {
                         if (requested.equals(bucket)) {
                             zookeeperClient.updateLeaderAndIsr(

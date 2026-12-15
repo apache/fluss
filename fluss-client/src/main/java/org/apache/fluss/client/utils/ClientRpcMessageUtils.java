@@ -359,11 +359,12 @@ public class ClientRpcMessageUtils {
             snapshotIds.put(bucketId, snapshotId);
             Long logOffset = pbKvSnapshot.hasLogOffset() ? pbKvSnapshot.getLogOffset() : null;
             logOffsets.put(bucketId, logOffset);
-            boolean bothNull = snapshotId == null && logOffset == null;
-            boolean bothNotNull = snapshotId != null && logOffset != null;
             checkState(
-                    bothNull || bothNotNull,
-                    "snapshotId and logOffset should be both null or not null");
+                    snapshotId == null ? logOffset == null || logOffset == 0L : logOffset != null,
+                    "Invalid snapshot ID %s and log offset %s for bucket %s",
+                    snapshotId,
+                    logOffset,
+                    bucketId);
         }
         return new KvSnapshots(tableId, partitionId, snapshotIds, logOffsets);
     }

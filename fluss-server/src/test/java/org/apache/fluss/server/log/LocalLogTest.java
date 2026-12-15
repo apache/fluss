@@ -606,6 +606,18 @@ final class LocalLogTest extends LogTestBase {
         try (LogRecordReadContext readContext =
                 LogRecordReadContext.createArrowReadContext(
                         DATA1_ROW_TYPE, DEFAULT_SCHEMA_ID, TEST_SCHEMA_GETTER)) {
+            FetchDataInfo bounded =
+                    localLog.read(
+                            0,
+                            Integer.MAX_VALUE,
+                            false,
+                            localLog.convertToOffsetMetadataOrThrow(3L),
+                            null,
+                            new FilterContext(
+                                    filter, readContext, DEFAULT_SCHEMA_ID, TEST_SCHEMA_GETTER));
+            assertThat(bounded.getRecords().sizeInBytes()).isZero();
+            assertThat(bounded.getFilteredEndOffset()).isEqualTo(3L);
+
             FetchDataInfo result =
                     localLog.read(
                             0,

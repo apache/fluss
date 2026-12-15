@@ -35,6 +35,7 @@ import org.apache.fluss.rpc.messages.AuthenticateRequest;
 import org.apache.fluss.rpc.messages.AuthenticateResponse;
 import org.apache.fluss.rpc.messages.CreateTableRequest;
 import org.apache.fluss.rpc.messages.FetchLogRequest;
+import org.apache.fluss.rpc.messages.GetLatestKvSnapshotsRequest;
 import org.apache.fluss.rpc.messages.PrefixLookupRequest;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
 import org.apache.fluss.rpc.messages.PutKvRequest;
@@ -468,6 +469,16 @@ final class ServerConnection {
                             + " negotiated version "
                             + version
                             + '.');
+        }
+
+        if ((apiKey == ApiKeys.FETCH_LOG
+                        && version < 2
+                        && ((FetchLogRequest) rawRequest).hasReadMode())
+                || (apiKey == ApiKeys.GET_LATEST_KV_SNAPSHOTS
+                        && version < 1
+                        && ((GetLatestKvSnapshotsRequest) rawRequest).hasReadMode())) {
+            throw new UnsupportedVersionException(
+                    apiKey + " version " + version + " does not support read mode on " + node);
         }
 
         if (apiKey == ApiKeys.PREFIX_LOOKUP

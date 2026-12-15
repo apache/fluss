@@ -784,11 +784,15 @@ public final class ZkData {
 
         /** Encodes the selected snapshot ID in the persistent version 1 format. */
         public static byte[] encode(long snapshotId) {
-            return JsonSerdeUtils.writeValueAsBytes(snapshotId, RecoverySnapshotJsonSerde.INSTANCE);
+            return encode(new RecoverySnapshot(snapshotId, null));
+        }
+
+        public static byte[] encode(RecoverySnapshot selection) {
+            return JsonSerdeUtils.writeValueAsBytes(selection, RecoverySnapshotJsonSerde.INSTANCE);
         }
 
         /** Decodes the selected snapshot ID from a supported record. */
-        public static long decode(byte[] bytes) {
+        public static RecoverySnapshot decode(byte[] bytes) {
             return JsonSerdeUtils.readValue(bytes, RecoverySnapshotJsonSerde.INSTANCE);
         }
     }

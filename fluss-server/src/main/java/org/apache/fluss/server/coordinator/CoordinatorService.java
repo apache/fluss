@@ -1730,6 +1730,9 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
                         request.getBucketLeaderEpoch(),
                         request.hasPreviousRecoverySnapshotId()
                                 ? request.getPreviousRecoverySnapshotId()
+                                : null,
+                        request.hasSyncIndexAckedOffset()
+                                ? request.getSyncIndexAckedOffset()
                                 : null);
         eventManagerSupplier.get().put(new CommitKvSnapshotEvent(commitKvSnapshotData, response));
         return response;

@@ -126,6 +126,19 @@ public final class DelayedOperationManager<T extends DelayedOperation> {
         return false;
     }
 
+    /** Checks watched operations on the existing timer executor, outside the caller's locks. */
+    public void checkAndCompleteAsync(Object key) {
+        if (watcherList(key).watchersByKey.containsKey(key)) {
+            timeoutTimer.add(
+                    new TimerTask(0) {
+                        @Override
+                        public void run() {
+                            checkAndComplete(key);
+                        }
+                    });
+        }
+    }
+
     /**
      * Check if some delayed operations can be completed with the given watch key, and if yes
      * complete them.
