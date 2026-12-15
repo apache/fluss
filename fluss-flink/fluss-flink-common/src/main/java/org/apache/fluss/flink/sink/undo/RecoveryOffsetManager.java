@@ -554,6 +554,14 @@ public class RecoveryOffsetManager {
             LOG.warn("Failed to refresh idle offsets for {} partition {}", tablePath, partition, e);
             return;
         }
+        // Name-based routing may still resolve a dropped partition after its name is reused.
+        if (!result.matches(tableId, partition == null ? null : partition.getPartitionId())) {
+            LOG.warn(
+                    "Skipping idle offset refresh for {} partition {} because its identity changed",
+                    tablePath,
+                    partition);
+            return;
+        }
         boolean loggedFailure = false;
         for (TableBucket bucket : idle.values()) {
             if (Thread.currentThread().isInterrupted()) {

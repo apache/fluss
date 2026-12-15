@@ -1101,7 +1101,7 @@ public class FlussAdmin implements Admin {
             resultMap.put(bucket, new CompletableFuture<>());
         }
         sendListOffsetsRequest(metadataUpdater, requestMap, resultMap);
-        return new ListOffsetsResult(resultMap);
+        return new ListOffsetsResult(tableInfo.getTableId(), partitionId, resultMap);
     }
 
     @Override

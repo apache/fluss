@@ -17,9 +17,13 @@
 
 package org.apache.fluss.client.admin;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 
+import javax.annotation.Nullable;
+
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.stream.Collectors;
 
@@ -30,10 +34,32 @@ import java.util.stream.Collectors;
  */
 @PublicEvolving
 public class ListOffsetsResult {
+    @Nullable private final Long tableId;
+    @Nullable private final Long partitionId;
     private final Map<Integer, CompletableFuture<Long>> futures;
 
     public ListOffsetsResult(Map<Integer, CompletableFuture<Long>> futures) {
+        this(null, null, futures);
+    }
+
+    @Internal
+    public ListOffsetsResult(
+            @Nullable Long tableId,
+            @Nullable Long partitionId,
+            Map<Integer, CompletableFuture<Long>> futures) {
+        this.tableId = tableId;
+        this.partitionId = partitionId;
         this.futures = futures;
+    }
+
+    /**
+     * Whether the request used these physical IDs when resolving the table and partition by name.
+     */
+    @Internal
+    public boolean matches(long expectedTableId, @Nullable Long expectedPartitionId) {
+        return tableId != null
+                && tableId == expectedTableId
+                && Objects.equals(partitionId, expectedPartitionId);
     }
 
     public CompletableFuture<Long> bucketResult(int bucket) {

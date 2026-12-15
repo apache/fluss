@@ -161,6 +161,27 @@ public class RecoveryOffsetManagerTest {
     }
 
     @Test
+    void testIdleRefreshRejectsStalePartitionRouting() throws Exception {
+        RecoveryTestAdmin admin = new RecoveryTestAdmin(new HashMap<>());
+        RecoveryOffsetManager manager = createManager(admin, 0, 1, createTableInfo(1, true));
+        admin.setPartitions(Collections.singletonList(createPartitionInfo(2L, "p")));
+        admin.currentOffsets.put(new TableBucket(TABLE_ID, 1L, 0), 1000L);
+        TableBucket recreated = new TableBucket(TABLE_ID, 2L, 0);
+        admin.currentOffsets.put(recreated, 7L);
+        Map<TableBucket, Long> local = new HashMap<>();
+
+        // Partition enumeration sees the new ID before the name-based route catches up.
+        admin.routedPartitionId = 1L;
+        manager.refreshIdleOffsets(local, local::put);
+        manager.refreshIdleOffsets(local, local::put);
+        assertThat(local).isEmpty();
+
+        admin.routedPartitionId = null;
+        manager.refreshIdleOffsets(local, local::put);
+        assertThat(local).containsOnlyKeys(recreated).containsEntry(recreated, 7L);
+    }
+
+    @Test
     void testIdleRefreshRediscoversPartitionsAndUsesPhysicalBucketCounts() throws Exception {
         RecoveryTestAdmin admin = new RecoveryTestAdmin(new HashMap<>());
         RecoveryOffsetManager manager = createManager(admin, 1, 2, createTableInfo(4, true));
@@ -1013,6 +1034,7 @@ public class RecoveryOffsetManagerTest {
         private final Map<TableBucket, Long> currentOffsets;
         private final List<TableBucket> queries = new ArrayList<>();
         private int listOffsetsCalls;
+        private Long routedPartitionId;
         private List<PartitionInfo> partitions = new ArrayList<>();
 
         // For simulating registration behavior
@@ -1083,7 +1105,8 @@ public class RecoveryOffsetManagerTest {
             if (listOffsetsFailure != null) {
                 return createFailedListOffsetsResult(buckets, listOffsetsFailure);
             }
-            Long partitionId = findPartitionId(partitionName);
+            Long partitionId =
+                    routedPartitionId == null ? findPartitionId(partitionName) : routedPartitionId;
             return createListOffsetsResult(partitionId, buckets);
         }
 
@@ -1111,7 +1134,7 @@ public class RecoveryOffsetManagerTest {
                             bucketId, CompletableFuture.completedFuture(currentOffsets.get(tb)));
                 }
             }
-            return new ListOffsetsResult(futures);
+            return new ListOffsetsResult(TABLE_ID, partitionId, futures);
         }
 
         private ListOffsetsResult createFailedListOffsetsResult(
