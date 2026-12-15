@@ -67,6 +67,7 @@ import org.apache.fluss.rpc.entity.ListOffsetsResultForBucket;
 import org.apache.fluss.rpc.entity.LookupResultForBucket;
 import org.apache.fluss.rpc.entity.PrefixLookupResultForBucket;
 import org.apache.fluss.rpc.entity.ProduceLogResultForBucket;
+import org.apache.fluss.rpc.entity.PutIndexResultForBucket;
 import org.apache.fluss.rpc.entity.PutKvResultForBucket;
 import org.apache.fluss.rpc.entity.TableStatsResultForBucket;
 import org.apache.fluss.rpc.entity.WriteResultForBucket;
@@ -88,6 +89,7 @@ import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrResultForBucket;
 import org.apache.fluss.server.entity.NotifyRemoteLogOffsetsData;
 import org.apache.fluss.server.entity.ProduceLogDataForBucket;
+import org.apache.fluss.server.entity.PutIndexDataForBucket;
 import org.apache.fluss.server.entity.PutKvDataForBucket;
 import org.apache.fluss.server.entity.StopReplicaData;
 import org.apache.fluss.server.entity.StopReplicaResultForBucket;
@@ -881,6 +883,58 @@ public class ReplicaManager implements ServerReconfigurable {
                                                         }
                                                     });
                                         }));
+    }
+
+    /** Applies index batches locally and waits for replication of newly appended windows. */
+    public void putIndexRecords(
+            int timeoutMs,
+            List<PutIndexDataForBucket> entriesPerBucket,
+            Consumer<List<PutIndexResultForBucket>> responseCallback) {
+        localDiskManager.ensureWritable();
+        List<PutIndexResultForBucket> immediatePutResults = new ArrayList<>();
+        Map<TableBucket, PutIndexResultForBucket> pendingPutResults = new HashMap<>();
+        for (PutIndexDataForBucket putIndexData : entriesPerBucket) {
+            TableBucket tableBucket = putIndexData.tableBucket();
+            try {
+                LOG.trace("Put index records to local kv tablet for table bucket {}", tableBucket);
+                LogAppendInfo appendInfo =
+                        getReplicaOrException(tableBucket).putIndexRecordsToLeader(putIndexData);
+                if (appendInfo == null) {
+                    immediatePutResults.add(PutIndexResultForBucket.skipped(tableBucket));
+                } else {
+                    LOG.trace(
+                            "Wrote index records to {} from offset {} to {}",
+                            tableBucket,
+                            appendInfo.firstOffset(),
+                            appendInfo.lastOffset());
+                    pendingPutResults.put(
+                            tableBucket,
+                            new PutIndexResultForBucket(tableBucket, appendInfo.lastOffset() + 1));
+                }
+            } catch (Exception e) {
+                if (e instanceof LeaderNotAvailableException) {
+                    LOG.debug("Failed to apply index batch to {}", tableBucket, e);
+                } else if (isUnexpectedException(e)) {
+                    LOG.error("Failed to apply index batch to {}", tableBucket, e);
+                }
+                immediatePutResults.add(
+                        new PutIndexResultForBucket(tableBucket, ApiError.fromThrowable(e)));
+            }
+        }
+        if (pendingPutResults.isEmpty()) {
+            responseCallback.accept(immediatePutResults);
+            return;
+        }
+        maybeAddDelayedWrite(
+                timeoutMs,
+                -1, // all replicas
+                pendingPutResults.size(),
+                pendingPutResults,
+                delayedPutResults -> {
+                    immediatePutResults.addAll(delayedPutResults);
+                    responseCallback.accept(immediatePutResults);
+                });
+        completeDelayedFetches(pendingPutResults);
     }
 
     private CompletableFuture<PutKvResultForBucket> historicalPutKv(
@@ -2288,7 +2342,8 @@ public class ReplicaManager implements ServerReconfigurable {
                 || error == Errors.UNKNOWN_TABLE_OR_BUCKET_EXCEPTION;
     }
 
-    private void completeDelayedFetches(Map<TableBucket, ProduceLogResultForBucket> appendResults) {
+    private void completeDelayedFetches(
+            Map<TableBucket, ? extends WriteResultForBucket> appendResults) {
         appendResults.forEach(
                 (tableBucket, appendResult) -> {
                     if (appendResult.succeeded()) {
