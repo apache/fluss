@@ -27,10 +27,10 @@ import java.io.IOException;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
-/** JSON serializer and deserializer for a bucket's selected recovery snapshot ID. */
+/** JSON serializer and deserializer for a bucket's recovery selection. */
 @Internal
 public final class RecoverySnapshotJsonSerde
-        implements JsonSerializer<Long>, JsonDeserializer<Long> {
+        implements JsonSerializer<RecoverySnapshot>, JsonDeserializer<RecoverySnapshot> {
 
     public static final RecoverySnapshotJsonSerde INSTANCE = new RecoverySnapshotJsonSerde();
 
@@ -38,24 +38,32 @@ public final class RecoverySnapshotJsonSerde
     private static final int VERSION = 1;
     private static final String SNAPSHOT_ID = "snapshot_id";
 
+    private static final String SYNC_INDEX_SNAPSHOT_ID = "sync_index_snapshot_id";
+
     @Override
-    public void serialize(Long snapshotId, JsonGenerator generator) throws IOException {
-        checkArgument(snapshotId >= 0, "Invalid snapshot ID: %s", snapshotId);
+    public void serialize(RecoverySnapshot snapshot, JsonGenerator generator) throws IOException {
         generator.writeStartObject();
         generator.writeNumberField(VERSION_KEY, VERSION);
-        generator.writeNumberField(SNAPSHOT_ID, snapshotId);
+        generator.writeNumberField(SNAPSHOT_ID, snapshot.snapshotId());
+        if (snapshot.syncIndexSnapshotId() != null) {
+            generator.writeNumberField(SYNC_INDEX_SNAPSHOT_ID, snapshot.syncIndexSnapshotId());
+        }
         generator.writeEndObject();
     }
 
     @Override
-    public Long deserialize(JsonNode node) {
+    public RecoverySnapshot deserialize(JsonNode node) {
+        return new RecoverySnapshot(
+                readLong(node, SNAPSHOT_ID),
+                node.has(SYNC_INDEX_SNAPSHOT_ID) ? readLong(node, SYNC_INDEX_SNAPSHOT_ID) : null);
+    }
+
+    private static long readLong(JsonNode node, String field) {
+        JsonNode value = node.get(field);
         checkArgument(
-                node.has(SNAPSHOT_ID)
-                        && node.get(SNAPSHOT_ID).isIntegralNumber()
-                        && node.get(SNAPSHOT_ID).canConvertToLong(),
-                "Invalid recovery snapshot ID.");
-        long snapshotId = node.get(SNAPSHOT_ID).asLong();
-        checkArgument(snapshotId >= 0, "Invalid snapshot ID: %s", snapshotId);
-        return snapshotId;
+                value != null && value.isIntegralNumber() && value.canConvertToLong(),
+                "Invalid recovery snapshot field %s.",
+                field);
+        return value.longValue();
     }
 }

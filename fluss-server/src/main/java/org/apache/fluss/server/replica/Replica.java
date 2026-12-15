@@ -420,7 +420,13 @@ public final class Replica {
 
     void updateIndexProgress(long syncAckedOffset, long allAckedOffset) {
         checkState(hasIndexes(), "Replica %s has no secondary indexes.", tableBucket);
+        long previous = kvWatermarks.syncIndexAckedOffset();
         kvWatermarks.onIndexAcked(syncAckedOffset, allAckedOffset);
+        if (kvWatermarks.syncIndexAckedOffset() > previous) {
+            // Index callbacks hold the replication lifecycle lock. Re-fetching inline would take
+            // the replica read lock in the opposite order to demotion.
+            delayedFetchLogManager.checkAndCompleteAsync(new DelayedTableBucketKey(tableBucket));
+        }
     }
 
     /** Returns the synchronous leader boundary, or -1 when not applicable. */
@@ -762,12 +768,29 @@ public final class Replica {
                 });
     }
 
-    public LogOffsetSnapshot fetchOffsetSnapshot(boolean fetchOnlyFromLeader) throws IOException {
+    boolean isSyncRead(FetchParams params) {
+        return kvWatermarks != null
+                && kvWatermarks.hasSyncIndex()
+                && params.isolation() == FetchIsolation.SYNC_INDEX_WATERMARK;
+    }
+
+    public long fetchHighWatermark(FetchParams params) {
+        if (!isSyncRead(params)) {
+            return logTablet.getHighWatermark();
+        }
+        long end = getSyncIndexAckedOffset();
+        if (end < 0) {
+            throw new NotLeaderOrFollowerException("SYNC progress unavailable for " + tableBucket);
+        }
+        return end;
+    }
+
+    public LogOffsetSnapshot fetchOffsetSnapshot(FetchParams params) throws IOException {
         return inReadLock(
                 leaderIsrUpdateLock,
                 () -> {
-                    LogTablet logTablet = localLogOrThrow(fetchOnlyFromLeader);
-                    return logTablet.fetchOffsetSnapshot();
+                    LogTablet logTablet = localLogOrThrow(params.fetchOnlyLeader());
+                    return logTablet.fetchOffsetSnapshot(fetchHighWatermark(params));
                 });
     }
 
@@ -923,7 +946,17 @@ public final class Replica {
                     lastError);
         }
         try {
-            kvWatermarks.onLeaderActivated(restoreStartOffset);
+            long syncOffset = -1L;
+            if (kvWatermarks.hasSyncIndex()) {
+                try {
+                    syncOffset =
+                            snapshotContext.getZooKeeperClient().getSyncSnapshotOffset(tableBucket);
+                } catch (Exception e) {
+                    throw new KvStorageException(
+                            "Cannot resolve SYNC snapshot for " + tableBucket, e);
+                }
+            }
+            kvWatermarks.onLeaderActivated(restoreStartOffset, syncOffset);
             if (isIndexReplicationEnabled()) {
                 stopIndexReplication();
                 IndexReplicator replicator =
@@ -1337,6 +1370,7 @@ public final class Replica {
                             snapshotIDCounter,
                             kvTablet::getTabletState,
                             kvWatermarks::onSnapshotCommitted,
+                            this::getSyncIndexAckedOffset,
                             leaderEpoch,
                             coordinatorEpochSupplier,
                             lastCompletedSnapshotLogOffset,
@@ -2241,7 +2275,7 @@ public final class Replica {
             throws IOException {
         // Note we use the log end offset prior to the read. This ensures that any appends following
         // the fetch do not prevent a follower from coming into sync.
-        long initialHighWatermark = logTablet.getHighWatermark();
+        long initialHighWatermark = fetchHighWatermark(fetchParams);
         long initialLogEndOffset = logTablet.localLogEndOffset();
         boolean kvFollowerFetch = fetchParams.isFromFollower() && isKvTable();
         long initialMinRetainOffset = kvFollowerFetch ? logTablet.getMinRetainOffset() : -1L;
@@ -2264,7 +2298,8 @@ public final class Replica {
                             fetchParams.isolation(),
                             fetchParams.minOneMessage(),
                             fetchParams.projection(),
-                            filterContext);
+                            filterContext,
+                            initialHighWatermark);
         } finally {
             // Close readContext eagerly — it is only used for statistics extraction during
             // batch filtering and is NOT referenced by the returned FetchDataInfo records.

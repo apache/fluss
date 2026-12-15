@@ -23,6 +23,7 @@ import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.scanner.log.TypedLogScanner;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.predicate.Predicate;
+import org.apache.fluss.rpc.protocol.ReadMode;
 
 import javax.annotation.Nullable;
 
@@ -107,6 +108,9 @@ public interface Scan {
      * <p>Note: this API doesn't support pre-configured with {@link #limit(int)}.
      */
     LogScanner createLogScanner();
+
+    /** Creates a log scanner with the same visibility mode used for snapshot discovery. */
+    LogScanner createLogScanner(ReadMode readMode);
 
     /**
      * Creates a {@link TypedLogScanner} to continuously read log data as POJOs of the given class.

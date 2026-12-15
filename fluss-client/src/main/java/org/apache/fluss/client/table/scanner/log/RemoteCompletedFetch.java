@@ -21,10 +21,13 @@ import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.FileLogRecords;
+import org.apache.fluss.record.LogRecordBatch;
 import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.rpc.protocol.ApiError;
+import org.apache.fluss.utils.AbstractIterator;
 
 import java.io.IOException;
+import java.util.Iterator;
 
 /**
  * {@link RemoteCompletedFetch} is a {@link CompletedFetch} that represents a completed fetch that
@@ -43,6 +46,7 @@ class RemoteCompletedFetch extends CompletedFetch {
             TablePath tablePath,
             FileLogRecords fileLogRecords,
             long highWatermark,
+            boolean boundedRead,
             LogRecordReadContext readContext,
             LogScannerStatus logScannerStatus,
             boolean isCheckCrc,
@@ -54,7 +58,9 @@ class RemoteCompletedFetch extends CompletedFetch {
                 ApiError.NONE,
                 fileLogRecords.sizeInBytes(),
                 highWatermark,
-                fileLogRecords.batches().iterator(),
+                boundedRead
+                        ? visibleBatches(fileLogRecords, highWatermark)
+                        : fileLogRecords.batches().iterator(),
                 readContext,
                 logScannerStatus,
                 isCheckCrc,
@@ -62,6 +68,23 @@ class RemoteCompletedFetch extends CompletedFetch {
                 CompletedFetch.NO_FILTERED_END_OFFSET);
         this.fileLogRecords = fileLogRecords;
         this.recycleCallback = recycleCallback;
+    }
+
+    private static Iterator<LogRecordBatch> visibleBatches(
+            FileLogRecords records, long highWatermark) {
+        Iterator<? extends LogRecordBatch> batches = records.batches().iterator();
+        return new AbstractIterator<LogRecordBatch>() {
+            @Override
+            protected LogRecordBatch makeNext() {
+                if (batches.hasNext()) {
+                    LogRecordBatch batch = batches.next();
+                    if (batch.nextLogOffset() <= highWatermark) {
+                        return batch;
+                    }
+                }
+                return allDone();
+            }
+        };
     }
 
     @Override

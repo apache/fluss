@@ -434,6 +434,9 @@ public final class LocalLog {
             while (fetchDataInfo == null && segmentOpt.isPresent()) {
                 LogSegment segment = segmentOpt.get();
                 long baseOffset = segment.getBaseOffset();
+                if (baseOffset >= maxOffsetMetadata.getMessageOffset()) {
+                    break;
+                }
                 long maxPosition =
                         // Use the max offset position if it is on this segment;
                         // otherwise, the segment size is the limit.
@@ -490,7 +493,7 @@ public final class LocalLog {
                             nextOffsetMetadata, lastFilteredEndOffset);
                 } else if (filterContext != null) {
                     return FetchDataInfo.createFilteredEmptyResponse(
-                            nextOffsetMetadata, nextOffsetMetadata.getMessageOffset());
+                            maxOffsetMetadata, maxOffsetMetadata.getMessageOffset());
                 } else {
                     return new FetchDataInfo(nextOffsetMetadata, MemoryLogRecords.EMPTY);
                 }

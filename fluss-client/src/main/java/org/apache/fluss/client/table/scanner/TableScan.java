@@ -37,6 +37,7 @@ import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.predicate.Predicate;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.types.RowType;
 
 import javax.annotation.Nullable;
@@ -173,6 +174,11 @@ public class TableScan implements Scan {
 
     @Override
     public LogScanner createLogScanner() {
+        return createLogScanner(ReadMode.HIGH_WATERMARK);
+    }
+
+    @Override
+    public LogScanner createLogScanner(ReadMode readMode) {
         if (limit != null) {
             throw new UnsupportedOperationException(
                     String.format(
@@ -198,7 +204,8 @@ public class TableScan implements Scan {
                 projectedColumns,
                 schemaGetter,
                 recordBatchFilter,
-                variantProjection);
+                variantProjection,
+                readMode);
     }
 
     @Override

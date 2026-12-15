@@ -118,6 +118,40 @@ class RemoteCompletedFetchTest {
     }
 
     @Test
+    void testRemoteSegmentCrossesReadBoundary() throws Exception {
+        TableBucket bucket = new TableBucket(DATA2_TABLE_ID, 0);
+        File path = new File(tempDir, "bounded.log");
+        try (FileLogRecords records = FileLogRecords.open(path, false, 1024, false)) {
+            for (int i = 0; i < 2; i++) {
+                records.append(
+                        createRecordsWithoutBaseLogOffset(
+                                DATA2_ROW_TYPE,
+                                DEFAULT_SCHEMA_ID,
+                                i * DATA2.size(),
+                                0L,
+                                LOG_MAGIC_VALUE_V0,
+                                DATA2,
+                                LogFormat.ARROW,
+                                true));
+            }
+        }
+        RemoteCompletedFetch fetch =
+                new RemoteCompletedFetch(
+                        bucket,
+                        DATA2_TABLE_PATH,
+                        FileLogRecords.open(path, false),
+                        DATA2.size(),
+                        true,
+                        remoteReadContext,
+                        logScannerStatus,
+                        true,
+                        0L,
+                        () -> {});
+        assertThat(fetch.fetchRecords(100)).hasSize(DATA2.size());
+        assertThat(fetch.nextFetchOffset()).isEqualTo(DATA2.size());
+    }
+
+    @Test
     void testSimple() throws Exception {
         long fetchOffset = 0L;
         TableBucket tableBucket = new TableBucket(DATA2_TABLE_ID, 0);
@@ -181,6 +215,7 @@ class RemoteCompletedFetchTest {
                             DATA2_TABLE_PATH,
                             file,
                             10L,
+                            false,
                             context,
                             logScannerStatus,
                             checkCrc,
@@ -466,6 +501,7 @@ class RemoteCompletedFetchTest {
                 DATA2_TABLE_PATH,
                 fileLogRecords,
                 10L,
+                false,
                 LogRecordReadContext.createReadContext(
                         tableInfo,
                         true,

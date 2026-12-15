@@ -385,6 +385,17 @@ class CompletedSnapshotStoreManagerTest {
         }
 
         @Override
+        public int commitSyncSnapshot(
+                TableBucket bucket,
+                CompletedSnapshotHandle handle,
+                Long syncId,
+                Long previousId,
+                int leaderEpoch)
+                throws Exception {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
         public void updateRecoverySnapshot(
                 TableBucket bucket,
                 long snapshotId,
@@ -392,7 +403,8 @@ class CompletedSnapshotStoreManagerTest {
                 int expectedLeaderEpoch) {}
 
         @Override
-        public void remove(TableBucket tableBucket, long snapshotId) throws Exception {
+        public void remove(TableBucket tableBucket, long snapshotId, int selectionVersion)
+                throws Exception {
             snapshotHandleMap.computeIfAbsent(tableBucket, k -> new HashMap<>()).remove(snapshotId);
         }
 

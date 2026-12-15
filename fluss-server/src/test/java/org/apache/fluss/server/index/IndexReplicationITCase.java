@@ -43,7 +43,13 @@ import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvNamespace;
+import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
+import org.apache.fluss.rpc.messages.FetchLogRequest;
+import org.apache.fluss.rpc.messages.GetLatestKvSnapshotsRequest;
+import org.apache.fluss.rpc.messages.PbKvSnapshot;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.rpc.protocol.ReadMode;
+import org.apache.fluss.rpc.util.CommonRpcMessageUtils;
 import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.kv.KvTablet;
 import org.apache.fluss.server.metrics.group.IndexReplicationMetricGroup;
@@ -238,18 +244,78 @@ class IndexReplicationITCase {
                 "healthy table catches up while the failed target is offline");
         assertThat(source.getSyncIndexAckedOffset()).isZero();
 
+        assertThat(fetch(0L, ReadMode.HIGH_WATERMARK, 0).get().recordsOrEmpty().sizeInBytes())
+                .isPositive();
+        FetchLogResultForBucket gated = fetch(0L, ReadMode.SYNC_INDEX_WATERMARK, 0).get();
+        assertThat(gated.getHighWatermark()).isZero();
+        assertThat(gated.recordsOrEmpty().sizeInBytes()).isZero();
+
+        cluster.triggerAndWaitSnapshot(bucket);
+        PbKvSnapshot startup = syncSnapshot();
+        assertThat(startup.hasSnapshotId()).isFalse();
+        assertThat(startup.hasLogOffset()).isTrue();
+        assertThat(startup.getLogOffset()).isZero();
+
+        long next = append(source, 2, v, w, false, null);
+        CompletableFuture<FetchLogResultForBucket> resumed =
+                fetch(end, ReadMode.SYNC_INDEX_WATERMARK, 30000);
+        assertThat(resumed).isNotDone();
         cluster.startTabletServer(1);
-        awaitReplication(end);
+        awaitReplication(next);
         assertThat(usage.getValue()).isEqualTo(0.0);
+        FetchLogResultForBucket result = resumed.get(10, TimeUnit.SECONDS);
+        assertThat(result.recordsOrEmpty().batches().iterator().next().baseLogOffset())
+                .isEqualTo(end);
+        cluster.triggerAndWaitSnapshot(bucket);
+        assertThat(syncSnapshot().getLogOffset()).isEqualTo(next);
+        assertThat(source.getLogTablet().getMinRetainOffset()).isEqualTo(next);
         verify("by_v", 1, v, true);
         verify("by_w", 1, w, true);
         assertThat(lag.getValue()).isEqualTo(0L);
     }
 
+    private PbKvSnapshot syncSnapshot() throws Exception {
+        GetLatestKvSnapshotsRequest request =
+                new GetLatestKvSnapshotsRequest()
+                        .setReadMode(ReadMode.SYNC_INDEX_WATERMARK.value());
+        request.setTablePath()
+                .setDatabaseName(main.getTablePath().getDatabaseName())
+                .setTableName(main.getTablePath().getTableName());
+        return cluster.newCoordinatorClient()
+                .getLatestKvSnapshots(request)
+                .get()
+                .getLatestSnapshotAt(0);
+    }
+
+    private CompletableFuture<FetchLogResultForBucket> fetch(
+            long offset, ReadMode mode, int waitMs) {
+        FetchLogRequest request =
+                new FetchLogRequest()
+                        .setFollowerServerId(-1)
+                        .setMaxBytes(4096)
+                        .setMaxWaitMs(waitMs)
+                        .setMinBytes(1)
+                        .setReadMode(mode.value());
+        request.addTablesReq()
+                .setTableId(bucket.getTableId())
+                .setProjectionPushdownEnabled(false)
+                .addBucketsReq()
+                .setBucketId(bucket.getBucket())
+                .setFetchOffset(offset)
+                .setMaxFetchBytes(4096);
+        return cluster.newTabletServerClientForNode(0)
+                .fetchLog(request)
+                .thenApply(
+                        response ->
+                                CommonRpcMessageUtils.getFetchLogResultForBucket(
+                                        bucket,
+                                        main.getTablePath(),
+                                        response.getTablesRespAt(0).getBucketsRespAt(0)));
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void testPromotionResumesFromFollowerProgress(boolean remote) throws Exception {
-        // SYNC indexes pin the local WAL until SYNC recovery snapshots are available.
         start(false, 2, remote ? IndexVisibility.ASYNC : IndexVisibility.SYNC);
         cluster.waitUntilAllReplicaReady(bucket);
         if (remote) {

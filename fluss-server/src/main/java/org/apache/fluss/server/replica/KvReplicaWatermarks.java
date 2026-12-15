@@ -67,6 +67,10 @@ final class KvReplicaWatermarks {
         return allIndexAckedOffset;
     }
 
+    boolean hasSyncIndex() {
+        return hasSyncIndex;
+    }
+
     // Unindexed KV tables can use the restore offset before replay. Indexed tables must wait
     // until the WAL start and high watermark are available to bound index progress.
     void publishRecoveryBoundary(long restoreStartOffset) {
@@ -75,7 +79,7 @@ final class KvReplicaWatermarks {
         }
     }
 
-    void onLeaderActivated(long restoreStartOffset) {
+    void onLeaderActivated(long restoreStartOffset, long syncSnapshotOffset) {
         if (!hasIndexes) {
             synchronized (this) {
                 snapshotRetainOffset = restoreStartOffset;
@@ -94,8 +98,16 @@ final class KvReplicaWatermarks {
         synchronized (this) {
             allIndexAckedOffset =
                     Math.max(logStartOffset, Math.min(allIndexAckedOffset, highWatermark));
-            syncIndexAckedOffset = hasSyncIndex ? allIndexAckedOffset : -1L;
-            snapshotRetainOffset = snapshotRetentionBoundary(restoreStartOffset);
+            syncIndexAckedOffset =
+                    syncSnapshotOffset < 0
+                            ? -1L
+                            : Math.min(
+                                    highWatermark,
+                                    Math.max(allIndexAckedOffset, syncSnapshotOffset));
+            snapshotRetainOffset =
+                    syncSnapshotOffset < 0
+                            ? restoreStartOffset
+                            : Math.min(restoreStartOffset, syncSnapshotOffset);
             minRetainOffset = leaderMinRetainOffset();
         }
         logTablet.updateMinRetainOffset(minRetainOffset);
@@ -107,13 +119,12 @@ final class KvReplicaWatermarks {
     }
 
     void onSnapshotCommitted(long committedOffset) {
-        long boundary = snapshotRetentionBoundary(committedOffset);
         long minRetainOffset;
         synchronized (this) {
-            if (snapshotRetainOffset < 0 || boundary <= snapshotRetainOffset) {
+            if (snapshotRetainOffset < 0 || committedOffset <= snapshotRetainOffset) {
                 return;
             }
-            snapshotRetainOffset = boundary;
+            snapshotRetainOffset = committedOffset;
             minRetainOffset = leaderMinRetainOffset();
         }
         logTablet.updateMinRetainOffset(minRetainOffset);
@@ -165,11 +176,6 @@ final class KvReplicaWatermarks {
         long highWatermark = logTablet.getHighWatermark();
         allIndexAckedOffset = Math.min(allIndexAckedOffset, highWatermark);
         syncIndexAckedOffset = Math.min(syncIndexAckedOffset, highWatermark);
-    }
-
-    private long snapshotRetentionBoundary(long snapshotOffset) {
-        // TODO: Use the eligible SYNC recovery snapshot offset, or zero if none exists (#5504).
-        return hasSyncIndex ? 0L : snapshotOffset;
     }
 
     @GuardedBy("this")
