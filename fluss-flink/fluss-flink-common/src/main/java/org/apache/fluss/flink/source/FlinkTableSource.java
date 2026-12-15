@@ -24,6 +24,8 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.flink.FlinkConnectorOptions;
+import org.apache.fluss.flink.FlinkConnectorOptions.ScanBoundedMode;
+import org.apache.fluss.flink.FlinkConnectorOptions.ScanStartupMode;
 import org.apache.fluss.flink.adapter.SupportsExpressionPushDownAdapter;
 import org.apache.fluss.flink.adapter.SupportsLookupCustomShuffleAdapter;
 import org.apache.fluss.flink.row.FlinkAsFlussRow;
@@ -367,8 +369,23 @@ public class FlinkTableSource
     }
 
     private boolean canPushDownLimit() {
-        // BatchScanner cannot extract Variant fields. Flink still enforces LIMIT after the scan.
-        return limit > 0 && variantProjections == null;
+        // Flink still enforces LIMIT after the scan when pushdown is unavailable.
+        return limit > 0 && canPushDownCountOrLimit();
+    }
+
+    private boolean canPushDownCountOrLimit() {
+        // Table statistics and BatchScanner cannot handle Variant projections or lake-only rows.
+        if (variantProjections != null || isLakeSourceEnabled()) {
+            return false;
+        }
+        ScanStartupMode start = startupOptions.startupMode;
+        ScanBoundedMode stop = boundedOptions.getBoundedMode();
+        if (hasPrimaryKey()) {
+            return start == ScanStartupMode.FULL && stop == ScanBoundedMode.UNBOUNDED;
+        }
+        // For log tables both FULL and EARLIEST start at the first retained offset.
+        return (start == ScanStartupMode.FULL || start == ScanStartupMode.EARLIEST)
+                && (stop == ScanBoundedMode.UNBOUNDED || stop == ScanBoundedMode.LATEST_OFFSET);
     }
 
     private boolean hasPushDown() {
@@ -1006,7 +1023,7 @@ public class FlinkTableSource
             DataType dataType) {
         // Only supports global count when an exact row count is available.
         if (streaming
-                || variantProjections != null
+                || !canPushDownCountOrLimit()
                 || aggregateExpressions.size() != 1
                 || groupingSets.size() > 1
                 || (groupingSets.size() == 1 && groupingSets.get(0).length > 0)
