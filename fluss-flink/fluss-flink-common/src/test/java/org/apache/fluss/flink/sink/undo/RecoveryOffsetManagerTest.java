@@ -106,6 +106,23 @@ public class RecoveryOffsetManagerTest {
     }
 
     @Test
+    void testRefreshDoesNotHideReporterFailure() throws Exception {
+        TableBucket bucket = new TableBucket(TABLE_ID, 0);
+        RecoveryTestAdmin admin = new RecoveryTestAdmin(Collections.singletonMap(bucket, 12L));
+        RecoveryOffsetManager manager = createManager(admin, 0, 1, createTableInfo(1, false));
+        manager.refreshIdleOffsets(Collections.emptyMap(), (b, offset) -> {});
+        IllegalStateException failure = new IllegalStateException("report failed");
+        assertThatThrownBy(
+                        () ->
+                                manager.refreshIdleOffsets(
+                                        Collections.emptyMap(),
+                                        (b, offset) -> {
+                                            throw failure;
+                                        }))
+                .isSameAs(failure);
+    }
+
+    @Test
     void testIdleRefreshQueriesOnlyUnchangedOffsetsAndRetriesMissingResults() throws Exception {
         TableBucket active = new TableBucket(TABLE_ID, 0);
         TableBucket idle = new TableBucket(TABLE_ID, 1);
@@ -117,13 +134,13 @@ public class RecoveryOffsetManagerTest {
         RecoveryOffsetManager manager = createManager(admin, 0, 1, createTableInfo(3, false));
         Map<TableBucket, Long> local = new HashMap<>();
         local.put(missing, 4L);
-        Map<TableBucket, Long> previous =
-                manager.refreshIdleOffsets(Collections.emptyMap(), local, local::put);
+        manager.refreshIdleOffsets(local, local::put);
         assertThat(admin.queries).isEmpty();
 
         local.put(active, 5L);
-        previous = manager.refreshIdleOffsets(previous, local, local::put);
+        manager.refreshIdleOffsets(local, local::put);
         assertThat(admin.queries).containsExactlyInAnyOrder(idle, missing);
+        assertThat(admin.listOffsetsCalls).isEqualTo(1);
         assertThat(local)
                 .containsEntry(active, 5L)
                 .containsEntry(idle, 12L)
@@ -132,9 +149,15 @@ public class RecoveryOffsetManagerTest {
         admin.queries.clear();
         remote.put(missing, 8L);
         local.put(active, 6L);
-        manager.refreshIdleOffsets(previous, local, local::put);
+        manager.refreshIdleOffsets(local, local::put);
         assertThat(admin.queries).containsExactly(missing);
         assertThat(local).containsEntry(missing, 8L);
+
+        // After one observation with no further progress, the idle bucket is eligible again.
+        admin.queries.clear();
+        local.put(active, 7L);
+        manager.refreshIdleOffsets(local, local::put);
+        assertThat(admin.queries).containsExactly(idle);
     }
 
     @Test
@@ -143,13 +166,12 @@ public class RecoveryOffsetManagerTest {
         RecoveryOffsetManager manager = createManager(admin, 1, 2, createTableInfo(4, true));
         admin.setPartitions(Collections.singletonList(createPartitionInfo(1L, "old")));
         Map<TableBucket, Long> local = new HashMap<>();
-        Map<TableBucket, Long> previous =
-                manager.refreshIdleOffsets(Collections.emptyMap(), local, local::put);
+        manager.refreshIdleOffsets(local, local::put);
         admin.setPartitions(
                 Arrays.asList(
                         createPartitionInfoWithBucketCount(2L, "old", 2),
                         createPartitionInfo(3L, "a")));
-        previous = manager.refreshIdleOffsets(previous, local, local::put);
+        manager.refreshIdleOffsets(local, local::put);
         assertThat(admin.queries).isEmpty();
         // At parallelism two, subtask one owns bucket one of a two-bucket partition
         // and bucket zero of the single-bucket partition "a" (odd name hash).
@@ -157,7 +179,7 @@ public class RecoveryOffsetManagerTest {
         TableBucket third = new TableBucket(TABLE_ID, 3L, 0);
         admin.currentOffsets.put(second, 0L);
         admin.currentOffsets.put(third, 7L);
-        manager.refreshIdleOffsets(previous, local, local::put);
+        manager.refreshIdleOffsets(local, local::put);
         assertThat(admin.queries).containsExactlyInAnyOrder(second, third);
         assertThat(local).hasSize(1).containsEntry(third, 7L);
     }
@@ -990,6 +1012,7 @@ public class RecoveryOffsetManagerTest {
     private static class RecoveryTestAdmin extends TestAdminAdapter {
         private final Map<TableBucket, Long> currentOffsets;
         private final List<TableBucket> queries = new ArrayList<>();
+        private int listOffsetsCalls;
         private List<PartitionInfo> partitions = new ArrayList<>();
 
         // For simulating registration behavior
@@ -1075,6 +1098,7 @@ public class RecoveryOffsetManagerTest {
 
         private ListOffsetsResult createListOffsetsResult(
                 Long partitionId, Collection<Integer> buckets) {
+            listOffsetsCalls++;
             Map<Integer, CompletableFuture<Long>> futures = new HashMap<>();
             for (Integer bucketId : buckets) {
                 TableBucket tb =

@@ -20,6 +20,7 @@ package org.apache.fluss.flink.sink.undo;
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
+import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.FlinkConnectorOptions;
@@ -31,6 +32,7 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.utils.IOUtils;
 import org.apache.fluss.utils.concurrent.ExecutorThreadFactory;
 
 import org.apache.flink.api.common.state.ListState;
@@ -52,7 +54,6 @@ import java.nio.file.Paths;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -175,8 +176,7 @@ public class UndoRecoveryOperator<IN> extends AbstractStreamOperator<IN>
 
     @Nullable private transient ScheduledExecutorService refreshExecutor;
 
-    // Confined to the refresh worker. The first observation only starts the idle interval.
-    private transient Map<TableBucket, Long> previousOffsets;
+    private transient RecoveryOffsetManager offsetManager;
 
     /** Flag indicating whether the producer offsets have been deleted after first checkpoint. */
     private transient boolean producerOffsetsDeleted;
@@ -199,10 +199,8 @@ public class UndoRecoveryOperator<IN> extends AbstractStreamOperator<IN>
 
     // ==================== Fluss Connection Fields ====================
 
-    /** Fluss connection, lazily initialized only when undo recovery is needed. */
     @Nullable private transient Connection connection;
-
-    /** Fluss table, lazily initialized only when undo recovery is needed. */
+    @Nullable private transient Admin admin;
     @Nullable private transient Table table;
 
     // ==================== Constructor ====================
@@ -322,13 +320,20 @@ public class UndoRecoveryOperator<IN> extends AbstractStreamOperator<IN>
 
         // Step 3: Use RecoveryOffsetManager to determine recovery strategy
         // This handles both checkpoint recovery and producer offset recovery
-        initializeFlussConnection();
-        if (table == null) {
-            table = connection.getTable(tablePath);
-        }
-
+        connection = ConnectionFactory.createConnection(flussConfig);
+        admin = connection.getAdmin();
+        table = connection.getTable(tablePath);
         TableInfo tableInfo = table.getTableInfo();
-        RecoveryOffsetManager offsetManager = createOffsetManager(connection, tableInfo);
+        offsetManager =
+                new RecoveryOffsetManager(
+                        admin,
+                        resolvedProducerId,
+                        subtaskIndex,
+                        parallelism,
+                        producerOffsetsPollIntervalMs,
+                        maxPollTimeoutMs,
+                        tablePath,
+                        tableInfo);
 
         RecoveryOffsetManager.RecoveryDecision decision =
                 offsetManager.determineRecoveryStrategy(recoveredState);
@@ -370,18 +375,7 @@ public class UndoRecoveryOperator<IN> extends AbstractStreamOperator<IN>
                 bucketOffsets.size());
     }
 
-    private RecoveryOffsetManager createOffsetManager(Connection client, TableInfo info) {
-        return new RecoveryOffsetManager(
-                client.getAdmin(),
-                resolvedProducerId,
-                subtaskIndex,
-                parallelism,
-                producerOffsetsPollIntervalMs,
-                maxPollTimeoutMs,
-                tablePath,
-                info);
-    }
-
+    /** Stagger the first observation and keep blocking Admin calls off the task thread. */
     @Override
     public void open() throws Exception {
         super.open();
@@ -393,7 +387,6 @@ public class UndoRecoveryOperator<IN> extends AbstractStreamOperator<IN>
         }
         long delayMs = interval.toMillis();
         checkArgument(delayMs > 0, "Undo offset refresh interval must be zero or at least 1 ms");
-        previousOffsets = Collections.emptyMap();
         refreshExecutor =
                 Executors.newSingleThreadScheduledExecutor(
                         new ExecutorThreadFactory("fluss-undo-offset-refresh"));
@@ -405,22 +398,17 @@ public class UndoRecoveryOperator<IN> extends AbstractStreamOperator<IN>
     }
 
     private void refreshIdleOffsets() {
-        // Admin calls can block and the operator's Admin also handles producer offset cleanup.
-        try (Connection client = ConnectionFactory.createConnection(flussConfig)) {
-            TableInfo info = client.getAdmin().getTableInfo(tablePath).get();
-            if (info.getTableId() != resolvedTableId) {
+        // The operator's FlussAdmin is thread-safe. Producer cleanup can run on the task thread.
+        try {
+            if (admin.getTableInfo(tablePath).get().getTableId() != resolvedTableId) {
                 LOG.warn("Skipping idle offset refresh for recreated table {}", tablePath);
                 return;
             }
-            // As with write callbacks, merge into this attempt's map only. A snapshot owns its
-            // copy, and the task cannot process post-barrier input while making that copy.
-            previousOffsets =
-                    createOffsetManager(client, info)
-                            .refreshIdleOffsets(previousOffsets, bucketOffsets, this);
+            offsetManager.refreshIdleOffsets(bucketOffsets, this);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } catch (Exception e) {
-            LOG.warn("Failed to refresh idle offsets for {}", tablePath, e);
+            LOG.error("Idle offset refresh failed for {}", tablePath, e);
         }
     }
 
@@ -428,19 +416,6 @@ public class UndoRecoveryOperator<IN> extends AbstractStreamOperator<IN>
         if (refreshExecutor != null) {
             refreshExecutor.shutdownNow();
             refreshExecutor = null;
-        }
-    }
-
-    /**
-     * Initializes the Fluss connection lazily.
-     *
-     * <p>The connection is only created when needed (e.g., for fetching partition info or
-     * performing undo recovery).
-     */
-    private void initializeFlussConnection() {
-        if (connection == null) {
-            connection = ConnectionFactory.createConnection(flussConfig);
-            LOG.debug("Created Fluss connection for table {}", tablePath);
         }
     }
 
@@ -545,11 +520,11 @@ public class UndoRecoveryOperator<IN> extends AbstractStreamOperator<IN>
         super.notifyCheckpointComplete(checkpointId);
 
         LOG.info(
-                "Checkpoint {} completed for subtask {} (restoredFromCheckpoint={}, bucketOffsets={})",
+                "Checkpoint {} completed for subtask {} (restoredFromCheckpoint={}, trackedBuckets={})",
                 checkpointId,
                 subtaskIndex,
                 restoredFromCheckpoint,
-                bucketOffsets);
+                bucketOffsets.size());
 
         // Only delete producer offsets if we were restored from a checkpoint.
         // If starting fresh, keep producer offsets for potential recovery on failure.
@@ -570,22 +545,7 @@ public class UndoRecoveryOperator<IN> extends AbstractStreamOperator<IN>
         }
         producerOffsetsDeleted = true;
 
-        // Only Task0 should delete the offsets
-        if (subtaskIndex != 0) {
-            return;
-        }
-
-        LOG.info("Task0 deleting producer offsets for producerId {}", resolvedProducerId);
-        try {
-            initializeFlussConnection();
-            connection.getAdmin().deleteProducerOffsets(resolvedProducerId).get();
-            LOG.info("Successfully deleted producer offsets for producerId {}", resolvedProducerId);
-        } catch (Exception e) {
-            LOG.warn(
-                    "Failed to delete producer offsets for {}: {}",
-                    resolvedProducerId,
-                    e.getMessage());
-        }
+        offsetManager.cleanupOffsets();
     }
 
     // ==================== OneInputStreamOperator Methods ====================
@@ -660,52 +620,17 @@ public class UndoRecoveryOperator<IN> extends AbstractStreamOperator<IN>
 
     // ==================== Lifecycle Methods ====================
 
-    /**
-     * Closes the operator and releases all resources.
-     *
-     * <p>This method performs cleanup in the following order:
-     *
-     * <ol>
-     *   <li>Close the Fluss Table instance (if created)
-     *   <li>Close the Fluss Connection instance (if created)
-     *   <li>Call super.close() to complete operator cleanup
-     * </ol>
-     *
-     * @throws Exception if super.close() fails
-     */
+    /** Stop background queries before releasing the operator's Fluss resources. */
     @Override
     public void close() throws Exception {
         stopRefreshing();
-        // Remove this operator from the static DELEGATE_REGISTRY to prevent memory leaks.
-        // Each runtime subtask registers one entry, and without this cleanup entries accumulate
-        // indefinitely in long-running clusters.
         UndoRecoveryOperatorFactory.removeDelegate(reporterKey, this);
-
-        // Close Table instance first (if created)
-        if (table != null) {
-            try {
-                table.close();
-                LOG.debug("Closed Fluss table for {}", tablePath);
-            } catch (Exception e) {
-                LOG.warn("Failed to close Fluss table for {}", tablePath, e);
-            } finally {
-                table = null;
-            }
-        }
-
-        // Close Connection instance second (if created)
-        if (connection != null) {
-            try {
-                connection.close();
-                LOG.debug("Closed Fluss connection for {}", tablePath);
-            } catch (Exception e) {
-                LOG.warn("Failed to close Fluss connection for {}", tablePath, e);
-            } finally {
-                connection = null;
-            }
-        }
-
-        // Call super.close() at the end
+        IOUtils.closeQuietly(table, "fluss-table");
+        IOUtils.closeQuietly(admin, "fluss-admin");
+        IOUtils.closeQuietly(connection, "fluss-connection");
+        table = null;
+        admin = null;
+        connection = null;
         super.close();
     }
 
