@@ -73,7 +73,6 @@ public class UndoRecoveryOperatorStateTest extends FlinkTestBase {
 
     @Test
     void testIdleCheckpointAdvancesAcrossDisjointWrites() throws Exception {
-        TablePath path = tableNames.tablePath(DEFAULT_DB, "idle_partial");
         Schema schema =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
@@ -81,17 +80,7 @@ public class UndoRecoveryOperatorStateTest extends FlinkTestBase {
                         .column("b", DataTypes.BIGINT(), AggFunctions.SUM())
                         .primaryKey("id")
                         .build();
-        long id =
-                createTable(
-                        path,
-                        TableDescriptor.builder()
-                                .schema(schema)
-                                .distributedBy(1, "id")
-                                .property(
-                                        ConfigOptions.TABLE_MERGE_ENGINE,
-                                        MergeEngineType.AGGREGATION)
-                                .build());
-        FLUSS_CLUSTER_EXTENSION.waitUntilTableReady(id);
+        TablePath path = createAggTable("idle_partial", 1, schema).tablePath;
         Configuration config = new Configuration(clientConf);
         config.setString("sink.undo-recovery.offset-refresh-interval", "200 ms");
         int[] columns = {0, 1};
@@ -110,32 +99,23 @@ public class UndoRecoveryOperatorStateTest extends FlinkTestBase {
             OperatorSubtaskState checkpoint;
             try (UndoOperatorHarness running = createHarness(factory)) {
                 running.open();
-                CompletableFuture<UpsertResult> first = a.upsert(row(1, 10L, null));
-                a.flush();
-                TableBucket bucket = first.get().getBucket();
-                factory.createProducerOffsetReporter(0)
-                        .reportOffset(bucket, first.get().getLogEndOffset());
-                b.upsert(row(1, null, 42L));
-                b.flush();
+                ProducerOffsetReporter reporter = factory.createProducerOffsetReporter(0);
+                UpsertResult first = upsert(a, row(1, 10L, null));
+                TableBucket bucket = first.getBucket();
+                reporter.reportOffset(bucket, first.getLogEndOffset());
+                upsert(b, row(1, null, 42L));
                 long watermark = latestOffset(path, bucket);
-                assertThat(watermark).isGreaterThan(first.get().getLogEndOffset());
+                assertThat(watermark).isGreaterThan(first.getLogEndOffset());
                 retry(
                         Duration.ofSeconds(10),
                         () ->
                                 assertThat(running.getBucketOffsets())
                                         .containsEntry(bucket, watermark));
                 checkpoint = running.snapshot(1L, 1L);
-                CompletableFuture<UpsertResult> later = a.upsert(row(1, 7L, null));
-                a.flush();
-                factory.createProducerOffsetReporter(0)
-                        .reportOffset(bucket, later.get().getLogEndOffset());
-                StateInspectOperator inspector = new StateInspectOperator();
-                try (StateOperatorHarness inspect = new StateOperatorHarness(inspector)) {
-                    inspect.initializeState(checkpoint);
-                    inspect.open();
-                    assertThat(inspector.getRestoredStates().get(0).getBucketOffsets())
-                            .containsEntry(bucket, watermark);
-                }
+                UpsertResult later = upsert(a, row(1, 7L, null));
+                reporter.reportOffset(bucket, later.getLogEndOffset());
+                assertThat(readWriterState(checkpoint).getBucketOffsets())
+                        .containsEntry(bucket, watermark);
             }
             try (UndoOperatorHarness restored = createHarness(factory)) {
                 restored.initializeState(checkpoint);
@@ -144,8 +124,7 @@ public class UndoRecoveryOperatorStateTest extends FlinkTestBase {
                 InternalRow recovered = lookup.lookup(row(1)).get().getSingletonRow();
                 assertThat(recovered.getLong(1)).isEqualTo(10L);
                 assertThat(recovered.getLong(2)).isEqualTo(42L);
-                a.upsert(row(1, 7L, null));
-                a.flush();
+                upsert(a, row(1, 7L, null));
                 assertThat(lookup.lookup(row(1)).get().getSingletonRow().getLong(1)).isEqualTo(17L);
             }
         }
@@ -175,14 +154,7 @@ public class UndoRecoveryOperatorStateTest extends FlinkTestBase {
             migratedSnapshot = migrating.snapshot(2L, 2L);
         }
 
-        StateInspectOperator inspector = new StateInspectOperator();
-        try (StateOperatorHarness inspect = new StateOperatorHarness(inspector)) {
-            inspect.initializeState(migratedSnapshot);
-            inspect.open();
-        }
-
-        assertThat(inspector.getRestoredStates()).hasSize(1);
-        WriterState migratedState = inspector.getRestoredStates().get(0);
+        WriterState migratedState = readWriterState(migratedSnapshot);
         assertThat(migratedState.getStateFormat()).isEqualTo(WriterState.StateFormat.V2_COMPLETE);
         assertThat(migratedState.getTableId()).isEqualTo(table.tableId);
         assertThat(migratedState.getBucketOffsets()).containsOnlyKeys(bucket);
@@ -266,13 +238,17 @@ public class UndoRecoveryOperatorStateTest extends FlinkTestBase {
     }
 
     private AggTable createAggTable(String prefix, int numBuckets) throws Exception {
+        return createAggTable(prefix, numBuckets, AGG_SCHEMA);
+    }
+
+    private AggTable createAggTable(String prefix, int numBuckets, Schema schema) throws Exception {
         TablePath tablePath =
                 tableNames.tablePath(DEFAULT_DB, prefix + "_" + TABLE_SEQUENCE.incrementAndGet());
         long tableId =
                 createTable(
                         tablePath,
                         TableDescriptor.builder()
-                                .schema(AGG_SCHEMA)
+                                .schema(schema)
                                 .distributedBy(numBuckets, "id")
                                 .property(
                                         ConfigOptions.TABLE_MERGE_ENGINE,
@@ -317,10 +293,23 @@ public class UndoRecoveryOperatorStateTest extends FlinkTestBase {
 
     private UpsertResult upsert(TablePath tablePath, int key, long value) throws Exception {
         try (Table table = conn.getTable(tablePath)) {
-            UpsertWriter writer = table.newUpsert().createWriter();
-            CompletableFuture<UpsertResult> result = writer.upsert(row(key, value));
-            writer.flush();
-            return result.get();
+            return upsert(table.newUpsert().createWriter(), row(key, value));
+        }
+    }
+
+    private static UpsertResult upsert(UpsertWriter writer, InternalRow record) throws Exception {
+        CompletableFuture<UpsertResult> result = writer.upsert(record);
+        writer.flush();
+        return result.get();
+    }
+
+    private static WriterState readWriterState(OperatorSubtaskState checkpoint) throws Exception {
+        StateInspectOperator inspector = new StateInspectOperator();
+        try (StateOperatorHarness inspect = new StateOperatorHarness(inspector)) {
+            inspect.initializeState(checkpoint);
+            inspect.open();
+            assertThat(inspector.getRestoredStates()).hasSize(1);
+            return inspector.getRestoredStates().get(0);
         }
     }
 

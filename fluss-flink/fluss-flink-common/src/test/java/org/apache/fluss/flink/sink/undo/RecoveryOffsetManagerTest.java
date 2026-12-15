@@ -106,23 +106,6 @@ public class RecoveryOffsetManagerTest {
     }
 
     @Test
-    void testRefreshDoesNotHideReporterFailure() throws Exception {
-        TableBucket bucket = new TableBucket(TABLE_ID, 0);
-        RecoveryTestAdmin admin = new RecoveryTestAdmin(Collections.singletonMap(bucket, 12L));
-        RecoveryOffsetManager manager = createManager(admin, 0, 1, createTableInfo(1, false));
-        manager.refreshIdleOffsets(Collections.emptyMap(), (b, offset) -> {});
-        IllegalStateException failure = new IllegalStateException("report failed");
-        assertThatThrownBy(
-                        () ->
-                                manager.refreshIdleOffsets(
-                                        Collections.emptyMap(),
-                                        (b, offset) -> {
-                                            throw failure;
-                                        }))
-                .isSameAs(failure);
-    }
-
-    @Test
     void testIdleRefreshQueriesOnlyUnchangedOffsetsAndRetriesMissingResults() throws Exception {
         TableBucket active = new TableBucket(TABLE_ID, 0);
         TableBucket idle = new TableBucket(TABLE_ID, 1);

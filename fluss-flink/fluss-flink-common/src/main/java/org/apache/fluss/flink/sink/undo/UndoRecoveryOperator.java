@@ -528,7 +528,7 @@ public class UndoRecoveryOperator<IN> extends AbstractStreamOperator<IN>
 
         // Only delete producer offsets if we were restored from a checkpoint.
         // If starting fresh, keep producer offsets for potential recovery on failure.
-        if (restoredFromCheckpoint && bucketOffsets != null && !bucketOffsets.isEmpty()) {
+        if (restoredFromCheckpoint && !bucketOffsets.isEmpty()) {
             deleteProducerOffsetsIfNeeded();
         }
     }
@@ -588,18 +588,7 @@ public class UndoRecoveryOperator<IN> extends AbstractStreamOperator<IN>
 
     // ==================== ProducerOffsetReporter Methods ====================
 
-    /**
-     * Reports a write offset or a committed high watermark for an idle bucket.
-     *
-     * <p>Write callbacks and the refresh worker can report concurrently. Thread-safety is provided
-     * by the ConcurrentHashMap's atomic {@code merge()} operation.
-     *
-     * <p>The method updates the offset only if the new offset is greater than the existing one,
-     * ensuring monotonically increasing offsets for each bucket.
-     *
-     * @param bucket the bucket whose baseline may advance
-     * @param offset the exclusive offset to merge
-     */
+    /** Merges write offsets and committed high watermarks into the same recovery baseline. */
     @Override
     public void reportOffset(TableBucket bucket, long offset) {
         TableBucket reportedBucket = checkNotNull(bucket, "Reported bucket must not be null");
@@ -620,7 +609,6 @@ public class UndoRecoveryOperator<IN> extends AbstractStreamOperator<IN>
 
     // ==================== Lifecycle Methods ====================
 
-    /** Stop background queries before releasing the operator's Fluss resources. */
     @Override
     public void close() throws Exception {
         stopRefreshing();
