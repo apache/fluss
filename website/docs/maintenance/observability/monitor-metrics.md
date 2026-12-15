@@ -1467,3 +1467,25 @@ All metrics are registered under the `fluss.tieringService` metric group, as a c
 A tiering round that fails to commit is retried in the next round without failing the tiering job, so a table whose commits keep failing stops advancing in the lake while the job looks healthy.
 To alert on it, use the `lakeTiering_table` metrics of the [Coordinator Server](#coordinator-server): `tierLag` keeps growing while a table cannot complete a round, for example beyond a multiple of its `freshness`, and `failuresTotal` counts its failed rounds.
 :::
+
+#### Storage client metrics
+
+The tiering reader updates `readBytes` after writing records to the lake. If `readBytesPerSecond` falls, check storage request latency, throttling and retries before increasing reader parallelism.
+
+When building a Flink tiering job in Java, use `withReaderMetricsRegistrar` to expose metrics your storage client already collects.
+For example, suppose your integration provides a static `StorageMetrics.retryCount()` method that reads the client's current retry count on the TaskManager.
+
+```java
+LakeTieringJobBuilder.newBuilder(env, flussConfig, dataLakeConfig, lakeTieringConfig, dataLakeFormat)
+        .withReaderMetricsRegistrar(group ->
+                group.addGroup("storage").gauge("retries", StorageMetrics::retryCount))
+        .build();
+```
+
+Flink serializes the callback with the source. Each reader invokes it once during initialization, before it creates any lake writers. If registration throws an exception, reader initialization fails.
+Avoid capturing a live client in the callback. If the client starts lazily, make sure the gauge can return a value before the first write.
+Flink reports the gauge as `fluss.tieringService.storage.retries` through the configured reporters and removes it when the operator closes.
+Omit the callback to keep the default metrics.
+
+The gauge reflects the underlying client's activity. If two readers share a client that has retried five requests, both gauges report five.
+Count each shared client once when aggregating across readers, or expose reader-specific values if the client supports them.

@@ -27,6 +27,7 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.tiering.TestingLakeTieringFactory;
 import org.apache.fluss.flink.tiering.TestingWriteResult;
 import org.apache.fluss.flink.tiering.event.TieringReachMaxDurationEvent;
+import org.apache.fluss.flink.tiering.source.metrics.TieringMetrics;
 import org.apache.fluss.flink.tiering.source.split.FlinkTieringSplit;
 import org.apache.fluss.flink.utils.FlinkTestBase;
 import org.apache.fluss.metadata.TableBucket;
@@ -48,9 +49,27 @@ import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link TieringSourceReader}. */
 class TieringSourceReaderTest extends FlinkTestBase {
+
+    @Test
+    void testReaderMetricsRegistrationFailure() {
+        IllegalStateException failure = new IllegalStateException("Failed to register metrics");
+        TieringSource<TestingWriteResult> source =
+                new TieringSource.Builder<>(
+                                FLUSS_CLUSTER_EXTENSION.getClientConfig(),
+                                new Configuration(),
+                                new TestingLakeTieringFactory())
+                        .withReaderMetricsRegistrar(
+                                group -> {
+                                    throw failure;
+                                })
+                        .build();
+
+        assertThatThrownBy(() -> source.createReader(new TestingReaderContext())).isSameAs(failure);
+    }
 
     @Test
     void testHandleTieringReachMaxDurationEvent() throws Exception {
@@ -71,7 +90,9 @@ class TieringSourceReaderTest extends FlinkTestBase {
                             readerContext,
                             connection,
                             new TestingLakeTieringFactory(),
-                            Duration.ofMillis(500))) {
+                            new TieringMetrics(readerContext.metricGroup()),
+                            Duration.ofMillis(500),
+                            new String[0])) {
 
                 reader.start();
 

@@ -17,6 +17,7 @@
 
 package org.apache.fluss.flink.tiering;
 
+import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.tiering.committer.CommittableMessageTypeInfo;
 import org.apache.fluss.flink.tiering.committer.TieringCommitOperatorFactory;
@@ -34,6 +35,8 @@ import org.apache.flink.streaming.api.datastream.DataStreamSource;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.api.functions.sink.v2.DiscardingSink;
 
+import javax.annotation.Nullable;
+
 import static org.apache.fluss.config.ConfigOptions.CLIENT_SCANNER_LOG_READ_PREFERENCE;
 import static org.apache.fluss.flink.tiering.source.TieringSource.TIERING_SOURCE_TRANSFORMATION_UID;
 import static org.apache.fluss.flink.tiering.source.TieringSourceOptions.POLL_TIERING_TABLE_INTERVAL;
@@ -50,6 +53,8 @@ public class LakeTieringJobBuilder {
     private final Configuration dataLakeConfig;
     private final Configuration lakeTieringConfig;
     private final String dataLakeFormat;
+
+    @Nullable private TieringReaderMetricsRegistrar readerMetricsRegistrar;
 
     private LakeTieringJobBuilder(
             StreamExecutionEnvironment env,
@@ -74,6 +79,19 @@ public class LakeTieringJobBuilder {
                 env, flussConfig, dataLakeConfig, lakeTieringConfig, dataLakeFormat);
     }
 
+    /**
+     * Sets the callback for registering additional metrics under each reader's {@code
+     * fluss.tieringService} metric group. If registration throws, reader initialization fails.
+     *
+     * @since 1.1
+     */
+    @PublicEvolving
+    public LakeTieringJobBuilder withReaderMetricsRegistrar(
+            TieringReaderMetricsRegistrar readerMetricsRegistrar) {
+        this.readerMetricsRegistrar = checkNotNull(readerMetricsRegistrar);
+        return this;
+    }
+
     @SuppressWarnings({"rawtypes", "unchecked"})
     public JobClient build() throws Exception {
         // get the lake storage plugin
@@ -92,7 +110,8 @@ public class LakeTieringJobBuilder {
 
         // build tiering source
         TieringSource.Builder<?> tieringSourceBuilder =
-                new TieringSource.Builder<>(flussConfig, lakeTieringConfig, lakeTieringFactory);
+                new TieringSource.Builder<>(flussConfig, lakeTieringConfig, lakeTieringFactory)
+                        .withReaderMetricsRegistrar(readerMetricsRegistrar);
         if (flussConfig.get(POLL_TIERING_TABLE_INTERVAL) != null) {
             tieringSourceBuilder.withPollTieringTableIntervalMs(
                     flussConfig.get(POLL_TIERING_TABLE_INTERVAL).toMillis());
