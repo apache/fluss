@@ -40,20 +40,12 @@ public class TableLookup implements Lookup {
     private final SchemaGetter schemaGetter;
     private final MetadataUpdater metadataUpdater;
     private final LookupClient lookupClient;
-    @Nullable private final FlussConnection connection;
+    private final FlussConnection connection;
 
     @Nullable private final List<String> lookupColumnNames;
 
     private final boolean insertIfNotExists;
     private final boolean historicalPartitionFallbackEnabled;
-
-    public TableLookup(
-            TableInfo tableInfo,
-            SchemaGetter schemaGetter,
-            MetadataUpdater metadataUpdater,
-            LookupClient lookupClient) {
-        this(tableInfo, schemaGetter, metadataUpdater, lookupClient, null, null, false, true);
-    }
 
     public TableLookup(TableInfo tableInfo, SchemaGetter schemaGetter, FlussConnection connection) {
         this(
@@ -72,7 +64,7 @@ public class TableLookup implements Lookup {
             SchemaGetter schemaGetter,
             MetadataUpdater metadataUpdater,
             LookupClient lookupClient,
-            @Nullable FlussConnection connection,
+            FlussConnection connection,
             @Nullable List<String> lookupColumnNames,
             boolean insertIfNotExists,
             boolean historicalPartitionFallbackEnabled) {
@@ -179,7 +171,7 @@ public class TableLookup implements Lookup {
             }
             Schema.Index index =
                     findMatchingSecondaryIndex(tableInfo.getSchema(), lookupColumnNames);
-            if (connection != null && index != null && !isPrimaryKeyPrefix()) {
+            if (index != null && !isPrimaryKeyPrefix()) {
                 return SecondaryIndexLookuper.create(
                         tableInfo, schemaGetter, index, lookupColumnNames, connection);
             }
