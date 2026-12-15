@@ -987,14 +987,15 @@ final class ReplicaTest extends ReplicaTestBase {
         log.updateLakeLogStartOffset(0L);
         log.updateRemoteLogOffsets(1L, 2L, 2L);
         assertThat(log.logStartOffset()).isZero();
-        assertThat(log.walStartOffset()).isEqualTo(1L);
+        assertThat(log.logStartOffsetExcludingLake()).isEqualTo(1L);
         makeKvReplicaAsLeader(replica, 2);
         assertThat(replica.getAllIndexAckedOffset()).isEqualTo(1L);
         assertThat(log.getMinRetainOffset()).isEqualTo(1L);
     }
 
     @Test
-    void testIndexedRecoveryRejectsWalStartAboveHighWatermark(@TempDir File dir) throws Exception {
+    void testIndexedRecoveryRejectsLogStartOffsetAboveHighWatermark(@TempDir File dir)
+            throws Exception {
         Replica replica =
                 indexedReplica(new TestSnapshotContext(dir.getPath()), IndexVisibility.ASYNC, true);
         replica.getLogTablet().updateLakeLogStartOffset(0L);

@@ -326,10 +326,10 @@ public final class Replica {
 
         this.logTablet = createLog(dataDir, watermarkReader);
         this.indexWatermarks =
-                tableInfo.getSchema().getIndexes().isEmpty()
-                        ? null
-                        : new ReplicaIndexWatermarks(
-                                logTablet, watermarkReader.readAllIndexAckedOffset(tableBucket));
+                hasIndexes()
+                        ? new ReplicaIndexWatermarks(
+                                logTablet, watermarkReader.readAllIndexAckedOffset(tableBucket))
+                        : null;
         this.remoteDataDir = remoteDataDir;
         this.clock = clock;
         this.remoteLogManager = remoteLogManager;
@@ -388,7 +388,7 @@ public final class Replica {
 
     /** Returns whether this replica belongs to a main table with secondary indexes. */
     public boolean hasIndexes() {
-        return indexWatermarks != null;
+        return !tableInfo.getSchema().getIndexes().isEmpty();
     }
 
     private long snapshotRetentionBoundary(long snapshotOffset) {

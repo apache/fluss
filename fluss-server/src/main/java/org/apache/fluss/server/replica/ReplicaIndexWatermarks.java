@@ -46,18 +46,18 @@ final class ReplicaIndexWatermarks {
     }
 
     void onLeaderActivated(long snapshotRetainOffset) {
-        long walStartOffset = logTablet.walStartOffset();
+        long logStartOffset = logTablet.logStartOffsetExcludingLake();
         long highWatermark = logTablet.getHighWatermark();
         checkState(
-                walStartOffset <= highWatermark,
+                logStartOffset <= highWatermark,
                 "WAL start offset %s exceeds high watermark %s for %s.",
-                walStartOffset,
+                logStartOffset,
                 highWatermark,
                 logTablet.getTableBucket());
         long minRetainOffset;
         synchronized (this) {
             allIndexAckedOffset =
-                    Math.max(walStartOffset, Math.min(allIndexAckedOffset, highWatermark));
+                    Math.max(logStartOffset, Math.min(allIndexAckedOffset, highWatermark));
             this.snapshotRetainOffset = snapshotRetainOffset;
             minRetainOffset = leaderMinRetainOffset();
         }

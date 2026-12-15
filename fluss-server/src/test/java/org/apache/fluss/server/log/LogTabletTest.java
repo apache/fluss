@@ -122,19 +122,19 @@ final class LogTabletTest extends LogTestBase {
     }
 
     @Test
-    void testWalStartOffsetExcludesLakeAndEmptyLocalTail() throws Exception {
+    void testLogStartOffsetExcludingLakeIgnoresEmptyLocalTail() throws Exception {
         logTablet.updateLakeLogStartOffset(0L);
         logTablet.updateRemoteLogOffsets(10L, 20L, 20L);
         assertThat(logTablet.localLogStartOffset()).isEqualTo(logTablet.localLogEndOffset());
-        assertThat(logTablet.walStartOffset()).isEqualTo(10L);
+        assertThat(logTablet.logStartOffsetExcludingLake()).isEqualTo(10L);
         logTablet.appendAsLeader(genMemoryLogRecordsByObject(DATA1));
         assertThat(logTablet.localLogEndOffset()).isEqualTo(10L);
-        assertThat(logTablet.walStartOffset()).isZero();
+        assertThat(logTablet.logStartOffsetExcludingLake()).isZero();
         logTablet.truncateFullyAndStartAt(20L);
         assertThat(logTablet.logStartOffset()).isZero();
-        assertThat(logTablet.walStartOffset()).isEqualTo(10L);
+        assertThat(logTablet.logStartOffsetExcludingLake()).isEqualTo(10L);
         logTablet.updateRemoteLogOffsets(Long.MAX_VALUE, -1L, 20L);
-        assertThat(logTablet.walStartOffset()).isEqualTo(20L);
+        assertThat(logTablet.logStartOffsetExcludingLake()).isEqualTo(20L);
     }
 
     @Test

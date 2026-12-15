@@ -220,13 +220,16 @@ public final class LogTablet {
         return remoteLogStartOffset <= fetchOffset && fetchOffset < remoteLogEndOffset;
     }
 
-    /** The available start offset of the log tablet, maybe on local log or remote log. */
+    /** Returns the earliest start offset across local log, remote log, and lake storage. */
     public long logStartOffset() {
         return Math.min(Math.min(localLogStartOffset(), remoteLogStartOffset), lakeLogStartOffset);
     }
 
-    /** Returns the earliest offset available in local or remote WAL, excluding lake storage. */
-    public long walStartOffset() {
+    /**
+     * Returns the earliest start offset across local and remote logs, excluding lake storage. If
+     * the local log is empty and a remote log is available, returns the remote start offset.
+     */
+    public long logStartOffsetExcludingLake() {
         long localStart = localLogStartOffset();
         long remoteStart = remoteLogStartOffset;
         if (remoteStart != Long.MAX_VALUE && localStart == localLogEndOffset()) {
