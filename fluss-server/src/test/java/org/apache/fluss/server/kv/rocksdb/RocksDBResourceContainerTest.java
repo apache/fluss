@@ -189,26 +189,6 @@ class RocksDBResourceContainerTest {
         }
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testDedupPointLookupOptions(boolean dedup) throws Exception {
-        Configuration conf = new Configuration();
-        conf.set(ConfigOptions.KV_PARTITIONED_INDEX_FILTERS, true);
-        try (RocksDBResourceContainer container = new RocksDBResourceContainer(conf, null)) {
-            ColumnFamilyOptions options = container.getColumnOptions(dedup);
-            BlockBasedTableConfig table = (BlockBasedTableConfig) options.tableFormatConfig();
-            assertThat(options.memtableWholeKeyFiltering()).isEqualTo(dedup);
-            assertThat(options.memtablePrefixBloomSizeRatio()).isEqualTo(dedup ? 0.02 : 0.0);
-            assertThat(table.dataBlockIndexType())
-                    .isEqualTo(
-                            dedup
-                                    ? DataBlockIndexType.kDataBlockBinaryAndHash
-                                    : DataBlockIndexType.kDataBlockBinarySearch);
-            assertThat(table.indexType()).isEqualTo(IndexType.kTwoLevelIndexSearch);
-            assertThat(table.partitionFilters()).isTrue();
-        }
-    }
-
     @Test
     void testPartitioningDefaultsAndOverrides() throws Exception {
         for (boolean caching : new boolean[] {false, true}) {
@@ -568,6 +548,8 @@ class RocksDBResourceContainerTest {
             assertThat(columnOptions.maxWriteBufferNumber()).isEqualTo(4);
             assertThat(columnOptions.minWriteBufferNumberToMerge()).isEqualTo(2);
             assertThat(columnOptions.writeBufferSize()).isEqualTo(64 * SizeUnit.MB);
+            assertThat(columnOptions.memtableWholeKeyFiltering()).isTrue();
+            assertThat(columnOptions.memtablePrefixBloomSizeRatio()).isEqualTo(0.02);
             assertThat(columnOptions.compressionPerLevel())
                     .isEqualTo(
                             Arrays.asList(
@@ -579,6 +561,9 @@ class RocksDBResourceContainerTest {
                     (BlockBasedTableConfig) columnOptions.tableFormatConfig();
             assertThat(tableConfig.blockSize()).isEqualTo(4 * SizeUnit.KB);
             assertThat(tableConfig.metadataBlockSize()).isEqualTo(8 * SizeUnit.KB);
+            assertThat(tableConfig.dataBlockIndexType())
+                    .isEqualTo(DataBlockIndexType.kDataBlockBinaryAndHash);
+            assertThat(tableConfig.dataBlockHashTableUtilRatio()).isEqualTo(0.75);
             assertThat(optionsContainer.getBlockCache()).isInstanceOf(HyperClockCache.class);
             assertThat(tableConfig.filterPolicy() instanceof BloomFilter).isTrue();
         }

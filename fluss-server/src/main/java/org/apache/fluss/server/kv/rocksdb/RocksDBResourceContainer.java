@@ -56,6 +56,7 @@ import javax.annotation.Nullable;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -332,19 +333,14 @@ public class RocksDBResourceContainer implements AutoCloseable {
         return sharedWriteBufferManager;
     }
 
-    @VisibleForTesting
+    /** Gets the RocksDB {@link ColumnFamilyOptions} to be used for all RocksDB instances. */
     public ColumnFamilyOptions getColumnOptions() {
-        return getColumnOptions(false);
-    }
-
-    /** Builds column family options for the tablet, including point lookups for dedup keys. */
-    public ColumnFamilyOptions getColumnOptions(boolean dedup) {
         // initial options from common profile
         ColumnFamilyOptions opt = createBaseCommonColumnOptions();
         handlesToClose.add(opt);
 
         // load configurable options on top of pre-defined profile
-        setColumnFamilyOptionsFromConfigurableOptions(opt, dedup);
+        setColumnFamilyOptionsFromConfigurableOptions(opt, handlesToClose);
         if (prefixLayout != null) {
             opt.useLayoutPrefixExtractor(prefixLayout);
         }
@@ -467,7 +463,7 @@ public class RocksDBResourceContainer implements AutoCloseable {
 
     @SuppressWarnings("ConstantConditions")
     private ColumnFamilyOptions setColumnFamilyOptionsFromConfigurableOptions(
-            ColumnFamilyOptions currentOptions, boolean dedup) {
+            ColumnFamilyOptions currentOptions, Collection<AutoCloseable> handlesToClose) {
 
         currentOptions.setCompactionStyle(
                 toRocksDbCompactionStyle(internalGetOption(ConfigOptions.KV_COMPACTION_STYLE)));
@@ -487,6 +483,9 @@ public class RocksDBResourceContainer implements AutoCloseable {
 
         currentOptions.setWriteBufferSize(
                 internalGetOption(ConfigOptions.KV_WRITE_BUFFER_SIZE).getBytes());
+
+        // OptimizeForPointLookup would replace the table factory and its block cache.
+        currentOptions.setMemtableWholeKeyFiltering(true).setMemtablePrefixBloomSizeRatio(0.02);
 
         currentOptions.setMaxWriteBufferNumber(
                 internalGetOption(ConfigOptions.KV_MAX_WRITE_BUFFER_NUMBER));
@@ -514,6 +513,10 @@ public class RocksDBResourceContainer implements AutoCloseable {
                 .setFormatVersion(FROCKSDB_COMPATIBLE_FORMAT_VERSION)
                 .setChecksumType(ChecksumType.kCRC32c)
                 .setUniformCvThreshold(-1);
+
+        blockBasedTableConfig
+                .setDataBlockIndexType(DataBlockIndexType.kDataBlockBinaryAndHash)
+                .setDataBlockHashTableUtilRatio(0.75);
 
         blockBasedTableConfig.setBlockSize(
                 internalGetOption(ConfigOptions.KV_BLOCK_SIZE).getBytes());
@@ -570,14 +573,6 @@ public class RocksDBResourceContainer implements AutoCloseable {
             handlesToClose.add(bloomFilter);
             blockBasedTableConfig.setWholeKeyFiltering(wholeKeyFiltering);
             blockBasedTableConfig.setFilterPolicy(bloomFilter);
-        }
-
-        if (dedup) {
-            // OptimizeForPointLookup would replace the table factory and its block cache.
-            currentOptions.setMemtableWholeKeyFiltering(true).setMemtablePrefixBloomSizeRatio(0.02);
-            blockBasedTableConfig
-                    .setDataBlockIndexType(DataBlockIndexType.kDataBlockBinaryAndHash)
-                    .setDataBlockHashTableUtilRatio(0.75);
         }
 
         return currentOptions.setTableFormatConfig(blockBasedTableConfig);
