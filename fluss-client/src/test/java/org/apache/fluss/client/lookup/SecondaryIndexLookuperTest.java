@@ -161,18 +161,18 @@ class SecondaryIndexLookuperTest {
         assertThatThrownBy(() -> lookup.lookupBy("id", "k").createLookuper())
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Please use primary key lookup");
-        assertThat(SecondaryIndexLookuper.findMatchingIndex(schema, columns).getIndexName())
+        assertThat(TableLookup.findMatchingSecondaryIndex(schema, columns).getIndexName())
                 .isEqualTo("fast");
-        assertThat(SecondaryIndexLookuper.findMatchingIndex(schema, keys).getIndexName())
+        assertThat(TableLookup.findMatchingSecondaryIndex(schema, keys).getIndexName())
                 .isEqualTo("async");
         assertThat(
-                        SecondaryIndexLookuper.findMatchingIndex(schema, Arrays.asList("b", "a"))
+                        TableLookup.findMatchingSecondaryIndex(schema, Arrays.asList("b", "a"))
                                 .getIndexName())
                 .isEqualTo("composite");
-        assertThat(SecondaryIndexLookuper.findMatchingIndex(schema, Arrays.asList("v", "v")))
+        assertThat(TableLookup.findMatchingSecondaryIndex(schema, Arrays.asList("v", "v")))
                 .isNull();
         assertThat(
-                        SecondaryIndexLookuper.findMatchingIndex(
+                        TableLookup.findMatchingSecondaryIndex(
                                 schema, Collections.singletonList("unknown")))
                 .isNull();
     }

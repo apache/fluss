@@ -24,8 +24,6 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.IndexTableInfo;
-import org.apache.fluss.metadata.IndexType;
-import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
@@ -42,7 +40,6 @@ import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.concurrent.FutureUtils;
 
-import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
 import java.util.ArrayList;
@@ -79,28 +76,6 @@ final class SecondaryIndexLookuper implements Lookuper {
     private final KeyEncoder encoder;
     private final BucketingFunction bucketing = BucketingFunction.of(null);
     private final FixedSchemaDecoder decoder;
-
-    @Nullable
-    static Schema.Index findMatchingIndex(Schema schema, List<String> columns) {
-        Set<String> requested = new HashSet<>(columns);
-        if (requested.size() != columns.size()) {
-            return null;
-        }
-        Schema.Index asyncIndex = null;
-        for (Schema.Index index : schema.getIndexes()) {
-            if (index.getIndexType() == IndexType.SECONDARY
-                    && index.getColumnNames().size() == requested.size()
-                    && requested.containsAll(index.getColumnNames())) {
-                if (index.getVisibility() == IndexVisibility.SYNC) {
-                    return index;
-                }
-                if (asyncIndex == null) {
-                    asyncIndex = index;
-                }
-            }
-        }
-        return asyncIndex;
-    }
 
     static SecondaryIndexLookuper create(
             TableInfo table,

@@ -90,25 +90,7 @@ class SecondaryIndexLookupITCase {
             builder.primaryKey("id");
         }
         Schema schema = builder.index("idx", "v", "n").build();
-        BucketAssignment leader = BucketAssignment.of(0);
-        TableAssignment buckets = TableAssignment.builder().add(0, leader).add(1, leader).build();
-        CLUSTER.getMetadataManager()
-                .createDatabase(path.getDatabaseName(), DatabaseDescriptor.EMPTY, true);
-        tableId =
-                CLUSTER.getMetadataManager()
-                        .createTableWithIndexes(
-                                path,
-                                CLUSTER.getRemoteDataDir(),
-                                descriptor.schema(schema).build().withReplicationFactor(1),
-                                partitioned ? null : buckets,
-                                Collections.singletonMap("idx", buckets),
-                                ZkVersion.MATCH_ANY_VERSION.getVersion(),
-                                false);
-        long index =
-                CLUSTER.getZooKeeperClient()
-                        .getIndexRegistrations(path, schema)
-                        .get("idx")
-                        .getIndexTableId();
+        long index = createIndexedTable(descriptor.schema(schema).build());
         if (!partitioned) {
             CLUSTER.waitUntilTableReady(path);
         }
@@ -118,6 +100,56 @@ class SecondaryIndexLookupITCase {
         replica =
                 CLUSTER.waitAndGetLeaderReplica(
                         new TableBucket(index, FlussBucketingFunction.bucketForRowKey(prefix, 2)));
+    }
+
+    private long createIndexedTable(TableDescriptor descriptor) throws Exception {
+        BucketAssignment leader = BucketAssignment.of(0);
+        TableAssignment buckets = TableAssignment.builder().add(0, leader).add(1, leader).build();
+        CLUSTER.getMetadataManager()
+                .createDatabase(path.getDatabaseName(), DatabaseDescriptor.EMPTY, true);
+        tableId =
+                CLUSTER.getMetadataManager()
+                        .createTableWithIndexes(
+                                path,
+                                CLUSTER.getRemoteDataDir(),
+                                descriptor.withReplicationFactor(1),
+                                descriptor.isPartitioned() ? null : buckets,
+                                Collections.singletonMap("idx", buckets),
+                                ZkVersion.MATCH_ANY_VERSION.getVersion(),
+                                false);
+        return CLUSTER.getZooKeeperClient()
+                .getIndexRegistrations(path, descriptor.getSchema())
+                .get("idx")
+                .getIndexTableId();
+    }
+
+    @Test
+    void testPartitionedPrefixTakesPrecedenceOverIndex() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("a", DataTypes.INT())
+                        .column("b", DataTypes.INT())
+                        .column("id", DataTypes.INT())
+                        .column("pt", DataTypes.STRING())
+                        .primaryKey("a", "b", "id", "pt")
+                        .index("idx", "a", "b", "pt")
+                        .build();
+        long index =
+                createIndexedTable(
+                        TableDescriptor.builder()
+                                .schema(schema)
+                                .partitionedBy("pt")
+                                .distributedBy(2, "a")
+                                .build());
+        CLUSTER.waitAndGetLeaderReplica(new TableBucket(index, 0));
+        try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
+                Table table = connection.getTable(path)) {
+            Lookup lookup = table.newLookup();
+            assertThat(lookup.lookupBy("a", "pt", "b").createLookuper())
+                    .isInstanceOf(PrefixKeyLookuper.class);
+            assertThat(lookup.lookupBy("b", "pt", "a").createLookuper())
+                    .isInstanceOf(SecondaryIndexLookuper.class);
+        }
     }
 
     @Test

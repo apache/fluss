@@ -23,8 +23,9 @@ import java.util.Arrays;
 import java.util.List;
 
 /**
- * Creates a {@link Lookuper} for a primary key table. Lookups use the full primary key by default,
- * or a primary key prefix or secondary index configured via {@link #lookupBy(List)}.
+ * Used to configure and create a {@link Lookuper} to lookup rows of a primary key table. The built
+ * lookuper can lookup by the full primary key, or by a primary key prefix or secondary index when
+ * configured via {@link #lookupBy}.
  *
  * <p>{@link Lookup} objects are immutable and can be shared between threads. Refinement methods,
  * like {@link #lookupBy}, create new {@code Lookup} instances.
@@ -62,9 +63,19 @@ import java.util.List;
 public interface Lookup {
 
     /**
-     * Returns a new lookup using the specified columns. A primary key prefix takes precedence:
-     * include all partition columns and a proper prefix of the remaining primary key columns
-     * starting with all bucket keys in order. For the full primary key, omit {@code lookupBy}.
+     * Returns a new Lookup instance with the given lookup columns. By default, the lookup columns
+     * are the primary key columns of the table. A primary key prefix takes precedence over a
+     * secondary index. For the full primary key, omit {@code lookupBy}.
+     *
+     * <p>For prefix key lookup, the table must define a bucket key that is a prefix of the primary
+     * key. The lookup columns must be the bucket key, optionally followed by the next primary key
+     * columns, but not the whole primary key. For example, with the primary key [a, b, c, d] and
+     * the bucket key [a], the lookup columns can be [a], [a, b] or [a, b, c]. Lookups are routed by
+     * the bucket key and return only the rows matching all lookup columns.
+     *
+     * <p>We also support prefix key lookup for partitioned tables. The schema of the lookup columns
+     * should contain partition fields and bucket key. In addition, the schema of the lookup columns
+     * excluded partition fields should be a prefix of primary key excluded partition fields.
      *
      * <p>Otherwise the columns must exactly match a declared secondary index's column set, in any
      * order. A SYNC index takes precedence over an ASYNC index, which may miss recent matches.
@@ -107,8 +118,6 @@ public interface Lookup {
      * changed with ({@link #lookupBy(List)}) method.
      *
      * @return the lookuper
-     * @throws IllegalArgumentException if the specified columns match neither a valid primary key
-     *     prefix nor a declared secondary index, or specify the full primary key
      */
     Lookuper createLookuper();
 
