@@ -207,9 +207,7 @@ writer.flush();
 
 ## Supported Aggregate Functions
 
-Fluss currently supports the following aggregate functions:
-
-The Behavior and Null Handling entries below describe forward aggregation through `upsert(row)` or Flink INSERT / UPDATE_AFTER. Forward aggregation support does not imply retract support. Each function lists its native retract behavior; setting `fields.<column>.ignore-retract=true` preserves that field instead of applying a retract rule. See [Retract Validation and Paimon Compatibility](#retract-validation-and-paimon-compatibility) for the scope and timing of rejection.
+The descriptions below cover `upsert(row)` and Flink `INSERT` and `UPDATE_AFTER` events. For retraction behavior, see [Field Rules](#field-rules).
 
 ### count
 
@@ -219,7 +217,6 @@ Counts non-null input values for each primary key.
 - **Behavior**: Each non-null input contributes one, regardless of its numeric value. The first non-null input is stored as `1`.
 - **Null Handling**: Null inputs contribute zero. A null input initializes a `NULL` count to `0` and leaves an existing count unchanged.
 - **Partial Updates**: Only updates targeting this column contribute to the count. An untargeted count column retains its previous value, or remains `NULL` on the first write for a key. A targeted column follows the behavior above, including initialization to `0` for a null input.
-- **Retraction**: Not implemented. See [validation timing](#retract-validation-and-paimon-compatibility) and the field-level `ignore-retract` option.
 
 ```sql
 CREATE TABLE event_counts (
@@ -248,7 +245,6 @@ Aggregates values by computing the sum across multiple rows.
 - **Supported Data Types**: `TINYINT`, `SMALLINT`, `INT`, `BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL`
 - **Behavior**: Adds incoming values to the accumulator
 - **Null Handling**: Null values are ignored
-- **Retraction**: Supported: subtracts a non-null input; a null input leaves the accumulator unchanged. Retracting from a null accumulator produces the negative input. See [Field Rules](#field-rules) and [validation timing](#retract-validation-and-paimon-compatibility).
 
 **Example:**
 
@@ -305,7 +301,6 @@ Computes the product of values across multiple rows.
 - **Supported Data Types**: `TINYINT`, `SMALLINT`, `INT`, `BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL`
 - **Behavior**: Multiplies incoming values with the accumulator
 - **Null Handling**: Null values are ignored
-- **Retraction**: Divides a non-null accumulator by a non-null input. A null accumulator remains null; a null input preserves the accumulator. Integer division truncates, integral or decimal division by zero fails, and non-terminating decimal division fails. Decimal results use the field's scale and become null if their precision exceeds the field's precision. Floating-point division follows its Infinity/NaN rules. These rules follow Paimon 2.1.0; they do not reconstruct factors lost through zero or overflow. See [validation timing](#retract-validation-and-paimon-compatibility).
 
 **Example:**
 <Tabs>
@@ -367,7 +362,6 @@ Identifies and retains the maximum value.
 - **Supported Data Types**: `CHAR`, `STRING`, `TINYINT`, `SMALLINT`, `INT`, `BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL`, `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMP_LTZ`
 - **Behavior**: Keeps the larger value between accumulator and incoming value
 - **Null Handling**: Null values are ignored
-- **Retraction**: Not implemented; the stored maximum does not retain the other values needed to recompute a maximum after a contribution is removed. See [validation timing](#retract-validation-and-paimon-compatibility).
 
 **Example:**
 <Tabs>
@@ -426,7 +420,6 @@ Identifies and retains the minimum value.
 - **Supported Data Types**: `CHAR`, `STRING`, `TINYINT`, `SMALLINT`, `INT`, `BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL`, `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMP_LTZ`
 - **Behavior**: Keeps the smaller value between accumulator and incoming value
 - **Null Handling**: Null values are ignored
-- **Retraction**: Not implemented; the stored minimum does not retain the other values needed to recompute a minimum after a contribution is removed. See [validation timing](#retract-validation-and-paimon-compatibility).
 
 **Example:**
 <Tabs>
@@ -484,7 +477,6 @@ Replaces the previous value with the most recently received value.
 - **Supported Data Types**: All data types
 - **Behavior**: Always uses the latest incoming value
 - **Null Handling**: Null values will overwrite previous values
-- **Retraction**: Supported: clears the field to null, including for a null retract input. It does not restore an earlier value. See [validation timing](#retract-validation-and-paimon-compatibility).
 
 **Example:**
 <Tabs>
@@ -552,10 +544,6 @@ TableDescriptor.builder()
 
 **Key behavior:** Null values overwrite existing values, treating null as a valid value to be stored.
 
-:::note Retraction
-`last_value` clears the field to null on every retract, regardless of whether the input matches the current value. It neither restores an earlier value nor searches for a matching historical contribution. For example, retracting `'B'` when the current value is `'C'` produces null. This is the field's retract rule, aligned with Paimon aggregation semantics. The row itself remains present. See [Retraction](#retraction) for the operation and row-existence contracts.
-:::
-
 ### last_value_ignore_nulls
 
 Replaces the previous value with the latest non-null value. This is the **default aggregate function** when no function is specified.
@@ -563,7 +551,6 @@ Replaces the previous value with the latest non-null value. This is the **defaul
 - **Supported Data Types**: All data types
 - **Behavior**: Uses the latest incoming value only if it's not null
 - **Null Handling**: Null values are ignored, previous value is retained
-- **Retraction**: Supported: a non-null retract input clears the field to null; a null retract input preserves it. It does not restore an earlier non-null value. See [validation timing](#retract-validation-and-paimon-compatibility).
 
 **Example:**
 <Tabs>
@@ -640,7 +627,6 @@ Retrieves and retains the first non-null value seen for a field.
 - **Supported Data Types**: All data types
 - **Behavior**: Keeps the first received non-null value, ignores all subsequent values
 - **Null Handling**: Null values are treated as unset until a non-null value is received
-- **Retraction**: Not implemented; removing the first contribution does not select the next historical value. See [validation timing](#retract-validation-and-paimon-compatibility).
 
 This function has the same behavior as `first_value_ignore_nulls`. For example,
 `NULL -> 10 -> 20` produces `10`. In partial updates, omitting a field does not
@@ -705,7 +691,6 @@ Selects the first non-null value in a data set.
 - **Supported Data Types**: All data types
 - **Behavior**: Keeps the first received non-null value, ignores all subsequent values
 - **Null Handling**: Null values are ignored until a non-null value is received
-- **Retraction**: Not implemented; removing the first non-null contribution does not select the next historical value. See [validation timing](#retract-validation-and-paimon-compatibility).
 
 **Example:**
 <Tabs>
@@ -769,7 +754,6 @@ Concatenates multiple string values into a single string with a delimiter.
 - **Behavior**: Concatenates values using the specified delimiter
 - **Null Handling**: Null values are skipped
 - **Delimiter**: Specify delimiter directly in the aggregation function (default is comma `,`)
-- **Retraction**: Not implemented; forward concatenation does not remove retracted contributions. See [validation timing](#retract-validation-and-paimon-compatibility).
 
 **Example:**
 <Tabs>
@@ -832,7 +816,6 @@ Alias for `listagg`. Concatenates multiple string values into a single string wi
 - **Behavior**: Same as `listagg` - concatenates values using the specified delimiter
 - **Null Handling**: Null values are skipped
 - **Delimiter**: Specify delimiter directly in the aggregation function (default is comma `,`)
-- **Retraction**: Not implemented, as with `listagg`. See [validation timing](#retract-validation-and-paimon-compatibility).
 
 **Example:**
 <Tabs>
@@ -899,7 +882,6 @@ Aggregates serialized 32-bit RoaringBitmap values by union.
 - **Supported Data Types**: `BYTES`
 - **Behavior**: ORs incoming bitmaps with the accumulator
 - **Null Handling**: Null values are ignored
-- **Retraction**: Not implemented; bitmap union does not retain contribution counts for removing values. See [validation timing](#retract-validation-and-paimon-compatibility).
 
 **Example:**
 <Tabs>
@@ -963,7 +945,6 @@ Aggregates serialized 64-bit RoaringBitmap values by union.
 - **Supported Data Types**: `BYTES`
 - **Behavior**: ORs incoming bitmaps with the accumulator
 - **Null Handling**: Null values are ignored
-- **Retraction**: Not implemented; bitmap union does not retain contribution counts for removing values. See [validation timing](#retract-validation-and-paimon-compatibility).
 
 **Example:**
 <Tabs>
@@ -1035,7 +1016,6 @@ Aggregates serialized Apache DataSketches HLL sketch values by union.
 - **Supported Data Types**: `BYTES`
 - **Behavior**: Merges incoming HLL sketches with the accumulator and stores compact serialized sketch bytes
 - **Null Handling**: Null values are ignored
-- **Retraction**: Not supported. Set `fields.<column>.ignore-retract=true` to preserve the sketch on retract. See [validation timing](#retract-validation-and-paimon-compatibility).
 
 **Example:**
 <Tabs>
@@ -1104,7 +1084,6 @@ feature distributions.
 - **Supported Data Types**: `BYTES`
 - **Behavior**: Merges incoming KLL doubles sketches with the accumulator and stores serialized sketch bytes
 - **Null Handling**: Null values are ignored
-- **Retraction**: Not supported. Set `fields.<column>.ignore-retract=true` to preserve the sketch on retract. See [validation timing](#retract-validation-and-paimon-compatibility).
 
 **Example:**
 <Tabs>
@@ -1170,7 +1149,6 @@ Evaluates whether all boolean values in a set are true (logical AND).
 - **Supported Data Types**: `BOOLEAN`
 - **Behavior**: Returns true only if all values are true
 - **Null Handling**: Null values are ignored
-- **Retraction**: Not implemented; the accumulator does not retain the contribution counts needed to reverse AND. See [validation timing](#retract-validation-and-paimon-compatibility).
 
 **Example:**
 <Tabs>
@@ -1228,7 +1206,6 @@ Checks if at least one boolean value in a set is true (logical OR).
 - **Supported Data Types**: `BOOLEAN`
 - **Behavior**: Returns true if any value is true
 - **Null Handling**: Null values are ignored
-- **Retraction**: Not implemented; the accumulator does not retain the contribution counts needed to reverse OR. See [validation timing](#retract-validation-and-paimon-compatibility).
 
 **Example:**
 <Tabs>
@@ -1289,7 +1266,6 @@ Appends input arrays to the stored array and keeps the last `size` elements.
 - **Null Handling**: A null input leaves the column unchanged
 - **Size**: Required, a positive integer. Creating a table without it fails
 - **Distinct**: Optional `distinct` parameter, default `false`. When `true`, removes duplicates before keeping the last `size` distinct elements. Elements are ordered by their last occurrence, including duplicates within an input array. Null elements count as one distinct value. Element equality follows `collect(distinct)`
-- **Retraction**: Not implemented; the bounded array does not retain discarded elements to restore after a retract. Paimon 2.1.0 has no built-in `last_n` counterpart. See [validation timing](#retract-validation-and-paimon-compatibility).
 
 For example, with `size=3` and `distinct=true`, inputs `['a', 'b', 'c', 'c']` produce `['a', 'b', 'c']`. Appending `['b']` then produces `['a', 'c', 'b']`.
 
@@ -1358,7 +1334,6 @@ Collects array elements into a single array.
 - **Ordering**: Elements follow the order writes reach the server. With `distinct=true`, the first occurrence of each element is retained
 - **Null Handling**: Null elements are retained; null inputs are ignored
 - **Parameters**: `distinct` (`true` or `false`, default is `false`)
-- **Retraction**: Removes one matching accumulated occurrence per input element, including null, and preserves the order of the remaining elements. Unmatched elements are ignored. Distinct aggregation does not retain contribution counts, so retracting an element can remove the result of multiple contributions. A retract received before its contribution is not remembered. See [Field Rules](#field-rules) and [validation timing](#retract-validation-and-paimon-compatibility).
 
 :::note
 The collected array has no size limit. Every update rewrites the whole stored array. With the default `'table.changelog.image' = 'full'`, both the old and the new array are also written to the changelog on every update. As the array grows, so do memory usage, write costs, and changelog volume. Use `last_n` when only a bounded number of recent elements is needed.
@@ -1417,7 +1392,6 @@ Merges map values by combining key-value pairs. For duplicate keys, the latest v
 - **Supported Data Types**: `MAP<K, V>`
 - **Behavior**: Merges maps, overriding earlier values for duplicate keys
 - **Null Handling**: Null keys are not allowed; null values are allowed
-- **Retraction**: Removes entries whose keys occur in the retract map, regardless of the supplied values, including null. Overwritten values are not restored. A null input preserves the accumulator, and a retract received before its contribution is not remembered. Binary keys are matched by content. See [Field Rules](#field-rules) and [validation timing](#retract-validation-and-paimon-compatibility).
 
 **Example:**
 <Tabs>
@@ -1465,7 +1439,7 @@ TableDescriptor.builder()
 
 ## Retraction
 
-Retraction applies each field's retract rule to an input contribution. It does not restore a previous row or reconstruct the history of values for a key. The implemented rules for `sum`, `product`, `collect`, `merge_map`, `last_value`, and `last_value_ignore_nulls` follow [Paimon 2.1.0 aggregation semantics](https://paimon.apache.org/docs/2.1/primary-key-table/merge-engine/aggregation/), where the last function is named `last_non_null_value`. See [Retract Validation and Paimon Compatibility](#retract-validation-and-paimon-compatibility) for the function coverage and validation timing.
+Retraction applies each field's retract rule to an input contribution. It does not restore a previous row or reconstruct the history of values for a key.
 
 The Java client exposes three distinct operations:
 
@@ -1496,7 +1470,11 @@ Flink's `table.optimizer.non-deterministic-update.strategy = TRY_RESOLVE` can ad
 | `last_value` | Clear the accumulator to null, including when the input is null. |
 | `last_value_ignore_nulls` | Clear the accumulator when the input is non-null; otherwise retain it. |
 
-These rules do not check whether the input matches a previously written contribution. In particular, the last-value functions do not retain earlier values to restore after a retract. SUM uses the field's numeric representation, so subtraction does not imply an exact inverse for every numeric value.
+Retraction is unavailable for `count`, `max`, `min`, `first_value`, `first_value_ignore_nulls`, `listagg`, `string_agg`, `rbm32`, `rbm64`, `hll_sketch`, `kll_double_sketch`, `bool_and`, `bool_or`, and `last_n`.
+
+These rules do not check whether the input matches a previously written contribution. In particular, the last-value functions do not retain earlier values to restore after a retract.
+
+With `collect` and `distinct=true`, two inputs containing the same element produce one stored occurrence. Retracting either input removes that occurrence. With `merge_map`, adding `1 -> A` and then `1 -> B` overwrites `A`. Retracting key `1` removes the entry. For both functions, a retract received before its contribution does not cancel a later upsert.
 
 Primary keys are retained. For partial writes, only target value fields are retracted; other fields retain their state. Retraction also applies when the key has no current row: each targeted field starts with a null accumulator. For example, retracting `(1, 3)` from an absent SUM key creates `(1, -3)`, including when the SUM column is declared `NOT NULL`. A retract that would produce NULL for a `NOT NULL` column fails the batch and identifies the column. A participating `NOT NULL` input to LAST_VALUE or LAST_VALUE_IGNORE_NULLS is rejected when the TabletServer handles the retract. Insert-only writes can still use these functions on `NOT NULL` columns.
 
@@ -1504,9 +1482,13 @@ Zero, a product of one, empty arrays or maps, and all-null aggregate fields do n
 
 ### Arithmetic Failures
 
+Integer SUM uses the same fixed-width arithmetic as forward aggregation, including wraparound at the type boundary. Decimal SUM subtraction returns `NULL` when the result exceeds the column's declared precision (and fails with `InvalidKvMutationException` on a `NOT NULL` column).
+
+Decimal PRODUCT results use the field's scale and become `NULL` if they exceed its precision. Division cannot recover factors lost through multiplication by zero or overflow.
+
 An arithmetic failure while retracting a field rejects the write batch with `InvalidKvMutationException`, a subclass of `InvalidRecordException`. The error identifies the field, aggregation function, table ID, bucket and encoded primary key, and includes the arithmetic failure reason. Valid writes to other keys in the same batch also fail.
 
-For example, a `DECIMAL(10, 2)` PRODUCT accumulator stores `1.33 * 1.33` as `1.77`. Retracting `1.33` then requires the non-terminating division `1.77 / 1.33`, which fails under the exact division rules shared with Paimon 2.1.0.
+For example, a `DECIMAL(10, 2)` PRODUCT accumulator stores `1.33 * 1.33` as `1.77`. Retracting `1.33` then requires the non-terminating division `1.77 / 1.33`, which fails because decimal division must be exact.
 
 In a Flink job, the failed write causes task failure. Recovery can replay the same contribution and fail again until the input or computation is corrected. Locate the record using the error context and inspect its field values and numeric constraints.
 
@@ -1546,44 +1528,11 @@ For an aggregation sink with `sink.enable-retract=true`:
 
 Java callers can use `UpsertWriter.retract(row)` (or `TypedUpsertWriter.retract(record)`) in the default merge mode independently of the sink option. An `OVERWRITE` writer rejects retract calls before enqueueing them. DataStream applications with custom serializers choose their operation types explicitly; configure `.setOption("sink.enable-retract", "true")` on `FlussSinkBuilder` to enable their RETRACT operations, and both UPSERT and RETRACT use the target columns configured on the writer. The table's field rules apply to each retract.
 
-### Retract Validation and Paimon Compatibility
-
-#### Fluss Validation
+### Retract Validation
 
 The Flink SQL sink validates its job options during planning, including `sink.enable-retract` compatibility with `sink.ignore-delete`, `table.exec.sink.upsert-materialize`, and `client.writer.enable-idempotence`. Field rules are validated when the table is created and stored in its schema; statement hints cannot change them. A Java writer checks `client.writer.enable-idempotence` when `retract()` is called. The server checks participating fields against the record's input schema, the writer's target columns and the persisted aggregation rules. An unsupported participating field produces an `InvalidKvMutationException` that identifies the column.
 
 For example, a table with a SUM field and a MAX field accepts forward contributions to both, even with retract enabled. An actual retract targeting both fields fails for MAX. Targeting only the SUM field, or configuring the MAX field with `ignore-retract=true`, permits the retract while preserving MAX. Ignoring retract does not recompute the maximum after a historical maximum is removed.
-
-#### Paimon Validation
-
-Paimon 2.1.0 also checks field retract support at runtime. Retracting a field whose function does not implement retract throws `UnsupportedOperationException` unless the field ignores retract.
-
-The following table compares native field retract support, before applying `ignore-retract`. It does not imply that corresponding functions have identical forward aggregation or configuration options.
-
-| Fluss function | Fluss native retract | Paimon 2.1.0 counterpart and native retract |
-| --- | --- | --- |
-| `sum` | Supported; subtraction | `sum`: supported; subtraction |
-| `count` | Not implemented | No built-in `count`; use `sum` over numeric contributions |
-| `product` | Supported; division with numeric division constraints | `product`: supported; division with numeric division constraints |
-| `max` | Not implemented | `max`: not implemented |
-| `min` | Not implemented | `min`: not implemented |
-| `last_value` | Supported; clear to null | `last_value`: supported; clear to null |
-| `last_value_ignore_nulls` | Supported; clear on non-null input | `last_non_null_value`: supported; clear on non-null input |
-| `first_value` | Not implemented | `first_value`: not implemented |
-| `first_value_ignore_nulls` | Not implemented | `first_non_null_value`: not implemented |
-| `listagg` | Not implemented | `listagg`: not implemented |
-| `string_agg` | Not implemented | No separate built-in under this name; the related `listagg` does not implement retract |
-| `rbm32` | Not implemented | `rbm32`: not implemented |
-| `rbm64` | Not implemented | `rbm64`: not implemented |
-| `hll_sketch` | Not implemented | `hll_sketch`: not implemented |
-| `kll_double_sketch` | Not implemented | No built-in counterpart |
-| `bool_and` | Not implemented | `bool_and`: not implemented |
-| `bool_or` | Not implemented | `bool_or`: not implemented |
-| `last_n` | Not implemented | No built-in counterpart |
-| `collect` | Best-effort removal of matching elements | `collect`: best-effort removal of matching elements |
-| `merge_map` | Best-effort removal by retracted keys; no restoration of overwritten values | `merge_map`: best-effort removal by retracted keys; no restoration of overwritten values |
-
-The [ordering and overlapping-contribution limitations](https://paimon.apache.org/docs/2.1/primary-key-table/merge-engine/aggregation/#retraction) of Paimon's `collect` and `merge_map` also apply to Fluss. For example, collecting the same element from two inputs with `distinct=true` stores one occurrence; retracting one input can remove that stored occurrence. Merging `1 -> A`, then `1 -> B`, and retracting key `1` removes the entry without restoring `A`. A retract processed before its contribution does not cancel a later upsert. These are field rules, not historical restoration guarantees. For fields without native retract support, `ignore-retract=true` preserves the current field value while other fields retract; it does not implement the missing inverse operation.
 
 ### Ordering and Recovery
 
@@ -1591,11 +1540,9 @@ Each retract is processed independently in the order received. An adjacent retra
 
 Retract is not idempotent: applying a SUM retract twice subtracts the contribution twice. The client requires `client.writer.enable-idempotence` so transport retries can use writer-batch deduplication. This deduplication applies within a writer session; application replay with a new writer requires a recovery protocol. Flink undo recovery restores checkpoint state using OVERWRITE and is distinct from normal retract processing.
 
-Upgrade all TabletServers to support `PUT_KV` v4 or later before enabling retract. Writers keep the legacy KV batch layout until their first `retract()` call, after which they send mutation-typed batches requiring `PUT_KV` v4 (records from other writers sharing the same `Connection` may also be appended to an active mutation-typed batch; protocol version requirements apply per sent batch).
+Upgrade all TabletServers before enabling retraction.
 
 SQL writers already running before `ADD COLUMN` keep using their original schema, so retract skips newly added fields. A sink can restart across `ADD COLUMN` with an explicit target-column list that is a strict subset of the planned table columns (for example, `INSERT INTO table_name (k, col1)` on a table planned with `k`, `col1`, and `col2`). Upserts and retracts remain scoped to that list. Listing every planned column is a full-row write: the retract-enabled sink fails to initialize with a `ValidationException` after `ADD COLUMN`. To evolve a full-row job, stop it with a savepoint, replan against the new schema or use a partial target-column list, and restore from the savepoint.
-
-Integer SUM uses the same fixed-width arithmetic as forward aggregation, including wraparound at the type boundary. Decimal SUM subtraction returns `NULL` when the result exceeds the column's declared precision (and fails with `InvalidKvMutationException` on a `NOT NULL` column).
 
 ## Delete Behavior
 
