@@ -63,7 +63,7 @@ final class SecondaryIndexLookuper implements Lookuper {
     private final InternalRow.FieldGetter[] indexColumnGettersInLookupKey;
     private final InternalRow.FieldGetter[] indexColumnGettersInMainRow;
     private final InternalRow.FieldGetter[] primaryKeyGetters;
-    private final LookupClient lookupClient;
+    private final SecondaryIndexLookup indexLookup;
     private final Lookuper mainTableLookuper;
     private final IndexMetadata indexMetadata;
     private final KeyEncoder encoder;
@@ -77,7 +77,7 @@ final class SecondaryIndexLookuper implements Lookuper {
             List<String> lookupColumns,
             IndexMetadata indexMetadata,
             Lookuper mainTableLookuper,
-            LookupClient lookupClient) {
+            SecondaryIndexLookup indexLookup) {
         IndexTableInfo indexTableInfo =
                 IndexTableInfo.derive(
                         mainTableInfo,
@@ -90,7 +90,7 @@ final class SecondaryIndexLookuper implements Lookuper {
         RowType indexKeyRowType = indexTableInfo.getRowType().project(indexColumns);
         this.encoder = KeyEncoder.ofIndexKeyEncoder(indexKeyRowType, indexColumns);
         this.decoder = new FixedSchemaDecoder(KvFormat.COMPACTED, indexTableInfo.getSchema());
-        this.lookupClient = lookupClient;
+        this.indexLookup = indexLookup;
         this.indexMetadata = indexMetadata;
         this.mainTableLookuper = mainTableLookuper;
         RowType mainType = mainTableInfo.getRowType();
@@ -120,11 +120,11 @@ final class SecondaryIndexLookuper implements Lookuper {
         byte[] prefix = encoder.encodeKey(indexKey);
         int bucket = bucketing.bucketing(prefix, indexMetadata.getBucketCount());
         CompletableFuture<List<byte[]>> response =
-                lookupClient.indexPrefixLookup(
+                indexLookup.prefixLookup(
                         indexMetadata,
                         bucket,
                         KvKeyLayout.NAMESPACED.encode(KvNamespace.DATA, prefix));
-        return lookupClient.trackIndexLookup(
+        return indexLookup.track(
                 response.exceptionally(this::handleIndexFailure)
                         .thenCompose(
                                 values -> {
@@ -132,9 +132,9 @@ final class SecondaryIndexLookuper implements Lookuper {
                                         return CompletableFuture.completedFuture(
                                                 new LookupResult(Collections.emptyList()));
                                     }
-                                    return lookupClient
-                                            .executeContinuation(
-                                                    () -> lookupMainTableRows(values, indexKey))
+                                    return CompletableFuture.supplyAsync(
+                                                    () -> lookupMainTableRows(values, indexKey),
+                                                    indexLookup.worker())
                                             .thenCompose(future -> future);
                                 }));
     }
@@ -183,10 +183,7 @@ final class SecondaryIndexLookuper implements Lookuper {
             }
         }
         return CompletableFuture.allOf(lookups.toArray(new CompletableFuture<?>[0]))
-                .thenCompose(
-                        ignored ->
-                                lookupClient.executeContinuation(
-                                        () -> filterMatches(lookups, indexKey)));
+                .thenApplyAsync(ignored -> filterMatches(lookups, indexKey), indexLookup.worker());
     }
 
     private LookupResult filterMatches(

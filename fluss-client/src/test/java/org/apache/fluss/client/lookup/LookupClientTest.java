@@ -139,15 +139,6 @@ class LookupClientTest {
     }
 
     @Test
-    void testInvalidIndexLimit() {
-        TestingMetadataUpdater updater = new TestingMetadataUpdater(Collections.emptyMap());
-        Configuration conf = new Configuration();
-        conf.set(ConfigOptions.CLIENT_LOOKUP_SECONDARY_INDEX_MAX_CANDIDATES, 0);
-        assertThatThrownBy(() -> new LookupClient(conf, updater))
-                .isInstanceOf(IllegalArgumentException.class);
-    }
-
-    @Test
     void testInvalidRetryBackoffConfiguration() {
         TestingMetadataUpdater metadataUpdater =
                 TestingMetadataUpdater.builder(Collections.emptyMap()).build();

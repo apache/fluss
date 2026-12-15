@@ -30,7 +30,10 @@ import javax.annotation.Nullable;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
+
+import static org.apache.fluss.utils.Preconditions.checkState;
 
 /** API for configuring and creating {@link Lookuper}. */
 public class TableLookup implements Lookup {
@@ -39,6 +42,7 @@ public class TableLookup implements Lookup {
     private final SchemaGetter schemaGetter;
     private final MetadataUpdater metadataUpdater;
     private final LookupClient lookupClient;
+    @Nullable private final Supplier<SecondaryIndexLookup> indexLookup;
 
     @Nullable private final List<String> lookupColumnNames;
 
@@ -50,7 +54,24 @@ public class TableLookup implements Lookup {
             SchemaGetter schemaGetter,
             MetadataUpdater metadataUpdater,
             LookupClient lookupClient) {
-        this(tableInfo, schemaGetter, metadataUpdater, lookupClient, null, false, true);
+        this(tableInfo, schemaGetter, metadataUpdater, lookupClient, null);
+    }
+
+    public TableLookup(
+            TableInfo tableInfo,
+            SchemaGetter schemaGetter,
+            MetadataUpdater metadataUpdater,
+            LookupClient lookupClient,
+            @Nullable Supplier<SecondaryIndexLookup> indexLookup) {
+        this(
+                tableInfo,
+                schemaGetter,
+                metadataUpdater,
+                lookupClient,
+                indexLookup,
+                null,
+                false,
+                true);
     }
 
     private TableLookup(
@@ -58,6 +79,7 @@ public class TableLookup implements Lookup {
             SchemaGetter schemaGetter,
             MetadataUpdater metadataUpdater,
             LookupClient lookupClient,
+            @Nullable Supplier<SecondaryIndexLookup> indexLookup,
             @Nullable List<String> lookupColumnNames,
             boolean insertIfNotExists,
             boolean historicalPartitionFallbackEnabled) {
@@ -65,6 +87,7 @@ public class TableLookup implements Lookup {
         this.schemaGetter = schemaGetter;
         this.metadataUpdater = metadataUpdater;
         this.lookupClient = lookupClient;
+        this.indexLookup = indexLookup;
         this.lookupColumnNames = lookupColumnNames;
         this.insertIfNotExists = insertIfNotExists;
         this.historicalPartitionFallbackEnabled = historicalPartitionFallbackEnabled;
@@ -77,6 +100,7 @@ public class TableLookup implements Lookup {
                 schemaGetter,
                 metadataUpdater,
                 lookupClient,
+                indexLookup,
                 lookupColumnNames,
                 true,
                 historicalPartitionFallbackEnabled);
@@ -89,6 +113,7 @@ public class TableLookup implements Lookup {
                 schemaGetter,
                 metadataUpdater,
                 lookupClient,
+                indexLookup,
                 lookupColumnNames,
                 insertIfNotExists,
                 false);
@@ -101,6 +126,7 @@ public class TableLookup implements Lookup {
                 schemaGetter,
                 metadataUpdater,
                 lookupClient,
+                indexLookup,
                 lookupColumnNames,
                 insertIfNotExists,
                 historicalPartitionFallbackEnabled);
@@ -161,6 +187,10 @@ public class TableLookup implements Lookup {
                     throw new IllegalArgumentException(
                             "insertIfNotExists cannot be enabled for secondary index lookup.");
                 }
+                checkState(
+                        indexLookup != null,
+                        "Secondary index lookup requires a connection. Use Table.newLookup().");
+                SecondaryIndexLookup execution = indexLookup.get();
                 IndexMetadata metadata =
                         metadataUpdater.resolveIndexMetadata(
                                 tableInfo.getTablePath(),
@@ -177,7 +207,7 @@ public class TableLookup implements Lookup {
                                 false,
                                 false);
                 return new SecondaryIndexLookuper(
-                        tableInfo, index, lookupColumnNames, metadata, pointLookup, lookupClient);
+                        tableInfo, index, lookupColumnNames, metadata, pointLookup, execution);
             }
             if (prefixKeys == null) {
                 prefixKeys =

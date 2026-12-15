@@ -19,11 +19,8 @@ package org.apache.fluss.client.lookup;
 
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.VisibleForTesting;
-import org.apache.fluss.cluster.IndexMetadata;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
-
-import javax.annotation.Nullable;
 
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -38,7 +35,6 @@ import static org.apache.fluss.utils.Preconditions.checkArgument;
 public class PrefixLookupQuery extends AbstractLookupQuery<List<byte[]>> {
     private final CompletableFuture<List<byte[]>> future;
     private final int maxCandidates;
-    @Nullable private final IndexMetadata indexMetadata;
 
     @VisibleForTesting
     PrefixLookupQuery(
@@ -52,18 +48,7 @@ public class PrefixLookupQuery extends AbstractLookupQuery<List<byte[]>> {
             byte[] prefixKey,
             int bucketCount,
             int maxCandidates) {
-        this(tablePath, tableBucket, prefixKey, bucketCount, maxCandidates, null);
-    }
-
-    PrefixLookupQuery(
-            TablePath tablePath,
-            TableBucket tableBucket,
-            byte[] prefixKey,
-            int bucketCount,
-            int maxCandidates,
-            @Nullable IndexMetadata indexMetadata) {
         super(tablePath, tableBucket, prefixKey, null, bucketCount);
-        this.indexMetadata = indexMetadata;
         checkArgument(maxCandidates >= 0, "maxCandidates must be nonnegative.");
         this.future = new CompletableFuture<>();
         this.maxCandidates = maxCandidates;
@@ -72,12 +57,6 @@ public class PrefixLookupQuery extends AbstractLookupQuery<List<byte[]>> {
     @VisibleForTesting
     PrefixLookupQuery(TablePath tablePath, TableBucket tableBucket, byte[] prefixKey) {
         this(tablePath, tableBucket, prefixKey, 0);
-    }
-
-    /** Returns the pinned index identity, or null for a main table prefix. */
-    @Nullable
-    public IndexMetadata indexMetadata() {
-        return indexMetadata;
     }
 
     public int maxCandidates() {

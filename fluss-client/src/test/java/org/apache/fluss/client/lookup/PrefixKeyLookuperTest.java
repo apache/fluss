@@ -120,9 +120,15 @@ class PrefixKeyLookuperTest {
                 };
         updater.updateCluster(cluster());
         LookupClient client = new LookupClient(new Configuration(), updater);
+        SecondaryIndexLookup indexLookup = new SecondaryIndexLookup(new Configuration(), client);
         try {
             Lookup lookup =
-                    new TableLookup(info, new TestingSchemaGetter(1, schema), updater, client);
+                    new TableLookup(
+                            info,
+                            new TestingSchemaGetter(1, schema),
+                            updater,
+                            client,
+                            () -> indexLookup);
             assertThat(lookup.lookupBy("id").createLookuper())
                     .isInstanceOf(PrefixKeyLookuper.class);
             Lookup byValue = lookup.lookupBy(columns);
@@ -145,7 +151,7 @@ class PrefixKeyLookuperTest {
                         .isInstanceOf(IllegalArgumentException.class);
             }
         } finally {
-            client.close(Duration.ofSeconds(5));
+            client.close(indexLookup.drain(Duration.ofSeconds(5)));
         }
     }
 

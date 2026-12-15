@@ -56,6 +56,8 @@ import org.apache.fluss.utils.clock.SystemClock;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.annotation.Nullable;
 
@@ -266,6 +268,7 @@ public class LookupSenderTest {
     @Test
     void testCloseFromPointCallbackWithIndexLookupInSameBatch() throws Exception {
         LookupClient client = new LookupClient(new Configuration(), metadataUpdater);
+        SecondaryIndexLookup indexLookup = new SecondaryIndexLookup(new Configuration(), client);
         CompletableFuture<Void> senderBusy = new CompletableFuture<>();
         CompletableFuture<Void> release = new CompletableFuture<>();
         CompletableFuture<LookupRequest> batch = new CompletableFuture<>();
@@ -286,11 +289,11 @@ public class LookupSenderTest {
                     client.lookup(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("first"), false, null, 0)
                             .thenApply(
                                     ignored -> {
-                                        client.close(Duration.ofSeconds(10));
+                                        client.close(indexLookup.drain(Duration.ofSeconds(10)));
                                         return Thread.currentThread();
                                     });
             CompletableFuture<LookupResult> index =
-                    client.trackIndexLookup(
+                    indexLookup.track(
                             client.lookup(
                                             DATA1_TABLE_PATH_PK,
                                             TABLE_BUCKET,
@@ -313,7 +316,7 @@ public class LookupSenderTest {
             assertThat(index).isCompletedExceptionally();
         } finally {
             release.complete(null);
-            client.close(Duration.ZERO);
+            client.close(indexLookup.drain(Duration.ZERO));
         }
     }
 
@@ -378,6 +381,51 @@ public class LookupSenderTest {
         assertThat(metadataUpdater.getBucketLocation(tb1)).isNotPresent();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testIndexReplacementDuringLeaderBackoff(boolean newArrival) throws Exception {
+        restartLookupSenderWithoutThread(
+                new ExponentialBackoff(30_000, 2, 30_000, 0), new ManualClock(1000));
+        IndexMetadata index = cacheLeaderlessIndex(999L);
+        PrefixLookupQuery waiting = new IndexPrefixLookupQuery(index, 0, bytes("k"), 10);
+        lookupSender.sendLookups(Collections.singletonList(waiting));
+        assertThat(lookupSender.getLookupsWaitingForLeader(waiting.tableBucket()))
+                .containsExactly(waiting);
+
+        // Another caller refreshed the table after the same index name was recreated.
+        cacheLeaderlessIndex(1000L);
+        if (newArrival) {
+            PrefixLookupQuery next = new IndexPrefixLookupQuery(index, 0, bytes("k"), 10);
+            lookupSender.sendLookups(Collections.singletonList(next));
+            assertThat(next.future()).isCompletedExceptionally();
+            assertThatThrownBy(next.future()::join)
+                    .hasCauseInstanceOf(TableNotExistException.class);
+        } else {
+            lookupSender.runOnce(false);
+        }
+        assertThat(waiting.future()).isCompletedExceptionally();
+        assertThatThrownBy(waiting.future()::join).hasCauseInstanceOf(TableNotExistException.class);
+        assertThat(metadataUpdater.getCluster().getIndexMetadata(1000L)).isPresent();
+    }
+
+    private IndexMetadata cacheLeaderlessIndex(long id) {
+        IndexMetadata index =
+                new IndexMetadata(id, DATA1_TABLE_ID_PK, DATA1_TABLE_PATH_PK, "idx", 2);
+        Cluster base = metadataUpdater.getCluster();
+        metadataUpdater.updateCluster(
+                new Cluster(
+                        base.getAliveTabletServers(),
+                        base.getCoordinatorServer(),
+                        base.getBucketLocationsByPath(),
+                        base.getTableIdByPath(),
+                        base.getPartitionIdByPath(),
+                        base.getBucketCountByTableOrPartition(),
+                        Collections.emptyMap(),
+                        Collections.singletonMap(id, index),
+                        Collections.emptyMap()));
+        return index;
+    }
+
     @Test
     void testIndexLimitAndRetirementOnRetry() throws Exception {
         ManualClock clock = new ManualClock(1000);
@@ -402,9 +450,7 @@ public class LookupSenderTest {
                         Collections.singletonMap(999L, Collections.singletonList(route)));
         metadataUpdater.updateCluster(routed);
         Function<TableBucket, PrefixLookupQuery> query =
-                target ->
-                        new PrefixLookupQuery(
-                                index.getMainTablePath(), target, bytes("k"), 2, 10, index);
+                target -> new IndexPrefixLookupQuery(index, target.getBucket(), bytes("k"), 10);
         gateway.setPrefixLookupHandler(
                 request ->
                         createFailedPrefixLookupResponse(

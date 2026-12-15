@@ -20,6 +20,7 @@ package org.apache.fluss.client;
 import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.admin.FlussAdmin;
 import org.apache.fluss.client.lookup.LookupClient;
+import org.apache.fluss.client.lookup.SecondaryIndexLookup;
 import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.table.FlussTable;
 import org.apache.fluss.client.table.MultiTable;
@@ -44,6 +45,8 @@ import org.apache.fluss.rpc.RpcClient;
 import org.apache.fluss.rpc.gateway.AdminReadOnlyGateway;
 import org.apache.fluss.rpc.metrics.ClientMetricGroup;
 
+import javax.annotation.concurrent.GuardedBy;
+
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -51,6 +54,7 @@ import java.util.List;
 
 import static org.apache.fluss.client.utils.MetadataUtils.getOneAvailableTabletServerNode;
 import static org.apache.fluss.config.FlussConfigUtils.CLIENT_PREFIX;
+import static org.apache.fluss.utils.Preconditions.checkState;
 import static org.apache.fluss.utils.PropertiesUtils.extractAndRemovePrefix;
 
 /** A connection to Fluss cluster, and holds the client session resources. */
@@ -63,6 +67,13 @@ public final class FlussConnection implements Connection {
 
     private volatile WriterClient writerClient;
     private volatile LookupClient lookupClient;
+
+    @GuardedBy("this")
+    private SecondaryIndexLookup secondaryIndexLookup;
+
+    @GuardedBy("this")
+    private boolean closingLookups;
+
     private volatile RemoteFileDownloader remoteFileDownloader;
     private volatile SecurityTokenManager securityTokenManager;
     private volatile Admin admin;
@@ -147,6 +158,14 @@ public final class FlussConnection implements Connection {
         return lookupClient;
     }
 
+    public synchronized SecondaryIndexLookup getOrCreateSecondaryIndexLookup() {
+        checkState(!closingLookups, "Connection is closing.");
+        if (secondaryIndexLookup == null) {
+            secondaryIndexLookup = new SecondaryIndexLookup(conf, getOrCreateLookupClient());
+        }
+        return secondaryIndexLookup;
+    }
+
     public Admin getOrCreateAdmin() {
         if (admin == null) {
             synchronized (this) {
@@ -213,8 +232,17 @@ public final class FlussConnection implements Connection {
             writerClient.close(timeout);
         }
 
+        // Exclude the first index worker creation, but never wait for callbacks under the lock.
+        SecondaryIndexLookup indexLookup;
+        synchronized (this) {
+            if (closingLookups) {
+                return;
+            }
+            closingLookups = true;
+            indexLookup = secondaryIndexLookup;
+        }
         if (lookupClient != null) {
-            lookupClient.close(timeout);
+            lookupClient.close(indexLookup == null ? timeout : indexLookup.drain(timeout));
         }
 
         if (remoteFileDownloader != null) {
