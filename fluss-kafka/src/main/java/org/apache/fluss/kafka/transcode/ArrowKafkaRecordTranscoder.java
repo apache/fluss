@@ -23,6 +23,7 @@ import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.Record;
 import org.apache.fluss.kafka.format.KafkaFormatFactoryRegistry;
 import org.apache.fluss.memory.LazyMemorySegmentPool;
+import org.apache.fluss.memory.MemorySegmentPool;
 import org.apache.fluss.metadata.KafkaTableSchema;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.record.ChangeType;
@@ -33,9 +34,12 @@ import org.apache.fluss.server.kv.wal.ArrowWalBuilder;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocator;
 import org.apache.fluss.utils.function.ThrowingConsumer;
 
+import org.apache.kafka.common.errors.RecordTooLargeException;
+
 import javax.annotation.concurrent.ThreadSafe;
 
 import java.util.List;
+import java.util.concurrent.RejectedExecutionException;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
@@ -75,6 +79,7 @@ public final class ArrowKafkaRecordTranscoder implements KafkaRecordTranscoder {
         this.writerPool = new ArrowWriterPool(arrowBufferAllocator);
     }
 
+    /** Encodes a non-partitioned Kafka batch using the shared server buffer pool. */
     @Override
     public EncodedRecords transcode(int partitionId, List<Record> records, TableInfo tableInfo)
             throws Exception {
@@ -95,6 +100,7 @@ public final class ArrowKafkaRecordTranscoder implements KafkaRecordTranscoder {
         long ingestionTime = System.currentTimeMillis();
         return encode(
                 tableInfo,
+                memorySegmentPool,
                 builder -> {
                     for (Record record : records) {
                         builder.append(
@@ -104,10 +110,12 @@ public final class ArrowKafkaRecordTranscoder implements KafkaRecordTranscoder {
                 });
     }
 
-    EncodedRecords encodeRows(List<? extends InternalRow> rows, TableInfo tableInfo)
+    EncodedRecords encodeRows(
+            List<? extends InternalRow> rows, TableInfo tableInfo, long remainingBytes)
             throws Exception {
         return encode(
                 tableInfo,
+                new BoundedMemorySegmentPool(memorySegmentPool, remainingBytes),
                 builder -> {
                     for (InternalRow row : rows) {
                         builder.append(ChangeType.APPEND_ONLY, row);
@@ -116,7 +124,9 @@ public final class ArrowKafkaRecordTranscoder implements KafkaRecordTranscoder {
     }
 
     private EncodedRecords encode(
-            TableInfo tableInfo, ThrowingConsumer<ArrowWalBuilder, Exception> append)
+            TableInfo tableInfo,
+            MemorySegmentPool outputPool,
+            ThrowingConsumer<ArrowWalBuilder, Exception> append)
             throws Exception {
         ArrowWriter writer = null;
         long epoch = 0;
@@ -132,12 +142,14 @@ public final class ArrowKafkaRecordTranscoder implements KafkaRecordTranscoder {
                             tableInfo.getRowType(),
                             tableInfo.getTableConfig().getArrowCompressionInfo());
             epoch = writer.getEpoch();
-            builder = new ArrowWalBuilder(tableInfo.getSchemaId(), writer, memorySegmentPool, true);
+            builder = new ArrowWalBuilder(tableInfo.getSchemaId(), writer, outputPool, true);
             append.accept(builder);
             EncodedRecords result = new EncodedRecords(builder.build(), builder);
             ownershipTransferred = true;
             return result;
-        } catch (KafkaRecordEncodingException e) {
+        } catch (KafkaRecordEncodingException
+                | RecordTooLargeException
+                | RejectedExecutionException e) {
             throw e;
         } catch (Exception e) {
             throw new FlussRuntimeException(

@@ -26,6 +26,7 @@ import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.exception.ScannerExpiredException;
 import org.apache.fluss.exception.StaleMetadataException;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.exception.UnknownScannerIdException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
 import org.apache.fluss.fs.FileSystem;
@@ -208,6 +209,7 @@ public final class TabletService extends RpcServiceBase
     private final ReplicaManager replicaManager;
     private final TabletServerMetadataCache metadataCache;
     private final TabletServerMetadataProvider metadataFunctionProvider;
+    private final PartitionMetadataRefresher partitionRefresher;
     private final ScannerManager scannerManager;
     private final CoordinatorGateway coordinatorGateway;
     private final String interListenerName;
@@ -245,6 +247,11 @@ public final class TabletService extends RpcServiceBase
         this.metadataCache = metadataCache;
         this.metadataFunctionProvider =
                 new TabletServerMetadataProvider(zkClient, metadataManager, metadataCache);
+        this.partitionRefresher =
+                new PartitionMetadataRefresher(
+                        path ->
+                                metadataFunctionProvider.getPartitionsMetadataFromZK(
+                                        Collections.singletonList(path)));
         this.scannerManager = scannerManager;
         this.coordinatorGateway = coordinatorGateway;
         this.interListenerName = interListenerName;
@@ -283,35 +290,21 @@ public final class TabletService extends RpcServiceBase
         return interListenerName;
     }
 
-    /**
-     * Resolves a table for an already authorized write without relying on a thread-local session.
-     */
-    public TableInfo getTableInfoForWrite(TablePath path) throws Exception {
-        Optional<TableInfo> cached = metadataCache.getKafkaPartitionedTableInfo(path);
-        return cached.isPresent() ? cached.get() : metadataManager.getTable(path);
+    /** Returns the cached descriptor for an authorized partitioned Kafka write. */
+    public TableInfo getTableInfoForWrite(TablePath path) {
+        return metadataCache
+                .getKafkaPartitionedTableInfo(path)
+                .orElseThrow(() -> new TableNotExistException("No cached Kafka table for " + path));
     }
 
-    /**
-     * Resolves partitions for an already authorized write, falling back to authoritative metadata
-     * for every cache miss. This method may perform blocking metadata I/O.
-     */
+    /** Returns only complete cached partitions, without accessing ZooKeeper on the write path. */
     public List<PartitionMetadata> getPartitionsForWrite(Collection<PhysicalTablePath> paths) {
-        Map<PhysicalTablePath, PartitionMetadata> cached =
-                metadataFunctionProvider.getPartitionsMetadataFromCache(paths);
-        List<PartitionMetadata> result = new ArrayList<>();
-        List<PhysicalTablePath> missing = new ArrayList<>();
-        for (PhysicalTablePath path : paths) {
-            PartitionMetadata partition = cached.get(path);
-            if (partition == null) {
-                missing.add(path);
-            } else {
-                result.add(partition);
-            }
-        }
-        if (!missing.isEmpty()) {
-            result.addAll(metadataFunctionProvider.getPartitionsMetadataFromZK(missing));
-        }
-        return result;
+        return new ArrayList<>(metadataCache.getPartitionsMetadata(paths).values());
+    }
+
+    /** Schedules best-effort refreshes for missing or stale partition routes. */
+    public void refreshPartitionsAsync(Collection<PhysicalTablePath> paths) {
+        paths.forEach(partitionRefresher::refreshAsync);
     }
 
     @Override
@@ -319,8 +312,11 @@ public final class TabletService extends RpcServiceBase
         return serviceName;
     }
 
+    /** Stops background partition lookups before the server closes ZooKeeper. */
     @Override
-    public void shutdown() {}
+    public void shutdown() {
+        partitionRefresher.close();
+    }
 
     @Override
     public CompletableFuture<ProduceLogResponse> produceLog(ProduceLogRequest request) {

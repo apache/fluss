@@ -173,22 +173,32 @@ record key, declare `_kafka_key BYTES` and use `_kafka_key`. In string or binary
 `_kafka_value.address.region` reads the declared ROW field. A null intermediate ROW yields null.
 
 DDL validates the source field path and its compatibility with the target partition column.
-String sources use the target type's Fluss partition text format. A `BINARY(n)` target requires
-exactly `n` bytes. An `INTEGER` source can populate `INTEGER`, `BIGINT`, `CHAR`, or `STRING`.
+String sources use the target type's Fluss partition text format. For `BINARY` and `BYTES`,
+use two hexadecimal digits per byte. A `BINARY(n)` target requires exactly `n` bytes.
+Use a valid calendar date such as `2024-02-29` for `DATE` and a time such as `23-59-59_999`
+for `TIME`. Timestamps accept a date followed by optional hour, minute, and second fields.
+If present, the fractional part after `_` must have one to nine digits, as in
+`2024-02-29-23-59-59_123456789`. Extra fields and out-of-range values are rejected.
+
+An `INTEGER` source can populate `INTEGER`, `BIGINT`, `CHAR`, or `STRING`.
 A `BIGINT` source keeps its integer width. Both integer types can also supply epoch milliseconds
 for a `TIMESTAMP_LTZ` target.
 
 Create the target Fluss partitions before producing records. A null or invalid partition value,
 including the reserved value `__historical__`, fails the logical Kafka partition batch with
-`INVALID_RECORD` before dispatch. A missing physical partition returns `UNKNOWN_TOPIC_OR_PARTITION`.
+`INVALID_RECORD` before dispatch.
 
 ### Partitioned Produce retries
 
-For each logical Kafka partition batch, the ingress broker sends one request per destination
-leader. If any destination has no leader during preparation, the broker returns
-`LEADER_NOT_AVAILABLE` before sending the batch. After dispatch, the broker returns retriable
-routing errors such as `NOT_LEADER_OR_FOLLOWER` directly to the Kafka producer. The producer's
-retry settings govern subsequent attempts.
+The ingress broker routes writes using cached metadata. If a physical partition is absent
+from the cache, the broker requests a background refresh and returns
+`UNKNOWN_TOPIC_OR_PARTITION` before forwarding the batch. This can happen even for a newly
+created partition. A destination without a known leader returns `LEADER_NOT_AVAILABLE`.
+
+Once all destinations are ready, the broker sends one request per leader. If a leader returns
+`NOT_LEADER_OR_FOLLOWER` or `LEADER_NOT_AVAILABLE`, the broker requests a background refresh
+for the affected partition and returns the error to the producer. Refreshes are bounded and
+deduplicated. Enable producer retries to allow time for metadata to refresh.
 
 A producer that retries the whole batch after an error can duplicate records already appended to
 other physical buckets. Partitioned Produce returns a base offset of `-1` because a logical
@@ -202,11 +212,18 @@ Kafka partition can write to several independent Fluss logs.
 | `kafka.partitioned-write.max-output-bytes` | 32 MiB | Total encoded WAL bytes per batch |
 | `kafka.partitioned-write.max-inflight-bytes` | 128 MiB | Combined frame size of outstanding forwarding RPCs per ingress broker |
 
-The ingress broker checks every destination frame for a Kafka partition batch before forwarding
-any of them. If a frame exceeds `netty.server.max-request-size` or
+During encoding, each destination must fit in the remaining output budget in whole
+`server.buffer.page-size` pages. The broker counts the actual encoded bytes of completed
+destinations against the batch limit. Exceeding the limit returns `MESSAGE_TOO_LARGE`.
+If the server buffer pool has no free page, the broker immediately returns
+`REQUEST_TIMED_OUT` without waiting for `server.buffer.wait-timeout`.
+
+The ingress broker checks every destination frame and reserves space for all frames in a
+Kafka partition batch before forwarding any of them. If a frame exceeds `netty.server.max-request-size` or
 `kafka.partitioned-write.max-inflight-bytes`, including framing overhead, the batch returns
-`MESSAGE_TOO_LARGE`. If an RPC cannot fit within the remaining in-flight byte budget,
-the broker reports `REQUEST_TIMED_OUT`. Each RPC releases its budget as soon as it completes.
+`MESSAGE_TOO_LARGE`. If the combined frames exceed the remaining in-flight budget, the
+broker returns `REQUEST_TIMED_OUT` without sending any RPCs for that batch. Each admitted
+RPC releases its share of the budget when it completes.
 
 ### JSON values
 

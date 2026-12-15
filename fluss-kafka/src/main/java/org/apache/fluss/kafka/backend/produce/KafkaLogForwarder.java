@@ -18,6 +18,7 @@
 package org.apache.fluss.kafka.backend.produce;
 
 import org.apache.fluss.cluster.ServerNode;
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.rpc.RpcClient;
 import org.apache.fluss.rpc.messages.ApiMessage;
@@ -49,7 +50,8 @@ final class KafkaLogForwarder implements AutoCloseable {
 
     KafkaLogForwarder(Configuration conf, RpcClient rpcClient) {
         this.rpcClient = checkNotNull(rpcClient);
-        maxInflightBytes = conf.get(PartitionedWriteOptions.MAX_INFLIGHT_BYTES).getBytes();
+        maxInflightBytes =
+                conf.get(ConfigOptions.KAFKA_PARTITIONED_WRITE_MAX_INFLIGHT_BYTES).getBytes();
         checkArgument(maxInflightBytes > 0, "The Kafka forwarding byte limit must be positive.");
     }
 
@@ -68,18 +70,26 @@ final class KafkaLogForwarder implements AutoCloseable {
         return frameBytes;
     }
 
-    CompletableFuture<ProduceLogResponse> send(
-            ServerNode node, ProduceLogRequest request, long frameBytes) {
+    /** Admits all leader frames for a Kafka partition batch before any of them are sent. */
+    void reserve(long totalBytes) {
+        checkArgument(totalBytes > 0, "The Kafka forwarding reservation must be positive.");
         long current;
         do {
             current = inflightBytes.get();
-            if (closed || frameBytes > maxInflightBytes - current) {
-                return FutureUtils.completedExceptionally(
-                        new RejectedExecutionException(
-                                "Kafka forwarding is closed or its in-flight budget is exhausted."));
+            if (closed || totalBytes > maxInflightBytes - current) {
+                throw new RejectedExecutionException(
+                        "Kafka forwarding is closed or its in-flight budget is exhausted.");
             }
-        } while (!inflightBytes.compareAndSet(current, current + frameBytes));
+        } while (!inflightBytes.compareAndSet(current, current + totalBytes));
+        if (closed) {
+            release(totalBytes);
+            throw new RejectedExecutionException("Kafka forwarding is closed.");
+        }
+    }
 
+    /** Takes ownership of the frame's reservation, including when sending fails synchronously. */
+    CompletableFuture<ProduceLogResponse> sendReserved(
+            ServerNode node, ProduceLogRequest request, long frameBytes) {
         CompletableFuture<ApiMessage> rawFuture;
         try {
             if (closed) {
@@ -87,13 +97,17 @@ final class KafkaLogForwarder implements AutoCloseable {
             }
             rawFuture = checkNotNull(rpcClient.sendRequest(node, ApiKeys.PRODUCE_LOG, request));
         } catch (Throwable failure) {
-            inflightBytes.addAndGet(-frameBytes);
+            release(frameBytes);
             return FutureUtils.completedExceptionally(failure);
         }
         // Keep the release callback on the raw RPC even if the caller cancels its result.
         return rawFuture
-                .whenComplete((response, failure) -> inflightBytes.addAndGet(-frameBytes))
+                .whenComplete((response, failure) -> release(frameBytes))
                 .thenApply(ProduceLogResponse.class::cast);
+    }
+
+    void release(long bytes) {
+        inflightBytes.addAndGet(-bytes);
     }
 
     /** Stops admitting new RPCs. Each outstanding RPC releases its budget on completion. */

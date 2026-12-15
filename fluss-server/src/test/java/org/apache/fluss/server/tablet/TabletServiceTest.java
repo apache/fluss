@@ -23,6 +23,7 @@ import org.apache.fluss.exception.ConsumerGroupOwnerNotAvailableException;
 import org.apache.fluss.exception.InvalidConsumerGroupIdException;
 import org.apache.fluss.exception.InvalidPartitionException;
 import org.apache.fluss.exception.InvalidRequestException;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.GroupId;
@@ -120,7 +121,7 @@ class TabletServiceTest extends ReplicaTestBase {
     }
 
     @Test
-    void testPartitionLookupForWriteCachesResolvedLeader() throws Exception {
+    void testPartitionLookupForWriteUsesOnlyCachedMetadata() throws Exception {
         TablePath path = TablePath.of("db", "write_leader_refresh");
         TableDescriptor descriptor =
                 TableDescriptor.builder()
@@ -133,8 +134,11 @@ class TabletServiceTest extends ReplicaTestBase {
                 path, TableRegistration.newTable(PARTITION_TABLE_ID, remoteDataDir, descriptor));
         zkClient.registerFirstSchema(path, DATA1_SCHEMA);
         TabletService service = createService();
+        assertThatThrownBy(() -> service.getTableInfoForWrite(path))
+                .isInstanceOf(TableNotExistException.class);
         serverMetadataCache.updateTableMetadata(
-                new TableMetadata(service.getTableInfoForWrite(path), Collections.emptyList()));
+                new TableMetadata(metadataManager.getTable(path), Collections.emptyList()));
+        assertThat(service.getTableInfoForWrite(path).getTableId()).isEqualTo(PARTITION_TABLE_ID);
         long partitionId = 101L;
         zkClient.registerPartitionAssignmentAndMetadata(
                 partitionId,
@@ -149,16 +153,35 @@ class TabletServiceTest extends ReplicaTestBase {
         int version = ZkVersion.MATCH_ANY_VERSION.getVersion();
         zkClient.registerLeaderAndIsr(
                 bucket, new LeaderAndIsr(1, INITIAL_COORDINATOR_EPOCH), version);
-        List<PhysicalTablePath> paths = Collections.singletonList(PhysicalTablePath.of(path, "p1"));
-        assertThat(service.getPartitionsForWrite(paths))
-                .extracting(p -> p.getBucketMetadataList().get(0).getLeaderId())
-                .containsExactly(OptionalInt.of(1));
+        List<PhysicalTablePath> paths =
+                Arrays.asList(
+                        PhysicalTablePath.of(path, "missing"), PhysicalTablePath.of(path, "p1"));
+        try {
+            assertThat(service.getPartitionsForWrite(paths)).isEmpty();
+            service.refreshPartitionsAsync(paths);
+            retry(
+                    WAIT_TIMEOUT,
+                    () ->
+                            assertThat(service.getPartitionsForWrite(paths))
+                                    .extracting(p -> p.getBucketMetadataList().get(0).getLeaderId())
+                                    .containsExactly(OptionalInt.of(1)));
 
-        zkClient.updateLeaderAndIsr(
-                bucket, new LeaderAndIsr(2, INITIAL_COORDINATOR_EPOCH), version);
-        assertThat(service.getPartitionsForWrite(paths))
-                .extracting(p -> p.getBucketMetadataList().get(0).getLeaderId())
-                .containsExactly(OptionalInt.of(1));
+            zkClient.updateLeaderAndIsr(
+                    bucket, new LeaderAndIsr(2, INITIAL_COORDINATOR_EPOCH), version);
+            assertThat(service.getPartitionsForWrite(paths))
+                    .extracting(p -> p.getBucketMetadataList().get(0).getLeaderId())
+                    .containsExactly(OptionalInt.of(1));
+            retry(
+                    WAIT_TIMEOUT,
+                    () -> {
+                        service.refreshPartitionsAsync(paths);
+                        assertThat(service.getPartitionsForWrite(paths))
+                                .extracting(p -> p.getBucketMetadataList().get(0).getLeaderId())
+                                .containsExactly(OptionalInt.of(2));
+                    });
+        } finally {
+            service.shutdown();
+        }
     }
 
     @ParameterizedTest

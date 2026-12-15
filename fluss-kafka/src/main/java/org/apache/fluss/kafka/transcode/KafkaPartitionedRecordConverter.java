@@ -29,7 +29,6 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.RowPartitionGetter;
-import org.apache.fluss.server.metadata.BucketMetadata;
 import org.apache.fluss.server.metadata.PartitionMetadata;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocator;
 import org.apache.fluss.utils.PartitionUtils;
@@ -39,10 +38,11 @@ import org.apache.kafka.common.errors.RecordTooLargeException;
 import javax.annotation.concurrent.ThreadSafe;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.OptionalInt;
+import java.util.Set;
 
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -66,7 +66,7 @@ public final class KafkaPartitionedRecordConverter implements AutoCloseable {
      *
      * <p>Rows can borrow record data, so callers must keep the input alive until encoding finishes.
      */
-    public Map<String, List<GenericRow>> groupByPartition(
+    public GroupedPartitionRows groupByPartition(
             int kafkaPartitionId, List<Record> records, TableInfo tableInfo, int maxTargets) {
         checkArgument(
                 kafkaPartitionId >= 0 && kafkaPartitionId < tableInfo.getNumBuckets(),
@@ -98,7 +98,7 @@ public final class KafkaPartitionedRecordConverter implements AutoCloseable {
             // One Kafka ingress partition maps to one Fluss bucket per physical Fluss partition.
             checkTargetCount(flussPartitionRows.size(), maxTargets);
         }
-        return flussPartitionRows;
+        return new GroupedPartitionRows(flussPartitionRows);
     }
 
     /**
@@ -109,15 +109,17 @@ public final class KafkaPartitionedRecordConverter implements AutoCloseable {
     public List<EncodedTarget> encodePartitions(
             int kafkaPartitionId,
             TableInfo tableInfo,
-            Map<String, List<GenericRow>> flussPartitionRows,
+            GroupedPartitionRows flussPartitionRows,
             Map<String, PartitionMetadata> flussPartitions,
             long maxOutputBytes)
             throws Exception {
         checkArgument(maxOutputBytes > 0, "The maximum output size must be positive.");
-        List<EncodedTarget> targets = new ArrayList<>(flussPartitionRows.size());
+        List<EncodedTarget> targets = new ArrayList<>(flussPartitionRows.rowsByName.size());
         long remainingBytes = maxOutputBytes;
-        for (Map.Entry<String, List<GenericRow>> entry : flussPartitionRows.entrySet()) {
+        for (Map.Entry<String, List<GenericRow>> entry : flussPartitionRows.rowsByName.entrySet()) {
             PartitionMetadata flussPartition = flussPartitions.get(entry.getKey());
+            // TODO: Bucket keys are intentionally ignored for now. Add bucket-key routing in a
+            // follow-up PR.
             int flussBucketId = kafkaPartitionId % flussPartition.getBucketCount();
             EncodedTarget target =
                     encodeFlussBucket(
@@ -148,7 +150,7 @@ public final class KafkaPartitionedRecordConverter implements AutoCloseable {
             throws Exception {
         TableBucket flussBucket =
                 new TableBucket(table.getTableId(), flussPartition.getPartitionId(), flussBucketId);
-        try (EncodedRecords encoded = arrowEncoder.encodeRows(rows, table)) {
+        try (EncodedRecords encoded = arrowEncoder.encodeRows(rows, table, remainingBytes)) {
             MemoryLogRecords records = encoded.records();
             if (records.sizeInBytes() > remainingBytes) {
                 throw new RecordTooLargeException(
@@ -157,9 +159,9 @@ public final class KafkaPartitionedRecordConverter implements AutoCloseable {
             byte[] recordBytes = new byte[records.sizeInBytes()];
             records.getMemorySegment().get(records.getPosition(), recordBytes);
             return new EncodedTarget(
+                    flussPartition.getPartitionName(),
                     flussBucket,
                     flussPartition.getBucketCount(),
-                    leaderId(flussPartition, flussBucketId),
                     recordBytes);
         }
     }
@@ -186,15 +188,6 @@ public final class KafkaPartitionedRecordConverter implements AutoCloseable {
         }
     }
 
-    private static OptionalInt leaderId(PartitionMetadata flussPartition, int flussBucketId) {
-        for (BucketMetadata flussBucket : flussPartition.getBucketMetadataList()) {
-            if (flussBucket.getBucketId() == flussBucketId) {
-                return flussBucket.getLeaderId();
-            }
-        }
-        return OptionalInt.empty();
-    }
-
     private static void checkTargetCount(long actual, int limit) {
         if (actual > limit) {
             throw new RecordTooLargeException(
@@ -202,22 +195,43 @@ public final class KafkaPartitionedRecordConverter implements AutoCloseable {
         }
     }
 
-    /** An encoded physical destination with the routing snapshot used to prepare its records. */
+    /**
+     * Decoded rows for a single call to {@link KafkaPartitionedRecordConverter#encodePartitions}.
+     */
+    public static final class GroupedPartitionRows {
+        private final Map<String, List<GenericRow>> rowsByName;
+
+        private GroupedPartitionRows(Map<String, List<GenericRow>> rowsByName) {
+            this.rowsByName = rowsByName;
+        }
+
+        /** Returns the distinct Fluss partition names in input order. */
+        public Set<String> flussPartitionNames() {
+            return Collections.unmodifiableSet(rowsByName.keySet());
+        }
+    }
+
+    /** An encoded physical destination and its owned WAL bytes. */
     public static final class EncodedTarget {
+        private final String flussPartitionName;
         private final TableBucket flussBucket;
         private final int flussBucketCount;
-        private final OptionalInt leaderId;
         private final byte[] recordBytes;
 
         private EncodedTarget(
+                String flussPartitionName,
                 TableBucket flussBucket,
                 int flussBucketCount,
-                OptionalInt leaderId,
                 byte[] recordBytes) {
+            this.flussPartitionName = flussPartitionName;
             this.flussBucket = flussBucket;
             this.flussBucketCount = flussBucketCount;
-            this.leaderId = leaderId;
             this.recordBytes = recordBytes;
+        }
+
+        /** Returns the Fluss partition name used to resolve routing metadata. */
+        public String flussPartitionName() {
+            return flussPartitionName;
         }
 
         /** Returns the pinned table, Fluss partition and Fluss bucket identity. */
@@ -228,11 +242,6 @@ public final class KafkaPartitionedRecordConverter implements AutoCloseable {
         /** Returns the actual Fluss partition bucket count used when selecting the bucket. */
         public int flussBucketCount() {
             return flussBucketCount;
-        }
-
-        /** Returns the snapshot's leader ID, or empty when the bucket has no known leader. */
-        public OptionalInt leaderId() {
-            return leaderId;
         }
 
         /**

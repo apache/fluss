@@ -34,6 +34,10 @@ import org.apache.fluss.utils.PartitionUtils;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
 
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.ZoneOffset;
 import java.util.function.Function;
 
 import static org.apache.fluss.utils.DateTimeUtils.timestampToMicros;
@@ -152,6 +156,34 @@ final class KafkaPartitionExtractor {
     }
 
     private static Object parseText(String value, DataTypeRoot root) {
+        // The shared partition parsers can ignore trailing fields or silently narrow values.
+        switch (root) {
+            case BINARY:
+            case BYTES:
+                checkArgument(value.length() % 2 == 0, "Expected an even number of hex digits.");
+                for (int i = 0; i < value.length(); i++) {
+                    checkArgument(Character.digit(value.charAt(i), 16) >= 0, "Invalid hex digit.");
+                }
+                break;
+            case DATE:
+                int[] date = temporalFields(value, 3, 3);
+                Math.toIntExact(LocalDate.of(date[0], date[1], date[2]).toEpochDay());
+                break;
+            case TIME_WITHOUT_TIME_ZONE:
+                String[] parts = value.split("_", -1);
+                checkArgument(parts.length == 2, "Expected HH-MM-SS_mmm.");
+                int[] time = temporalFields(parts[0], 3, 3);
+                LocalTime.of(time[0], time[1], time[2]);
+                int millis = parseDigits(parts[1]);
+                checkArgument(millis >= 0 && millis < 1000, "Invalid millisecond of second.");
+                break;
+            case TIMESTAMP_WITHOUT_TIME_ZONE:
+            case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
+                validateTimestamp(value);
+                break;
+            default:
+                break;
+        }
         Object parsed = PartitionUtils.parseValueOfType(value, root);
         if (root == DataTypeRoot.FLOAT || root == DataTypeRoot.DOUBLE) {
             checkArgument(
@@ -163,6 +195,45 @@ final class KafkaPartitionExtractor {
                     root);
         }
         return parsed;
+    }
+
+    private static void validateTimestamp(String value) {
+        String[] parts = value.split("_", -1);
+        checkArgument(parts.length <= 2, "Expected at most one fractional part.");
+        int[] fields = temporalFields(parts[0], 3, 6);
+        LocalDateTime dateTime =
+                LocalDateTime.of(fields[0], fields[1], fields[2], fields[3], fields[4], fields[5]);
+        int nanoOfSecond = 0;
+        if (parts.length == 2) {
+            String fraction = parts[1];
+            checkArgument(
+                    fraction.length() >= 1 && fraction.length() <= 9,
+                    "Expected one to nine fractional digits.");
+            nanoOfSecond = parseDigits(fraction);
+            for (int i = fraction.length(); i < 9; i++) {
+                nanoOfSecond *= 10;
+            }
+        }
+        dateTime.withNano(nanoOfSecond).toInstant(ZoneOffset.UTC).toEpochMilli();
+    }
+
+    private static int[] temporalFields(String value, int minFields, int maxFields) {
+        String[] parts = value.split("-", -1);
+        checkArgument(
+                parts.length >= minFields && parts.length <= maxFields,
+                "Invalid number of date or time fields.");
+        // Omitted hours, minutes and seconds default to zero.
+        int[] fields = new int[maxFields];
+        for (int i = 0; i < parts.length; i++) {
+            fields[i] = parseDigits(parts[i]);
+        }
+        return fields;
+    }
+
+    private static int parseDigits(String value) {
+        // Integer.parseInt accepts a leading sign, which is not a digit in a partition field.
+        checkArgument(!value.isEmpty() && Character.isDigit(value.charAt(0)), "Expected digits.");
+        return Integer.parseInt(value);
     }
 
     private static Function<Object, Object> timestampConverter(DataTypeRoot root, int precision) {
