@@ -77,13 +77,13 @@ class LookupClientTest {
                     TestingMetadataUpdater.builder(Collections.singletonMap(path, info)).build();
             RecordingLookupClient client = new RecordingLookupClient(metadataUpdater);
             try {
-                TableLookup lookup =
-                        new TableLookup(
-                                info, new TestingSchemaGetter(1, schema), metadataUpdater, client);
+                TestingSchemaGetter schemaGetter = new TestingSchemaGetter(1, schema);
                 Lookuper lookuper =
                         prefix
-                                ? lookup.lookupBy(buckets).createLookuper()
-                                : lookup.createLookuper();
+                                ? new PrefixKeyLookuper(
+                                        info, schemaGetter, metadataUpdater, client, buckets)
+                                : new PrimaryKeyLookuper(
+                                        info, schemaGetter, metadataUpdater, client, false, true);
                 for (byte leading : new byte[] {0, 1}) {
                     boolean single = prefix && !composite;
                     byte[] logical = single ? new byte[] {leading} : new byte[] {leading, 21};

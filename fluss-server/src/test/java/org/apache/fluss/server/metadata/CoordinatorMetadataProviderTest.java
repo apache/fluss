@@ -17,15 +17,20 @@
 
 package org.apache.fluss.server.metadata;
 
+import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePartition;
+import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.server.coordinator.CoordinatorContext;
 import org.apache.fluss.server.zk.ZkEpoch;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
+import org.apache.fluss.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
 
@@ -40,6 +45,45 @@ import static org.apache.fluss.record.TestData.DATA1_TABLE_INFO;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class CoordinatorMetadataProviderTest {
+
+    @Test
+    void testCachedTableRequiresCompleteActiveIndex() {
+        CoordinatorContext context = new CoordinatorContext(ZkEpoch.INITIAL_EPOCH);
+        CoordinatorMetadataProvider provider = new CoordinatorMetadataProvider(null, null, context);
+        TablePath path = TablePath.of("db", "indexed");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .primaryKey("id")
+                        .index("by_v", "v")
+                        .build();
+        TableDescriptor descriptor =
+                TableDescriptor.builder().schema(schema).distributedBy(1).build();
+        TableInfo main =
+                TableInfo.of(
+                        path,
+                        1,
+                        0,
+                        descriptor.withReplicationFactor(1),
+                        DATA1_TABLE_INFO.getRemoteDataDir(),
+                        0,
+                        0);
+        context.registerTable(main);
+        context.registerTable(
+                IndexTableInfo.derive(
+                        main, schema.getIndexes().get(0), 2, 2, Collections.emptyMap(), null));
+        List<Integer> replicas = Collections.singletonList(1);
+        context.updateBucketReplicaAssignment(new TableBucket(1, 0), replicas);
+        context.updateBucketReplicaAssignment(new TableBucket(2, 0), replicas);
+        assertThat(provider.getTableMetadataFromCache(path)).isEmpty();
+        context.updateBucketReplicaAssignment(new TableBucket(2, 1), replicas);
+        assertThat(provider.getTableMetadataFromCache(path).get().getIndexMetadataList())
+                .extracting(TableMetadata.IndexMetadata::getIndexTableId)
+                .containsExactly(2L);
+        context.queueTableDeletion(Collections.singleton(2L));
+        assertThat(provider.getTableMetadataFromCache(path)).isEmpty();
+    }
 
     @Test
     void testPartialAssignmentDoesNotOverrideRegisteredPartitionCount() {

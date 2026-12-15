@@ -177,7 +177,45 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
             if (bucketMetadataList == null) {
                 return Optional.empty();
             }
-            return Optional.of(new TableMetadata(tableInfo, bucketMetadataList));
+            if (tableInfo.getSchema().getIndexes().isEmpty()) {
+                return Optional.of(new TableMetadata(tableInfo, bucketMetadataList));
+            }
+            Map<String, Long> indexIdsByName = new HashMap<>();
+            for (Map.Entry<Long, ServerMetadataSnapshot.IndexMetadataEntry> entry :
+                    snapshot.getIndexes(tableId).entrySet()) {
+                ServerMetadataSnapshot.IndexMetadataEntry index = entry.getValue();
+                if (index.getIndexName() != null) {
+                    if (indexIdsByName.put(index.getIndexName(), entry.getKey()) != null) {
+                        return Optional.empty();
+                    }
+                }
+            }
+            List<TableMetadata.IndexMetadata> indexes = new ArrayList<>();
+            for (Schema.Index index : tableInfo.getSchema().getIndexes()) {
+                Long indexTableId = indexIdsByName.get(index.getIndexName());
+                if (indexTableId == null) {
+                    return Optional.empty();
+                }
+                Integer bucketCount = snapshot.getIndexes().get(indexTableId).getBucketCount();
+                if (bucketCount == null || bucketCount <= 0) {
+                    return Optional.empty();
+                }
+                List<BucketMetadata> indexBuckets =
+                        getCompleteBucketMetadata(
+                                snapshot.getBucketMetadataForTable(indexTableId), bucketCount);
+                if (indexBuckets == null) {
+                    return Optional.empty();
+                }
+                indexes.add(
+                        new TableMetadata.IndexMetadata(
+                                indexTableId,
+                                index.getIndexName(),
+                                bucketCount,
+                                indexBuckets,
+                                false));
+            }
+            return Optional.of(
+                    new TableMetadata(tableInfo, bucketMetadataList, false, null, indexes));
         } catch (Exception e) {
             // If table doesn't exist in ZK but exists in cache, return empty
             // This maintains backward compatibility while fixing the semantic issue
@@ -572,10 +610,16 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                     boolean tableIdChanged = previousId != null && previousId != tableId;
                     Map<Long, ServerMetadataSnapshot.IndexMetadataEntry> indexes =
                             currentSnapshot.getIndexes();
+                    Map<Long, ServerMetadataSnapshot.IndexMetadataEntry> cachedIndexes =
+                            currentSnapshot.getIndexes(tableId);
+                    if (tableIdChanged
+                            || !cachedIndexes.isEmpty()
+                            || !tableMetadata.getIndexMetadataList().isEmpty()) {
+                        indexes = new HashMap<>(indexes);
+                    }
                     Map<Long, PartitionTombstone> partitionTombstones =
                             currentSnapshot.getPartitionTombstones();
                     if (tableIdChanged) {
-                        indexes = new HashMap<>(indexes);
                         retireIndexes(previousId, indexes, bucketMetadataMapForTables);
                         retireTableId(previousId);
                         tableProperties.remove(previousId);
@@ -593,6 +637,29 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                     }
                     bucketMetadataMapForTables.put(
                             tableId, Collections.unmodifiableMap(tableBucketMetadata));
+                    if (!cachedIndexes.isEmpty()) {
+                        Set<Long> receivedIds = new HashSet<>();
+                        Map<String, Long> oldestByName = new HashMap<>();
+                        for (TableMetadata.IndexMetadata index :
+                                tableMetadata.getIndexMetadataList()) {
+                            receivedIds.add(index.getIndexTableId());
+                            oldestByName.merge(
+                                    index.getIndexName(), index.getIndexTableId(), Math::min);
+                        }
+                        for (Map.Entry<Long, ServerMetadataSnapshot.IndexMetadataEntry> cached :
+                                cachedIndexes.entrySet()) {
+                            long id = cached.getKey();
+                            String name = cached.getValue().getIndexName();
+                            // A stale refill must not retire a newer generation with the same name.
+                            if (!receivedIds.contains(id)
+                                    && (name == null
+                                            || oldestByName.getOrDefault(name, Long.MAX_VALUE)
+                                                    >= id)) {
+                                retireIndex(id, indexes, bucketMetadataMapForTables);
+                            }
+                        }
+                    }
+                    applyIndexMetadataUpdates(tableMetadata, indexes, bucketMetadataMapForTables);
 
                     // Copy other existing data
                     Map<PhysicalTablePath, Long> partitionIdByPath =
@@ -760,6 +827,23 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
             }
             ServerMetadataSnapshot.IndexMetadataEntry previous = indexes.get(indexId);
             String name = indexMetadata.getIndexName();
+            if (name != null && (previous == null || !name.equals(previous.getIndexName()))) {
+                Long existingId = null;
+                for (Map.Entry<Long, ServerMetadataSnapshot.IndexMetadataEntry> entry :
+                        indexes.entrySet()) {
+                    if (entry.getValue().getMainTableId() == tableInfo.getTableId()
+                            && name.equals(entry.getValue().getIndexName())) {
+                        existingId = entry.getKey();
+                        break;
+                    }
+                }
+                if (existingId != null && existingId != indexId) {
+                    retireIndex(Math.min(existingId, indexId), indexes, buckets);
+                    if (existingId > indexId) {
+                        continue;
+                    }
+                }
+            }
             Integer count = indexMetadata.getBucketCount();
             indexes.put(
                     indexId,

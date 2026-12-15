@@ -71,6 +71,7 @@ public class ServerMetadataSnapshot {
 
     private final Map<Long, PartitionTombstone> partitionTombstones;
     private final Map<Long, IndexMetadataEntry> indexes;
+    private final Map<Long, Map<Long, IndexMetadataEntry>> indexesByMainTableId;
 
     /** Owning table of a physical index. */
     static final class IndexMetadataEntry {
@@ -122,7 +123,20 @@ public class ServerMetadataSnapshot {
             Map<Long, Long> bucketCountEpochByTableId,
             Map<Long, PartitionTombstone> partitionTombstones,
             Map<Long, IndexMetadataEntry> indexes) {
-        this.indexes = Collections.unmodifiableMap(indexes);
+        if (indexes.isEmpty()) {
+            this.indexes = Collections.emptyMap();
+            this.indexesByMainTableId = Collections.emptyMap();
+        } else {
+            this.indexes = Collections.unmodifiableMap(indexes);
+            this.indexesByMainTableId = new HashMap<>();
+            indexes.forEach(
+                    (id, entry) ->
+                            indexesByMainTableId
+                                    .computeIfAbsent(
+                                            entry.getMainTableId(), ignored -> new HashMap<>())
+                                    .put(id, entry));
+            indexesByMainTableId.replaceAll((id, entries) -> Collections.unmodifiableMap(entries));
+        }
         this.partitionTombstones = Collections.unmodifiableMap(partitionTombstones);
         this.coordinatorServer = coordinatorServer;
         this.aliveTabletServers = Collections.unmodifiableMap(aliveTabletServers);
@@ -212,6 +226,10 @@ public class ServerMetadataSnapshot {
 
     Map<Long, IndexMetadataEntry> getIndexes() {
         return indexes;
+    }
+
+    Map<Long, IndexMetadataEntry> getIndexes(long mainTableId) {
+        return indexesByMainTableId.getOrDefault(mainTableId, Collections.emptyMap());
     }
 
     public Map<TablePath, Long> getTableIdByPath() {

@@ -17,15 +17,20 @@
 
 package org.apache.fluss.client.lookup;
 
+import org.apache.fluss.client.FlussConnection;
 import org.apache.fluss.client.metadata.MetadataUpdater;
+import org.apache.fluss.metadata.IndexType;
+import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableInfo;
 
 import javax.annotation.Nullable;
 
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 /** API for configuring and creating {@link Lookuper}. */
@@ -35,18 +40,23 @@ public class TableLookup implements Lookup {
     private final SchemaGetter schemaGetter;
     private final MetadataUpdater metadataUpdater;
     private final LookupClient lookupClient;
+    private final FlussConnection connection;
 
     @Nullable private final List<String> lookupColumnNames;
 
     private final boolean insertIfNotExists;
     private final boolean historicalPartitionFallbackEnabled;
 
-    public TableLookup(
-            TableInfo tableInfo,
-            SchemaGetter schemaGetter,
-            MetadataUpdater metadataUpdater,
-            LookupClient lookupClient) {
-        this(tableInfo, schemaGetter, metadataUpdater, lookupClient, null, false, true);
+    public TableLookup(TableInfo tableInfo, SchemaGetter schemaGetter, FlussConnection connection) {
+        this(
+                tableInfo,
+                schemaGetter,
+                connection.getMetadataUpdater(),
+                connection.getOrCreateLookupClient(),
+                connection,
+                null,
+                false,
+                true);
     }
 
     private TableLookup(
@@ -54,6 +64,7 @@ public class TableLookup implements Lookup {
             SchemaGetter schemaGetter,
             MetadataUpdater metadataUpdater,
             LookupClient lookupClient,
+            FlussConnection connection,
             @Nullable List<String> lookupColumnNames,
             boolean insertIfNotExists,
             boolean historicalPartitionFallbackEnabled) {
@@ -61,6 +72,7 @@ public class TableLookup implements Lookup {
         this.schemaGetter = schemaGetter;
         this.metadataUpdater = metadataUpdater;
         this.lookupClient = lookupClient;
+        this.connection = connection;
         this.lookupColumnNames = lookupColumnNames;
         this.insertIfNotExists = insertIfNotExists;
         this.historicalPartitionFallbackEnabled = historicalPartitionFallbackEnabled;
@@ -73,6 +85,7 @@ public class TableLookup implements Lookup {
                 schemaGetter,
                 metadataUpdater,
                 lookupClient,
+                connection,
                 lookupColumnNames,
                 true,
                 historicalPartitionFallbackEnabled);
@@ -85,6 +98,7 @@ public class TableLookup implements Lookup {
                 schemaGetter,
                 metadataUpdater,
                 lookupClient,
+                connection,
                 lookupColumnNames,
                 insertIfNotExists,
                 false);
@@ -97,6 +111,7 @@ public class TableLookup implements Lookup {
                 schemaGetter,
                 metadataUpdater,
                 lookupClient,
+                connection,
                 lookupColumnNames,
                 insertIfNotExists,
                 historicalPartitionFallbackEnabled);
@@ -154,9 +169,58 @@ public class TableLookup implements Lookup {
                                 + tableInfo.getPrimaryKeys()
                                 + ". Please use primary key lookup (Lookuper without lookupBy) instead.");
             }
+            Schema.Index index =
+                    findMatchingSecondaryIndex(tableInfo.getSchema(), lookupColumnNames);
+            if (index != null && !isPrimaryKeyPrefix()) {
+                return SecondaryIndexLookuper.create(
+                        tableInfo, schemaGetter, index, lookupColumnNames, connection);
+            }
             return new PrefixKeyLookuper(
                     tableInfo, schemaGetter, metadataUpdater, lookupClient, lookupColumnNames);
         }
+    }
+
+    @Nullable
+    static Schema.Index findMatchingSecondaryIndex(Schema schema, List<String> columns) {
+        if (schema.getIndexes().isEmpty()) {
+            return null;
+        }
+        Set<String> requested = new HashSet<>(columns);
+        if (requested.size() != columns.size()) {
+            return null;
+        }
+        Schema.Index asyncIndex = null;
+        for (Schema.Index index : schema.getIndexes()) {
+            if (index.getIndexType() == IndexType.SECONDARY
+                    && index.getColumnNames().size() == requested.size()
+                    && requested.containsAll(index.getColumnNames())) {
+                if (index.getVisibility() == IndexVisibility.SYNC) {
+                    return index;
+                }
+                if (asyncIndex == null) {
+                    asyncIndex = index;
+                }
+            }
+        }
+        return asyncIndex;
+    }
+
+    // A valid main-table prefix takes precedence over a matching secondary index.
+    private boolean isPrimaryKeyPrefix() {
+        List<String> columns = lookupColumnNames;
+        if (tableInfo.isPartitioned()) {
+            if (!columns.containsAll(tableInfo.getPartitionKeys())) {
+                return false;
+            }
+            columns = new ArrayList<>(columns);
+            columns.removeAll(tableInfo.getPartitionKeys());
+        }
+        List<String> primaryKeys = tableInfo.getPhysicalPrimaryKeys();
+        List<String> bucketKeys = tableInfo.getBucketKeys();
+        return columns.size() >= bucketKeys.size()
+                && columns.size() < primaryKeys.size()
+                && columns.subList(0, bucketKeys.size()).equals(bucketKeys)
+                && primaryKeys.subList(0, columns.size()).equals(columns);
     }
 
     private boolean lookupKeysArePrimaryKeys() {

@@ -165,6 +165,8 @@ final class ReplicaTest extends ReplicaTestBase {
 
     private TestingHoldableKvFlushScheduler holdableKvFlushScheduler;
 
+    private TableInfo indexOwner;
+
     private IndexTableInfo createIndexTable(boolean partitioned) throws Exception {
         TablePath tablePath =
                 TablePath.of("test_db_idx", partitioned ? "orders_pt_idx" : "orders_idx");
@@ -177,7 +179,8 @@ final class ReplicaTest extends ReplicaTestBase {
             IndexTableInfo index =
                     registerIndex(manager, zkClient, tablePath, dir, buckets, partitioned);
             if (partitioned) {
-                updateTombstone(manager.getTable(tablePath), PartitionTombstone.EMPTY);
+                indexOwner = manager.getTable(tablePath);
+                updateTombstone(indexOwner, PartitionTombstone.EMPTY);
             }
             return index;
         }
@@ -211,9 +214,7 @@ final class ReplicaTest extends ReplicaTestBase {
         flushAndWait(leader.getKvTablet(), end);
         assertTaggedWindow(leader.getKvTablet(), key, 8L, 5L);
         assertThat(leader.putIndexRecordsToLeader(window)).isNull();
-        TableInfo table =
-                serverMetadataCache.getTableMetadata(index.getTablePath()).get().getTableInfo();
-        updateTombstone(table, PartitionTombstone.EMPTY.withDeletedPartition(8L));
+        updateTombstone(indexOwner, PartitionTombstone.EMPTY.withDeletedPartition(8L));
         PutIndexDataForBucket next = new PutIndexDataForBucket(bucket, owner, 8L, 0, 6L, records);
         assertThat(leader.putIndexRecordsToLeader(next)).isNull();
         assertThat(leader.getLocalLogEndOffset()).isEqualTo(end);
