@@ -200,6 +200,7 @@ final class KvDedupWriteProcessor implements AutoCloseable {
         }
         flushBudgetCheck.accept(estimatedStateBytes);
 
+        KvPreWriteBuffer.Value markerValue = KvPreWriteBuffer.Value.of(marker);
         int retained = 0;
         try {
             for (int index = 0; index < recordCount; index++) {
@@ -207,10 +208,10 @@ final class KvDedupWriteProcessor implements AutoCloseable {
                 if (key == null) {
                     continue;
                 }
-                if (stateAccessor.lookupLocal(key).isPresent()) {
+                if (stateAccessor.containsKey(key)) {
                     changeTypes = markSkipped(changeTypes, recordCount, index);
                 } else {
-                    stateAccessor.insert(key, marker, startOffset + index);
+                    stateAccessor.insert(key, markerValue, startOffset + index);
                     retained++;
                 }
             }

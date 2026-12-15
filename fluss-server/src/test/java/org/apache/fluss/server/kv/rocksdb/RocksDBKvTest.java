@@ -61,6 +61,19 @@ import static org.mockito.Mockito.spy;
 class RocksDBKvTest {
 
     @Test
+    void testContainsKey(@TempDir Path tempDir) throws Exception {
+        try (RocksDBKv kv = buildRocksDBKv(tempDir.toFile())) {
+            byte[] key = {1};
+            kv.put(key, new byte[0]);
+            assertThat(kv.containsKey(key)).isTrue();
+            kv.put(key, new byte[] {1, 2});
+            assertThat(kv.containsKey(key)).isTrue();
+            kv.delete(key);
+            assertThat(kv.containsKey(key)).isFalse();
+        }
+    }
+
+    @Test
     void testBoundedPrefixLookup(@TempDir Path tempDir) throws Exception {
         try (RocksDBKv kv = buildRocksDBKv(tempDir.toFile())) {
             kv.put(new byte[] {1, 0}, new byte[] {10});
