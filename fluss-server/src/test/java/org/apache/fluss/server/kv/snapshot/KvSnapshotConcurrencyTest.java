@@ -60,15 +60,18 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -76,6 +79,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.fluss.compression.ArrowCompressionInfo.DEFAULT_COMPRESSION;
 import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
+import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Tests snapshot I/O against concurrent operations on real KV tablets. */
@@ -123,6 +127,76 @@ class KvSnapshotConcurrencyTest {
         }
         uploadExecutor.shutdownNow();
         assertThat(uploadExecutor.awaitTermination(10, SECONDS)).isTrue();
+    }
+
+    @Test
+    void testConcurrentTriggersSerializeInitializationWithoutBlockingTabletOperations()
+            throws Exception {
+        fixture = new TabletFixture(directory);
+        fixture.putAndFlush(1);
+        byte[] expected = fixture.lookup(1);
+        CountDownLatch entered = new CountDownLatch(1);
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        AtomicInteger calls = new AtomicInteger();
+        AtomicInteger active = new AtomicInteger();
+        AtomicInteger peak = new AtomicInteger();
+        PeriodicSnapshotManager.SnapshotTarget target =
+                new PeriodicSnapshotManagerTest.NopSnapshotTarget() {
+                    @Override
+                    public Optional<PeriodicSnapshotManager.SnapshotRunnable> initSnapshot() {
+                        peak.accumulateAndGet(active.incrementAndGet(), Math::max);
+                        try {
+                            if (calls.incrementAndGet() == 1) {
+                                entered.countDown();
+                                assertThat(release).succeedsWithin(30, SECONDS);
+                            }
+                            return Optional.empty();
+                        } finally {
+                            active.decrementAndGet();
+                        }
+                    }
+                };
+        manager =
+                new PeriodicSnapshotManager(
+                        fixture.log.getTableBucket(),
+                        target,
+                        () -> 10000L,
+                        asyncExecutor,
+                        scheduler,
+                        fixture.tablet.getGuardedExecutor());
+        manager.start();
+        Future<?> first = operations.submit(manager::triggerSnapshot);
+        CompletableFuture<Thread> contender = new CompletableFuture<>();
+        Future<?> second;
+        try {
+            assertThat(entered.await(10, SECONDS)).isTrue();
+            second =
+                    asyncExecutor.submit(
+                            () -> {
+                                contender.complete(Thread.currentThread());
+                                manager.triggerSnapshot();
+                            });
+            Thread thread = contender.get(10, SECONDS);
+            waitUntil(
+                    () -> thread.getState() == Thread.State.BLOCKED || second.isDone(),
+                    Duration.ofSeconds(10),
+                    "Second trigger did not contend");
+            assertThat(second).isNotDone();
+            uploadExecutor
+                    .submit(
+                            () -> {
+                                fixture.put(2);
+                                assertThat(fixture.lookup(1)).isEqualTo(expected);
+                                return null;
+                            })
+                    .get(10, SECONDS);
+        } finally {
+            release.complete(null);
+        }
+        first.get(10, SECONDS);
+        second.get(10, SECONDS);
+        assertThat(calls.get()).isEqualTo(2);
+        assertThat(peak.get()).isOne();
     }
 
     @Test

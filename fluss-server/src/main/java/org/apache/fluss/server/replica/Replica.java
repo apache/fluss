@@ -877,7 +877,7 @@ public final class Replica {
 
     private void onKvFlushComplete() {
         boolean leaderHWIncremented =
-                inWriteLock(
+                inReadLock(
                         leaderIsrUpdateLock,
                         () -> {
                             if (!isLeader()) {
@@ -1343,37 +1343,39 @@ public final class Replica {
             MergeMode mergeMode,
             int requiredAcks)
             throws Exception {
-        return inReadLock(
-                leaderIsrUpdateLock,
-                () -> {
-                    if (!isLeader()) {
-                        throw new NotLeaderOrFollowerException(
-                                String.format(
-                                        "Leader not local for bucket %s on tabletServer %d",
-                                        tableBucket, localTabletServerId));
-                    }
-                    if (isHistoricalPartition()) {
-                        throw new InvalidPartitionException(
-                                "Normal write request must not target a historical partition.");
-                    }
+        final LogAppendInfo logAppendInfo;
+        final boolean leaderHWIncremented;
+        leaderIsrUpdateLock.readLock().lock();
+        try {
+            if (!isLeader()) {
+                throw new NotLeaderOrFollowerException(
+                        String.format(
+                                "Leader not local for bucket %s on tabletServer %d",
+                                tableBucket, localTabletServerId));
+            }
+            if (isHistoricalPartition()) {
+                throw new InvalidPartitionException(
+                        "Normal write request must not target a historical partition.");
+            }
 
-                    validateInSyncReplicaSize(requiredAcks);
-                    KvTablet kv = this.kvTablet;
-                    checkNotNull(
-                            kv, "KvTablet for the replica to put kv records shouldn't be null.");
-                    LogAppendInfo logAppendInfo;
-                    try {
-                        logAppendInfo = kv.putAsLeader(kvRecords, targetColumns, mergeMode);
-                    } catch (IOException e) {
-                        LOG.error("Error while putting records to {}", tableBucket, e);
-                        fatalErrorHandler.onFatalError(e);
-                        throw new KvStorageException(
-                                "Error while putting records to " + tableBucket, e);
-                    }
-                    // we may need to increment high watermark.
-                    maybeIncrementLeaderHW(logTablet, clock.milliseconds());
-                    return logAppendInfo;
-                });
+            validateInSyncReplicaSize(requiredAcks);
+            KvTablet kv = this.kvTablet;
+            checkNotNull(kv, "KvTablet for the replica to put kv records shouldn't be null.");
+            try {
+                logAppendInfo = kv.putAsLeader(kvRecords, targetColumns, mergeMode);
+            } catch (IOException e) {
+                LOG.error("Error while putting records to {}", tableBucket, e);
+                fatalErrorHandler.onFatalError(e);
+                throw new KvStorageException("Error while putting records to " + tableBucket, e);
+            }
+            leaderHWIncremented = maybeIncrementLeaderHW(logTablet, clock.milliseconds());
+        } finally {
+            leaderIsrUpdateLock.readLock().unlock();
+        }
+        if (leaderHWIncremented) {
+            tryCompleteDelayedOperations();
+        }
+        return logAppendInfo;
     }
 
     /**
@@ -1401,26 +1403,32 @@ public final class Replica {
                                     kvRecords, targetColumns, mergeMode, originalPartitionName);
                         });
 
-        // Both the replica read lock and the KV read lock have been released before lake I/O.
+        // Release both replica and pre-write read locks before lake I/O.
         HistoricalValueLookup historicalValueLookup =
                 localLookupResult.createValueLookup(lakeLookup);
 
-        return inReadLock(
-                leaderIsrUpdateLock,
-                () -> {
-                    validateHistoricalWrite(expectedLeaderEpoch, requiredAcks);
-                    KvTablet kv = this.kvTablet;
-                    checkNotNull(kv, "KvTablet for the historical replica shouldn't be null.");
-                    LogAppendInfo appendInfo =
-                            kv.putHistoricalAsLeader(
-                                    kvRecords,
-                                    targetColumns,
-                                    mergeMode,
-                                    originalPartitionName,
-                                    historicalValueLookup);
-                    maybeIncrementLeaderHW(logTablet, clock.milliseconds());
-                    return appendInfo;
-                });
+        final LogAppendInfo appendInfo;
+        final boolean leaderHWIncremented;
+        leaderIsrUpdateLock.readLock().lock();
+        try {
+            validateHistoricalWrite(expectedLeaderEpoch, requiredAcks);
+            KvTablet kv = this.kvTablet;
+            checkNotNull(kv, "KvTablet for the historical replica shouldn't be null.");
+            appendInfo =
+                    kv.putHistoricalAsLeader(
+                            kvRecords,
+                            targetColumns,
+                            mergeMode,
+                            originalPartitionName,
+                            historicalValueLookup);
+            leaderHWIncremented = maybeIncrementLeaderHW(logTablet, clock.milliseconds());
+        } finally {
+            leaderIsrUpdateLock.readLock().unlock();
+        }
+        if (leaderHWIncremented) {
+            tryCompleteDelayedOperations();
+        }
+        return appendInfo;
     }
 
     /**

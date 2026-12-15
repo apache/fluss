@@ -42,6 +42,7 @@ import org.apache.fluss.record.LogRecordBatch;
 import org.apache.fluss.record.LogRecords;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.record.ProjectionPushdownCache;
+import org.apache.fluss.rpc.entity.PutKvResultForBucket;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
@@ -60,6 +61,7 @@ import org.apache.fluss.server.testutils.KvTestUtils;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.testutils.DataTestUtils;
+import org.apache.fluss.testutils.common.CommonTestUtils;
 import org.apache.fluss.testutils.common.ManuallyTriggeredScheduledExecutorService;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.ByteArraySlice;
@@ -87,6 +89,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -211,6 +214,25 @@ final class ReplicaTest extends ReplicaTestBase {
         // deterministic control over the asynchronous KV flush.
         holdableKvFlushScheduler = new TestingHoldableKvFlushScheduler(conf);
         return holdableKvFlushScheduler;
+    }
+
+    @Test
+    void testOnKvFlushCompleteAdvancesHighWatermarkUnderReplicaReadLock() throws Exception {
+        Replica replica =
+                makeKvReplica(DATA1_PHYSICAL_TABLE_PATH_PK, new TableBucket(DATA1_TABLE_ID_PK, 1));
+        makeKvReplicaAsLeader(replica);
+        replica.getLeaderIsrUpdateLock().readLock().lock();
+        try {
+            appendWithAllAcks(replica);
+            long target = replica.getLocalLogEndOffset();
+            assertThat(target).isPositive();
+            CommonTestUtils.waitUntil(
+                    () -> replica.getLogTablet().getHighWatermark() == target,
+                    Duration.ofSeconds(10),
+                    "Flush completion did not advance the high watermark");
+        } finally {
+            replica.getLeaderIsrUpdateLock().readLock().unlock();
+        }
     }
 
     @Test
@@ -466,10 +488,10 @@ final class ReplicaTest extends ReplicaTestBase {
     }
 
     @Test
-    void testHighWatermarkAdvancesToCompletedFlushOffsetBeforeNewerTarget() throws Exception {
-        Replica kvReplica =
-                makeKvReplica(DATA1_PHYSICAL_TABLE_PATH_PK, new TableBucket(DATA1_TABLE_ID_PK, 1));
-        makeKvReplicaAsLeader(kvReplica);
+    void testLeaderWriteAdvancesToCompletedFlushOffsetAndWakesDelayedWrite() throws Exception {
+        TableBucket bucket = new TableBucket(DATA1_TABLE_ID_PK, 1);
+        makeKvTableAsLeader(bucket, DATA1_TABLE_PATH_PK, INITIAL_LEADER_EPOCH, false);
+        Replica kvReplica = replicaManager.getReplicaOrException(bucket);
         KvTablet kvTablet = checkNotNull(kvReplica.getKvTablet());
 
         KvRecordTestUtils.KvRecordFactory kvRecordFactory =
@@ -484,18 +506,25 @@ final class ReplicaTest extends ReplicaTestBase {
         kvTablet.setFlushCompleteListener(null);
 
         // Write 1: LEO = 1 while the flush is held at 0, so the HW cannot advance yet.
-        kvReplica.putRecordsToLeader(
-                kvRecordBatchFactory.ofRecords(
-                        kvRecordFactory.ofRecord("k1", new Object[] {1, "a"})),
+        CompletableFuture<List<PutKvResultForBucket>> firstWrite = new CompletableFuture<>();
+        replicaManager.putRecordsToKv(
+                30000,
+                -1,
+                Collections.singletonMap(
+                        bucket,
+                        kvRecordBatchFactory.ofRecords(
+                                kvRecordFactory.ofRecord("k1", new Object[] {1, "a"}))),
                 null,
                 MergeMode.DEFAULT,
-                0);
+                (short) 1,
+                firstWrite::complete);
         assertThat(kvReplica.getLocalLogEndOffset()).isEqualTo(1);
         assertThat(kvReplica.getLogHighWatermark()).isEqualTo(0);
 
         // Run the held flush synchronously: the flush target 1 is now fully materialized.
         holdableKvFlushScheduler.runHeldFlushes();
         assertThat(kvTablet.getFlushedLogOffset()).isEqualTo(1);
+        assertThat(firstWrite).isNotDone();
 
         // Write 2 moves the HW candidate to 2 while the completed flush is still at 1. The HW
         // attempt during this write must advance the HW to the completed flush offset 1 instead
@@ -508,6 +537,9 @@ final class ReplicaTest extends ReplicaTestBase {
                 0);
         assertThat(kvReplica.getLocalLogEndOffset()).isEqualTo(2);
         assertThat(kvReplica.getLogHighWatermark()).isEqualTo(1);
+        assertThat(firstWrite)
+                .isCompletedWithValue(
+                        Collections.singletonList(new PutKvResultForBucket(bucket, 1)));
 
         // After the remaining flush completes, the next attempt publishes the final HW.
         holdableKvFlushScheduler.runHeldFlushes();

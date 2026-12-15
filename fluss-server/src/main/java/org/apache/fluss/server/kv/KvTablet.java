@@ -22,8 +22,8 @@ import org.apache.fluss.compression.ArrowCompressionInfo;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
+import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.InvalidTableException;
-import org.apache.fluss.exception.KvStorageException;
 import org.apache.fluss.exception.StorageBackpressureException;
 import org.apache.fluss.memory.MemorySegmentPool;
 import org.apache.fluss.metadata.ChangelogImage;
@@ -46,6 +46,7 @@ import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.row.encode.ValueEncoder;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.server.kv.KvFlushCoordinator.PostFlushAction;
 import org.apache.fluss.server.kv.autoinc.AutoIncIDRange;
 import org.apache.fluss.server.kv.autoinc.AutoIncrementManager;
 import org.apache.fluss.server.kv.historical.HistoricalKvTombstone;
@@ -109,6 +110,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -125,19 +127,6 @@ import static org.apache.fluss.utils.concurrent.LockUtils.inWriteLock;
 @ThreadSafe
 public final class KvTablet {
     private static final Logger LOG = LoggerFactory.getLogger(KvTablet.class);
-
-    private static final long MIN_FLUSH_RETRY_DELAY_MS = 100L;
-
-    private static final long MAX_FLUSH_RETRY_DELAY_MS = 1_000L;
-
-    /**
-     * Number of backoff doublings after which the retry delay saturates at {@link
-     * #MAX_FLUSH_RETRY_DELAY_MS}. Derived from the delay bounds so that {@code
-     * MIN_FLUSH_RETRY_DELAY_MS << shift} can never overflow: the shifted value is bounded by {@code
-     * 2 * MAX_FLUSH_RETRY_DELAY_MS}.
-     */
-    private static final int MAX_FLUSH_RETRY_BACKOFF_SHIFT =
-            64 - Long.numberOfLeadingZeros(MAX_FLUSH_RETRY_DELAY_MS / MIN_FLUSH_RETRY_DELAY_MS);
 
     // Keep small reads under the lock to avoid fixed snapshot and lease overhead. The 16-key
     // threshold favors shorter writer lock waits for larger batches, accepting snapshot overhead
@@ -167,21 +156,42 @@ public final class KvTablet {
     private final File kvTabletDir;
     private final long writeBatchSize;
     private final RocksDBKv rocksDBKv;
+
+    @GuardedBy("preWriteLock")
     private final KvPreWriteBuffer kvPreWriteBuffer;
+
     private final KvStateAccessor kvStateAccessor;
+
+    @GuardedBy("preWriteLock")
     private final KvWriteProcessor kvWriteProcessor;
+
     private final TabletServerMetricGroup serverMetricGroup;
     private final KvFlushScheduler kvFlushScheduler;
     private final boolean closeFlushScheduler;
 
-    // A lock that guards all modifications to the kv.
-    private final ReadWriteLock kvLock = new ReentrantReadWriteLock();
+    // Data lock order under leaderIsrUpdateLock: flushedViewLock -> preWriteLock.
+    // AtomicBoolean closed gates admission independently. KvFlushCoordinator's monitor is a
+    // leaf: it may be taken under a data lock, never the reverse.
+    // Close the resource guard and enqueue/retry flushes outside tablet locks. Notify listeners
+    // outside both tablet locks and resource leases.
+    // Readers under preWriteLock may query rocksDBKv without flushedViewLock: RocksDB supports
+    // concurrent reads and writes, PREPARED entries remain visible in kvPreWriteBuffer until
+    // native flush completes, and close() drains both locks before closing RocksDB.
+
+    // Keeps the flushed RocksDB view aligned with flushedLogOffset and rowCount.
+    private final ReadWriteLock flushedViewLock = new ReentrantReadWriteLock();
+    // Serializes pre-write buffer changes, write processing, WAL appends and auto-increment state.
+    private final ReadWriteLock preWriteLock = new ReentrantReadWriteLock();
+    private final KvFlushCoordinator flushCoordinator;
+
     private final KvValueLayout kvValueLayout;
     private final KvStateValueEncoder stateValueEncoder;
     private final Supplier<KvValueReader> valueReaderFactory;
     private final AtomicLong historicalCleanupOffset;
     @Nullable private final RowTtlTimestampProvider rowTtlTimestampProvider;
     private final boolean rowTtlEnabled;
+
+    @GuardedBy("preWriteLock")
     private final AutoIncrementManager autoIncrementManager;
 
     // RocksDB statistics accessor for this tablet
@@ -189,32 +199,24 @@ public final class KvTablet {
 
     /**
      * The kv data in pre-write buffer whose log offset is less than the flushedLogOffset has been
-     * flushed into kv.
+     * flushed into kv. Writes are guarded by {@code flushedViewLock}; {@code volatile} allows
+     * lock-free single-field reads.
      */
+    @GuardedBy("flushedViewLock")
     private volatile long flushedLogOffset = 0;
-
-    @GuardedBy("kvLock")
-    private FlushState flushState = FlushState.IDLE;
-
-    @GuardedBy("kvLock")
-    private long requestedFlushOffset = 0;
-
-    @GuardedBy("kvLock")
-    private int flushRetryAttempts = 0;
 
     /** Invoked after each flush that made progress; set at construction time by the owner. */
     private volatile @Nullable Runnable flushCompleteListener;
 
-    private volatile @Nullable FatalErrorHandler asyncFatalErrorHandler;
-
+    // Writes guarded by flushedViewLock; volatile allows lock-free single-field reads.
+    @GuardedBy("flushedViewLock")
     private volatile long rowCount;
 
-    @Nullable private Runnable beforeNativeWrite;
+    @Nullable private volatile Runnable beforeNativeWrite;
 
-    @GuardedBy("kvLock")
-    private volatile boolean isClosed = false;
+    private final AtomicBoolean closed = new AtomicBoolean(false);
 
-    // isClosed stops admission; this future also waits for the native resources to be released.
+    // closed stops admission; this future also waits for the native resources to be released.
     private final CompletableFuture<Void> closeCompletion = new CompletableFuture<>();
 
     private KvTablet(
@@ -256,6 +258,7 @@ public final class KvTablet {
         this.writeBatchSize = writeBatchSize;
         this.serverMetricGroup = serverMetricGroup;
         this.kvFlushScheduler = kvFlushScheduler;
+        this.flushCoordinator = new KvFlushCoordinator(this, kvFlushScheduler);
         this.closeFlushScheduler = closeFlushScheduler;
         this.kvPreWriteBuffer = new KvPreWriteBuffer(serverMetricGroup);
         this.kvStateAccessor =
@@ -806,15 +809,18 @@ public final class KvTablet {
      * ID range. This is used for snapshot and recovery to capture the state of the tablet at a
      * specific log offset.
      *
-     * <p>Note: this method must be called under the kvLock to ensure the consistency between the
-     * returned state and the log offset.
+     * <p>The snapshot must hold the flushed view read lock across state and storage capture.
+     * Auto-increment ranges read under {@code preWriteLock(R)} may reflect buffered writes ahead of
+     * {@code flushedLogOffset}, which is safe because recovery replays the WAL with already
+     * assigned IDs.
      */
-    @GuardedBy("kvLock")
+    @GuardedBy("flushedViewLock")
     public TabletState getTabletState() {
+        checkTabletOpen();
         return new TabletState(
                 flushedLogOffset,
                 rowCount == ROW_COUNT_DISABLED ? null : rowCount,
-                autoIncrementManager.getCurrentIDRanges());
+                inReadLock(preWriteLock, autoIncrementManager::getCurrentIDRanges));
     }
 
     /**
@@ -902,7 +908,7 @@ public final class KvTablet {
     /**
      * Probes the local previous values required by a historical write.
      *
-     * <p>This method only reads KV entries and uses the tablet read lock. Lake I/O must be
+     * <p>This method only reads KV entries and uses the pre-write read lock. Lake I/O must be
      * performed by the caller after this method releases the tablet lock.
      */
     public LocalValueLookupResult probeLocalPreviousValues(
@@ -913,9 +919,9 @@ public final class KvTablet {
             throws Exception {
         checkState(historicalPartition, "%s is not a historical KV tablet", tableBucket);
         return inReadLock(
-                kvLock,
+                preWriteLock,
                 () -> {
-                    rocksDBKv.checkIfRocksDBClosed();
+                    checkTabletOpen();
                     return kvWriteProcessor.probeLocalPreviousValues(
                             kvRecords,
                             targetColumns,
@@ -935,56 +941,62 @@ public final class KvTablet {
             @Nullable HistoricalValueLookup historicalValueLookup,
             List<KvSystemRecord> systemRecords)
             throws Exception {
-        return inWriteLock(
-                kvLock,
-                () -> {
-                    rocksDBKv.checkIfRocksDBClosed();
+        LogAppendInfo result =
+                inWriteLock(
+                        preWriteLock,
+                        () -> {
+                            checkTabletOpen();
 
-                    List<SystemKvCodec.EncodedSystemRecord> encodedSystemRecords =
-                            kvWriteProcessor.encodeSystemRecords(systemRecords);
-                    long pendingFlushBytesAfterWrite =
-                            kvPreWriteBuffer.pendingFlushBytes() + kvRecords.sizeInBytes();
-                    for (SystemKvCodec.EncodedSystemRecord record : encodedSystemRecords) {
-                        pendingFlushBytesAfterWrite += record.stateBytes();
-                    }
+                            List<SystemKvCodec.EncodedSystemRecord> encodedSystemRecords =
+                                    kvWriteProcessor.encodeSystemRecords(systemRecords);
+                            long pendingFlushBytesAfterWrite =
+                                    kvPreWriteBuffer.pendingFlushBytes() + kvRecords.sizeInBytes();
+                            for (SystemKvCodec.EncodedSystemRecord record : encodedSystemRecords) {
+                                pendingFlushBytesAfterWrite += record.stateBytes();
+                            }
 
-                    // Write-path admission gate: reject the request if accepting this batch would
-                    // push the buffered KV view beyond RocksDB's safe write budget.
-                    if (rocksDBKv.wouldExceedFlushBudget(pendingFlushBytesAfterWrite)) {
-                        requestFlushInternal(
-                                Math.max(requestedFlushOffset, logTablet.getHighWatermark()));
-                        throw new StorageBackpressureException(
-                                String.format(
-                                        "Write rejected for %s: flush budget exceeded "
-                                                + "(storage pressure or buffer size limit reached). "
-                                                + "Retry after backoff.",
-                                        tableBucket));
-                    }
+                            // Write-path admission gate: reject the batch if it would push the
+                            // buffered KV view beyond RocksDB's safe write budget.
+                            if (rocksDBKv.wouldExceedFlushBudget(pendingFlushBytesAfterWrite)) {
+                                // Release preWriteLock before requesting a flush.
+                                return null;
+                            }
 
-                    LogAppendInfo appendInfo =
-                            kvWriteProcessor.putAsLeader(
-                                    kvRecords,
-                                    targetColumns,
-                                    mergeMode,
-                                    kvStateAccessor,
-                                    originalPartitionName,
-                                    historicalValueLookup,
-                                    encodedSystemRecords);
-                    if (!appendInfo.duplicated()) {
-                        // KvWriteProcessor appends one WAL batch for each accepted KV batch.
-                        kvPreWriteBuffer.markWalBatchEnd(appendInfo.lastOffset() + 1);
-                    }
-                    return appendInfo;
-                });
+                            LogAppendInfo appendInfo =
+                                    kvWriteProcessor.putAsLeader(
+                                            kvRecords,
+                                            targetColumns,
+                                            mergeMode,
+                                            kvStateAccessor,
+                                            originalPartitionName,
+                                            historicalValueLookup,
+                                            encodedSystemRecords);
+                            if (!appendInfo.duplicated()) {
+                                // Each accepted KV batch appends one WAL batch.
+                                kvPreWriteBuffer.markWalBatchEnd(appendInfo.lastOffset() + 1);
+                            }
+                            return appendInfo;
+                        });
+        if (result != null) {
+            return result;
+        }
+        long highWatermark = logTablet.getHighWatermark();
+        flushCoordinator.requestFlushOnBackpressure(highWatermark);
+        throw new StorageBackpressureException(
+                String.format(
+                        "Write rejected for %s: flush budget exceeded "
+                                + "(storage pressure or buffer size limit reached). "
+                                + "Retry after backoff.",
+                        tableBucket));
     }
 
     /** Reads a physical key from the own-write view, preserving pending deletes. */
     @VisibleForTesting
     KvStateLookupResult lookupPhysicalKey(byte[] physicalKey) throws IOException {
         return inReadLock(
-                kvLock,
+                preWriteLock,
                 () -> {
-                    rocksDBKv.checkIfRocksDBClosed();
+                    checkTabletOpen();
                     return kvStateAccessor.lookupLocal(KvPreWriteBuffer.Key.of(physicalKey));
                 });
     }
@@ -1000,8 +1012,11 @@ public final class KvTablet {
     }
 
     public void requestFlush(long exclusiveUpToLogOffset, FatalErrorHandler fatalErrorHandler) {
-        asyncFatalErrorHandler = fatalErrorHandler;
-        inWriteLock(kvLock, () -> requestFlushInternal(exclusiveUpToLogOffset));
+        flushCoordinator.requestFlush(exclusiveUpToLogOffset, fatalErrorHandler);
+    }
+
+    boolean isClosed() {
+        return closed.get();
     }
 
     /** Detaches or replaces the flush-complete listener set at construction time. */
@@ -1031,125 +1046,78 @@ public final class KvTablet {
 
     @VisibleForTesting
     FlushState getFlushState() {
-        return inReadLock(kvLock, () -> flushState);
+        return flushCoordinator.getState();
     }
 
     @VisibleForTesting
     void setFlushState(FlushState state) {
-        inWriteLock(kvLock, () -> flushState = state);
-    }
-
-    @GuardedBy("kvLock")
-    private void requestFlushInternal(long exclusiveUpToLogOffset) {
-        if (isClosed || exclusiveUpToLogOffset <= flushedLogOffset) {
-            return;
-        }
-        if (exclusiveUpToLogOffset > requestedFlushOffset) {
-            requestedFlushOffset = exclusiveUpToLogOffset;
-        }
-        if (flushState == FlushState.IDLE) {
-            transitionFlushState(FlushState.IDLE, FlushState.QUEUED);
-            kvFlushScheduler.enqueue(this);
-        }
+        flushCoordinator.setState(state);
     }
 
     void requestFlushRetry() {
-        inWriteLock(
-                kvLock,
-                () -> {
-                    if (!isClosed && flushState == FlushState.STORAGE_BLOCKED) {
-                        transitionFlushState(FlushState.STORAGE_BLOCKED, FlushState.QUEUED);
-                        kvFlushScheduler.enqueue(this);
-                    }
-                });
+        flushCoordinator.requestRetry();
     }
 
     void runScheduledFlush() {
-        if (!tryAcquireScheduledFlush()) {
+        if (!flushCoordinator.tryStartRun()) {
             return;
         }
         // Each run is bounded to the flush target captured at prepare time: work requested after
-        // that point is handed to a freshly scheduled run (see completeScheduledFlush) so that
+        // that point is handed to a freshly scheduled run by finishRun so that
         // flush completion, and thus high watermark advancement, is published per bounded
         // target instead of chasing an ever-increasing requestedFlushOffset within one run.
         long flushedOffsetBefore = flushedLogOffset;
+        PostFlushAction action = PostFlushAction.NONE;
         try {
-            // The whole prepare -> write -> complete sequence runs under the kvLock write lock,
-            // so snapshots, scans and puts can only observe states where the RocksDB content
-            // matches flushedLogOffset/rowCount. The RocksDB lease is acquired strictly inside
-            // kvLock, keeping the lock order kvLock -> lease on every path.
-            inWriteLock(kvLock, this::doScheduledFlush);
+            action = inWriteLock(flushedViewLock, this::doScheduledFlush);
         } catch (StorageBackpressureException e) {
-            delayScheduledFlush(e);
+            flushCoordinator.delayAfterBackpressure(e);
         } catch (Throwable t) {
-            failScheduledFlush(t);
+            flushCoordinator.failRun(t);
         } finally {
             // Publish progress (including the completed prefix of a partially rejected run) so
-            // the high watermark can advance. Runs outside kvLock because the listener acquires
-            // the replica's leaderIsrUpdateLock while the write path acquires
-            // leaderIsrUpdateLock -> kvLock; invoking it under kvLock would invert that order.
-            if (flushedLogOffset > flushedOffsetBefore) {
-                notifyFlushComplete();
+            // the high watermark can advance. The listener acquires leaderIsrUpdateLock.
+            try {
+                if (flushedLogOffset > flushedOffsetBefore) {
+                    notifyFlushComplete();
+                }
+            } finally {
+                flushCoordinator.dispatchPostFlushAction(action);
             }
         }
     }
 
-    @GuardedBy("kvLock")
-    private void doScheduledFlush() throws Exception {
-        PreparedFlush preparedFlush = prepareScheduledFlush();
-        if (preparedFlush == null) {
-            return;
-        }
-        if (!preparedFlush.isEmpty()) {
-            writePreparedFlush(preparedFlush);
-        } else {
-            // The empty flush already advanced flushedLogOffset in prepare; completing it here
-            // only resets the retry backoff.
-            completeFlushedSegment(preparedFlush);
-        }
-        finishScheduledFlush();
-    }
-
-    private boolean tryAcquireScheduledFlush() {
-        return inWriteLock(
-                kvLock,
-                () -> {
-                    if (isClosed || flushState != FlushState.QUEUED) {
-                        return false;
-                    }
-                    transitionFlushState(FlushState.QUEUED, FlushState.RUNNING);
-                    return true;
-                });
-    }
-
-    @GuardedBy("kvLock")
-    private @Nullable PreparedFlush prepareScheduledFlush() {
-        if (isClosed) {
-            // close() already forced the state machine to its terminal IDLE state.
-            return null;
-        }
-        long targetOffset = requestedFlushOffset;
-        if (targetOffset <= flushedLogOffset) {
-            transitionFlushState(FlushState.RUNNING, FlushState.IDLE);
-            return null;
+    @GuardedBy("flushedViewLock")
+    private PostFlushAction doScheduledFlush() throws Exception {
+        long targetOffset = flushCoordinator.captureTargetOrFinishIdle(flushedLogOffset);
+        if (targetOffset == -1L) {
+            return PostFlushAction.NONE;
         }
         PreparedFlush preparedFlush;
         try {
-            preparedFlush = kvPreWriteBuffer.prepareFlush(targetOffset);
+            preparedFlush =
+                    inWriteLock(preWriteLock, () -> kvPreWriteBuffer.prepareFlush(targetOffset));
         } catch (IllegalStateException e) {
             // Orphaned PREPARED entries from a previous incomplete flush cycle. Structurally
             // unreachable now that every flush run completes or aborts all its prepared entries
-            // before releasing kvLock; kept as defense in depth.
+            // before releasing flushedViewLock; kept as defense in depth.
             LOG.warn("Found orphaned PREPARED entries in {}, aborting.", tableBucket, e);
-            kvPreWriteBuffer.abortAllPrepared();
-            transitionFlushState(FlushState.RUNNING, FlushState.STORAGE_BLOCKED);
-            kvFlushScheduler.retryLater(this);
-            return null;
+            inWriteLock(preWriteLock, kvPreWriteBuffer::abortAllPrepared);
+            return flushCoordinator.markOrphanedPreparedForRetry();
         }
         if (preparedFlush.isEmpty()) {
             flushedLogOffset = targetOffset;
+            flushCoordinator.resetBackoff();
+        } else {
+            // close() may flip closed before waiting on flushedViewLock; avoid starting a
+            // redundant native RocksDB write once shutdown has begun.
+            if (closed.get()) {
+                inWriteLock(preWriteLock, () -> kvPreWriteBuffer.abortFlush(preparedFlush));
+                return PostFlushAction.NONE;
+            }
+            writePreparedFlush(preparedFlush);
         }
-        return preparedFlush;
+        return flushCoordinator.finishRun(flushedLogOffset);
     }
 
     /**
@@ -1160,7 +1128,7 @@ public final class KvTablet {
      * flushedLogOffset}/{@code rowCount} stay consistent with the RocksDB content even if a later
      * segment is rejected by the no-slowdown gate.
      */
-    @GuardedBy("kvLock")
+    @GuardedBy("flushedViewLock")
     private void writePreparedFlush(PreparedFlush preparedFlush) throws Exception {
         List<PreparedFlush> segments =
                 preparedFlush.split(writeBatchSize, TARGET_ENTRIES_PER_NATIVE_WRITE);
@@ -1185,8 +1153,9 @@ public final class KvTablet {
                         kvBatchWriter.put(entry.getKey().get(), value.get());
                     }
                 }
-                if (beforeNativeWrite != null) {
-                    beforeNativeWrite.run();
+                Runnable hook = beforeNativeWrite;
+                if (hook != null) {
+                    hook.run();
                 }
                 kvBatchWriter.flush();
                 completeFlushedSegment(segment);
@@ -1196,9 +1165,14 @@ public final class KvTablet {
             // Segments before nextSegment are already in RocksDB and stay completed; roll only
             // the not-yet-written rest back to ACTIVE so the retry re-prepares exactly the
             // remaining range.
-            for (int i = nextSegment; i < segments.size(); i++) {
-                kvPreWriteBuffer.abortFlush(segments.get(i));
-            }
+            int firstUnwritten = nextSegment;
+            inWriteLock(
+                    preWriteLock,
+                    () -> {
+                        for (int i = firstUnwritten; i < segments.size(); i++) {
+                            kvPreWriteBuffer.abortFlush(segments.get(i));
+                        }
+                    });
             throw t;
         }
     }
@@ -1207,9 +1181,9 @@ public final class KvTablet {
      * Publishes one flushed segment: removes its entries from the pre-write buffer and advances
      * {@code flushedLogOffset}/{@code rowCount} to cover exactly the data now in RocksDB.
      */
-    @GuardedBy("kvLock")
+    @GuardedBy("flushedViewLock")
     private void completeFlushedSegment(PreparedFlush segment) {
-        int rowCountDiff = kvPreWriteBuffer.completeFlush(segment);
+        int rowCountDiff = inWriteLock(preWriteLock, () -> kvPreWriteBuffer.completeFlush(segment));
         if (segment.exclusiveUpToLogSequenceNumber() > flushedLogOffset) {
             flushedLogOffset = segment.exclusiveUpToLogSequenceNumber();
         }
@@ -1219,94 +1193,32 @@ public final class KvTablet {
         if (!segment.isEmpty()) {
             rocksDBKv.recordWriteSucceeded();
         }
-        resetFlushRetryBackoff();
-    }
-
-    @GuardedBy("kvLock")
-    private void finishScheduledFlush() {
-        if (isClosed) {
-            // close() already forced the state machine to its terminal IDLE state.
-            return;
-        }
-        if (requestedFlushOffset > flushedLogOffset) {
-            // More flush work arrived while this run was flushing: requeue a fresh run instead
-            // of extending this one, so the completed target is published first via
-            // notifyFlushComplete.
-            transitionFlushState(FlushState.RUNNING, FlushState.QUEUED);
-            kvFlushScheduler.enqueue(this);
-        } else {
-            transitionFlushState(FlushState.RUNNING, FlushState.IDLE);
-        }
+        flushCoordinator.resetBackoff();
     }
 
     @VisibleForTesting
     void completeScheduledFlush(PreparedFlush preparedFlush) {
-        inWriteLock(
-                kvLock,
-                () -> {
-                    if (!isClosed) {
-                        completeFlushedSegment(preparedFlush);
-                    }
-                    finishScheduledFlush();
-                });
+        PostFlushAction action =
+                inWriteLock(
+                        flushedViewLock,
+                        () -> {
+                            if (closed.get()) {
+                                return PostFlushAction.NONE;
+                            }
+                            completeFlushedSegment(preparedFlush);
+                            return flushCoordinator.finishRun(flushedLogOffset);
+                        });
+        flushCoordinator.dispatchPostFlushAction(action);
     }
 
     @VisibleForTesting
     void abortScheduledFlush(PreparedFlush preparedFlush) {
-        inWriteLock(kvLock, () -> kvPreWriteBuffer.abortFlush(preparedFlush));
+        inWriteLock(preWriteLock, () -> kvPreWriteBuffer.abortFlush(preparedFlush));
     }
 
     @VisibleForTesting
     void delayScheduledFlush(StorageBackpressureException e) {
-        LOG.debug("KV flush for {} delayed by RocksDB backpressure.", tableBucket, e);
-        inWriteLock(
-                kvLock,
-                () -> {
-                    if (!isClosed) {
-                        transitionFlushState(FlushState.RUNNING, FlushState.STORAGE_BLOCKED);
-                        kvFlushScheduler.retryLater(this, nextFlushRetryDelayMs());
-                    }
-                });
-    }
-
-    /**
-     * Returns the delay before the next flush retry and advances the exponential backoff.
-     *
-     * <p>Retries are unbounded: a storage-blocked flush keeps retrying (at most every {@link
-     * #MAX_FLUSH_RETRY_DELAY_MS}) until it makes progress or the tablet is closed, since giving up
-     * would permanently stall {@code flushedLogOffset} and thus the high watermark. Only the delay
-     * saturates; the shift is capped at {@link #MAX_FLUSH_RETRY_BACKOFF_SHIFT} so the shifted value
-     * stays bounded and cannot overflow.
-     */
-    @GuardedBy("kvLock")
-    private long nextFlushRetryDelayMs() {
-        int shift = Math.min(flushRetryAttempts, MAX_FLUSH_RETRY_BACKOFF_SHIFT);
-        if (flushRetryAttempts < MAX_FLUSH_RETRY_BACKOFF_SHIFT) {
-            flushRetryAttempts++;
-        }
-        return Math.min(MIN_FLUSH_RETRY_DELAY_MS << shift, MAX_FLUSH_RETRY_DELAY_MS);
-    }
-
-    @GuardedBy("kvLock")
-    private void resetFlushRetryBackoff() {
-        flushRetryAttempts = 0;
-    }
-
-    private void failScheduledFlush(Throwable t) {
-        inWriteLock(
-                kvLock,
-                () -> {
-                    // Fatal path: force the state machine back to IDLE regardless of the current
-                    // state (a concurrent close() may have forced IDLE already).
-                    flushState = FlushState.IDLE;
-                    FatalErrorHandler fatalErrorHandler = asyncFatalErrorHandler;
-                    if (fatalErrorHandler != null) {
-                        fatalErrorHandler.onFatalError(
-                                new KvStorageException("Failed to flush kv pre-write buffer.", t));
-                    } else {
-                        LOG.error("Failed to flush kv pre-write buffer for {}.", tableBucket, t);
-                    }
-                });
+        flushCoordinator.delayAfterBackpressure(e);
     }
 
     private void notifyFlushComplete() {
@@ -1339,14 +1251,32 @@ public final class KvTablet {
     }
 
     /**
-     * Get a executor that executes submitted runnable tasks with preventing any concurrent
-     * modification to this tablet.
+     * Executes tasks synchronously on the calling thread under the shared {@code flushedViewLock}
+     * read lock, preventing concurrent modification of the flushed storage view while allowing
+     * foreground mutations of the pre-write buffer.
      *
-     * @return An executor that wraps task execution within the lock for all modification to this
-     *     tablet.
+     * <p>Because this lock is shared, concurrent tasks submitted to this executor are not mutually
+     * exclusive with each other; callers that require serialization across tasks (such as {@link
+     * org.apache.fluss.server.kv.snapshot.PeriodicSnapshotManager}) must synchronize externally.
      */
     public Executor getGuardedExecutor() {
-        return runnable -> inWriteLock(kvLock, runnable::run);
+        return runnable -> inReadLock(flushedViewLock, runnable::run);
+    }
+
+    private void checkTabletOpen() {
+        if (closed.get()) {
+            throw new FlussRuntimeException(
+                    "The KV tablet for " + tableBucket + " is already closed.");
+        }
+        rocksDBKv.checkIfRocksDBClosed();
+    }
+
+    // Preserves the checked IOException contract for external RocksDB read and scan entry points
+    // (as opposed to checkTabletOpen(), which throws FlussRuntimeException).
+    private void checkNotClosing() throws IOException {
+        if (closed.get()) {
+            throw new IOException("KV tablet is closing: " + tableBucket);
+        }
     }
 
     /** Reads final physical keys as supplied; this layer does not transform namespaces. */
@@ -1355,21 +1285,17 @@ public final class KvTablet {
         if (keys.size() < MIN_KEYS_FOR_SNAPSHOT_LOOKUP) {
             values =
                     inReadLock(
-                            kvLock,
+                            flushedViewLock,
                             () -> {
-                                if (isClosed) {
-                                    throw new IOException("KV tablet is closing: " + tableBucket);
-                                }
+                                checkNotClosing();
                                 return rocksDBKv.multiGet(keys);
                             });
         } else {
             try (RocksDBKv.MultiGetLookup lookup =
                     inReadLock(
-                            kvLock,
+                            flushedViewLock,
                             () -> {
-                                if (isClosed) {
-                                    throw new IOException("KV tablet is closing: " + tableBucket);
-                                }
+                                checkNotClosing();
                                 return rocksDBKv.openMultiGet();
                             })) {
                 values = lookup.read(keys);
@@ -1394,9 +1320,9 @@ public final class KvTablet {
                 tableBucket);
         List<byte[]> rawValues =
                 inReadLock(
-                        kvLock,
+                        preWriteLock,
                         () -> {
-                            rocksDBKv.checkIfRocksDBClosed();
+                            checkTabletOpen();
                             List<byte[]> values = new ArrayList<>(keys.size());
                             for (byte[] key : keys) {
                                 KvPreWriteBuffer.Key lookupKey = KvPreWriteBuffer.Key.of(key);
@@ -1412,9 +1338,9 @@ public final class KvTablet {
             throws IOException {
         checkState(historicalPartition, "%s is not a historical KV tablet", tableBucket);
         return inReadLock(
-                kvLock,
+                flushedViewLock,
                 () -> {
-                    rocksDBKv.checkIfRocksDBClosed();
+                    checkTabletOpen();
                     byte[] value =
                             rocksDBKv.get(
                                     kvStateAccessor.encodeKey(key, originalPartitionName).get());
@@ -1456,11 +1382,9 @@ public final class KvTablet {
 
     private RocksDBKv.PrefixLookup openPrefixLookup(byte[] prefixKey) throws IOException {
         return inReadLock(
-                kvLock,
+                flushedViewLock,
                 () -> {
-                    if (isClosed) {
-                        throw new IOException("KV tablet is closing: " + tableBucket);
-                    }
+                    checkNotClosing();
                     return rocksDBKv.openPrefixLookup(prefixKey);
                 });
     }
@@ -1475,9 +1399,9 @@ public final class KvTablet {
     }
 
     /**
-     * Opens a new full-scan session under the {@code kvLock} read lock. Returns an empty-bucket
-     * result (context = {@code null}, all RocksDB resources released internally) when the bucket
-     * has no rows. The returned {@link ScannerContext} is unregistered; the caller owns
+     * Opens a new full-scan session under the {@code flushedViewLock} read lock. Returns an
+     * empty-bucket result (context = {@code null}, all RocksDB resources released internally) when
+     * the bucket has no rows. The returned {@link ScannerContext} is unregistered; the caller owns
      * registration and close.
      *
      * @param limit row-count cap across all batches ({@code ≤ 0} means unlimited)
@@ -1486,8 +1410,9 @@ public final class KvTablet {
     public OpenScanResult openScan(String scannerId, long limit, long initialAccessTimeMs)
             throws IOException {
         return inReadLock(
-                kvLock,
+                flushedViewLock,
                 () -> {
+                    checkNotClosing();
                     rocksDBKv.checkIfRocksDBClosed();
                     ResourceGuard.Lease lease = rocksDBKv.getResourceGuard().acquireResource();
                     Snapshot snapshot = null;
@@ -1497,8 +1422,8 @@ public final class KvTablet {
                     boolean success = false;
                     try {
                         snapshot = rocksDBKv.getDb().getSnapshot();
-                        // Capture under kvLock so the offset matches the data visible through
-                        // the snapshot.
+                        // Capture under flushedViewLock so the offset matches the data visible
+                        // through the snapshot.
                         long capturedLogOffset = flushedLogOffset;
                         readOptions = new ReadOptions().setSnapshot(snapshot);
                         byte[] exclusiveUpperBound = keyLayout.dataUpperBound();
@@ -1575,26 +1500,17 @@ public final class KvTablet {
                 tableBucket,
                 physicalPath,
                 closeMode);
-        boolean shouldClose =
-                inWriteLock(
-                        kvLock,
-                        () -> {
-                            if (isClosed) {
-                                return false;
-                            }
-                            isClosed = true;
-                            // Terminal transition: closing forces IDLE regardless of the current
-                            // state, see the FlushState state graph.
-                            flushState = FlushState.IDLE;
-                            return true;
-                        });
-        if (shouldClose) {
+        if (closed.compareAndSet(false, true)) {
             try {
+                flushCoordinator.stop();
+                // Drain in-flight holders independently before closing RocksDB and waiting on
+                // leases.
+                inWriteLock(flushedViewLock, () -> {});
+                inWriteLock(preWriteLock, () -> {});
                 if (closeFlushScheduler) {
                     kvFlushScheduler.close();
                 }
                 if (rocksDBKv != null) {
-                    // Close outside kvLock so active reads and async flushes can release leases.
                     rocksDBKv.close(closeMode);
                 }
                 closeCompletion.complete(null);
@@ -1612,9 +1528,8 @@ public final class KvTablet {
 
     /** Completely delete the kv directory and all contents form the file system with no delay. */
     public void drop() throws Exception {
-        // Do not hold kvLock while waiting for a concurrent close to finish its flush scheduler.
         close(KvCloseMode.DISCARD_UNPERSISTED_STATE);
-        inWriteLock(kvLock, () -> FileUtils.deleteDirectory(kvTabletDir));
+        inWriteLock(flushedViewLock, () -> FileUtils.deleteDirectory(kvTabletDir));
     }
 
     /** Creates an incremental snapshot with the table's thread-safe upload byte counter. */
@@ -1648,23 +1563,6 @@ public final class KvTablet {
     /** Returns the recent normalized backpressure pressure in {@code [0, 1)}. */
     public float currentPressure() {
         return rocksDBKv.currentPressure();
-    }
-
-    /**
-     * Applies a flush state transition, enforcing that the current state matches the source state
-     * of the transition shown in the {@link FlushState} state graph. Terminal transitions forced by
-     * {@link #close()} and {@link #failScheduledFlush(Throwable)} assign the state directly.
-     */
-    @GuardedBy("kvLock")
-    private void transitionFlushState(FlushState expected, FlushState target) {
-        checkState(
-                flushState == expected,
-                "Invalid flush state transition for %s: expected %s but was %s (target %s).",
-                tableBucket,
-                expected,
-                flushState,
-                target);
-        flushState = target;
     }
 
     /**
@@ -1716,9 +1614,8 @@ public final class KvTablet {
      *
      * <p>A higher flush target received in {@code QUEUED}, {@code RUNNING}, or {@code
      * STORAGE_BLOCKED} only advances {@code requestedFlushOffset}; it does not change the state or
-     * enqueue another task. Closing the tablet sets {@code isClosed} and terminates the state
-     * machine. All transitions must happen while holding {@code kvLock} and are applied through
-     * {@code transitionFlushState}, which enforces the source state of each transition.
+     * enqueue another task. {@link KvFlushCoordinator} serializes all transitions and stops the
+     * state machine on close.
      */
     enum FlushState {
         IDLE,

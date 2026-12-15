@@ -209,7 +209,7 @@ class KvTabletPrefixLookupTest extends ReplicaTestBase {
 
     private BlockingReadWriteLock pauseAfterReadUnlock() throws Exception {
         BlockingReadWriteLock lock = new BlockingReadWriteLock();
-        Field field = KvTablet.class.getDeclaredField("kvLock");
+        Field field = KvTablet.class.getDeclaredField("flushedViewLock");
         field.setAccessible(true);
         field.set(kvTablet, lock);
         return lock;

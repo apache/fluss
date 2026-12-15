@@ -870,8 +870,8 @@ public final class FlussClusterExtension
                 PeriodicSnapshotManager kvSnapshotManager = r.getKvSnapshotManager();
                 if (r.isLeader() && kvSnapshotManager != null) {
                     long snapshotId = kvSnapshotManager.currentSnapshotId();
-                    // KvTablet#getGuardedExecutor runs the submitted task synchronously
-                    // on the calling thread inside the kv write lock, so initSnapshot()
+                    // PeriodicSnapshotManager serializes triggers under the tablet's shared
+                    // flushed-view read lock on the calling thread, so initSnapshot()
                     // has already completed by the time triggerSnapshot() returns. The
                     // counter is either bumped (a new snapshot was scheduled) or left
                     // unchanged (no new data since the last snapshot — legitimate no-op).

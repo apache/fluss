@@ -106,9 +106,9 @@ public final class KvStateAccessor {
      * <p>A delete in the prewrite buffer stops fallback. When a fallback is supplied, its saved
      * value is returned directly without reading RocksDB or decoding it again.
      *
-     * <p>Callers must hold the KV lock. Write batches must keep the write lock throughout apply so
-     * their prewrite mutations remain visible to later records in the batch. A decoder may return a
-     * row backed by reusable storage; consume it before the next lookup.
+     * <p>Callers must hold the pre-write lock. Write batches must keep the write lock throughout
+     * apply so their prewrite mutations remain visible to later records in the batch. A decoder may
+     * return a row backed by reusable storage; consume it before the next lookup.
      *
      * @param storageKey the local-state key, including the historical partition prefix when needed
      * @param valueDecoder decodes values read from local state using the physical key

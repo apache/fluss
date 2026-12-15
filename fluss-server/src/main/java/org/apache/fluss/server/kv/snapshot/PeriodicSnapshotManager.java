@@ -28,7 +28,9 @@ import org.apache.fluss.utils.concurrent.FutureUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.concurrent.GuardedBy;
 import javax.annotation.concurrent.NotThreadSafe;
+import javax.annotation.concurrent.ThreadSafe;
 
 import java.io.Closeable;
 import java.util.Optional;
@@ -55,16 +57,17 @@ public class PeriodicSnapshotManager implements Closeable {
 
     private static final Logger LOG = LoggerFactory.getLogger(PeriodicSnapshotManager.class);
 
-    /**
-     * An executor that uses to trigger snapshot.
-     *
-     * <p>It's expected to be passed with a guarded executor to prevent any concurrent modification
-     * to KvTablet during trigger snapshotting.
-     */
+    // Serialize synchronous snapshot initialization on the non-thread-safe target outside
+    // guardedExecutor (whose shared flushedViewLock read lock allows concurrent triggers). Keep
+    // this separate from SnapshotSchedule so close() (called under Replica's leaderIsrUpdateLock
+    // write lock) and async scheduleNextSnapshot() never block behind an in-flight
+    // triggerSnapshot().
+    private final Object syncSnapshotPhaseLock = new Object();
+
+    /** Prevents concurrent changes to the flushed KV view during snapshot initialization. */
     private final Executor guardedExecutor;
 
-    /** scheduled executor, periodically trigger snapshot. */
-    private final ScheduledExecutorService periodicExecutor;
+    private final SnapshotSchedule schedule;
 
     /** Async thread pool, to complete async phase of snapshot. */
     private final ExecutorService asyncOperationsThreadPool;
@@ -80,17 +83,6 @@ public class PeriodicSnapshotManager implements Closeable {
 
     /** The target on which the snapshot will be done. */
     private final SnapshotTarget target;
-
-    /** Whether snapshot is started. */
-    private volatile boolean started = false;
-
-    /**
-     * The scheduled snapshot task.
-     *
-     * <p>Since all reads and writes of {@code scheduledTask} are protected by synchronized, the
-     * volatile modifier is not necessary here.
-     */
-    private ScheduledFuture<?> scheduledTask = null;
 
     private final long initialDelay;
     /** The table bucket that the snapshot manager is for. */
@@ -141,7 +133,7 @@ public class PeriodicSnapshotManager implements Closeable {
         this.snapshotIntervalSupplier = snapshotIntervalSupplier;
 
         this.numberOfConsecutiveFailures = new AtomicInteger(0);
-        this.periodicExecutor = periodicExecutor;
+        this.schedule = new SnapshotSchedule(periodicExecutor, tableBucket);
         this.guardedExecutor = guardedExecutor;
         this.asyncOperationsThreadPool = asyncOperationsThreadPool;
         long periodicSnapshotDelay = snapshotIntervalSupplier.getAsLong();
@@ -166,31 +158,13 @@ public class PeriodicSnapshotManager implements Closeable {
     }
 
     public void start() {
-        if (!started && snapshotIntervalSupplier.getAsLong() > 0) {
-
-            started = true;
-
-            LOG.info("TableBucket {} starts periodic snapshot", tableBucket);
-
-            scheduleNextSnapshot(Math.max(initialDelay, 1));
+        if (!schedule.isActive() && snapshotIntervalSupplier.getAsLong() > 0) {
+            schedule.start(Math.max(initialDelay, 1), this::triggerSnapshot);
         }
     }
 
     public long getSnapshotSize() {
         return target.getSnapshotSize();
-    }
-
-    // schedule thread and asyncOperationsThreadPool can access this method
-    private synchronized void scheduleNextSnapshot(long delay) {
-        if (started && !periodicExecutor.isShutdown()) {
-
-            LOG.debug(
-                    "TableBucket {} schedules the next snapshot in {} seconds",
-                    tableBucket,
-                    delay / 1000);
-            scheduledTask =
-                    periodicExecutor.schedule(this::triggerSnapshot, delay, TimeUnit.MILLISECONDS);
-        }
     }
 
     @VisibleForTesting
@@ -199,42 +173,42 @@ public class PeriodicSnapshotManager implements Closeable {
     }
 
     public void triggerSnapshot() {
-        // todo: consider shrink the scope
-        // of using guardedExecutor
-        guardedExecutor.execute(
-                () -> {
-                    if (started) {
-                        LOG.debug("TableBucket {} triggers snapshot.", tableBucket);
-                        long triggerTime = System.currentTimeMillis();
+        synchronized (syncSnapshotPhaseLock) {
+            guardedExecutor.execute(
+                    () -> {
+                        if (schedule.isActive()) {
+                            LOG.debug("TableBucket {} triggers snapshot.", tableBucket);
+                            long triggerTime = System.currentTimeMillis();
 
-                        Optional<SnapshotRunnable> snapshotRunnableOptional;
-                        try {
-                            snapshotRunnableOptional = target.initSnapshot();
-                        } catch (Exception e) {
-                            LOG.error("Fail to init snapshot during triggering snapshot.", e);
-                            return;
+                            Optional<SnapshotRunnable> snapshotRunnableOptional;
+                            try {
+                                snapshotRunnableOptional = target.initSnapshot();
+                            } catch (Exception e) {
+                                LOG.error("Fail to init snapshot during triggering snapshot.", e);
+                                return;
+                            }
+                            if (snapshotRunnableOptional.isPresent()) {
+                                SnapshotRunnable runnable = snapshotRunnableOptional.get();
+                                asyncOperationsThreadPool.execute(
+                                        () ->
+                                                asyncSnapshotPhase(
+                                                        triggerTime,
+                                                        runnable.getSnapshotId(),
+                                                        runnable.getCoordinatorEpoch(),
+                                                        runnable.getBucketLeaderEpoch(),
+                                                        runnable.getSnapshotLocation(),
+                                                        runnable.getSnapshotRunnable()));
+                            } else {
+                                scheduleNextSnapshot();
+                                LOG.debug(
+                                        "TableBucket {} has no data updates since last snapshot, "
+                                                + "skip this one and schedule the next one in {} seconds",
+                                        tableBucket,
+                                        snapshotIntervalSupplier.getAsLong() / 1000);
+                            }
                         }
-                        if (snapshotRunnableOptional.isPresent()) {
-                            SnapshotRunnable runnable = snapshotRunnableOptional.get();
-                            asyncOperationsThreadPool.execute(
-                                    () ->
-                                            asyncSnapshotPhase(
-                                                    triggerTime,
-                                                    runnable.getSnapshotId(),
-                                                    runnable.getCoordinatorEpoch(),
-                                                    runnable.getBucketLeaderEpoch(),
-                                                    runnable.getSnapshotLocation(),
-                                                    runnable.getSnapshotRunnable()));
-                        } else {
-                            scheduleNextSnapshot();
-                            LOG.debug(
-                                    "TableBucket {} has no data updates since last snapshot, "
-                                            + "skip this one and schedule the next one in {} seconds",
-                                    tableBucket,
-                                    snapshotIntervalSupplier.getAsLong() / 1000);
-                        }
-                    }
-                });
+                    });
+        }
     }
 
     private void asyncSnapshotPhase(
@@ -339,7 +313,7 @@ public class PeriodicSnapshotManager implements Closeable {
     }
 
     private void scheduleNextSnapshot() {
-        scheduleNextSnapshot(snapshotIntervalSupplier.getAsLong());
+        schedule.scheduleNext(snapshotIntervalSupplier.getAsLong(), this::triggerSnapshot);
     }
 
     /** {@link SnapshotRunnable} provider and consumer. */
@@ -384,10 +358,50 @@ public class PeriodicSnapshotManager implements Closeable {
 
     @Override
     public void close() {
-        synchronized (this) {
-            // do-nothing, please make the periodicExecutor will be closed by external
+        schedule.cancel();
+    }
+
+    @ThreadSafe
+    private static final class SnapshotSchedule {
+        private final ScheduledExecutorService periodicExecutor;
+        private final TableBucket tableBucket;
+
+        @GuardedBy("this")
+        private volatile boolean started;
+
+        @GuardedBy("this")
+        private ScheduledFuture<?> scheduledTask;
+
+        SnapshotSchedule(ScheduledExecutorService periodicExecutor, TableBucket tableBucket) {
+            this.periodicExecutor = periodicExecutor;
+            this.tableBucket = tableBucket;
+        }
+
+        boolean isActive() {
+            return started;
+        }
+
+        synchronized void start(long initialDelayMs, Runnable triggerAction) {
+            if (!started) {
+                started = true;
+                LOG.info("TableBucket {} starts periodic snapshot", tableBucket);
+                scheduleNext(initialDelayMs, triggerAction);
+            }
+        }
+
+        synchronized void scheduleNext(long delayMs, Runnable triggerAction) {
+            if (started && !periodicExecutor.isShutdown()) {
+                LOG.debug(
+                        "TableBucket {} schedules the next snapshot in {} seconds",
+                        tableBucket,
+                        delayMs / 1000);
+                scheduledTask =
+                        periodicExecutor.schedule(triggerAction, delayMs, TimeUnit.MILLISECONDS);
+            }
+        }
+
+        synchronized void cancel() {
             started = false;
-            // cancel the scheduled task if not completed yet
             if (scheduledTask != null && !scheduledTask.isDone()) {
                 scheduledTask.cancel(true);
             }

@@ -206,7 +206,7 @@ class PeriodicSnapshotManagerTest {
                 scheduledExecutorService);
     }
 
-    private static class NopSnapshotTarget implements PeriodicSnapshotManager.SnapshotTarget {
+    static class NopSnapshotTarget implements PeriodicSnapshotManager.SnapshotTarget {
         private static final NopSnapshotTarget INSTANCE = new NopSnapshotTarget();
 
         @Override
