@@ -335,14 +335,12 @@ impl Metadata {
         self.invalidate(|cluster| cluster.invalidate_bucket_leaders(table_buckets, server_id));
     }
 
-    /// Drops the cached leaders of `partition_path` if it still resolves to `partition_id` of
-    /// table `table_id`, and returns whether it does. A partition found missing by a request sent
-    /// before the cache learned a newer table or partition under the path says nothing about it.
-    pub fn invalidate_partition_if_unchanged(
+    fn invalidate_partition_if_matching(
         &self,
         partition_path: &PhysicalTablePath,
         table_id: Option<TableId>,
         partition_id: Option<PartitionId>,
+        build: impl FnOnce(&Cluster) -> Cluster,
     ) -> bool {
         self.invalidate(|cluster| {
             if cluster.get_table_id(partition_path.get_table_path()) != table_id
@@ -350,7 +348,38 @@ impl Metadata {
             {
                 return None;
             }
-            Some(cluster.invalidate_physical_table_meta(&HashSet::from([partition_path.clone()])))
+            Some(build(cluster))
+        })
+    }
+
+    /// Drops the cached bucket leaders of `partition_path` if it still resolves to `partition_id`
+    /// of table `table_id`, and returns whether it does. A partition found missing by a request
+    /// sent before the cache learned a newer table or partition under the path says nothing about
+    /// it.
+    pub fn invalidate_partition_leaders_if_unchanged(
+        &self,
+        partition_path: &PhysicalTablePath,
+        table_id: Option<TableId>,
+        partition_id: Option<PartitionId>,
+    ) -> bool {
+        self.invalidate_partition_if_matching(partition_path, table_id, partition_id, |cluster| {
+            cluster.invalidate_physical_table_meta(&HashSet::from([partition_path.clone()]))
+        })
+    }
+
+    /// Evicts cached bucket locations, partition ID, and per-partition bucket count for
+    /// `partition_path` if it still resolves to `partition_id` of table `table_id`, and returns
+    /// whether it does.
+    pub fn evict_partition_if_unchanged(
+        &self,
+        partition_path: &PhysicalTablePath,
+        table_id: Option<TableId>,
+        partition_id: Option<PartitionId>,
+    ) -> bool {
+        self.invalidate_partition_if_matching(partition_path, table_id, partition_id, |cluster| {
+            cluster.invalidate_physical_table_bucket_and_partition_meta(&HashSet::from([
+                partition_path.clone(),
+            ]))
         })
     }
 
@@ -1388,8 +1417,15 @@ mod tests {
         let partition_path =
             PhysicalTablePath::of_partitioned(Arc::new(table_path), Some("p1".to_string()));
 
-        assert!(!metadata.invalidate_partition_if_unchanged(&partition_path, Some(1), None));
-        assert!(metadata.invalidate_partition_if_unchanged(&partition_path, Some(2), None));
+        assert!(!metadata.invalidate_partition_leaders_if_unchanged(
+            &partition_path,
+            Some(1),
+            None
+        ));
+        assert!(metadata.invalidate_partition_leaders_if_unchanged(&partition_path, Some(2), None));
+        assert!(!metadata.evict_partition_if_unchanged(&partition_path, Some(1), None));
+        assert!(!metadata.evict_partition_if_unchanged(&partition_path, Some(2), Some(10)));
+        assert!(metadata.evict_partition_if_unchanged(&partition_path, Some(2), None));
     }
 
     #[test]

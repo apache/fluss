@@ -1190,6 +1190,7 @@ pub struct AutoPartitionStrategy {
     auto_partition_enabled: bool,
     auto_partition_key: Option<String>,
     auto_partition_time_unit: String,
+    auto_partition_time_format: Option<String>,
     auto_partition_num_precreate: i32,
     auto_partition_num_retention: i32,
     auto_partition_timezone: String,
@@ -1209,6 +1210,9 @@ impl AutoPartitionStrategy {
                 .get("table.auto-partition.time-unit")
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| "DAY".to_string()),
+            auto_partition_time_format: properties
+                .get("table.auto-partition.time-format")
+                .map(|s| s.to_string()),
             auto_partition_num_precreate: properties
                 .get("table.auto-partition.num-precreate")
                 .and_then(|s| s.parse().ok())
@@ -1241,6 +1245,10 @@ impl AutoPartitionStrategy {
         &self.auto_partition_time_unit
     }
 
+    pub fn time_format(&self) -> Option<&str> {
+        self.auto_partition_time_format.as_deref()
+    }
+
     pub fn num_precreate(&self) -> i32 {
         self.auto_partition_num_precreate
     }
@@ -1252,6 +1260,375 @@ impl AutoPartitionStrategy {
     pub fn timezone(&self) -> &str {
         &self.auto_partition_timezone
     }
+
+    fn resolved_time_format(&self) -> Option<&str> {
+        let default_format = match self.auto_partition_time_unit.to_ascii_uppercase().as_str() {
+            "YEAR" => "yyyy",
+            "QUARTER" => "yyyyQ",
+            "MONTH" => "yyyyMM",
+            "DAY" => "yyyyMMdd",
+            "HOUR" => "yyyyMMddHH",
+            _ => return None,
+        };
+        Some(
+            self.auto_partition_time_format
+                .as_deref()
+                .filter(|f| !f.trim().is_empty())
+                .unwrap_or(default_format),
+        )
+    }
+
+    /// Returns the earliest partition name retained under this strategy at `now`, or `None`
+    /// when retention is disabled (`num_retention < 0`) or the time unit/format cannot be
+    /// evaluated.
+    pub(crate) fn earliest_retained_partition(&self, now: jiff::Timestamp) -> Option<String> {
+        if self.auto_partition_num_retention < 0 {
+            return None;
+        }
+        let format = self.resolved_time_format()?;
+        let tz = parse_auto_partition_timezone(&self.auto_partition_timezone);
+        let current = now.to_zoned(tz);
+        let retain = i64::from(self.auto_partition_num_retention);
+        let target = match self.auto_partition_time_unit.to_ascii_uppercase().as_str() {
+            "YEAR" => current
+                .checked_add(jiff::Span::new().try_years(-retain).ok()?)
+                .ok()?,
+            "QUARTER" => current
+                .checked_add(jiff::Span::new().try_months(-retain.checked_mul(3)?).ok()?)
+                .ok()?,
+            "MONTH" => current
+                .checked_add(jiff::Span::new().try_months(-retain).ok()?)
+                .ok()?,
+            "DAY" => current
+                .checked_add(jiff::Span::new().try_days(-retain).ok()?)
+                .ok()?,
+            "HOUR" => current
+                .checked_add(jiff::Span::new().try_hours(-retain).ok()?)
+                .ok()?,
+            _ => return None,
+        };
+        format_auto_partition_time(&target, format)
+    }
+
+    /// Returns whether `partition_name` is a valid time-formatted partition name old enough that
+    /// it may have expired under this table's retention policy.
+    pub(crate) fn may_be_expired_partition(
+        &self,
+        partition_name: &str,
+        now: jiff::Timestamp,
+    ) -> bool {
+        if partition_name == crate::metadata::HISTORICAL_PARTITION_VALUE {
+            return false;
+        }
+        let Some(format) = self.resolved_time_format() else {
+            return false;
+        };
+        if !is_valid_auto_partition_time(partition_name, format) {
+            return false;
+        }
+        self.earliest_retained_partition(now)
+            .is_some_and(|earliest| partition_name < earliest.as_str())
+    }
+}
+
+/// Resolves a JDK `TimeZone.getTimeZone` ID (custom `GMT[+-]...` offset, legacy JDK short alias,
+/// or exact-case IANA zone name without whitespace trimming), falling back to UTC/GMT for
+/// unrecognized IDs.
+fn parse_auto_partition_timezone(tz: &str) -> jiff::tz::TimeZone {
+    if tz.is_empty() || tz == "UTC" || tz == "GMT" {
+        return jiff::tz::TimeZone::UTC;
+    }
+    if let Some(offset) = parse_jdk_custom_gmt_offset(tz) {
+        return jiff::tz::TimeZone::fixed(offset);
+    }
+    if let Some(zone) = resolve_jdk_timezone_alias(tz) {
+        return zone;
+    }
+    // Match JDK `TimeZone.getTimeZone`: custom offsets must use exact `GMT[+-]...` syntax and
+    // IANA zone IDs are matched case-sensitively without trimming whitespace.
+    if tz.trim() != tz
+        || tz.starts_with('+')
+        || tz.starts_with('-')
+        || tz.starts_with("UTC+")
+        || tz.starts_with("UTC-")
+        || tz.starts_with("utc+")
+        || tz.starts_with("utc-")
+        || tz.starts_with("gmt+")
+        || tz.starts_with("gmt-")
+    {
+        return jiff::tz::TimeZone::UTC;
+    }
+    if let Ok(zone) = jiff::tz::TimeZone::get(tz)
+        && (zone.iana_name() == Some(tz)
+            || jiff::tz::db().available().any(|name| name.as_str() == tz))
+    {
+        return zone;
+    }
+    jiff::tz::TimeZone::UTC
+}
+
+/// Resolves JDK legacy 3-letter `TimeZone` / `ZoneId.SHORT_IDS` aliases not present in IANA tzdb.
+fn resolve_jdk_timezone_alias(id: &str) -> Option<jiff::tz::TimeZone> {
+    let fixed_hours = match id {
+        "EST" => Some(-5),
+        "MST" => Some(-7),
+        "HST" => Some(-10),
+        _ => None,
+    };
+    if let Some(hours) = fixed_hours {
+        return jiff::tz::Offset::from_seconds(hours * 3600)
+            .ok()
+            .map(jiff::tz::TimeZone::fixed);
+    }
+    let canonical = match id {
+        "ACT" => "Australia/Darwin",
+        "AET" => "Australia/Sydney",
+        "AGT" => "America/Argentina/Buenos_Aires",
+        "ART" => "Africa/Cairo",
+        "AST" => "America/Anchorage",
+        "BET" => "America/Sao_Paulo",
+        "BST" => "Asia/Dhaka",
+        "CAT" => "Africa/Harare",
+        "CNT" => "America/St_Johns",
+        "CST" => "America/Chicago",
+        "CTT" => "Asia/Shanghai",
+        "EAT" => "Africa/Addis_Ababa",
+        "ECT" => "Europe/Paris",
+        "IET" => "America/Indiana/Indianapolis",
+        "IST" => "Asia/Kolkata",
+        "JST" => "Asia/Tokyo",
+        "MIT" => "Pacific/Apia",
+        "NET" => "Asia/Yerevan",
+        "NST" => "Pacific/Auckland",
+        "PLT" => "Asia/Karachi",
+        "PNT" => "America/Phoenix",
+        "PRT" => "America/Puerto_Rico",
+        "PST" => "America/Los_Angeles",
+        "SST" => "Pacific/Guadalcanal",
+        "VST" => "Asia/Ho_Chi_Minh",
+        _ => return None,
+    };
+    jiff::tz::TimeZone::get(canonical).ok()
+}
+
+fn parse_jdk_custom_gmt_offset(raw: &str) -> Option<jiff::tz::Offset> {
+    let rest = raw.strip_prefix("GMT")?;
+    let (sign, digits) = if let Some(r) = rest.strip_prefix('+') {
+        (1i32, r)
+    } else {
+        let r = rest.strip_prefix('-')?;
+        (-1i32, r)
+    };
+    let (hours, minutes) = if let Some((h, m)) = digits.split_once(':') {
+        if !(1..=2).contains(&h.len())
+            || m.len() != 2
+            || !h.bytes().all(|b| b.is_ascii_digit())
+            || !m.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        (h.parse::<i32>().ok()?, m.parse::<i32>().ok()?)
+    } else {
+        if !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        match digits.len() {
+            1 | 2 => (digits.parse::<i32>().ok()?, 0),
+            3 => (
+                digits[..1].parse::<i32>().ok()?,
+                digits[1..].parse::<i32>().ok()?,
+            ),
+            4 => (
+                digits[..2].parse::<i32>().ok()?,
+                digits[2..].parse::<i32>().ok()?,
+            ),
+            _ => return None,
+        }
+    };
+    if !(0..=23).contains(&hours) || !(0..=59).contains(&minutes) {
+        return None;
+    }
+    let total_seconds = sign * (hours * 3600 + minutes * 60);
+    jiff::tz::Offset::from_seconds(total_seconds).ok()
+}
+
+/// Validates that `value` strictly matches a Java `DateTimeFormatter` auto-partition pattern
+/// and represents a valid calendar date/time.
+fn is_valid_auto_partition_time(value: &str, pattern: &str) -> bool {
+    let pat_bytes = pattern.as_bytes();
+    let mut pi = 0;
+    let mut vi = 0;
+    let mut in_literal = false;
+    let mut year: Option<i16> = None;
+    let mut quarter: Option<i8> = None;
+    let mut month: Option<i8> = None;
+    let mut day: Option<i8> = None;
+
+    while pi < pat_bytes.len() {
+        let ch = pat_bytes[pi] as char;
+        if ch == '\'' {
+            if pi + 1 < pat_bytes.len() && pat_bytes[pi + 1] == b'\'' {
+                if !value[vi..].starts_with('\'') {
+                    return false;
+                }
+                vi += 1;
+                pi += 2;
+            } else {
+                in_literal = !in_literal;
+                pi += 1;
+            }
+            continue;
+        }
+        if in_literal || !ch.is_ascii_alphabetic() {
+            let Some(expected) = pattern[pi..].chars().next() else {
+                return false;
+            };
+            let Some(actual) = value[vi..].chars().next() else {
+                return false;
+            };
+            if actual != expected {
+                return false;
+            }
+            pi += expected.len_utf8();
+            vi += actual.len_utf8();
+            continue;
+        }
+        let start = pi;
+        while pi < pat_bytes.len() && pat_bytes[pi] as char == ch {
+            pi += 1;
+        }
+        let width = pi - start;
+        let Some(slice) = value.get(vi..vi + width) else {
+            return false;
+        };
+        if !slice.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        vi += width;
+        match (ch, width) {
+            ('y' | 'u', 4) => {
+                let Ok(y) = slice.parse::<i16>() else {
+                    return false;
+                };
+                if year.is_some_and(|prev| prev != y) {
+                    return false;
+                }
+                year = Some(y);
+            }
+            ('Q' | 'q', 1) => {
+                let Ok(q) = slice.parse::<i8>() else {
+                    return false;
+                };
+                if !(1..=4).contains(&q) || quarter.is_some_and(|prev| prev != q) {
+                    return false;
+                }
+                quarter = Some(q);
+            }
+            ('M' | 'L', 2) => {
+                let Ok(m) = slice.parse::<i8>() else {
+                    return false;
+                };
+                if !(1..=12).contains(&m) || month.is_some_and(|prev| prev != m) {
+                    return false;
+                }
+                month = Some(m);
+            }
+            ('d', 2) => {
+                let Ok(d) = slice.parse::<i8>() else {
+                    return false;
+                };
+                if !(1..=31).contains(&d) || day.is_some_and(|prev| prev != d) {
+                    return false;
+                }
+                day = Some(d);
+            }
+            ('H', 2) => {
+                let Ok(h) = slice.parse::<i8>() else {
+                    return false;
+                };
+                if !(0..=23).contains(&h) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    if in_literal || vi != value.len() {
+        return false;
+    }
+    if let (Some(q), Some(m)) = (quarter, month) {
+        if q != (m - 1) / 3 + 1 {
+            return false;
+        }
+    }
+    if let (Some(y), Some(m), Some(d)) = (year, month, day) {
+        if jiff::civil::Date::new(y, m, d).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Formats `dt` using a Java `DateTimeFormatter` auto-partition pattern (`y`/`u`, `Q`/`q`,
+/// `M`/`L`, `d`, `H`, quoted literals, and non-letter separators).
+fn format_auto_partition_time(dt: &jiff::Zoned, pattern: &str) -> Option<String> {
+    let mut out = String::with_capacity(pattern.len() + 4);
+    let bytes = pattern.as_bytes();
+    let mut i = 0;
+    let mut in_literal = false;
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if ch == '\'' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                out.push('\'');
+                i += 2;
+            } else {
+                in_literal = !in_literal;
+                i += 1;
+            }
+            continue;
+        }
+        if in_literal || !ch.is_ascii_alphabetic() {
+            let s = &pattern[i..];
+            let c = s.chars().next()?;
+            out.push(c);
+            i += c.len_utf8();
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i] as char == ch {
+            i += 1;
+        }
+        let width = i - start;
+        match (ch, width) {
+            ('y' | 'u', 4) => {
+                use std::fmt::Write;
+                write!(&mut out, "{:04}", dt.year()).ok()?;
+            }
+            ('Q' | 'q', 1) => {
+                use std::fmt::Write;
+                let quarter = (dt.month() - 1) / 3 + 1;
+                write!(&mut out, "{quarter}").ok()?;
+            }
+            ('M' | 'L', 2) => {
+                use std::fmt::Write;
+                write!(&mut out, "{:02}", dt.month()).ok()?;
+            }
+            ('d', 2) => {
+                use std::fmt::Write;
+                write!(&mut out, "{:02}", dt.day()).ok()?;
+            }
+            ('H', 2) => {
+                use std::fmt::Write;
+                write!(&mut out, "{:02}", dt.hour()).ok()?;
+            }
+            _ => return None,
+        }
+    }
+    if in_literal {
+        return None;
+    }
+    Some(out)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1301,6 +1678,21 @@ impl TableConfig {
             Some(value) if value.eq_ignore_ascii_case("false") => Ok(false),
             Some(value) => Err(Error::invalid_table(format!(
                 "Invalid table.datalake.enabled {value:?}: expected true or false"
+            ))),
+        }
+    }
+
+    /// Returns whether historical partition access is enabled for the table.
+    pub fn is_historical_partition_enabled(&self) -> Result<bool> {
+        match self
+            .properties
+            .get("table.datalake.historical-partition.enabled")
+        {
+            None => Ok(false),
+            Some(value) if value.eq_ignore_ascii_case("true") => Ok(true),
+            Some(value) if value.eq_ignore_ascii_case("false") => Ok(false),
+            Some(value) => Err(Error::invalid_table(format!(
+                "Invalid table.datalake.historical-partition.enabled {value:?}: expected true or false"
             ))),
         }
     }
@@ -1915,6 +2307,341 @@ mod tests {
         )]));
 
         assert!(config.is_datalake_enabled().is_err());
+    }
+
+    #[test]
+    fn table_config_parses_historical_partition_enablement() {
+        let default = TableConfig::from_properties(HashMap::new());
+        assert!(!default.is_historical_partition_enabled().unwrap());
+
+        let enabled = TableConfig::from_properties(HashMap::from([(
+            "table.datalake.historical-partition.enabled".to_string(),
+            "TRUE".to_string(),
+        )]));
+        assert!(enabled.is_historical_partition_enabled().unwrap());
+
+        let disabled = TableConfig::from_properties(HashMap::from([(
+            "table.datalake.historical-partition.enabled".to_string(),
+            "false".to_string(),
+        )]));
+        assert!(!disabled.is_historical_partition_enabled().unwrap());
+
+        let invalid = TableConfig::from_properties(HashMap::from([(
+            "table.datalake.historical-partition.enabled".to_string(),
+            "yes".to_string(),
+        )]));
+        assert!(invalid.is_historical_partition_enabled().is_err());
+    }
+
+    #[test]
+    fn auto_partition_strategy_detects_potentially_expired_partitions() {
+        let now: jiff::Timestamp = "2026-08-24T00:00:00Z".parse().unwrap();
+
+        let hour = AutoPartitionStrategy::from(&HashMap::from([
+            (
+                "table.auto-partition.enabled".to_string(),
+                "true".to_string(),
+            ),
+            (
+                "table.auto-partition.time-unit".to_string(),
+                "HOUR".to_string(),
+            ),
+            (
+                "table.auto-partition.num-retention".to_string(),
+                "48".to_string(),
+            ),
+            (
+                "table.auto-partition.time-zone".to_string(),
+                "UTC".to_string(),
+            ),
+        ]));
+        assert!(hour.may_be_expired_partition("2026082123", now));
+        assert!(!hour.may_be_expired_partition("2026082200", now));
+        assert!(!hour.may_be_expired_partition(crate::metadata::HISTORICAL_PARTITION_VALUE, now));
+
+        let day_custom = AutoPartitionStrategy::from(&HashMap::from([
+            (
+                "table.auto-partition.enabled".to_string(),
+                "true".to_string(),
+            ),
+            (
+                "table.auto-partition.time-unit".to_string(),
+                "DAY".to_string(),
+            ),
+            (
+                "table.auto-partition.time-format".to_string(),
+                "yyyy-MM-dd".to_string(),
+            ),
+            (
+                "table.auto-partition.num-retention".to_string(),
+                "7".to_string(),
+            ),
+            (
+                "table.auto-partition.time-zone".to_string(),
+                "GMT+8".to_string(),
+            ),
+        ]));
+        assert_eq!(
+            day_custom.earliest_retained_partition(now).as_deref(),
+            Some("2026-08-17")
+        );
+        assert!(day_custom.may_be_expired_partition("2026-08-16", now));
+        assert!(!day_custom.may_be_expired_partition("2026-08-17", now));
+        assert!(!day_custom.may_be_expired_partition("20260816", now));
+
+        let quarter = AutoPartitionStrategy::from(&HashMap::from([
+            (
+                "table.auto-partition.enabled".to_string(),
+                "true".to_string(),
+            ),
+            (
+                "table.auto-partition.time-unit".to_string(),
+                "QUARTER".to_string(),
+            ),
+            (
+                "table.auto-partition.time-format".to_string(),
+                "yyyy'Q'Q".to_string(),
+            ),
+            (
+                "table.auto-partition.num-retention".to_string(),
+                "2".to_string(),
+            ),
+            (
+                "table.auto-partition.time-zone".to_string(),
+                "UTC".to_string(),
+            ),
+        ]));
+        assert_eq!(
+            quarter.earliest_retained_partition(now).as_deref(),
+            Some("2026Q1")
+        );
+        assert!(quarter.may_be_expired_partition("2025Q4", now));
+        assert!(!quarter.may_be_expired_partition("2026Q1", now));
+        assert!(!quarter.may_be_expired_partition("2025Q0", now));
+        assert!(!quarter.may_be_expired_partition("2025Q5", now));
+
+        let month = AutoPartitionStrategy::from(&HashMap::from([
+            (
+                "table.auto-partition.time-unit".to_string(),
+                "MONTH".to_string(),
+            ),
+            (
+                "table.auto-partition.num-retention".to_string(),
+                "3".to_string(),
+            ),
+            (
+                "table.auto-partition.time-zone".to_string(),
+                "UTC".to_string(),
+            ),
+        ]));
+        assert_eq!(
+            month.earliest_retained_partition(now).as_deref(),
+            Some("202605")
+        );
+
+        let year = AutoPartitionStrategy::from(&HashMap::from([
+            (
+                "table.auto-partition.time-unit".to_string(),
+                "YEAR".to_string(),
+            ),
+            (
+                "table.auto-partition.num-retention".to_string(),
+                "2".to_string(),
+            ),
+            (
+                "table.auto-partition.time-zone".to_string(),
+                "UTC".to_string(),
+            ),
+        ]));
+        assert_eq!(
+            year.earliest_retained_partition(now).as_deref(),
+            Some("2024")
+        );
+
+        let infinite = AutoPartitionStrategy::from(&HashMap::from([
+            (
+                "table.auto-partition.time-unit".to_string(),
+                "DAY".to_string(),
+            ),
+            (
+                "table.auto-partition.num-retention".to_string(),
+                "-1".to_string(),
+            ),
+        ]));
+        assert_eq!(infinite.earliest_retained_partition(now), None);
+        assert!(!infinite.may_be_expired_partition("19990101", now));
+
+        let iana_tz = AutoPartitionStrategy::from(&HashMap::from([
+            (
+                "table.auto-partition.time-unit".to_string(),
+                "DAY".to_string(),
+            ),
+            (
+                "table.auto-partition.num-retention".to_string(),
+                "1".to_string(),
+            ),
+            (
+                "table.auto-partition.time-zone".to_string(),
+                "Asia/Shanghai".to_string(),
+            ),
+        ]));
+        let boundary_now: jiff::Timestamp = "2026-08-23T16:30:00Z".parse().unwrap();
+        assert_eq!(
+            iana_tz.earliest_retained_partition(boundary_now).as_deref(),
+            Some("20260823")
+        );
+
+        for (tz, expected_earliest, expected_20260816_expired) in [
+            ("Asia/Shanghai", "20260817", true),
+            ("asia/shanghai", "20260816", false),
+            (" Asia/Shanghai ", "20260816", false),
+            ("Etc/GMT-8", "20260817", true),
+            ("PRC", "20260817", true),
+            ("GMT+0800", "20260817", true),
+            (" GMT+0800 ", "20260816", false),
+            ("GMT+08:00", "20260817", true),
+            ("GMT+08", "20260817", true),
+            ("GMT+830", "20260817", true),
+            ("GMT+8:30", "20260817", true),
+            ("UTC+0800", "20260816", false),
+            ("+0800", "20260816", false),
+            ("gmt+0800", "20260816", false),
+            ("GMT+0530", "20260816", false),
+            ("GMT-0530", "20260816", false),
+            ("GMT-05:30", "20260816", false),
+            ("GMT++8", "20260816", false),
+            ("GMT+2400", "20260816", false),
+            ("GMT+0860", "20260816", false),
+            ("GMT+8:5", "20260816", false),
+        ] {
+            let strat = AutoPartitionStrategy::from(&HashMap::from([
+                (
+                    "table.auto-partition.time-unit".to_string(),
+                    "DAY".to_string(),
+                ),
+                (
+                    "table.auto-partition.num-retention".to_string(),
+                    "7".to_string(),
+                ),
+                ("table.auto-partition.time-zone".to_string(), tz.to_string()),
+            ]));
+            assert_eq!(
+                strat.earliest_retained_partition(boundary_now).as_deref(),
+                Some(expected_earliest),
+                "timezone={tz}"
+            );
+            assert_eq!(
+                strat.may_be_expired_partition("20260816", boundary_now),
+                expected_20260816_expired,
+                "timezone={tz}"
+            );
+            assert!(!strat.may_be_expired_partition("000", boundary_now));
+            assert!(!strat.may_be_expired_partition("2020-01-01", boundary_now));
+            assert!(!strat.may_be_expired_partition("20200230", boundary_now));
+            assert!(!strat.may_be_expired_partition("20210229", boundary_now));
+            assert!(strat.may_be_expired_partition("20200229", boundary_now));
+        }
+
+        let neg_boundary_now: jiff::Timestamp = "2026-08-24T02:00:00Z".parse().unwrap();
+        for (tz, expected_earliest, expected_20260816_expired) in [
+            ("UTC", "20260817", true),
+            ("UTC-0800", "20260817", true),
+            ("-0800", "20260817", true),
+            ("GMT-0530", "20260816", false),
+            ("GMT-05:30", "20260816", false),
+            ("GMT-0800", "20260816", false),
+        ] {
+            let strat = AutoPartitionStrategy::from(&HashMap::from([
+                (
+                    "table.auto-partition.time-unit".to_string(),
+                    "DAY".to_string(),
+                ),
+                (
+                    "table.auto-partition.num-retention".to_string(),
+                    "7".to_string(),
+                ),
+                ("table.auto-partition.time-zone".to_string(), tz.to_string()),
+            ]));
+            assert_eq!(
+                strat
+                    .earliest_retained_partition(neg_boundary_now)
+                    .as_deref(),
+                Some(expected_earliest),
+                "timezone={tz}"
+            );
+            assert_eq!(
+                strat.may_be_expired_partition("20260816", neg_boundary_now),
+                expected_20260816_expired,
+                "timezone={tz}"
+            );
+        }
+
+        let ist_boundary_now: jiff::Timestamp = "2026-08-23T20:00:00Z".parse().unwrap();
+        for (tz, expected_earliest, expected_20260816_expired) in [
+            ("IST", "20260817", true),
+            ("Asia/Kolkata", "20260817", true),
+            ("GMT+0530", "20260817", true),
+            ("Invalid/Zone", "20260816", false),
+        ] {
+            let strat = AutoPartitionStrategy::from(&HashMap::from([
+                (
+                    "table.auto-partition.time-unit".to_string(),
+                    "DAY".to_string(),
+                ),
+                (
+                    "table.auto-partition.num-retention".to_string(),
+                    "7".to_string(),
+                ),
+                ("table.auto-partition.time-zone".to_string(), tz.to_string()),
+            ]));
+            assert_eq!(
+                strat
+                    .earliest_retained_partition(ist_boundary_now)
+                    .as_deref(),
+                Some(expected_earliest),
+                "timezone={tz}"
+            );
+            assert_eq!(
+                strat.may_be_expired_partition("20260816", ist_boundary_now),
+                expected_20260816_expired,
+                "timezone={tz}"
+            );
+        }
+
+        let blank_format = AutoPartitionStrategy::from(&HashMap::from([
+            (
+                "table.auto-partition.time-unit".to_string(),
+                "DAY".to_string(),
+            ),
+            (
+                "table.auto-partition.time-format".to_string(),
+                "   ".to_string(),
+            ),
+            (
+                "table.auto-partition.num-retention".to_string(),
+                "7".to_string(),
+            ),
+            (
+                "table.auto-partition.time-zone".to_string(),
+                "UTC".to_string(),
+            ),
+        ]));
+        assert_eq!(
+            blank_format.earliest_retained_partition(now).as_deref(),
+            Some("20260817")
+        );
+
+        let invalid_format = AutoPartitionStrategy::from(&HashMap::from([
+            (
+                "table.auto-partition.time-unit".to_string(),
+                "DAY".to_string(),
+            ),
+            (
+                "table.auto-partition.time-format".to_string(),
+                "yyyy-'unclosed".to_string(),
+            ),
+        ]));
+        assert_eq!(invalid_format.earliest_retained_partition(now), None);
     }
 
     #[test]

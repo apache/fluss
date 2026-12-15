@@ -85,6 +85,9 @@ pub struct ResolvedPartitionSpec {
 
 pub const PARTITION_SPEC_SEPARATOR: &str = "$";
 
+/// Internal partition name used to route historical partition writes.
+pub const HISTORICAL_PARTITION_VALUE: &str = "__historical__";
+
 impl ResolvedPartitionSpec {
     pub fn new(partition_keys: Arc<[String]>, partition_values: Vec<String>) -> Result<Self> {
         if partition_keys.len() != partition_values.len() {
