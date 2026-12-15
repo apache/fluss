@@ -580,6 +580,7 @@ public final class KvTablet {
                                         ? RowTtlCompactionFilterFactory.create(
                                                 kvValueLayout, rowTtl.get(), clock)
                                         : null;
+        boolean dedup = tableConfig.hasDedupKeys();
         RocksDBKv kv =
                 buildRocksDBKv(
                         serverConf,
@@ -590,7 +591,8 @@ public final class KvTablet {
                         statisticsRegistry,
                         tableBucket.getTableId(),
                         compactionFilterFactory,
-                        prefixLayout);
+                        prefixLayout,
+                        dedup);
 
         // Create RocksDB statistics accessor (will be registered to TableMetricGroup by Replica)
         // Pass ResourceGuard to ensure thread-safe access during concurrent close operations
@@ -632,7 +634,7 @@ public final class KvTablet {
                 rowTtl.isPresent(),
                 tableConfig.isUpsertSkipUnchanged(),
                 projectedValueCodec,
-                tableConfig.hasDedupKeys());
+                dedup);
     }
 
     @VisibleForTesting
@@ -694,7 +696,8 @@ public final class KvTablet {
             @Nullable
                     AbstractCompactionFilterFactory<? extends AbstractCompactionFilter<?>>
                             compactionFilterFactory,
-            @Nullable PrefixLayout prefixLayout)
+            @Nullable PrefixLayout prefixLayout,
+            boolean dedup)
             throws IOException {
         @Nullable RocksDBResourceContainer rocksDBResourceContainer = null;
         boolean resourcesOwnedByBuilder = false;
@@ -715,7 +718,7 @@ public final class KvTablet {
                     new RocksDBKvBuilder(
                                     kvDir,
                                     rocksDBResourceContainer,
-                                    rocksDBResourceContainer.getColumnOptions())
+                                    rocksDBResourceContainer.getColumnOptions(dedup))
                             .setFlussL0SlowdownTrigger(
                                     configuration.get(
                                             ConfigOptions.KV_BACKPRESSURE_L0_SLOWDOWN_TRIGGER));
