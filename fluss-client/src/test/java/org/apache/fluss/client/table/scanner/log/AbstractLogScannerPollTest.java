@@ -226,6 +226,7 @@ class AbstractLogScannerPollTest {
                                                 bucket,
                                                 offset == 7L ? records : MemoryLogRecords.EMPTY,
                                                 7L + DATA1.size(),
+                                                -1L,
                                                 -1L));
                             });
             return CompletableFuture.completedFuture(makeFetchLogResponse(result));

@@ -37,8 +37,6 @@ import org.apache.fluss.utils.clock.Clock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import javax.annotation.Nullable;
-
 import java.io.File;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -141,11 +139,13 @@ public class LogTieringTask implements Runnable {
             List<EnrichedLogSegment> candidateToCopySegments =
                     candidateToCopyLogSegments(logTablet);
             TableConfig tableConfig = replica.getTableInfo().getTableConfig();
+            long maxCleanupOffset = logTablet.getMinRetainOffset();
+            if (tableConfig.isDataLakeEnabled()) {
+                maxCleanupOffset = Math.min(maxCleanupOffset, logTablet.getLakeLogEndOffset());
+            }
             List<RemoteLogSegment> expiredRemoteLogSegments =
                     remoteLog.expiredRemoteLogSegments(
-                            clock.milliseconds(),
-                            maxCleanupOffset(tableConfig, logTablet),
-                            tableConfig.getLogTTLMs());
+                            clock.milliseconds(), maxCleanupOffset, tableConfig.getLogTTLMs());
 
             // 1. For these candidateToCopySegments, we will first copy segment files to
             // remote before commit the remote log manifest.
@@ -214,19 +214,6 @@ public class LogTieringTask implements Runnable {
                         "Error occurred while copying log segments of bucket: {}", tableBucket, ex);
             }
         }
-    }
-
-    @Nullable
-    private Long maxCleanupOffset(TableConfig tableConfig, LogTablet logTablet) {
-        Long maxCleanupOffset =
-                tableConfig.isDataLakeEnabled() ? logTablet.getLakeLogEndOffset() : null;
-        if (replica.hasIndexes()) {
-            long minRetainOffset = logTablet.getMinRetainOffset();
-            return maxCleanupOffset == null
-                    ? minRetainOffset
-                    : Math.min(maxCleanupOffset, minRetainOffset);
-        }
-        return maxCleanupOffset;
     }
 
     private List<EnrichedLogSegment> candidateToCopyLogSegments(LogTablet log) {

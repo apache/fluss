@@ -2990,6 +2990,8 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                                 completedSnapshot,
                                 previousRecoverySnapshotId,
                                 event.getBucketLeaderEpoch());
+                        // Index replication may lag behind the snapshot. Followers of indexed
+                        // tables receive the safe retention boundary through FetchLog.
                         if (!hasIndexes) {
                             coordinatorEventManager.put(
                                     new NotifyKvSnapshotOffsetEvent(

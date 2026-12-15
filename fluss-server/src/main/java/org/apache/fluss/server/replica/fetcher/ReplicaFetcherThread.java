@@ -349,7 +349,8 @@ final class ReplicaFetcherThread extends ShutdownableThread {
 
             // The leader can advance retention even when the fetch returns no records.
             Replica replica = replicaManager.getReplicaOrException(tableBucket);
-            replica.updateFollowerFetchOffsets(replicaData.getFollowerOffsets());
+            replica.updateFollowerWatermarks(
+                    replicaData.getMinRetainOffset(), replicaData.getAllIndexAckedOffset());
 
             if (nextFetchOffset != -1L && fairBucketStatusMap.contains(tableBucket)) {
                 BucketFetchStatus newFetchStatus =

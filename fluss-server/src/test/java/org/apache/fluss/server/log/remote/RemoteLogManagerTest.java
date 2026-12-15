@@ -30,7 +30,6 @@ import org.apache.fluss.remote.RemoteLogFetchInfo;
 import org.apache.fluss.remote.RemoteLogManifest;
 import org.apache.fluss.remote.RemoteLogSegment;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
-import org.apache.fluss.rpc.entity.FollowerFetchOffsets;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
 import org.apache.fluss.server.coordinator.TestCoordinatorGateway;
@@ -73,6 +72,7 @@ import static org.apache.fluss.record.TestData.DATA1_PHYSICAL_TABLE_PATH;
 import static org.apache.fluss.record.TestData.DATA1_PHYSICAL_TABLE_PATH_PA_2024;
 import static org.apache.fluss.record.TestData.DATA1_SCHEMA;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_ID;
+import static org.apache.fluss.record.TestData.DATA1_TABLE_ID_PK;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH_PK;
 import static org.apache.fluss.server.coordinator.CoordinatorContext.INITIAL_COORDINATOR_EPOCH;
@@ -87,15 +87,24 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class RemoteLogManagerTest extends RemoteLogTestBase {
 
     @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void testIndexedRemoteCleanupRespectsBothBounds(boolean lake) throws Exception {
-        Replica replica = makeIndexedLeader();
+    @CsvSource({"false,false", "true,false", "false,true", "true,true"})
+    void testKvRemoteCleanupRespectsBothBounds(boolean indexed, boolean lake) throws Exception {
+        Replica replica;
+        if (indexed) {
+            replica = makeIndexedLeader();
+        } else {
+            makeKvTableAsLeader(DATA1_TABLE_ID_PK, DATA1_TABLE_PATH_PK, 0);
+            replica = replicaManager.getReplicaOrException(new TableBucket(DATA1_TABLE_ID_PK, 0));
+        }
         LogTablet log = replica.getLogTablet();
         if (lake) {
             updateTableConfig(replica, ConfigOptions.TABLE_DATALAKE_ENABLED, "true");
             log.updateLakeLogEndOffset(10L);
         }
         addMultiSegmentsToLogTablet(log, 5, false);
+        if (indexed) {
+            replica.updateAllIndexAckedOffset(40L);
+        }
         remoteLogTaskScheduler.triggerPeriodicScheduledTasks();
         RemoteLogTablet remote = remoteLogManager.remoteLogTablet(replica.getTableBucket());
         assertThat(remote.allRemoteLogSegments()).hasSize(4);
@@ -128,8 +137,8 @@ class RemoteLogManagerTest extends RemoteLogTestBase {
                 FetchLogResultForBucket result = fetch(replica.getTableBucket(), offset, reader);
                 assertThat(result.getError()).isEqualTo(ApiError.NONE);
                 assertThat(result.fetchFromRemote()).isEqualTo(offset == 0L);
-                assertThat(result.getFollowerOffsets())
-                        .isEqualTo(reader == -1 ? null : FollowerFetchOffsets.of(40L, 45L));
+                assertThat(result.getMinRetainOffset()).isEqualTo(reader == -1 ? -1L : 40L);
+                assertThat(result.getAllIndexAckedOffset()).isEqualTo(reader == -1 ? -1L : 45L);
             }
         }
     }

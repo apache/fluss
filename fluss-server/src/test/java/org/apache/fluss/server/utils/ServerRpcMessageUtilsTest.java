@@ -31,7 +31,6 @@ import org.apache.fluss.remote.RemoteLogFetchInfo;
 import org.apache.fluss.remote.RemoteLogSegment;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
-import org.apache.fluss.rpc.entity.FollowerFetchOffsets;
 import org.apache.fluss.rpc.entity.LookupResultForBucket;
 import org.apache.fluss.rpc.entity.ProduceLogResultForBucket;
 import org.apache.fluss.rpc.entity.PutKvResultForBucket;
@@ -622,42 +621,46 @@ class ServerRpcMessageUtilsTest {
     }
 
     @Test
-    void testFollowerFetchOffsetsRoundTrip() {
+    void testFetchLogResponsePreservesFollowerOffsets() {
         TableBucket bucket = new TableBucket(1L, 0);
-        for (FollowerFetchOffsets offsets :
-                Arrays.asList(
-                        FollowerFetchOffsets.of(10L, 0L),
-                        FollowerFetchOffsets.of(20L, 15L),
-                        FollowerFetchOffsets.of(10L, -1L),
-                        null)) {
-            assertFetchRoundTrip(
-                    FetchLogResultForBucket.records(
-                            bucket, MemoryLogRecords.EMPTY, 30L, -1L, offsets));
-        }
         assertFetchRoundTrip(
-                FetchLogResultForBucket.remote(
-                        bucket,
-                        new RemoteLogFetchInfo("file:/tmp/log", null, Collections.emptyList(), 0),
-                        30L,
-                        FollowerFetchOffsets.of(12L, 8L)));
+                FetchLogResultForBucket.records(bucket, MemoryLogRecords.EMPTY, 30L, -1L, -1L),
+                -1L,
+                -1L);
+        assertFetchRoundTrip(
+                FetchLogResultForBucket.records(bucket, MemoryLogRecords.EMPTY, 30L, -1L, 10L),
+                10L,
+                -1L);
+        assertFetchRoundTrip(
+                FetchLogResultForBucket.records(bucket, MemoryLogRecords.EMPTY, 30L, -1L, 0L, 0L),
+                0L,
+                0L);
+        assertFetchRoundTrip(
+                FetchLogResultForBucket.records(bucket, MemoryLogRecords.EMPTY, 30L, -1L, 10L, 15L),
+                10L,
+                15L);
+        RemoteLogFetchInfo remote =
+                new RemoteLogFetchInfo("file:/tmp/log", null, Collections.emptyList(), 0);
+        assertFetchRoundTrip(FetchLogResultForBucket.remote(bucket, remote, 30L), -1L, -1L);
+        assertFetchRoundTrip(FetchLogResultForBucket.remote(bucket, remote, 30L, 8L, 12L), 8L, 12L);
     }
 
-    private static void assertFetchRoundTrip(FetchLogResultForBucket result) {
+    private static void assertFetchRoundTrip(
+            FetchLogResultForBucket result, long expectedRetain, long expectedAck) {
         TableBucket bucket = result.getTableBucket();
-        FollowerFetchOffsets offsets = result.getFollowerOffsets();
         FetchLogResponse response =
                 ServerRpcMessageUtils.makeFetchLogResponse(
                         Collections.singletonMap(bucket, result));
         PbFetchLogRespForBucket wire =
                 response.getTablesRespsList().get(0).getBucketsRespsList().get(0);
-        assertThat(wire.hasMinRetainOffset()).isEqualTo(offsets != null);
-        assertThat(wire.hasAllIndexAckedOffset())
-                .isEqualTo(offsets != null && offsets.hasAllIndexAckedOffset());
+        assertThat(wire.hasMinRetainOffset()).isEqualTo(expectedRetain >= 0);
+        assertThat(wire.hasAllIndexAckedOffset()).isEqualTo(expectedAck >= 0);
         FetchLogResultForBucket decoded =
                 CommonRpcMessageUtils.getFetchLogResultForBucket(
                         bucket, TablePath.of("db", "table"), wire);
         assertThat(decoded.fetchFromRemote()).isEqualTo(result.fetchFromRemote());
-        assertThat(decoded.getFollowerOffsets()).isEqualTo(offsets);
+        assertThat(decoded.getMinRetainOffset()).isEqualTo(expectedRetain);
+        assertThat(decoded.getAllIndexAckedOffset()).isEqualTo(expectedAck);
     }
 
     @Test

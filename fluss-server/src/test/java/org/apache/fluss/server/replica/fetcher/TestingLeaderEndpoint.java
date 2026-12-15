@@ -215,7 +215,8 @@ public class TestingLeaderEndpoint implements LeaderEndpoint {
                                         memRecords,
                                         value.getHighWatermark(),
                                         filteredEndOffset,
-                                        value.getFollowerOffsets());
+                                        value.getMinRetainOffset(),
+                                        value.getAllIndexAckedOffset());
                         result.put(tb, memoryResult);
                     } else {
                         result.put(tb, value);

@@ -125,8 +125,8 @@ public final class LogTablet {
     /** The leader end offset snapshot when become leader. */
     private volatile long leaderEndOffsetSnapshot = -1L;
 
-    // The minimum offset needed for KV recovery: the KV snapshot offset for ordinary partitions,
-    // or the lake log end offset for historical partitions.
+    // The earliest WAL offset needed for KV recovery and secondary index replay.
+    // Historical partitions use the lake log end offset.
     private final AtomicLong minRetainOffset;
     // tracking the log start offset in remote storage
     private volatile long remoteLogStartOffset = Long.MAX_VALUE;

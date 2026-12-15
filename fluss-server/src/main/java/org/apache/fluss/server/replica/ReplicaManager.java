@@ -61,7 +61,6 @@ import org.apache.fluss.remote.RemoteLogSegment;
 import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.rpc.RpcClient;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
-import org.apache.fluss.rpc.entity.FollowerFetchOffsets;
 import org.apache.fluss.rpc.entity.LimitScanResultForBucket;
 import org.apache.fluss.rpc.entity.ListOffsetsResultForBucket;
 import org.apache.fluss.rpc.entity.LookupResultForBucket;
@@ -1484,11 +1483,8 @@ public class ReplicaManager implements ServerReconfigurable {
                     // update the snapshot offset.
                     TableBucket tb = notifyKvSnapshotOffsetData.getTableBucket();
                     Replica replica = getReplicaOrException(tb);
-                    if (!replica.hasIndexes()) {
-                        replica.getLogTablet()
-                                .updateMinRetainOffset(
-                                        notifyKvSnapshotOffsetData.getMinRetainOffset());
-                    }
+                    replica.updateFollowerWatermarks(
+                            notifyKvSnapshotOffsetData.getMinRetainOffset(), -1L);
                     responseCallback.accept(new NotifyKvSnapshotOffsetResponse());
                 });
     }
@@ -1993,7 +1989,8 @@ public class ReplicaManager implements ServerReconfigurable {
                                 fetchedData.hasFilteredEndOffset()
                                         ? fetchedData.getFilteredEndOffset()
                                         : -1L,
-                                readInfo.getFollowerOffsets());
+                                readInfo.getMinRetainOffset(),
+                                readInfo.getAllIndexAckedOffset());
                 logReadResult.put(
                         tb,
                         new LogReadResult(fetchLogResult, fetchedData.getFetchOffsetMetadata()));
@@ -2073,9 +2070,6 @@ public class ReplicaManager implements ServerReconfigurable {
             Replica replica, FetchParams fetchParams, Exception e) {
         TableBucket tb = replica.getTableBucket();
         long fetchOffset = fetchParams.fetchOffset();
-        @Nullable
-        FollowerFetchOffsets followerOffsets =
-                fetchParams.isFromFollower() ? replica.followerFetchOffsets() : null;
         if (fetchOffset == FetchParams.FETCH_FROM_EARLIEST_OFFSET) {
             fetchOffset = replica.getLogStartOffset();
         }
@@ -2085,11 +2079,7 @@ public class ReplicaManager implements ServerReconfigurable {
             // need to return the info of datalake to make client can fetch
             // from datalake directly
             return FetchLogResultForBucket.records(
-                    tb,
-                    MemoryLogRecords.EMPTY,
-                    replica.getLogHighWatermark(),
-                    -1L,
-                    followerOffsets);
+                    tb, MemoryLogRecords.EMPTY, replica.getLogHighWatermark(), -1L, -1L);
         }
         // Once we get a fetch out of range exception from local storage, we need to check whether
         // the log segment already upload to the remote storage. If uploaded, we will return a list
@@ -2099,8 +2089,13 @@ public class ReplicaManager implements ServerReconfigurable {
             try {
                 RemoteLogFetchInfo remoteLogFetchInfo = fetchLogFromRemote(replica, fetchOffset);
                 if (remoteLogFetchInfo != null) {
+                    boolean kvFollower = fetchParams.isFromFollower() && replica.isKvTable();
                     return FetchLogResultForBucket.remote(
-                            tb, remoteLogFetchInfo, replica.getLogHighWatermark(), followerOffsets);
+                            tb,
+                            remoteLogFetchInfo,
+                            replica.getLogHighWatermark(),
+                            kvFollower ? replica.getLogTablet().getMinRetainOffset() : -1L,
+                            kvFollower ? replica.getAllIndexAckedOffset() : -1L);
                 }
             } catch (Exception ex) {
                 return FetchLogResultForBucket.error(tb, ApiError.fromThrowable(ex));
@@ -2654,8 +2649,12 @@ public class ReplicaManager implements ServerReconfigurable {
         }
     }
 
-    /** Loads a replica using the checkpoint readers shared by this assignment batch. */
-    protected Optional<Replica> maybeCreateReplica(
+    /** Loads a single replica outside an assignment batch. */
+    protected Optional<Replica> maybeCreateReplica(NotifyLeaderAndIsrData data) {
+        return maybeCreateReplica(data, new HashMap<>());
+    }
+
+    private Optional<Replica> maybeCreateReplica(
             NotifyLeaderAndIsrData data,
             Map<File, ReplicaWatermarkCheckpoints.Reader> watermarkReaders) {
         Optional<Replica> replicaOpt = Optional.empty();

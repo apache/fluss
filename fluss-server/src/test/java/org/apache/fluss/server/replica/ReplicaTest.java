@@ -49,7 +49,6 @@ import org.apache.fluss.record.LogRecords;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.record.ProjectionPushdownCache;
 import org.apache.fluss.row.BinaryRow;
-import org.apache.fluss.rpc.entity.FollowerFetchOffsets;
 import org.apache.fluss.rpc.entity.PutIndexResultForBucket;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
@@ -872,6 +871,7 @@ final class ReplicaTest extends ReplicaTestBase {
         Replica ordinary =
                 replicaManager.getReplicaOrException(new TableBucket(DATA1_TABLE_ID_PK, 0));
         for (Replica replica : Arrays.asList(main, index, ordinary)) {
+            makeKvReplicaAsFollower(replica, INITIAL_LEADER_EPOCH + 1);
             CompletableFuture<Void> notified = new CompletableFuture<>();
             replicaManager.notifyKvSnapshotOffset(
                     new NotifyKvSnapshotOffsetData(
@@ -943,7 +943,7 @@ final class ReplicaTest extends ReplicaTestBase {
         TestSnapshotContext context = new TestSnapshotContext(dir.getPath());
         Replica replica = indexedLeader(context, IndexVisibility.ASYNC, false, 2);
         makeKvReplicaAsFollower(replica, 1);
-        replica.updateFollowerFetchOffsets(FollowerFetchOffsets.of(0L, 2L));
+        replica.updateFollowerWatermarks(0L, 2L);
         assertThat(replica.getAllIndexAckedOffset()).isEqualTo(2L);
         if (truncate) {
             replica.truncateTo(1L);
@@ -1773,8 +1773,8 @@ final class ReplicaTest extends ReplicaTestBase {
         List<Integer> replicas = Arrays.asList(TABLET_SERVER_ID, newLeaderId);
         replica.makeFollower(
                 new NotifyLeaderAndIsrData(
-                        PhysicalTablePath.of(DATA1_TABLE_PATH_PK),
-                        new TableBucket(DATA1_TABLE_ID_PK, 1),
+                        replica.getPhysicalTablePath(),
+                        replica.getTableBucket(),
                         replicas,
                         new LeaderAndIsr(
                                 newLeaderId,

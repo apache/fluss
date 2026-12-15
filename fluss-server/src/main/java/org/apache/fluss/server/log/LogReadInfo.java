@@ -18,9 +18,6 @@
 package org.apache.fluss.server.log;
 
 import org.apache.fluss.annotation.Internal;
-import org.apache.fluss.rpc.entity.FollowerFetchOffsets;
-
-import javax.annotation.Nullable;
 
 /** Structure used for lower level reads. */
 @Internal
@@ -29,18 +26,21 @@ public class LogReadInfo {
     private final FetchDataInfo fetchedData;
     private final long highWatermark;
     private final long logEndOffset;
-    private final @Nullable FollowerFetchOffsets followerOffsets;
+    private final long minRetainOffset;
+    private final long allIndexAckedOffset;
 
-    /** Creates a read result with optional KV follower offsets. */
+    /** Creates a log read result with -1 for each omitted follower offset. */
     public LogReadInfo(
             FetchDataInfo fetchedData,
             long highWatermark,
             long logEndOffset,
-            @Nullable FollowerFetchOffsets followerOffsets) {
+            long minRetainOffset,
+            long allIndexAckedOffset) {
         this.fetchedData = fetchedData;
         this.highWatermark = highWatermark;
         this.logEndOffset = logEndOffset;
-        this.followerOffsets = followerOffsets;
+        this.minRetainOffset = minRetainOffset;
+        this.allIndexAckedOffset = allIndexAckedOffset;
     }
 
     public FetchDataInfo getFetchedData() {
@@ -55,9 +55,17 @@ public class LogReadInfo {
         return logEndOffset;
     }
 
-    /** Returns the KV follower offsets, or null for other reads. */
-    public @Nullable FollowerFetchOffsets getFollowerOffsets() {
-        return followerOffsets;
+    /** Returns the leader's safe WAL retention boundary, or -1 if absent. */
+    public long getMinRetainOffset() {
+        return minRetainOffset;
+    }
+
+    /**
+     * Returns the exclusive end of the source prefix acknowledged by every secondary index,
+     * including ASYNC indexes. Zero is valid and -1 indicates an absent field.
+     */
+    public long getAllIndexAckedOffset() {
+        return allIndexAckedOffset;
     }
 
     @Override
@@ -69,8 +77,10 @@ public class LogReadInfo {
                 + highWatermark
                 + ", logEndOffset="
                 + logEndOffset
-                + ", followerOffsets="
-                + followerOffsets
+                + ", minRetainOffset="
+                + minRetainOffset
+                + ", allIndexAckedOffset="
+                + allIndexAckedOffset
                 + ')';
     }
 }

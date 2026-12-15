@@ -24,6 +24,7 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.memory.MemorySegment;
+import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
@@ -34,7 +35,6 @@ import org.apache.fluss.remote.RemoteLogFetchInfo;
 import org.apache.fluss.remote.RemoteLogSegment;
 import org.apache.fluss.rpc.RpcClient;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
-import org.apache.fluss.rpc.entity.FollowerFetchOffsets;
 import org.apache.fluss.rpc.entity.ProduceLogResultForBucket;
 import org.apache.fluss.rpc.messages.FetchLogResponse;
 import org.apache.fluss.rpc.metrics.TestingClientMetricGroup;
@@ -55,6 +55,7 @@ import org.apache.fluss.server.metrics.group.TabletServerMetricGroup;
 import org.apache.fluss.server.metrics.group.TestingMetricGroups;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.replica.ReplicaManager;
+import org.apache.fluss.server.replica.ReplicaTestBase;
 import org.apache.fluss.server.storage.LocalDiskManager;
 import org.apache.fluss.server.zk.NOPErrorHandler;
 import org.apache.fluss.server.zk.ZooKeeperClient;
@@ -80,8 +81,6 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
-import javax.annotation.Nullable;
-
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -90,7 +89,6 @@ import java.nio.file.Paths;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
@@ -270,7 +268,7 @@ public class ReplicaFetcherThreadTest {
                     public CompletableFuture<FetchData> fetchLog(FetchLogContext context) {
                         FetchLogResultForBucket result =
                                 FetchLogResultForBucket.records(
-                                        tb, responses.next(), DATA1.size(), -1L);
+                                        tb, responses.next(), DATA1.size(), -1L, -1L);
                         return CompletableFuture.completedFuture(
                                 new FetchData(
                                         new FetchLogResponse(),
@@ -298,9 +296,9 @@ public class ReplicaFetcherThreadTest {
         prepareIndexedReplicas(bucket);
         Replica source = leaderRM.getReplicaOrException(bucket);
         Replica follower = followerRM.getReplicaOrException(bucket);
-        follower.updateFollowerFetchOffsets(FollowerFetchOffsets.of(9L, -1L));
+        follower.updateFollowerWatermarks(9L, -1L);
         assertThat(follower.getLogTablet().getMinRetainOffset()).isZero();
-        follower.updateFollowerFetchOffsets(FollowerFetchOffsets.of(0L, 8L));
+        follower.updateFollowerWatermarks(0L, 8L);
         assertThat(follower.getAllIndexAckedOffset()).isZero();
         source.getLogTablet().updateHighWatermark(10L);
         source.updateAllIndexAckedOffset(8L);
@@ -635,7 +633,7 @@ public class ReplicaFetcherThreadTest {
     }
 
     private void prepareIndexedReplicas(TableBucket bucket) throws Exception {
-        Schema schema = Schema.newBuilder().fromSchema(DATA1_SCHEMA_PK).index("by_b", "b").build();
+        Schema schema = ReplicaTestBase.indexedSchema(IndexVisibility.ASYNC);
         TableDescriptor descriptor =
                 TableDescriptor.builder().schema(schema).distributedBy(3, "a").build();
         zkClient.registerTable(
@@ -692,7 +690,7 @@ public class ReplicaFetcherThreadTest {
         followerReplica.appendRecordsToFollower(
                 genMemoryLogRecordsWithWriterId(DATA1, 456L, 0, 0L));
 
-        fetchRemote(physicalTablePath, bucket, null);
+        fetchRemote(physicalTablePath, bucket, -1L, -1L);
 
         LogTablet followerLog = followerReplica.getLogTablet();
         assertThat(followerLog.writerStateManager().activeWriters()).containsOnlyKeys(123L);
@@ -707,8 +705,7 @@ public class ReplicaFetcherThreadTest {
     void testIndexedFollowerAppliesRemoteFetchOffsets() throws Exception {
         TableBucket bucket = new TableBucket(DATA1_TABLE_ID_PK, 0);
         prepareIndexedReplicas(bucket);
-        fetchRemote(
-                PhysicalTablePath.of(DATA1_TABLE_PATH_PK), bucket, FollowerFetchOffsets.of(5L, 8L));
+        fetchRemote(PhysicalTablePath.of(DATA1_TABLE_PATH_PK), bucket, 5L, 8L);
 
         Replica follower = followerRM.getReplicaOrException(bucket);
         assertThat(follower.getAllIndexAckedOffset()).isEqualTo(8L);
@@ -718,7 +715,8 @@ public class ReplicaFetcherThreadTest {
     private void fetchRemote(
             PhysicalTablePath physicalTablePath,
             TableBucket bucket,
-            @Nullable FollowerFetchOffsets offsets)
+            long minRetainOffset,
+            long allIndexAckedOffset)
             throws Exception {
         long nextFetchOffset = DATA1.size();
         LogTablet leaderLog = leaderRM.getReplicaOrException(bucket).getLogTablet();
@@ -752,7 +750,8 @@ public class ReplicaFetcherThreadTest {
                 FlussPaths.writerSnapshotFile(leaderLog.getLogDir(), nextFetchOffset).toPath(),
                 remoteSnapshot);
         FetchLogResultForBucket remote =
-                FetchLogResultForBucket.remote(bucket, fetchInfo, nextFetchOffset, offsets);
+                FetchLogResultForBucket.remote(
+                        bucket, fetchInfo, nextFetchOffset, minRetainOffset, allIndexAckedOffset);
         TestingLeaderEndpoint endpoint =
                 new TestingLeaderEndpoint(new Configuration(), leaderRM, follower) {
                     @Override
@@ -939,7 +938,7 @@ public class ReplicaFetcherThreadTest {
                 List<NotifyLeaderAndIsrData> notifyLeaderAndIsrDataList,
                 Consumer<List<NotifyLeaderAndIsrResultForBucket>> responseCallback) {
             for (NotifyLeaderAndIsrData data : notifyLeaderAndIsrDataList) {
-                Optional<Replica> replicaOpt = maybeCreateReplica(data, new HashMap<>());
+                Optional<Replica> replicaOpt = maybeCreateReplica(data);
                 if (replicaOpt.isPresent() && data.getReplicas().contains(serverId)) {
                     Replica replica = replicaOpt.get();
                     int leaderId = data.getLeader();

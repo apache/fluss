@@ -495,8 +495,6 @@ public class ReplicaTestBase {
                                 0L)));
     }
 
-    // TODO this is only for single tablet server unit test.
-    // TODO add more test cases for partition table which make leader by this method.
     /** Creates a main replica with a separately addressable physical index. */
     protected Replica makeIndexedLeader() throws Exception {
         Schema schema = indexedSchema(IndexVisibility.ASYNC);
@@ -533,7 +531,7 @@ public class ReplicaTestBase {
     }
 
     /** Adds a secondary index to the standard KV schema. */
-    protected static Schema indexedSchema(IndexVisibility visibility) {
+    public static Schema indexedSchema(IndexVisibility visibility) {
         return Schema.newBuilder()
                 .fromSchema(DATA1_SCHEMA_PK)
                 .index(
@@ -545,6 +543,8 @@ public class ReplicaTestBase {
                 .build();
     }
 
+    // TODO this is only for single tablet server unit test.
+    // TODO add more test cases for partition table which make leader by this method.
     protected void makeKvTableAsLeader(long tableId, TablePath tablePath, int bucketId) {
         makeKvTableAsLeader(
                 new TableBucket(tableId, bucketId), tablePath, INITIAL_LEADER_EPOCH, false);

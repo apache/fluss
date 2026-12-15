@@ -636,7 +636,7 @@ public class LogFetcherTest {
                         tableBucket,
                         errorReturned
                                 ? FetchLogResultForBucket.records(
-                                        tableBucket, records, highWatermark, -1L)
+                                        tableBucket, records, highWatermark, -1L, -1L)
                                 : FetchLogResultForBucket.error(
                                         tableBucket, new ApiError(error, "mock fetch error")));
             }

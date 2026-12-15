@@ -27,7 +27,6 @@ import org.apache.fluss.remote.RemoteLogManifest;
 import org.apache.fluss.remote.RemoteLogSegment;
 import org.apache.fluss.server.metrics.group.BucketMetricGroup;
 
-import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
 
 import java.util.ArrayList;
@@ -155,13 +154,12 @@ public class RemoteLogTablet {
      * Returns TTL-expired segments whose end offsets do not exceed the cleanup boundary.
      *
      * @param currentTimeMs the current time in milliseconds
-     * @param maxCleanupOffset the upper bound imposed by lake tiering and WAL retention, or null if
-     *     neither applies
+     * @param maxCleanupOffset the upper bound imposed by lake tiering and WAL retention
      * @param ttlMs the current table log TTL in milliseconds
      * @return list of expired segments that can be safely deleted
      */
     public List<RemoteLogSegment> expiredRemoteLogSegments(
-            long currentTimeMs, @Nullable Long maxCleanupOffset, long ttlMs) {
+            long currentTimeMs, long maxCleanupOffset, long ttlMs) {
         if (ttlMs <= 0) {
             return Collections.emptyList();
         }
@@ -175,8 +173,7 @@ public class RemoteLogTablet {
                         if (currentTimeMs - ts > ttlMs) {
                             for (UUID uuid : entry.getValue()) {
                                 RemoteLogSegment segment = idToRemoteLogSegment.get(uuid);
-                                if (maxCleanupOffset == null
-                                        || segment.remoteLogEndOffset() <= maxCleanupOffset) {
+                                if (segment.remoteLogEndOffset() <= maxCleanupOffset) {
                                     expiredSegments.add(segment);
                                 }
                             }
