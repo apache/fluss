@@ -63,6 +63,8 @@ import org.apache.fluss.server.SequenceIDCounter;
 import org.apache.fluss.server.TabletManagerBase.TabletType;
 import org.apache.fluss.server.coordinator.CoordinatorContext;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
+import org.apache.fluss.server.entity.PutIndexDataForBucket;
+import org.apache.fluss.server.kv.IndexReplicationApplier;
 import org.apache.fluss.server.kv.KvManager;
 import org.apache.fluss.server.kv.KvRecoverHelper;
 import org.apache.fluss.server.kv.KvStateLookupResult;
@@ -202,6 +204,7 @@ public final class Replica {
 
     private final SchemaGetter schemaGetter;
     private final @Nullable Integer tableMinInSyncReplicas;
+    @Nullable private final IndexReplicationApplier indexReplicationApplier;
     private volatile TableInfo tableInfo;
 
     // Routing state carried with activation: both values are immutable per bucket, so they are
@@ -298,6 +301,15 @@ public final class Replica {
                                 tableInfo.getSchemaId(),
                                 tableInfo.getSchema());
         this.tableInfo = tableInfo;
+        if (tableInfo.isIndexTable()) {
+            IndexTableInfo indexInfo = (IndexTableInfo) tableInfo;
+            indexReplicationApplier =
+                    new IndexReplicationApplier(
+                            indexInfo,
+                            () -> metadataCache.getPartitionTombstone(indexInfo.getMainTableId()));
+        } else {
+            indexReplicationApplier = null;
+        }
         TableConfig tableConfig = tableInfo.getTableConfig();
         this.tableMinInSyncReplicas = tableConfig.getMinInSyncReplicas().orElse(null);
         String partitionName = physicalPath.getPartitionName();
@@ -1371,6 +1383,9 @@ public final class Replica {
                                         "Leader not local for bucket %s on tabletServer %d",
                                         tableBucket, localTabletServerId));
                     }
+                    if (tableInfo.isIndexTable()) {
+                        throw new InvalidTableException("PutKv cannot target an index table.");
+                    }
                     if (isHistoricalPartition()) {
                         throw new InvalidPartitionException(
                                 "Normal write request must not target a historical partition.");
@@ -1392,6 +1407,41 @@ public final class Replica {
                     // we may need to increment high watermark.
                     maybeIncrementLeaderHW(logTablet, clock.milliseconds());
                     return logAppendInfo;
+                });
+    }
+
+    /** Returns the WAL append information, or null for a skipped window. */
+    @Nullable
+    public LogAppendInfo putIndexRecordsToLeader(PutIndexDataForBucket data) throws Exception {
+        return inReadLock(
+                leaderIsrUpdateLock,
+                () -> {
+                    if (!isLeader()) {
+                        throw new NotLeaderOrFollowerException(
+                                String.format(
+                                        "Leader not local for bucket %s on tabletServer %d",
+                                        tableBucket, localTabletServerId));
+                    }
+                    if (indexReplicationApplier == null) {
+                        throw new InvalidTableException("PutIndex requires an index table.");
+                    }
+                    validateInSyncReplicaSize(-1 /* all replicas */);
+                    KvTablet kv =
+                            checkNotNull(
+                                    kvTablet, "KvTablet for the index replica shouldn't be null.");
+                    LogAppendInfo appendInfo;
+                    try {
+                        appendInfo = indexReplicationApplier.apply(kv, data);
+                    } catch (IOException e) {
+                        LOG.error("Error while putting index records to {}", tableBucket, e);
+                        fatalErrorHandler.onFatalError(e);
+                        throw new KvStorageException(
+                                "Error while putting index records to " + tableBucket, e);
+                    }
+                    if (appendInfo != null) {
+                        maybeIncrementLeaderHW(logTablet, clock.milliseconds());
+                    }
+                    return appendInfo;
                 });
     }
 

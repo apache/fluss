@@ -394,6 +394,23 @@ pub struct PutKvResponse {
     #[prost(message, repeated, tag = "1")]
     pub buckets_resp: ::prost::alloc::vec::Vec<PbPutKvRespForBucket>,
 }
+/// put index request and response
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PutIndexRequest {
+    #[prost(int64, required, tag = "1")]
+    pub index_table_id: i64,
+    #[prost(int32, required, tag = "2")]
+    pub timeout_ms: i32,
+    #[prost(int64, required, tag = "3")]
+    pub main_table_id: i64,
+    #[prost(message, repeated, tag = "4")]
+    pub buckets_req: ::prost::alloc::vec::Vec<PbPutIndexReqForBucket>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PutIndexResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub buckets_resp: ::prost::alloc::vec::Vec<PbPutIndexRespForBucket>,
+}
 /// lookup request and response
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct LookupRequest {
@@ -1746,6 +1763,31 @@ pub struct PbPutKvRespForBucket {
     /// The original partition name for historical PK writes. It is unset for normal writes.
     #[prost(string, optional, tag = "7")]
     pub original_partition_name: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PbPutIndexReqForBucket {
+    #[prost(int32, required, tag = "1")]
+    pub index_bucket_id: i32,
+    /// Unset for a non-partitioned owner table.
+    #[prost(int64, optional, tag = "2")]
+    pub source_partition_id: ::core::option::Option<i64>,
+    #[prost(int32, required, tag = "3")]
+    pub source_bucket_id: i32,
+    /// Exclusive end offset in the source WAL.
+    #[prost(int64, required, tag = "4")]
+    pub window_end_offset: i64,
+    /// Compacted KvRecordBatch without a writer sequence.
+    #[prost(bytes = "vec", required, tag = "5")]
+    pub records: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PbPutIndexRespForBucket {
+    #[prost(int32, required, tag = "1")]
+    pub index_bucket_id: i32,
+    #[prost(int32, optional, tag = "2")]
+    pub error_code: ::core::option::Option<i32>,
+    #[prost(string, optional, tag = "3")]
+    pub error_message: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PbLookupReqForBucket {

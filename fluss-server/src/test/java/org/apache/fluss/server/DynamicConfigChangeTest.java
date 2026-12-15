@@ -770,6 +770,53 @@ public class DynamicConfigChangeTest {
     }
 
     @Test
+    void testRestoreDefaultRemoteDataDirAfterUpgrade() throws Exception {
+        Configuration configuration = new Configuration();
+        configuration.set(ConfigOptions.REMOTE_DATA_DIR, DEFAULT_REMOTE_DATA_DIR);
+        String key = ConfigOptions.REMOTE_DATA_DIRS.key();
+        String reordered = "/tmp/other," + DEFAULT_REMOTE_DATA_DIR;
+        String corrected = DEFAULT_REMOTE_DATA_DIR + ",/tmp/other";
+
+        // An older coordinator could persist a different first entry before the upgrade.
+        zookeeperClient.upsertServerEntityConfig(Collections.singletonMap(key, reordered));
+        try (RemoteDirDynamicLoader loader = new RemoteDirDynamicLoader(configuration)) {
+            DynamicConfigManager manager = createManager(configuration);
+            manager.register(loader);
+            manager.startup();
+
+            manager.alterConfigs(
+                    Collections.singletonList(
+                            new AlterConfig(
+                                    ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS.key(),
+                                    "1,1",
+                                    AlterConfigOpType.SET)));
+            Map<String, String> beforeRepair = zookeeperClient.fetchEntityConfig();
+            assertThat(beforeRepair)
+                    .containsEntry(key, reordered)
+                    .containsEntry(ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS.key(), "1,1");
+
+            AlterConfig addDirectory =
+                    new AlterConfig(key, reordered + ",/tmp/third", AlterConfigOpType.SET);
+            assertThatThrownBy(() -> manager.alterConfigs(Collections.singletonList(addDirectory)))
+                    .isInstanceOf(ConfigException.class)
+                    .hasMessageContaining("first entry");
+            assertThat(zookeeperClient.fetchEntityConfig()).isEqualTo(beforeRepair);
+
+            manager.alterConfigs(
+                    Collections.singletonList(
+                            new AlterConfig(key, corrected, AlterConfigOpType.SET)));
+            assertThat(loader.getRemoteDirSelector().nextDataDir())
+                    .isEqualTo(DEFAULT_REMOTE_DATA_DIR);
+
+            AlterConfig invalid = new AlterConfig(key, reordered, AlterConfigOpType.SET);
+            assertThatThrownBy(() -> manager.alterConfigs(Collections.singletonList(invalid)))
+                    .isInstanceOf(ConfigException.class)
+                    .hasMessageContaining("first entry");
+            assertThat(zookeeperClient.fetchEntityConfig()).containsEntry(key, corrected);
+        }
+    }
+
+    @Test
     void testDynamicReconfigurationOfRemoteDataDirs() throws Exception {
         Configuration configuration = new Configuration();
         configuration.set(ConfigOptions.REMOTE_DATA_DIR, "hdfs://default-dir");

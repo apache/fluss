@@ -123,6 +123,11 @@ class FlussConfigUtilsTest {
         matchedWeightsConf.set(ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS, Arrays.asList(0, 2));
         validateCoordinatorConfigs(matchedWeightsConf);
 
+        // Both weights are valid even though their sum exceeds Integer.MAX_VALUE.
+        matchedWeightsConf.set(
+                ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS, Arrays.asList(Integer.MAX_VALUE, 1));
+        validateCoordinatorConfigs(matchedWeightsConf);
+
         // Test negative weight
         Configuration negativeWeightConf = new Configuration();
         negativeWeightConf.set(ConfigOptions.REMOTE_DATA_DIR, "s3://bucket/path");

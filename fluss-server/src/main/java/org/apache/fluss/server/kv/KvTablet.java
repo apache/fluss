@@ -1006,8 +1006,17 @@ public final class KvTablet {
                 });
     }
 
+    /** Reads a physical key from flushed RocksDB state, applying the visibility filter. */
+    KvStateLookupResult lookupFlushedPhysicalKey(byte[] physicalKey) throws IOException {
+        return inReadLock(
+                kvLock,
+                () -> {
+                    rocksDBKv.checkIfRocksDBClosed();
+                    return kvStateAccessor.lookupFlushed(KvPreWriteBuffer.Key.of(physicalKey));
+                });
+    }
+
     /** Reads a physical key from the own-write view, preserving pending deletes. */
-    @VisibleForTesting
     KvStateLookupResult lookupPhysicalKey(byte[] physicalKey) throws IOException {
         return inReadLock(
                 kvLock,

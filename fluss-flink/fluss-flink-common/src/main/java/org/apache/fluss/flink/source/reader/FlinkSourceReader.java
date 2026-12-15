@@ -19,6 +19,7 @@ package org.apache.fluss.flink.source.reader;
 
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.client.admin.OffsetMetadata;
+import org.apache.fluss.client.table.scanner.ScanProjection;
 import org.apache.fluss.client.table.scanner.log.OffsetCommitCallback;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
@@ -106,6 +107,7 @@ public class FlinkSourceReader<OUT>
             RowType sourceOutputType,
             SourceReaderContext context,
             @Nullable int[] projectedFields,
+            @Nullable ScanProjection[] variantProjections,
             @Nullable Predicate logRecordBatchFilter,
             FlinkSourceReaderMetrics flinkSourceReaderMetrics,
             FlinkRecordEmitter<OUT> recordEmitter,
@@ -123,6 +125,7 @@ public class FlinkSourceReader<OUT>
                                         tablePath,
                                         sourceOutputType,
                                         projectedFields,
+                                        variantProjections,
                                         logRecordBatchFilter,
                                         lakeSource,
                                         flinkSourceReaderMetrics),

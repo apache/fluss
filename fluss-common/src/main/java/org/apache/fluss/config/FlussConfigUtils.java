@@ -182,7 +182,7 @@ public class FlussConfigUtils {
 
                 // Verify that each weight is non-negative and that the total weight is greater than
                 // 0.
-                int totalWeight = 0;
+                long totalWeight = 0;
                 for (int i = 0; i < weights.size(); i++) {
                     int weight = weights.get(i);
                     if (weight < 0) {

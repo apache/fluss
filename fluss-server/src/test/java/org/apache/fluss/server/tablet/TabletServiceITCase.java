@@ -20,10 +20,12 @@ package org.apache.fluss.server.tablet;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.AuthorizationException;
 import org.apache.fluss.exception.ConsumerGroupOwnerLoadingException;
 import org.apache.fluss.exception.ConsumerGroupOwnerNotAvailableException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.InvalidBucketRoutingException;
+import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.exception.InvalidRequiredAcksException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
 import org.apache.fluss.metadata.ChangelogImage;
@@ -43,6 +45,7 @@ import org.apache.fluss.row.encode.CompactedKeyEncoder;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.row.encode.ValueEncoder;
+import org.apache.fluss.rpc.GatewayClientProxy;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.messages.FetchLogResponse;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerRequest;
@@ -64,6 +67,7 @@ import org.apache.fluss.rpc.messages.PbPrefixLookupRespForBucket;
 import org.apache.fluss.rpc.messages.PbPutKvRespForBucket;
 import org.apache.fluss.rpc.messages.PbTableStatsRespForBucket;
 import org.apache.fluss.rpc.messages.ProduceLogResponse;
+import org.apache.fluss.rpc.messages.PutIndexRequest;
 import org.apache.fluss.rpc.messages.PutKvResponse;
 import org.apache.fluss.rpc.messages.ScanKvRequest;
 import org.apache.fluss.rpc.messages.ScanKvResponse;
@@ -152,6 +156,7 @@ public class TabletServiceITCase {
     public static final FlussClusterExtension FLUSS_CLUSTER_EXTENSION =
             FlussClusterExtension.builder()
                     .setNumOfTabletServers(3)
+                    .setTabletServerListeners("FLUSS://localhost:0, CLIENT://localhost:0")
                     .setClusterConf(
                             new Configuration().set(ConfigOptions.KV_USE_PREFIX_BLOOM_FILTER, true))
                     .build();
@@ -160,6 +165,24 @@ public class TabletServiceITCase {
     private final TablePath data1TablePath = tableNames.tablePath(TestData.DATA1_TABLE_PATH);
     private final TablePath data1TablePathPk = tableNames.tablePath(TestData.DATA1_TABLE_PATH_PK);
     private final PhysicalTablePath data1PhysicalTablePath = PhysicalTablePath.of(data1TablePath);
+
+    @Test
+    void testPutIndexAccessAndTimeoutValidation() {
+        ServerNode client = FLUSS_CLUSTER_EXTENSION.getTabletServerNodes("CLIENT").get(0);
+        TabletServerGateway gateway =
+                GatewayClientProxy.createGatewayProxy(
+                        () -> client,
+                        FLUSS_CLUSTER_EXTENSION.getRpcClient(),
+                        TabletServerGateway.class);
+        PutIndexRequest request =
+                new PutIndexRequest().setIndexTableId(1L).setMainTableId(2L).setTimeoutMs(10000);
+        assertThatThrownBy(() -> gateway.putIndex(request).get())
+                .hasRootCauseInstanceOf(AuthorizationException.class);
+        TabletServerGateway internal =
+                FLUSS_CLUSTER_EXTENSION.newTabletServerClientForNode(client.id());
+        assertThatThrownBy(() -> internal.putIndex(request.setTimeoutMs(-1)).get())
+                .hasRootCauseInstanceOf(InvalidRequestException.class);
+    }
 
     @Test
     void testFindConsumerGroupOwner() throws Exception {
