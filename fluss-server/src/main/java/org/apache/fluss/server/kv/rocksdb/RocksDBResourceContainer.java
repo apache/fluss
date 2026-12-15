@@ -36,6 +36,7 @@ import io.github.fluss_contrib.rocksdb.ColumnFamilyOptions;
 import io.github.fluss_contrib.rocksdb.CompactionStyle;
 import io.github.fluss_contrib.rocksdb.CompressionType;
 import io.github.fluss_contrib.rocksdb.DBOptions;
+import io.github.fluss_contrib.rocksdb.DataBlockIndexType;
 import io.github.fluss_contrib.rocksdb.HyperClockCache;
 import io.github.fluss_contrib.rocksdb.IndexType;
 import io.github.fluss_contrib.rocksdb.InfoLogLevel;
@@ -55,7 +56,6 @@ import javax.annotation.Nullable;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.List;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -332,14 +332,19 @@ public class RocksDBResourceContainer implements AutoCloseable {
         return sharedWriteBufferManager;
     }
 
-    /** Gets the RocksDB {@link ColumnFamilyOptions} to be used for all RocksDB instances. */
+    @VisibleForTesting
     public ColumnFamilyOptions getColumnOptions() {
+        return getColumnOptions(false);
+    }
+
+    /** Builds column family options for the tablet, including point lookups for dedup keys. */
+    public ColumnFamilyOptions getColumnOptions(boolean dedup) {
         // initial options from common profile
         ColumnFamilyOptions opt = createBaseCommonColumnOptions();
         handlesToClose.add(opt);
 
         // load configurable options on top of pre-defined profile
-        setColumnFamilyOptionsFromConfigurableOptions(opt, handlesToClose);
+        setColumnFamilyOptionsFromConfigurableOptions(opt, dedup);
         if (prefixLayout != null) {
             opt.useLayoutPrefixExtractor(prefixLayout);
         }
@@ -462,7 +467,7 @@ public class RocksDBResourceContainer implements AutoCloseable {
 
     @SuppressWarnings("ConstantConditions")
     private ColumnFamilyOptions setColumnFamilyOptionsFromConfigurableOptions(
-            ColumnFamilyOptions currentOptions, Collection<AutoCloseable> handlesToClose) {
+            ColumnFamilyOptions currentOptions, boolean dedup) {
 
         currentOptions.setCompactionStyle(
                 toRocksDbCompactionStyle(internalGetOption(ConfigOptions.KV_COMPACTION_STYLE)));
@@ -565,6 +570,14 @@ public class RocksDBResourceContainer implements AutoCloseable {
             handlesToClose.add(bloomFilter);
             blockBasedTableConfig.setWholeKeyFiltering(wholeKeyFiltering);
             blockBasedTableConfig.setFilterPolicy(bloomFilter);
+        }
+
+        if (dedup) {
+            // OptimizeForPointLookup would replace the table factory and its block cache.
+            currentOptions.setMemtableWholeKeyFiltering(true).setMemtablePrefixBloomSizeRatio(0.02);
+            blockBasedTableConfig
+                    .setDataBlockIndexType(DataBlockIndexType.kDataBlockBinaryAndHash)
+                    .setDataBlockHashTableUtilRatio(0.75);
         }
 
         return currentOptions.setTableFormatConfig(blockBasedTableConfig);

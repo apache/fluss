@@ -577,6 +577,7 @@ public final class KvTablet {
                 tableConfig.getKvValueEncoding() != KvValueEncoding.KEY_EXCLUDED
                         || (projectedValueCodec != null && !historicalPartition),
                 "KEY_EXCLUDED requires table metadata and a normal KV partition.");
+        boolean dedup = tableConfig.hasDedupKeys();
         Optional<Duration> rowTtl = tableConfig.getKvTTL();
         if (tableConfig.getKvKeyLayout() == KvKeyLayout.NAMESPACED) {
             checkArgument(
@@ -668,7 +669,8 @@ public final class KvTablet {
                                         .map(MemorySize::getBytes)
                                         .orElse(0L),
                         compactionFilterFactorySupplier,
-                        prefixLayout);
+                        prefixLayout,
+                        dedup);
 
         DeletionVectorManager deletionVectorManager = null;
         if (deletionVectors) {
@@ -735,7 +737,7 @@ public final class KvTablet {
                     projectedValueCodec,
                     valueTagSpec == null ? null : valueTagSpec.getVisibilityFilter(),
                     deletionVectorManager,
-                    tableConfig.hasDedupKeys());
+                    dedup);
         } catch (RuntimeException | Error e) {
             IOUtils.closeQuietly(deletionVectorManager);
             IOUtils.closeQuietly(kv);
@@ -805,7 +807,8 @@ public final class KvTablet {
             @Nullable RocksDBMemoryManager managedMemory,
             long budgetOverride,
             @Nullable Supplier<AbstractCompactionFilterFactory<?>> compactionFilterFactorySupplier,
-            @Nullable PrefixLayout prefixLayout)
+            @Nullable PrefixLayout prefixLayout,
+            boolean dedup)
             throws IOException {
         @Nullable RocksDBResourceContainer rocksDBResourceContainer = null;
         boolean resourcesOwnedByBuilder = false;
@@ -840,7 +843,7 @@ public final class KvTablet {
                     new RocksDBKvBuilder(
                                     kvDir,
                                     rocksDBResourceContainer,
-                                    rocksDBResourceContainer.getColumnOptions())
+                                    rocksDBResourceContainer.getColumnOptions(dedup))
                             .setFlussL0SlowdownTrigger(
                                     configuration.get(
                                             ConfigOptions.KV_BACKPRESSURE_L0_SLOWDOWN_TRIGGER));

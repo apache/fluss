@@ -34,6 +34,7 @@ import io.github.fluss_contrib.rocksdb.ColumnFamilyOptions;
 import io.github.fluss_contrib.rocksdb.CompactionStyle;
 import io.github.fluss_contrib.rocksdb.CompressionType;
 import io.github.fluss_contrib.rocksdb.DBOptions;
+import io.github.fluss_contrib.rocksdb.DataBlockIndexType;
 import io.github.fluss_contrib.rocksdb.FlushOptions;
 import io.github.fluss_contrib.rocksdb.HyperClockCache;
 import io.github.fluss_contrib.rocksdb.IndexType;
@@ -185,6 +186,26 @@ class RocksDBResourceContainerTest {
             DBOptions dbOptions = container.getDbOptions();
             assertThat(dbOptions.statistics()).isNotNull();
             assertThat(dbOptions.statsPersistPeriodSec()).isZero();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testDedupPointLookupOptions(boolean dedup) throws Exception {
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.KV_PARTITIONED_INDEX_FILTERS, true);
+        try (RocksDBResourceContainer container = new RocksDBResourceContainer(conf, null)) {
+            ColumnFamilyOptions options = container.getColumnOptions(dedup);
+            BlockBasedTableConfig table = (BlockBasedTableConfig) options.tableFormatConfig();
+            assertThat(options.memtableWholeKeyFiltering()).isEqualTo(dedup);
+            assertThat(options.memtablePrefixBloomSizeRatio()).isEqualTo(dedup ? 0.02 : 0.0);
+            assertThat(table.dataBlockIndexType())
+                    .isEqualTo(
+                            dedup
+                                    ? DataBlockIndexType.kDataBlockBinaryAndHash
+                                    : DataBlockIndexType.kDataBlockBinarySearch);
+            assertThat(table.indexType()).isEqualTo(IndexType.kTwoLevelIndexSearch);
+            assertThat(table.partitionFilters()).isTrue();
         }
     }
 
