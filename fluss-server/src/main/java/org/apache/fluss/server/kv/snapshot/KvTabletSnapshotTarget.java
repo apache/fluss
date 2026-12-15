@@ -18,7 +18,6 @@
 package org.apache.fluss.server.kv.snapshot;
 
 import org.apache.fluss.annotation.VisibleForTesting;
-import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
@@ -41,6 +40,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 /**
@@ -70,6 +70,7 @@ public class KvTabletSnapshotTarget implements PeriodicSnapshotManager.SnapshotT
     private final SequenceIDCounter snapshotIdCounter;
     private final Supplier<TabletState> tabletStateSupplier;
     private final Consumer<Long> updateMinRetainOffset;
+    private final LongSupplier syncIndexAckedOffset;
     private final int bucketLeaderEpoch;
     private final Supplier<Integer> coordinatorEpochSupplier;
 
@@ -79,41 +80,6 @@ public class KvTabletSnapshotTarget implements PeriodicSnapshotManager.SnapshotT
     private volatile long logOffsetOfLatestSnapshot;
 
     private volatile long snapshotSize;
-
-    @VisibleForTesting
-    KvTabletSnapshotTarget(
-            TableBucket tableBucket,
-            CompletedKvSnapshotCommitter completedKvSnapshotCommitter,
-            ZooKeeperClient zooKeeperClient,
-            RocksIncrementalSnapshot rocksIncrementalSnapshot,
-            FsPath remoteKvTabletDir,
-            Executor ioExecutor,
-            CloseableRegistry cancelStreamRegistry,
-            SequenceIDCounter snapshotIdCounter,
-            Supplier<TabletState> tabletStateSupplier,
-            Consumer<Long> updateMinRetainOffset,
-            int bucketLeaderEpoch,
-            Supplier<Integer> coordinatorEpochSupplier,
-            long logOffsetOfLatestSnapshot,
-            long snapshotSize)
-            throws IOException {
-        this(
-                tableBucket,
-                completedKvSnapshotCommitter,
-                zooKeeperClient,
-                rocksIncrementalSnapshot,
-                remoteKvTabletDir,
-                (int) ConfigOptions.REMOTE_FS_WRITE_BUFFER_SIZE.defaultValue().getBytes(),
-                ioExecutor,
-                cancelStreamRegistry,
-                snapshotIdCounter,
-                tabletStateSupplier,
-                updateMinRetainOffset,
-                bucketLeaderEpoch,
-                coordinatorEpochSupplier,
-                logOffsetOfLatestSnapshot,
-                snapshotSize);
-    }
 
     public KvTabletSnapshotTarget(
             TableBucket tableBucket,
@@ -127,6 +93,7 @@ public class KvTabletSnapshotTarget implements PeriodicSnapshotManager.SnapshotT
             SequenceIDCounter snapshotIdCounter,
             Supplier<TabletState> tabletStateSupplier,
             Consumer<Long> updateMinRetainOffset,
+            LongSupplier syncIndexAckedOffset,
             int bucketLeaderEpoch,
             Supplier<Integer> coordinatorEpochSupplier,
             long logOffsetOfLatestSnapshot,
@@ -144,6 +111,7 @@ public class KvTabletSnapshotTarget implements PeriodicSnapshotManager.SnapshotT
         this.snapshotIdCounter = snapshotIdCounter;
         this.tabletStateSupplier = tabletStateSupplier;
         this.updateMinRetainOffset = updateMinRetainOffset;
+        this.syncIndexAckedOffset = syncIndexAckedOffset;
         this.bucketLeaderEpoch = bucketLeaderEpoch;
         this.coordinatorEpochSupplier = coordinatorEpochSupplier;
         this.logOffsetOfLatestSnapshot = logOffsetOfLatestSnapshot;
@@ -238,16 +206,19 @@ public class KvTabletSnapshotTarget implements PeriodicSnapshotManager.SnapshotT
                         tabletState.getRowCount(),
                         tabletState.getAutoIncIDRanges());
         try {
-            completedKvSnapshotCommitter.commitKvSnapshot(
-                    completedSnapshot,
-                    coordinatorEpoch,
-                    bucketLeaderEpoch,
-                    reconcileUnconfirmedSnapshot(
-                            snapshotId, snapshotResult.getPreviousSnapshotId()));
+            long retainOffset =
+                    completedKvSnapshotCommitter.commitKvSnapshot(
+                            completedSnapshot,
+                            coordinatorEpoch,
+                            bucketLeaderEpoch,
+                            reconcileUnconfirmedSnapshot(
+                                    snapshotId, snapshotResult.getPreviousSnapshotId()),
+                            syncIndexAckedOffset.getAsLong());
             updateStateOnCommitSuccess(
                     snapshotId,
                     tabletState.getFlushedLogOffset(),
-                    snapshotResult.getSnapshotSize());
+                    snapshotResult.getSnapshotSize(),
+                    retainOffset);
         } catch (Exception e) {
             Throwable cause = ExceptionUtils.stripExecutionException(e);
             try {
@@ -320,10 +291,20 @@ public class KvTabletSnapshotTarget implements PeriodicSnapshotManager.SnapshotT
      * guarantees the internal SST bookkeeping cleanup runs even if any outward update throws.
      */
     private void updateStateOnCommitSuccess(long snapshotId, long flushedLogOffset, long size) {
+        // Without a commit response the ordinary snapshot alone cannot release SYNC history.
+        updateStateOnCommitSuccess(
+                snapshotId,
+                flushedLogOffset,
+                size,
+                syncIndexAckedOffset.getAsLong() >= 0 ? 0L : flushedLogOffset);
+    }
+
+    private void updateStateOnCommitSuccess(
+            long snapshotId, long flushedLogOffset, long size, long retainOffset) {
         try {
             logOffsetOfLatestSnapshot = flushedLogOffset;
             snapshotSize = size;
-            updateMinRetainOffset.accept(flushedLogOffset);
+            updateMinRetainOffset.accept(retainOffset);
         } finally {
             rocksIncrementalSnapshot.notifySnapshotComplete(snapshotId);
         }

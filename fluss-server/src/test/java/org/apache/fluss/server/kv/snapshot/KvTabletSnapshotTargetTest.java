@@ -99,7 +99,11 @@ class KvTabletSnapshotTargetTest {
                         directExecutor(),
                         snapshot -> false);
         CompletedKvSnapshotCommitter committer =
-                (snapshot, coordinatorEpoch, leaderEpoch, previousRecoverySnapshotId) -> {
+                (snapshot,
+                        coordinatorEpoch,
+                        leaderEpoch,
+                        previousRecoverySnapshotId,
+                        syncOffset) -> {
                     store.add(snapshot, previousRecoverySnapshotId, leaderEpoch);
                     throw new IOException("Commit response lost.");
                 };
@@ -459,7 +463,11 @@ class KvTabletSnapshotTargetTest {
                 createSnapshotTargetWithCustomZkAndCommitter(
                         new FsPath(directory.toUri()),
                         reader,
-                        (snapshot, coordinatorEpoch, leaderEpoch, previousSnapshotId) -> {
+                        (snapshot,
+                                coordinatorEpoch,
+                                leaderEpoch,
+                                previousSnapshotId,
+                                syncOffset) -> {
                             zooKeeperClient.registerTableBucketSnapshot(
                                     tableBucket,
                                     new BucketSnapshot(
@@ -539,11 +547,13 @@ class KvTabletSnapshotTargetTest {
                 zooKeeperClient,
                 rocksIncrementalSnapshot,
                 remoteKvTabletDir,
+                (int) ConfigOptions.REMOTE_FS_WRITE_BUFFER_SIZE.defaultValue().getBytes(),
                 directExecutor(),
                 cancelStreamRegistry,
                 testingSnapshotIdCounter,
                 this::getCurrentTabletState,
                 updateMinRetainOffsetConsumer::set,
+                () -> -1L,
                 0,
                 coordinatorEpochSupplier,
                 0,
@@ -568,11 +578,13 @@ class KvTabletSnapshotTargetTest {
                 zkClient,
                 rocksIncrementalSnapshot,
                 remoteKvTabletDir,
+                (int) ConfigOptions.REMOTE_FS_WRITE_BUFFER_SIZE.defaultValue().getBytes(),
                 directExecutor(),
                 cancelStreamRegistry,
                 testingSnapshotIdCounter,
                 this::getCurrentTabletState,
                 updateMinRetainOffsetConsumer::set,
+                () -> -1L,
                 0,
                 coordinatorEpochSupplier,
                 0,
@@ -713,13 +725,15 @@ class KvTabletSnapshotTargetTest {
         }
 
         @Override
-        public void commitKvSnapshot(
+        public long commitKvSnapshot(
                 CompletedSnapshot snapshot,
                 int coordinatorEpoch,
                 int bucketLeaderEpoch,
-                Long previousRecoverySnapshotId)
+                Long previousRecoverySnapshotId,
+                long syncOffset)
                 throws Exception {
             completedSnapshotStore.add(snapshot, previousRecoverySnapshotId, bucketLeaderEpoch);
+            return snapshot.getLogOffset();
         }
     }
 }

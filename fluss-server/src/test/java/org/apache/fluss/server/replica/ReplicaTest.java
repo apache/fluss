@@ -954,10 +954,16 @@ final class ReplicaTest extends ReplicaTestBase {
                     new TestSnapshotContext(dir.getPath()) {
                         @Override
                         public CompletedKvSnapshotCommitter getCompletedSnapshotReporter() {
-                            return (snapshot, coordinator, leader, previous) -> {
-                                testKvSnapshotStore.commitKvSnapshot(
-                                        snapshot, coordinator, leader, previous);
+                            return (snapshot, coordinator, leader, previous, syncOffset) -> {
+                                long retain =
+                                        testKvSnapshotStore.commitKvSnapshot(
+                                                snapshot,
+                                                coordinator,
+                                                leader,
+                                                previous,
+                                                syncOffset);
                                 release.await(10, TimeUnit.SECONDS);
+                                return retain;
                             };
                         }
 

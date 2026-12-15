@@ -74,6 +74,7 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.metadata.TableStats;
 import org.apache.fluss.predicate.Predicate;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.security.acl.AclBinding;
 import org.apache.fluss.security.acl.AclBindingFilter;
 import org.apache.fluss.utils.PartitionUtils;
@@ -575,6 +576,13 @@ public interface Admin extends AutoCloseable {
      *     for the format of the partition name.
      */
     CompletableFuture<KvSnapshots> getLatestKvSnapshots(TablePath tablePath, String partitionName);
+
+    /**
+     * Returns startup snapshots for the log scanner's read mode. Pass {@code null} as the partition
+     * name for a non-partitioned table.
+     */
+    CompletableFuture<KvSnapshots> getLatestKvSnapshots(
+            TablePath tablePath, @Nullable String partitionName, ReadMode readMode);
 
     /**
      * Get the kv snapshot metadata of the given kv snapshot asynchronously. The kv snapshot

@@ -46,6 +46,7 @@ import org.apache.fluss.rpc.messages.ApiVersionsResponse;
 import org.apache.fluss.rpc.messages.CommitKvSnapshotRequest;
 import org.apache.fluss.rpc.messages.FetchLogRequest;
 import org.apache.fluss.rpc.messages.FetchLogResponse;
+import org.apache.fluss.rpc.messages.GetLatestKvSnapshotsRequest;
 import org.apache.fluss.rpc.messages.GetTableSchemaRequest;
 import org.apache.fluss.rpc.messages.ListDatabasesRequest;
 import org.apache.fluss.rpc.messages.LookupRequest;
@@ -125,6 +126,40 @@ import static org.mockito.Mockito.when;
 
 /** Test for {@link ServerConnection}. */
 public class ServerConnectionTest {
+
+    @Test
+    void testReadModeRequiresNegotiatedSupport() throws Exception {
+        ServerConnection connection =
+                new ServerConnection(
+                        bootstrap,
+                        serverNode,
+                        TestingClientMetricGroup.newInstance(),
+                        clientAuthenticator,
+                        null,
+                        null,
+                        null,
+                        (con, ignored) -> {});
+        try {
+            FetchLogRequest fetch = new FetchLogRequest().setReadMode(1);
+            GetLatestKvSnapshotsRequest discovery =
+                    new GetLatestKvSnapshotsRequest().setReadMode(1);
+            assertThatThrownBy(
+                            () ->
+                                    connection.validateVersionCompatibility(
+                                            ApiKeys.FETCH_LOG, (short) 1, fetch))
+                    .isInstanceOf(UnsupportedVersionException.class);
+            assertThatThrownBy(
+                            () ->
+                                    connection.validateVersionCompatibility(
+                                            ApiKeys.GET_LATEST_KV_SNAPSHOTS, (short) 0, discovery))
+                    .isInstanceOf(UnsupportedVersionException.class);
+            connection.validateVersionCompatibility(ApiKeys.FETCH_LOG, (short) 2, fetch);
+            connection.validateVersionCompatibility(
+                    ApiKeys.GET_LATEST_KV_SNAPSHOTS, (short) 1, discovery);
+        } finally {
+            connection.close().get();
+        }
+    }
 
     @Test
     void testRecoveryAwareSnapshotSupportsLegacyProtocol() throws Exception {

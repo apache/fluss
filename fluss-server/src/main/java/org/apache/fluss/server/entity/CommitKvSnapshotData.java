@@ -36,15 +36,36 @@ public class CommitKvSnapshotData {
 
     private final @Nullable Long previousRecoverySnapshotId;
 
+    @Nullable private final Long syncIndexAckedOffset;
+
     public CommitKvSnapshotData(
             CompletedSnapshot completedSnapshot,
             int coordinatorEpoch,
             int bucketLeaderEpoch,
             @Nullable Long previousRecoverySnapshotId) {
+        this(
+                completedSnapshot,
+                coordinatorEpoch,
+                bucketLeaderEpoch,
+                previousRecoverySnapshotId,
+                null);
+    }
+
+    public CommitKvSnapshotData(
+            CompletedSnapshot completedSnapshot,
+            int coordinatorEpoch,
+            int bucketLeaderEpoch,
+            @Nullable Long previousRecoverySnapshotId,
+            @Nullable Long syncIndexAckedOffset) {
+        this.syncIndexAckedOffset = syncIndexAckedOffset;
         this.completedSnapshot = completedSnapshot;
         this.coordinatorEpoch = coordinatorEpoch;
         this.bucketLeaderEpoch = bucketLeaderEpoch;
         this.previousRecoverySnapshotId = previousRecoverySnapshotId;
+    }
+
+    public @Nullable Long getSyncIndexAckedOffset() {
+        return syncIndexAckedOffset;
     }
 
     public @Nullable Long getPreviousRecoverySnapshotId() {

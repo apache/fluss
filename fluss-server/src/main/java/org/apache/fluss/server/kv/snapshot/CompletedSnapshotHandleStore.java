@@ -18,6 +18,8 @@
 package org.apache.fluss.server.kv.snapshot;
 
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.server.zk.ZooKeeperClient.VersionedData;
+import org.apache.fluss.server.zk.data.RecoverySnapshot;
 
 import javax.annotation.Nullable;
 
@@ -30,8 +32,9 @@ import java.util.Optional;
  */
 public interface CompletedSnapshotHandleStore {
 
-    /** Returns the explicitly selected source, or empty for legacy recovery. */
-    Optional<CompletedSnapshotHandle> getRecoverySnapshot(TableBucket bucket) throws Exception;
+    /** Returns both snapshot selections and their cleanup fence, or empty for legacy recovery. */
+    Optional<VersionedData<RecoverySnapshot>> getRecoverySnapshotSelection(TableBucket bucket)
+            throws Exception;
 
     /**
      * Persist the snapshot handle to coordination system(e.g. Zookeeper, Kubernetes, etc.).
@@ -45,6 +48,15 @@ public interface CompletedSnapshotHandleStore {
             TableBucket tableBucket,
             long snapshotId,
             CompletedSnapshotHandle completedSnapshotHandle)
+            throws Exception;
+
+    /** Publishes a SYNC table snapshot and returns the version fencing subsequent cleanup. */
+    int commitSyncSnapshot(
+            TableBucket bucket,
+            CompletedSnapshotHandle handle,
+            @Nullable Long syncId,
+            @Nullable Long previousId,
+            int leaderEpoch)
             throws Exception;
 
     /** Advances recovery selection independently of ordinary reference registration. */
@@ -63,6 +75,9 @@ public interface CompletedSnapshotHandleStore {
      * @throws Exception if removing the handle failed
      */
     void remove(TableBucket tableBucket, long snapshotId) throws Exception;
+
+    /** Removes the handle only if the selection version has not changed. */
+    void remove(TableBucket tableBucket, long snapshotId, int selectionVersion) throws Exception;
 
     /**
      * Get the snapshot handle for the given snapshot id of the given table bucket.
