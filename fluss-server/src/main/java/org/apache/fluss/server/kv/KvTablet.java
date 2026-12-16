@@ -1142,7 +1142,7 @@ public final class KvTablet {
                                     bucketCount,
                                     physicalPath.getPartitionName(),
                                     kvStateAccessor,
-                                    this::checkFlushBudget);
+                                    () -> checkFlushBudget(0L));
                     if (!appendInfo.duplicated()) {
                         kvPreWriteBuffer.markWalBatchEnd(appendInfo.lastOffset() + 1);
                     }
