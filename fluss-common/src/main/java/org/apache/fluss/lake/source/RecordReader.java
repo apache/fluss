@@ -21,6 +21,7 @@ import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.utils.CloseableIterator;
 
+import java.io.Closeable;
 import java.io.IOException;
 
 /**
@@ -34,7 +35,7 @@ import java.io.IOException;
  * @since 0.8
  */
 @PublicEvolving
-public interface RecordReader {
+public interface RecordReader extends Closeable {
 
     /**
      * Read a {@link LakeSplit} into a closeable iterator.
@@ -43,4 +44,13 @@ public interface RecordReader {
      * @throws IOException if an I/O error occurs
      */
     CloseableIterator<LogRecord> read() throws IOException;
+
+    /**
+     * Releases the resources of the reader, after the iterators it returned are closed. The default
+     * does nothing.
+     *
+     * @throws IOException if the resources cannot be released
+     */
+    @Override
+    default void close() throws IOException {}
 }

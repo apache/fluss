@@ -154,6 +154,7 @@ public class TableDescriptorValidation {
         checkTableLakeFormatMatchesCluster(tableConf, clusterDataLakeFormat);
         checkCustomLakePathSupported(tableConf, clusterDataLakeFormat);
         checkLakeBranchSupported(tableConf, clusterDataLakeFormat);
+        checkDeletionVectors(tableDescriptor, tableConf, clusterDataLakeFormat);
     }
 
     /** Validates the schema after altering table columns. */
@@ -289,6 +290,47 @@ public class TableDescriptorValidation {
         if (branch.trim().isEmpty()) {
             throw new InvalidConfigException("'table.datalake.branch' must not be empty.");
         }
+    }
+
+    private static void checkDeletionVectors(
+            TableDescriptor tableDescriptor,
+            Configuration tableConf,
+            @Nullable DataLakeFormat clusterDataLakeFormat) {
+        if (!tableConf.get(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED)) {
+            return;
+        }
+
+        if (!tableDescriptor.hasPrimaryKey()) {
+            throw new InvalidConfigException(
+                    String.format(
+                            "'%s' is only supported for primary key tables.",
+                            ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key()));
+        }
+
+        if (!tableConf.get(ConfigOptions.TABLE_DATALAKE_ENABLED)) {
+            throw new InvalidConfigException(
+                    String.format(
+                            "'%s' requires '%s' to be set to true.",
+                            ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key(),
+                            ConfigOptions.TABLE_DATALAKE_ENABLED.key()));
+        }
+
+        // only the Iceberg integration commits deletes with the data
+        DataLakeFormat lakeFormat =
+                tableConf
+                        .getOptional(ConfigOptions.TABLE_DATALAKE_FORMAT)
+                        .orElse(clusterDataLakeFormat);
+        if (lakeFormat != null && lakeFormat != DataLakeFormat.ICEBERG) {
+            throw new InvalidConfigException(
+                    String.format(
+                            "'%s' is only supported for the %s lake format, but the table uses %s.",
+                            ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key(),
+                            DataLakeFormat.ICEBERG,
+                            lakeFormat));
+        }
+
+        throw new InvalidTableException(
+                "Creating tables with deletion vectors is not supported yet.");
     }
 
     public static void validateAlterTableProperties(

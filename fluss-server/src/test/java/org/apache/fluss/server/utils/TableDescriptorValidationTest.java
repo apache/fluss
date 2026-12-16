@@ -815,6 +815,69 @@ class TableDescriptorValidationTest {
                 Arguments.of(999, true, false));
     }
 
+    @Test
+    void testDeletionVectorsAreNotSupportedYet() {
+        assertThatThrownBy(() -> validate(deletionVectorTable(true), DataLakeFormat.ICEBERG))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessage("Creating tables with deletion vectors is not supported yet.");
+        assertThatCode(
+                        () ->
+                                validate(
+                                        pkTableWithProperty(
+                                                ConfigOptions
+                                                        .TABLE_DATALAKE_DELETION_VECTORS_ENABLED
+                                                        .key(),
+                                                "false"),
+                                        DataLakeFormat.ICEBERG))
+                .doesNotThrowAnyException();
+    }
+
+    @Test
+    void testDeletionVectorsRequirePrimaryKeyAndDatalake() {
+        TableDescriptor logTable =
+                TableDescriptor.builder()
+                        .schema(TestData.DATA1_SCHEMA)
+                        .distributedBy(3)
+                        .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
+                        .property(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED, true)
+                        .build()
+                        .withReplicationFactor(3);
+        assertThatThrownBy(() -> validate(logTable, DataLakeFormat.ICEBERG))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessage(
+                        "'table.datalake.deletion-vectors.enabled' is only supported for "
+                                + "primary key tables.");
+
+        assertThatThrownBy(() -> validate(deletionVectorTable(false), DataLakeFormat.ICEBERG))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessage(
+                        "'table.datalake.deletion-vectors.enabled' requires "
+                                + "'table.datalake.enabled' to be set to true.");
+    }
+
+    @Test
+    void testDeletionVectorsOnlyOnIceberg() {
+        assertThatThrownBy(() -> validate(deletionVectorTable(true), DataLakeFormat.PAIMON))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessage(
+                        "'table.datalake.deletion-vectors.enabled' is only supported for the "
+                                + "iceberg lake format, but the table uses paimon.");
+    }
+
+    @Test
+    void testDeletionVectorsCannotBeAltered() {
+        assertThatThrownBy(
+                        () ->
+                                TableDescriptorValidation.validateAlterTableProperties(
+                                        plainTableInfo(),
+                                        Collections.singleton(
+                                                ConfigOptions
+                                                        .TABLE_DATALAKE_DELETION_VECTORS_ENABLED
+                                                        .key())))
+                .isInstanceOf(InvalidAlterTableException.class)
+                .hasMessageContaining(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key());
+    }
+
     private static void validate(TableDescriptor tableDescriptor, DataLakeFormat dataLakeFormat) {
         TableDescriptorValidation.validateTableDescriptor(tableDescriptor, 100, dataLakeFormat);
     }
@@ -827,6 +890,13 @@ class TableDescriptorValidationTest {
                 .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 1)
                 .property(configOption, lakeName)
                 .build();
+    }
+
+    private TableDescriptor deletionVectorTable(boolean datalakeEnabled) {
+        Map<String, String> properties = new HashMap<>();
+        properties.put(ConfigOptions.TABLE_DATALAKE_ENABLED.key(), String.valueOf(datalakeEnabled));
+        properties.put(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key(), "true");
+        return pkTableWithProperties(properties);
     }
 
     private TableDescriptor pkTableWithProperty(String key, String value) {

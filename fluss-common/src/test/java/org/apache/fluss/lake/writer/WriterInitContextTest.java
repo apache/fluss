@@ -65,5 +65,8 @@ class WriterInitContextTest {
         assertThat(context.tieringRoundTimestamp())
                 .isEqualTo(WriterInitContext.UNKNOWN_TIERING_ROUND_TIMESTAMP);
         assertThat(context.ioTmpDirs()).isNull();
+        assertThat(context.baseSnapshotId()).isEqualTo(-1L);
+        assertThat(context.positionIndexDir()).isNull();
+        assertThat(context.writerMemoryPool()).isNull();
     }
 }

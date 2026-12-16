@@ -66,4 +66,15 @@ public interface LakeSplit extends java.io.Serializable {
      *     belong to a specific partition in non-partitioned table.
      */
     List<String> partition();
+
+    /**
+     * Returns the names of the data files this split reads, their last path segments, or null if
+     * unknown.
+     *
+     * @return the data file names, or null
+     */
+    @Nullable
+    default List<String> fileNames() {
+        return null;
+    }
 }
