@@ -41,10 +41,9 @@ final class RequestProcessorPool {
     private static final Logger LOG = LoggerFactory.getLogger(RequestProcessorPool.class);
 
     private static final String PROCESSOR_INDEX = "processor_index";
-    // Bounds per-connection prefetch so one hot connection cannot monopolize the group quota while
-    // keeping enough pipeline depth (matching default client in-flight pipelining) to avoid idle
-    // bubbles between worker claim and EventLoop resume.
-    private static final int DEFAULT_MAX_PENDING_REQUESTS_PER_CONNECTION = 5;
+    // Limit how much of the group quota one connection can occupy while keeping requests
+    // ready for the worker until the EventLoop resumes reads.
+    private static final int MAX_PENDING_REQUESTS_PER_CONNECTION = 5;
 
     private final RequestChannel.ChannelGroup group;
     private final RequestProcessor[] processors;
@@ -64,9 +63,7 @@ final class RequestProcessorPool {
         this.processors = new RequestProcessor[numProcessors];
         this.group =
                 RequestChannel.forGroup(
-                        numProcessors,
-                        totalQueueCapacity,
-                        DEFAULT_MAX_PENDING_REQUESTS_PER_CONNECTION);
+                        numProcessors, totalQueueCapacity, MAX_PENDING_REQUESTS_PER_CONNECTION);
         this.threadName = threadName;
 
         for (int i = 0; i < numProcessors; i++) {
