@@ -524,7 +524,7 @@ final class IndexReplicator implements AutoCloseable {
                         && (input.isByteLimited() || input.hasMoreInRange())
                         && state.adaptiveReadTargetBytes == primaryRead.readTargetBytes
                         && result.largestFrameBytes <= maxTransportRequestBytes / 2
-                        && result.retainedBytes <= sendBuffer.capacityBytes() / 2) {
+                        && result.reservation.retainedBytes() <= sendBuffer.capacityBytes() / 2) {
                     state.adaptiveReadTargetBytes =
                             (int) Math.min(sourceReadTargetBytes, 2L * primaryRead.readTargetBytes);
                 }

@@ -122,7 +122,8 @@ class IndexWindowBuilderTest {
                 build(buffer, 1, 4096, changes, 1, 1, moved, moved, null, 1, 1, null).get(0);
         assertThat(result.failure).isNull();
         assertThat(result.batches).hasSize(2);
-        assertThat(result.retainedBytes).isEqualTo(buffer.reservedBytes());
+        assertThat(result.batches.stream().mapToLong(batch -> batch.retainedBytes).sum())
+                .isEqualTo(buffer.reservedBytes());
         for (IndexBatch batch : result.batches) {
             boolean first = batch.targetBucket.getBucket() == bucket(1);
             assertRecords(
@@ -185,7 +186,8 @@ class IndexWindowBuilderTest {
         try (IndexWindowBuilder healthy = results.get(1)) {
             assertThat(healthy.failure).isNull();
             assertThat(healthy.batches).isNotEmpty();
-            assertThat(small.reservedBytes()).isEqualTo(healthy.retainedBytes);
+            assertThat(healthy.batches.stream().mapToLong(batch -> batch.retainedBytes).sum())
+                    .isEqualTo(small.reservedBytes());
         }
         assertThat(small.reservedBytes()).isZero();
     }

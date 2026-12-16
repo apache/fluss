@@ -251,7 +251,7 @@ class IndexReplicatorAndSchedulerTest {
                                         // progress yet.
                                         asyncAck.complete(async.window);
                                         waitUntil(
-                                                () -> !async.window.acceptsBatches(),
+                                                () -> !async.window.isActive(),
                                                 Duration.ofSeconds(5),
                                                 "Missing ASYNC ACK");
                                     }

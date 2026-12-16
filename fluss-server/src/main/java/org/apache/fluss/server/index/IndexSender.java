@@ -261,7 +261,7 @@ final class IndexSender implements AutoCloseable {
             IndexBatch batch,
             Map<Tuple2<Integer, Long>, List<IndexBatch>> batchesByServerAndTable) {
         TableBucket bucket = batch.targetBucket;
-        if (closed || !batch.window.acceptsBatches()) {
+        if (closed || !batch.window.isActive()) {
             sendBuffer.removeClaimedBatch(batch);
             return;
         }
@@ -327,7 +327,7 @@ final class IndexSender implements AutoCloseable {
     private void sendRequest(int serverId, long indexTableId, List<IndexBatch> batches) {
         batches.removeIf(
                 batch -> {
-                    if (batch.window.acceptsBatches()) {
+                    if (batch.window.isActive()) {
                         return false;
                     }
                     sendBuffer.removeClaimedBatch(batch);

@@ -286,6 +286,10 @@ final class IndexSendBuffer {
         private long windowBytes;
         private boolean closed;
 
+        long retainedBytes() {
+            return windowBytes;
+        }
+
         MemorySegment allocatePage(int pageSize) {
             checkState(!closed, "Closed reservation");
             checkArgument(pageSize > 0, "Page size must be positive");

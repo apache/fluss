@@ -77,7 +77,7 @@ final class IndexReplicationWindow {
         return targetBuckets;
     }
 
-    boolean acceptsBatches() {
+    boolean isActive() {
         return !terminal;
     }
 

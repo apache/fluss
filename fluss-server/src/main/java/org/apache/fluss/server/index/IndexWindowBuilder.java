@@ -53,10 +53,9 @@ final class IndexWindowBuilder implements AutoCloseable {
     private final IndexReplicationEncoder encoder;
     private final int pageSize;
     private final long maxTransportRequestBytes;
-    private final IntObjectMap<BucketBuilder> buckets = new IntObjectHashMap<>();
+    private final IntObjectMap<BucketBatchBuilder> buckets = new IntObjectHashMap<>();
     @Nullable Throwable failure;
     long largestFrameBytes;
-    long retainedBytes;
     @Nullable private byte[] beforeKey;
     private int beforeBucket;
 
@@ -83,7 +82,7 @@ final class IndexWindowBuilder implements AutoCloseable {
             for (LogRecordBatch batch : input.batches()) {
                 try (CloseableIterator<LogRecord> records = batch.records(readContext)) {
                     while (records.hasNext()) {
-                        appendMutationGroup(sourceBucket, records, outputs);
+                        appendRowChange(sourceBucket, records, outputs);
                     }
                 }
             }
@@ -101,7 +100,7 @@ final class IndexWindowBuilder implements AutoCloseable {
         reservation.close();
     }
 
-    private static void appendMutationGroup(
+    private static void appendRowChange(
             TableBucket source,
             CloseableIterator<LogRecord> records,
             Collection<IndexWindowBuilder> outputs) {
@@ -115,7 +114,7 @@ final class IndexWindowBuilder implements AutoCloseable {
         }
         if (type != ChangeType.INSERT) {
             for (IndexWindowBuilder output : outputs) {
-                output.captureBefore(record.getRow());
+                output.captureOldIndexKey(record.getRow());
             }
         }
         if (type == ChangeType.UPDATE_BEFORE) {
@@ -128,12 +127,12 @@ final class IndexWindowBuilder implements AutoCloseable {
         }
         InternalRow after = type == ChangeType.DELETE ? null : record.getRow();
         for (IndexWindowBuilder output : outputs) {
-            output.appendAfter(after);
+            output.appendIndexChanges(after);
         }
     }
 
     /** The iterator may overwrite the row on next(), so retain only the encoded key. */
-    private void captureBefore(InternalRow row) {
+    private void captureOldIndexKey(InternalRow row) {
         if (failure != null) {
             return;
         }
@@ -148,7 +147,7 @@ final class IndexWindowBuilder implements AutoCloseable {
         }
     }
 
-    private void appendAfter(@Nullable InternalRow row) {
+    private void appendIndexChanges(@Nullable InternalRow row) {
         if (failure != null) {
             return;
         }
@@ -177,11 +176,11 @@ final class IndexWindowBuilder implements AutoCloseable {
         reservation.close();
     }
 
-    private BucketBuilder builder(int bucket) {
-        BucketBuilder bucketBuilder = buckets.get(bucket);
+    private BucketBatchBuilder builder(int bucket) {
+        BucketBatchBuilder bucketBuilder = buckets.get(bucket);
         if (bucketBuilder == null) {
             bucketBuilder =
-                    new BucketBuilder(
+                    new BucketBatchBuilder(
                             encoder.indexTable, reservation, pageSize, maxTransportRequestBytes);
             buckets.put(bucket, bucketBuilder);
         }
@@ -197,14 +196,9 @@ final class IndexWindowBuilder implements AutoCloseable {
             long base =
                     IndexRequestFactory.baseFramedBytes(
                             tableId, window.sourceBucket.getTableId(), timeoutMs);
-            for (IntObjectMap.PrimitiveEntry<BucketBuilder> entry : buckets.entries()) {
-                BucketBuilder bucket = entry.value();
+            for (IntObjectMap.PrimitiveEntry<BucketBatchBuilder> entry : buckets.entries()) {
                 IndexBatch batch =
-                        new IndexBatch(
-                                new TableBucket(tableId, entry.key()),
-                                bucket.kvBatchBuilder.build(),
-                                bucket.retainedBytes,
-                                window);
+                        entry.value().build(new TableBucket(tableId, entry.key()), window);
                 long frameBytes = base + IndexRequestFactory.bucketWireBytes(batch);
                 if (IndexRequestFactory.exceedsFrameLimit(frameBytes, maxTransportRequestBytes)) {
                     throw new RecordTooLargeException(
@@ -214,18 +208,17 @@ final class IndexWindowBuilder implements AutoCloseable {
                 }
                 batches.add(batch);
                 largestFrameBytes = Math.max(largestFrameBytes, frameBytes);
-                retainedBytes += batch.retainedBytes;
             }
         } catch (IOException | RuntimeException error) {
             recordFailure(error);
         }
     }
 
-    private static final class BucketBuilder {
+    private static final class BucketBatchBuilder {
         private final KvRecordBatchBuilder kvBatchBuilder;
         private long retainedBytes;
 
-        private BucketBuilder(
+        private BucketBatchBuilder(
                 IndexTableInfo indexTable,
                 IndexSendBuffer.Reservation reservation,
                 int pageSize,
@@ -259,6 +252,11 @@ final class IndexWindowBuilder implements AutoCloseable {
                 throw new RecordTooLargeException("Index bucket payload exceeds transport limit");
             }
             kvBatchBuilder.append(key, value);
+        }
+
+        private IndexBatch build(TableBucket targetBucket, IndexReplicationWindow window)
+                throws IOException {
+            return new IndexBatch(targetBucket, kvBatchBuilder.build(), retainedBytes, window);
         }
     }
 }
