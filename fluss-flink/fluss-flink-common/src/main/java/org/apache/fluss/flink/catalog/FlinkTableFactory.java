@@ -37,9 +37,11 @@ import org.apache.fluss.flink.source.IndexFlinkTableSource;
 import org.apache.fluss.flink.source.IndexesFlinkTableSource;
 import org.apache.fluss.flink.source.reader.LeaseContext;
 import org.apache.fluss.flink.utils.FlinkConnectorOptionsUtils;
+import org.apache.fluss.flink.utils.FlinkConversions;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.MergeEngineType;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.utils.ExceptionUtils;
@@ -249,6 +251,8 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
             validateDistributionModeForMergeEngine(mergeEngineType, distributionMode);
         }
 
+        List<Schema.SequenceGroup> sequenceGroups =
+                FlinkConversions.parseSequenceGroups(resolvedCatalogTable.getOptions());
         FlinkTableSink sink =
                 new FlinkTableSink(
                         tablePath,
@@ -267,7 +271,8 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
                         tableOptions
                                 .getOptional(FlinkConnectorOptions.SINK_PRODUCER_ID)
                                 .orElse(null),
-                        enableRetract);
+                        enableRetract,
+                        sequenceGroups);
         if (isStreamingMode
                 && enableRetract
                 && context.getConfiguration().get(TABLE_EXEC_SINK_UPSERT_MATERIALIZE)

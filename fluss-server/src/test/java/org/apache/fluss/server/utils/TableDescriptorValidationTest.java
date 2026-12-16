@@ -54,6 +54,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.stream.Stream;
 
@@ -65,6 +66,31 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link TableDescriptorValidation}. */
 class TableDescriptorValidationTest {
+
+    @Test
+    void testSequenceGroupsRequireDefaultMergeEngine() {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("k", DataTypes.INT())
+                        .column("v", DataTypes.STRING())
+                        .column("ts", DataTypes.INT())
+                        .primaryKey("k")
+                        .sequenceGroup("ts", "v")
+                        .build();
+        TableDescriptor.Builder builder =
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .distributedBy(1)
+                        .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 1);
+        assertThatCode(() -> validate(builder.build(), null)).doesNotThrowAnyException();
+        for (MergeEngineType engine : MergeEngineType.values()) {
+            TableDescriptor descriptor =
+                    builder.property(ConfigOptions.TABLE_MERGE_ENGINE, engine).build();
+            assertThatThrownBy(() -> validate(descriptor, null))
+                    .isInstanceOf(InvalidConfigException.class)
+                    .hasMessageContaining(engine.name().toLowerCase(Locale.ROOT));
+        }
+    }
 
     @Test
     void testKvKeyLayoutIsInternalAndFixed() {

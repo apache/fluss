@@ -267,6 +267,7 @@ import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static org.apache.fluss.config.ConfigOptions.CURRENT_KV_FORMAT_VERSION;
+import static org.apache.fluss.config.FlussConfigUtils.isSequenceGroupOption;
 import static org.apache.fluss.config.FlussConfigUtils.isTableStorageConfig;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.toAclBindingFilters;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.toAclBindings;
@@ -745,6 +746,13 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
                             + ApiKeys.CREATE_TABLE_INDEXES_MIN_VERSION
                             + " or newer.");
         }
+        if (!tableDescriptor.getSchema().getSequenceGroups().isEmpty()
+                && currentApiVersion() < ApiKeys.CREATE_TABLE_SEQUENCE_GROUPS_MIN_VERSION) {
+            throw new UnsupportedVersionException(
+                    "Sequence groups require CREATE_TABLE version "
+                            + ApiKeys.CREATE_TABLE_SEQUENCE_GROUPS_MIN_VERSION
+                            + " or newer.");
+        }
 
         LakeCatalogDynamicLoader.LakeCatalogContainer lakeCatalogContainer =
                 lakeCatalogDynamicLoader.getLakeCatalogContainer();
@@ -860,6 +868,14 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
 
         // validate table descriptor before creating table in lake or fluss metadata,
         // to avoid orphaned lake tables when validation fails
+        for (String key : tableDescriptor.getCustomProperties().keySet()) {
+            if (isSequenceGroupOption(key)) {
+                throw new InvalidTableException(
+                        "Declare sequence groups in the schema instead of setting custom property '"
+                                + key
+                                + "'.");
+            }
+        }
         metadataManager.validateTableDescriptor(tablePath, tableDescriptor);
 
         if (ignoreIfExists && metadataManager.tableExists(tablePath)) {

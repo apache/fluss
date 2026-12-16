@@ -81,9 +81,9 @@ SELECT * FROM T;
 +----+-----+----+
 ```
 
-## Sequence Group
+## Sequence Groups
 
-Sequence groups give each column group its own order, so a stale partial update is rejected independently for the
-affected group: its fields keep the stored values while other groups still move forward. See
-[Handling out-of-order updates with sequence groups](../table-types/pk-table.md#handling-out-of-order-updates-with-sequence-groups)
+For both full-row and partial-column writes, the default merge engine compares each sequence group independently.
+A group with an older incoming sequence keeps its stored values while other groups can still advance. See
+[Sequence Groups](../table-types/pk-table.md#sequence-groups)
 for the declaration syntax, NULL behavior, and validation rules.

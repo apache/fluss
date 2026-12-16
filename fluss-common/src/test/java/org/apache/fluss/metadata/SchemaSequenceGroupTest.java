@@ -21,220 +21,102 @@ import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.MethodSource;
-
-import java.util.stream.Stream;
 
 import static java.util.Arrays.asList;
+import static java.util.Collections.emptyList;
 import static java.util.Collections.singletonList;
-import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/**
- * Schema-level rejection tests for sequence groups. These checks are decided from the schema alone,
- * so they run inside {@link Schema.Builder#build()}. Table-level rejections (merge engine, log
- * table) still live in {@code SequenceGroupValidationTest}.
- */
+/** Tests schema constraints for sequence groups. */
 class SchemaSequenceGroupTest {
-
-    private static Schema.Builder pkSchema() {
-        return Schema.newBuilder().column("k", DataTypes.INT()).column("a", DataTypes.STRING());
+    @Test
+    void testProtectedColumnNullability() {
+        assertInvalid(requiredValue(DataTypes.INT()), "'v'");
+        assertThat(requiredValue(DataTypes.INT().copy(false)).build().getSequenceGroups())
+                .hasSize(1);
     }
 
-    private static Stream<DataType> supportedSequenceTypes() {
-        return Stream.of(
-                DataTypes.INT(),
-                DataTypes.BIGINT(),
-                DataTypes.TIMESTAMP(),
-                DataTypes.TIMESTAMP_LTZ());
-    }
-
-    @ParameterizedTest
-    @MethodSource("supportedSequenceTypes")
-    void testSupportedSequenceColumnTypeIsAccepted(DataType sequenceType) {
-        assertThatCode(
-                        () ->
-                                pkSchema()
-                                        .column("g", sequenceType)
-                                        .sequenceGroup(singletonList("g"), singletonList("a"))
-                                        .primaryKey("k")
-                                        .build())
-                .doesNotThrowAnyException();
+    private static Schema.Builder requiredValue(DataType ts) {
+        return schema().column("ts", ts)
+                .column("v", DataTypes.INT().copy(false))
+                .sequenceGroup(asList("g", "ts"), singletonList("v"));
     }
 
     @Test
-    void testEveryColumnOfACompositeSequenceKeyIsChecked() {
-        assertThatThrownBy(
-                        () ->
-                                pkSchema()
-                                        .column("g1", DataTypes.INT())
-                                        // only the trailing column has an unsupported type
-                                        .column("g2", DataTypes.STRING())
-                                        .sequenceGroup(asList("g1", "g2"), singletonList("a"))
-                                        .primaryKey("k")
-                                        .build())
+    void testInvalidSequenceGroupDeclarations() {
+        assertThatThrownBy(() -> columns().sequenceGroup("g", "a").build())
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining(
-                        "The sequence column 'g2' must be one type of "
-                                + "[INT, BIGINT, TIMESTAMP, TIMESTAMP_LTZ], but got STRING");
+                .hasMessageContaining("primary-key table");
+        assertInvalid(schema().sequenceGroup("missing", "a"), "'missing'");
+        assertInvalid(schema().sequenceGroup("g", "missing"), "'missing'");
+        assertInvalid(schema().sequenceGroup("k", "a"), "primary key");
+        assertInvalid(schema().sequenceGroup("g", "k"), "primary key");
+        assertInvalid(schema().enableAutoIncrement("g").sequenceGroup("g", "a"), "auto increment");
+        assertInvalid(schema().enableAutoIncrement("a").sequenceGroup("g", "a"), "auto increment");
     }
 
     @Test
-    void testUnknownSequenceColumnIsRejected() {
-        assertThatThrownBy(
-                        () ->
-                                pkSchema()
-                                        .sequenceGroup(singletonList("missing"), singletonList("a"))
-                                        .primaryKey("k")
-                                        .build())
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("The sequence column 'missing' doesn't exist in schema.");
+    void testEmptyGroups() {
+        assertThatThrownBy(() -> schema().sequenceGroup(emptyList(), singletonList("a")).build())
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> schema().sequenceGroup("g").build())
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
-    void testUnknownProtectedColumnIsRejected() {
-        assertThatThrownBy(
-                        () ->
-                                pkSchema()
-                                        .column("g", DataTypes.INT())
-                                        .sequenceGroup(singletonList("g"), singletonList("missing"))
-                                        .primaryKey("k")
-                                        .build())
+    void testDuplicateSequenceColumns() {
+        assertThatThrownBy(() -> new Schema.SequenceGroup(asList("g", "g"), singletonList("a")))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("The protected column 'missing' doesn't exist in schema.");
+                .hasMessageContaining("'g'");
     }
 
     @Test
-    void testSequenceColumnWithAggregateFunctionIsRejected() {
-        assertThatThrownBy(
-                        () ->
-                                pkSchema()
-                                        .column(
-                                                "g",
-                                                DataTypes.INT(),
-                                                AggFunctions.of(AggFunctionType.SUM))
-                                        .sequenceGroup(singletonList("g"), singletonList("a"))
-                                        .primaryKey("k")
-                                        .build())
+    void testDuplicateProtectedColumns() {
+        assertThatThrownBy(() -> new Schema.SequenceGroup(singletonList("g"), asList("a", "a")))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining(
-                        "The sequence column 'g' orders a sequence group, "
-                                + "so it must not have an aggregate function.");
+                .hasMessageContaining("'a'");
     }
 
     @Test
-    void testPrimaryKeyColumnInSequenceGroupIsRejected() {
-        // a primary key holds the same value in both rows being merged, so a group can neither
-        // arbitrate it nor be ordered by it
-        assertThatThrownBy(
-                        () ->
-                                Schema.newBuilder()
-                                        .column("k", DataTypes.INT())
-                                        .column("g", DataTypes.INT())
-                                        .sequenceGroup(singletonList("g"), singletonList("k"))
-                                        .primaryKey("k")
-                                        .build())
+    void testOverlappingSequenceAndProtectedColumns() {
+        assertThatThrownBy(() -> new Schema.SequenceGroup(singletonList("g"), singletonList("g")))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining(
-                        "The primary key column 'k' must not be put in a sequence group.");
+                .hasMessageContaining("'g'");
     }
 
     @Test
-    void testPrimaryKeyAsSequenceColumnIsRejected() {
-        assertThatThrownBy(
-                        () ->
-                                pkSchema()
-                                        .sequenceGroup(singletonList("k"), singletonList("a"))
-                                        .primaryKey("k")
-                                        .build())
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("The sequence column 'k' must not be a primary key column.");
+    void testExclusiveColumnAssignmentAcrossGroups() {
+        assertInvalid(schema().sequenceGroup("g", "a").sequenceGroup("g", "b"), "'g'");
+        assertInvalid(schema().sequenceGroup("g", "a").sequenceGroup("b", "a"), "'a'");
+        assertInvalid(schema().sequenceGroup("g", "a").sequenceGroup("a", "b"), "'a'");
     }
 
     @Test
-    void testSequenceColumnProtectedByAnotherGroupIsRejected() {
-        // a sequence column reports the order of its own group, so following another one would
-        // leave it out of step with the columns it orders
-        assertThatThrownBy(
-                        () ->
-                                pkSchema()
-                                        .column("pay_time", DataTypes.TIMESTAMP())
-                                        .column("ship_time", DataTypes.TIMESTAMP())
-                                        .sequenceGroup(
-                                                singletonList("pay_time"), singletonList("a"))
-                                        .sequenceGroup(
-                                                singletonList("ship_time"),
-                                                singletonList("pay_time"))
-                                        .primaryKey("k")
-                                        .build())
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining(
-                        "The sequence column 'pay_time' orders a sequence group, "
-                                + "so it must not be put into another one.");
+    void testUnsupportedSequenceColumnTypes() {
+        for (DataType type : asList(DataTypes.ARRAY(DataTypes.INT()), DataTypes.VARIANT())) {
+            assertInvalid(
+                    schema().column("bad", type)
+                            .sequenceGroup(asList("g", "bad"), singletonList("a")),
+                    "'bad'");
+        }
     }
 
-    @Test
-    void testRepeatedSequenceColumnWithinGroupIsRejected() {
-        // naming a column twice as a sequence column degenerates the comparison key, so the intent
-        // is always a typo
-        assertThatThrownBy(
-                        () ->
-                                pkSchema()
-                                        .column("g", DataTypes.INT())
-                                        .sequenceGroup(asList("g", "g"), singletonList("a"))
-                                        .primaryKey("k")
-                                        .build())
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining(
-                        "The sequence column 'g' is declared more than once in the same sequence group.");
+    private static Schema.Builder columns() {
+        return Schema.newBuilder()
+                .column("k", DataTypes.INT())
+                .column("g", DataTypes.INT())
+                .column("a", DataTypes.INT())
+                .column("b", DataTypes.INT());
     }
 
-    @Test
-    void testRepeatedProtectedColumnWithinGroupIsRejected() {
-        assertThatThrownBy(
-                        () ->
-                                pkSchema()
-                                        .column("g", DataTypes.INT())
-                                        .sequenceGroup(singletonList("g"), asList("a", "a"))
-                                        .primaryKey("k")
-                                        .build())
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining(
-                        "The protected column 'a' is declared more than once in the same sequence group.");
+    private static Schema.Builder schema() {
+        return columns().primaryKey("k");
     }
 
-    @Test
-    void testSequenceColumnSharedByTwoGroupsIsRejected() {
-        // a sequence column shared by two groups would define two different orders; this also
-        // rejects two groups with identical sequence columns, which are the same group twice.
-        assertThatThrownBy(
-                        () ->
-                                pkSchema()
-                                        .column("b", DataTypes.STRING())
-                                        .column("g", DataTypes.INT())
-                                        .sequenceGroup(singletonList("g"), singletonList("a"))
-                                        .sequenceGroup(singletonList("g"), singletonList("b"))
-                                        .primaryKey("k")
-                                        .build())
+    private static void assertInvalid(Schema.Builder builder, String message) {
+        assertThatThrownBy(builder::build)
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining(
-                        "The sequence column 'g' must not be shared by more than one sequence group.");
-    }
-
-    @Test
-    void testColumnProtectedByTwoGroupsIsRejected() {
-        assertThatThrownBy(
-                        () ->
-                                pkSchema()
-                                        .column("g1", DataTypes.INT())
-                                        .column("g2", DataTypes.INT())
-                                        .sequenceGroup(singletonList("g1"), singletonList("a"))
-                                        .sequenceGroup(singletonList("g2"), singletonList("a"))
-                                        .primaryKey("k")
-                                        .build())
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining(
-                        "The column 'a' must not be protected by more than one sequence group.");
+                .hasMessageContaining(message);
     }
 }

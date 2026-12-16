@@ -58,6 +58,7 @@ import java.util.Collections;
 import java.util.EnumSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -782,7 +783,7 @@ public class TableDescriptorValidation {
         if (mergeEngine != MergeEngineType.AGGREGATION) {
             validateNoAggregationFunctions(schema);
         }
-        validateSequenceGroups(mergeEngine, hasPrimaryKey, schema);
+        validateSequenceGroups(mergeEngine, schema);
         if (mergeEngine != null) {
             if (!hasPrimaryKey) {
                 throw new InvalidConfigException(
@@ -866,30 +867,14 @@ public class TableDescriptorValidation {
         }
     }
 
-    /**
-     * Validates the sequence groups declared on the schema.
-     *
-     * <p>A sequence group puts one or more columns under the order of a sequence column, so that
-     * each group decides on its own whether an incoming write is newer than the stored row. This
-     * lets several writers update disjoint column groups of the same row without overwriting each
-     * other with stale values.
-     */
+    /** Validates that sequence groups use the default merge engine. */
     private static void validateSequenceGroups(
-            @Nullable MergeEngineType mergeEngine, boolean hasPrimaryKey, Schema schema) {
-        if (schema.getSequenceGroups().isEmpty()) {
-            return;
-        }
-
-        // only a primary key table without merge engine, or with the aggregation one, consults
-        // the sequence groups when merging; schema-level invariants already ran at build time
-        if (!hasPrimaryKey) {
-            throw new InvalidConfigException(
-                    "Sequence group is only supported in primary key table.");
-        }
-        if (mergeEngine != null && mergeEngine != MergeEngineType.AGGREGATION) {
+            @Nullable MergeEngineType mergeEngine, Schema schema) {
+        if (mergeEngine != null && !schema.getSequenceGroups().isEmpty()) {
             throw new InvalidConfigException(
                     String.format(
-                            "Sequence group is not supported for '%s' merge engine.", mergeEngine));
+                            "Sequence group is not supported for '%s' merge engine.",
+                            mergeEngine.name().toLowerCase(Locale.ROOT)));
         }
     }
 

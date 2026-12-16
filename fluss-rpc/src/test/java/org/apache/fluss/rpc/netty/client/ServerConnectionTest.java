@@ -508,6 +508,86 @@ public class ServerConnectionTest {
     }
 
     @Test
+    void testCreateTableWithSequenceGroupsRequiresVersionTwo() throws Exception {
+        nettyServer.close();
+        buildNettyServer(
+                new TestingGatewayService() {
+                    @Override
+                    public CompletableFuture<ApiVersionsResponse> apiVersions(
+                            ApiVersionsRequest request) {
+                        return super.apiVersions(request)
+                                .thenApply(
+                                        response -> {
+                                            for (PbApiVersion api : response.getApiVersionsList()) {
+                                                if (api.getApiKey() == ApiKeys.CREATE_TABLE.id) {
+                                                    api.setMaxVersion((short) 1);
+                                                }
+                                            }
+                                            return response;
+                                        });
+                    }
+                });
+        ServerNode coordinator =
+                new ServerNode(
+                        serverNode.id(),
+                        serverNode.host(),
+                        serverNode.port(),
+                        ServerType.COORDINATOR);
+        ServerConnection connection =
+                new ServerConnection(
+                        bootstrap,
+                        coordinator,
+                        TestingClientMetricGroup.newInstance(),
+                        clientAuthenticator,
+                        null,
+                        null,
+                        null,
+                        (con, ignore) -> {});
+        try {
+            Schema.Builder schema =
+                    Schema.newBuilder()
+                            .column("id", DataTypes.INT())
+                            .column("ts", DataTypes.INT())
+                            .column("v", DataTypes.INT())
+                            .primaryKey("id");
+            CreateTableRequest request = new CreateTableRequest().setIgnoreIfExists(false);
+            request.setTablePath().setDatabaseName("db").setTableName("orders");
+            request.setTableJson(
+                    TableDescriptor.builder().schema(schema.build()).build().toJsonBytes());
+            assertThat(ApiKeys.CREATE_TABLE.lowestSupportedVersion).isZero();
+            connection.validateVersionCompatibility(ApiKeys.CREATE_TABLE, (short) 0, request);
+            request.setTableJson(
+                    TableDescriptor.builder()
+                            .schema(schema.sequenceGroup("ts", "v").build())
+                            .build()
+                            .toJsonBytes());
+            for (short version : new short[] {0, ApiKeys.CREATE_TABLE_INDEXES_MIN_VERSION}) {
+                assertThatThrownBy(
+                                () ->
+                                        connection.validateVersionCompatibility(
+                                                ApiKeys.CREATE_TABLE, version, request))
+                        .isInstanceOf(UnsupportedVersionException.class);
+            }
+            connection.validateVersionCompatibility(
+                    ApiKeys.CREATE_TABLE,
+                    ApiKeys.CREATE_TABLE_SEQUENCE_GROUPS_MIN_VERSION,
+                    request);
+            assertThatThrownBy(
+                            () ->
+                                    connection
+                                            .send(ApiKeys.CREATE_TABLE, request)
+                                            .get(10, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(UnsupportedVersionException.class)
+                    .cause()
+                    .hasMessageContaining(
+                            "Sequence groups require CREATE_TABLE version "
+                                    + ApiKeys.CREATE_TABLE_SEQUENCE_GROUPS_MIN_VERSION);
+        } finally {
+            connection.close().get();
+        }
+    }
+
+    @Test
     void testRejectBucketCountChangeForOldServer() throws Exception {
         ServerConnection connection =
                 new ServerConnection(

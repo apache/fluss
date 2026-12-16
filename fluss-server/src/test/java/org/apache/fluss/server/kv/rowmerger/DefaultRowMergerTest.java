@@ -17,19 +17,28 @@
 
 package org.apache.fluss.server.kv.rowmerger;
 
+import org.apache.fluss.exception.InvalidTargetColumnException;
 import org.apache.fluss.metadata.DeleteBehavior;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.record.BinaryValue;
+import org.apache.fluss.row.Decimal;
+import org.apache.fluss.row.TimestampLtz;
+import org.apache.fluss.row.TimestampNtz;
+import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
+import java.math.BigDecimal;
 import java.util.Arrays;
 
+import static java.util.Arrays.asList;
+import static java.util.Collections.singletonList;
 import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
+import static org.apache.fluss.testutils.DataTestUtils.indexedRow;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -117,182 +126,191 @@ class DefaultRowMergerTest {
         assertThat(partialMerger.delete(mergeValue)).isEqualTo(createBinaryValue(1, "old", null));
     }
 
-    /** {@code name} is ordered by {@code ts}, while {@code note} takes part in no group. */
-    private static final Schema SEQUENCE_GROUP_SCHEMA =
-            Schema.newBuilder()
-                    .column("id", DataTypes.INT())
-                    .column("name", DataTypes.STRING())
-                    .column("ts", DataTypes.INT())
-                    .column("note", DataTypes.STRING())
-                    .sequenceGroup(
-                            java.util.Collections.singletonList("ts"),
-                            java.util.Collections.singletonList("name"))
-                    .primaryKey("id")
-                    .build();
-
-    private static BinaryValue sequenceGroupValue(String name, Integer ts, String note) {
-        return new BinaryValue(
-                (short) 1,
-                compactedRow(SEQUENCE_GROUP_SCHEMA.getRowType(), new Object[] {1, name, ts, note}));
+    private static BinaryValue value(Schema schema, Object... fields) {
+        return new BinaryValue((short) 1, compactedRow(schema.getRowType(), fields));
     }
 
     @Test
-    void testSequenceGroupRowMergerOnFullRow() {
-        RowMerger merger =
-                new DefaultRowMerger(KvFormat.COMPACTED, DeleteBehavior.ALLOW)
-                        .configureTargetColumns(null, (short) 1, SEQUENCE_GROUP_SCHEMA);
-
-        // a first row without a sequence skips the group, while an ungrouped field is accepted
-        assertThat(merger.merge(null, sequenceGroupValue("skipped", null, "n0")))
-                .isEqualTo(sequenceGroupValue(null, null, "n0"));
-
-        // a first row carrying a sequence initializes the group without being re-encoded
-        BinaryValue first = sequenceGroupValue("first", 100, "n1");
-        assertThat(merger.merge(null, first)).isSameAs(first);
-
-        // every group advances, so the whole incoming row wins without being re-encoded
-        BinaryValue newer = sequenceGroupValue("newer", 101, "n2");
-        assertThat(merger.merge(first, newer)).isSameAs(newer);
-
-        // the group falls behind, so its columns keep the stored values while the column outside
-        // any group still takes the incoming one
-        BinaryValue stale = sequenceGroupValue("stale", 99, "n3");
-        assertThat(merger.merge(newer, stale)).isEqualTo(sequenceGroupValue("newer", 101, "n3"));
-
-        // a delete carries no sequence values, so it keeps removing the whole row
-        assertThat(merger.delete(newer)).isNull();
-    }
-
-    @Test
-    void testAllRejectedFullRowWriteReturnsTheStoredValueAsItIs() {
-        // every non-key field belongs to the group, so a fully rejected write changes nothing
+    void testFullRowWithNonNullableSequence() {
         Schema schema =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
-                        .column("status", DataTypes.STRING())
-                        .column("ts", DataTypes.INT())
-                        .sequenceGroup(
-                                java.util.Collections.singletonList("ts"),
-                                java.util.Collections.singletonList("status"))
+                        .column("ts", DataTypes.INT().copy(false))
+                        .column("a", DataTypes.INT())
+                        .column("b", DataTypes.INT())
                         .primaryKey("id")
+                        .sequenceGroup("ts", "a", "b")
+                        .build();
+        BinaryValue stored = value(schema, 1, 100, 2, 3);
+        DefaultRowMerger merger = new DefaultRowMerger(KvFormat.COMPACTED, DeleteBehavior.ALLOW);
+        for (int[] targets : new int[][] {null, {0, 1, 2, 3}}) {
+            RowMerger full = merger.configureTargetColumns(targets, (short) 1, schema);
+            assertThat(full.merge(stored, value(schema, 1, 99, 4, 5))).isSameAs(stored);
+            assertThat(full.delete(stored)).isNull();
+        }
+    }
+
+    private static final Schema GROUPED =
+            Schema.newBuilder()
+                    .fromSchema(SCHEMA)
+                    .column("ts", DataTypes.INT())
+                    .column("note", DataTypes.STRING())
+                    .sequenceGroup("ts", "name")
+                    .build();
+
+    @Test
+    void testOverwriteIgnoresSequenceGroups() {
+        DefaultRowMerger merger = DefaultRowMerger.forOverwrite(KvFormat.COMPACTED);
+        BinaryValue stored = value(GROUPED, 1, "stored", 100, "keep");
+        BinaryValue older = value(GROUPED, 1, "older", 99, "new");
+        BinaryValue missing = value(GROUPED, 1, "missing", null, "new");
+        for (int[] targets : new int[][] {null, {0, 1, 2, 3}}) {
+            RowMerger full = merger.configureTargetColumns(targets, (short) 1, GROUPED);
+            assertThat(full).isSameAs(merger);
+            assertThat(full.merge(stored, older)).isEqualTo(older);
+            assertThat(full.merge(stored, missing)).isEqualTo(missing);
+            assertThat(full.merge(null, missing)).isEqualTo(missing);
+            assertThat(full.delete(stored)).isNull();
+        }
+
+        RowMerger group = merger.configureTargetColumns(new int[] {0, 1, 2}, (short) 1, GROUPED);
+        assertThat(group.merge(stored, older)).isEqualTo(value(GROUPED, 1, "older", 99, "keep"));
+        assertThat(group.merge(stored, missing))
+                .isEqualTo(value(GROUPED, 1, "missing", null, "keep"));
+        assertThat(group.delete(stored)).isEqualTo(value(GROUPED, 1, null, null, "keep"));
+
+        RowMerger name = merger.configureTargetColumns(new int[] {0, 1}, (short) 1, GROUPED);
+        assertThat(name.merge(stored, older)).isEqualTo(value(GROUPED, 1, "older", 100, "keep"));
+        assertThat(name.merge(stored, missing))
+                .isEqualTo(value(GROUPED, 1, "missing", 100, "keep"));
+        assertThat(name.delete(stored)).isEqualTo(value(GROUPED, 1, null, 100, "keep"));
+    }
+
+    @Test
+    void testFirstWriteWithSkippedGroup() {
+        Schema schema = GROUPED;
+        DefaultRowMerger merger = new DefaultRowMerger(KvFormat.COMPACTED, DeleteBehavior.ALLOW);
+        RowMerger full = merger.configureTargetColumns(null, (short) 1, schema);
+        BinaryValue incoming = value(schema, 1, "ignored", null, "accepted");
+        assertThat(full.merge(null, incoming)).isEqualTo(value(schema, 1, null, null, "accepted"));
+        // A missing sequence in a short row compares like NULL.
+        BinaryValue shortRow = createBinaryValue(1, "stored");
+        assertThat(full.merge(shortRow, incoming))
+                .isEqualTo(value(schema, 1, "stored", null, "accepted"));
+        assertThat(full.merge(shortRow, value(schema, 1, "new", 1, "a")))
+                .isEqualTo(value(schema, 1, "new", 1, "a"));
+
+        RowMerger keys = merger.configureTargetColumns(new int[] {0}, (short) 1, schema);
+        assertThat(keys.merge(null, incoming)).isEqualTo(value(schema, 1, null, null, null));
+    }
+
+    @Test
+    void testRejectSplitSequenceGroup() {
+        DefaultRowMerger merger = new DefaultRowMerger(KvFormat.COMPACTED, DeleteBehavior.ALLOW);
+        for (int target : new int[] {1, 2}) {
+            assertThatThrownBy(
+                            () ->
+                                    merger.configureTargetColumns(
+                                            new int[] {0, target}, (short) 1, GROUPED))
+                    .isInstanceOf(InvalidTargetColumnException.class);
+        }
+    }
+
+    @Test
+    void testCompositeSequenceInDeclarationOrder() {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .column("minor", DataTypes.INT())
+                        .column("major", DataTypes.INT())
+                        .primaryKey("id")
+                        .sequenceGroup(asList("major", "minor"), singletonList("v"))
                         .build();
         RowMerger merger =
                 new DefaultRowMerger(KvFormat.COMPACTED, DeleteBehavior.ALLOW)
                         .configureTargetColumns(null, (short) 1, schema);
+        BinaryValue stored = value(schema, 1, 2, 100, 5);
+        BinaryValue higher = value(schema, 1, 3, 1, 6);
+        BinaryValue tie = value(schema, 1, 3, 100, 5);
+        assertThat(merger.merge(stored, higher)).isEqualTo(higher);
+        assertThat(merger.merge(higher, stored)).isEqualTo(higher);
+        assertThat(merger.merge(stored, tie)).isEqualTo(tie);
+        assertThat(merger.merge(stored, value(schema, 1, 3, 99, 5))).isSameAs(stored);
 
-        BinaryValue stored =
-                new BinaryValue(
-                        (short) 1,
-                        compactedRow(schema.getRowType(), new Object[] {1, "PAID", 100}));
-
-        // the incoming row is stale, so the write is a no-op and the stored value is returned as is
-        assertThat(
-                        merger.merge(
-                                stored,
-                                new BinaryValue(
-                                        (short) 1,
-                                        compactedRow(
-                                                schema.getRowType(),
-                                                new Object[] {1, "CREATED", 99}))))
-                .isSameAs(stored);
-
-        // a row without any sequence contributes nothing as well
-        assertThat(
-                        merger.merge(
-                                stored,
-                                new BinaryValue(
-                                        (short) 1,
-                                        compactedRow(
-                                                schema.getRowType(),
-                                                new Object[] {1, "CREATED", null}))))
-                .isSameAs(stored);
+        BinaryValue missingMajor = value(schema, 1, 3, 999, null);
+        BinaryValue lowerMinor = value(schema, 1, 2, 100, null);
+        assertThat(merger.merge(stored, missingMajor)).isSameAs(stored);
+        assertThat(merger.merge(missingMajor, stored)).isEqualTo(stored);
+        assertThat(merger.merge(lowerMinor, missingMajor)).isEqualTo(missingMajor);
+        assertThat(merger.merge(missingMajor, lowerMinor)).isEqualTo(missingMajor);
+        assertThat(merger.merge(null, value(schema, 1, 4, null, null))).isNull();
     }
 
     @Test
-    void testSequenceGroupRowMergerReadsAShorterStoredRow() {
+    void testSupportedSequenceColumnTypesOrderTheirGroup() {
+        Object[][] cases = {
+            {DataTypes.BOOLEAN(), true, false},
+            {DataTypes.TINYINT(), (byte) 1, (byte) -1},
+            {DataTypes.SMALLINT(), (short) 256, (short) 255},
+            {DataTypes.INT(), 101, 100},
+            {DataTypes.BIGINT(), 101L, 100L},
+            {DataTypes.FLOAT(), 0.0f, -0.0f},
+            {DataTypes.DOUBLE(), Double.NaN, Double.POSITIVE_INFINITY},
+            {
+                DataTypes.DECIMAL(38, 10),
+                Decimal.fromBigDecimal(new BigDecimal("12345678901234567890.0000000001"), 38, 10),
+                Decimal.fromBigDecimal(new BigDecimal("12345678901234567890.0000000000"), 38, 10)
+            },
+            {DataTypes.CHAR(4), "abce", "abcd"},
+            {DataTypes.STRING(), "abc", "ab"},
+            {DataTypes.BINARY(1), new byte[] {(byte) 0x80}, new byte[] {0x7f}},
+            {DataTypes.BYTES(), new byte[] {(byte) 0x80}, new byte[] {0x7f}},
+            {DataTypes.DATE(), 1, -1},
+            {DataTypes.TIME(), 101, 100},
+            {DataTypes.TIMESTAMP(3), TimestampNtz.fromMillis(101), TimestampNtz.fromMillis(100)},
+            {
+                DataTypes.TIMESTAMP(9),
+                TimestampNtz.fromMillis(100, 1),
+                TimestampNtz.fromMillis(100, 0)
+            },
+            {
+                DataTypes.TIMESTAMP_LTZ(9),
+                TimestampLtz.fromEpochMillis(100, 1),
+                TimestampLtz.fromEpochMillis(100, 0)
+            }
+        };
+        for (Object[] values : cases) {
+            for (KvFormat format : KvFormat.values()) {
+                assertSequenceOrder(format, (DataType) values[0], values[1], values[2]);
+            }
+        }
+    }
+
+    private static void assertSequenceOrder(
+            KvFormat format, DataType sequenceType, Object newer, Object older) {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("k", DataTypes.INT())
+                        .column("a", DataTypes.STRING())
+                        .column("g", sequenceType)
+                        .sequenceGroup("g", "a")
+                        .primaryKey("k")
+                        .build();
         RowMerger merger =
-                new DefaultRowMerger(KvFormat.COMPACTED, DeleteBehavior.ALLOW)
-                        .configureTargetColumns(null, (short) 1, SEQUENCE_GROUP_SCHEMA);
-
-        // the stored row was written before 'ts' and 'note' were added, so it carries fewer fields
-        // and its absent sequence orders before everything
-        BinaryValue shortRow =
-                new BinaryValue(
-                        (short) 1, compactedRow(SCHEMA.getRowType(), new Object[] {1, "stored"}));
-        BinaryValue incoming = sequenceGroupValue("incoming", 1, "n1");
-        assertThat(merger.merge(shortRow, incoming)).isSameAs(incoming);
-
-        // without any sequence the incoming group is dropped, and the missing fields of the stored
-        // row are read as null
-        BinaryValue withoutSequence = sequenceGroupValue("dropped", null, "n2");
-        assertThat(merger.merge(shortRow, withoutSequence))
-                .isEqualTo(sequenceGroupValue("stored", null, "n2"));
+                new DefaultRowMerger(format, DeleteBehavior.ALLOW)
+                        .configureTargetColumns(null, (short) 1, schema);
+        BinaryValue low = sequenceRow(format, schema, "old", older);
+        BinaryValue high = sequenceRow(format, schema, "new", newer);
+        assertThat(merger.merge(low, high)).as("%s %s", format, sequenceType).isEqualTo(high);
+        assertThat(merger.merge(high, low)).as("%s %s", format, sequenceType).isEqualTo(high);
     }
 
-    @Test
-    void testSequenceGroupRowMergerOnPartialColumns() {
-        DefaultRowMerger merger = new DefaultRowMerger(KvFormat.COMPACTED, DeleteBehavior.ALLOW);
-        // only 'name' and its sequence column are written, leaving 'note' out
-        RowMerger partialMerger =
-                merger.configureTargetColumns(
-                        new int[] {0, 1, 2}, (short) 1, SEQUENCE_GROUP_SCHEMA);
-
-        // the partial path applies the same first-write arbitration as the full-row path
-        assertThat(partialMerger.merge(null, sequenceGroupValue("skipped", null, null)))
-                .isEqualTo(sequenceGroupValue(null, null, null));
-
-        BinaryValue stored = sequenceGroupValue("stored", 100, "kept");
-        // the group advances, so the written columns take the incoming values and 'note' is kept
-        assertThat(partialMerger.merge(stored, sequenceGroupValue("newer", 101, null)))
-                .isEqualTo(sequenceGroupValue("newer", 101, "kept"));
-        // the group falls behind, so the write is a no-op and the stored value is returned as is
-        assertThat(partialMerger.merge(stored, sequenceGroupValue("stale", 99, null)))
-                .isSameAs(stored);
-    }
-
-    @Test
-    void testBlindOverwriteRestoresAnAlreadyDecidedValue() {
-        // recovering by undo writes back the value stored at the checkpoint, which is older than
-        // what is in the store, so arbitrating it would discard the very row being recovered
-        BinaryValue checkpointed = sequenceGroupValue("checkpointed", 100, "n1");
-        BinaryValue newer = sequenceGroupValue("newer", 200, "n2");
-
-        DefaultRowMerger blind = DefaultRowMerger.forBlindOverwrite(KvFormat.COMPACTED);
-        assertThat(blind.configureTargetColumns(null, (short) 1, SEQUENCE_GROUP_SCHEMA))
-                // staying a DefaultRowMerger also keeps the fast path KvTablet takes for a write
-                // that may skip reading the stored row
-                .isSameAs(blind);
-        assertThat(blind.merge(newer, checkpointed)).isSameAs(checkpointed);
-
-        RowMerger blindPartial =
-                DefaultRowMerger.forBlindOverwrite(KvFormat.COMPACTED)
-                        .configureTargetColumns(
-                                new int[] {0, 1, 2}, (short) 1, SEQUENCE_GROUP_SCHEMA);
-        assertThat(blindPartial.merge(newer, checkpointed))
-                .isEqualTo(sequenceGroupValue("checkpointed", 100, "n2"));
-    }
-
-    @Test
-    void testArbitratingMergerReplacesThePlainOne() {
-        DefaultRowMerger merger = new DefaultRowMerger(KvFormat.COMPACTED, DeleteBehavior.ALLOW);
-
-        // KvTablet skips reading the stored row while the merger is a DefaultRowMerger, which would
-        // leave every group unarbitrated, so a schema with sequence groups must replace it
-        assertThat(merger.configureTargetColumns(null, (short) 1, SEQUENCE_GROUP_SCHEMA))
-                .isNotInstanceOf(DefaultRowMerger.class);
-        // a schema without sequence groups keeps the plain merger and so keeps the fast path
-        assertThat(merger.configureTargetColumns(null, (short) 2, SCHEMA)).isSameAs(merger);
-        // the merger is rebuilt on a schema change and reused within one schema
-        RowMerger arbitrating =
-                merger.configureTargetColumns(null, (short) 3, SEQUENCE_GROUP_SCHEMA);
-        assertThat(merger.configureTargetColumns(null, (short) 3, SEQUENCE_GROUP_SCHEMA))
-                .isSameAs(arbitrating);
-
-        assertThatThrownBy(
-                        () ->
-                                arbitrating.configureTargetColumns(
-                                        null, (short) 3, SEQUENCE_GROUP_SCHEMA))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("does not support reconfigure");
+    private static BinaryValue sequenceRow(
+            KvFormat format, Schema schema, String payload, Object sequence) {
+        Object[] fields = {1, payload, sequence};
+        return format == KvFormat.COMPACTED
+                ? value(schema, fields)
+                : new BinaryValue((short) 1, indexedRow(schema.getRowType(), fields));
     }
 }

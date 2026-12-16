@@ -27,6 +27,7 @@ import org.apache.fluss.exception.InvalidServerTypeException;
 import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.exception.RetriableAuthenticationException;
 import org.apache.fluss.exception.UnsupportedVersionException;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.rpc.messages.AlterTableRequest;
 import org.apache.fluss.rpc.messages.ApiMessage;
 import org.apache.fluss.rpc.messages.ApiVersionsRequest;
@@ -84,10 +85,10 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 
+import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.getCreateTableSchema;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasHistoricalProduce;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasHistoricalPut;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasKvMutationType;
-import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasSecondaryIndexes;
 import static org.apache.fluss.utils.IOUtils.closeQuietly;
 
 /** Connection to a Netty server used by the {@link NettyClient}. */
@@ -459,16 +460,34 @@ final class ServerConnection {
     @VisibleForTesting
     void validateVersionCompatibility(ApiKeys apiKey, short version, ApiMessage rawRequest) {
         if (apiKey == ApiKeys.CREATE_TABLE
-                && version < ApiKeys.CREATE_TABLE_INDEXES_MIN_VERSION
-                && hasSecondaryIndexes((CreateTableRequest) rawRequest)) {
-            throw new UnsupportedVersionException(
-                    "Creating tables with secondary indexes requires CREATE_TABLE version "
-                            + ApiKeys.CREATE_TABLE_INDEXES_MIN_VERSION
-                            + " or newer, but server "
-                            + node
-                            + " negotiated version "
-                            + version
-                            + '.');
+                && version < ApiKeys.CREATE_TABLE.highestSupportedVersion) {
+            // Older coordinators silently discard unknown fields in the schema JSON.
+            Schema schema = getCreateTableSchema((CreateTableRequest) rawRequest);
+            if (schema == null) {
+                return;
+            }
+            if (version < ApiKeys.CREATE_TABLE_INDEXES_MIN_VERSION
+                    && !schema.getIndexes().isEmpty()) {
+                throw new UnsupportedVersionException(
+                        "Creating tables with secondary indexes requires CREATE_TABLE version "
+                                + ApiKeys.CREATE_TABLE_INDEXES_MIN_VERSION
+                                + " or newer, but server "
+                                + node
+                                + " negotiated version "
+                                + version
+                                + '.');
+            }
+            if (version < ApiKeys.CREATE_TABLE_SEQUENCE_GROUPS_MIN_VERSION
+                    && !schema.getSequenceGroups().isEmpty()) {
+                throw new UnsupportedVersionException(
+                        "Sequence groups require CREATE_TABLE version "
+                                + ApiKeys.CREATE_TABLE_SEQUENCE_GROUPS_MIN_VERSION
+                                + " or newer, but server "
+                                + node
+                                + " negotiated version "
+                                + version
+                                + '.');
+            }
         }
 
         if ((apiKey == ApiKeys.FETCH_LOG

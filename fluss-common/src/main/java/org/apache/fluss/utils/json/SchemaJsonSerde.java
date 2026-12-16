@@ -30,6 +30,8 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
 
+import static org.apache.fluss.utils.Preconditions.checkArgument;
+
 /** Json serializer and deserializer for {@link Schema}. */
 @Internal
 public class SchemaJsonSerde implements JsonSerializer<Schema>, JsonDeserializer<Schema> {
@@ -40,8 +42,8 @@ public class SchemaJsonSerde implements JsonSerializer<Schema>, JsonDeserializer
     private static final String PRIMARY_KEY_NAME = "primary_key";
     private static final String AUTO_INCREMENT_COLUMN_NAME = "auto_increment_column";
     private static final String SEQUENCE_GROUPS_NAME = "sequence_groups";
-    private static final String SEQUENCE_COLUMNS_NAME = "sequence_columns";
-    private static final String PROTECTED_COLUMNS_NAME = "protected_columns";
+    private static final String SEQUENCE_COLUMN_NAMES = "sequence_column_names";
+    private static final String PROTECTED_COLUMN_NAMES = "protected_column_names";
     private static final String VERSION_KEY = "version";
     private static final String HIGHEST_FIELD_ID = "highest_field_id";
     private static final String INDEXES = "indexes";
@@ -108,13 +110,13 @@ public class SchemaJsonSerde implements JsonSerializer<Schema>, JsonDeserializer
             generator.writeArrayFieldStart(SEQUENCE_GROUPS_NAME);
             for (Schema.SequenceGroup group : sequenceGroups) {
                 generator.writeStartObject();
-                generator.writeArrayFieldStart(SEQUENCE_COLUMNS_NAME);
-                for (String column : group.getSequenceColumns()) {
+                generator.writeArrayFieldStart(SEQUENCE_COLUMN_NAMES);
+                for (String column : group.getSequenceColumnNames()) {
                     generator.writeString(column);
                 }
                 generator.writeEndArray();
-                generator.writeArrayFieldStart(PROTECTED_COLUMNS_NAME);
-                for (String column : group.getProtectedColumns()) {
+                generator.writeArrayFieldStart(PROTECTED_COLUMN_NAMES);
+                for (String column : group.getProtectedColumnNames()) {
                     generator.writeString(column);
                 }
                 generator.writeEndArray();
@@ -155,10 +157,16 @@ public class SchemaJsonSerde implements JsonSerializer<Schema>, JsonDeserializer
         }
 
         if (node.has(SEQUENCE_GROUPS_NAME)) {
-            for (JsonNode groupJson : node.get(SEQUENCE_GROUPS_NAME)) {
-                List<String> sequenceColumns = readStringArray(groupJson, SEQUENCE_COLUMNS_NAME);
-                List<String> protectedColumns = readStringArray(groupJson, PROTECTED_COLUMNS_NAME);
-                builder.sequenceGroup(sequenceColumns, protectedColumns);
+            JsonNode groups = node.get(SEQUENCE_GROUPS_NAME);
+            checkArgument(groups.isArray(), "'%s' must be an array.", SEQUENCE_GROUPS_NAME);
+            for (JsonNode group : groups) {
+                checkArgument(
+                        group.isObject(),
+                        "Each element of '%s' must be an object.",
+                        SEQUENCE_GROUPS_NAME);
+                builder.sequenceGroup(
+                        readColumnNames(group, SEQUENCE_COLUMN_NAMES),
+                        readColumnNames(group, PROTECTED_COLUMN_NAMES));
             }
         }
 
@@ -183,11 +191,17 @@ public class SchemaJsonSerde implements JsonSerializer<Schema>, JsonDeserializer
         return builder.build();
     }
 
-    private static List<String> readStringArray(JsonNode parent, String field) {
-        List<String> values = new ArrayList<>();
-        for (JsonNode element : parent.get(field)) {
-            values.add(element.asText());
+    private static List<String> readColumnNames(JsonNode group, String field) {
+        JsonNode array = group.get(field);
+        checkArgument(
+                array != null && array.isArray(),
+                "Each sequence group must contain an array named '%s'.",
+                field);
+        List<String> names = new ArrayList<>(array.size());
+        for (JsonNode column : array) {
+            checkArgument(column.isTextual(), "Each element of '%s' must be a string.", field);
+            names.add(column.asText());
         }
-        return values;
+        return names;
     }
 }

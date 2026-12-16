@@ -28,6 +28,7 @@ import org.apache.fluss.types.MapType;
 import org.apache.fluss.types.ReassignFieldId;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.EncodingUtils;
+import org.apache.fluss.utils.InternalRowUtils;
 import org.apache.fluss.utils.StringUtils;
 import org.apache.fluss.utils.json.JsonSerdeUtils;
 import org.apache.fluss.utils.json.SchemaJsonSerde;
@@ -38,9 +39,10 @@ import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -100,7 +102,10 @@ public final class Schema implements Serializable {
                         ? Collections.emptyList()
                         : Collections.unmodifiableList(new ArrayList<>(indexes));
         this.autoIncrementColumnNames = autoIncrementColumnNames;
-        this.sequenceGroups = Collections.unmodifiableList(new ArrayList<>(sequenceGroups));
+        this.sequenceGroups =
+                sequenceGroups.isEmpty()
+                        ? Collections.emptyList()
+                        : Collections.unmodifiableList(new ArrayList<>(sequenceGroups));
         // pre-create the row type as it is the most frequently used part of the schema
         this.rowType =
                 new RowType(
@@ -114,14 +119,7 @@ public final class Schema implements Serializable {
                                 .collect(Collectors.toList()));
         this.highestFieldId = highestFieldId;
 
-        // enforce every schema-level sequence group invariant here so that a built Schema is
-        // always consistent; merge-engine and log-table rejections still run at table creation
-        validateSequenceGroups(
-                this.rowType,
-                this.primaryKey,
-                this.autoIncrementColumnNames,
-                this.columns,
-                this.sequenceGroups);
+        validateSequenceGroups();
     }
 
     public List<Column> getColumns() {
@@ -189,15 +187,14 @@ public final class Schema implements Serializable {
                 .flatMap(Column::getAggFunction);
     }
 
-    /** Returns true if at least one column of this schema is protected by a sequence group. */
-    public boolean hasSequenceGroup() {
-        return !sequenceGroups.isEmpty();
-    }
-
     /**
      * Gets the sequence groups declared on this schema, empty when it declares none. Each group
      * relates an ordered list of sequence columns to the columns they protect.
+     *
+     * @return the declared sequence groups in declaration order, or an empty list
+     * @since 1.1
      */
+    @PublicEvolving
     public List<SequenceGroup> getSequenceGroups() {
         return sequenceGroups;
     }
@@ -294,8 +291,7 @@ public final class Schema implements Serializable {
                 + ", autoIncrementColumnNames="
                 + autoIncrementColumnNames
                 + (indexes.isEmpty() ? "" : ", indexes=" + indexes)
-                + ", sequenceGroups="
-                + sequenceGroups
+                + (sequenceGroups.isEmpty() ? "" : ", sequenceGroups=" + sequenceGroups)
                 + ", highestFieldId="
                 + highestFieldId
                 + '}';
@@ -324,9 +320,9 @@ public final class Schema implements Serializable {
                 columns,
                 primaryKey,
                 autoIncrementColumnNames,
+                highestFieldId,
                 indexes,
-                sequenceGroups,
-                highestFieldId);
+                sequenceGroups);
     }
 
     // --------------------------------------------------------------------------------------------
@@ -576,6 +572,22 @@ public final class Schema implements Serializable {
         }
 
         /**
+         * Declares a group ordered by one sequence column.
+         *
+         * @param sequenceColumn the column ordering the group
+         * @param protectedColumns the columns held under that order
+         * @return this builder
+         * @since 1.1
+         */
+        @PublicEvolving
+        public Builder sequenceGroup(String sequenceColumn, String... protectedColumns) {
+            checkNotNull(sequenceColumn, "Sequence column must not be null.");
+            checkNotNull(protectedColumns, "Protected columns must not be null.");
+            return sequenceGroup(
+                    Collections.singletonList(sequenceColumn), Arrays.asList(protectedColumns));
+        }
+
+        /**
          * Declares a sequence group, relating an ordered list of sequence columns to the columns
          * they protect. A protected column then only takes an incoming value when the sequence
          * columns are not older than the stored ones, and every group is arbitrated on its own.
@@ -585,12 +597,11 @@ public final class Schema implements Serializable {
          *
          * @param sequenceColumns the columns ordering the group, in comparison order
          * @param protectedColumns the columns held under that order
+         * @return this builder
+         * @since 1.1
          */
+        @PublicEvolving
         public Builder sequenceGroup(List<String> sequenceColumns, List<String> protectedColumns) {
-            checkNotNull(sequenceColumns, "Sequence columns must not be null.");
-            checkNotNull(protectedColumns, "Protected columns must not be null.");
-            checkArgument(!sequenceColumns.isEmpty(), "Sequence columns must not be empty.");
-            checkArgument(!protectedColumns.isEmpty(), "Protected columns must not be empty.");
             sequenceGroups.add(new SequenceGroup(sequenceColumns, protectedColumns));
             return this;
         }
@@ -768,31 +779,47 @@ public final class Schema implements Serializable {
     /**
      * A sequence group, relating an ordered list of sequence columns to the columns they protect.
      *
-     * <p>The order of the sequence columns is semantically significant because it defines the
-     * composite comparison key. The protected columns have set semantics, although the declaration
-     * order is preserved for deterministic serialization.
+     * <p>{@code sequenceColumnNames} defines the composite comparison key in declaration order.
+     * Both {@code sequenceColumnNames} and {@code protectedColumnNames} preserve declaration order,
+     * which matters for equality and hashing.
      *
-     * @since 0.7
+     * @since 1.1
      */
-    @PublicStable
+    @PublicEvolving
     public static final class SequenceGroup implements Serializable {
         private static final long serialVersionUID = 1L;
-        private final List<String> sequenceColumns;
-        private final List<String> protectedColumns;
+        private final List<String> sequenceColumnNames;
+        private final List<String> protectedColumnNames;
 
+        /** Creates a group ordered by the given sequence columns. */
         public SequenceGroup(List<String> sequenceColumns, List<String> protectedColumns) {
-            this.sequenceColumns = Collections.unmodifiableList(new ArrayList<>(sequenceColumns));
-            this.protectedColumns = Collections.unmodifiableList(new ArrayList<>(protectedColumns));
+            checkNotNull(sequenceColumns, "Sequence columns must not be null.");
+            checkNotNull(protectedColumns, "Protected columns must not be null.");
+            checkArgument(!sequenceColumns.isEmpty(), "Sequence columns must not be empty.");
+            checkArgument(!protectedColumns.isEmpty(), "Protected columns must not be empty.");
+            Set<String> assignedColumns = new HashSet<>();
+            for (String name : sequenceColumns) {
+                checkNotNull(name, "A sequence column name must not be null.");
+                checkUniqueAssignment(assignedColumns, name);
+            }
+            for (String name : protectedColumns) {
+                checkNotNull(name, "A protected column name must not be null.");
+                checkUniqueAssignment(assignedColumns, name);
+            }
+            this.sequenceColumnNames =
+                    Collections.unmodifiableList(new ArrayList<>(sequenceColumns));
+            this.protectedColumnNames =
+                    Collections.unmodifiableList(new ArrayList<>(protectedColumns));
         }
 
         /** The columns defining the comparison key, in comparison order. */
-        public List<String> getSequenceColumns() {
-            return sequenceColumns;
+        public List<String> getSequenceColumnNames() {
+            return sequenceColumnNames;
         }
 
         /** The columns held under this order. */
-        public List<String> getProtectedColumns() {
-            return protectedColumns;
+        public List<String> getProtectedColumnNames() {
+            return protectedColumnNames;
         }
 
         @Override
@@ -804,22 +831,22 @@ public final class Schema implements Serializable {
                 return false;
             }
             SequenceGroup that = (SequenceGroup) o;
-            return Objects.equals(sequenceColumns, that.sequenceColumns)
-                    && Objects.equals(protectedColumns, that.protectedColumns);
+            return Objects.equals(sequenceColumnNames, that.sequenceColumnNames)
+                    && Objects.equals(protectedColumnNames, that.protectedColumnNames);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(sequenceColumns, protectedColumns);
+            return Objects.hash(sequenceColumnNames, protectedColumnNames);
         }
 
         @Override
         public String toString() {
             return "SequenceGroup{"
-                    + "sequenceColumns="
-                    + sequenceColumns
-                    + ", protectedColumns="
-                    + protectedColumns
+                    + "sequenceColumnNames="
+                    + sequenceColumnNames
+                    + ", protectedColumnNames="
+                    + protectedColumnNames
                     + '}';
         }
     }
@@ -1224,167 +1251,70 @@ public final class Schema implements Serializable {
 
     /**
      * Rejects a sequence group configuration that would leave the schema in an inconsistent state.
-     * Everything checked here can be decided from the schema alone; merge-engine and log-table
-     * rejections are left to {@code TableDescriptorValidation} at table creation.
+     * Only merge-engine compatibility is left to {@code TableDescriptorValidation} at table
+     * creation.
      */
-    private static void validateSequenceGroups(
-            RowType rowType,
-            @Nullable PrimaryKey primaryKey,
-            List<String> autoIncrementColumnNames,
-            List<Column> columns,
-            List<SequenceGroup> sequenceGroups) {
+    private void validateSequenceGroups() {
         if (sequenceGroups.isEmpty()) {
             return;
         }
+        checkArgument(
+                primaryKey != null, "Sequence groups can only be declared on a primary-key table.");
 
+        Map<String, Column> columnsByName = new HashMap<>();
+        for (Column column : columns) {
+            columnsByName.put(column.getName(), column);
+        }
+        Set<String> primaryKeySet = new HashSet<>(primaryKey.getColumnNames());
+
+        Set<String> assignedColumns = new HashSet<>();
         for (SequenceGroup group : sequenceGroups) {
-            if (group.getSequenceColumns().isEmpty()) {
-                throw new IllegalArgumentException(
-                        "The sequence columns of a sequence group must not be empty.");
+            boolean canSkipOnFirstWrite = true;
+            for (String sequenceColumn : group.getSequenceColumnNames()) {
+                Column column =
+                        validateSequenceGroupColumn(sequenceColumn, columnsByName, primaryKeySet);
+                DataType columnType = column.getDataType();
+                checkArgument(
+                        InternalRowUtils.isComparable(columnType.getTypeRoot()),
+                        "The sequence column '%s' must be a comparable type, but got %s.",
+                        sequenceColumn,
+                        columnType);
+                checkUniqueAssignment(assignedColumns, sequenceColumn);
+                canSkipOnFirstWrite &= columnType.isNullable();
             }
-            if (group.getProtectedColumns().isEmpty()) {
-                throw new IllegalArgumentException(
-                        "The protected columns of a sequence group must not be empty.");
-            }
-        }
-
-        List<String> primaryKeyNames =
-                primaryKey == null ? Collections.emptyList() : primaryKey.getColumnNames();
-        EnumSet<DataTypeRoot> supportedTypes =
-                EnumSet.of(
-                        DataTypeRoot.INTEGER,
-                        DataTypeRoot.BIGINT,
-                        DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE,
-                        DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE);
-
-        // collect the columns declared as sequence and as protected across every group, so that we
-        // can reject a column belonging to more than one group or crossing the two roles
-        Set<String> allSequenceColumns = new HashSet<>();
-        Set<String> allProtectedColumns = new HashSet<>();
-
-        for (SequenceGroup group : sequenceGroups) {
-            List<String> sequenceColumns = group.getSequenceColumns();
-            List<String> protectedColumns = group.getProtectedColumns();
-
-            rejectDuplicateWithinGroup(sequenceColumns, "sequence");
-            rejectDuplicateWithinGroup(protectedColumns, "protected");
-
-            for (String sequenceColumn : sequenceColumns) {
-                int columnIndex = rowType.getFieldIndex(sequenceColumn);
-                if (columnIndex < 0) {
-                    throw new IllegalArgumentException(
-                            String.format(
-                                    "The sequence column '%s' doesn't exist in schema.",
-                                    sequenceColumn));
-                }
-                if (primaryKeyNames.contains(sequenceColumn)) {
-                    throw new IllegalArgumentException(
-                            String.format(
-                                    "The sequence column '%s' must not be a primary key column.",
-                                    sequenceColumn));
-                }
-                // the group it orders decides when it advances, so an aggregate function on it
-                // would let a stale row move the sequence backwards
-                if (aggFunctionOf(columns, sequenceColumn).isPresent()) {
-                    throw new IllegalArgumentException(
-                            String.format(
-                                    "The sequence column '%s' orders a sequence group, "
-                                            + "so it must not have an aggregate function.",
-                                    sequenceColumn));
-                }
-                DataType columnType = rowType.getTypeAt(columnIndex);
-                if (!supportedTypes.contains(columnType.getTypeRoot())) {
-                    throw new IllegalArgumentException(
-                            String.format(
-                                    "The sequence column '%s' must be one type of "
-                                            + "[INT, BIGINT, TIMESTAMP, TIMESTAMP_LTZ], but got %s.",
-                                    sequenceColumn, columnType));
-                }
-                // a sequence column names the order of one group only. This also rejects two
-                // groups sharing all their sequence columns, which are the same group twice.
-                if (!allSequenceColumns.add(sequenceColumn)) {
-                    throw new IllegalArgumentException(
-                            String.format(
-                                    "The sequence column '%s' must not be shared by more than one sequence group.",
-                                    sequenceColumn));
-                }
-            }
-
-            for (String protectedColumn : protectedColumns) {
-                int columnIndex = rowType.getFieldIndex(protectedColumn);
-                if (columnIndex < 0) {
-                    throw new IllegalArgumentException(
-                            String.format(
-                                    "The protected column '%s' doesn't exist in schema.",
-                                    protectedColumn));
-                }
-                // a primary key column holds the same value in both rows being merged, so it can
-                // neither be held back by a group nor order one
-                if (primaryKeyNames.contains(protectedColumn)) {
-                    throw new IllegalArgumentException(
-                            String.format(
-                                    "The primary key column '%s' must not be put in a sequence group.",
-                                    protectedColumn));
-                }
-                if (!allProtectedColumns.add(protectedColumn)) {
-                    throw new IllegalArgumentException(
-                            String.format(
-                                    "The column '%s' must not be protected by more than one sequence group.",
-                                    protectedColumn));
-                }
-            }
-        }
-
-        // a sequence column reports the order of its own group, so it cannot also be held back by
-        // another one; a client may not write an auto increment column, so a group containing one
-        // could never be updated.
-        for (String sequenceColumn : allSequenceColumns) {
-            if (allProtectedColumns.contains(sequenceColumn)) {
-                throw new IllegalArgumentException(
-                        String.format(
-                                "The sequence column '%s' orders a sequence group, "
-                                        + "so it must not be put into another one.",
-                                sequenceColumn));
-            }
-            if (autoIncrementColumnNames.contains(sequenceColumn)) {
-                throw new IllegalArgumentException(
-                        String.format(
-                                "The auto increment column '%s' must not order a sequence group.",
-                                sequenceColumn));
-            }
-        }
-        for (String groupField : allProtectedColumns) {
-            if (autoIncrementColumnNames.contains(groupField)) {
-                throw new IllegalArgumentException(
-                        String.format(
-                                "The auto increment column '%s' must not be put in a sequence group.",
-                                groupField));
+            for (String protectedColumn : group.getProtectedColumnNames()) {
+                Column column =
+                        validateSequenceGroupColumn(protectedColumn, columnsByName, primaryKeySet);
+                checkUniqueAssignment(assignedColumns, protectedColumn);
+                checkArgument(
+                        !canSkipOnFirstWrite || column.getDataType().isNullable(),
+                        "Protected column '%s' must be nullable because all sequence columns of group %s are nullable.",
+                        protectedColumn,
+                        group.getSequenceColumnNames());
             }
         }
     }
 
-    private static Optional<AggFunction> aggFunctionOf(List<Column> columns, String name) {
-        return columns.stream()
-                .filter(column -> column.getName().equals(name))
-                .findFirst()
-                .flatMap(Column::getAggFunction);
+    private Column validateSequenceGroupColumn(
+            String name, Map<String, Column> columnsByName, Set<String> primaryKeySet) {
+        Column column = columnsByName.get(name);
+        checkArgument(column != null, "Sequence group column '%s' doesn't exist in schema.", name);
+        checkArgument(
+                !primaryKeySet.contains(name),
+                "The primary key column '%s' must not be put in a sequence group.",
+                name);
+        checkArgument(
+                !autoIncrementColumnNames.contains(name),
+                "The auto increment column '%s' must not be put in a sequence group.",
+                name);
+        return column;
     }
 
-    /**
-     * Rejects a column named more than once in the same list, since a repeated name always signals
-     * a typo: naming a column twice as a sequence column would degenerate the comparison key, and
-     * naming it twice as a protected column adds nothing.
-     */
-    private static void rejectDuplicateWithinGroup(List<String> names, String role) {
-        Set<String> seen = new HashSet<>();
-        for (String name : names) {
-            if (!seen.add(name)) {
-                throw new IllegalArgumentException(
-                        String.format(
-                                "The %s column '%s' is declared more than once in the same sequence group.",
-                                role, name));
-            }
-        }
+    private static void checkUniqueAssignment(Set<String> assignedColumns, String name) {
+        checkArgument(
+                assignedColumns.add(name),
+                "Column '%s' is assigned more than once in sequence groups.",
+                name);
     }
 
     public static RowType getKeyRowType(Schema schema, int[] keyIndexes) {

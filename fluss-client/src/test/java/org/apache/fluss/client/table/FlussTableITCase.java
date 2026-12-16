@@ -30,6 +30,7 @@ import org.apache.fluss.client.table.writer.AppendWriter;
 import org.apache.fluss.client.table.writer.DeleteResult;
 import org.apache.fluss.client.table.writer.RetractResult;
 import org.apache.fluss.client.table.writer.TableWriter;
+import org.apache.fluss.client.table.writer.Upsert;
 import org.apache.fluss.client.table.writer.UpsertResult;
 import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.ConfigOptions;
@@ -1137,6 +1138,94 @@ class FlussTableITCase extends ClientToServerITCaseBase {
         assertThat(lookupRow(lookuper, rowKey)).isNull();
 
         table.close();
+    }
+
+    @Test
+    void testSequenceGroupPartialUpdate() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("ts", DataTypes.BIGINT())
+                        .column("tie", DataTypes.INT())
+                        .column("a", DataTypes.INT())
+                        .column("b", DataTypes.INT())
+                        .column("other", DataTypes.INT())
+                        .primaryKey("id")
+                        .sequenceGroup(Arrays.asList("ts", "tie"), Arrays.asList("a", "b"))
+                        .build();
+        createTable(
+                data1TablePathPk,
+                TableDescriptor.builder().schema(schema).distributedBy(1).build(),
+                false);
+        try (Table table = conn.getTable(data1TablePathPk)) {
+            UpsertWriter grouped =
+                    table.newUpsert().partialUpdate("id", "ts", "tie", "a", "b").createWriter();
+            grouped.upsert(row(1, 100L, 2, 3, 4, null)).get();
+            UpsertWriter other = table.newUpsert().partialUpdate("id", "other").createWriter();
+            other.upsert(row(1, null, null, null, null, 5)).get();
+            assertThat(lookupRow(table.newLookup().createLookuper(), row(1)))
+                    .isEqualTo(
+                            compactedRow(schema.getRowType(), new Object[] {1, 100L, 2, 3, 4, 5}));
+
+            for (String[] columns :
+                    new String[][] {
+                        {"id", "ts", "tie"}, {"id", "ts", "a", "b"}, {"id", "ts", "tie", "a"}
+                    }) {
+                Upsert partial = table.newUpsert().partialUpdate(columns);
+                assertThatThrownBy(partial::createWriter)
+                        .as("target columns %s", Arrays.asList(columns))
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessageContaining("sequence group");
+            }
+        }
+    }
+
+    @Test
+    void testSequenceGroupWritesAfterAddColumn() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("ts", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .primaryKey("id")
+                        .sequenceGroup("ts", "v")
+                        .build();
+        createTable(
+                data1TablePathPk,
+                TableDescriptor.builder().schema(schema).distributedBy(1).build(),
+                false);
+        try (Table oldTable = conn.getTable(data1TablePathPk)) {
+            UpsertWriter full = oldTable.newUpsert().createWriter();
+            UpsertWriter partial =
+                    oldTable.newUpsert().partialUpdate("id", "ts", "v").createWriter();
+            TableChange addColumn =
+                    TableChange.addColumn(
+                            "extra", DataTypes.INT(), null, TableChange.ColumnPosition.last());
+            admin.alterTable(data1TablePathPk, Collections.singletonList(addColumn), false).get();
+
+            try (Table table = conn.getTable(data1TablePathPk)) {
+                RowType rowType = table.getTableInfo().getSchema().getRowType();
+                Lookuper lookup = table.newLookup().createLookuper();
+                table.newUpsert().createWriter().upsert(row(1, 100, 7, 42)).get();
+
+                // Both writes lose the sequence comparison, but only the full write targets extra.
+                partial.upsert(row(1, 90, 8)).get();
+                assertThatRow(lookupRow(lookup, row(1)))
+                        .withSchema(rowType)
+                        .isEqualTo(row(1, 100, 7, 42));
+                full.upsert(row(1, 90, 8)).get();
+                assertThatRow(lookupRow(lookup, row(1)))
+                        .withSchema(rowType)
+                        .isEqualTo(row(1, 100, 7, null));
+
+                partial.upsert(row(2, null, 8)).get();
+                assertThat(lookupRow(lookup, row(2))).isNull();
+                full.upsert(row(2, null, 8)).get();
+                assertThatRow(lookupRow(lookup, row(2)))
+                        .withSchema(rowType)
+                        .isEqualTo(row(2, null, null, null));
+            }
+        }
     }
 
     @Test

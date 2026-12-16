@@ -26,12 +26,15 @@ import org.apache.fluss.cluster.rebalance.ServerTag;
 import org.apache.fluss.config.AutoPartitionTimeUnit;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.InvalidAlterTableException;
 import org.apache.fluss.exception.InvalidPartitionException;
+import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.TableNotPartitionedException;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
@@ -83,6 +86,30 @@ import static org.assertj.core.api.Assertions.tuple;
 class FlussAdmin2ITCase extends ClientToServerITCaseBase {
 
     private final TestTableNames tableNames = new TestTableNames();
+
+    @Test
+    void testRejectRawSequenceGroupOptions() throws Exception {
+        String key = "fields.ts.sequence-group";
+        TablePath path = tableNames.tablePath("test_db", "raw_groups");
+        createTable(path, DATA1_TABLE_DESCRIPTOR_PK, false);
+        TableDescriptor raw =
+                TableDescriptor.builder(DATA1_TABLE_DESCRIPTOR_PK).customProperty(key, "v").build();
+        TablePath other = tableNames.tablePath("test_db", "raw_create");
+        assertThatThrownBy(() -> admin.createTable(other, raw, false).get())
+                .cause()
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining(key);
+        for (TableChange change :
+                Arrays.asList(TableChange.set(key, "v"), TableChange.reset(key))) {
+            assertThatThrownBy(
+                            () ->
+                                    admin.alterTable(path, Collections.singletonList(change), false)
+                                            .get())
+                    .cause()
+                    .isInstanceOf(InvalidAlterTableException.class)
+                    .hasMessageContaining(key);
+        }
+    }
 
     @Test
     void testListPartitionInfos() throws Exception {

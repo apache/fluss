@@ -20,6 +20,7 @@ package org.apache.fluss.flink.utils;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.flink.catalog.TestSchemaResolver;
 import org.apache.fluss.metadata.KvFormat;
+import org.apache.fluss.metadata.Schema.SequenceGroup;
 import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
@@ -50,9 +51,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import static org.apache.flink.table.api.DataTypes.INT;
 import static org.apache.flink.table.api.DataTypes.VARBINARY;
 import static org.apache.flink.table.api.DataTypes.VARCHAR;
 import static org.apache.fluss.flink.FlinkConnectorOptions.BUCKET_KEY;
@@ -250,7 +253,7 @@ public class FlinkConversionsTest {
         String expectFlussTableString =
                 "TableDescriptor{schema=Schema{columns=[order_id STRING NOT NULL, item ROW<`item_id` STRING, `item_price` STRING, `item_details` ROW<`category` STRING, `specifications` STRING>>, orig_ts TIMESTAMP(6)], "
                         + "primaryKey=CONSTRAINT PK_order_id PRIMARY KEY (order_id), "
-                        + "autoIncrementColumnNames=[], sequenceGroups=[], highestFieldId=7}, comment='test comment', partitionKeys=[], "
+                        + "autoIncrementColumnNames=[], highestFieldId=7}, comment='test comment', partitionKeys=[], "
                         + "tableDistribution={bucketKeys=[order_id] bucketCount=null}, "
                         + "properties={}, "
                         + "customProperties={"
@@ -429,111 +432,120 @@ public class FlinkConversionsTest {
         assertThat(flussTable.getCustomProperties()).containsExactlyEntriesOf(customProperties);
     }
 
-    /**
-     * Converts a primary key table declaring the given options, whose columns are {@code k}, {@code
-     * a}, {@code b}, {@code g1} and {@code g2}.
-     */
-    private static org.apache.fluss.metadata.Schema convertWithOptions(
-            Map<String, String> options) {
-        ResolvedSchema resolvedSchema =
+    private static TableDescriptor toFlussTableWithOptions(Map<String, String> options) {
+        ResolvedSchema schema =
                 new ResolvedSchema(
                         Arrays.asList(
-                                Column.physical(
-                                        "k",
-                                        org.apache.flink.table.api.DataTypes.BIGINT().notNull()),
-                                Column.physical("a", org.apache.flink.table.api.DataTypes.STRING()),
-                                Column.physical("b", org.apache.flink.table.api.DataTypes.STRING()),
-                                Column.physical(
-                                        "g1", org.apache.flink.table.api.DataTypes.BIGINT()),
-                                Column.physical(
-                                        "g2", org.apache.flink.table.api.DataTypes.BIGINT())),
+                                Column.physical("k", INT().notNull()),
+                                Column.physical("a", INT()),
+                                Column.physical("b", INT()),
+                                Column.physical("c", INT()),
+                                Column.physical("g1", INT()),
+                                Column.physical("g2", INT()),
+                                Column.physical("g3", INT())),
                         Collections.emptyList(),
-                        null);
-        CatalogTable flinkTable =
-                CatalogTable.of(
-                        Schema.newBuilder().fromResolvedSchema(resolvedSchema).build(),
-                        null,
-                        Collections.emptyList(),
-                        options);
-        return FlinkConversions.toFlussTable(new ResolvedCatalogTable(flinkTable, resolvedSchema))
-                .getSchema();
+                        UniqueConstraint.primaryKey("PK_k", Collections.singletonList("k")));
+        return toFlussTableWithOptions(schema, options);
     }
 
-    private static Map<String, String> sequenceGroup(String key, String value) {
+    @Test
+    void testSequenceGroupsRoundTrip() {
+        Map<String, String> options = new LinkedHashMap<>();
+        options.put("fields. g3 , g2 .sequence-group", " b , a ");
+        options.put("fields.g1.sequence-group", "c");
+        TableDescriptor table = toFlussTableWithOptions(options);
+        List<SequenceGroup> groups = table.getSchema().getSequenceGroups();
+        assertThat(FlinkConversions.parseSequenceGroups(Collections.emptyMap())).isEmpty();
+        assertThat(FlinkConversions.parseSequenceGroups(options)).containsExactlyElementsOf(groups);
+        assertThat(groups).hasSize(2);
+        assertThat(groups.get(0).getSequenceColumnNames()).containsExactly("g1");
+        assertThat(groups.get(1).getSequenceColumnNames()).containsExactly("g3", "g2");
+        assertThat(groups.get(1).getProtectedColumnNames()).containsExactly("b", "a");
+        assertThat(table.getCustomProperties()).isEmpty();
+
+        Map<String, String> normalized = toFlinkOptions(table);
+        assertThat(normalized)
+                .containsEntry("fields.g1.sequence-group", "c")
+                .containsEntry("fields.g3,g2.sequence-group", "b,a")
+                .doesNotContainKey("fields. g3 , g2 .sequence-group");
+        assertThat(toFlussTableWithOptions(normalized).getSchema().getSequenceGroups())
+                .isEqualTo(groups);
+    }
+
+    @Test
+    void testInvalidSequenceGroupOptions() {
+        assertThatThrownBy(
+                        () ->
+                                FlinkConversions.parseSequenceGroups(
+                                        Collections.singletonMap("fields.g1.sequence-group", null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("fields.g1.sequence-group")
+                .hasMessageContaining("protected columns");
+        assertThatThrownBy(
+                        () ->
+                                FlinkConversions.parseSequenceGroups(
+                                        Collections.singletonMap("fields.g1,.sequence-group", "a")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("sequence columns");
+        assertRejected(Collections.singletonMap("fields..sequence-group", "a"), "sequence columns");
+        assertRejected(
+                Collections.singletonMap("fields.g1,.sequence-group", "a"), "sequence columns");
+        assertRejected(
+                Collections.singletonMap("fields.g1.sequence-group", "a, ,b"), "protected columns");
         Map<String, String> options = new HashMap<>();
-        options.put(key, value);
-        return options;
+        options.put("fields.g1.sequence-group", "a");
+        options.put("fields. g1 .sequence-group", "b");
+        assertRejected(options, "g1");
     }
 
-    private static List<String> sequenceColumnsOf(
-            org.apache.fluss.metadata.Schema schema, String protectedColumn) {
-        return schema.getSequenceGroups().stream()
-                .filter(group -> group.getProtectedColumns().contains(protectedColumn))
-                .findFirst()
-                .map(org.apache.fluss.metadata.Schema.SequenceGroup::getSequenceColumns)
-                .orElse(null);
-    }
-
-    private static List<String> protectedColumnsOf(
-            org.apache.fluss.metadata.Schema schema, List<String> sequenceColumns) {
-        return schema.getSequenceGroups().stream()
-                .filter(group -> group.getSequenceColumns().equals(sequenceColumns))
-                .findFirst()
-                .map(org.apache.fluss.metadata.Schema.SequenceGroup::getProtectedColumns)
-                .orElse(null);
-    }
-
-    private static void assertSequenceGroupRejected(String key, String value, String message) {
-        assertThatThrownBy(() -> convertWithOptions(sequenceGroup(key, value)))
+    private static void assertRejected(Map<String, String> options, String message) {
+        assertThatThrownBy(() -> toFlussTableWithOptions(options))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining(message);
     }
 
     @Test
-    void testSequenceGroupIsAttachedToTheSchema() {
-        org.apache.fluss.metadata.Schema schema =
-                convertWithOptions(sequenceGroup("fields.g1.sequence-group", "a, b"));
-
-        // the declaration lives on Schema.sequenceGroups as a cross-column relation, so it is not
-        // duplicated on every protected column, and the names are trimmed on the way
-        assertThat(schema.hasSequenceGroup()).isTrue();
-        assertThat(schema.getSequenceGroups()).hasSize(1);
-        org.apache.fluss.metadata.Schema.SequenceGroup group = schema.getSequenceGroups().get(0);
-        assertThat(group.getSequenceColumns()).containsExactly("g1");
-        assertThat(group.getProtectedColumns()).containsExactly("a", "b");
-
-        // the helper reads the same information from a protected column's point of view
-        assertThat(sequenceColumnsOf(schema, "a")).containsExactly("g1");
-        assertThat(sequenceColumnsOf(schema, "b")).containsExactly("g1");
-        assertThat(sequenceColumnsOf(schema, "k")).isNull();
-        assertThat(sequenceColumnsOf(schema, "g1")).isNull();
+    void testLegacyCustomPropertyDoesNotDeclareSequenceGroup() {
+        TableDescriptor descriptor =
+                TableDescriptor.builder(toFlussTableWithOptions(Collections.emptyMap()))
+                        .customProperty("fields.g1.sequence-group", "a")
+                        .customProperty("fields.sequence-group", "custom")
+                        .build();
+        assertThat(toFlinkOptions(descriptor))
+                .containsEntry("fields.sequence-group", "custom")
+                .doesNotContainKey("fields.g1.sequence-group");
     }
 
     @Test
-    void testCompositeSequenceGroupKeepsItsDeclaredOrder() {
-        // the order the sequence columns are named in is the order they are compared in
-        org.apache.fluss.metadata.Schema schema =
-                convertWithOptions(sequenceGroup("fields. g2 , g1 .sequence-group", "a"));
-
-        assertThat(sequenceColumnsOf(schema, "a")).containsExactly("g2", "g1");
-        assertThat(protectedColumnsOf(schema, java.util.Arrays.asList("g2", "g1")))
-                .containsExactly("a");
-    }
-
-    @Test
-    void testColumnDeclaredByTwoSequenceGroupsIsRejected() {
-        Map<String, String> options = sequenceGroup("fields.g1.sequence-group", "a");
-        options.put("fields.g2.sequence-group", "a");
-
-        assertThatThrownBy(() -> convertWithOptions(options))
+    void testSequenceGroupWithAmbiguousColumnName() {
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(
+                                org.apache.fluss.metadata.Schema.newBuilder()
+                                        .column("k", DataTypes.INT())
+                                        .column("g", DataTypes.INT())
+                                        .column("a,b", DataTypes.INT())
+                                        .primaryKey("k")
+                                        .sequenceGroup("g", "a,b")
+                                        .build())
+                        .distributedBy(1, "k")
+                        .build();
+        assertThatThrownBy(() -> toFlinkOptions(descriptor))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("is declared repeatedly by sequence groups");
+                .hasMessageContaining("a,b");
     }
 
-    @Test
-    void testColumnProtectedByItselfIsRejected() {
-        assertSequenceGroupRejected(
-                "fields.g1.sequence-group", "a,g1", "column 'g1' must not be protected by itself");
+    private static Map<String, String> toFlinkOptions(TableDescriptor flussTable) {
+        TableInfo tableInfo =
+                TableInfo.of(
+                        TablePath.of("db", "t"),
+                        1L,
+                        1,
+                        flussTable.withBucketCount(1),
+                        DEFAULT_REMOTE_DATA_DIR,
+                        0L,
+                        0L);
+        return FlinkConversions.toFlinkTable(tableInfo).getOptions();
     }
 
     @Test
@@ -574,59 +586,6 @@ public class FlinkConversionsTest {
                 .containsEntry(
                         ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION.key(),
                         String.valueOf(KvValueLayout.TAGGED.version()));
-    }
-
-    @Test
-    void testSequenceGroupSurvivesTheRoundTrip() {
-        // starting from the DDL, the option becomes a schema group and the schema group is
-        // then rebuilt back into an equivalent option. The option must not survive on
-        // customProperties, otherwise the two representations would be free to drift apart.
-        Map<String, String> declared = new HashMap<>();
-        declared.put("fields.g1,g2.sequence-group", "a,b");
-
-        ResolvedSchema resolvedSchema =
-                new ResolvedSchema(
-                        Arrays.asList(
-                                Column.physical(
-                                        "k",
-                                        org.apache.flink.table.api.DataTypes.BIGINT().notNull()),
-                                Column.physical("a", org.apache.flink.table.api.DataTypes.STRING()),
-                                Column.physical("b", org.apache.flink.table.api.DataTypes.STRING()),
-                                Column.physical(
-                                        "g1", org.apache.flink.table.api.DataTypes.BIGINT()),
-                                Column.physical(
-                                        "g2", org.apache.flink.table.api.DataTypes.BIGINT())),
-                        Collections.emptyList(),
-                        null);
-        CatalogTable flinkTable =
-                CatalogTable.of(
-                        Schema.newBuilder().fromResolvedSchema(resolvedSchema).build(),
-                        null,
-                        Collections.emptyList(),
-                        declared);
-
-        TableDescriptor flussTable =
-                FlinkConversions.toFlussTable(new ResolvedCatalogTable(flinkTable, resolvedSchema));
-
-        // the option is fully consumed into the schema and does not linger on customProperties
-        assertThat(flussTable.getCustomProperties())
-                .doesNotContainKey("fields.g1,g2.sequence-group");
-        assertThat(flussTable.getSchema().getSequenceGroups()).hasSize(1);
-
-        TableInfo tableInfo =
-                TableInfo.of(
-                        TablePath.of("db", "t"),
-                        1L,
-                        1,
-                        flussTable.withBucketCount(1),
-                        DEFAULT_REMOTE_DATA_DIR,
-                        0L,
-                        0L);
-        CatalogTable rebuilt = (CatalogTable) FlinkConversions.toFlinkTable(tableInfo);
-
-        // the option is rebuilt back from the schema group, and the round trip therefore preserves
-        // the DDL a user would see through SHOW CREATE TABLE
-        assertThat(rebuilt.getOptions()).containsEntry("fields.g1,g2.sequence-group", "a,b");
     }
 
     @Test
@@ -728,7 +687,7 @@ public class FlinkConversionsTest {
         String expectFlussTableString =
                 "TableDescriptor{schema=Schema{columns=[order_id STRING NOT NULL, orig_ts TIMESTAMP(6)], "
                         + "primaryKey=CONSTRAINT PK_order_id PRIMARY KEY (order_id), "
-                        + "autoIncrementColumnNames=[], sequenceGroups=[], highestFieldId=1}, comment='test comment', partitionKeys=[], "
+                        + "autoIncrementColumnNames=[], highestFieldId=1}, comment='test comment', partitionKeys=[], "
                         + "tableDistribution={bucketKeys=[order_id] bucketCount=null}, "
                         + "properties={}, "
                         + "customProperties={materialized-table.definition-query=select order_id, orig_ts from t, "
