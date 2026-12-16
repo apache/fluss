@@ -74,7 +74,7 @@ final class IndexReplicator implements AutoCloseable {
     private boolean readRequested;
     private volatile boolean closed;
 
-    @Nullable private volatile PendingRead pendingRead;
+    @Nullable private PendingRead pendingRead;
 
     IndexReplicator(
             IndexSourceReader reader,
@@ -161,17 +161,9 @@ final class IndexReplicator implements AutoCloseable {
         return closed;
     }
 
-    boolean hasReadyRead(IndexReplicationState index, long start) {
-        PendingRead pending = pendingRead;
-        return !closed
-                && pending != null
-                && pending.plan.startOffset == start
-                && pending.plan.indexes.contains(index)
-                && pending.future.isDone()
-                && !pending.future.isCompletedExceptionally()
-                && index.ackedOffset == start
-                && index.canRead(pending.plan.endOffset)
-                && sourceRetry.remainingDelayNanos() == 0;
+    // Only a successful read can enter the capacity queue. It stays pinned until all waits end.
+    boolean canResumeBuild() {
+        return !closed && sourceRetry.remainingDelayNanos() == 0;
     }
 
     enum PollResult {
@@ -274,31 +266,22 @@ final class IndexReplicator implements AutoCloseable {
                 asyncStart = Math.min(asyncStart, index.ackedOffset);
             }
         }
-        long start =
-                asyncStart != Long.MAX_VALUE && (asyncTurnOwed || syncStart == Long.MAX_VALUE)
-                        ? asyncStart
-                        : syncStart;
+        boolean readSync =
+                syncStart != Long.MAX_VALUE && (!asyncTurnOwed || asyncStart == Long.MAX_VALUE);
+        long start = readSync ? syncStart : asyncStart;
         if (start == Long.MAX_VALUE) {
             return null;
         }
-        long end = highWatermark;
+        // A readable SYNC index at start bounds ASYNC reads to end at or before start.
+        long end = readSync ? highWatermark : asyncEndLimit;
         List<IndexReplicationState> selectedIndexes = new ArrayList<>();
         for (IndexReplicationState index : indexes) {
-            if (index.ackedOffset != start || !eligible(index, highWatermark, isRetry)) {
-                continue;
+            if (index.encoder.isSync() == readSync
+                    && index.ackedOffset == start
+                    && eligible(index, highWatermark, isRetry)) {
+                end = Math.min(end, index.retryWindowEndOffset);
+                selectedIndexes.add(index);
             }
-            if (index.encoder.isSync()) {
-                if (start > syncStartLimit) {
-                    continue;
-                }
-            } else {
-                if (start >= asyncEndLimit) {
-                    continue;
-                }
-                end = Math.min(end, asyncEndLimit);
-            }
-            end = Math.min(end, index.retryWindowEndOffset);
-            selectedIndexes.add(index);
         }
         return end > start ? new ReadPlan(start, end, selectedIndexes, isRetry) : null;
     }
@@ -596,7 +579,7 @@ final class IndexReplicator implements AutoCloseable {
         volatile long ackedOffset;
         long retryWindowEndOffset = Long.MAX_VALUE;
         int adaptiveReadTargetBytes = sourceReadTargetBytes;
-        @Nullable volatile IndexReplicationWindow inFlightWindow;
+        @Nullable IndexReplicationWindow inFlightWindow;
         final IndexReplicationMetricGroup.Source metrics;
 
         private IndexReplicationState(

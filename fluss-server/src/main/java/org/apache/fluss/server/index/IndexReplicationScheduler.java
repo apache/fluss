@@ -503,7 +503,7 @@ final class IndexReplicationScheduler {
     private IndexReplicator selectCapacityWaiterLocked() {
         capacityWaitsByIndex.values().removeIf(this::unlinkStaleWaitLocked);
         capacityContended = !capacityWaitsByIndex.isEmpty();
-        if (nextCapacityWaiter != null && hasReadyRead(nextCapacityWaiter)) {
+        if (nextCapacityWaiter != null && canResumeBuild(nextCapacityWaiter)) {
             return nextCapacityWaiter.sourceSchedule.replicator;
         }
         if (nextCapacityWaiter != null) {
@@ -512,7 +512,7 @@ final class IndexReplicationScheduler {
         for (TableWaits table : capacityWaitsByTable.values()) {
             for (Deque<CapacityWait> source : table.sources.values()) {
                 for (CapacityWait wait : source) {
-                    if (hasReadyRead(wait)) {
+                    if (canResumeBuild(wait)) {
                         nextCapacityWaiter = wait;
                         return wait.sourceSchedule.replicator;
                     }
@@ -532,8 +532,8 @@ final class IndexReplicationScheduler {
         return true;
     }
 
-    private static boolean hasReadyRead(CapacityWait wait) {
-        return wait.sourceSchedule.replicator.hasReadyRead(wait.index, wait.start);
+    private static boolean canResumeBuild(CapacityWait wait) {
+        return wait.sourceSchedule.replicator.canResumeBuild();
     }
 
     private static void wake(@Nullable IndexReplicator source) {

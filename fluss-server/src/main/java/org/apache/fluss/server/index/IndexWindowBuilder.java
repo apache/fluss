@@ -200,7 +200,8 @@ final class IndexWindowBuilder implements AutoCloseable {
                 IndexBatch batch =
                         entry.value().build(new TableBucket(tableId, entry.key()), window);
                 long frameBytes = emptyFrameBytes + PutIndexRequestFactory.bucketFieldBytes(batch);
-                if (PutIndexRequestFactory.exceedsFrameLimit(frameBytes, maxTransportRequestBytes)) {
+                if (PutIndexRequestFactory.exceedsFrameLimit(
+                        frameBytes, maxTransportRequestBytes)) {
                     throw new RecordTooLargeException(
                             String.format(
                                     "PutIndex for %s requires %d bytes, limit %d",
